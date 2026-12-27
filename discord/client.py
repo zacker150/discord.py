@@ -756,7 +756,7 @@ class Client:
                     return
 
                 # If we get connection reset by peer then try to RESUME
-                if isinstance(exc, OSError) and exc.errno in (54, 10054):
+                if self.ws is not None and isinstance(exc, OSError) and exc.errno in (54, 10054):
                     ws_params.update(
                         sequence=self.ws.sequence,
                         gateway=self.ws.gateway,
@@ -780,6 +780,9 @@ class Client:
                 retry = backoff.delay()
                 _log.exception('Attempting a reconnect in %.2fs', retry)
                 await asyncio.sleep(retry)
+                if self.ws is None:
+                    # The first connection failed, so there's nothing to resume.
+                    continue
                 # Always try to RESUME the connection
                 # If the connection is not RESUME-able then the gateway will invalidate the session.
                 # This is apparently what the official Discord client does.

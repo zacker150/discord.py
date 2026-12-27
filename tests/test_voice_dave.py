@@ -119,7 +119,7 @@ async def test_connect_websocket_forwards_binary_hook(monkeypatch):
     state.binary_hook = binary_hook  # type: ignore
     state.ws = MISSING
     state._state = ConnectionFlowState.disconnected
-    state._state_event = asyncio.Event()
+    state._state_waiters = set()
     state._connected = threading.Event()
 
     await VoiceConnectionState._connect_websocket(state, False)

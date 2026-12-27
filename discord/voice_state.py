@@ -48,8 +48,8 @@ import threading
 from typing import TYPE_CHECKING, Optional, Dict, List, Callable, Coroutine, Any, Set, Tuple
 
 from .enums import Enum
-from .utils import MISSING, sane_wait_for
-from .errors import ConnectionClosed
+from .utils import MISSING
+from .errors import ClientException, ConnectionClosed
 from .backoff import ExponentialBackoff
 from .gateway import DiscordVoiceWebSocket
 
@@ -153,8 +153,10 @@ class SocketReader(threading.Thread):
                 continue
 
             # Since this socket is a non blocking socket, select has to be used to wait on it for reading.
+            # On Linux, it doesn't notice another thread closing the socket, so the timeout is how long
+            # a reconnect can wait for this thread to start reading the new one.
             try:
-                readable, _, _ = select.select([self.state.socket], [], [], 30)
+                readable, _, _ = select.select([self.state.socket], [], [], 0.25)
             except (ValueError, TypeError, OSError) as e:
                 _log.debug(
                     'Select error handling socket in reader, this should be safe to ignore: %s: %s', e.__class__.__name__, e
@@ -238,7 +240,7 @@ class VoiceConnectionState:
         self._state: ConnectionFlowState = ConnectionFlowState.disconnected
         self._expecting_disconnect: bool = False
         self._connected = threading.Event()
-        self._state_event = asyncio.Event()
+        self._state_waiters: Set[asyncio.Future[None]] = set()
         self._disconnected = asyncio.Event()
         self._runner: Optional[asyncio.Task] = None
         self._connector: Optional[asyncio.Task] = None
@@ -254,8 +256,9 @@ class VoiceConnectionState:
         if state is not self._state:
             _log.debug('Connection state changed to %s', state.name)
         self._state = state
-        self._state_event.set()
-        self._state_event.clear()
+        for waiter in self._state_waiters:
+            if not waiter.done():
+                waiter.set_result(None)
 
         if state is ConnectionFlowState.connected:
             self._connected.set()
@@ -382,6 +385,9 @@ class VoiceConnectionState:
                 self._expecting_disconnect = False
             else:
                 _log.debug('We were externally disconnected from voice.')
+                # It may be reconnecting, which would bring us back.
+                if self._runner:
+                    self._runner.cancel()
                 await self.disconnect()
 
             return
@@ -502,7 +508,9 @@ class VoiceConnectionState:
             await self._connect(*args)
         except asyncio.CancelledError:
             _log.debug('Cancelling voice connection')
-            await self.soft_disconnect()
+            # If another connector has taken over, the state and the sockets are its own.
+            if self._connector is asyncio.current_task():
+                await self.soft_disconnect()
             raise
         except asyncio.TimeoutError:
             _log.info('Timed out connecting to voice')
@@ -524,7 +532,9 @@ class VoiceConnectionState:
             if self.state is ConnectionFlowState.disconnected:
                 self.state = ConnectionFlowState.set_guild_voice_state
 
-            await self._wait_for_state(ConnectionFlowState.got_both_voice_updates)
+            await self._wait_for_state(ConnectionFlowState.got_both_voice_updates, ConnectionFlowState.disconnected)
+            if self.state is ConnectionFlowState.disconnected:
+                raise ClientException('Disconnected from voice while connecting.')
 
             _log.info('Voice handshake complete. Endpoint found: %s', self.endpoint)
 
@@ -534,6 +544,9 @@ class VoiceConnectionState:
                 break
             except ConnectionClosed:
                 if reconnect:
+                    # Give up after five attempts, or if we were disconnected from voice meanwhile.
+                    if i == 4 or self.state is ConnectionFlowState.disconnected:
+                        raise
                     wait = 1 + i * 2.0
                     _log.exception('Failed to connect to voice... Retrying in %ss...', wait)
                     await self.disconnect(cleanup=False)
@@ -560,11 +573,16 @@ class VoiceConnectionState:
             return
 
         try:
-            await self._voice_disconnect()
-            if self.ws:
-                await self.ws.close()
+            try:
+                await self._voice_disconnect()
+            finally:
+                # Sending the leave fails while the gateway is reconnecting.
+                if self.ws:
+                    await self.ws.close()
         except Exception:
             _log.debug('Ignoring exception disconnecting from voice', exc_info=True)
+            # Discord can't confirm a leave it never got.
+            wait = False
         finally:
             if cleanup:
                 self._reset_dave_state()
@@ -587,7 +605,8 @@ class VoiceConnectionState:
             self.port = MISSING
 
             # Skip this part if disconnect was called from the poll loop task
-            if wait and not self._inside_runner():
+            # or if the client isn't registered anymore, because then it won't be told.
+            if wait and not self._inside_runner() and self.guild.voice_client is self.voice_client:
                 # Wait for the voice_state_update event confirming the bot left the voice channel.
                 # This prevents a race condition caused by disconnecting and immediately connecting again.
                 # The new VoiceConnectionState object receives the voice_state_update event containing channel=None while still
@@ -608,21 +627,25 @@ class VoiceConnectionState:
         if self._runner:
             self._runner.cancel()
             self._runner = None
+        if self._connector and self._connector is not asyncio.current_task():
+            self._connector.cancel()
+            self._connector = None
+
+        # A move sends two events, and the second can arrive while the websocket is closing. So everything
+        # it relies on has to be in place first.
+        ws = self.ws
+        self._socket_reader.pause()
+        if self.socket:
+            self.socket.close()
+        self.ip = MISSING
+        self.port = MISSING
+        self.state = with_state
 
         try:
-            if self.ws:
-                await self.ws.close()
+            if ws:
+                await ws.close()
         except Exception:
             _log.debug('Ignoring exception soft disconnecting from voice', exc_info=True)
-        finally:
-            self.state = with_state
-            self._socket_reader.pause()
-
-            if self.socket:
-                self.socket.close()
-
-            self.ip = MISSING
-            self.port = MISSING
 
     async def move_to(self, channel: Optional[abc.Snowflake], timeout: Optional[float]) -> None:
         if channel is None:
@@ -678,7 +701,13 @@ class VoiceConnectionState:
         while True:
             if self.state in states:
                 return
-            await sane_wait_for([self._state_event.wait()], timeout=timeout)
+            # Registered before anything else can run, so a change can't slip past unseen.
+            waiter = asyncio.get_running_loop().create_future()
+            self._state_waiters.add(waiter)
+            try:
+                await asyncio.wait_for(waiter, timeout=timeout)
+            finally:
+                self._state_waiters.discard(waiter)
 
     async def _voice_connect(self, *, self_deaf: bool = False, self_mute: bool = False) -> None:
         channel = self.voice_client.channel
@@ -711,6 +740,9 @@ class VoiceConnectionState:
         self.state = ConnectionFlowState.got_ip_discovery
         while self.ws.secret_key is None:
             await self.ws.poll_event()
+        # Reconnecting leaves voice first. Having heard about that mustn't make the next close look like a kick.
+        self._disconnected.clear()
+        self._expecting_disconnect = False
         self.state = ConnectionFlowState.connected
 
     def _create_socket(self) -> None:
@@ -730,7 +762,7 @@ class VoiceConnectionState:
                     # The following close codes are undocumented so I will document them here.
                     # 1000 - normal closure (obviously)
                     # 4014 - we were externally disconnected (voice channel deleted, we were moved, etc)
-                    # 4015 - voice server has crashed, we should resume
+                    # 4015 - voice server has crashed, we should reconnect
                     # 4021 - rate limited, we should not reconnect
                     # 4022 - call terminated, similar to 4014
                     if exc.code == 1000:
@@ -750,13 +782,16 @@ class VoiceConnectionState:
 
                         # We may have been moved to a different channel
                         _log.info('Disconnected from voice by force... potentially reconnecting.')
-                        successful = await self._potential_reconnect()
-                        if not successful:
+                        if not await self._wait_for_new_server():
                             _log.info('Reconnect was unsuccessful, disconnecting from voice normally...')
                             # Don't bother to disconnect if already disconnected
                             if self.state is not ConnectionFlowState.disconnected:
                                 await self.disconnect()
                             break
+                        try:
+                            await self._follow_to_new_server()
+                        except Exception:
+                            _log.exception('Could not connect to the new voice server')
                         else:
                             continue
 
@@ -766,53 +801,40 @@ class VoiceConnectionState:
                             await self.disconnect()
                         break
 
-                    if exc.code == 4015:
-                        _log.info('Disconnected from voice, attempting a resume...')
-                        try:
-                            await self._connect(
-                                reconnect=reconnect,
-                                timeout=self.timeout,
-                                self_deaf=(self.self_voice_state or self).self_deaf,
-                                self_mute=(self.self_voice_state or self).self_mute,
-                                resume=True,
-                            )
-                        except asyncio.TimeoutError:
-                            _log.info('Could not resume the voice connection... Disconnecting...')
-                            if self.state is not ConnectionFlowState.disconnected:
-                                await self.disconnect()
-                            break
-                        else:
-                            _log.info('Successfully resumed voice connection')
-                            continue
-
                     _log.debug('Not handling close code %s (%s)', exc.code, exc.reason or 'no reason')
 
                 if not reconnect:
                     await self.disconnect()
                     raise
 
-                retry = backoff.delay()
-                _log.exception('Disconnected from voice... Reconnecting in %.2fs.', retry)
-                await asyncio.sleep(retry)
-                await self.disconnect(cleanup=False)
-
-                try:
-                    await self._connect(
-                        reconnect=reconnect,
-                        timeout=self.timeout,
-                        self_deaf=(self.self_voice_state or self).self_deaf,
-                        self_mute=(self.self_voice_state or self).self_mute,
-                        resume=False,
-                    )
-                except asyncio.TimeoutError:
-                    # at this point we've retried 5 times... let's continue the loop.
-                    _log.warning('Could not connect to voice... Retrying...')
-                    continue
+                _log.exception('Disconnected from voice... Reconnecting.')
+                await self._reconnect_until_connected(backoff)
             except Exception:
                 _log.exception('Unexpected voice websocket error; continuing polling')
                 await asyncio.sleep(1.0)
 
-    async def _potential_reconnect(self) -> bool:
+    async def _reconnect_until_connected(self, backoff: ExponentialBackoff) -> None:
+        while True:
+            retry = backoff.delay()
+            _log.info('Reconnecting to voice in %.2fs.', retry)
+            await asyncio.sleep(retry)
+            await self.disconnect(cleanup=False)
+            try:
+                await self._connect(
+                    reconnect=True,
+                    timeout=self.timeout,
+                    self_deaf=(self.self_voice_state or self).self_deaf,
+                    self_mute=(self.self_voice_state or self).self_mute,
+                    resume=False,
+                )
+            except Exception:
+                # The voice server or the gateway can be unreachable for a while. Polling the closed
+                # websocket instead would look like a normal closure and end the reconnecting.
+                _log.warning('Could not connect to voice... Retrying...', exc_info=True)
+            else:
+                return
+
+    async def _wait_for_new_server(self) -> bool:
         try:
             await self._wait_for_state(
                 ConnectionFlowState.got_voice_server_update,
@@ -822,20 +844,16 @@ class VoiceConnectionState:
             )
         except asyncio.TimeoutError:
             return False
-        else:
-            if self.state is ConnectionFlowState.disconnected:
-                return False
+        return self.state is not ConnectionFlowState.disconnected
 
+    async def _follow_to_new_server(self) -> None:
         previous_ws = self.ws
         try:
-            # A channel move starts a fresh connection, unlike a 4015 resume.
+            # A channel move starts a fresh connection.
             self._reset_dave_state()
             self.ws = await self._connect_websocket(False)
-            await self._handshake_websocket()
-        except (ConnectionClosed, asyncio.TimeoutError):
-            return False
-        else:
-            return True
+            # A lost UDP packet would otherwise hang the handshake.
+            await asyncio.wait_for(self._handshake_websocket(), timeout=self.timeout)
         finally:
             await previous_ws.close()
 
