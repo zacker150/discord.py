@@ -149,6 +149,7 @@ async def test_disconnect_cleanup_controls_reset_even_on_transport_failure(harne
     state._state = ConnectionFlowState.connected
     state._socket_reader = Mock()
     state.socket = Mock()
+    state._runner = None
     state._voice_disconnect = AsyncMock(side_effect=ConnectionError('disconnect failed'))
     vc.stop = Mock()
     vc.cleanup = Mock()
