@@ -320,4 +320,7 @@ async def test_disconnecting_does_not_wait_for_news_that_cannot_come(monkeypatch
             discord.gateway_down = True
         else:
             discord.send = lambda coro: coro.close()
-        await asyncio.wait_for(discord.state.disconnect(wait=True), 0.1)
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        await discord.state.disconnect(wait=True)
+        assert loop.time() - started < 0.1
