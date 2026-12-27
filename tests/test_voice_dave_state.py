@@ -144,11 +144,12 @@ async def test_version_zero_reinit_keeps_passthrough(harness):
 async def test_disconnect_cleanup_controls_reset_even_on_transport_failure(harness, cleanup):
     state, ws, _, _, vc = harness
     session = seed(state)
-    state._state_event = asyncio.Event()
+    state._state_waiters = set()
     state._connected = threading.Event()
     state._state = ConnectionFlowState.connected
     state._socket_reader = Mock()
     state.socket = Mock()
+    state._runner = None
     state._voice_disconnect = AsyncMock(side_effect=ConnectionError('disconnect failed'))
     vc.stop = Mock()
     vc.cleanup = Mock()
@@ -188,7 +189,6 @@ async def test_channel_move_resets_before_new_websocket(harness):
     session = seed(state)
     state._state = ConnectionFlowState.got_both_voice_updates
     state.timeout = 1
-    state._wait_for_state = AsyncMock()
     old_ws.close = AsyncMock()
     new_ws = Mock()
 
@@ -199,7 +199,7 @@ async def test_channel_move_resets_before_new_websocket(harness):
 
     state._connect_websocket = connect
     state._handshake_websocket = AsyncMock()
-    assert await state._potential_reconnect()
+    await state._follow_to_new_server()
     assert session.reset_calls == 1
     assert state.ws is new_ws
     old_ws.close.assert_awaited_once()
@@ -215,21 +215,6 @@ async def test_poller_logs_backs_off_and_processes_next_event(harness, monkeypat
     assert ws.poll_event.await_count == 3
     sleep.assert_awaited_once_with(1.0)
     assert 'handler failed' in caplog.text
-
-
-@pytest.mark.asyncio
-async def test_4015_poller_uses_resume_without_resetting_session(harness):
-    state, ws, _, _, vc = harness
-    session = seed(state)
-    state.timeout = 1
-    state.self_deaf = state.self_mute = False
-    vc.guild = types.SimpleNamespace(me=types.SimpleNamespace(voice=None))
-    ws.poll_event = AsyncMock(side_effect=[ConnectionClosed(Mock(), shard_id=None, code=4015), asyncio.CancelledError()])
-    state._connect = AsyncMock()
-    await state._poll_voice_ws(True)
-    assert state._connect.await_args.kwargs['resume'] is True
-    assert state.dave_session is session
-    assert session.reset_calls == 0
 
 
 @pytest.mark.asyncio

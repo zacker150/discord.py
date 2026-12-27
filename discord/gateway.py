@@ -1267,18 +1267,27 @@ class DiscordVoiceWebSocket:
         struct.pack_into('>H', packet, 2, 70)  # 70 = Length
         struct.pack_into('>I', packet, 4, state.ssrc)
 
-        _log.debug('Sending ip discovery packet')
-        await self.loop.sock_sendall(state.socket, packet)
-
         fut: asyncio.Future[bytes] = self.loop.create_future()
 
         def get_ip_packet(data: bytes):
             if data[1] == 0x02 and len(data) == 74:
-                self.loop.call_soon_threadsafe(fut.set_result, data)
+                self.loop.call_soon_threadsafe(set_result, data)
+
+        def set_result(data: bytes):
+            if not fut.done():
+                fut.set_result(data)
 
         fut.add_done_callback(lambda f: state.remove_socket_listener(get_ip_packet))
         state.add_socket_listener(get_ip_packet)
-        recv = await fut
+        try:
+            # UDP packets get lost, so ask again until there's an answer.
+            while not fut.done():
+                _log.debug('Sending ip discovery packet')
+                await self.loop.sock_sendall(state.socket, packet)
+                await asyncio.wait([fut], timeout=1.0)
+        finally:
+            fut.cancel()
+        recv = fut.result()
 
         _log.debug('Received ip discovery packet: %s', recv)
 
