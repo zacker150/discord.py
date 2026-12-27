@@ -385,9 +385,6 @@ class VoiceConnectionState:
                 self._expecting_disconnect = False
             else:
                 _log.debug('We were externally disconnected from voice.')
-                # It may be reconnecting, which would bring us back.
-                if self._runner:
-                    self._runner.cancel()
                 await self.disconnect()
 
             return
@@ -571,6 +568,10 @@ class VoiceConnectionState:
     async def disconnect(self, *, force: bool = True, cleanup: bool = True, wait: bool = False) -> None:
         if not force and not self.is_connected():
             return
+
+        # It may be reconnecting, which would bring us back.
+        if cleanup and self._runner and not self._inside_runner():
+            self._runner.cancel()
 
         try:
             try:

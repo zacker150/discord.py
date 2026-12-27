@@ -324,3 +324,15 @@ async def test_disconnecting_does_not_wait_for_news_that_cannot_come(monkeypatch
         started = loop.time()
         await discord.state.disconnect(wait=True)
         assert loop.time() - started < 0.1
+
+
+@pytest.mark.asyncio
+async def test_disconnecting_ends_the_reconnecting(monkeypatch):
+    async with running(monkeypatch) as discord:
+        monkeypatch.setattr('discord.voice_state.ExponentialBackoff.delay', lambda _: 0.1)
+        await discord.state.ws.close(1006)
+        await asyncio.sleep(0.05)
+        await discord.state.disconnect()
+        await discord.settle()
+        assert 'join' not in discord.ops
+        assert discord.state._runner.done()
