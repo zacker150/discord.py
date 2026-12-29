@@ -1,6 +1,6 @@
 """Reproductions for the bugs listed in ../README.md, against the real library.
 
-Run: python -m pytest -q -p no:cacheprovider specs/extension-lifecycle/repro/repro_lifecycle.py
+Run: python -m pytest specs/extension-lifecycle/repro/repro_lifecycle.py
 
 Each test asserts the CORRECT behavior, so a test named after a bug fails until that bug is fixed.
 The tests named test_control_* pass today. Nothing is faked: a Bot needs no network until it logs in.
@@ -250,7 +250,7 @@ async def test_RollbackLeavesRemnants(bot, ext, gates):
 
 
 async def test_RollbackImportsNewCode(bot, ext, gates):
-    ext('lcx_p/__init__.py', "async def setup(bot):\n    from .core import Core\n    await bot.add_cog(Core())\n")
+    ext('lcx_p/__init__.py', 'async def setup(bot):\n    from .core import Core\n    await bot.add_cog(Core())\n')
     ext('lcx_p/core.py', 'class Core(commands.Cog):\n    version = 1\n')
     await bot.load_extension('lcx_p')
     ext('lcx_p/core.py', 'this is a syntax error')

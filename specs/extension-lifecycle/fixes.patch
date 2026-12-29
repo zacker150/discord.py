@@ -1,0 +1,652 @@
+diff --git a/discord/app_commands/tree.py b/discord/app_commands/tree.py
+index 9350af4d..c6ad8921 100644
+--- a/discord/app_commands/tree.py
++++ b/discord/app_commands/tree.py
+@@ -62,7 +62,8 @@ from .installs import AppCommandContext, AppInstallationType
+ from .translator import Translator, locale_str
+ from ..errors import ClientException, HTTPException
+ from ..enums import AppCommandType, InteractionType
+-from ..utils import MISSING, _get_as_snowflake, _iscoroutinefunction, _is_submodule, _shorten
++from ..object import Object
++from ..utils import MISSING, _get_as_snowflake, _iscoroutinefunction, _shorten
+ from .._types import ClientT
+ 
+ 
+@@ -766,10 +767,23 @@ class CommandTree(Generic[ClientT]):
+                 base.extend(cmd for ((_, g, _), cmd) in self._context_menus.items() if g == guild_id)
+                 return base
+ 
+-    def _remove_with_module(self, name: str) -> None:
++    def _remove_exact(
++        self,
++        command: Union[Command[Any, ..., Any], Group],
++        guild: Optional[Snowflake] = MISSING,
++        guilds: Sequence[Snowflake] = MISSING,
++    ) -> None:
++        # Undoes add_command with the same arguments, but leaves a different command with the same name alone
++        guild_ids = _retrieve_guild_ids(command, guild, guilds)
++        targets = [None] if guild_ids is None else [Object(id=guild_id) for guild_id in guild_ids]
++        for target in targets:
++            if self.get_command(command.name, guild=target) is command:
++                self.remove_command(command.name, guild=target)
++
++    def _remove_with_module(self, owns_module: Callable[[Optional[str]], bool]) -> None:
+         remove: List[Any] = []
+         for key, cmd in self._context_menus.items():
+-            if cmd.module is not None and _is_submodule(name, cmd.module):
++            if owns_module(cmd.module):
+                 remove.append(key)
+ 
+         for key in remove:
+@@ -777,7 +791,7 @@ class CommandTree(Generic[ClientT]):
+ 
+         remove = []
+         for key, cmd in self._global_commands.items():
+-            if cmd.module is not None and _is_submodule(name, cmd.module):
++            if owns_module(cmd.module):
+                 remove.append(key)
+ 
+         for key in remove:
+@@ -786,7 +800,7 @@ class CommandTree(Generic[ClientT]):
+         for mapping in self._guild_commands.values():
+             remove = []
+             for key, cmd in mapping.items():
+-                if cmd.module is not None and _is_submodule(name, cmd.module):
++                if owns_module(cmd.module):
+                     remove.append(key)
+ 
+             for key in remove:
+diff --git a/discord/ext/commands/bot.py b/discord/ext/commands/bot.py
+index 46b5f585..e8932964 100644
+--- a/discord/ext/commands/bot.py
++++ b/discord/ext/commands/bot.py
+@@ -25,8 +25,11 @@ DEALINGS IN THE SOFTWARE.
+ from __future__ import annotations
+ 
+ 
++import asyncio
+ import collections
+ import collections.abc
++import contextlib
++import contextvars
+ import inspect
+ import importlib.util
+ import sys
+@@ -35,12 +38,15 @@ import types
+ from typing import (
+     Any,
+     Callable,
++    Iterator,
+     Mapping,
+     List,
+     Dict,
+     TYPE_CHECKING,
+     Optional,
+     Sequence,
++    Set,
++    Tuple,
+     TypeVar,
+     Type,
+     Union,
+@@ -51,7 +57,6 @@ from typing import (
+ 
+ import discord
+ from discord import app_commands
+-from discord.app_commands.tree import _retrieve_guild_ids
+ from discord.utils import MISSING, _iscoroutinefunction, _is_submodule
+ 
+ from .core import GroupMixin
+@@ -108,6 +113,29 @@ CFT = TypeVar('CFT', bound='CoroFunc')
+ 
+ _log = logging.getLogger(__name__)
+ 
++# The extension that reload_extension is calling load_extension for, which may use the name although it is busy.
++# A context variable, since subclasses can override load_extension and do other things before they call it.
++_reloading: contextvars.ContextVar[Optional[Tuple[Any, str]]] = contextvars.ContextVar(
++    'discord_ext_commands_reloading', default=None
++)
++
++
++def _more_important(first: Optional[BaseException], second: BaseException) -> BaseException:
++    # A cancellation always has to be raised in the end. Otherwise the first error matters most.
++    if first is None or (isinstance(second, asyncio.CancelledError) and not isinstance(first, asyncio.CancelledError)):
++        return second
++    return first
++
++
++async def _attempt(error: Optional[BaseException], func: Callable[..., Any], *args: Any) -> Optional[BaseException]:
++    # One step of a clean-up that has to go on despite errors and cancellation.
++    # Takes the error from the steps before it, and returns the one to raise after the last step.
++    try:
++        await func(*args)
++    except (Exception, asyncio.CancelledError) as e:
++        return _more_important(error, e)
++    return error
++
+ 
+ def when_mentioned(bot: _Bot, msg: Message, /) -> List[str]:
+     """A callable that implements a command prefix equivalent to being mentioned.
+@@ -193,6 +221,9 @@ class BotBase(GroupMixin[None]):
+ 
+         self.__cogs: Dict[str, Cog] = {}
+         self.__extensions: Dict[str, types.ModuleType] = {}
++        # The names that add_cog, or an extension operation, is busy with
++        self.__busy_cogs: Set[str] = set()
++        self.__busy_extensions: Set[str] = set()
+         self._checks: List[UserCheck] = []
+         self._check_once: List[UserCheck] = []
+         self._before_invoke: Optional[CoroFunc] = None
+@@ -267,7 +298,11 @@ class BotBase(GroupMixin[None]):
+             # hybrid commands as slash commands. This check just terminates that recursion
+             # from happening
+             if command.cog is None or not command.cog.__cog_is_app_commands_group__:
+-                self.tree.add_command(command.app_command)
++                try:
++                    self.tree.add_command(command.app_command)
++                except Exception:
++                    super().remove_command(command.name)
++                    raise
+ 
+     @discord.utils.copy_doc(GroupMixin.remove_command)
+     def remove_command(self, name: str, /) -> Optional[Command[Any, ..., Any]]:
+@@ -277,12 +312,7 @@ class BotBase(GroupMixin[None]):
+             if cmd.cog is not None and cmd.cog.__cog_is_app_commands_group__:
+                 return cmd
+ 
+-            guild_ids: Optional[List[int]] = cmd.app_command._guild_ids
+-            if guild_ids is None:
+-                self.__tree.remove_command(name)
+-            else:
+-                for guild_id in guild_ids:
+-                    self.__tree.remove_command(name, guild=discord.Object(id=guild_id))
++            self.__tree._remove_exact(cmd.app_command)
+ 
+         return cmd
+ 
+@@ -789,7 +819,7 @@ class BotBase(GroupMixin[None]):
+         CommandError
+             An error happened during loading.
+         ClientException
+-            A cog with the same name is already loaded.
++            A cog with the same name is already loaded or is being loaded.
+         """
+ 
+         if not isinstance(cog, Cog):
+@@ -798,16 +828,20 @@ class BotBase(GroupMixin[None]):
+         cog_name = cog.__cog_name__
+         existing = self.__cogs.get(cog_name)
+ 
+-        if existing is not None:
+-            if not override:
+-                raise discord.ClientException(f'Cog named {cog_name!r} already loaded')
+-            await self.remove_cog(cog_name, guild=guild, guilds=guilds)
++        if cog_name in self.__busy_cogs:
++            raise discord.ClientException(f'Cog named {cog_name!r} is already being loaded')
++        if existing is not None and not override:
++            raise discord.ClientException(f'Cog named {cog_name!r} already loaded')
+ 
+-        if cog.__cog_app_commands_group__:
+-            self.__tree.add_command(cog.__cog_app_commands_group__, override=override, guild=guild, guilds=guilds)
++        self.__busy_cogs.add(cog_name)
++        try:
++            if existing is not None:
++                await self.remove_cog(cog_name, guild=guild, guilds=guilds)
+ 
+-        cog = await cog._inject(self, override=override, guild=guild, guilds=guilds)
+-        self.__cogs[cog_name] = cog
++            cog = await cog._inject(self, override=override, guild=guild, guilds=guilds)
++            self.__cogs[cog_name] = cog
++        finally:
++            self.__busy_cogs.discard(cog_name)
+ 
+     def get_cog(self, name: str, /) -> Optional[Cog]:
+         """Gets the cog instance requested.
+@@ -881,6 +915,9 @@ class BotBase(GroupMixin[None]):
+              The cog that was removed. ``None`` if not found.
+         """
+ 
++        if guild is not MISSING and guilds is not MISSING:
++            raise TypeError('cannot mix guild and guilds keyword arguments')
++
+         cog = self.__cogs.pop(name, None)
+         if cog is None:
+             return
+@@ -889,15 +926,7 @@ class BotBase(GroupMixin[None]):
+         if help_command and help_command.cog is cog:
+             help_command.cog = None
+ 
+-        guild_ids = _retrieve_guild_ids(cog, guild, guilds)
+-        if cog.__cog_app_commands_group__:
+-            if guild_ids is None:
+-                self.__tree.remove_command(name)
+-            else:
+-                for guild_id in guild_ids:
+-                    self.__tree.remove_command(name, guild=discord.Object(guild_id))
+-
+-        await cog._eject(self, guild_ids=guild_ids)
++        await cog._eject(self, guild=guild, guilds=guilds)
+ 
+         return cog
+ 
+@@ -908,16 +937,50 @@ class BotBase(GroupMixin[None]):
+ 
+     # extensions
+ 
++    @contextlib.contextmanager
++    def _reserve_extension(self, name: str, error: Type[errors.ExtensionError]) -> Iterator[None]:
++        # Two operations on one extension would undo each other's work. The second one is refused, since
++        # waiting for the first can take forever: it runs user code, which can even be what called us.
++        if name in self.__busy_extensions:
++            raise error(name=name)
++
++        self.__busy_extensions.add(name)
++        try:
++            yield
++        finally:
++            self.__busy_extensions.discard(name)
++
++    def _owns_module(self, name: str, module: Optional[str]) -> bool:
++        # An extension owns its submodules, except those that belong to an extension nested in it
++        if module is None or not _is_submodule(name, module):
++            return False
++        return not any(
++            other != name and _is_submodule(name, other) and _is_submodule(other, module)
++            for other in (*self.__extensions, *self.__busy_extensions)
++        )
++
++    def _get_modules(self, name: str) -> Dict[str, types.ModuleType]:
++        return {key: module for key, module in list(sys.modules.items()) if self._owns_module(name, key)}
++
++    def _restore_modules(self, name: str, modules: Dict[str, types.ModuleType]) -> None:
++        for key in self._get_modules(name):
++            del sys.modules[key]
++        sys.modules.update({key: module for key, module in modules.items() if self._owns_module(name, key)})
++
+     async def _remove_module_references(self, name: str) -> None:
++        # This has to finish even if it is cancelled, or half of the extension stays
++        error: Optional[BaseException] = None
++
+         # find all references to the module
+         # remove the cogs registered from the module
+         for cogname, cog in self.__cogs.copy().items():
+-            if _is_submodule(name, cog.__module__):
+-                await self.remove_cog(cogname)
++            # the name can belong to another cog by now
++            if self._owns_module(name, cog.__module__) and self.__cogs.get(cogname) is cog:
++                error = await _attempt(error, self.remove_cog, cogname)
+ 
+         # remove all the commands from the module
+         for cmd in self.all_commands.copy().values():
+-            if cmd.module is not None and _is_submodule(name, cmd.module):
++            if self._owns_module(name, cmd.module):
+                 if isinstance(cmd, GroupMixin):
+                     cmd.recursively_remove_all_commands()
+                 self.remove_command(cmd.name)
+@@ -926,14 +989,20 @@ class BotBase(GroupMixin[None]):
+         for event_list in self.extra_events.copy().values():
+             remove = []
+             for index, event in enumerate(event_list):
+-                if event.__module__ is not None and _is_submodule(name, event.__module__):
++                if self._owns_module(name, event.__module__):
+                     remove.append(index)
+ 
+             for index in reversed(remove):
+                 del event_list[index]
+ 
+         # remove all relevant application commands from the tree
+-        self.__tree._remove_with_module(name)
++        self.__tree._remove_with_module(lambda module: self._owns_module(name, module))
++
++        if error is not None:
++            try:
++                raise error
++            finally:
++                del error
+ 
+     async def _call_module_finalizers(self, lib: types.ModuleType, key: str) -> None:
+         try:
+@@ -948,36 +1017,48 @@ class BotBase(GroupMixin[None]):
+         finally:
+             self.__extensions.pop(key, None)
+             sys.modules.pop(key, None)
+-            name = lib.__name__
+-            for module in list(sys.modules.keys()):
+-                if _is_submodule(name, module):
+-                    del sys.modules[module]
++            self._restore_modules(lib.__name__, {})
++
++    async def _unload_module(self, lib: types.ModuleType, key: str) -> None:
++        # Always runs to the end. If it was cancelled on the way then it raises CancelledError after that.
++        error = await _attempt(None, self._remove_module_references, lib.__name__)
++        error = await _attempt(error, self._call_module_finalizers, lib, key)
++        if error is not None:
++            try:
++                raise error
++            finally:
++                del error
+ 
+     async def _load_from_module_spec(self, spec: importlib.machinery.ModuleSpec, key: str) -> None:
+         # precondition: key not in self.__extensions
++        modules = self._get_modules(key)
+         lib = importlib.util.module_from_spec(spec)
+         sys.modules[key] = lib
+         try:
+             spec.loader.exec_module(lib)  # type: ignore
+         except Exception as e:
+-            del sys.modules[key]
++            self._restore_modules(key, modules)
+             raise errors.ExtensionFailed(key, e) from e
+ 
+         try:
+             setup = getattr(lib, 'setup')
+         except AttributeError:
+-            del sys.modules[key]
++            self._restore_modules(key, modules)
+             raise errors.NoEntryPointError(key)
+ 
+-        try:
+-            await setup(self)
+-        except Exception as e:
+-            del sys.modules[key]
+-            await self._remove_module_references(lib.__name__)
+-            await self._call_module_finalizers(lib, key)
+-            raise errors.ExtensionFailed(key, e) from e
+-        else:
++        error = await _attempt(None, setup, self)
++        if error is None:
+             self.__extensions[key] = lib
++            return
++
++        error = await _attempt(error, self._unload_module, lib, key)
++        self._restore_modules(key, modules)
++        try:
++            if isinstance(error, Exception):
++                raise errors.ExtensionFailed(key, error) from error
++            raise error  # type: ignore # it was not None, so it still isn't
++        finally:
++            del error
+ 
+     def _resolve_name(self, name: str, package: Optional[str]) -> str:
+         try:
+@@ -1021,7 +1102,7 @@ class BotBase(GroupMixin[None]):
+             This is also raised if the name of the extension could not
+             be resolved using the provided ``package`` parameter.
+         ExtensionAlreadyLoaded
+-            The extension is already loaded.
++            The extension is already loaded, or is being loaded, unloaded or reloaded.
+         NoEntryPointError
+             The extension does not have a setup function.
+         ExtensionFailed
+@@ -1032,6 +1113,18 @@ class BotBase(GroupMixin[None]):
+         if name in self.__extensions:
+             raise errors.ExtensionAlreadyLoaded(name)
+ 
++        if _reloading.get() == (self, name):
++            # reload_extension has reserved the name for us, but not for what setup does
++            token = _reloading.set(None)
++            try:
++                await self._find_and_load(name)
++            finally:
++                _reloading.reset(token)
++        else:
++            with self._reserve_extension(name, errors.ExtensionAlreadyLoaded):
++                await self._find_and_load(name)
++
++    async def _find_and_load(self, name: str) -> None:
+         spec = importlib.util.find_spec(name)
+         if spec is None:
+             raise errors.ExtensionNotFound(name)
+@@ -1074,7 +1167,7 @@ class BotBase(GroupMixin[None]):
+             The name of the extension could not
+             be resolved using the provided ``package`` parameter.
+         ExtensionNotLoaded
+-            The extension was not loaded.
++            The extension was not loaded, or is being loaded, unloaded or reloaded.
+         """
+ 
+         name = self._resolve_name(name, package)
+@@ -1082,8 +1175,8 @@ class BotBase(GroupMixin[None]):
+         if lib is None:
+             raise errors.ExtensionNotLoaded(name)
+ 
+-        await self._remove_module_references(lib.__name__)
+-        await self._call_module_finalizers(lib, name)
++        with self._reserve_extension(name, errors.ExtensionNotLoaded):
++            await self._unload_module(lib, name)
+ 
+     async def reload_extension(self, name: str, *, package: Optional[str] = None) -> None:
+         """|coro|
+@@ -1111,7 +1204,7 @@ class BotBase(GroupMixin[None]):
+         Raises
+         -------
+         ExtensionNotLoaded
+-            The extension was not loaded.
++            The extension was not loaded, or is being loaded, unloaded or reloaded.
+         ExtensionNotFound
+             The extension could not be imported.
+             This is also raised if the name of the extension could not
+@@ -1127,30 +1220,45 @@ class BotBase(GroupMixin[None]):
+         if lib is None:
+             raise errors.ExtensionNotLoaded(name)
+ 
+-        # get the previous module states from sys modules
+-        # fmt: off
+-        modules = {
+-            name: module
+-            for name, module in sys.modules.items()
+-            if _is_submodule(lib.__name__, name)
+-        }
+-        # fmt: on
++        with self._reserve_extension(name, errors.ExtensionNotLoaded):
++            # get the previous module states from sys modules
++            modules = self._get_modules(lib.__name__)
+ 
+-        try:
+-            # Unload and then load the module...
+-            await self._remove_module_references(lib.__name__)
+-            await self._call_module_finalizers(lib, name)
+-            await self.load_extension(name)
+-        except Exception:
+-            # if the load failed, the remnants should have been
+-            # cleaned from the load_extension function call
+-            # so let's load it from our old compiled library.
+-            await lib.setup(self)
++            try:
++                # Unload and then load the module...
++                await self._unload_module(lib, name)
++                token = _reloading.set((self, name))
++                try:
++                    await self.load_extension(name)
++                finally:
++                    _reloading.reset(token)
++            except (Exception, asyncio.CancelledError) as e:
++                error = await self._roll_back(lib, name, modules, e)
++                try:
++                    raise error
++                finally:
++                    del error
++
++    async def _roll_back(
++        self, lib: types.ModuleType, name: str, modules: Dict[str, types.ModuleType], error: BaseException
++    ) -> BaseException:
++        # if the load failed, the remnants have been cleaned by the load_extension
++        # call, unless it is overridden and failed after the extension was loaded
++        loaded = self.__extensions.get(name)
++        if loaded is not None:
++            error = await _attempt(error, self._unload_module, loaded, name) or error
++
++        # so let's load it from our old compiled library.
++        # its modules have to be back before that, since setup can import them
++        self._restore_modules(lib.__name__, modules)
++        failure = await _attempt(None, lib.setup, self)
++        if failure is None:
+             self.__extensions[name] = lib
++            return error
+ 
+-            # revert sys.modules back to normal and raise back to caller
+-            sys.modules.update(modules)
+-            raise
++        # neither version works, so nothing may stay
++        error = _more_important(failure, error)
++        return await _attempt(error, self._unload_module, lib, name) or error
+ 
+     @property
+     def extensions(self) -> Mapping[str, types.ModuleType]:
+diff --git a/discord/ext/commands/cog.py b/discord/ext/commands/cog.py
+index 7f553c42..cd13d3ed 100644
+--- a/discord/ext/commands/cog.py
++++ b/discord/ext/commands/cog.py
+@@ -24,6 +24,7 @@ DEALINGS IN THE SOFTWARE.
+ 
+ from __future__ import annotations
+ 
++import asyncio
+ import inspect
+ import discord
+ import logging
+@@ -37,7 +38,6 @@ from typing import (
+     Coroutine,
+     Dict,
+     Generator,
+-    Iterable,
+     List,
+     Optional,
+     TYPE_CHECKING,
+@@ -704,82 +704,78 @@ class Cog(metaclass=CogMeta):
+ 
+     async def _inject(self, bot: BotBase, override: bool, guild: Optional[Snowflake], guilds: Sequence[Snowflake]) -> Self:
+         cls = self.__class__
++        loaded = False
+ 
+-        # we'll call this first so that errors can propagate without
+-        # having to worry about undoing anything
+-        await maybe_coroutine(self.cog_load)
++        try:
++            if self.__cog_app_commands_group__:
++                bot.tree.add_command(self.__cog_app_commands_group__, override=override, guild=guild, guilds=guilds)
+ 
+-        # realistically, the only thing that can cause loading errors
+-        # is essentially just the command loading, which raises if there are
+-        # duplicates. When this condition is met, we want to undo all what
+-        # we've added so far for some form of atomic loading.
+-        for index, command in enumerate(self.__cog_commands__):
+-            command.cog = self
+-            if command.parent is None:
+-                try:
++            await maybe_coroutine(self.cog_load)
++            loaded = True
++
++            for command in self.__cog_commands__:
++                command.cog = self
++                if command.parent is None:
+                     bot.add_command(command)
+-                except Exception as e:
+-                    # undo our additions
+-                    for to_undo in self.__cog_commands__[:index]:
+-                        if to_undo.parent is None:
+-                            bot.remove_command(to_undo.name)
+-                    try:
+-                        await maybe_coroutine(self.cog_unload)
+-                    finally:
+-                        raise e
+ 
+-        # check if we're overriding the default
+-        if cls.bot_check is not Cog.bot_check:
+-            bot.add_check(self.bot_check)
++            # check if we're overriding the default
++            if cls.bot_check is not Cog.bot_check:
++                bot.add_check(self.bot_check)
+ 
+-        if cls.bot_check_once is not Cog.bot_check_once:
+-            bot.add_check(self.bot_check_once, call_once=True)
++            if cls.bot_check_once is not Cog.bot_check_once:
++                bot.add_check(self.bot_check_once, call_once=True)
+ 
+-        # while Bot.add_listener can raise if it's not a coroutine,
+-        # this precondition is already met by the listener decorator
+-        # already, thus this should never raise.
+-        # Outside of, memory errors and the like...
+-        for name, method_name in self.__cog_listeners__:
+-            bot.add_listener(getattr(self, method_name), name)
++            for name, method_name in self.__cog_listeners__:
++                bot.add_listener(getattr(self, method_name), name)
+ 
+-        # Only do this if these are "top level" commands
+-        if not self.__cog_app_commands_group__:
+-            for command in self.__cog_app_commands__:
+-                # This is already atomic
+-                bot.tree.add_command(command, override=override, guild=guild, guilds=guilds)
++            # Only do this if these are "top level" commands
++            if not self.__cog_app_commands_group__:
++                for command in self.__cog_app_commands__:
++                    # This is already atomic
++                    bot.tree.add_command(command, override=override, guild=guild, guilds=guilds)
++        except (Exception, asyncio.CancelledError):
++            # cog_load can fail or be cancelled, and adding a command raises if there are duplicates
++            self._remove_from_bot(bot, guild=guild, guilds=guilds)
++            if loaded:
++                await self._call_cog_unload()
++            raise
+ 
+         return self
+ 
+-    async def _eject(self, bot: BotBase, guild_ids: Optional[Iterable[int]]) -> None:
++    def _remove_from_bot(self, bot: BotBase, guild: Optional[Snowflake], guilds: Sequence[Snowflake]) -> None:
++        # Removes whatever _inject added, and nothing that belongs to someone else
+         cls = self.__class__
+ 
+-        try:
+-            for command in self.__cog_commands__:
+-                if command.parent is None:
+-                    bot.remove_command(command.name)
++        for command in self.__cog_commands__:
++            if command.parent is None and bot.all_commands.get(command.name) is command:
++                bot.remove_command(command.name)
+ 
+-            if not self.__cog_app_commands_group__:
+-                for command in self.__cog_app_commands__:
+-                    guild_ids = guild_ids or command._guild_ids
+-                    if guild_ids is None:
+-                        bot.tree.remove_command(command.name)
+-                    else:
+-                        for guild_id in guild_ids:
+-                            bot.tree.remove_command(command.name, guild=discord.Object(id=guild_id))
++        if self.__cog_app_commands_group__:
++            bot.tree._remove_exact(self.__cog_app_commands_group__, guild=guild, guilds=guilds)
++        else:
++            for command in self.__cog_app_commands__:
++                bot.tree._remove_exact(command, guild=guild, guilds=guilds)
+ 
+-            for name, method_name in self.__cog_listeners__:
+-                bot.remove_listener(getattr(self, method_name), name)
++        for name, method_name in self.__cog_listeners__:
++            bot.remove_listener(getattr(self, method_name), name)
+ 
+-            if cls.bot_check is not Cog.bot_check:
+-                bot.remove_check(self.bot_check)
++        if cls.bot_check is not Cog.bot_check:
++            bot.remove_check(self.bot_check)
+ 
+-            if cls.bot_check_once is not Cog.bot_check_once:
+-                bot.remove_check(self.bot_check_once, call_once=True)
++        if cls.bot_check_once is not Cog.bot_check_once:
++            bot.remove_check(self.bot_check_once, call_once=True)
++
++    async def _call_cog_unload(self) -> None:
++        try:
++            await maybe_coroutine(self.cog_unload)
++        except Exception:
++            _log.exception('Ignoring exception in cog unload for Cog %r (%r)', self.__class__, self.qualified_name)
++
++    async def _eject(self, bot: BotBase, guild: Optional[Snowflake], guilds: Sequence[Snowflake]) -> None:
++        try:
++            self._remove_from_bot(bot, guild=guild, guilds=guilds)
+         finally:
+-            try:
+-                await maybe_coroutine(self.cog_unload)
+-            except Exception:
+-                _log.exception('Ignoring exception in cog unload for Cog %r (%r)', cls, self.qualified_name)
++            await self._call_cog_unload()
+ 
+ 
+ class GroupCog(Cog):
