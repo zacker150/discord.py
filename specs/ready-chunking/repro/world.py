@@ -43,7 +43,9 @@ def run(coro):
     time.time = lambda: 1e9 + selector.now  # GatewayRatelimiter uses the wall clock.
     try:
         asyncio.set_event_loop(loop)
-        loop.set_exception_handler(lambda _, context: unhandled.append(f'{context["message"]}: {context.get("exception")!r}'))
+        loop.set_exception_handler(
+            lambda _, context: unhandled.append(f'{context["message"]}: {context.get("exception")!r}')
+        )
         try:
             loop.run_until_complete(asyncio.wait_for(coro, 100_000))
         finally:
@@ -90,7 +92,14 @@ def user(id):
 
 
 def member(id):
-    return {'user': user(id), 'roles': [], 'joined_at': '2020-01-01T00:00:00+00:00', 'deaf': False, 'mute': False, 'flags': 0}
+    return {
+        'user': user(id),
+        'roles': [],
+        'joined_at': '2020-01-01T00:00:00+00:00',
+        'deaf': False,
+        'mute': False,
+        'flags': 0,
+    }
 
 
 class World:
