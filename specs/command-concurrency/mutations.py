@@ -16,18 +16,19 @@ KEEP_SLOT = ('IF HandOff THEN SemRelease(L, s)', 'IF HandOff THEN L')
 # name: (module, config to start from, [(old, new) in the config], [(old, new) in the module], property)
 MUTATIONS = {
     'a cancelled woken waiter does not wake the next one': (
-        C, 'Overtaking.cfg', [('PROPERTIES NoOvertaking', 'INVARIANTS NoLostWakeup')],
+        C, 'CommandConcurrency.cfg', [('"WaiterStarves", ', ''), ('WokenWaiterRuns ', '')],
         [('THEN WakeUp(L, s) ELSE L', 'THEN L ELSE L')], 'NoLostWakeup'),
     'a cancelled woken waiter keeps its slot': (C, 'CommandConcurrency.cfg', [], [KEEP_SLOT], 'SlotsAccounted'),
     'the same, checking only liveness': (
-        C, 'CommandConcurrency.cfg', [('INVARIANTS', '\\* INVARIANTS'), ('NoOvertaking ', ''), ('k1, k2', 'k1')],
+        C, 'CommandConcurrency.cfg', [('INVARIANTS', '\\* INVARIANTS'), ('WokenWaiterRuns ', ''), ('k1, k2', 'k1')],
         [KEEP_SLOT], 'EveryInvocationEnds'),
-    'an expired cooldown window gives no new tokens': (
-        D, 'CommandCooldown.cfg', [], [('+ Per THEN rate ELSE Max', '+ Per THEN 0 ELSE Max')], 'RefusedForAReason'),
     'rate 2 without the LastGoesBack fix': (
-        D, 'CooldownFiveMessages.cfg', [('"LastGoesBack", ', '')], [], 'CooldownRespected'),
-    'rate 2 without the FactoryRace fix': (
-        D, 'CooldownFourMessages.cfg', [(', "FactoryRace"', '')], [], 'CooldownRespected'),
+        D, 'CooldownRateTwo.cfg', [('"LastGoesBack", ', '')], [], 'CooldownRespected'),
+    'after the factory, any entry is kept (plain setdefault)': (
+        D, 'CooldownDynamic.cfg', [],
+        [('/\\ Usable(m) THEN', '/\\ bucket[Slot(use[m])] # None THEN')], 'CooldownRespected'),
+    'an expired window gives no new tokens': (
+        D, 'CommandCooldown.cfg', [], [('+ old.per THEN rate ELSE Max', '+ old.per THEN 0 ELSE Max')], 'RefusedForAReason'),
 }  # fmt: skip
 
 

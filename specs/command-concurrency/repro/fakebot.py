@@ -140,12 +140,15 @@ async def make_bot(roles=None) -> FakeBot:
     return bot
 
 
-def finish(script, *, seconds: float = 20) -> None:
-    """Run a script.  Exit code 0 means that the bug was reproduced."""
+def finish(script, *, bug: bool = True, seconds: float = 20) -> None:
+    """Run a script.  Exit code 0 means that the bug was reproduced, or with bug=False that all is well."""
 
     async def main() -> bool:
         return await asyncio.wait_for(script(), seconds)
 
-    reproduced = asyncio.run(main())
-    print('REPRODUCED' if reproduced else 'NOT REPRODUCED')
-    sys.exit(0 if reproduced else 1)
+    result = asyncio.run(main())
+    if bug:
+        print('REPRODUCED' if result else 'NOT REPRODUCED')
+    else:
+        print('OK' if result else 'BROKEN')
+    sys.exit(0 if result else 1)

@@ -9,14 +9,6 @@ B = commands.BucketType
 
 
 class Tools(commands.Cog):
-    @commands.command()
-    @commands.max_concurrency(1, B.guild)
-    async def below(self, ctx): ...
-
-    @commands.max_concurrency(1, B.guild)
-    @commands.command()
-    async def above(self, ctx): ...
-
     @commands.hybrid_group(fallback='main')
     @commands.max_concurrency(1, B.guild)
     async def tools(self, ctx): ...
@@ -33,14 +25,11 @@ class Tools(commands.Cog):
 async def script() -> bool:
     ok = []
     a, b = Tools(), Tools()
-    ok.append(a.below._max_concurrency is b.below._max_concurrency)
-    ok.append(a.above._max_concurrency is not b.above._max_concurrency)
-    print('two instances of a cog share a limit set below @command:', ok[0], '| above @command:', not ok[1])
     for cog in (a, b):
         group = cog.tools.app_command
         for name, text in (('main', cog.tools), ('sub', cog.sub), ('subabove', cog.subabove)):
             ok.append(group.get_command(name).wrapped is text)
-    print('text and slash use the same command object, so the same limit:', all(ok[2:]))
+    print('text and slash use the same command object, so the same limit:', all(ok))
 
     bot = await make_bot()
 
@@ -79,4 +68,4 @@ async def script() -> bool:
     return all(ok)
 
 
-finish(script)
+finish(script, bug=False)

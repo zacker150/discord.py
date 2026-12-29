@@ -1,6 +1,7 @@
 -------------------------- MODULE CommandCooldown --------------------------
 (***************************************************************************)
-(* Cooldown buckets: "at most Rate tooMany, then wait Per seconds".           *)
+(* Cooldown buckets: "at most rate uses, then wait until per seconds after *)
+(* the first of them".                                                     *)
 (*                                                                         *)
 (* Python modeled:                                                         *)
 (*   discord/app_commands/checks.py     Cooldown,                          *)
@@ -8,157 +9,208 @@
 (*   discord/ext/commands/cooldowns.py  CooldownMapping,                   *)
 (*                                      DynamicCooldownMapping             *)
 (*   discord/ext/commands/core.py       Command._prepare_cooldowns,        *)
-(*                                      is_on_cooldown, reset_cooldown     *)
+(*                                      is_on_cooldown,                    *)
+(*                                      get_cooldown_retry_after,          *)
+(*                                      reset_cooldown                     *)
 (*                                                                         *)
 (* A cooldown is measured with the time a message was SENT (its stamp),    *)
 (* but messages are handled later, and not always in the order they were   *)
-(* sent.                                                                   *)
+(* sent.  Stamps come from Discord's clock.                                *)
 (***************************************************************************)
 EXTENDS Integers, FiniteSets
 
 CONSTANTS
     N,           \* number of messages (or interactions), sent in the order 1..N
+    Instances,   \* instances of the cog that has the command
     Keys,
     Rates,       \* values of `rate` to check
-    Per,         \* `per`
+    Pers,        \* values of `per` that the cooldown factory can return for a
+                 \* message; 0 = None, no cooldown.  One value = a fixed cooldown
+    Skews,       \* how far the local clock is ahead of Discord's
     LastTime,    \* the clock stops here
     Apis,        \* "ext" = ext.commands, "app" = app_commands
     Fixed
 
-BugNames == {"LastGoesBack", "FactoryRace"}
+BugNames == {"LastGoesBack", "FactoryRace", "StaleBucket", "ExpiryBoundary",
+             "QueryClock", "SharedLimiter"}
 ASSUME Fixed \subseteq BugNames
 
 Msgs == 1..N
 Start == 100     \* any time far from 0.0, the initial _last and _window
 
 VARIABLES
-    api, rate,   \* never change
-    now,         \* wall clock
-    pc,          \* "unsent", "sent", "key", "factory", then "accepted", "refused",
-                 \* "aborted", or "forgiven" (accepted, then reset_cooldown)
-    stamp, key,
-    bucket,      \* the cache: key -> [win, tok, last] or None
+    api, rate, skew, \* never change
+    now,         \* Discord's clock
+    pc,          \* "unsent", "sent", "key", "factory", "done"
+    stamp, use,  \* of messages that are not decided: time sent, <<instance, key>>
+    per,         \* what the factory returns for the message
+    bucket,      \* the cache: <<instance, key>> -> [win, tok, last, per] or None
+    open,        \* history: the running window [start, per, n] of each use
     tooMany,     \* history: a use was accepted that should have been refused
     wrong        \* history: a refusal without a reason happened
 
-vars == <<api, rate, now, pc, stamp, key, bucket, tooMany, wrong>>
+vars == <<api, rate, skew, now, pc, stamp, use, per, bucket, open, tooMany, wrong>>
 
-None == [win |-> -1, tok |-> -1, last |-> -1]
-AnyKey == CHOOSE k \in Keys : TRUE
-Fresh == [win |-> 0, tok |-> rate, last |-> 0]
+Uses == Instances \X Keys
+AnyUse == CHOOSE u \in Uses : TRUE
+(* As written all instances share the cache.  Fixed: each has its own. *)
+Slot(u) == IF "SharedLimiter" \in Fixed THEN u ELSE <<AnyUse[1], u[2]>>
+
+None == [win |-> -1, tok |-> -1, last |-> -1, per |-> -1]
+Closed == [start |-> -1, per |-> -1, n |-> 0]
+Fresh(p) == [win |-> 0, tok |-> rate, last |-> 0, per |-> p]
 Max(a, b) == IF a > b THEN a ELSE b
 
 Init ==
-    /\ api \in Apis /\ rate \in Rates
+    /\ api \in Apis /\ rate \in Rates /\ skew \in Skews
     /\ now = Start
     /\ pc = [m \in Msgs |-> "unsent"]
     /\ stamp = [m \in Msgs |-> 0]
-    /\ key = [m \in Msgs |-> AnyKey]
-    /\ bucket = [k \in Keys |-> None]
+    /\ use = [m \in Msgs |-> AnyUse]
+    /\ per = [m \in Msgs |-> 0]
+    /\ bucket = [u \in Uses |-> None]
+    /\ open = [u \in Uses |-> Closed]
     /\ tooMany = FALSE
     /\ wrong = FALSE
 
-Tick == now < LastTime /\ now' = now + 1
-        /\ UNCHANGED <<api, rate, pc, stamp, key, bucket, tooMany, wrong>>
+Config == UNCHANGED <<api, rate, skew>>
+
+Tick == /\ now < LastTime /\ now' = now + 1 /\ Config
+        /\ UNCHANGED <<pc, stamp, use, per, bucket, open, tooMany, wrong>>
 
 Send(m) ==
     /\ pc[m] = "unsent" /\ \A l \in 1..(m-1) : pc[l] # "unsent"
     /\ pc' = [pc EXCEPT ![m] = "sent"]
     /\ stamp' = [stamp EXCEPT ![m] = now]
-    /\ \E k \in Keys : key' = [key EXCEPT ![m] = k]
-    /\ UNCHANGED <<api, rate, now, bucket, tooMany, wrong>>
+    /\ \E u \in Uses, p \in Pers : /\ use' = [use EXCEPT ![m] = u]
+                                   /\ per' = [per EXCEPT ![m] = p]
+    /\ Config /\ UNCHANGED <<now, bucket, open, tooMany, wrong>>
+
+(* The message is decided.  It forgets its data, so equal states look equal. *)
+Done(m) ==
+    /\ pc' = [pc EXCEPT ![m] = "done"]
+    /\ stamp' = [stamp EXCEPT ![m] = 0]
+    /\ use' = [use EXCEPT ![m] = AnyUse]
+    /\ per' = [per EXCEPT ![m] = 0]
+    /\ Config /\ UNCHANGED now
+
+(* The bucket was used at most `per` before c.  Older ones are expired. *)
+Live(b, c) == b # None /\ c <= b.last + b.per
 
 (* CooldownMapping._verify_cache_integrity; dead_keys in get_bucket. *)
-Purge(b, current) ==
-    [k \in Keys |-> IF b[k] # None /\ current > b[k].last + Per THEN None ELSE b[k]]
+Purge(b, c) == [u \in Uses |-> IF Live(b[u], c) THEN b[u] ELSE None]
 
-(* Accepted uses of key k that still count (not reset). *)
-Uses(k) == {m \in Msgs : pc[m] = "accepted" /\ key[m] = k}
-
-(* A decided message that does not count any more forgets its data, so     *)
-(* equal states look equal.                                                *)
-Forget(who) ==
-    /\ stamp' = [m \in Msgs |-> IF m \in who THEN 0 ELSE stamp[m]]
-    /\ key' = [m \in Msgs |-> IF m \in who THEN AnyKey ELSE key[m]]
-
-(* Cooldown.update_rate_limit on b[key[m]]; then the message is decided.   *)
-(* tooMany: when a use is accepted, count the earlier accepted uses with   *)
-(* its key that were sent at most Per before now.  For rate 1 there may be *)
-(* none.  In general there may be 2*rate - 2: the window is fixed, not     *)
-(* sliding, so the end of one window and the start of the next can meet.   *)
-(* wrong: refused, but no use with its key was accepted that was sent less *)
-(* than Per before the refused message (or after it).                      *)
-Use(m, b) ==
-    LET k == key[m]
+(* Cooldown.update_rate_limit on the bucket of m in b.  `length` is the    *)
+(* cooldown that should apply: that of the live bucket, or else what the   *)
+(* factory says.  (0: none.  Only a stale bucket is ever used then.)       *)
+(*                                                                         *)
+(* tooMany: count the accepted uses of each window.  A new window that     *)
+(* begins while the previous one still runs by the clock does not reset    *)
+(* the count.  wrong: refused, though the running window (if any) ended    *)
+(* before the message was sent.                                            *)
+Use(m, b, length) ==
+    LET u == use[m]
         c == stamp[m]
-        old == b[k]
-        tokens == IF c > old.win + Per THEN rate ELSE Max(old.tok, 0)
+        old == b[Slot(u)]
+        tokens == IF c > old.win + old.per THEN rate ELSE Max(old.tok, 0)
         new == [win |-> IF tokens = rate THEN c ELSE old.win,
                 tok |-> tokens - 1,
-                last |-> IF "LastGoesBack" \in Fixed THEN Max(old.last, c) ELSE c]
-        ok == new.tok >= 0
-    IN  /\ bucket' = [b EXCEPT ![k] = new]
-        /\ pc' = [pc EXCEPT ![m] = IF ok THEN "accepted" ELSE "refused"]
-        /\ tooMany' = (tooMany \/ (ok /\ Cardinality({v \in Uses(k) : now <= stamp[v] + Per}) > 2 * rate - 2))
-        /\ wrong' = (wrong \/ (~ok /\ ~ \E v \in Uses(k) : c <= stamp[v] + Per))
-        /\ Forget(IF ok THEN {} ELSE {m})
-        /\ UNCHANGED <<api, rate, now>>
+                last |-> IF "LastGoesBack" \in Fixed THEN Max(old.last, c) ELSE c,
+                per |-> old.per]
+        retryAfter == old.per - (c - new.win)
+        \* _prepare_cooldowns has `if retry_after:`, and 0.0 is false.
+        \* Fixed (ExpiryBoundary): `is not None`, like app_commands.
+        ok == \/ new.tok >= 0
+              \/ api = "ext" /\ "ExpiryBoundary" \notin Fixed /\ retryAfter = 0
+        w == open[u]
+        running == w # Closed /\ now <= w.start + w.per
+        opens == tokens = rate
+        n == IF opens /\ ~running THEN 1 ELSE w.n + 1
+    IN  /\ bucket' = [b EXCEPT ![Slot(u)] = new]
+        /\ open' = IF ~ok \/ length = 0 THEN open
+                   ELSE IF opens /\ ~running
+                   THEN [open EXCEPT ![u] = [start |-> c, per |-> length, n |-> 1]]
+                   ELSE [open EXCEPT ![u].n = n]
+        /\ tooMany' = (tooMany \/ (ok /\ length # 0 /\ n > rate /\ (running \/ new.tok < 0)))
+        /\ wrong' = (wrong \/ (~ok /\ (length = 0 \/ w = Closed \/ c > w.start + w.per)))
+        /\ Done(m)
 
-(* ext.commands: Command._prepare_cooldowns has no await.  Checks, waiting *)
-(* for max_concurrency and converters run before it and take any time.     *)
+(* The factory returned None: accepted, no bucket is used. *)
+Exempt(m, b) ==
+    /\ bucket' = b
+    /\ Done(m)
+    /\ UNCHANGED <<open, tooMany, wrong>>
+
+(* ext.commands: Command._prepare_cooldowns has no await, and neither has  *)
+(* the factory.  Checks, waiting for max_concurrency and converters run    *)
+(* before it and take any time.                                            *)
 ExtUse(m) ==
     /\ api = "ext" /\ pc[m] = "sent"
     /\ LET b == Purge(bucket, stamp[m])
-       IN  Use(m, IF b[key[m]] = None THEN [b EXCEPT ![key[m]] = Fresh] ELSE b)
+           s == Slot(use[m])
+       IN  IF b[s] # None THEN Use(m, b, b[s].per)
+           ELSE IF per[m] = 0 THEN Exempt(m, b)
+           ELSE Use(m, [b EXCEPT ![s] = Fresh(per[m])], per[m])
 
 (* app_commands: purge, then `await maybe_coroutine(key, ...)`. *)
 AppStart(m) ==
     /\ api = "app" /\ pc[m] = "sent"
     /\ bucket' = Purge(bucket, stamp[m])
     /\ pc' = [pc EXCEPT ![m] = "key"]
-    /\ UNCHANGED <<api, rate, now, stamp, key, tooMany, wrong>>
+    /\ Config /\ UNCHANGED <<now, stamp, use, per, open, tooMany, wrong>>
+
+(* May the entry in the cache be used after an await?  As written: if      *)
+(* there is one.  Fixed (StaleBucket): if it is not expired.               *)
+Usable(m) ==
+    IF "StaleBucket" \in Fixed THEN Live(bucket[Slot(use[m])], stamp[m])
+    ELSE bucket[Slot(use[m])] # None
+
+UseCached(m) ==
+    LET b == bucket[Slot(use[m])]
+    IN  Use(m, bucket, IF Live(b, stamp[m]) THEN b.per ELSE per[m])
 
 (* The key is known.  With an entry: use it.  Without: await the factory. *)
 AppKeyKnown(m) ==
     /\ pc[m] = "key"
-    /\ IF bucket[key[m]] # None THEN Use(m, bucket)
+    /\ IF Usable(m) THEN UseCached(m)
        ELSE /\ pc' = [pc EXCEPT ![m] = "factory"]
-            /\ UNCHANGED <<api, rate, now, stamp, key, bucket, tooMany, wrong>>
+            /\ Config /\ UNCHANGED <<now, stamp, use, per, bucket, open, tooMany, wrong>>
 
-(* The factory returned a new Cooldown.  As written it replaces an entry   *)
-(* that another interaction made meanwhile.  Fixed (FactoryRace):          *)
-(* mapping.setdefault keeps that entry.                                    *)
+(* The factory returned a new Cooldown or None.  As written a new one      *)
+(* replaces an entry that another interaction made meanwhile.  Fixed       *)
+(* (FactoryRace): that entry is used instead, if it is usable.             *)
 AppFactoryDone(m) ==
     /\ pc[m] = "factory"
-    /\ Use(m, IF "FactoryRace" \in Fixed /\ bucket[key[m]] # None THEN bucket
-              ELSE [bucket EXCEPT ![key[m]] = Fresh])
+    /\ IF per[m] = 0 THEN Exempt(m, bucket)
+       ELSE IF "FactoryRace" \in Fixed /\ Usable(m) THEN UseCached(m)
+       ELSE Use(m, [bucket EXCEPT ![Slot(use[m])] = Fresh(per[m])], per[m])
 
-(* is_on_cooldown / get_cooldown_retry_after: get_bucket(ctx) purges with  *)
-(* the wall clock and may add an unused bucket.                            *)
-Query(k) ==
+(* is_on_cooldown and get_cooldown_retry_after for some message: get_bucket *)
+(* cleans up.  As written it uses the local clock.  Fixed (QueryClock): it *)
+(* uses the time of the message, which is now or earlier.  get_bucket may  *)
+(* also add an unused bucket.  Its _last is 0.0, so the next cleanup drops *)
+(* it before anyone uses it.  So the model leaves it out.                  *)
+QueryTimes == IF "QueryClock" \in Fixed THEN Start..now ELSE {now + skew}
+Query ==
     /\ api = "ext"
-    /\ LET b == Purge(bucket, now)
-       IN  bucket' = IF b[k] = None THEN [b EXCEPT ![k] = Fresh] ELSE b
-    /\ UNCHANGED <<api, rate, now, pc, stamp, key, tooMany, wrong>>
+    /\ \E c \in QueryTimes : bucket' = Purge(bucket, c)
+    /\ Config /\ UNCHANGED <<now, pc, stamp, use, per, open, tooMany, wrong>>
 
-(* reset_cooldown: get_bucket(ctx), then Cooldown.reset.  Earlier uses no  *)
-(* longer count.                                                           *)
-Reset(k) ==
+(* reset_cooldown: the same cleanup, then Cooldown.reset, which sets _last *)
+(* to 0.0: that bucket too is dropped before anyone uses it.  Earlier uses *)
+(* no longer count.                                                        *)
+Reset(u) ==
     /\ api = "ext"
-    /\ LET b == Purge(bucket, now)
-           old == IF b[k] = None THEN Fresh ELSE b[k]
-       IN  bucket' = [b EXCEPT ![k] = [old EXCEPT !.tok = rate, !.last = 0]]
-    /\ pc' = [m \in Msgs |-> IF m \in Uses(k) THEN "forgiven" ELSE pc[m]]
-    /\ Forget(Uses(k))
-    /\ UNCHANGED <<api, rate, now, tooMany, wrong>>
+    /\ \E c \in QueryTimes : bucket' = [Purge(bucket, c) EXCEPT ![Slot(u)] = None]
+    /\ open' = [v \in Uses |-> IF Slot(v) = Slot(u) THEN Closed ELSE open[v]]
+    /\ Config /\ UNCHANGED <<now, pc, stamp, use, per, tooMany, wrong>>
 
 (* A check, converter or cooldown coroutine raises, or the task is         *)
 (* cancelled: the message is never decided and uses no token.              *)
 Abort(m) ==
     /\ pc[m] \in {"sent", "key", "factory"}
-    /\ pc' = [pc EXCEPT ![m] = "aborted"]
-    /\ Forget({m})
-    /\ UNCHANGED <<api, rate, now, bucket, tooMany, wrong>>
+    /\ Done(m)
+    /\ UNCHANGED <<bucket, open, tooMany, wrong>>
 
 Handle(m) == ExtUse(m) \/ AppStart(m) \/ AppKeyKnown(m) \/ AppFactoryDone(m)
 
@@ -166,24 +218,24 @@ Next ==
     \/ Tick
     \/ \E m \in Msgs : Send(m) \/ ExtUse(m) \/ AppStart(m) \/ AppKeyKnown(m)
                        \/ AppFactoryDone(m) \/ Abort(m)
-    \/ \E k \in Keys : Query(k) \/ Reset(k)
+    \/ Query
+    \/ \E u \in Uses : Reset(u)
 
 Spec == Init /\ [][Next]_vars /\ \A m \in Msgs : WF_vars(Handle(m))
 
 ---------------------------------------------------------------------------
 TypeOK ==
     /\ now \in Start..LastTime
-    /\ \A m \in Msgs : pc[m] \in {"unsent", "sent", "key", "factory",
-                                  "accepted", "forgiven", "refused", "aborted"}
-    /\ \A k \in Keys : bucket[k] = None \/ bucket[k].tok \in -1..rate
+    /\ \A m \in Msgs : pc[m] \in {"unsent", "sent", "key", "factory", "done"}
+    /\ \A u \in Uses : bucket[u] = None \/ bucket[u].tok \in -1..rate
 
-(* No use is accepted beyond the limit; see tooMany in Use. *)
+(* While a window runs, at most `rate` uses are accepted; see Use. *)
 CooldownRespected == ~tooMany
 
-(* Nobody is refused without a reason; see wrong in Use. *)
+(* Nobody is refused without a running cooldown of the same command and    *)
+(* key; see Use.                                                           *)
 RefusedForAReason == ~wrong
 
 (* Every message is decided in the end. *)
-EveryMessageDecided ==
-    \A m \in Msgs : (pc[m] = "sent") ~> (pc[m] \notin {"sent", "key", "factory"})
+EveryMessageDecided == \A m \in Msgs : (pc[m] = "sent") ~> (pc[m] = "done")
 ============================================================================

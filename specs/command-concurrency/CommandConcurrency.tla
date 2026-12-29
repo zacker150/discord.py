@@ -20,6 +20,8 @@ EXTENDS Integers, Sequences, FiniteSets
 
 CONSTANTS
     Tasks,       \* asyncio tasks.  Each one invokes the command again and again
+    Instances,   \* instances of the cog that has the command, for example
+                 \* one in each of two bots.  Each has its own Command object
     Keys,        \* bucket keys: guild ids, role ids, category ids, ...
     Limits,      \* values of `number` to check
     Waits,       \* values of `wait` to check
@@ -27,29 +29,36 @@ CONSTANTS
     KeyChanges,  \* TRUE: the key may be different (or raise) at release
     Fixed
 
-BugNames == {"DeletedWhileWoken", "Overtaking", "CancelledWaiterLeaks",
-             "KeyRecomputed", "ExtraRelease"}
+BugNames == {"DeletedWhileWoken", "WaiterStarves", "CancelledWaiterLeaks",
+             "KeyRecomputed", "ExtraRelease", "SharedLimiter"}
 ASSUME Fixed \subseteq BugNames
 ASSUME Limits \subseteq (Nat \ {0})
 
 VARIABLES
     limit, wait, \* MaxConcurrency.number and .wait; never change
     pc,          \* where each task is, see TypeOK
-    key,         \* the key when the invocation started
+    key,         \* <<instance, key>> when the invocation started
     sem,         \* semaphore the task uses or waits for; 0 = none
-    mapping,     \* MaxConcurrency._mapping: key -> semaphore, 0 = no entry
+    mapping,     \* MaxConcurrency._mapping, for all instances together:
+                 \* <<instance, key>> -> semaphore, 0 = no entry
     value,       \* _Semaphore.value
     waiters      \* _Semaphore._waiters: task = its pending future,
                  \* 0 = one or more cancelled futures not yet popped
 
 vars == <<limit, wait, pc, key, sem, mapping, value, waiters>>
 
-(* One semaphore per key in the mapping and one per task is always enough. *)
-Sems == 1 .. (Cardinality(Tasks) + Cardinality(Keys))
-Gone == "gone"      \* computing the key raises (Thread.category does)
-AnyKey == CHOOSE k \in Keys : TRUE
+Uses == Instances \X Keys
+AnyUse == CHOOSE u \in Uses : TRUE
+(* Where the limiter keeps the semaphore for a use.  As written, with      *)
+(* max_concurrency below @command, all instances share one MaxConcurrency. *)
+(* Fixed (SharedLimiter): copying a command copies its limiter.            *)
+Slot(u) == IF "SharedLimiter" \in Fixed THEN u ELSE <<AnyUse[1], u[2]>>
 
-HandOff == "Overtaking" \in Fixed   \* release gives the slot to the waiter
+(* One semaphore per entry in the mapping and one per task is enough. *)
+Sems == 1 .. (Cardinality(Tasks) + Cardinality(Uses))
+Gone == <<"gone", "gone">>    \* computing the key raises (Thread.category does)
+
+HandOff == "WaiterStarves" \in Fixed   \* release gives the slot to the waiter
 
 InAcquire(t) == pc[t] \in {"waiting", "woken", "cancelled"}
 Running(t) == pc[t] \in {"prep", "body", "errHold"}
@@ -68,18 +77,18 @@ TypeOK ==
          "errHold",   \* slash: error handler runs, the slot is still held
          "errFree",   \* slash: error handler runs, no slot is held
          "after"}]    \* after_invoke hooks, the slot is already released
-    /\ key \in [Tasks -> Keys]
+    /\ key \in [Tasks -> Uses]
     /\ sem \in [Tasks -> Sems \cup {0}]
-    /\ mapping \in [Keys -> Sems \cup {0}]
+    /\ mapping \in [Uses -> Sems \cup {0}]
     /\ \A s \in Sems : value[s] \in Nat
     /\ \A s \in Sems : waiters[s] \in Seq(Tasks \cup {0})
 
 Init ==
     /\ limit \in Limits /\ wait \in Waits
     /\ pc = [t \in Tasks |-> "idle"]
-    /\ key = [t \in Tasks |-> AnyKey]
+    /\ key = [t \in Tasks |-> AnyUse]
     /\ sem = [t \in Tasks |-> 0]
-    /\ mapping = [k \in Keys |-> 0]
+    /\ mapping = [u \in Uses |-> 0]
     /\ value = [s \in Sems |-> limit]
     /\ waiters = [s \in Sems |-> <<>>]
 
@@ -91,13 +100,13 @@ Now == [pc |-> pc, sem |-> sem, map |-> mapping, val |-> value, wtr |-> waiters]
 (* Install M.  Semaphores nobody refers to are reset (garbage collected),  *)
 (* and an idle task forgets its key, so equal states look equal.          *)
 Commit(M) ==
-    LET Used(s) == (\E k \in Keys : M.map[k] = s) \/ (\E t \in Tasks : M.sem[t] = s)
+    LET Used(s) == (\E u \in Uses : M.map[u] = s) \/ (\E t \in Tasks : M.sem[t] = s)
     IN  /\ pc' = M.pc
         /\ sem' = M.sem
         /\ mapping' = M.map
         /\ value' = [s \in Sems |-> IF Used(s) THEN M.val[s] ELSE limit]
         /\ waiters' = [s \in Sems |-> IF Used(s) THEN M.wtr[s] ELSE <<>>]
-        /\ key' = [t \in Tasks |-> IF M.pc[t] = "idle" THEN AnyKey ELSE key[t]]
+        /\ key' = [t \in Tasks |-> IF M.pc[t] = "idle" THEN AnyUse ELSE key[t]]
         /\ UNCHANGED <<limit, wait>>
 
 Leave(M, t, where) == [M EXCEPT !.pc[t] = where, !.sem[t] = 0]
@@ -118,7 +127,7 @@ WakeUp(M, s) ==
         ELSE [M EXCEPT !.wtr[s] = SubSeq(q, i + 1, Len(q)), !.pc[q[i]] = "woken"]
 
 (* _Semaphore.release.  As written: value += 1, then wake_up().            *)
-(* Fixed (Overtaking): a pending waiter gets the slot; value stays.        *)
+(* Fixed (WaiterStarves): a pending waiter gets the slot; value stays.        *)
 SemRelease(M, s) ==
     IF HandOff
     THEN LET W == WakeUp(M, s)
@@ -135,22 +144,24 @@ Unused(M, s) ==
             THEN ~ \E t \in Tasks : M.sem[t] = s /\ M.pc[t] \in {"waiting", "woken", "cancelled"}
             ELSE M.wtr[s] = <<>>
 
-(* MaxConcurrency.release(message) when get_key gives k. *)
+(* MaxConcurrency.release when the key is k. *)
 McRelease(M, k) ==
-    IF k = Gone \/ (k # Gone /\ M.map[k] = 0) THEN M    \* raises, or "...? peculiar"
-    ELSE LET s == M.map[k]
+    IF k = Gone \/ (k # Gone /\ M.map[Slot(k)] = 0) THEN M    \* raises, or "...? peculiar"
+    ELSE LET s == M.map[Slot(k)]
              R == SemRelease(M, s)
-         IN  IF Unused(R, s) THEN [R EXCEPT !.map[k] = 0] ELSE R
+         IN  IF Unused(R, s) THEN [R EXCEPT !.map[Slot(k)] = 0] ELSE R
 
-(* The keys a release may compute.  Fixed: the key is remembered. *)
+(* The keys a release may compute.  Fixed: prepare remembers the limiter   *)
+(* and the key, and both releases use them.                                *)
 ReleaseKeys(t) ==
-    IF KeyChanges /\ "KeyRecomputed" \notin Fixed THEN Keys \cup {Gone} ELSE {key[t]}
+    IF KeyChanges /\ "KeyRecomputed" \notin Fixed 
+    THEN ({key[t][1]} \X Keys) \cup {Gone} ELSE {key[t]}
 
 ---------------------------------------------------------------------------
 (* bot.invoke / tree._call: a message or an interaction arrives.  Not fair. *)
 Arrive(t) ==
     /\ pc[t] = "idle"
-    /\ \E k \in Keys : key' = [key EXCEPT ![t] = k]
+    /\ \E u \in Uses : key' = [key EXCEPT ![t] = u]
     /\ pc' = [pc EXCEPT ![t] = "checks"]
     /\ UNCHANGED <<limit, wait, sem, mapping, value, waiters>>
 
@@ -163,8 +174,8 @@ ChecksFail(t) ==
 (* suspension.                                                             *)
 TryAcquire(t) ==
     /\ pc[t] = "checks"
-    /\ LET k == key[t]
-           free == {s \in Sems : (\A j \in Keys : mapping[j] # s) /\ (\A u \in Tasks : sem[u] # s)}
+    /\ LET k == Slot(key[t])
+           free == {s \in Sems : (\A j \in Uses : mapping[j] # s) /\ (\A u \in Tasks : sem[u] # s)}
            s == IF mapping[k] # 0 THEN mapping[k]
                 ELSE CHOOSE x \in free : \A y \in free : x <= y
            M == [Now EXCEPT !.map[k] = s]
@@ -189,8 +200,8 @@ CancelWaiting(t) ==
 (* Fixed (CancelledWaiterLeaks): MaxConcurrency.acquire drops an entry     *)
 (* that nobody uses when waiting ends with an exception.                   *)
 Forget(M, t, s) ==
-    IF "CancelledWaiterLeaks" \in Fixed /\ M.map[key[t]] = s /\ Unused(M, s)
-    THEN [M EXCEPT !.map[key[t]] = 0] ELSE M
+    IF "CancelledWaiterLeaks" \in Fixed /\ M.map[Slot(key[t])] = s /\ Unused(M, s)
+    THEN [M EXCEPT !.map[Slot(key[t])] = 0] ELSE M
 
 (* _Semaphore.acquire's except block, future cancelled: only re-raises. *)
 CancelledRuns(t) ==
@@ -271,20 +282,21 @@ Spec == Init /\ [][Next]_vars /\ \A t \in Tasks : WF_vars(Progress(t))
 ---------------------------------------------------------------------------
 (* Safety *)
 
-(* Never more than `number` invocations with one key run at once. *)
+(* Never more than `number` invocations of a command with one key run at   *)
+(* once.                                                                   *)
 LimitRespected ==
-    \A k \in Keys : Cardinality({t \in Tasks : Running(t) /\ key[t] = k}) <= limit
+    \A k \in Uses : Cardinality({t \in Tasks : Running(t) /\ key[t] = k}) <= limit
 
 (* Each acquired slot is given back exactly once. *)
 SlotsAccounted ==
-    \A k \in Keys : mapping[k] # 0 =>
+    \A k \in Uses : mapping[k] # 0 =>
         value[mapping[k]]
           + Cardinality({t \in Tasks : sem[t] = mapping[k] /\ Holds(t)}) = limit
 
 (* With wait=False, "full" is true: a newcomer is refused only while       *)
-(* `number` invocations with its key are running.                          *)
+(* `number` invocations of the same command with its key are running.      *)
 RefusedOnlyWhenFull ==
-    \A k \in Keys : (~wait /\ mapping[k] # 0 /\ value[mapping[k]] = 0) =>
+    \A k \in Uses : (~wait /\ mapping[Slot(k)] # 0 /\ value[mapping[Slot(k)]] = 0) =>
         Cardinality({t \in Tasks : Running(t) /\ key[t] = k}) >= limit
 
 (* A free slot is never left lying while someone waits and nobody was woken. *)
@@ -294,10 +306,13 @@ NoLostWakeup ==
 
 (* The mapping keeps an entry only while some invocation uses it. *)
 NoIdleEntry ==
-    \A k \in Keys : mapping[k] # 0 => \E t \in Tasks : sem[t] = mapping[k]
+    \A k \in Uses : mapping[k] # 0 => \E t \in Tasks : sem[t] = mapping[k]
 
-(* A waiter whose turn has come never goes back to the end of the queue. *)
-NoOvertaking ==
+(* A waiter whose turn has come never goes back to the end of the queue.   *)
+(* The documentation does not promise any order.  This is only a property  *)
+(* of the fix for WaiterStarves; the bug is that a waiter can wait forever *)
+(* (EveryInvocationEnds).                                                  *)
+WokenWaiterRuns ==
     [][\A t \in Tasks : pc[t] = "woken" => pc'[t] # "waiting"]_vars
 
 (* Liveness: whoever invokes the command is done in the end.  Cancellation *)
