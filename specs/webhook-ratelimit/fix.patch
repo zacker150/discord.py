@@ -1,5 +1,5 @@
 diff --git a/discord/errors.py b/discord/errors.py
-index 11f5cfaa..09cdb630 100644
+index 11f5cfa..09cdb63 100644
 --- a/discord/errors.py
 +++ b/discord/errors.py
 @@ -135,7 +135,7 @@ class HTTPException(DiscordException):
@@ -12,7 +12,7 @@ index 11f5cfaa..09cdb630 100644
              self._errors: Optional[Dict[str, Any]] = errors
              if errors:
 diff --git a/discord/utils.py b/discord/utils.py
-index c4793b76..8d2ca0b4 100644
+index c4793b7..8d2ca0b 100644
 --- a/discord/utils.py
 +++ b/discord/utils.py
 @@ -67,6 +67,7 @@ from inspect import isawaitable as _isawaitable, signature as _signature
@@ -62,7 +62,7 @@ index c4793b76..8d2ca0b4 100644
  
  async def maybe_coroutine(f: MaybeAwaitableFunc[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
 diff --git a/discord/webhook/async_.py b/discord/webhook/async_.py
-index c30d286f..9e734c91 100644
+index c30d286..9e734c9 100644
 --- a/discord/webhook/async_.py
 +++ b/discord/webhook/async_.py
 @@ -103,14 +103,17 @@ MISSING: Any = utils.MISSING
@@ -180,14 +180,18 @@ index c30d286f..9e734c91 100644
                      raise
  
 diff --git a/discord/webhook/sync.py b/discord/webhook/sync.py
-index b76af833..20764e60 100644
+index b76af83..6fc1694 100644
 --- a/discord/webhook/sync.py
 +++ b/discord/webhook/sync.py
-@@ -88,14 +88,17 @@ MISSING: Any = utils.MISSING
+@@ -86,16 +86,19 @@ MISSING: Any = utils.MISSING
+ 
+ 
  class DeferredLock:
-     def __init__(self, lock: threading.Lock) -> None:
-         self.lock: threading.Lock = lock
+-    def __init__(self, lock: threading.Lock) -> None:
+-        self.lock: threading.Lock = lock
 -        self.delta: Optional[float] = None
++    def __init__(self, lock: threading.RLock) -> None:
++        self.lock: threading.RLock = lock
 +        self.until: float = 0.0
  
      def __enter__(self) -> Self:
@@ -203,7 +207,7 @@ index b76af833..20764e60 100644
  
      def __exit__(
          self,
-@@ -103,13 +106,15 @@ class DeferredLock:
+@@ -103,14 +106,16 @@ class DeferredLock:
          exc: Optional[BE],
          traceback: Optional[TracebackType],
      ) -> None:
@@ -218,10 +222,12 @@ index b76af833..20764e60 100644
  
  class WebhookAdapter:
      def __init__(self):
+-        self._locks: weakref.WeakValueDictionary[Any, threading.Lock] = weakref.WeakValueDictionary()
 +        self._logging = False
-         self._locks: weakref.WeakValueDictionary[Any, threading.Lock] = weakref.WeakValueDictionary()
++        self._locks: weakref.WeakValueDictionary[Any, threading.RLock] = weakref.WeakValueDictionary()
  
      def request(
+         self,
 @@ -132,7 +137,7 @@ class WebhookAdapter:
          try:
              lock = self._locks[bucket]
