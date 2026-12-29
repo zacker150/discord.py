@@ -1,0 +1,299 @@
+# HTTP rate limiting
+
+A TLA+ model of how discord.py keeps its REST requests within Discord's rate limits. TLA+ is a language for describing a
+system as states and steps. TLC is a program that tries every possible order of those steps and reports any order that
+breaks a rule.
+
+The code is the class `Ratelimit` and the method `HTTPClient.request`, both in `discord/http.py`. Every REST call of a bot
+goes through them. Webhooks have their own limiter, see `specs/webhook-ratelimit` on the branch `tla/webhook-ratelimit`.
+
+Result: 18 bugs. Each one is reproduced against the real code. Two can make requests wait forever. The proposed design
+passes every check. `fix.patch` holds the proposed fixes. It is not applied to `discord/`, and it needs the helpers of the
+webhook patch (see [Fixes](#fixes)).
+
+## How the code works
+
+- Discord counts requests in **buckets**. A bucket allows some number of requests (*tokens*) per time window. Each reply
+  says how many tokens are left and when the window ends.
+- The bot has one `Ratelimit` object per bucket. A request takes a token first. If there is none, it waits in a queue.
+- A reply also names the bucket (its *hash*). Until the first reply, the code uses the route's own name. Different routes
+  can share a bucket. Each channel or guild (the *major parameter*) has its own.
+- When a table of these objects reaches 256 entries, the code removes the ones that look unused.
+- The last request of a window sleeps until the window ends and then wakes the queue.
+- There is also a **global** limit for the whole bot. A request that hits it closes a *gate*, sleeps and opens it again.
+- A request tries up to 5 times. It tries again after a 429 ("too many requests"), a 5xx and some connection resets.
+- With `max_ratelimit_timeout`, a request that would wait longer than that raises `RateLimited`.
+
+## What is modeled
+
+`HttpRatelimit.tla` has one bucket, the requests that use it, and the global limit:
+
+- up to 4 requests at the same time, and cancellation at every `await` that can suspend
+- the queue, the `_sleeping` lock, both timers, the retries, `max_ratelimit_timeout`
+- replies in any order and arbitrarily late. The headers and the body arrive in separate steps
+- lost replies, 5xx, connection resets, 429s for limits that the headers don't name, and times that aren't finite numbers
+- time, in ticks. A window is 2 ticks. A tick passes only when no task can run
+
+`HttpBuckets.tla` has the table of buckets: 2 routes that share a hash, 2 channels, 4 requests, removal of unused buckets.
+
+The constant `Fixed` holds the names of the bugs to treat as fixed. `{}` is the code as it is. `Careless` holds mistakes
+that a fix could make.
+
+## Properties
+
+| Property | In plain words | Kind |
+|---|---|---|
+| `EveryRequestEnds` | Nobody waits forever. | liveness |
+| `NoForeseeable429` | No request gets a 429 for its bucket if the client could know that from the replies it has seen. | safety |
+| `NoIdleTokens` | Time never passes while a request waits and a token is free, or the window is over. | safety |
+| `TokensAreReturned` | `outgoing` is exactly the number of requests that hold a token. None leaks. | safety |
+| `NoSendDuringGlobal` | Nothing is sent while the client knows that the global limit is on. | safety |
+| `CancelIsPrompt` | A cancelled request ends at once. | safety |
+| `NoWaitBeyondMaximum` | Nobody waits for a window that is longer than `max_ratelimit_timeout`. | safety |
+| `RefusedOnlyWhenEmpty` | `RateLimited` is raised in advance only if no token is left. | safety |
+| `GlobalNeverRaises` | A global limit never raises `RateLimited`, as its documentation says. | safety |
+| `HarmlessResetsAreRetried` | A GET or DELETE is retried after a connection reset while there are tries left. | safety |
+| `NoAddedDuplicates` | No fix repeats a POST where today's code stops. | safety |
+| `IdleBucketIsClean` | An unused bucket has an empty queue, so it can be removed. | safety |
+| `LockIsHeldBySleeper` | The `_sleeping` lock is held only by a request that sleeps on it. | safety |
+| `OneLimiter` | Requests of one route and one channel use the same `Ratelimit` object. | safety |
+| `NothingForgotten` | An object that is in use, or that knows about used tokens, stays in the table. | safety |
+
+`TypeOK` in both modules only checks that the variables have sensible values.
+
+The code tolerates 429s that it can't foresee, and so does `NoForeseeable429`. It makes an exception (the variable
+`excused`) once Discord has counted a request whose headers never reached the client, or once a request is retried although
+its first try was counted. `OneLimiter` has one exception too, see [Known limits](#known-limits).
+
+`NoAddedDuplicates`, `TokensAreReturned` and `LockIsHeldBySleeper` hold today. The `Careless` configs show that they can
+fail.
+
+**Fairness** is what the model assumes will happen sooner or later: the event loop runs what is due, time passes, and each
+request that was sent gets a reply or an error. The model does *not* assume that a request starts, fails or is cancelled.
+
+## Bugs
+
+Lines are in `discord/http.py`.
+
+| Name | What goes wrong | Lines | Trigger | Breaks | Severity |
+|---|---|---|---|---|---|
+| `GlobalCancel` | The gate never opens again. Every later request of the bot waits forever. | 755-763 | A request hits the global limit and is cancelled or times out while it sleeps. | `EveryRequestEnds` | high |
+| `EndlessDelay` | The request waits forever, and with a global limit every later one does too. Or the caller gets a `KeyError`, `TypeError` or `ValueError`, even for a message that was delivered. | 411-417, 732, 757 | `retry_after` or a reset header is infinity, NaN, text or missing. | `EveryRequestEnds` | low: needs an odd reply |
+| `SleeperOwnsReset` | Requests wait for a second window although tokens are free. | 442-450, 473-479, 498-500 | The request that sleeps until the window ends is cancelled. Or a request fails late in the window: it then sleeps for the full length, not for the rest. | `NoIdleTokens` | medium |
+| `CancelSleeps` | A cancelled request sleeps until the window ends. `asyncio.wait_for(..., 3)` took 603 s. A delivered message can also look like a timeout, because the call returns only after the sleep. | 493-500 | Cancellation or timeout of a request that took the last token. | `CancelIsPrompt` | medium |
+| `TokensRefused` | `RateLimited` is raised although tokens are left. In a bucket of 5 per 600 s only the first request works. | 464-468 | `max_ratelimit_timeout` and a longer window. | `RefusedOnlyWhenEmpty` | medium |
+| `TimeoutIgnored` | Waiting requests get an exception that nobody looks at, and the window is reset early. All of them are sent and get a 429. | 442-450, 471-479 | The same, with an empty bucket. | `NoForeseeable429` | medium |
+| `GlobalIgnored` | Requests that wait for a token, and retries, are sent while the global limit is on. | 642-644 | The global limit is hit while other requests wait. | `NoSendDuringGlobal` | medium |
+| `GlobalRaises` | A global limit raises `RateLimited`, although the documentation says it doesn't. The gate stays open, so the others go on sending. | 732-740 | `max_ratelimit_timeout`, and a longer global limit. | `GlobalNeverRaises` | medium |
+| `InFlight` | Too many requests are sent. `update` forgets the requests that are still on their way. | 404-408, 495 | Many requests at once, and one more while their replies arrive. | `NoForeseeable429` | medium |
+| `DiscoveryLost` | A channel's `Ratelimit` object is replaced by a new one that knows nothing. | 604-612, 693-697 | Two channels use a route for the first time. The other channel's reply arrives first. | `OneLimiter` | medium |
+| `SharedBucketReplaced` | A `Ratelimit` object that is in use is replaced. | 697 | A route finds out that it shares a bucket with another route. | `NothingForgotten` | medium |
+| `GlobalOverlap` | The gate opens too early. | 755-763 | Two requests are told different ends of the global limit. | `NoSendDuringGlobal` | low |
+| `LimitHeaderLost` | The next requests get a 429, or a retry goes out too early. | 666, 700, 757 | The body of a reply never arrives. Or a 429 says "0 left" in its headers: the code skips them. | `NoForeseeable429` | low |
+| `RetryBeforeReset` | The retry gets a 429 and wastes a try. | 770 | A 5xx that says "0 left". | `NoForeseeable429` | low |
+| `StaleReset` | The current window ends too early, and too many requests are sent. | 419 | A reply from the last window arrives late. | `NoForeseeable429` | low |
+| `EvictsLive` | An empty bucket is forgotten, and the next request gets a 429. | 455-457 | 256 buckets, and a window of more than 300 s. Renaming a channel is limited to 2 per 600 s. | `NothingForgotten` | low |
+| `DeadWaiter` | The bucket is never removed from the table: a small memory leak. | 480-484, 457 | The last waiting request and the sleeping one are both cancelled. | `IdleBucketIsClean` | low |
+| `ResetErrno` | A connection reset isn't retried, although a retry does no harm. | 786 | A reset during a GET or DELETE on Linux (errno 104). The code knows only 54 and 10054. | `HarmlessResetsAreRetried` | low |
+
+A second effect of `GlobalIgnored`: a request that waits at the gate isn't counted by its bucket yet, so the bucket can be
+removed. `EvictsWaiting.cfg` shows it.
+
+Without a global limit and without infinite times nobody waits forever in the code as it is, only too long
+(`AsWrittenNoGlobal.cfg`). The 30 s timeout in `acquire` takes care of that.
+
+## Fixes
+
+The model contains exactly these changes. `fix.patch` has them all: 107 lines added and 105 removed. It changes only
+`discord/http.py`.
+
+**`fix.patch` depends on the webhook patch**: `specs/webhook-ratelimit/fix.patch` at commit 69b9ad8b. Apply that one first.
+
+| Needed from the webhook patch | Used by |
+|---|---|
+| `utils._parse_ratelimit_header` that returns 0 for an unusable time | `EndlessDelay` (headers) |
+| `utils._parse_retry_after` | `EndlessDelay` (body) |
+| `HTTPException` that accepts a null `message` | nothing here, but the same error reaches callers of `HTTPClient.request` |
+
+The other fixes don't depend on it.
+
+| Name | Smallest fix |
+|---|---|
+| `GlobalCancel`, `GlobalOverlap` | A loop timer opens the gate, not the request. There is one timer, for the latest end that any reply named. |
+| `GlobalIgnored` | Check the gate before every try, with the token in hand, instead of once before the bucket. |
+| `GlobalRaises` | Skip the maximum for a global 429. |
+| `SleeperOwnsReset` | `update` arms one `loop.call_at` timer for the end of the window. It resets the bucket and wakes the queue. The `_sleeping` lock, `_refresh` and the 30 s timeout go away. |
+| `CancelSleeps` | Don't sleep in `__aexit__`. With the timer nobody needs that sleep: the next request waits in `acquire`. |
+| `TokensRefused` | Check the maximum only if no token is left. |
+| `TimeoutIgnored` | Don't reset the window. Wake everybody: whoever finds no token raises `RateLimited`. |
+| `InFlight` | Never raise the own count because of a header: `min(header, remaining + new limit - old limit)`. |
+| `StaleReset` | A reply can only move the end of the window to a later time: `max(old, new)`. |
+| `LimitHeaderLost` | Use the headers before reading the body. Use those of a 429 too if they say "0 left". After such a 429, wait for the later of `retry_after` and the reset. |
+| `RetryBeforeReset` | After a 5xx that says "0 left", wait for the longer of the backoff and the reset. If that is over the maximum, raise `RateLimited`. |
+| `EndlessDelay` | A 429 whose `retry_after` isn't a finite number raises `HTTPException`. A reset header without a usable time is ignored. Finite numbers have no upper limit. |
+| `DeadWaiter` | Remove a cancelled waiter from the queue. |
+| `ResetErrno` | Keep today's check. Also retry if the method is GET or DELETE, and the error or its direct cause is a `ConnectionResetError`. A POST is never repeated more often than today. |
+| `DiscoveryLost` | If there is no object for the hash yet, use the one that this route and channel started with. |
+| `SharedBucketReplaced` | `setdefault`: the object that is already there stays. |
+| `EvictsLive` | Remove a bucket only if its window is over. |
+
+### What users would notice
+
+- A call returns as soon as its reply is there. Today the call that uses the last token returns only when the window ends.
+  The next call waits instead. The number of requests per window stays the same.
+- `asyncio.wait_for` and `task.cancel()` take effect at once.
+- With `max_ratelimit_timeout`: all tokens of a long window can be used. After that `RateLimited` is raised at once, without
+  a request. A global limit is waited for, however long it is.
+- A 5xx or a 429 that says "0 left" is retried after the reset, which can be later than today.
+- On Linux, a GET or DELETE is retried after a connection reset, up to 5 tries.
+- An odd 429 raises `HTTPException` and not a `KeyError`, `TypeError` or `ValueError`.
+- `Ratelimit` no longer has `reset_after`, `dirty`, `_sleeping` and `_refresh`. The class is internal.
+
+### Tests of the fix
+
+The tests run the real library code with a fake network and a fake clock.
+
+| File | Tests | Current code | With both patches |
+|---|---|---|---|
+| `repro/test_repro.py`: the bugs. Each test states the correct behavior. | 39 | all fail | all pass |
+| `repro/test_guards.py`: behavior that works today and that a fix must keep. | 14 | all pass | all pass |
+
+With both patches the 416 tests in `tests/` pass too. ruff 0.12 reports nothing. pyright 1.1.394 reports nothing in
+`http.py`. It does report 2 errors in `webhook/sync.py`, both from the webhook patch (`RLock` where `Lock` is declared).
+
+`repro/stress.py` sends random traffic on the fake clock, with lost requests and global limits. 1,500 runs each:
+
+| | Current code, with timeouts | Fixed, with timeouts | Current code, no timeouts | Fixed, no timeouts |
+|---|---|---|---|---|
+| Runs that got stuck | 82 | 0 | 0 | 0 |
+| Cancellations that came late | 29 | 0 | - | - |
+| Buckets that couldn't be removed | 154 | 0 | 0 | 0 |
+| 429s for a bucket | 1,231 | 39 | 662 | 0 |
+
+A timeout cancels a request. If that happens in flight, its headers are lost. That explains the last 39.
+
+```
+uv pip install -p .venv -e '.[voice,test]'
+.venv/Scripts/python -m pytest -q specs/http-ratelimit/repro
+```
+
+## Configs
+
+| Config | Setup | Expected result | Distinct states |
+|---|---|---|---|
+| `HttpRatelimit.cfg` | all bugs fixed, 2 cancellations, 2 odd replies | no error | 308,292 |
+| `FixedGlobal.cfg` | all fixed, 2 global limits | no error | 621,347 |
+| `FixedTimeout.cfg` | all fixed, with `max_ratelimit_timeout` | no error | 57,848 |
+| `FixedLive.cfg` | all fixed, 3 requests, `EveryRequestEnds` | no error | 617,613 (6 min) |
+| `AsWrittenNoGlobal.cfg` | only `EndlessDelay` fixed, no global limit, `EveryRequestEnds` | no error | 846,854 (7 min) |
+| `AsWritten.cfg` | nothing fixed | fails: `HarmlessResetsAreRetried` (the first one found) | 95 |
+| `AsWrittenHang.cfg` | nothing fixed | fails: `EveryRequestEnds` | 5,847 |
+| `AsWrittenMaximum.cfg` | nothing fixed, with `max_ratelimit_timeout` | fails: `NoWaitBeyondMaximum` | 4,151 |
+| `GlobalCancel.cfg` | all but this one | fails: `EveryRequestEnds` | 4,135 |
+| `GlobalOverlap.cfg` | all but this one | fails: `NoSendDuringGlobal` | 2,266 |
+| `GlobalIgnored.cfg` | all but this one | fails: `NoSendDuringGlobal` | 2,824 |
+| `GlobalRaises.cfg` | all but this one | fails: `GlobalNeverRaises` | 81 |
+| `TimeoutIgnored.cfg` | all but this one | fails: `NoForeseeable429` | 574 |
+| `TokensRefused.cfg` | all but this one | fails: `RefusedOnlyWhenEmpty` | 47 |
+| `InFlight.cfg` | all but this one | fails: `NoForeseeable429` | 402 |
+| `StaleReset.cfg` | all but this one | fails: `NoForeseeable429` | 1,520 |
+| `SleeperOwnsReset.cfg` | all but this one | fails: `NoIdleTokens` | 1,048 |
+| `CancelSleeps.cfg` | all but this one | fails: `CancelIsPrompt` | 92 |
+| `DeadWaiter.cfg` | all but this one | fails: `IdleBucketIsClean` | 101 |
+| `LimitHeaderLost.cfg` | all but this one | fails: `NoForeseeable429` | 468 |
+| `RetryBeforeReset.cfg` | all but this one | fails: `NoForeseeable429` | 6,401 |
+| `EndlessDelay.cfg` | all but this one | fails: `EveryRequestEnds` | 146 |
+| `ResetErrno.cfg` | all but this one | fails: `HarmlessResetsAreRetried` | 31 |
+| `CarelessRetryAnyReset.cfg` | all fixed, but every reset connection is retried | fails: `NoAddedDuplicates` | 33 |
+| `CarelessKeepToken.cfg` | all fixed, but a cancelled request keeps its token | fails: `TokensAreReturned` | 22 |
+| `CarelessKeepLock.cfg` | nothing fixed, and a cancelled request keeps the lock | fails: `LockIsHeldBySleeper` | 322 |
+
+These use `HttpBuckets.tla`:
+
+| Config | Setup | Expected result | Distinct states |
+|---|---|---|---|
+| `HttpBuckets.cfg` | all fixed | no error | 418,743 |
+| `BucketsAsWritten.cfg` | nothing fixed | fails: `NothingForgotten` | 134 |
+| `DiscoveryLost.cfg` | all but this one | fails: `OneLimiter` | 219 |
+| `SharedBucketReplaced.cfg` | all but this one | fails: `NothingForgotten` | 143 |
+| `EvictsLive.cfg` | all but this one | fails: `NothingForgotten` | 401 |
+| `EvictsWaiting.cfg` | all but `GlobalIgnored` | fails: `OneLimiter` | 8,362 |
+
+A failing run stops at the first error, so its count changes a little from run to run.
+
+Run from this directory, with `tla2tools.jar` from the TLA+ project:
+
+```
+java -Xmx2500m -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC -workers 2 -config HttpRatelimit.cfg HttpRatelimit.tla
+java -Xmx2500m -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC -workers 2 -config HttpBuckets.cfg HttpBuckets.tla
+```
+
+Add `-coverage 1` to see how often each step was taken. Some steps exist only in one of the two designs:
+
+- `WaitTimeout`, `GetLock` and `SleepDone` belong to the code as it is. `AsWrittenNoGlobal.cfg` takes them.
+- `WindowTimer` and `GateTimer` belong to the proposed design. `FixedGlobal.cfg` takes them.
+- `PassGate` in `HttpBuckets.tla` is a wait that the `GlobalIgnored` fix removes. Only configs that must fail take it.
+
+Every other step is taken in both designs.
+
+### Why these sizes are enough
+
+- 2 tokens per window is the smallest number where one can be used while another is free.
+- 4 requests give one that is answered, one that is late, one that waits and one that arrives later. Every bug shows up with
+  4 requests or fewer.
+- 2 tries give a first and a last one. The code treats all tries before the last one alike, except for the backoff time.
+- 4 requests in `HttpBuckets.tla` can create a bucket, wait with it, push it out and use it again.
+
+The proposed design also passes with larger sizes: 5 requests (123,534 distinct states), 5 requests and 3 tokens (778,843),
+3 ticks per window and 3 tries (706,339), and 2 cancellations with 2 global limits (126,004). `EveryRequestEnds` also passes
+with 2 cancellations and with an unknown limit at the start (93,181).
+
+## Assumptions that TLC does not check
+
+- Code between two `await`s takes no time compared with a window.
+- `asyncio.Lock`, futures and loop timers work as documented. A timer may fire one tick of the loop's clock early.
+- A request that is cancelled reaches Discord before the cancellation or not at all.
+- Every request ends at some point. aiohttp has a 5 minute default timeout.
+- Finite times and token counts in replies are correct.
+- When several requests are due, the event loop runs them all soon. Requests can overtake each other then: a new request may
+  take the token that a waiting one was just woken for. With an endless stream of new requests a waiting one has no
+  guarantee. This is the same today.
+
+## Known limits
+
+These are real, but the fix would cost more than it gives.
+
+- **A request made from inside a request can hang, with or without the fixes.** The callbacks of `Client(http_trace=...)` are
+  awaited in the middle of a request. If one of them awaits a request to the same bucket, the inner one can need the token
+  that the outer one holds. This always happens on the first use of a route, when only one token is known. Measured with a
+  real local server for `on_request_start` and `on_request_end` (`repro/reentry.py`): it hangs until the outer request is cancelled, and the
+  bucket works again after that. Once the limit is known, it works while tokens are free. **The model does not cover this.**
+  Send from such a callback with `asyncio.create_task`, and don't wait for the task. Logging handlers are not affected: they
+  can't await.
+- **Two routes that share a bucket can each start with their own `Ratelimit` object.** This happens if both are used before
+  either knows the hash. Requests that already use the second object finish there. They can get a 429 once, which is retried.
+- **A retry isn't counted as another request.** If tokens are left and the first try was counted, one 429 can follow.
+- **A reply that is late by a whole window can make the client wait for up to one window longer than needed.** Nothing in the
+  headers says which window it is about.
+- **A finite but absurd time is taken at its word.** After `retry_after: 1e12` the request waits that long.
+
+## Looked like bugs, but aren't
+
+- **A route whose hash changes back and forth loses its bucket.** A comment in the code says that this is unavoidable.
+- **A 429 with tokens left doesn't stop other requests.** It is about a hidden limit of that request. This stays.
+- **A 429 without a `Via` header is not retried.** On purpose: it means a Cloudflare ban.
+- **POST is retried after a 5xx, and after errno 54 and 10054.** That can post a message twice, but it is a decision of the
+  library. The fix changes nothing here.
+- **Sleeping after the last failed try.** It wastes up to 9 seconds after a 5xx. The fix adds no longer sleep there.
+- **`_wake` wakes one request even for a count of 0.** That one finds no token and waits again.
+- **The first entry of a route (`METHOD path:channel`) stays in the table.** It is the same object, and is removed when unused.
+
+## Left out
+
+- The files and forms that a request sends, `get_from_cdn`, and the login.
+- `X-Ratelimit-Limit` or `X-Ratelimit-Remaining` that aren't whole numbers. They raise `ValueError`, as today.
+- A limit of 0. The bucket could never send anything.
+- A body that is labeled JSON but isn't. It raises `JSONDecodeError`, as today.
+- A global 429 whose body never arrives. The global limit is then not known.
+- Requests of other programs that use the same bot token.
+- `ServerDisconnectedError` from aiohttp (a clean close). The code does not treat it as a reset.
