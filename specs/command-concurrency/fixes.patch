@@ -100,10 +100,17 @@ index 4000f29..fe2e38b 100644
          if type is MISSING:
              type = actual_type
 diff --git a/discord/ext/commands/cog.py b/discord/ext/commands/cog.py
-index 7f553c4..5bc9a08 100644
+index 7f553c4..56e7390 100644
 --- a/discord/ext/commands/cog.py
 +++ b/discord/ext/commands/cog.py
-@@ -299,12 +299,26 @@ class Cog(metaclass=CogMeta):
+@@ -293,18 +293,33 @@ class Cog(metaclass=CogMeta):
+     __discord_app_commands_error_handler__: Optional[
+         Callable[[discord.Interaction, app_commands.AppCommandError], Coroutine[Any, Any, None]]
+     ]
++    __discord_app_commands_cooldowns__: Dict[Any, Any]
+ 
+     def __new__(cls, *args: Any, **kwargs: Any) -> Self:
+         # For issue 426, we need to store a copy of the command objects
          # since we modify them to inject `self` to them.
          # To do this, we need to interfere with the Cog creation process.
          self = super().__new__(cls)
