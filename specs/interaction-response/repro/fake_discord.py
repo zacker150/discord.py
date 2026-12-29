@@ -1,0 +1,213 @@
+"""A stand-in for the network and the clock. Everything else in the repros is the real library.
+
+FakeDiscord plays the aiohttp session and applies Discord's rules for one interaction:
+  * exactly one initial response is accepted, within 3 seconds; a second one gets 400 / code 40060
+  * follow-ups need an accepted initial response and work for 15 minutes
+FakeClockLoop never sleeps: when nothing is ready to run, it jumps to the next timer.
+"""
+
+import asyncio
+import json
+import os
+import sys
+
+import aiohttp
+
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', '..')))
+
+import discord  # noqa: E402
+from discord.ext import commands  # noqa: E402
+
+APP_ID, CHANNEL_ID, GUILD_ID, USER_ID = 11, 22, 33, 44
+USER = {'id': str(USER_ID), 'username': 'u', 'discriminator': '0', 'avatar': None, 'global_name': None}
+
+
+class FakeClockLoop(asyncio.SelectorEventLoop):
+    skipped = 0.0
+
+    def time(self):
+        return super().time() + self.skipped
+
+    def _run_once(self):
+        if not self._ready and self._scheduled:
+            self.skipped += max(0.0, self._scheduled[0]._when - self.time())
+        super()._run_once()
+
+
+class Reply:
+    reason = ''
+
+    def __init__(self, status, body):
+        self.status, self.body = status, body
+        self.headers = {'content-type': 'application/json'}
+
+    async def text(self, encoding='utf-8'):
+        return json.dumps(self.body)
+
+
+class FakeDiscord:
+    """`faults` holds one entry per request, in order; missing entries mean 'ok'.
+
+    lost_502         Discord does the work, but the reply is a 502
+    lost_disconnect  Discord does the work, but the connection drops before the reply
+    lost_hang        Discord does the work, but the reply never arrives
+    drop_502         Discord never sees the request; the reply is a 502
+    """
+
+    def __init__(self, faults=()):
+        self.faults = list(faults)
+        self.accepted = None  # type of the accepted initial response
+        self.visible = []  # messages the user can see
+        self.log = []  # (request, status)
+        self.started = asyncio.get_running_loop().time()
+
+    @property
+    def thinking(self):
+        return self.accepted == 5 and not self.visible
+
+    def request(self, method, url, *, data=None, **kwargs):
+        return _Request(self, method, str(url), data)
+
+    def message(self, content):
+        self.visible.append(content)
+        return {
+            'id': str(1000 + len(self.visible)),
+            'type': 0,
+            'content': content or '',
+            'channel_id': str(CHANNEL_ID),
+            'author': USER,
+            'attachments': [],
+            'embeds': [],
+            'mentions': [],
+            'mention_roles': [],
+            'pinned': False,
+            'mention_everyone': False,
+            'tts': False,
+            'timestamp': '2026-01-01T00:00:00+00:00',
+            'edited_timestamp': None,
+            'flags': 0,
+            'components': [],
+        }
+
+    def handle(self, method, url, data):
+        age = asyncio.get_running_loop().time() - self.started
+        payload = json.loads(data) if data else {}
+        if url.endswith('/callback'):
+            if self.accepted is not None:
+                return 'callback', 400, {'code': 40060, 'message': 'Interaction has already been acknowledged.'}
+            if age > 3:
+                return 'callback', 404, {'code': 10062, 'message': 'Unknown interaction'}
+            self.accepted = payload['type']
+            body = {'interaction': {'id': '1', 'type': 2}}
+            if self.accepted == 4:
+                body['resource'] = {'type': 4, 'message': self.message(payload['data'].get('content'))}
+            return 'callback', 200, body
+        if self.accepted is None or age > 15 * 60:
+            return 'followup', 404, {'code': 10015, 'message': 'Unknown Webhook'}
+        if method == 'DELETE':
+            self.visible and self.visible.pop(0)
+            return 'delete', 204, None
+        return 'followup', 200, self.message(payload.get('content'))
+
+
+class _Request:
+    def __init__(self, server, *args):
+        self.server, self.args = server, args
+
+    async def __aenter__(self):
+        await asyncio.sleep(0.05)
+        fault = self.server.faults.pop(0) if self.server.faults else 'ok'
+        kind, status, body = ('dropped', 502, {}) if fault == 'drop_502' else self.server.handle(*self.args)
+        self.server.log.append((kind, status))
+        await asyncio.sleep(0.05)
+        if fault == 'lost_502':
+            return Reply(502, {})
+        if fault == 'lost_disconnect':
+            raise aiohttp.ServerDisconnectedError()
+        if fault == 'lost_hang':
+            await asyncio.get_running_loop().create_future()
+        return Reply(status, body)
+
+    async def __aexit__(self, *exc):
+        pass
+
+
+def make_bot(server):
+    bot = commands.Bot(command_prefix='!', intents=discord.Intents.none())
+    bot.loop = asyncio.get_running_loop()
+    bot.http._HTTPClient__session = server
+    bot._connection.user = discord.ClientUser(state=bot._connection, data=USER)
+    return bot
+
+
+def make_interaction(bot, name='go', type=1):
+    now = discord.utils.time_snowflake(discord.utils.utcnow())
+    data = {'id': '1', 'name': name, 'type': type, 'options': []}
+    if type == 2:
+        member = {'roles': [], 'joined_at': None, 'deaf': False, 'mute': False, 'flags': 0, 'permissions': '0'}
+        data.update(target_id=str(USER_ID), resolved={'users': {str(USER_ID): USER}, 'members': {str(USER_ID): member}})
+    return discord.Interaction(
+        data={
+            'id': str(now),
+            'application_id': str(APP_ID),
+            'token': 'tok',
+            'version': 1,
+            'type': 2,
+            'attachment_size_limit': 0,
+            'data': data,
+            'guild_id': str(GUILD_ID),
+            'channel': {'id': str(CHANNEL_ID), 'type': 0, 'name': 'c', 'position': 0},
+            'member': {
+                'user': USER,
+                'roles': [],
+                'joined_at': None,
+                'deaf': False,
+                'mute': False,
+                'permissions': '0',
+                'flags': 0,
+            },
+        },
+        state=bot._connection,
+    )
+
+
+async def make_context(server):
+    bot = make_bot(server)
+
+    @bot.hybrid_command()
+    async def go(ctx):
+        pass
+
+    return await bot.get_context(make_interaction(bot))
+
+
+async def outcome(coro):
+    """What the caller of `coro` sees: 'returned' or the exception."""
+    try:
+        await coro
+    except Exception as e:
+        return e
+    return 'returned'
+
+
+async def dispatch(bot, interaction):
+    """Runs the command as the gateway would; returns exceptions nobody handled."""
+    unhandled = []
+    before = asyncio.all_tasks()
+    bot.tree._from_interaction(interaction)
+    while tasks := asyncio.all_tasks() - before:
+        unhandled += [r for r in await asyncio.gather(*tasks, return_exceptions=True) if isinstance(r, BaseException)]
+    return unhandled
+
+
+def code(e):
+    return getattr(e, 'code', None)
+
+
+def run(main):
+    loop = FakeClockLoop()
+    asyncio.set_event_loop(loop)
+    try:
+        return loop.run_until_complete(main)
+    finally:
+        loop.close()
