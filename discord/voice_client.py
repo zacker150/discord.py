@@ -491,6 +491,9 @@ class VoiceClient(VoiceProtocol):
     def _get_voice_packet(self, data: bytes) -> Optional[bytes]:
         with self.dave_lock:
             state = self._connection
+            if not state.is_connected():
+                # We may have been moved since the caller looked. A reset state looks like an unencrypted call.
+                return None
             if state.dave_protocol_version > 0:
                 session = state.dave_session
                 if session is None or not state.can_encrypt:
