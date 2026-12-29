@@ -118,7 +118,7 @@ A reset does not tell whether the server handled the request. A second POST can 
 
 ### Smallest fixes
 
-The model contains exactly these changes. `fix.patch` has them all: 83 lines added and 39 removed. Apply it from the root of
+The model contains exactly these changes. `fix.patch` has them all: 86 lines added and 42 removed. Apply it from the root of
 the repository with `git apply specs/webhook-ratelimit/fix.patch`.
 
 | Name | Fix |
