@@ -82,6 +82,7 @@ class Discord:
         self.sockets = []
         self.ignore_joins = False  # As for a full channel.
         self.closes_moved_sockets = True
+        self.state_first = True  # The order of the two events. Discord doesn't promise one.
         self.rejections = 0
         self.on_handshake = lambda: None
         self.reads = True  # Whether the library reads its gateway.
@@ -101,8 +102,7 @@ class Discord:
         me = {'user': {'id': str(BOT), 'username': 'bot', 'discriminator': '0', 'avatar': None}, 'roles': []}
         me.update(joined_at='2020-01-01T00:00:00+00:00', deaf=False, mute=False, flags=0)
         channels = [
-            {'id': str(i), 'type': 2, 'name': str(i), 'position': 0, 'bitrate': 64000, 'user_limit': 0}
-            for i in (A, B)
+            {'id': str(i), 'type': 2, 'name': str(i), 'position': 0, 'bitrate': 64000, 'user_limit': 0} for i in (A, B)
         ]
         self.guild = Guild(
             data={'id': '1', 'name': 'g', 'members': [me], 'channels': channels, 'roles': [], 'voice_states': []},
@@ -139,8 +139,9 @@ class Discord:
         self.token += 1
         if moved and self.closes_moved_sockets:
             self._end_socket(4014)
-        self.event('state', channel_id)
-        self.event('server', self.token)
+        events = [('state', channel_id), ('server', self.token)]
+        for kind, value in events if self.state_first else reversed(events):
+            self.event(kind, value)
 
     def _end_socket(self, code):
         if self.sockets:
@@ -211,6 +212,8 @@ async def running(**kwargs):
         for task in others:
             task.cancel()
         await asyncio.gather(*others, return_exceptions=True)
+        for vc in fake.client.voice_clients:
+            vc._connection._socket_reader.stop()
 
 
 async def until(predicate, timeout=2.0):
