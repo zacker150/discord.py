@@ -1,7 +1,8 @@
 """Each test states what should happen, and fails on the library as it is. See ../README.md for the bug names.
 
-xfail(strict) means: "xfailed" = the bug is reproduced; when a fix lands, the test errors until the mark is removed.
-Only an AssertionError counts, and a failed setup is an error, not a reproduction.
+xfail(strict) means: "xfailed" = the bug is reproduced; when a fix lands, the test fails until the mark is removed.
+Only an AssertionError counts, and a failed setup is an error, not a reproduction. With --runxfail, the tests pass once
+proposed.patch is applied. The file names keep these files out of the normal test run.
 """
 
 import sys
@@ -228,6 +229,7 @@ def test_changing_the_source_keeps_the_player_paused(rig):
     player = rig.play(Source())
     setup(until(lambda: rig.sent))
     rig.vc.pause()
+    time.sleep(0.2)  # The silence at the start of a pause has been sent.
     rig.vc.source = Source()
     assert rig.vc.is_paused() and not rig.is_sending(player), 'changing the source resumed a paused player'
 
@@ -374,6 +376,7 @@ def test_changing_the_source_does_not_freeze_playback(rig):
     Python 3.10 and later with the GIL don't switch threads there.
     """
     at_store, go = threading.Event(), threading.Event()
+
     # The attribute write is the store half of `+=`: hold it, then let it finish with its stale value.
     class Player(discord.player.AudioPlayer):
         def __setattr__(self, name, value):

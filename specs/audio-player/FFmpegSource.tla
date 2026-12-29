@@ -92,12 +92,16 @@ Kill == IF child = "running" THEN child' = "closing" /\ code' = "killed" ELSE UN
 (* The owner *)
 
 \* AudioPlayer.stop(), on another thread.
-\* Fix StuckRead: it also kills the child, so that read() sees the end of the output.
 Stop ==
     /\ owner \in {"loop", "read", "paused", "eof"} /\ ~stop
     /\ stop' = TRUE
-    /\ IF Fix("StuckRead") THEN Kill ELSE UNCHANGED <<child, code>>
-    /\ UNCHANGED <<config, stalled, left, stream, in, inOpen, out, text, owner, paused, cleared, error, threads, bad>>
+    /\ UNCHANGED <<config, process, stream, text, owner, paused, cleared, error, threads, bad>>
+
+\* Fix StuckRead: after that, stop() also kills the child, so that read() sees the end of the output.
+Interrupt ==
+    /\ Fix("StuckRead") /\ stop /\ child = "running"
+    /\ Kill
+    /\ UNCHANGED <<config, stalled, left, stream, in, inOpen, out, text, owner, stop, paused, cleared, error, threads, bad>>
 
 \* AudioPlayer._do_run: go on, end, or pause for as long as the user likes.
 OwnerLoop ==
@@ -131,16 +135,14 @@ Read ==
 
 \* read() at the end: _check_process_returncode. poll() says None until the child has exited.
 \* Fix ExitRace: wait() for the exit instead. A child without output has nothing else to do, and stop() kills it.
-\* The message is quoted if the reader thread has not taken it out of the pipe.
-\* Fix LostStderr: the reader keeps the text, and this waits until the reader has seen the end of stderr.
+\* The message is quoted if the reader thread has not taken it out of the pipe. That is a known limit (LostStderr).
 CheckReturncode ==
     /\ owner = "eof"
     /\ Fix("ExitRace") => child = "exited"
     /\ LET failed == child = "exited" /\ code = "failed"
-       IN /\ (failed /\ captured /\ Fix("LostStderr")) => reader \in Finished
-          /\ error' = (error \/ failed)
+       IN /\ error' = (error \/ failed)
           /\ IF failed /\ captured
-             THEN IF text = "pipe" \/ Fix("LostStderr")
+             THEN IF text = "pipe"
                   THEN text' = "error" /\ UNCHANGED bad
                   ELSE UNCHANGED text /\ bad' = bad \cup {"message lost"}
              ELSE UNCHANGED <<text, bad>>
@@ -252,13 +254,13 @@ WriterThread == WriterLoop \/ WriterReads \/ WriterWrites \/ WriterTerminates \/
 ReaderThread == ReaderLoop \/ ReaderReads
 
 Next == \/ Child \/ ChildQuits \/ ChildStalls \/ ChildExits
-        \/ Owner \/ Stop \/ Pause \/ Resume \/ Drop
+        \/ Owner \/ Stop \/ Interrupt \/ Pause \/ Resume \/ Drop
         \/ WriterThread \/ ReaderThread
 
 \* Every thread keeps running, a child that has work and room does it, an ending child exits, a stopped player wakes
 \* from a pause, and the user's stream answers. Not assumed: that a stall or a pause ends.
 Fairness == /\ WF_vars(Child) /\ WF_vars(ChildExits)
-            /\ WF_vars(Owner) /\ WF_vars(stop /\ Resume)
+            /\ WF_vars(Owner) /\ WF_vars(Interrupt) /\ WF_vars(stop /\ Resume)
             /\ WF_vars(WriterThread) /\ WF_vars(ReaderThread)
 
 Spec == Init /\ [][Next]_vars /\ Fairness
@@ -274,7 +276,7 @@ TypeOK ==
     /\ reader \in {"none", "loop", "read", "dead"}
 \* If the child or the input stream fails and nobody stopped the player, `after` gets the error.
 FailureReported == "failure hidden" \notin bad
-\* That error quotes what ffmpeg wrote to a captured stderr.
+\* That error quotes what ffmpeg wrote to a captured stderr. This does not hold, and is a known limit.
 MessageQuoted == "message lost" \notin bad
 \* No helper thread dies of an unhandled exception from the pipe or a cleared attribute.
 NoCrash == "writer crashed" \notin bad

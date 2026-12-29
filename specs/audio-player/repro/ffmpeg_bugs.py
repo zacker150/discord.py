@@ -1,4 +1,4 @@
-"""FFmpegAudio with a Python program in place of ffmpeg. See test_player_bugs.py for how to read the results."""
+"""FFmpegAudio with a Python program in place of ffmpeg. See player_bugs.py for how to read the results."""
 
 import gc
 import io
@@ -11,7 +11,7 @@ import pytest
 import discord
 
 from harness import HANG, PATIENCE, Rig, child, thread_crashes, until
-from test_player_bugs import bug, setup
+from player_bugs import bug, setup
 
 
 class Stream:
@@ -174,7 +174,7 @@ def test_a_plain_failure_is_reported():
     assert isinstance(play_to_the_end(ffmpeg), discord.FFmpegProcessError)
 
 
-@bug('LostStderr')
+@bug('LostStderr, a known limit: proposed.patch leaves it')
 def test_the_error_quotes_stderr():
     class Sink(io.BytesIO):
         def fileno(self):
