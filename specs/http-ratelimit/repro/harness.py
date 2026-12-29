@@ -36,31 +36,34 @@ class FakeClockLoop(asyncio.SelectorEventLoop):
 
 
 class FakeResponse:
-    def __init__(self, status: int, headers: Dict[str, str], body: Any) -> None:
+    def __init__(self, status: int, headers: Dict[str, str], body: Any, *, body_delay: float = 0.0) -> None:
         self.status = status
         self.reason = 'fake'
         self.headers = {'content-type': 'application/json', 'Via': '1.1 google', **headers}
         self._body = body
+        self._body_delay = body_delay
 
     async def text(self, encoding: str = 'utf-8') -> str:
+        if self._body_delay:
+            await asyncio.sleep(self._body_delay)
         return json.dumps(self._body)
 
 
-def ok(limit: int, remaining: int, reset_after: float, bucket: str = 'H') -> FakeResponse:
-    return FakeResponse(
-        200,
-        {
-            'X-Ratelimit-Limit': str(limit),
-            'X-Ratelimit-Remaining': str(remaining),
-            'X-Ratelimit-Reset-After': str(reset_after),
-            'X-Ratelimit-Bucket': bucket,
-        },
-        {'ok': True},
-    )
+def bucket_headers(limit: int, remaining: int, reset_after: Any, bucket: str = 'H') -> Dict[str, str]:
+    return {
+        'X-Ratelimit-Limit': str(limit),
+        'X-Ratelimit-Remaining': str(remaining),
+        'X-Ratelimit-Reset-After': str(reset_after),
+        'X-Ratelimit-Bucket': bucket,
+    }
 
 
-def too_many(retry_after: float, *, is_global: bool = False) -> FakeResponse:
-    return FakeResponse(429, {}, {'retry_after': retry_after, 'global': is_global})
+def ok(limit: int, remaining: int, reset_after: Any, bucket: str = 'H') -> FakeResponse:
+    return FakeResponse(200, bucket_headers(limit, remaining, reset_after, bucket), {'ok': True})
+
+
+def too_many(retry_after: Any, headers: Optional[Dict[str, str]] = None, *, is_global: bool = False) -> FakeResponse:
+    return FakeResponse(429, headers or {}, {'retry_after': retry_after, 'global': is_global})
 
 
 class FakeDiscord:
@@ -86,7 +89,7 @@ class FakeDiscord:
             used, end = 0, now + self.window
         if used >= self.limit:
             self.log.append((now, url, '429'))
-            return too_many(end - now)
+            return too_many(end - now, bucket_headers(self.limit, 0, end - now, name))
         self.buckets[key] = (used + 1, end)
         self.log.append((now, url, 'ok'))
         return ok(self.limit, self.limit - used - 1, end - now, name)

@@ -143,10 +143,8 @@ Next == \/ \E q \in Requests : Start(q) \/ PassGate(q) \/ Answer(q) \/ GiveUp(q)
         \/ \E o \in Objects : WindowEnds(o) \/ GoIdle(o)
         \/ GateCloses \/ GateOpens
 
-\* The gate opens again (that is what HttpRatelimit checks) and replies arrive.
-Fairness == WF_vars(GateOpens) /\ \A q \in Requests : WF_vars(PassGate(q)) /\ WF_vars(Answer(q))
-
-Spec == Init /\ [][Next]_vars /\ Fairness
+\* That every request ends is checked in HttpRatelimit.tla.  Here is only safety.
+Spec == Init /\ [][Next]_vars
 
 -----------------------------------------------------------------------------
 (* Properties *)
@@ -173,8 +171,6 @@ OneLimiter == \A p, q \in Requests :
 \* An object that is in use, or that knows about used tokens, stays in the table
 NothingForgotten == [][\A k \in Keys :
     LET o == table[k] IN (o # 0 /\ table'[k] # o) => ~Busy(o) /\ ~obj[o].live]_vars
-
-EveryRequestEnds == \A q \in Requests : (req[q].pc # "new") ~> (req[q].pc = "done")
 
 Symmetry == Permutations(Requests) \cup Permutations(Routes) \cup Permutations(Majors)
 =============================================================================

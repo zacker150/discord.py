@@ -11,9 +11,9 @@ from typing import Any, List
 
 import pytest
 
-from discord.http import Ratelimit, Route
+from discord.http import Route
 
-from harness import FakeDiscord, client, ok, run, send, too_many
+from harness import FakeDiscord, FakeResponse, bucket_headers, client, ok, run, send, too_many
 
 
 def now() -> float:
@@ -283,22 +283,172 @@ def test_CancelSleeps():
 
 
 def test_DeadWaiter():
-    """A bucket whose only waiter gave up is idle, so it must become removable."""
+    """A bucket whose last waiter gave up is idle, so it must become removable."""
 
     async def main():
-        bucket = Ratelimit(None)
-        await bucket.acquire()
-        bucket.remaining = 0
-        bucket.expires = now() + 5
-        bucket.reset_after = 5
-        first = asyncio.create_task(bucket.__aexit__(None, None, None))  # type: ignore
+        server = FakeDiscord(1, 5)
+
+        async def handler(url):
+            return server.handle(url)
+
+        http = client(handler)
+        first = asyncio.create_task(outcome(asyncio.wait_for(http.request(send()), 3)))
         await asyncio.sleep(1)
-        second = asyncio.create_task(bucket.acquire())
-        await asyncio.sleep(1)
-        second.cancel()
-        first.cancel()
+        await asyncio.gather(first, outcome(asyncio.wait_for(http.request(send()), 1)))
         await asyncio.sleep(10000)
-        assert bucket.is_inactive()
+        assert http._buckets['H:1'].is_inactive()
+
+    run(main)
+
+
+# -- replies ----------------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize('how', ['cancelled', 'connection lost'])
+def test_LimitHeaderLost_body(how):
+    """The headers say "0 left". That must count even if the body never arrives."""
+
+    async def main():
+        server = FakeDiscord(1, 5)
+
+        class Broken(FakeResponse):
+            async def text(self, encoding='utf-8'):
+                await asyncio.sleep(1)
+                raise OSError('connection lost')
+
+        async def handler(url):
+            reply = server.handle(url)
+            if len(server.log) == 1:
+                return Broken(200, reply.headers, None)
+            return reply
+
+        http = client(handler)
+        await outcome(asyncio.wait_for(http.request(send()), 0.5 if how == 'cancelled' else 100))
+        await http.request(send())
+        assert server.count('429') == 0, server.log
+
+    run(main)
+
+
+def test_LimitHeaderLost_429():
+    """Somebody else used up the bucket. After one 429 that says so, the others must wait."""
+
+    async def main():
+        server = FakeDiscord(5, 5)
+
+        async def handler(url):
+            await asyncio.sleep(0.1)
+            return server.handle(url)
+
+        http = client(handler)
+        await http.request(send())
+        await asyncio.sleep(1)
+        server.buckets = {key: (5, end) for key, (_, end) in server.buckets.items()}
+        first = asyncio.create_task(http.request(send()))
+        await asyncio.sleep(1)
+        await asyncio.gather(first, http.request(send()), http.request(send()))
+        assert server.count('429') == 1, server.log
+
+    run(main)
+
+
+def test_LimitHeaderLost_later_deadline():
+    """A 429 for a hidden limit names 1 s, but its headers say that the bucket is empty for 5 s. Wait for both."""
+
+    async def main():
+        sent: List[float] = []
+
+        async def handler(url):
+            sent.append(now())
+            if len(sent) == 1:
+                return too_many(1, bucket_headers(5, 0, 5))
+            return ok(5, 4, 5)
+
+        await client(handler).request(send())
+        assert sent == [0, 5]
+
+    run(main)
+
+
+def test_RetryBeforeReset():
+    """A 502 that says "0 left, resets in 5 s" must not be retried after 1 s."""
+
+    async def main():
+        sent: List[float] = []
+
+        async def handler(url):
+            sent.append(now())
+            if len(sent) == 1:
+                return FakeResponse(502, bucket_headers(5, 0, 5), {})
+            return ok(5, 4, 5)
+
+        await client(handler).request(send())
+        assert sent == [0, 5]
+
+    run(main)
+
+
+ODD_BODIES = {
+    'infinity': {'retry_after': float('inf')},
+    'nan': {'retry_after': float('nan')},
+    'text': {'retry_after': 'soon'},
+    'missing': {},
+    'list': [],
+}
+
+
+@pytest.mark.parametrize('is_global', [False, True], ids=['bucket', 'global'])
+@pytest.mark.parametrize('body', ODD_BODIES.values(), ids=ODD_BODIES)
+def test_EndlessDelay_retry_after(body, is_global):
+    """A 429 without a usable time is a normal HTTP error, and doesn't stop later requests."""
+
+    async def main():
+        replies = [FakeResponse(429, {}, {**body, 'global': True} if is_global and body != [] else body)]
+
+        async def handler(url):
+            return replies.pop() if replies else ok(5, 4, 5)
+
+        http = client(handler)
+        assert await outcome(asyncio.wait_for(http.request(send()), 3600)) == 'HTTPException'
+        await asyncio.wait_for(http.request(send()), 3600)
+
+    run(main)
+
+
+@pytest.mark.parametrize('reset_after', ['inf', 'nan', 'soon', ''])
+def test_EndlessDelay_header(reset_after):
+    """The message was delivered. An odd time in the headers must not turn that into an error or a wait."""
+
+    async def main():
+        async def handler(url):
+            return ok(5, 0, reset_after)
+
+        http = client(handler)
+        for _ in range(2):
+            assert await outcome(asyncio.wait_for(http.request(send()), 3600)) == 'ok'
+
+    run(main)
+
+
+@pytest.mark.parametrize('where', ['itself', 'cause'])
+@pytest.mark.parametrize('method', ['GET', 'DELETE'])
+def test_ResetErrno(method, where):
+    """Only macOS' and Windows' numbers for "connection reset" are known. Repeating a GET or DELETE is harmless."""
+
+    async def main():
+        calls = 0
+
+        async def handler(url):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                reset = ConnectionResetError(104, 'Connection reset by peer')
+                if where == 'itself':
+                    raise reset
+                raise OSError(None, 'Can not write request body') from reset
+            return ok(5, 4, 5)
+
+        await client(handler).request(Route(method, '/channels/{channel_id}', channel_id=1))
 
     run(main)
 
@@ -398,27 +548,5 @@ def test_EvictsWaiting():
         await asyncio.sleep(0.5)
         assert bucket.outgoing == 2
         await asyncio.gather(first, second)
-
-    run(main)
-
-
-# -- found on the way, not part of the model ----------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize('errno', [54, 10054, 104], ids=['macOS', 'Windows', 'Linux'])
-def test_ResetNotRetriedOnLinux(errno):
-    """ "Connection reset by peer" is retried on macOS and Windows, but its number on Linux is missing."""
-
-    async def main():
-        calls = 0
-
-        async def handler(url):
-            nonlocal calls
-            calls += 1
-            if calls == 1:
-                raise OSError(errno, 'Connection reset by peer')
-            return ok(5, 4, 5)
-
-        await client(handler).request(send())
 
     run(main)
