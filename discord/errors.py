@@ -135,7 +135,7 @@ class HTTPException(DiscordException):
         self.text: str
         if isinstance(message, dict):
             self.code = message.get('code', 0)
-            base = message.get('message', '')
+            base = str(message.get('message') or '')
             errors = message.get('errors')
             self._errors: Optional[Dict[str, Any]] = errors
             if errors:

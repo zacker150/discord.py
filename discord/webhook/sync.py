@@ -86,16 +86,19 @@ MISSING: Any = utils.MISSING
 
 
 class DeferredLock:
-    def __init__(self, lock: threading.Lock) -> None:
-        self.lock: threading.Lock = lock
-        self.delta: Optional[float] = None
+    def __init__(self, lock: threading.RLock) -> None:
+        self.lock: threading.RLock = lock
+        self.until: float = 0.0
 
     def __enter__(self) -> Self:
         self.lock.acquire()
         return self
 
     def delay_by(self, delta: float) -> None:
-        self.delta = delta
+        self.until = max(self.until, time.monotonic() + delta)
+
+    def remaining(self) -> float:
+        return max(0.0, self.until - time.monotonic())
 
     def __exit__(
         self,
@@ -103,14 +106,16 @@ class DeferredLock:
         exc: Optional[BE],
         traceback: Optional[TracebackType],
     ) -> None:
-        if self.delta:
-            time.sleep(self.delta)
-        self.lock.release()
+        try:
+            time.sleep(self.remaining())
+        finally:
+            self.lock.release()
 
 
 class WebhookAdapter:
     def __init__(self):
-        self._locks: weakref.WeakValueDictionary[Any, threading.Lock] = weakref.WeakValueDictionary()
+        self._logging = False
+        self._locks: weakref.WeakValueDictionary[Any, threading.RLock] = weakref.WeakValueDictionary()
 
     def request(
         self,
@@ -132,7 +137,7 @@ class WebhookAdapter:
         try:
             lock = self._locks[bucket]
         except KeyError:
-            self._locks[bucket] = lock = threading.Lock()
+            self._locks[bucket] = lock = threading.RLock()
 
         if payload is not None:
             headers['Content-Type'] = 'application/json; charset=utf-8'
@@ -188,7 +193,7 @@ class WebhookAdapter:
                             pass
 
                         remaining = response.headers.get('X-Ratelimit-Remaining')
-                        if remaining == '0' and response.status_code != 429:
+                        if remaining == '0':
                             delta = utils._parse_ratelimit_header(response)
                             _log.debug(
                                 'Webhook ID %s has exhausted its rate limit bucket (retry: %s).',
@@ -201,17 +206,24 @@ class WebhookAdapter:
                             return data
 
                         if response.status_code == 429:
-                            if not response.headers.get('Via'):
-                                raise HTTPException(response, data)
+                            retry_after = utils._parse_retry_after(data)
+                            if not response.headers.get('Via') or retry_after is None:
+                                raise HTTPException(response, data if isinstance(data, dict) else str(data or ''))
                             fmt = 'Webhook ID %s is rate limited. Retrying in %.2f seconds.'
 
-                            retry_after: float = data['retry_after']  # type: ignore
-                            _log.warning(fmt, webhook_id, retry_after)
-                            time.sleep(retry_after)
+                            lock.delay_by(retry_after)
+                            # A logging handler may send to this webhook from here, and be limited too.
+                            if not self._logging:
+                                self._logging = True
+                                try:
+                                    _log.warning(fmt, webhook_id, retry_after)
+                                finally:
+                                    self._logging = False
+                            time.sleep(lock.remaining())
                             continue
 
                         if response.status_code >= 500:
-                            time.sleep(1 + attempt * 2)
+                            time.sleep(max(1 + attempt * 2, lock.remaining()))
                             continue
 
                         if response.status_code == 403:
@@ -227,7 +239,7 @@ class WebhookAdapter:
                         continue
                     raise
 
-            if response:
+            if response is not None:
                 if response.status_code >= 500:
                     raise DiscordServerError(response, data)
                 raise HTTPException(response, data)
