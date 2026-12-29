@@ -7,6 +7,7 @@ A scenario returns what it saw. SCENARIOS holds what the code as written and the
 """
 
 import asyncio
+import datetime
 import gc
 import io
 import logging
@@ -15,6 +16,7 @@ import sys
 from fake_discord import (
     FakeDiscord,
     code,
+    deliver_again,
     discord,
     dispatch,
     make_bot,
@@ -27,6 +29,11 @@ from fake_discord import (
 from discord.webhook.async_ import AsyncDeferredLock
 
 logging.disable(logging.CRITICAL)
+
+
+def refused(result):
+    """Refused because of another response, whichever exception says so."""
+    return code(result) == 40060 or isinstance(result, discord.InteractionResponded)
 
 
 def said(result):
@@ -215,10 +222,19 @@ async def delete_noise():
         await ctx.defer()
         await ctx.send('bye', delete_after=5)
 
+    async def rate_limited(*args, **kwargs):
+        raise discord.RateLimited(120)
+
+    async def channel_message(ctx):  # Message.delete, with Client(max_ratelimit_timeout=...)
+        ctx.bot.http.delete_message = rate_limited
+        await discord.PartialMessage(channel=ctx.channel, id=77).delete(delay=5)
+
     for faults, send in (
         (['ok', 'lost_disconnect'], lambda ctx: ctx.interaction.response.send_message('bye', delete_after=5)),
         (['ok', 'lost_disconnect'], lambda ctx: ctx.send('bye', delete_after=5)),
         (['ok', 'ok', 'lost_disconnect'], follow_up),  # WebhookMessage.delete
+        (['ok', 'not_json'], lambda ctx: ctx.send('bye', delete_after=5)),
+        ([], channel_message),
     ):
         await send(await make_context(FakeDiscord(faults)))
         await asyncio.sleep(10)
@@ -229,21 +245,143 @@ async def delete_noise():
 # ---- both versions behave the same here ----
 
 
+async def private_send_loses():
+    """A private message loses against a public defer. A follow-up would be public."""
+    server = FakeDiscord()
+    ctx = await make_context(server)
+    results = await asyncio.gather(outcome(ctx.defer()), outcome(ctx.send('secret', ephemeral=True)))
+    return refused(results[1]), server.visible
+
+
+async def private_typing_loses():
+    """The same for a private `ctx.typing()`: its body must not run."""
+    server = FakeDiscord()
+    ctx = await make_context(server)
+
+    async def work():
+        async with ctx.typing(ephemeral=True):
+            await ctx.send('secret')
+
+    results = await asyncio.gather(outcome(ctx.defer()), outcome(work()))
+    return refused(results[1]), server.visible
+
+
+async def private_after_lost_defer():
+    """A public defer got lost. Nobody knows what was accepted, so nothing private may follow, now or later."""
+    server = FakeDiscord(['lost_hang'])
+    ctx = await make_context(server)
+    await outcome(asyncio.wait_for(ctx.defer(), 1))
+    results = [await outcome(ctx.send('secret', ephemeral=True)) for _ in range(2)]
+
+    async def work():
+        async with ctx.typing(ephemeral=True):
+            await ctx.send('secret')
+
+    results.append(await outcome(work()))
+    return [refused(r) for r in results], server.visible
+
+
+async def private_defer_keeps_its_followup():
+    """Public calls lose against a private defer. They must not use up its one private follow-up."""
+    seen = []
+    for call in (lambda ctx: ctx.send('progress'), lambda ctx: typing_and_send(ctx), lambda ctx: defer_and_send(ctx)):
+        server = FakeDiscord()
+        ctx = await make_context(server)
+
+        async def command():
+            await ctx.defer(ephemeral=True)
+            await asyncio.sleep(1)
+            await ctx.send('secret')
+
+        results = await asyncio.gather(outcome(command()), outcome(call(ctx)))
+        seen.append((refused(results[1]), server.visible, server.public))
+    return seen
+
+
+async def typing_and_send(ctx):
+    async with ctx.typing():
+        await ctx.send('progress')
+
+
+async def defer_and_send(ctx):
+    await ctx.defer()
+    await ctx.send('progress')
+
+
 async def duplicate_event():
-    """Discord delivers one event twice. The second object must not claim that its message was sent."""
+    """Discord delivers one event twice. The second run must stop at its first answer and show nothing."""
+    seen = []
+    for first in ('send', 'defer', 'typing'):
+        server = FakeDiscord()
+        bot = make_bot(server)
+        ran = []
+
+        @bot.hybrid_command()
+        async def go(ctx):
+            if first == 'defer':
+                await ctx.defer()
+            elif first == 'typing':
+                await ctx.typing()
+            ran.append(1)
+            await ctx.send('the answer')
+            ran.append(2)
+
+        @go.error
+        async def go_error(ctx, error):
+            await ctx.send('sorry')
+
+        interaction = make_interaction(bot)
+        twin = deliver_again(interaction)
+        await dispatch(bot, interaction)
+        await dispatch(bot, twin)
+        seen.append((len(ran), server.visible, twin.response.is_done(), twin.response.type))
+    return seen
+
+
+async def duplicate_event_user_code():
+    """The same for a slash command whose handler follows up if is_done()."""
     server = FakeDiscord()
     bot = make_bot(server)
 
-    @bot.hybrid_command()
-    async def go(ctx):
+    @bot.tree.command()
+    async def go(interaction):
+        await interaction.response.send_message('the answer')
+
+    @go.error
+    async def go_error(interaction, error):
+        send = interaction.followup.send if interaction.response.is_done() else interaction.response.send_message
+        await send('sorry')
+
+    interaction = make_interaction(bot)
+    twin = deliver_again(interaction)
+    await dispatch(bot, interaction)
+    await dispatch(bot, twin)
+    return server.visible
+
+
+async def menu_check_failure():
+    """CommandTree.interaction_check refuses a context menu. Only the tree's handler answers."""
+    server = FakeDiscord()
+    bot = make_bot(server)
+
+    @bot.tree.context_menu(name='menu')
+    async def menu(interaction, user: discord.User):
         pass
 
-    first = make_interaction(bot)
-    second = make_interaction(bot)
-    second.id = first.id
-    results = [await outcome(first.response.defer()), await outcome(second.response.send_message('mine'))]
-    refused = isinstance(results[1], (discord.HTTPException, discord.InteractionResponded))
-    return said(results[0]), refused, server.visible, second.response.type
+    @menu.error
+    async def menu_error(interaction, error):
+        await interaction.response.send_message('menu failed')
+
+    @bot.tree.error
+    async def tree_error(interaction, error):
+        await interaction.response.send_message('denied')
+
+    async def check(interaction):
+        raise discord.app_commands.CheckFailure
+
+    bot.tree.interaction_check = check
+    unhandled = await dispatch(bot, make_interaction(bot, 'menu', type=2))
+    return server.visible, len(unhandled)
 
 
 async def refused_then_sent():
@@ -269,7 +407,7 @@ async def translator_answers():
     await interaction.client.tree.set_translator(Translator())
     choice = discord.app_commands.Choice(name=discord.app_commands.locale_str('x'), value='x')
     result = await outcome(asyncio.wait_for(interaction.response.autocomplete([choice]), 60))
-    return isinstance(result, (discord.HTTPException, discord.InteractionResponded))
+    return refused(result)
 
 
 async def private_defer():
@@ -293,17 +431,35 @@ async def limiter_leak():
             task.cancel()
         return ('delete', 204) in server.log
 
-    async def release_always(self, *args):
-        try:
-            if self.delta:
-                await asyncio.sleep(self.delta)
-        finally:
+    return await with_both_limiters(deletion_ran)
+
+
+async def limiter_forgets():
+    """A timeout in the limiter's sleep, after the reply to an accepted defer was read. Is that known?"""
+
+    async def known():
+        ctx = await make_context(FakeDiscord(['limited']))
+        result = await outcome(asyncio.wait_for(ctx.defer(), 0.6))
+        return said(result), ctx.interaction.response.is_done()
+
+    return await with_both_limiters(known)
+
+
+async def with_both_limiters(scenario):
+    """With the limiter as it is, and with one that never waits while it holds a reply."""
+
+    async def release_later(self, *args):
+        if self.delta:
+            asyncio.get_running_loop().call_later(self.delta, self.lock.release)
+        else:
             self.lock.release()
 
-    as_is = await deletion_ran()
-    original, AsyncDeferredLock.__aexit__ = AsyncDeferredLock.__aexit__, release_always
+    as_is = await scenario()
+    if not hasattr(AsyncDeferredLock(asyncio.Lock()), 'delta'):
+        return as_is  # the checkout has the limiter's own fix
+    original, AsyncDeferredLock.__aexit__ = AsyncDeferredLock.__aexit__, release_later
     try:
-        return as_is, await deletion_ran()
+        return as_is, await scenario()
     finally:
         AsyncDeferredLock.__aexit__ = original
 
@@ -352,6 +508,89 @@ async def late_unknown():
     return said(await outcome(ctx.send('sorry'))), server.visible
 
 
+async def private_after_public_defer():
+    """The public defer came first and is known. Discord makes the first follow-up public."""
+    server = FakeDiscord()
+    ctx = await make_context(server)
+    await ctx.defer()
+    await ctx.send('secret', ephemeral=True)
+    return server.public
+
+
+async def private_followup_used_up():
+    """The private defer came first and is known. Another task's message uses its private follow-up."""
+    server = FakeDiscord()
+    ctx = await make_context(server)
+    await ctx.defer(ephemeral=True)
+    await ctx.send('progress')
+    await ctx.send('secret')
+    return server.visible, server.public
+
+
+async def private_after_expiry():
+    """Context.send becomes an ordinary channel message after 15 minutes, also if it was meant to be private."""
+    ctx = await make_context(FakeDiscord())
+    ctx.interaction.id = discord.utils.time_snowflake(discord.utils.utcnow() - datetime.timedelta(minutes=16))
+    sent = []
+
+    async def send_message(channel_id, *, params):
+        sent.append((params.payload['content'], params.payload.get('flags', 0)))
+        return FakeDiscord().message(params.payload)
+
+    ctx.bot.http.send_message = send_message
+    await ctx.send('secret', ephemeral=True)
+    return sent
+
+
+async def user_code_after_lost_defer():
+    """User code that asks is_done() itself. Its private follow-up takes the lost defer's place."""
+    server = FakeDiscord(['lost_hang'])
+    interaction = (await make_context(server)).interaction
+    await outcome(asyncio.wait_for(interaction.response.defer(), 1))
+    await outcome(interaction.response.send_message('secret', ephemeral=True))
+    if interaction.response.is_done():
+        await interaction.followup.send('secret', ephemeral=True)
+    return server.public
+
+
+async def user_code_takes_private_followup():
+    """User code that follows up on InteractionResponded. It uses the private follow-up of another task's defer."""
+    server = FakeDiscord()
+    ctx = await make_context(server)
+    response = ctx.interaction.response
+
+    async def user_code():
+        try:
+            await response.send_message('progress')
+        except discord.InteractionResponded:
+            await ctx.interaction.followup.send('progress')
+
+    await asyncio.gather(ctx.defer(ephemeral=True), outcome(user_code()))
+    await ctx.send('secret')
+    return server.visible, server.public
+
+
+async def duplicate_after_lost_reply():
+    """The second delivery's own request got lost, so it may believe that the accepted response is its own."""
+    server = FakeDiscord(['ok', 'drop_502'])
+    ctx = await make_context(server)
+    twin = await ctx.bot.get_context(deliver_again(ctx.interaction))
+    await ctx.send('the answer')
+    return said(await outcome(twin.send('the answer'))), server.visible
+
+
+async def private_defer_taken_by_duplicate():
+    """The second delivery's private defer gets lost. Its error handler then uses the first one's private follow-up."""
+    server = FakeDiscord(['ok', 'drop_502'])
+    ctx = await make_context(server)
+    twin = await ctx.bot.get_context(deliver_again(ctx.interaction))
+    await ctx.defer(ephemeral=True)
+    await outcome(twin.defer(ephemeral=True))
+    await outcome(twin.send('sorry'))
+    await ctx.send('secret')
+    return server.visible, server.public
+
+
 DROPPED = 'ServerDisconnectedError'
 RESPONDED = 'InteractionResponded'
 SCENARIOS = [
@@ -367,18 +606,41 @@ SCENARIOS = [
     (on_error_skipped, ([], [RESPONDED]), (['CommandInvokeError'], [RESPONDED])),
     (on_command_error_skipped, [], ['HybridCommandError']),
     (failed_flag, (False, False), (True, True)),
-    (delete_noise, [DROPPED] * 3, []),
+    (delete_noise, [DROPPED] * 3 + ['JSONDecodeError', 'RateLimited'], []),
     (shown_twice, (40060, ['the answer']), ('returned', ['the answer', 'the answer'])),
     (late_unknown, (10062, []), (10062, [])),
-    (duplicate_event, *[('returned', True, [], None)] * 2),
+    (user_code_after_lost_defer, [], ['secret']),
+    (user_code_takes_private_followup, (['secret'], []), (['progress', 'secret'], ['secret'])),
+    (duplicate_after_lost_reply, (40060, ['the answer']), ('returned', ['the answer'] * 2)),
+    (private_defer_taken_by_duplicate, (['secret'], []), (['sorry', 'secret'], ['secret'])),
+    (private_send_loses, *[(True, [])] * 2),
+    (private_typing_loses, *[(True, [])] * 2),
+    (private_after_lost_defer, *[([True] * 3, [])] * 2),
+    (private_defer_keeps_its_followup, *[[(True, ['secret'], [])] * 3] * 2),
+    (duplicate_event, *[[(3, ['the answer'], False, None)] + [(2, ['the answer'], False, None)] * 2] * 2),
+    (duplicate_event_user_code, *[['the answer']] * 2),
+    (menu_check_failure, *[(['denied'], 0)] * 2),
+    (private_after_public_defer, *[['secret']] * 2),
+    (private_after_expiry, *[[('secret', 0)]] * 2),
+    (private_followup_used_up, *[(['progress', 'secret'], ['secret'])] * 2),
     (refused_then_sent, *[(50035, 'deferred_channel_message', 5)] * 2),
     (translator_answers, True, True),
     (private_defer, *[('returned', True)] * 2),
     (limiter_leak, *[(False, True)] * 2),
+    (limiter_forgets, *[(('TimeoutError', False), ('returned', True))] * 2),
     (delete_task_survives_gc, [], []),
     (defer_twice, RESPONDED, RESPONDED),
     (unanswered_for_three_seconds, 10062, 10062),
 ]
+
+# The fixed code trades one loss for another here.
+LIMITS = {
+    shown_twice,
+    duplicate_after_lost_reply,
+    private_defer_taken_by_duplicate,
+    user_code_after_lost_defer,
+    user_code_takes_private_followup,
+}
 
 
 if __name__ == '__main__':
@@ -389,6 +651,11 @@ if __name__ == '__main__':
         seen = run(scenario())
         ok = seen == expected[fixed]
         wrong += not ok
-        kind = 'same in both' if expected[0] == expected[1] else 'fixed' if fixed else 'reproduced'
+        if expected[0] == expected[1]:
+            kind = 'same in both'
+        elif scenario in LIMITS:
+            kind = 'limit'
+        else:
+            kind = 'fixed' if fixed else 'reproduced'
         print(f'{kind if ok else "UNEXPECTED":13} {scenario.__name__:29} {seen}')
     sys.exit(wrong > 0)

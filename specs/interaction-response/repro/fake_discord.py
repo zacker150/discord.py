@@ -3,6 +3,7 @@
 FakeDiscord plays the aiohttp session and applies Discord's rules for one interaction:
   * exactly one initial response is accepted, within 3 seconds; a second one gets 400 / code 40060
   * follow-ups need an accepted initial response and work for 15 minutes
+  * the first follow-up after a defer is private exactly if the defer was; every other message has its own flag
 FakeClockLoop never sleeps: when nothing is ready to run, it jumps to the next timer.
 """
 
@@ -47,7 +48,7 @@ class Reply:
         self.headers = {'content-type': 'application/json'}
 
     async def text(self, encoding='utf-8'):
-        return json.dumps(self.body)
+        return self.body if isinstance(self.body, str) else json.dumps(self.body)
 
 
 class FakeDiscord:
@@ -59,6 +60,7 @@ class FakeDiscord:
     drop_502         Discord never sees the request; the reply is a 502
     invalid          Discord refuses the request: 400 / code 50035
     limited          Discord does the work; the reply says that the rate limit is used up for one second
+    not_json         Discord does the work; the reply says that it is JSON, but is not
 
     `late_code` is what Discord answers to a second initial response after 3 seconds. The real answer is not known.
     """
@@ -67,7 +69,9 @@ class FakeDiscord:
         self.faults = list(faults)
         self.late_code = late_code
         self.accepted = None  # type of the accepted initial response
+        self.pending = None  # flags of an accepted defer that no follow-up has used yet
         self.visible = []  # messages the user can see
+        self.public = []  # those that everybody can see
         self.uploads = []  # contents of uploaded files
         self.log = []  # (request, status)
         self.started = asyncio.get_running_loop().time()
@@ -79,8 +83,13 @@ class FakeDiscord:
     def request(self, method, url, *, data=None, **kwargs):
         return _Request(self, method, str(url), data)
 
-    def message(self, content):
+    def message(self, data, *, followup=False):
+        content, flags = data.get('content'), data.get('flags', 0)
+        if followup and self.pending is not None:
+            flags, self.pending = self.pending, None
         self.visible.append(content)
+        if not flags & 64:
+            self.public.append(content)
         return {
             'id': str(1000 + len(self.visible)),
             'type': 0,
@@ -96,7 +105,7 @@ class FakeDiscord:
             'tts': False,
             'timestamp': '2026-01-01T00:00:00+00:00',
             'edited_timestamp': None,
-            'flags': 0,
+            'flags': flags,
             'components': [],
         }
 
@@ -122,7 +131,9 @@ class FakeDiscord:
             self.accepted = payload['type']
             body = {'interaction': {'id': '1', 'type': 2}}
             if self.accepted == 4:
-                body['resource'] = {'type': 4, 'message': self.message(payload['data'].get('content'))}
+                body['resource'] = {'type': 4, 'message': self.message(payload['data'])}
+            elif self.accepted == 5:
+                self.pending = (payload.get('data') or {}).get('flags', 0)
             return 'callback', 200, body
         if self.accepted is None or age > 15 * 60:
             return 'followup', 404, {'code': 10015, 'message': 'Unknown Webhook'}
@@ -131,7 +142,7 @@ class FakeDiscord:
         if method == 'DELETE':
             self.visible and self.visible.pop(0)
             return 'delete', 204, None
-        return 'followup', 200, self.message(payload.get('content'))
+        return 'followup', 200, self.message(payload, followup=True)
 
 
 class _Request:
@@ -155,7 +166,7 @@ class _Request:
             raise aiohttp.ServerDisconnectedError()
         if fault == 'lost_hang':
             await asyncio.get_running_loop().create_future()
-        reply = Reply(status, body)
+        reply = Reply(status, '{' if fault == 'not_json' else body)
         if fault == 'limited':
             reply.headers.update({'X-Ratelimit-Remaining': '0', 'X-Ratelimit-Reset-After': '1'})
         return reply
@@ -202,6 +213,13 @@ def make_interaction(bot, name='go', type=1):
         },
         state=bot._connection,
     )
+
+
+def deliver_again(interaction, name='go'):
+    """The same event, delivered a second time: a new object with the same id."""
+    twin = make_interaction(interaction.client, name)
+    twin.id = interaction.id
+    return twin
 
 
 async def make_context(server):
