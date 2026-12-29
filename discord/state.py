@@ -92,6 +92,7 @@ if TYPE_CHECKING:
     from .gateway import DiscordWebSocket
     from .ui.item import Item
     from .ui.dynamic import DynamicItem
+    from .ui.modal import Modal
     from .app_commands import CommandTree, Translator
     from .poll import Poll
 
@@ -415,6 +416,9 @@ class ConnectionState(Generic[ClientT]):
     def store_view(self, view: BaseView, message_id: Optional[int] = None) -> None:
         self._view_store.add_view(view, message_id)
 
+    def store_modal(self, modal: Modal, user_id: int) -> None:
+        self._view_store.add_modal(modal, user_id)
+
     def prevent_view_updates_for(self, message_id: int) -> Optional[BaseView]:
         return self._view_store.remove_message_tracking(message_id)
 
@@ -733,13 +737,8 @@ class ConnectionState(Generic[ClientT]):
             self.dispatch('raw_message_edit', raw)
 
         if 'components' in data:
-            try:
-                entity_id = int(data['interaction']['id'])  # pyright: ignore[reportTypedDictNotRequiredAccess]
-            except (KeyError, ValueError):
-                entity_id = raw.message_id
-
-            if self._view_store.is_message_tracked(entity_id):
-                self._view_store.update_from_message(entity_id, data['components'])
+            if self._view_store.is_message_tracked(raw.message_id):
+                self._view_store.update_from_message(raw.message_id, data['components'])
 
     def parse_message_reaction_add(self, data: gw.MessageReactionAddEvent) -> None:
         emoji = PartialEmoji.from_dict(data['emoji'])

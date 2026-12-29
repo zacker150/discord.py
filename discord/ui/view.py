@@ -40,6 +40,7 @@ from typing import (
     Type,
     Union,
 )
+from collections import Counter
 from functools import partial
 from itertools import groupby
 
@@ -234,19 +235,15 @@ class BaseView:
         self.__timeout = timeout
         self._children: List[Item[Self]] = self._init_children()
         self.id: str = os.urandom(16).hex()
-        self._cache_key: Optional[int] = None
+        # What the view store holds for this view, by message ID
+        self._snapshots: Dict[Optional[int], _ViewCacheSnapshot] = {}
         self.__cancel_callback: Optional[Callable[[BaseView], None]] = None
         self.__timeout_expiry: Optional[float] = None
         self.__timeout_task: Optional[asyncio.Task[None]] = None
-        self.__snapshot: Optional[_ViewCacheSnapshot] = None
-
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            self.__stopped: Optional[asyncio.Future[bool]] = None
-        else:
-            self.__stopped: Optional[asyncio.Future[bool]] = loop.create_future()
-
+        # What wait() returns, once the view has finished
+        self.__result: Optional[bool] = None
+        # Only created by wait(), because the view may be made without a running event loop
+        self.__stopped: Optional[asyncio.Future[bool]] = None
         self._total_children: int = len(tuple(self.walk_children()))
 
     def _is_layout(self) -> bool:
@@ -332,33 +329,12 @@ class BaseView:
 
     @timeout.setter
     def timeout(self, value: Optional[float]) -> None:
-        # If the timeout task is already running this allows it to update
-        # the expiry while it's running
-        if self.__timeout_task is not None:
-            if value is not None:
-                self.__timeout_expiry = time.monotonic() + value
-            else:
-                self.__timeout_expiry = None
-
         self.__timeout = value
+        if self.__cancel_callback is not None:
+            self.__restart_timeout()
 
     def _add_count(self, value: int) -> None:
         self._total_children = max(0, self._total_children + value)
-
-    @property
-    def _snapshot(self) -> Optional[_ViewCacheSnapshot]:
-        return self.__snapshot
-
-    def _get_snapshot_diff(self) -> Optional[_ViewCacheSnapshot]:
-        if self.__snapshot is None:
-            self.__snapshot = self._get_snapshot()
-            return None
-
-        newer = self._get_snapshot()
-        diff = _ViewCacheSnapshot.diff(older=self.__snapshot, newer=newer)
-        # Update our snapshot to the newer version after diffing it
-        self.__snapshot = newer
-        return diff
 
     def _get_snapshot(self) -> _ViewCacheSnapshot:
         snapshot = _ViewCacheSnapshot()
@@ -602,25 +578,38 @@ class BaseView:
     def _start_listening_from_store(self, store: ViewStore) -> None:
         self.__cancel_callback = partial(store.remove_view)  # type: ignore
         if self.timeout:
-            if self.__timeout_task is not None:
-                self.__timeout_task.cancel()
+            self.__restart_timeout()
 
+    def __restart_timeout(self) -> None:
+        if self.__timeout_task is not None:
+            self.__timeout_task.cancel()
+            self.__timeout_task = None
+
+        if self.timeout is None:
+            self.__timeout_expiry = None
+        else:
             self.__timeout_expiry = time.monotonic() + self.timeout
             self.__timeout_task = asyncio.create_task(self.__timeout_task_impl())
 
+    def __finish(self, result: bool) -> None:
+        if self.__result is None:
+            self.__result = result
+            if self.__stopped is not None:
+                self.__stopped.set_result(result)
+
     def _dispatch_timeout(self):
-        if self.__stopped is None or self.__stopped.done():
+        if self.__result is not None:
             return
 
         if self.__cancel_callback:
             self.__cancel_callback(self)
             self.__cancel_callback = None
 
-        self.__stopped.set_result(True)
+        self.__finish(True)
         asyncio.create_task(self.on_timeout(), name=f'discord-ui-view-timeout-{self.id}')
 
     def _dispatch_item(self, item: Item[Any], interaction: Interaction[ClientT]) -> Optional[asyncio.Task[None]]:
-        if self.__stopped is None or self.__stopped.done():
+        if self.__result is not None:
             return None
 
         return asyncio.create_task(self._scheduled_task(item, interaction), name=f'discord-ui-view-dispatch-{self.id}')
@@ -652,8 +641,7 @@ class BaseView:
 
         This operation cannot be undone.
         """
-        if self.__stopped is not None and not self.__stopped.done():
-            self.__stopped.set_result(False)
+        self.__finish(False)
 
         self.__timeout_expiry = None
         if self.__timeout_task is not None:
@@ -666,10 +654,7 @@ class BaseView:
 
     def is_finished(self) -> bool:
         """:class:`bool`: Whether the view has finished interacting."""
-        if self.__stopped is None:
-            return False
-
-        return self.__stopped.done()
+        return self.__result is not None
 
     def is_dispatching(self) -> bool:
         """:class:`bool`: Whether the view has been added for dispatching purposes."""
@@ -697,10 +682,14 @@ class BaseView:
             If ``True``, then the view timed out. If ``False`` then
             the view finished normally.
         """
+        if self.__result is not None:
+            return self.__result
+
         if self.__stopped is None:
             self.__stopped = asyncio.get_running_loop().create_future()
 
-        return await self.__stopped
+        # The future is shared, so cancelling one waiting task must not cancel it
+        return await asyncio.shield(self.__stopped)
 
     def walk_children(self) -> Generator[Item[Any], None, None]:
         """An iterator that recursively walks through all the children of this view
@@ -898,14 +887,19 @@ class LayoutView(BaseView):
 
 class ViewStore:
     def __init__(self, state: ConnectionState):
-        # entity_id: {(component_type, custom_id): Item}
-        self._views: Dict[Optional[int], Dict[Tuple[int, str], Item[BaseView]]] = {}
+        # message_id: {(component_type, custom_id): (the view that stored it, Item)}
+        self._views: Dict[Optional[int], Dict[Tuple[int, str], Tuple[BaseView, Item[BaseView]]]] = {}
         # message_id: View
         self._synced_message_views: Dict[int, BaseView] = {}
-        # custom_id: Modal
-        self._modals: Dict[str, Modal] = {}
+        # (custom_id, user_id): Modal, where a user_id of None is for submissions from anyone
+        self._modals: Dict[Tuple[str, Optional[int]], Modal] = {}
         # component_type is the key
         self._dynamic_items: Dict[re.Pattern[str], Type[DynamicItem[Item[Any]]]] = {}
+        # The keys of the above that were added with add_dynamic_items
+        self._registered_dynamic_items: Set[re.Pattern[str]] = set()
+        # How many messages of views need each key. This doesn't refer to the views themselves,
+        # since a view with only dynamic items may never finish.
+        self._dynamic_item_uses: Counter[re.Pattern[str]] = Counter()
         self._state: ConnectionState = state
         self.__tasks: Set[asyncio.Task[None]] = set()
 
@@ -915,7 +909,7 @@ class ViewStore:
         views = {
             item.view.id: item.view
             for items in self._views.values()
-            for item in items.values()
+            for _, item in items.values()
             if item.view and item.view.is_persistent()
         }
         # fmt: on
@@ -929,59 +923,88 @@ class ViewStore:
         for item in items:
             pattern = item.__discord_ui_compiled_template__
             self._dynamic_items[pattern] = item
+            self._registered_dynamic_items.add(pattern)
 
     def remove_dynamic_items(self, *items: Type[DynamicItem[Item[Any]]]) -> None:
         for item in items:
             pattern = item.__discord_ui_compiled_template__
             self._dynamic_items.pop(pattern, None)
+            self._registered_dynamic_items.discard(pattern)
 
-    def add_view(self, view: BaseView, message_id: Optional[int] = None) -> None:
-        view._start_listening_from_store(self)
-        if view.__discord_ui_modal__:
-            self._modals[view.custom_id] = view  # type: ignore
+    def _release_dynamic_items(self, patterns: Set[re.Pattern[str]]) -> None:
+        for pattern in patterns:
+            self._dynamic_item_uses[pattern] -= 1
+            if not self._dynamic_item_uses[pattern]:
+                del self._dynamic_item_uses[pattern]
+                if pattern not in self._registered_dynamic_items:
+                    self._dynamic_items.pop(pattern, None)
+
+    def _remove_items(self, view: BaseView, message_id: Optional[int], keys: Set[Tuple[int, str]]) -> None:
+        dispatch_info = self._views.get(message_id)
+        if dispatch_info is None:
             return
 
+        for key in keys:
+            # Another view on the same message may have replaced the item
+            if key in dispatch_info and dispatch_info[key][0] is view:
+                del dispatch_info[key]
+
+        if not dispatch_info:
+            del self._views[message_id]
+
+    def add_modal(self, modal: Modal, user_id: Optional[int] = None) -> None:
+        modal._start_listening_from_store(self)
+        key = (modal.custom_id, user_id)
+        modal._stored_keys.add(key)
+        self._modals[key] = modal
+
+    def add_view(self, view: BaseView, message_id: Optional[int] = None) -> None:
+        if view.__discord_ui_modal__:
+            self.add_modal(view)  # type: ignore
+            return
+
+        view._start_listening_from_store(self)
         dispatch_info = self._views.get(message_id, {})
         is_fully_dynamic = True
-        snapshot = view._get_snapshot_diff()
+        older = view._snapshots.get(message_id, _ViewCacheSnapshot())
+        newer = view._snapshots[message_id] = view._get_snapshot()
         for item in view.walk_children():
             if isinstance(item, DynamicItem):
                 pattern = item.__discord_ui_compiled_template__
                 self._dynamic_items[pattern] = item.__class__
             elif item.is_dispatchable():
-                dispatch_info[(item.type.value, item.custom_id)] = item  # type: ignore
+                dispatch_info[(item.type.value, item.custom_id)] = (view, item)  # type: ignore
                 is_fully_dynamic = False
 
-        if snapshot is not None:
-            for key in snapshot.items:
-                dispatch_info.pop(key, None)
-            for key in snapshot.dynamic_items:
-                self._dynamic_items.pop(key, None)
-
-        view._cache_key = message_id
         if dispatch_info:
             self._views[message_id] = dispatch_info
+
+        removed = _ViewCacheSnapshot.diff(older=older, newer=newer)
+        self._remove_items(view, message_id, removed.items)
+        self._dynamic_item_uses.update(newer.dynamic_items - older.dynamic_items)
+        self._release_dynamic_items(removed.dynamic_items)
 
         if message_id is not None and not is_fully_dynamic:
             self._synced_message_views[message_id] = view
 
     def remove_view(self, view: BaseView) -> None:
         if view.__discord_ui_modal__:
-            self._modals.pop(view.custom_id, None)  # type: ignore
+            for key in view._stored_keys:  # type: ignore
+                if self._modals.get(key) is view:
+                    del self._modals[key]
+            view._stored_keys.clear()  # type: ignore
             return
 
-        dispatch_info = self._views.get(view._cache_key)
-        snapshot = view._snapshot
-        if dispatch_info and snapshot:
-            for key in snapshot.items:
-                dispatch_info.pop(key, None)
-            for key in snapshot.dynamic_items:
-                self._dynamic_items.pop(key, None)
+        for message_id, snapshot in view._snapshots.items():
+            # Dynamic items on a message with no other items keep working after the view has finished
+            if message_id in self._views:
+                self._release_dynamic_items(snapshot.dynamic_items)
 
-        if dispatch_info is not None and len(dispatch_info) == 0:
-            self._views.pop(view._cache_key, None)
+            self._remove_items(view, message_id, snapshot.items)
+            if message_id is not None and self._synced_message_views.get(message_id) is view:
+                del self._synced_message_views[message_id]
 
-        self._synced_message_views.pop(view._cache_key, None)  # type: ignore
+        view._snapshots.clear()
 
     async def schedule_dynamic_item_call(
         self,
@@ -1061,19 +1084,20 @@ class ViewStore:
         key = (component_type, custom_id)
 
         # The entity_id can either be message_id, interaction_id, or None in that priority order.
-        item: Optional[Item[BaseView]] = None
+        entry: Optional[Tuple[BaseView, Item[BaseView]]] = None
         if message_id is not None:
-            item = self._views.get(message_id, {}).get(key)
+            entry = self._views.get(message_id, {}).get(key)
 
-        if item is None:
+        if entry is None:
             # Fallback to None message_id searches in case a persistent view
             # was added without an associated message_id
-            item = self._views.get(None, {}).get(key)
+            entry = self._views.get(None, {}).get(key)
 
         # If 3 lookups failed at this point then just discard it
-        if item is None:
+        if entry is None:
             return
 
+        _, item = entry
         if item.view is None:
             _log.warning('View interaction referencing unknown view for item %s. Discarding', item)
             return
@@ -1089,7 +1113,11 @@ class ViewStore:
         components: List[ModalSubmitComponentInteractionDataPayload],
         resolved: ResolvedDataPayload,
     ) -> None:
-        modal = self._modals.get(custom_id)
+        modal = self._modals.get((custom_id, interaction.user.id))
+        if modal is None:
+            # Fallback to a modal that was added without being sent to a user
+            modal = self._modals.get((custom_id, None))
+
         if modal is None:
             _log.debug('Modal interaction referencing unknown custom_id %s. Discarding', custom_id)
             return

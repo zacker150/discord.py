@@ -2108,6 +2108,9 @@ class Webhook(BaseWebhook):
             if isinstance(self._state, _WebhookState) and view.is_dispatchable():
                 raise ValueError('Webhook views with interactable components require an associated state with the webhook')
 
+        if view is not MISSING and not isinstance(self._state, _WebhookState):
+            self._state.prevent_view_updates_for(message_id)
+
         previous_mentions: Optional[AllowedMentions] = getattr(self._state, 'allowed_mentions', None)
         with handle_message_parameters(
             content=content,
