@@ -34,7 +34,7 @@ if __name__ == '__main__':
     # The slowest case first, so that it doesn't run alone at the end
     names = sys.argv[1:] or sorted(CASES, key=lambda name: name != 'heartbeat_thread_outlives_loop')
     failed = 0
-    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+    with concurrent.futures.ThreadPoolExecutor(4) as pool:
         for name, (result, seconds) in zip(names, pool.map(one, names)):
             verdict = {0: 'BUG', 3: 'ok '}.get(result.returncode, 'ERR')
             failed += result.returncode != (3 if name in NOT_BUGS else 0)

@@ -374,7 +374,8 @@ HostBreaks(l) ==
 (* a RESUME can tell.                                                      *)
 SessionBreaks(l) ==
     /\ Polling(l) /\ ws[cur[l]].phase = "resuming" /\ sessLive /\ ~badSeq /\ Fault
-    /\ sessLive' = FALSE /\ badSeq' = FALSE \/ sessLive' = TRUE /\ badSeq' = TRUE
+    /\ \/ sessLive' = FALSE /\ badSeq' = FALSE
+       \/ sessLive' = TRUE /\ badSeq' = TRUE
     /\ UNCHANGED <<ws, cws, pc, cur, par, exc, failed, hot, closing, closer, opening, ready, loopAttr, loopAlive,
                    http, host>>
 
@@ -730,6 +731,11 @@ Connects ==
 (* close() finishes, connect() returns, and no socket is left open.        *)
 CloseCompletes ==
     \A l \in Openings : closing[l] ~> (closer[l] = "done" /\ Finished(l) /\ \A w \in Sockets : ws[w].owner = l => ws[w].sock # "open")
+
+(* The part of CloseCompletes that a user notices. CloseCompletes implies  *)
+(* it.                                                                     *)
+CloseStopsConnect ==
+    \A l \in Openings : closing[l] ~> (Finished(l) /\ \A w \in Sockets : ws[w].owner = l => ws[w].sock # "open")
 
 (* No heartbeat thread is stuck once the event loop is gone.               *)
 ThreadsEnd == ~loopAlive ~> (\A w \in Sockets : ws[w].thr \in {"none", "dead"})
