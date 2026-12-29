@@ -62,7 +62,8 @@ from .installs import AppCommandContext, AppInstallationType
 from .translator import Translator, locale_str
 from ..errors import ClientException, HTTPException
 from ..enums import AppCommandType, InteractionType
-from ..utils import MISSING, _get_as_snowflake, _iscoroutinefunction, _is_submodule, _shorten
+from ..object import Object
+from ..utils import MISSING, _get_as_snowflake, _iscoroutinefunction, _shorten
 from .._types import ClientT
 
 
@@ -766,10 +767,23 @@ class CommandTree(Generic[ClientT]):
                 base.extend(cmd for ((_, g, _), cmd) in self._context_menus.items() if g == guild_id)
                 return base
 
-    def _remove_with_module(self, name: str) -> None:
+    def _remove_exact(
+        self,
+        command: Union[Command[Any, ..., Any], Group],
+        guild: Optional[Snowflake] = MISSING,
+        guilds: Sequence[Snowflake] = MISSING,
+    ) -> None:
+        # Undoes add_command with the same arguments, but leaves a different command with the same name alone
+        guild_ids = _retrieve_guild_ids(command, guild, guilds)
+        targets = [None] if guild_ids is None else [Object(id=guild_id) for guild_id in guild_ids]
+        for target in targets:
+            if self.get_command(command.name, guild=target) is command:
+                self.remove_command(command.name, guild=target)
+
+    def _remove_with_module(self, owns_module: Callable[[Optional[str]], bool]) -> None:
         remove: List[Any] = []
         for key, cmd in self._context_menus.items():
-            if cmd.module is not None and _is_submodule(name, cmd.module):
+            if owns_module(cmd.module):
                 remove.append(key)
 
         for key in remove:
@@ -777,7 +791,7 @@ class CommandTree(Generic[ClientT]):
 
         remove = []
         for key, cmd in self._global_commands.items():
-            if cmd.module is not None and _is_submodule(name, cmd.module):
+            if owns_module(cmd.module):
                 remove.append(key)
 
         for key in remove:
@@ -786,7 +800,7 @@ class CommandTree(Generic[ClientT]):
         for mapping in self._guild_commands.values():
             remove = []
             for key, cmd in mapping.items():
-                if cmd.module is not None and _is_submodule(name, cmd.module):
+                if owns_module(cmd.module):
                     remove.append(key)
 
             for key in remove:

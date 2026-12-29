@@ -24,6 +24,7 @@ DEALINGS IN THE SOFTWARE.
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import discord
 import logging
@@ -37,7 +38,6 @@ from typing import (
     Coroutine,
     Dict,
     Generator,
-    Iterable,
     List,
     Optional,
     TYPE_CHECKING,
@@ -719,82 +719,78 @@ class Cog(metaclass=CogMeta):
 
     async def _inject(self, bot: BotBase, override: bool, guild: Optional[Snowflake], guilds: Sequence[Snowflake]) -> Self:
         cls = self.__class__
+        loaded = False
 
-        # we'll call this first so that errors can propagate without
-        # having to worry about undoing anything
-        await maybe_coroutine(self.cog_load)
+        try:
+            if self.__cog_app_commands_group__:
+                bot.tree.add_command(self.__cog_app_commands_group__, override=override, guild=guild, guilds=guilds)
 
-        # realistically, the only thing that can cause loading errors
-        # is essentially just the command loading, which raises if there are
-        # duplicates. When this condition is met, we want to undo all what
-        # we've added so far for some form of atomic loading.
-        for index, command in enumerate(self.__cog_commands__):
-            command.cog = self
-            if command.parent is None:
-                try:
+            await maybe_coroutine(self.cog_load)
+            loaded = True
+
+            for command in self.__cog_commands__:
+                command.cog = self
+                if command.parent is None:
                     bot.add_command(command)
-                except Exception as e:
-                    # undo our additions
-                    for to_undo in self.__cog_commands__[:index]:
-                        if to_undo.parent is None:
-                            bot.remove_command(to_undo.name)
-                    try:
-                        await maybe_coroutine(self.cog_unload)
-                    finally:
-                        raise e
 
-        # check if we're overriding the default
-        if cls.bot_check is not Cog.bot_check:
-            bot.add_check(self.bot_check)
+            # check if we're overriding the default
+            if cls.bot_check is not Cog.bot_check:
+                bot.add_check(self.bot_check)
 
-        if cls.bot_check_once is not Cog.bot_check_once:
-            bot.add_check(self.bot_check_once, call_once=True)
+            if cls.bot_check_once is not Cog.bot_check_once:
+                bot.add_check(self.bot_check_once, call_once=True)
 
-        # while Bot.add_listener can raise if it's not a coroutine,
-        # this precondition is already met by the listener decorator
-        # already, thus this should never raise.
-        # Outside of, memory errors and the like...
-        for name, method_name in self.__cog_listeners__:
-            bot.add_listener(getattr(self, method_name), name)
+            for name, method_name in self.__cog_listeners__:
+                bot.add_listener(getattr(self, method_name), name)
 
-        # Only do this if these are "top level" commands
-        if not self.__cog_app_commands_group__:
-            for command in self.__cog_app_commands__:
-                # This is already atomic
-                bot.tree.add_command(command, override=override, guild=guild, guilds=guilds)
+            # Only do this if these are "top level" commands
+            if not self.__cog_app_commands_group__:
+                for command in self.__cog_app_commands__:
+                    # This is already atomic
+                    bot.tree.add_command(command, override=override, guild=guild, guilds=guilds)
+        except (Exception, asyncio.CancelledError):
+            # cog_load can fail or be cancelled, and adding a command raises if there are duplicates
+            self._remove_from_bot(bot, guild=guild, guilds=guilds)
+            if loaded:
+                await self._call_cog_unload()
+            raise
 
         return self
 
-    async def _eject(self, bot: BotBase, guild_ids: Optional[Iterable[int]]) -> None:
+    def _remove_from_bot(self, bot: BotBase, guild: Optional[Snowflake], guilds: Sequence[Snowflake]) -> None:
+        # Removes whatever _inject added, and nothing that belongs to someone else
         cls = self.__class__
 
+        for command in self.__cog_commands__:
+            if command.parent is None and bot.all_commands.get(command.name) is command:
+                bot.remove_command(command.name)
+
+        if self.__cog_app_commands_group__:
+            bot.tree._remove_exact(self.__cog_app_commands_group__, guild=guild, guilds=guilds)
+        else:
+            for command in self.__cog_app_commands__:
+                bot.tree._remove_exact(command, guild=guild, guilds=guilds)
+
+        for name, method_name in self.__cog_listeners__:
+            bot.remove_listener(getattr(self, method_name), name)
+
+        if cls.bot_check is not Cog.bot_check:
+            bot.remove_check(self.bot_check)
+
+        if cls.bot_check_once is not Cog.bot_check_once:
+            bot.remove_check(self.bot_check_once, call_once=True)
+
+    async def _call_cog_unload(self) -> None:
         try:
-            for command in self.__cog_commands__:
-                if command.parent is None:
-                    bot.remove_command(command.name)
+            await maybe_coroutine(self.cog_unload)
+        except Exception:
+            _log.exception('Ignoring exception in cog unload for Cog %r (%r)', self.__class__, self.qualified_name)
 
-            if not self.__cog_app_commands_group__:
-                for command in self.__cog_app_commands__:
-                    guild_ids = guild_ids or command._guild_ids
-                    if guild_ids is None:
-                        bot.tree.remove_command(command.name)
-                    else:
-                        for guild_id in guild_ids:
-                            bot.tree.remove_command(command.name, guild=discord.Object(id=guild_id))
-
-            for name, method_name in self.__cog_listeners__:
-                bot.remove_listener(getattr(self, method_name), name)
-
-            if cls.bot_check is not Cog.bot_check:
-                bot.remove_check(self.bot_check)
-
-            if cls.bot_check_once is not Cog.bot_check_once:
-                bot.remove_check(self.bot_check_once, call_once=True)
+    async def _eject(self, bot: BotBase, guild: Optional[Snowflake], guilds: Sequence[Snowflake]) -> None:
+        try:
+            self._remove_from_bot(bot, guild=guild, guilds=guilds)
         finally:
-            try:
-                await maybe_coroutine(self.cog_unload)
-            except Exception:
-                _log.exception('Ignoring exception in cog unload for Cog %r (%r)', cls, self.qualified_name)
+            await self._call_cog_unload()
 
 
 class GroupCog(Cog):
