@@ -290,7 +290,9 @@ class VoiceConnectionState:
     @property
     def can_encrypt(self) -> bool:
         with self.dave_lock:
-            return self.dave_protocol_version != 0 and self.dave_session is not None and self._dave_has_key(self.dave_session)
+            return (
+                self.dave_protocol_version != 0 and self.dave_session is not None and self._dave_has_key(self.dave_session)
+            )
 
     @staticmethod
     def _dave_has_key(session: davey.DaveSession) -> bool:
