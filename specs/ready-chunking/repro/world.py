@@ -7,6 +7,7 @@
 """
 
 import asyncio
+import gc
 import json
 import selectors
 import time
@@ -33,6 +34,8 @@ class JumpingSelector(selectors.SelectSelector):
 
 
 def run(coro):
+    """Returns the messages of exceptions that nobody handled, such as "Task exception was never retrieved"."""
+    unhandled = []
     selector = JumpingSelector()
     loop = asyncio.SelectorEventLoop(selector)
     loop.time = lambda: selector.now
@@ -40,11 +43,18 @@ def run(coro):
     time.time = lambda: 1e9 + selector.now  # GatewayRatelimiter uses the wall clock.
     try:
         asyncio.set_event_loop(loop)
-        return loop.run_until_complete(asyncio.wait_for(coro, 100_000))
+        loop.set_exception_handler(lambda _, context: unhandled.append(f'{context["message"]}: {context.get("exception")!r}'))
+        try:
+            loop.run_until_complete(asyncio.wait_for(coro, 100_000))
+        finally:
+            left = asyncio.all_tasks(loop)
+            for task in left:
+                task.cancel()
+            loop.run_until_complete(asyncio.gather(*left, asyncio.sleep(0), return_exceptions=True))
+        del left, coro
+        gc.collect()
+        return unhandled
     finally:
-        for task in asyncio.all_tasks(loop):
-            task.cancel()
-        loop.run_until_complete(asyncio.sleep(0))
         time.time = real_time
         asyncio.set_event_loop(None)
         loop.close()
@@ -174,6 +184,18 @@ class World:
             'nonce': request['nonce'],
         }
         await self.event('GUILD_MEMBERS_CHUNK', data, shard)
+
+    async def rate_limited(self, request, retry_after, shard=0):
+        """Discord refuses a member request."""
+        meta = {'guild_id': str(request['guild_id']), 'nonce': request['nonce']}
+        await self.event('RATE_LIMITED', {'opcode': 8, 'retry_after': retry_after, 'meta': meta}, shard)
+
+    async def reopen(self):
+        """close(), clear() and new connections that have had no READY yet."""
+        await self.client.close()
+        self.client.clear()
+        await self.__aenter__()
+        self.events.clear()
 
     def count(self, *event):
         return self.events.count(event)

@@ -4,6 +4,7 @@
 """
 
 import asyncio
+import sys
 
 import pytest
 
@@ -78,6 +79,31 @@ async def test_gather_cancel():
 
 
 @bug
+@pytest.mark.skipif(sys.version_info >= (3, 12), reason='wait_for only swallows cancellations before Python 3.12')
+@pytest.mark.parametrize('shards', [None, 1])
+@pytest.mark.parametrize('phase', ['guilds', 'members'])
+def test_swallowed_cancel(shards, phase):
+    """A second READY while the first one's guilds or members arrive. The old ready task goes on."""
+
+    async def main():
+        async with World(shards=shards) as w:
+            await w.ready(1)
+            await settle()
+            await w.guild_create(1, members=BIG if phase == 'members' else 1)
+            await asyncio.sleep(3 if phase == 'members' else 0)
+            await w.ready(1)
+            await asyncio.sleep(1.5)
+            await w.guild_create(1, members=1)
+            assert w.count('ready') == 0
+            await asyncio.sleep(1)
+            assert w.count('ready') == 0  # 2 s after the last guild at the earliest.
+            await asyncio.sleep(10)
+            assert w.count('ready') == 1
+
+    run(main())
+
+
+@bug
 @scenario
 async def test_old_queue():
     """A guild queued before a shard's second READY must not be announced from the old session."""
@@ -106,10 +132,10 @@ async def test_late_guild():
         assert w.count('guild_available', 2) == 1
 
 
-@bug
+@pytest.mark.xfail(sys.version_info >= (3, 12), reason='bug', strict=True, raises=AssertionError)
 @scenario
 async def test_late_guild_same_tick():
-    """A guild arrives in the same loop iteration in which the 2 second timer fires."""
+    """A guild arrives in the same loop iteration in which the 2 second timer fires. Only since Python 3.12."""
     async with World() as w:
         await w.ready(1)
         await settle()
@@ -276,6 +302,7 @@ async def test_owned_send_cancel():
         guild = w.client.get_guild(1)
         w.use_up_rate_limit()
         first = asyncio.create_task(asyncio.wait_for(guild.chunk(), 5))
+        await settle()
         second = asyncio.create_task(guild.chunk())
         await asyncio.sleep(120)
         assert isinstance(first.exception(), asyncio.TimeoutError)
@@ -336,7 +363,10 @@ async def test_no_answer():
         await settle()
         w.connect()
         await w.event('RESUMED', {})
-        assert await finishes(task)
+        await asyncio.sleep(31)
+        assert len(w.requests()) == 1, 'the members were not requested again'
+        await w.answer(w.requests()[0])
+        assert await finishes(task) and len(task.result()) == 3
 
 
 @bug
@@ -347,22 +377,41 @@ async def test_no_answer_rate_limited():
         await ready_client(w, 1)
         task = asyncio.create_task(w.client.get_guild(1).chunk())
         await settle()
-        nonce = w.requests()[0]['nonce']
-        await w.event('RATE_LIMITED', {'opcode': 8, 'retry_after': 20.5, 'meta': {'guild_id': '1', 'nonce': nonce}})
+        await w.rate_limited(w.requests()[0], 20.5)
+        await asyncio.sleep(20.4)
+        assert len(w.requests()) == 1
+        await asyncio.sleep(0.2)
+        assert len(w.requests()) == 2, 'the members were not requested again'
+        await w.answer(w.requests()[1])
         assert await finishes(task)
 
 
 @bug
 @scenario
-async def test_no_answer_later_call():
-    """The library itself gave up on a guild's members at startup. A later chunk() must ask again."""
+async def test_no_answer_restarted_bot():
+    """A bot that restarts within 30 s is refused the members of every guild. It never gets them."""
     async with World() as w:
         await w.ready(1)
-        await w.guild_create(1, members=BIG)  # Never answered.
-        await asyncio.sleep(3600)
-        assert w.client.is_ready()
-        task = asyncio.create_task(w.client.get_guild(1).chunk())
+        await w.guild_create(1, members=BIG)
         await settle()
+        await w.rate_limited(w.requests()[0], 25)
+        await asyncio.sleep(60)
+        assert w.client.is_ready()
+        assert len(w.requests()) == 2
+
+
+@bug
+@scenario
+async def test_no_answer_outage():
+    """The guild goes down before it answers. When it's back, nobody asks for its members again."""
+    async with World() as w:
+        await ready_client(w, 1)
+        asyncio.create_task(w.client.get_guild(1).chunk())
+        await settle()
+        await w.guild_down(1)
+        await asyncio.sleep(600)
+        await w.guild_create(1, members=BIG)
+        await asyncio.sleep(60)
         assert len(w.requests()) == 2
 
 
@@ -449,3 +498,50 @@ async def test_closing_chunk():
         await settle()
         await w.client.close()
         assert await finishes(task)
+
+
+@bug
+@pytest.mark.parametrize('shards', [None, 1])
+def test_closing_reopened(shards):
+    """close(), clear() and a new login within 2 seconds. The old ready task makes the new opening ready."""
+
+    async def main():
+        async with World(shards=shards) as w:
+            await w.ready(1)
+            await settle()
+            await w.reopen()
+            await asyncio.sleep(60)
+            assert not w.client.is_ready()
+
+    run(main())
+
+
+@bug
+@scenario
+async def test_closing_reopened_shards():
+    """Shard 0 once got a second READY, so its old task is still in `_ready_tasks` after close() and clear()."""
+    async with World(shards=2) as w:
+        other = 1 << 22  # A guild on shard 1.
+        await w.ready(1, shard=0)
+        await w.ready(other, shard=1)
+        await asyncio.sleep(10)
+        await w.ready(1, shard=0)
+        await asyncio.sleep(10)
+        await w.reopen()
+        await w.ready(other, shard=1)
+        await asyncio.sleep(10)
+        assert not w.client.is_ready(), 'ready, although shard 0 has not logged in'
+
+
+@bug
+@scenario
+async def test_closing_event():
+    """close() while a joined guild's members load. The event comes seconds after close() returned."""
+    async with World() as w:
+        await ready_client(w)
+        await w.guild_create(7, members=BIG, available=False)
+        await settle()
+        await w.client.close()
+        w.events.clear()
+        await asyncio.sleep(60)
+        assert w.events == []

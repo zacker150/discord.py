@@ -19,7 +19,11 @@ CONSTANTS
     MaxReady,       \* How many READY events arrive in total.
     MaxEvents,      \* How many `_chunk_and_dispatch` tasks can be started.
     MaxChanges,     \* How often a guild goes down, is left or is joined.
+    MaxFaults,      \* How often a connection dies or Discord refuses a request.
     CanClose,       \* Whether Client.close() may be called.
+    CanReopen,      \* Whether Client.clear() may follow it, and new logins.
+    OldPython,      \* Python 3.8 to 3.11, where asyncio.wait_for can ignore a cancellation.
+    CacheCallers,   \* The Callers that pass cache=True while the member cache is off. Usually {}, which skips this part.
     Fixed
 
 \* Values for ShardOf.
@@ -29,7 +33,8 @@ TwoShards == [g \in Guilds |-> IF g = "g1" THEN "s1" ELSE "s2"]
 Interchangeable == Permutations(Callers)
 
 AllBugs == {"TaskRef", "GatherCancel", "LateGuild", "SendKillsReady", "SendKillsEvent", "WrongEvent", "Phantom",
-            "ShardClear", "OwnedSend", "LostWakeup", "NoAnswer", "Evicted", "QueryLeak", "Closing"}
+            "ShardClear", "OwnedSend", "LostWakeup", "NoAnswer", "Evicted", "QueryLeak", "Closing", "CacheIgnored",
+            "SwallowedCancel"}
 ASSUME Fixed \subseteq AllBugs
 ASSUME Sharded \/ Cardinality(Shards) = 1
 
@@ -46,7 +51,10 @@ VARIABLES
               \*   "none"    no entry
               \*   "unsent"  registered, the send is in progress
               \*   "dropped" registered, but its send was given up: Discord never saw it
-              \*   "sent"    Discord may answer, or never answer, or send only some of the chunks
+              \*   "sent"    Discord has it
+              \*   "lost"    sent, but it went into a dead connection or an outage, or Discord refused it: no answer
+              \*   "again"   with "NoAnswer" fixed: it will be sent again. Until then an answer still counts.
+              \*   "resend"  with "NoAnswer" fixed: that send is in progress
     nready,   \* READY events so far
     latest,   \* [Shards -> 0..MaxReady] the shard's last READY
     queue,    \* [Idx -> Seq(entry)] the asyncio.Queue objects
@@ -59,14 +67,18 @@ VARIABLES
     user,     \* [Users -> record]
     ready,    \* `Client._ready`
     closed,   \* Client.close() has finished
+    reopened, \* Client.clear() was called after that
     changes,  \* counts up to MaxChanges
+    conn,     \* [Shards -> ...] "up", or "dead": the peer is gone, and the session will be resumed or replaced
+    faults,   \* counts up to MaxFaults
+    uncached, \* the guilds whose request was started with cache=False
     \* Only for the properties:
     owed,     \* [Guilds -> BOOLEAN] a GUILD_CREATE arrived and no event about it was dispatched yet
     shown,    \* [Shards -> BOOLEAN] on_ready (on_shard_ready) was dispatched for the shard's last READY
     bad       \* names of wrong things that happened
 
-vars == <<srv, cache, req, nready, latest, queue, curq, rt, rtasks, agg, rtask, ev, user, ready, closed, changes, owed,
-          shown, bad>>
+vars == <<srv, cache, req, nready, latest, queue, curq, rt, rtasks, agg, rtask, ev, user, ready, closed, reopened, changes,
+          conn, faults, uncached, owed, shown, bad>>
 
 (***************************************************************************)
 (* An entry is a Guild object that a task holds, with its request future.  *)
@@ -101,7 +113,11 @@ Init ==
     /\ user = [c \in Users |-> [st |-> "idle", g |-> "none", fut |-> "idle"]]
     /\ ready = FALSE
     /\ closed = FALSE
+    /\ reopened = FALSE
     /\ changes = 0
+    /\ conn = [s \in Shards |-> "up"]
+    /\ faults = 0
+    /\ uncached = {}
     /\ owed = [g \in Guilds |-> FALSE]
     /\ shown = [s \in Shards |-> FALSE]
     /\ bad = {}
@@ -135,7 +151,8 @@ FreezeQueue(q, G) == [n \in Idx |-> FreezeSeq(q[n], G)]
 \* As written, the ready task derives it from `guild.unavailable` at that moment, `_chunk_and_dispatch` from the payload.
 \* Fixed, both use the payload's kind and check that it still holds.
 Announce(e, by) ==
-    IF Is("WrongEvent")
+    IF closed /\ Is("Closing") THEN "nothing"
+    ELSE IF Is("WrongEvent")
     THEN CASE e.kind = "available" -> IF e.old = "no" /\ cache[e.g] = "avail" THEN "available" ELSE "nothing"
            [] e.kind = "join"      -> IF cache[e.g] # "absent" THEN "join" ELSE "nothing"
     ELSE IF by = "event" THEN e.kind
@@ -147,6 +164,7 @@ Dispatch(e, by) ==
     /\ owed' = IF a # "nothing" /\ e.old = "no" THEN [owed EXCEPT ![e.g] = FALSE] ELSE owed
     /\ bad' = bad \cup (IF a \notin {"nothing", e.kind} THEN {"wrong kind of guild event"} ELSE {})
                   \cup (IF a # "nothing" /\ cache[e.g] = "absent" THEN {"event for a removed guild"} ELSE {})
+                  \cup (IF a # "nothing" /\ closed THEN {"event after close"} ELSE {})
                   \cup (IF a = "available" /\ cache[e.g] = "unavail" THEN {"unavailable guild called available"} ELSE {})
 
 \* The first part of chunk_guild, up to its first suspension: join the registered request or start one.
@@ -155,7 +173,14 @@ Starts(g) == req[g] = "none" /\ ~(Is("Evicted") /\ cache[g] = "absent")
 FirstFut(g) ==
     IF Is("Evicted") /\ cache[g] = "absent" THEN "ok"
     ELSE IF req[g] # "none" \/ Is("LostWakeup") THEN "pend" ELSE "unreg"
-StartReq(g) == req' = IF Starts(g) THEN [req EXCEPT ![g] = "unsent"] ELSE req
+StartReq(g, cacheIt) ==
+    /\ req' = IF Starts(g) THEN [req EXCEPT ![g] = "unsent"] ELSE req
+    /\ uncached' = IF CacheCallers = {} THEN {}
+                   ELSE IF Starts(g) THEN (IF cacheIt THEN uncached \ {g} ELSE uncached \cup {g})
+                   ELSE IF cacheIt /\ Is("CacheIgnored") THEN uncached \ {g} ELSE uncached
+
+\* Requests of chunk_guild that were sent and may not have an answer coming.
+SendAgain(r, K) == [k \in Keys |-> IF Is("NoAnswer") /\ k \in K \cap Guilds /\ r[k] \in {"sent", "lost"} THEN "again" ELSE r[k]]
 
 \* The task that is running the send stops doing so. As written that kills the send.
 Abandon(k, fut) == IF ~Is("OwnedSend") /\ Live(fut) /\ req[k] = "unsent" THEN {k} ELSE {}
@@ -166,6 +191,13 @@ Drop(r, K) == [k \in Keys |-> IF k \in K THEN "dropped" ELSE r[k]]
 CancelRt(r, C) == [n \in Idx |-> IF n \notin C THEN r[n]
                                  ELSE IF r[n].st = "new" THEN [r[n] EXCEPT !.st = "done"]
                                  ELSE [NoTask EXCEPT !.st = "get", !.shard = r[n].shard, !.cancel = TRUE]]
+\* Before Python 3.12, wait_for ignores a cancellation if what it waits for is done already: a guild is in the queue, or
+\* the request has ended. K are the requests that end in the same step, before the task runs again.
+Swallows(n, K) ==
+    LET e == Head(rt[n].states) IN
+    /\ OldPython /\ ~Is("SwallowedCancel") /\ ~rt[n].cancel
+    /\ \/ rt[n].st = "get" /\ queue[rt[n].q] # <<>>
+       \/ rt[n].st = "wait" /\ rt[n].states # <<>> /\ (e.fut \in {"ok", "err"} \/ (e.fut = "pend" /\ e.g \in K))
 CancelAgg(a, C) == [n \in Idx |-> IF n \notin C \/ a[n].st \notin {"new", "gather"} THEN a[n]
                                   ELSE IF a[n].st = "new" THEN [a[n] EXCEPT !.st = "done"]
                                   ELSE [a[n] EXCEPT !.cancel = TRUE]]
@@ -184,14 +216,15 @@ ReadyEvent(s, L) ==
         viaGather == IF Sharded /\ rtask # 0 /\ agg[rtask].st = "gather" /\ ~Is("GatherCancel")
                      THEN {k \in agg[rtask].kids : Unfinished(k)} ELSE {}
         own   == IF Sharded THEN rtasks[s] ELSE rtask
-        C     == viaGather \cup (IF own # 0 /\ Unfinished(own) THEN {own} ELSE {})
         clears == ~Sharded \/ own # 0 \/ Is("ShardClear")
         K     == IF clears THEN KeysOf(mine) ELSE {}
+        C     == {k \in viaGather \cup (IF own # 0 /\ Unfinished(own) THEN {own} ELSE {}) : ~Swallows(k, K)}
         tasks == [rtasks EXCEPT ![s] = n]
-        newq  == ~Sharded \/ curq[s] = 0            \* The sharded state reuses a queue that is still there.
+        newq  == ~Sharded \/ curq[s] = 0 \/ Is("WrongEvent")  \* The sharded state reuses a queue that is still there.
         full  == Sharded /\ \A t \in Shards : tasks[t] # 0
     IN
     /\ ~closed /\ nready < MaxReady /\ L \subseteq mine
+    /\ conn' = [conn EXCEPT ![s] = "up"]
     /\ nready' = n
     /\ latest' = [latest EXCEPT ![s] = n]
     /\ srv' = [g \in Guilds |-> IF g \notin mine THEN srv[g] ELSE IF g \in L THEN "pending" ELSE "absent"]
@@ -212,7 +245,7 @@ ReadyEvent(s, L) ==
     /\ owed' = [g \in Guilds |-> owed[g] /\ g \notin mine]
     /\ shown' = [shown EXCEPT ![s] = FALSE]
     /\ bad' = bad \cup (IF \E k \in KeysOf(mine) \ K : req[k] # "none" THEN {"request outlives its session"} ELSE {})
-    /\ UNCHANGED <<ready, closed, changes>>
+    /\ UNCHANGED <<ready, closed, changes, faults, reopened, uncached>>
 
 \* parse_guild_create. `needs` is `_guild_needs_chunking`: any value, as it depends on the guild's size and options.
 GuildCreate(g, needs) ==
@@ -222,7 +255,9 @@ GuildCreate(g, needs) ==
         \* A join makes a new Guild object. It replaces one only if a removed guild was still cached.
         G    == IF kind = "join" /\ cache[g] # "absent" THEN {g} ELSE {}
     IN
-    /\ ~closed /\ latest[s] # 0 /\ srv[g] \in {"pending", "down", "absent"}
+    /\ ~closed /\ latest[s] # 0 /\ conn[s] = "up" /\ srv[g] \in {"pending", "down", "absent"}
+    \* Fix "NoAnswer": the outage that ends here may have swallowed a request.
+    /\ req' = IF cache[g] = "unavail" THEN SendAgain(req, {g}) ELSE req
     /\ kind = "join" => changes < MaxChanges
     /\ changes' = IF kind = "join" THEN changes + 1 ELSE changes
     /\ srv' = [srv EXCEPT ![g] = "up"]
@@ -243,21 +278,25 @@ GuildCreate(g, needs) ==
           /\ queue' = FreezeQueue(queue, G)
           /\ ev' = FreezeEv(ev, G)
           /\ owed' = [owed EXCEPT ![g] = FALSE]
-    /\ UNCHANGED <<req, nready, latest, curq, rtasks, agg, rtask, user, ready, closed, shown, bad>>
+    /\ UNCHANGED <<nready, latest, curq, rtasks, agg, rtask, user, ready, closed, shown, bad, conn, faults, reopened,
+                   uncached>>
 
-\* parse_guild_delete with unavailable = True.
-GuildDown(g) ==
-    /\ ~closed /\ srv[g] = "up" /\ changes < MaxChanges
+\* parse_guild_delete with unavailable = True. The outage may swallow the requests X.
+GuildDown(g, X) ==
+    /\ X \subseteq KeysOf({g}) /\ \A k \in X : req[k] = "sent"
+    /\ req' = [k \in Keys |-> IF k \in X THEN "lost" ELSE req[k]]
+    /\ ~closed /\ conn[ShardOf[g]] = "up" /\ srv[g] = "up" /\ changes < MaxChanges
     /\ changes' = changes + 1
     /\ srv' = [srv EXCEPT ![g] = "down"]
     /\ cache' = [cache EXCEPT ![g] = "unavail"]
     /\ owed' = [owed EXCEPT ![g] = FALSE]
-    /\ UNCHANGED <<req, nready, latest, queue, curq, rt, rtasks, agg, rtask, ev, user, ready, closed, shown, bad>>
+    /\ UNCHANGED <<nready, latest, queue, curq, rt, rtasks, agg, rtask, ev, user, ready, closed, shown, bad,
+                   conn, faults, reopened, uncached>>
 
 \* parse_guild_delete, the bot was removed.
 GuildGone(g) ==
     LET K == IF Is("Evicted") THEN KeysOf({g}) ELSE {} IN
-    /\ ~closed /\ srv[g] # "absent" /\ changes < MaxChanges
+    /\ ~closed /\ conn[ShardOf[g]] = "up" /\ srv[g] # "absent" /\ changes < MaxChanges
     /\ changes' = changes + 1
     /\ srv' = [srv EXCEPT ![g] = "absent"]
     /\ cache' = [cache EXCEPT ![g] = "absent"]
@@ -267,41 +306,79 @@ GuildGone(g) ==
     /\ ev' = EndEv(FreezeEv(ev, {g}), K, "ok")
     /\ user' = EndUser(user, K, "ok")
     /\ req' = [k \in Keys |-> IF k \in K THEN "none" ELSE req[k]]
-    /\ UNCHANGED <<nready, latest, curq, rtasks, agg, rtask, ready, closed, shown, bad>>
+    /\ UNCHANGED <<nready, latest, curq, rtasks, agg, rtask, ready, closed, shown, bad, conn, faults, reopened,
+                   uncached>>
 
 \* parse_guild_members_chunk with the last chunk. Chunks for a guild that isn't cached are ignored.
-\* Earlier chunks only fill the request's buffer, which changes nothing here. No fairness condition mentions this action,
-\* so the answer may also stay away or stop halfway: the request went into a dying connection, Discord refused it
-\* (RATE_LIMITED), or the guild is unavailable.
+\* Earlier chunks only fill the request's buffer, which changes nothing here.
 LastChunk(k) ==
-    /\ ~closed /\ req[k] = "sent" /\ cache[GuildOf(k)] # "absent"
+    /\ ~closed /\ req[k] \in {"sent", "again"} /\ cache[GuildOf(k)] # "absent" /\ conn[ShardOf[GuildOf(k)]] = "up"
     /\ req' = [req EXCEPT ![k] = "none"]
     /\ rt' = EndRt(rt, {k}, "ok") /\ ev' = EndEv(ev, {k}, "ok") /\ user' = EndUser(user, {k}, "ok")
-    /\ UNCHANGED <<srv, cache, nready, latest, queue, curq, rtasks, agg, rtask, ready, closed, changes, owed, shown, bad>>
+    /\ UNCHANGED <<srv, cache, nready, latest, queue, curq, rtasks, agg, rtask, ready, closed, changes, conn, faults,
+                   reopened, uncached, owed, shown, bad>>
+
+\* RATE_LIMITED: Discord allows one request for all members of a guild every 30 seconds. As written nobody handles it.
+\* Fix "NoAnswer": parse_rate_limited sends the request again after `retry_after`.
+Refuse(g) ==
+    /\ ~closed /\ req[g] = "sent" /\ conn[ShardOf[g]] = "up" /\ faults < MaxFaults
+    /\ faults' = faults + 1
+    /\ req' = [req EXCEPT ![g] = IF Is("NoAnswer") THEN "again" ELSE "lost"]
+    /\ UNCHANGED <<srv, cache, nready, latest, queue, curq, rt, rtasks, agg, rtask, ev, user, ready, closed,
+                   reopened, changes,
+                   conn, uncached, owed, shown, bad>>
+
+\* The connection dies. The requests X never reached Discord.
+ConnectionDies(s, X) ==
+    /\ ~closed /\ latest[s] # 0 /\ conn[s] = "up" /\ faults < MaxFaults
+    /\ \A k \in X : req[k] = "sent" /\ ShardOf[GuildOf(k)] = s
+    /\ faults' = faults + 1
+    /\ conn' = [conn EXCEPT ![s] = "dead"]
+    /\ req' = [k \in Keys |-> IF k \in X THEN "lost" ELSE req[k]]
+    /\ UNCHANGED <<srv, cache, nready, latest, queue, curq, rt, rtasks, agg, rtask, ev, user, ready, closed,
+                   reopened, changes,
+                   uncached, owed, shown, bad>>
+
+\* parse_resumed, on the new connection. As written it only dispatches an event.
+\* Fix "NoAnswer": unfinished requests from the old connection are sent again, 30 seconds after they were sent.
+Resumed(s) ==
+    /\ ~closed /\ conn[s] = "dead"
+    /\ conn' = [conn EXCEPT ![s] = "up"]
+    /\ req' = SendAgain(req, {g \in Guilds : ShardOf[g] = s})
+    /\ UNCHANGED <<srv, cache, nready, latest, queue, curq, rt, rtasks, agg, rtask, ev, user, ready, closed,
+                   reopened, changes,
+                   faults, uncached, owed, shown, bad>>
 
 -----------------------------------------------------------------------------
 (* The send in ConnectionState.chunker / query_members *)
 
 \* request_chunks wrote the message. The `await` may still not have returned.
+\* A dead connection swallows it, and so may an outage of the guild.
 SendWritten(k) ==
-    /\ ~closed /\ req[k] = "unsent"
-    /\ req' = [req EXCEPT ![k] = "sent"]
-    /\ UNCHANGED <<srv, cache, nready, latest, queue, curq, rt, rtasks, agg, rtask, ev, user, ready, closed, changes, owed,
-                   shown, bad>>
+    LET g == GuildOf(k) IN
+    /\ ~closed /\ req[k] \in {"unsent", "resend"}
+    /\ \/ conn[ShardOf[g]] = "up" /\ req' = [req EXCEPT ![k] = "sent"]
+       \/ (conn[ShardOf[g]] = "dead" \/ srv[g] # "up") /\ req' = [req EXCEPT ![k] = "lost"]
+    /\ UNCHANGED <<srv, cache, nready, latest, queue, curq, rt, rtasks, agg, rtask, ev, user, ready, closed,
+                   reopened, changes,
+                   conn, faults, uncached, owed, shown, bad>>
 
 \* Fix "OwnedSend": the send runs in a task of the request. If it raises, the request ends for everybody.
+\* The sends that fix "NoAnswer" adds always work like that.
 OwnedSendFails(g) ==
-    /\ Is("OwnedSend") /\ req[g] = "unsent"
+    /\ (req[g] = "unsent" /\ Is("OwnedSend")) \/ req[g] = "resend"
     /\ req' = [req EXCEPT ![g] = "none"]
     /\ rt' = EndRt(rt, {g}, "err") /\ ev' = EndEv(ev, {g}, "err") /\ user' = EndUser(user, {g}, "err")
-    /\ UNCHANGED <<srv, cache, nready, latest, queue, curq, rtasks, agg, rtask, ready, closed, changes, owed, shown, bad>>
+    /\ UNCHANGED <<srv, cache, nready, latest, queue, curq, rtasks, agg, rtask, ready, closed, reopened, changes,
+                   conn, faults, uncached, owed, shown, bad>>
 
-\* Fix "NoAnswer": a sent request ends with TimeoutError if no chunk arrives for a while.
-RequestTimeout(g) ==
-    /\ Is("NoAnswer") /\ req[g] = "sent"
-    /\ req' = [req EXCEPT ![g] = "none"]
-    /\ rt' = EndRt(rt, {g}, "err") /\ ev' = EndEv(ev, {g}, "err") /\ user' = EndUser(user, {g}, "err")
-    /\ UNCHANGED <<srv, cache, nready, latest, queue, curq, rtasks, agg, rtask, ready, closed, changes, owed, shown, bad>>
+\* The wait that Discord asked for is over. The new send has a new nonce, so an old answer doesn't count any more.
+SendAgainNow(g) ==
+    /\ req[g] = "again"
+    /\ req' = [req EXCEPT ![g] = "resend"]
+    /\ UNCHANGED <<srv, cache, nready, latest, queue, curq, rt, rtasks, agg, rtask, ev, user, ready, closed,
+                   reopened, changes,
+                   conn, faults, uncached, owed, shown, bad>>
 
 \* The awaited send returned, so the task goes on to `request.wait()` or `request.get_future()`.
 SendReturned(k, fut) == ~Live(fut) \/ req[k] # "unsent"
@@ -317,8 +394,8 @@ SetUser(c, st, fut) == user' = [user EXCEPT ![c].st = st, ![c].fut = fut]
 \* c is done. Its guild matters no more, except for a query's request that is still registered.
 UserOver(c) == user' = [user EXCEPT ![c] = [st |-> "done", fut |-> "idle",
                                             g |-> IF c \in Queriers /\ req'[c] # "none" THEN @.g ELSE "none"]]
-UserRest == UNCHANGED <<srv, cache, nready, latest, queue, curq, rt, rtasks, agg, rtask, ev, ready, closed, changes, owed,
-                        shown, bad>>
+UserRest == UNCHANGED <<srv, cache, nready, latest, queue, curq, rt, rtasks, agg, rtask, ev, ready, closed, reopened,
+                        changes, conn, faults, owed, shown>>
 \* query_members leaves. As written its request stays registered unless the answer removed it.
 QueryLeaves(c) == [req EXCEPT ![c] = IF Is("QueryLeak") THEN "none" ELSE IF @ = "unsent" THEN "dropped" ELSE @]
 
@@ -327,14 +404,16 @@ UserCall(c, g) ==
     /\ IF c \in Queriers
        THEN /\ req' = [req EXCEPT ![c] = "unsent"]
             /\ user' = [user EXCEPT ![c] = [st |-> "send", g |-> g, fut |-> IF Is("LostWakeup") THEN "pend" ELSE "unreg"]]
-       ELSE /\ StartReq(g)
+            /\ UNCHANGED <<uncached, bad>>
+       ELSE /\ StartReq(g, c \in CacheCallers)
+            /\ bad' = IF c \in CacheCallers /\ ~Starts(g) /\ g \in uncached' THEN bad \cup {"cache=True ignored"} ELSE bad
             /\ user' = [user EXCEPT ![c] = [st |-> IF Starts(g) THEN "send" ELSE "wait", g |-> g, fut |-> FirstFut(g)]]
     /\ UserRest
 
 UserSendReturns(c) ==
     /\ user[c].st = "send" /\ SendReturned(Key(c), user[c].fut)
     /\ SetUser(c, "wait", Registered(user[c].fut))
-    /\ UNCHANGED req /\ UserRest
+    /\ UNCHANGED <<req, uncached, bad>> /\ UserRest
 
 \* The send raises, or (from outside) the caller is cancelled or its own timeout fires.
 UserStops(c) ==
@@ -342,7 +421,7 @@ UserStops(c) ==
     /\ req' = IF c \in Queriers THEN QueryLeaves(c)
               ELSE IF user[c].st = "send" THEN Drop(req, Abandon(user[c].g, user[c].fut)) ELSE req
     /\ UserOver(c)
-    /\ UserRest
+    /\ UNCHANGED <<uncached, bad>> /\ UserRest
 UserSendRaises(c) == user[c].st = "send" /\ SendRaises(Key(c)) /\ UserStops(c)
 
 \* The future resolved. query_members also gives up after 30 seconds.
@@ -350,12 +429,13 @@ UserFinishes(c) ==
     /\ user[c].st = "wait" /\ (user[c].fut \in {"ok", "err"} \/ c \in Queriers)
     /\ req' = IF c \in Queriers THEN QueryLeaves(c) ELSE req
     /\ UserOver(c)
-    /\ UserRest
+    /\ UNCHANGED <<uncached, bad>> /\ UserRest
 
 -----------------------------------------------------------------------------
 (* _chunk_and_dispatch *)
 
-EvRest == UNCHANGED <<srv, cache, nready, latest, queue, curq, rt, rtasks, agg, rtask, user, ready, closed, changes, shown>>
+EvRest == UNCHANGED <<srv, cache, nready, latest, queue, curq, rt, rtasks, agg, rtask, user, ready, closed, reopened,
+                      changes, conn, faults, shown>>
 EvOver(i) == ev' = [ev EXCEPT ![i] = [st |-> "done", e |-> NoEntry]]
 \* chunk_guild raised something other than TimeoutError. As written the task dies.
 EvRaised(i) == IF Is("SendKillsEvent") THEN Dispatch(ev[i].e, "event") ELSE UNCHANGED <<owed, bad>>
@@ -363,36 +443,36 @@ EvRaised(i) == IF Is("SendKillsEvent") THEN Dispatch(ev[i].e, "event") ELSE UNCH
 EvStart(i) ==
     LET g == ev[i].e.g IN
     /\ ev[i].st = "new"
-    /\ StartReq(g)
+    /\ StartReq(g, FALSE)
     /\ ev' = [ev EXCEPT ![i].st = IF Starts(g) THEN "send" ELSE "wait", ![i].e.fut = FirstFut(g)]
     /\ UNCHANGED <<owed, bad>> /\ EvRest
 
 EvSendReturns(i) ==
     /\ ev[i].st = "send" /\ SendReturned(ev[i].e.g, ev[i].e.fut)
     /\ ev' = [ev EXCEPT ![i].st = "wait", ![i].e.fut = Registered(@)]
-    /\ UNCHANGED <<req, owed, bad>> /\ EvRest
+    /\ UNCHANGED <<req, uncached, owed, bad>> /\ EvRest
 
 EvSendRaises(i) ==
     /\ ev[i].st = "send" /\ SendRaises(ev[i].e.g)
     /\ req' = Drop(req, Abandon(ev[i].e.g, ev[i].e.fut))
-    /\ EvRaised(i) /\ EvOver(i) /\ EvRest
+    /\ EvRaised(i) /\ EvOver(i) /\ UNCHANGED uncached /\ EvRest
 
 \* The future resolved.
 EvFinishes(i) ==
     /\ ev[i].st = "wait" /\ ev[i].e.fut \in {"ok", "err"}
     /\ IF ev[i].e.fut = "ok" THEN Dispatch(ev[i].e, "event") ELSE EvRaised(i)
-    /\ EvOver(i) /\ UNCHANGED req /\ EvRest
+    /\ EvOver(i) /\ UNCHANGED <<req, uncached>> /\ EvRest
 
 \* asyncio.wait_for(self.chunk_guild(guild), timeout) cancels chunk_guild wherever it is.
 EvTimeout(i) ==
     /\ ev[i].st \in {"send", "wait"} /\ ev[i].e.fut \notin {"ok", "err"}
     /\ req' = IF ev[i].st = "send" THEN Drop(req, Abandon(ev[i].e.g, ev[i].e.fut)) ELSE req
-    /\ Dispatch(ev[i].e, "event") /\ EvOver(i) /\ EvRest
+    /\ Dispatch(ev[i].e, "event") /\ EvOver(i) /\ UNCHANGED uncached /\ EvRest
 
 -----------------------------------------------------------------------------
 (* _delay_ready (unsharded) and _delay_shard_ready (sharded): ready task n *)
 
-RtRest == UNCHANGED <<srv, cache, nready, latest, rtasks, agg, ev, user, closed, changes>>
+RtRest == UNCHANGED <<srv, cache, nready, latest, rtasks, agg, ev, user, closed, reopened, changes, conn, faults>>
 Running(n, st) == rt[n].st = st /\ ~rt[n].cancel
 \* The task ends. Unsharded, `finally: self._ready_task = None` runs, whichever task that field holds by now.
 RtOver(n, st) == rt' = [rt EXCEPT ![n] = [NoTask EXCEPT !.st = st, !.shard = rt[n].shard]]
@@ -406,7 +486,7 @@ Loop(n, states) ==
 
 RtStart(n) ==
     /\ Running(n, "new") /\ Loop(n, <<>>)
-    /\ UNCHANGED <<req, queue, curq, owed, shown, bad, ready>> /\ RtRest
+    /\ UNCHANGED <<req, queue, curq, owed, shown, bad, ready>> /\ UNCHANGED uncached /\ RtRest
 
 \* `await wait_for(self._ready_state.get(), ...)` returned a guild.
 RtGet(n, needs) ==
@@ -417,18 +497,18 @@ RtGet(n, needs) ==
     /\ Running(n, "get") /\ queue[q] # <<>>
     /\ queue' = [queue EXCEPT ![q] = Tail(@)]
     /\ IF needs
-       THEN /\ StartReq(g)
+       THEN /\ StartReq(g, FALSE)
             /\ LET f == [e EXCEPT !.fut = FirstFut(g)] IN
                IF Starts(g) THEN rt' = [rt EXCEPT ![n].st = "send", ![n].item = f] /\ UNCHANGED rtask
                ELSE Loop(n, Append(rt[n].states, f))
             /\ UNCHANGED <<owed, bad>>
-       ELSE Dispatch(e, "ready") /\ Loop(n, rt[n].states) /\ UNCHANGED req
+       ELSE Dispatch(e, "ready") /\ Loop(n, rt[n].states) /\ UNCHANGED <<req, uncached>>
     /\ UNCHANGED <<curq, shown, ready>> /\ RtRest
 
 RtSendReturns(n) ==
     /\ Running(n, "send") /\ SendReturned(rt[n].item.g, rt[n].item.fut)
     /\ Loop(n, Append(rt[n].states, [rt[n].item EXCEPT !.fut = Registered(@)]))
-    /\ UNCHANGED <<req, queue, curq, owed, shown, bad, ready>> /\ RtRest
+    /\ UNCHANGED <<req, queue, curq, owed, shown, bad, ready>> /\ UNCHANGED uncached /\ RtRest
 
 \* chunk_guild raised. As written the task dies: no on_ready, and the queue stays with nobody reading it.
 RtSendRaises(n) ==
@@ -436,7 +516,7 @@ RtSendRaises(n) ==
     /\ req' = Drop(req, Abandon(rt[n].item.g, rt[n].item.fut))
     /\ IF Is("SendKillsReady") THEN Loop(n, Append(rt[n].states, [rt[n].item EXCEPT !.fut = "err"]))
        ELSE RtOver(n, "failed") /\ ForgetTask(n)
-    /\ UNCHANGED <<queue, curq, owed, shown, bad, ready>> /\ RtRest
+    /\ UNCHANGED <<queue, curq, owed, shown, bad, ready>> /\ UNCHANGED uncached /\ RtRest
 
 \* No guild for guild_ready_timeout seconds. The timer can win against a guild that arrived in the same loop iteration.
 \* Fix "LateGuild": take such a guild anyway, and delete the queue here, so that later guilds are handled as usual.
@@ -445,7 +525,7 @@ RtGetTimeout(n) ==
     /\ Is("LateGuild") => queue[rt[n].q] = <<>>
     /\ rt' = [rt EXCEPT ![n].st = "wait"]
     /\ curq' = IF Is("LateGuild") THEN [curq EXCEPT ![rt[n].shard] = 0] ELSE curq
-    /\ UNCHANGED <<rtask, req, queue, owed, shown, bad, ready>> /\ RtRest
+    /\ UNCHANGED <<rtask, req, queue, owed, shown, bad, ready>> /\ UNCHANGED uncached /\ RtRest
 
 \* `for guild, future in states`: the future resolved, or its timeout fired.
 RtNext(n) ==
@@ -454,7 +534,7 @@ RtNext(n) ==
     /\ IF e.fut = "err" /\ ~Is("SendKillsReady")
        THEN RtOver(n, "failed") /\ ForgetTask(n) /\ UNCHANGED <<owed, bad>>
        ELSE Dispatch(e, "ready") /\ rt' = [rt EXCEPT ![n].states = Tail(@)] /\ UNCHANGED rtask
-    /\ UNCHANGED <<req, queue, curq, shown, ready>> /\ RtRest
+    /\ UNCHANGED <<req, queue, curq, shown, ready>> /\ UNCHANGED uncached /\ RtRest
 
 \* Sets Client._ready and dispatches on_ready.
 BecomeReady(early) ==
@@ -469,18 +549,19 @@ RtFinish(n) ==
     /\ queue' = IF Is("LateGuild") \/ curq[s] = 0 THEN queue ELSE [queue EXCEPT ![curq[s]] = <<>>]
     /\ shown' = IF latest[s] = n THEN [shown EXCEPT ![s] = TRUE] ELSE shown
     /\ IF Sharded THEN UNCHANGED <<ready, bad>> ELSE BecomeReady(latest[s] # n)
-    /\ UNCHANGED <<req, owed>> /\ RtRest
+    /\ UNCHANGED <<req, owed>> /\ UNCHANGED uncached /\ RtRest
 
 \* CancelledError arrives and is swallowed.
 RtCancelled(n) ==
     /\ rt[n].cancel /\ Unfinished(n)
     /\ RtOver(n, "done") /\ ForgetTask(n)
-    /\ UNCHANGED <<req, queue, curq, owed, shown, bad, ready>> /\ RtRest
+    /\ UNCHANGED <<req, queue, curq, owed, shown, bad, ready>> /\ UNCHANGED uncached /\ RtRest
 
 -----------------------------------------------------------------------------
 (* AutoShardedConnectionState._delay_ready. Fix "GatherCancel": asyncio.wait instead of asyncio.gather. *)
 
-AggRest == UNCHANGED <<srv, cache, req, nready, latest, queue, curq, rt, ev, user, closed, changes, owed, shown>>
+AggRest == UNCHANGED <<srv, cache, req, nready, latest, queue, curq, rt, ev, user, closed, changes, conn, faults,
+                       reopened, uncached, owed, shown>>
 KidsOver(n) == \A k \in agg[n].kids : Over(rt[k].st)
 
 AggStart(n) ==
@@ -511,36 +592,58 @@ AggCancelled(n) ==
 
 -----------------------------------------------------------------------------
 \* The end of Client.close() / AutoShardedClient.close(): the sockets are closed. Only Client clears `_ready`.
-\* Fix "Closing": both clear it, cancel the ready tasks and end all requests, in one step after the sockets are closed.
+\* Fix "Closing": both clear it, forget and cancel the ready tasks and end all requests, in one step after the sockets are
+\* closed. No guild event is dispatched any more.
 Close ==
-    /\ CanClose /\ ~closed
+    /\ CanClose /\ ~closed /\ ~reopened
     /\ closed' = TRUE
     /\ IF Is("Closing")
-       THEN LET C == {n \in Idx : Unfinished(n)} IN
+       THEN LET C == {n \in Idx : Unfinished(n) /\ ~Swallows(n, Keys)} IN
             /\ ready' = FALSE
             /\ rt' = EndRt(CancelRt(rt, C), Keys, "ok")
             /\ agg' = CancelAgg(agg, Idx)
             /\ ev' = EndEv(ev, Keys, "ok") /\ user' = EndUser(user, Keys, "ok")
             /\ req' = [k \in Keys |-> "none"]
+            /\ queue' = [n \in Idx |-> <<>>] /\ curq' = [s \in Shards |-> 0]
+            /\ rtasks' = [s \in Shards |-> 0] /\ rtask' = 0
        ELSE /\ ready' = (ready /\ Sharded)
-            /\ UNCHANGED <<rt, agg, ev, user, req>>
-    /\ UNCHANGED <<srv, cache, nready, latest, queue, curq, rtasks, rtask, changes, owed, shown, bad>>
+            /\ UNCHANGED <<rt, agg, ev, user, req, queue, curq, rtasks, rtask>>
+    /\ UNCHANGED <<srv, cache, nready, latest, changes, conn, faults, reopened, uncached, owed, shown, bad>>
+
+\* Client.clear() after close(). It empties the cache, but doesn't touch the ready tasks. Then the client logs in anew.
+\* Fix "Closing": it also ends the requests that were started since close().
+Reopen ==
+    /\ CanReopen /\ closed /\ ~reopened
+    /\ closed' = FALSE /\ reopened' = TRUE /\ ready' = FALSE
+    /\ srv' = [g \in Guilds |-> "absent"] /\ cache' = [g \in Guilds |-> "absent"]
+    /\ latest' = [s \in Shards |-> 0] /\ shown' = [s \in Shards |-> FALSE]
+    /\ conn' = [s \in Shards |-> "up"]
+    /\ owed' = [g \in Guilds |-> FALSE]
+    /\ queue' = FreezeQueue(queue, Guilds)
+    /\ LET K == IF Is("Closing") THEN Keys ELSE {} IN
+       /\ rt' = EndRt(FreezeRt(rt, Guilds), K, "ok") /\ ev' = EndEv(FreezeEv(ev, Guilds), K, "ok")
+       /\ user' = EndUser(user, K, "ok")
+       /\ req' = [k \in Keys |-> IF k \in K THEN "none" ELSE req[k]]
+    /\ UNCHANGED <<nready, curq, rtasks, agg, rtask, changes, faults, uncached, bad>>
 
 Discord ==
     \/ \E s \in Shards, L \in SUBSET Guilds : ReadyEvent(s, L)
     \/ \E g \in Guilds, needs \in BOOLEAN : GuildCreate(g, needs)
-    \/ \E g \in Guilds : GuildDown(g) \/ GuildGone(g)
+    \/ \E g \in Guilds, X \in SUBSET Keys : GuildDown(g, X)
+    \/ \E g \in Guilds : GuildGone(g) \/ Refuse(g)
     \/ \E k \in Keys : LastChunk(k)
+    \/ \E s \in Shards, X \in SUBSET Keys : ConnectionDies(s, X)
+    \/ \E s \in Shards : Resumed(s)
 
 UserCode ==
     \/ \E c \in Users, g \in Guilds : UserCall(c, g)
     \/ \E c \in Users : UserStops(c)
-    \/ Close
+    \/ Close \/ Reopen
 
 \* What happens by itself: the library's own tasks and timers, and sends, which succeed or raise.
 Library ==
     \/ \E k \in Keys : SendWritten(k)
-    \/ \E g \in Guilds : OwnedSendFails(g) \/ RequestTimeout(g)
+    \/ \E g \in Guilds : OwnedSendFails(g) \/ SendAgainNow(g)
     \/ \E c \in Users : UserSendReturns(c) \/ UserSendRaises(c) \/ UserFinishes(c)
     \/ \E i \in Evs : EvStart(i) \/ EvSendReturns(i) \/ EvSendRaises(i) \/ EvFinishes(i) \/ EvTimeout(i)
     \/ \E n \in Idx : \/ RtStart(n) \/ RtSendReturns(n) \/ RtSendRaises(n) \/ RtGetTimeout(n)
@@ -550,9 +653,15 @@ Library ==
 
 Next == Discord \/ UserCode \/ Library
 
-\* Every behavior is finite, because READYs, changes and callers are. So this one condition means: no library step,
-\* timer or send stays possible forever without happening. Discord and user code owe nothing.
-Spec == Init /\ [][Next]_vars /\ WF_vars(Library)
+\* What Discord is assumed to do. It answers a request that it has, if the connection and the guild are up.
+\* A dead connection is noticed, and the session is then resumed (or replaced by a READY).
+DiscordOwes ==
+    \/ \E k \in Keys : req[k] = "sent" /\ srv[GuildOf(k)] = "up" /\ LastChunk(k)
+    \/ \E s \in Shards : Resumed(s)
+
+\* Every behavior is finite, because READYs, changes, faults and callers are. So this one condition means: nothing that
+\* the library or Discord owes stays possible forever without happening. User code owes nothing.
+Spec == Init /\ [][Next]_vars /\ WF_vars(Library \/ DiscordOwes)
 
 -----------------------------------------------------------------------------
 (* Safety *)
@@ -560,7 +669,7 @@ Spec == Init /\ [][Next]_vars /\ WF_vars(Library)
 TypeOK ==
     /\ srv \in [Guilds -> {"absent", "pending", "up", "down"}]
     /\ cache \in [Guilds -> {"absent", "unavail", "avail"}]
-    /\ req \in [Keys -> {"none", "unsent", "dropped", "sent"}]
+    /\ req \in [Keys -> {"none", "unsent", "dropped", "sent", "lost", "again", "resend"}]
     /\ curq \in [Shards -> 0..MaxReady] /\ rtasks \in [Shards -> 0..MaxReady] /\ rtask \in 0..MaxReady
     /\ \A n \in Idx : rt[n].st \in {"none", "new", "get", "send", "wait", "done", "failed"}
     /\ \A n \in Idx : agg[n].st \in {"none", "new", "gather", "done", "failed"}
@@ -571,7 +680,9 @@ GuildEventsAreTrue == bad \cap {"wrong kind of guild event", "event for a remove
                                 "unavailable guild called available"} = {}
 ReadyIsNotEarly == "ready too early" \notin bad
 OneReadyTask == \A s \in Shards : Cardinality({n \in Idx : rt[n].shard = s /\ Unfinished(n) /\ ~rt[n].cancel}) <= 1
-NotReadyWhenClosed == closed => ~ready /\ "ready after close" \notin bad
+NotReadyWhenClosed == (closed => ~ready) /\ "ready after close" \notin bad
+NoEventAfterClose == "event after close" \notin bad
+CacheIsHonored == "cache=True ignored" \notin bad
 CacheMatchesDiscord == \A g \in Guilds : ~closed => (cache[g] = "absent" <=> srv[g] = "absent")
 NoRequestFromOldSession == "request outlives its session" \notin bad
 NoRequestForRemovedGuild == \A k \in Keys : req[k] # "none" => cache[GuildOf(k)] # "absent"
@@ -591,15 +702,16 @@ ClientBecomesReady == (\A s \in Shards : latest[s] # 0) ~> (ready \/ closed)
 SessionBecomesReady == \A s \in Shards : (latest[s] # 0 /\ ~shown[s]) ~> (shown[s] \/ closed)
 \* Every GUILD_CREATE leads to a guild event, unless the guild goes away again or a new session starts.
 GuildsAreAnnounced == \A g \in Guilds : owed[g] ~> (~owed[g] \/ closed)
-\* Guild.chunk() and query_members() end.
-CallsEnd == \A c \in Users : (user[c].st \in {"send", "wait"}) ~> (user[c].st = "done")
+\* Guild.chunk() and query_members() end, unless the guild is unavailable from some moment on.
+Waiting(c) == user[c].st \in {"send", "wait"} /\ (closed \/ srv[user[c].g] \notin {"pending", "down"})
+CallsEnd == \A c \in Users : Waiting(c) ~> ~Waiting(c)
 
-\* The same four as invariants, which TLC checks much faster. Behaviors are finite, and Discord and user code owe
-\* nothing, so a behavior may end exactly where the library has nothing left to do. Whatever is still open there stays
+\* The same four as invariants, which TLC checks much faster. Behaviors are finite, so one may end exactly where
+\* neither the library nor Discord owes anything. Whatever is still open there stays
 \* open forever. Liveness.cfg checks the real temporal formulas on a smaller instance.
-AtRest == ~ENABLED Library
+AtRest == ~ENABLED (Library \/ DiscordOwes)
 RestClientReady  == ((\A s \in Shards : latest[s] # 0) /\ ~ready /\ ~closed) => ~AtRest
 RestSessionReady == ((\E s \in Shards : latest[s] # 0 /\ ~shown[s]) /\ ~closed) => ~AtRest
 RestAnnounced    == ((\E g \in Guilds : owed[g]) /\ ~closed) => ~AtRest
-RestCallsEnd     == (\E c \in Users : user[c].st \in {"send", "wait"}) => ~AtRest
+RestCallsEnd     == (\E c \in Users : Waiting(c)) => ~AtRest
 =============================================================================
