@@ -1,6 +1,7 @@
 # Notes: work in progress (paused 2026-12-29)
 
-No TLC run has produced a result yet. Nothing here is checked by the model so far.
+The model runs, but it stops at its initial state because of a mistake in the model (see "Not confirmed").
+Nothing about the library is checked by the model so far.
 
 ## Done
 - `repro/repro_lifecycle.py`: reproductions against the real library. Each asserts the correct behavior, so it
@@ -44,12 +45,16 @@ Test names match the bug names, except: RollbackRemnants is `test_RollbackLeaves
 `test_OverlapSameName_*`, NestedStrip is `test_NestedExtension`. `test_HybridUndo` belongs to InjectNoUndo.
 
 ## Not confirmed
-- The model after its last config fix (`defaultInitValue`) has not been run. Earlier attempts stopped on parse or
-  config errors, or never got a TLC slot. The state count is unknown.
+- `Small.cfg` and `ExtensionLifecycle.cfg` (all bugs fixed) both report: `AllOrNothing` is violated by the initial
+  state. This is a model mistake, not a library bug. The initial state has extension `A` loaded and also gives the
+  main program the slash command `hyb`, so `A` misses its own. `AsWritten.cfg` never got a slot. No state counts yet.
 - The smallest fixes are designs. No fix was tried on library code.
 - That each `Without<Bug>.cfg` fails, and with which property.
 
 ## Next steps
+0. In the `variables` section, allow a foreign slash command only if neither `A` nor `B` is loaded:
+   `foreign \in IF loaded \cap {"A", "B"} = {} THEN InitForeign ELSE {"no"}`. Translate again with `pcal.trans
+   -nocfg`. It writes an `.old` file, and TLC writes `*_TTrace_*` files: don't commit them.
 1. Run `Small.cfg` (one task), then `ExtensionLifecycle.cfg`. Fix the model or shrink the bounds as needed.
 2. Run `AsWritten.cfg` and the 16 `Without*.cfg`. Record the property each violates. Where one bug masks another,
    leave out both fixes.
