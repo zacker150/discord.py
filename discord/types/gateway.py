@@ -280,6 +280,17 @@ class GuildMembersChunkEvent(TypedDict):
     nonce: NotRequired[str]
 
 
+class _RateLimitedMeta(TypedDict):
+    guild_id: Snowflake
+    nonce: NotRequired[str]
+
+
+class RateLimitedEvent(TypedDict):
+    opcode: int
+    retry_after: float
+    meta: _RateLimitedMeta
+
+
 class GuildIntegrationsUpdateEvent(TypedDict):
     guild_id: Snowflake
 
