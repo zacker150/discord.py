@@ -15,7 +15,7 @@ import discord
 from discord import app_commands
 from discord.shard import EventItem, EventType
 
-from harness import Bot, SetupError, ends, running, setup, spin, until
+from harness import Bot, SetupError, ends, reopen, running, setup, spin, until
 
 
 def bug(name):
@@ -232,7 +232,7 @@ async def test_a_failing_shard_does_not_starve_another(monkeypatch):
     async with running(monkeypatch) as (server, bot, _, task):
         server.drop_resumes_of = {1}
         await server.live(1)[0].drop()
-        await setup(lambda: server.attempts > 5, 'shard 1 is not retrying')
+        await setup(lambda: server.attempts > 5 or is_up(server, bot, 1), 'shard 1 is not retrying')
         connection = server.live(0)[0]
         await connection.send(9, False)
         await setup(lambda: not connection.live, 'shard 0 did not drop')
@@ -272,3 +272,183 @@ async def test_a_reconnect_cut_off_by_close_does_not_make_connect_raise(monkeypa
             await ends(call, 'shard.connect() did not end', error=SetupError)
             error = task.exception()
             assert error is None, f'the user closed the bot and connect() raised {error!r} (rounds={rounds})'
+
+
+@bug('ErrorAfterClose')
+async def test_the_bots_own_close_is_called_once(monkeypatch):
+    async with running(monkeypatch, reconnect=False) as (server, bot, _, task):
+        unload = asyncio.Event()
+        await app_commands.CommandTree(bot).set_translator(Translator(unload.wait))
+        closing = asyncio.create_task(bot.close())
+        await asyncio.sleep(0.05)
+        await server.live(0)[0].drop(4014)
+        await asyncio.sleep(0.1)
+        unload.set()
+        await closing
+        await ends(task, 'connect() did not end', error=SetupError)
+        assert bot.closes == 1, f'close() ran {bot.closes} times, and connect() raised {task.exception()!r}'
+
+
+@bug('CloseStopsOnError')
+async def test_a_cleanup_can_call_close(monkeypatch):
+    async with running(monkeypatch) as (server, bot, _, task):
+        await app_commands.CommandTree(bot).set_translator(Translator(bot.close))
+        closing = asyncio.create_task(bot.close())
+        await asyncio.wait([closing], timeout=1)
+        await ends(task, 'unload() called close(), and connect() never ends')
+        await ends(closing, 'unload() called close(), and close() never ends')
+
+
+async def check_pace(monkeypatch, before_hello):
+    async with running(monkeypatch) as (server, bot, clock, task):
+        clock.frozen = True
+        if before_hello:
+            server.drop_before_hello = 1000
+        else:
+            server.drop_logins = 1000
+        before = server.attempts
+        await server.live(0)[0].send(9, False)
+        await asyncio.sleep(0.5)
+        tries = server.attempts - before
+        assert tries <= 2, f'{tries} attempts in half a second'
+
+
+@bug('NoBackoff')
+async def test_attempts_dropped_before_hello_are_paced(monkeypatch):
+    await check_pace(monkeypatch, before_hello=True)
+
+
+@bug('NoBackoff')
+async def test_attempts_dropped_before_ready_are_paced(monkeypatch):
+    await check_pace(monkeypatch, before_hello=False)
+
+
+@bug('DeadResumeUrl')
+async def test_a_dead_resume_url_is_given_up(monkeypatch):
+    async with running(monkeypatch) as (server, bot, _, task):
+        server.drop_resumes_of = {1}
+        before = server.attempts
+        await server.live(1)[0].drop()
+        await setup(lambda: not server.live(1) or server.attempts > before, 'shard 1 did not drop')
+        await until(
+            lambda: is_up(server, bot, 1), lambda: f'{server.attempts - before} attempts, all at the dead resume URL'
+        )
+
+
+@bug('ResumeWithoutSession')
+async def test_resume_names_a_session(monkeypatch):
+    async with running(monkeypatch) as (server, bot, _, task):
+        server.drop_logins = 1
+        connection = server.live(0)[0]
+        await connection.send(9, False)
+        await setup(lambda: not connection.live, 'shard 0 did not drop')
+        await setup(lambda: server.resumes or is_up(server, bot, 0), 'shard 0 is not back')
+        assert None not in server.resumes, f'sent RESUME for the sessions {server.resumes}'
+
+
+@bug('OrphanConnection')
+async def test_a_failed_send_closes_the_connection(monkeypatch):
+    async with running(monkeypatch) as (server, bot, _, task):
+        ws = bot.get_shard(0)._parent.ws
+
+        async def fail(_):
+            raise ConnectionResetError('Cannot write to closing transport')
+
+        monkeypatch.setattr(ws.socket, 'send_str', fail)
+        await server.live(0)[0].send(1)
+        await setup(lambda: bot.get_shard(0)._parent.ws is not ws, 'shard 0 did not reconnect')
+        await asyncio.sleep(0.1)
+        assert not ws.open, f'the old connection is open, its heartbeat thread runs: {ws._keep_alive is not None}'
+
+
+@bug('HiddenError')
+async def test_connect_raises_the_error_that_stopped_it(monkeypatch):
+    async with running(monkeypatch, reconnect=False) as (server, bot, _, task):
+        server.refuse = True
+        await server.live(0)[0].send(7)  # Discord asks for a reconnect, which then fails.
+        await ends(task, 'connect() did not end', error=SetupError)
+        assert task.exception() is not None, 'reconnect=False, the gateway is down, and connect() returned as if closed'
+
+
+@bug('ReconnectFalseIgnored')
+async def test_reconnect_false_covers_the_launch(monkeypatch):
+    async with running(monkeypatch, wait=False, reconnect=False, refuse=True) as (server, bot, _, task):
+        await setup(lambda: server.attempts, 'no launch attempt')
+        await ends(task, lambda: f'reconnect=False, and the launch was tried {server.attempts} times')
+        assert task.exception() is not None
+
+
+@bug('ReconnectFalseIgnored')
+async def test_reconnect_false_covers_a_lost_connection(monkeypatch):
+    async with running(monkeypatch, reconnect=False) as (server, bot, _, task):
+        await server.live(0)[0].drop()
+        await ends(task, 'reconnect=False, and the lost shard was connected again')
+        assert task.exception() is not None
+
+
+@bug('CancelledDisconnect')
+async def test_a_cancelled_disconnect_closes_the_socket(monkeypatch):
+    for rounds in range(6):  # The window is a few rounds of the event loop wide.
+        async with running(monkeypatch) as (server, bot, _, task):
+            connection = server.live(0)[0]
+            call = asyncio.create_task(bot.get_shard(0).disconnect())
+            await spin(rounds)
+            started = bot.get_shard(0)._parent._task.done() or bot.get_shard(0)._parent._task.cancelling()
+            call.cancel()
+            await asyncio.wait([call], timeout=1)
+            await asyncio.sleep(0.2)
+            if started:
+                assert not connection.live, f'nobody reads shard 0 any more, and its socket is open (rounds={rounds})'
+
+
+@bug('OldOpeningSurvives')
+async def test_an_old_connect_ends_when_the_client_is_reopened(monkeypatch):
+    async with running(monkeypatch) as (server, bot, _, task):
+        gate = asyncio.Event()
+        bot.before_identify_hook = lambda *_, **__: gate.wait()
+        connection = server.live(0)[0]
+        await connection.send(9, False)
+        await setup(lambda: not connection.live, 'shard 0 did not drop')
+        await asyncio.sleep(0.1)
+        await bot.close()
+        del bot.before_identify_hook
+        new = await reopen(bot)
+        try:
+            await setup(lambda: is_up(server, bot, 0) and is_up(server, bot, 1), 'the client did not reopen')
+            gate.set()
+            await ends(task, 'two connect() loops run for one client')
+        finally:
+            await bot.close()
+            await asyncio.wait([new], timeout=1)
+
+
+@bug('OldShardSurvives')
+async def test_an_old_shard_stays_closed_when_the_client_is_reopened(monkeypatch):
+    async with running(monkeypatch) as (server, bot, _, task):
+        old = bot.get_shard(0)
+        await bot.close()
+        new = await reopen(bot)
+        try:
+            await setup(lambda: server.live(0) and server.live(1), 'the client did not reopen')
+            await old.connect()
+            await asyncio.sleep(0.2)
+            assert server.most_live[0] == 1, f'shard 0 had {server.most_live[0]} live sockets'
+        finally:
+            await bot.close()
+            await asyncio.wait([new], timeout=1)
+            await old._parent.ws.close()
+
+
+@bug('PresenceDuringLaunch')
+async def test_change_presence_during_launch(monkeypatch):
+    async with running(monkeypatch, shards=3, wait=False) as (server, bot, _, task):
+        gate = asyncio.Event()
+        bot.before_identify_hook = lambda shard_id, *, initial: gate.wait() if shard_id == 1 else asyncio.sleep(0)
+        await setup(lambda: server.live(0), 'shard 0 is not up')
+        async with bot.get_shard(0)._parent.ws._rate_limiter.lock:  # As when it is rate limited.
+            call = asyncio.create_task(bot.change_presence())
+            await asyncio.sleep(0.05)
+            gate.set()
+            await setup(lambda: len(bot.shards) == 3, 'no launch')
+        await asyncio.wait([call], timeout=1)
+        assert call.exception() is None, f'change_presence() raised {call.exception()!r}'

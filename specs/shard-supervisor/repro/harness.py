@@ -39,6 +39,12 @@ class Clock:
         finally:
             self.asleep -= 1
 
+    async def wait_for_closing(self, closing, timeout):
+        sleeping = asyncio.create_task(self.sleep(timeout))
+        while not sleeping.done() and not closing.started:
+            await asyncio.sleep(self.delay)
+        sleeping.cancel()
+
 
 class Connection:
     """The server's end of one gateway connection."""
@@ -68,6 +74,10 @@ class Connection:
             if msg.type is not aiohttp.WSMsgType.TEXT:
                 return
             data = msg.json()
+            if data['op'] in (2, 6) and self.server.drop_logins:
+                self.server.drop_logins -= 1
+                await self.drop()
+                return
             if data['op'] == 1:
                 await self.send(11)
             elif data['op'] == 2:
@@ -87,6 +97,9 @@ class Connection:
                 )
                 self.is_ready()
             elif data['op'] == 6:
+                self.server.resumes.append(data['d']['session_id'])
+                if data['d']['session_id'] is not None:
+                    self.shard = int(data['d']['session_id'].split('-')[1])
                 await self.send(0, {}, 'RESUMED', 2)
                 self.is_ready()
 
@@ -113,6 +126,8 @@ class Discord:
         self.attempts = 0
         self.refuse = False  # Answer 503 instead of opening a socket.
         self.drop_resumes_of = set()  # Shards whose resume host closes the socket before HELLO.
+        self.drop_logins = 0  # How many of the next logins to answer by closing the socket.
+        self.resumes = []  # The session ID of every RESUME.
         self.drop_before_hello = 0  # How many of the next sockets to close before HELLO.
         self.greeting = asyncio.Event()  # HELLO is only sent while this is set.
         self.greeting.set()
@@ -171,6 +186,12 @@ def answer(data):
 
 
 class Bot(discord.AutoShardedClient):
+    closes = 0
+
+    async def close(self):
+        self.closes += 1
+        await super().close()
+
     async def before_identify_hook(self, shard_id, *, initial=False):
         pass  # The default sleeps 5 seconds, to obey the IDENTIFY rate limit.
 
@@ -180,6 +201,15 @@ class Bot(discord.AutoShardedClient):
 
 class SetupError(Exception):
     """The test never got to the point. Not an AssertionError, so it can't pass for the bug."""
+
+
+async def reopen(bot):
+    """close() is done. Starts the client again, as clear() is documented to allow."""
+    bot.clear()
+    # clear() forgets the closed connector only with the gateway patch, see ReopenClosedConnector there.
+    bot.http.connector = discord.utils.MISSING
+    await bot._async_setup_hook()  # What `async with bot` does.
+    return asyncio.create_task(bot.start('token'))
 
 
 async def until(condition, message, patience=PATIENCE, error=AssertionError):
@@ -204,22 +234,26 @@ async def ends(task, message, patience=PATIENCE, error=AssertionError):
     """Waits for a task without cancelling it, and fails if it is still running."""
     done, _ = await asyncio.wait([task], timeout=patience)
     if not done:
-        raise error(message)
+        raise error(message() if callable(message) else message)
 
 
 @contextlib.asynccontextmanager
-async def running(monkeypatch, shards=2, wait=True, **options):
+async def running(monkeypatch, shards=2, wait=True, reconnect=True, **options):
     """Yields (discord, bot, clock, task), where the task is `bot.start()`."""
     logging.disable(logging.CRITICAL)
     server, clock = Discord(), Clock()
     vars(server).update(options)
     await server.start()
     monkeypatch.setattr(Route, 'BASE', f'http://127.0.0.1:{server.port}')
+    if hasattr(discord.client, '_Closing'):  # Only with the proposed fixes.
+        monkeypatch.setattr(
+            discord.client._Closing, 'wait', lambda closing, timeout: clock.wait_for_closing(closing, timeout)
+        )
     monkeypatch.setattr(DiscordWebSocket, 'DEFAULT_GATEWAY', yarl.URL(server.url + '/'))
     monkeypatch.setattr(discord.shard, 'asyncio', types.SimpleNamespace(**{**vars(asyncio), 'sleep': clock.sleep}))
     bot = Bot(intents=discord.Intents.none(), shard_count=shards)
     await bot._async_setup_hook()
-    task = asyncio.create_task(bot.start('token'))
+    task = asyncio.create_task(bot.start('token', reconnect=reconnect))
     try:
         if wait:
             await setup(lambda: all(server.live(i) for i in range(shards)), 'the bot never started')
