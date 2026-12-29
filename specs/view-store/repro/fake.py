@@ -45,9 +45,9 @@ class FakeDiscord:
     async def webhook_request(self, route, session, *, payload=None, multipart=None, params=None, **_):
         if route.path.endswith('/callback'):
             interaction = {'id': '1', 'type': 3}
-            if payload['type'] == 9:  # A modal has no message.
+            if payload['type'] in (6, 9):  # A deferred edit and a modal have no new message.
                 await self.answer_gate()
-                return {'interaction': interaction, 'resource': {'type': 9}}
+                return {'interaction': interaction}
             target = self.responding_to if payload['type'] == 7 else None
             message = await self.answer(target, payload['data'])
             interaction['response_message_id'] = message['id']

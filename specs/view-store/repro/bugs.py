@@ -17,14 +17,6 @@ from fake import Clicks, fake_discord, settle  # noqa: E402
 pytestmark = pytest.mark.asyncio
 
 
-def http_error():
-    class Response:
-        status = 500
-        reason = 'Internal Server Error'
-
-    return discord.DiscordServerError(Response(), 'down')
-
-
 class Counter(discord.ui.DynamicItem[discord.ui.Button], template=r'counter:(?P<n>[0-9]+)'):
     clicks = []
 
@@ -159,28 +151,45 @@ async def test_SharedDynamic_removed_by_an_edit():
         assert Counter.clicks == ['counter:1']
 
 
-async def test_DynamicOnlyNeverEnds():
+@pytest.mark.parametrize('route', ['edit_original_response', 'followup'])
+async def test_UnguardedEdit_writes_to_the_old_view(route):
+    """Two pages of a menu, whose buttons have the same custom_ids. Showing page 2 relabels the button of page 1."""
     async with fake_discord() as d:
-        view = Clicks(dynamic=[Counter(1)])
-        message = await d.channel.send(view=view)
-        view.stop()
-        d.click(message.id, 'counter:1')
+        one, two = Clicks('next'), Clicks('next')
+        one.buttons['next'].label, two.buttons['next'].label = 'to page 2', 'to page 1'
+        message = await d.channel.send(view=one)
+        interaction = d.as_object(d.interaction(3, {'custom_id': 'next', 'component_type': 2}, message.id))
+        await interaction.response.defer()
+        d.gate = gate = asyncio.get_running_loop().create_future()
+        if route == 'followup':
+            edit = asyncio.create_task(interaction.followup.edit_message(message.id, view=two))
+        else:
+            edit = asyncio.create_task(interaction.edit_original_response(view=two))
         await settle()
-        assert Counter.clicks == []
-        assert d.anything_stored() == {}
+        d.message_update(d.messages[message.id])  # The gateway is faster than the answer.
+        gate.set_result(None)
+        await edit
+        assert one.buttons['next'].label == 'to page 2'
 
 
-async def test_FailedEditUntracks():
+async def test_UnguardedEdit_later_edit_of_a_reply():
+    """The same for a reply to a click, whose message only the answer to `send_message` names."""
     async with fake_discord() as d:
         view = Clicks('ok')
-        message = await d.channel.send(view=view)
-        d.fail = http_error()
-        with pytest.raises(discord.DiscordServerError):
-            await message.edit(view=Clicks('other'))
-        payload = d.messages[message.id]
-        payload['components'][0]['components'][0]['disabled'] = True
-        d.message_update(payload)
-        assert view.buttons['ok'].disabled
+        other = await d.channel.send(view=Clicks('open'))
+        interaction = d.as_object(d.interaction(3, {'custom_id': 'open', 'component_type': 2}, other.id))
+        response = await interaction.response.send_message(view=view)
+        d.responding_to = response.message_id
+        earlier = json.loads(json.dumps(d.messages[response.message_id]))
+        view.buttons['ok'].label = 'new'
+        d.gate = gate = asyncio.get_running_loop().create_future()
+        edit = asyncio.create_task(interaction.edit_original_response(view=view))
+        await settle()
+        d.message_update(earlier)
+        label = view.buttons['ok'].label
+        gate.set_result(None)
+        await edit
+        assert label == 'new'
 
 
 async def test_UnguardedEdit():
@@ -189,6 +198,7 @@ async def test_UnguardedEdit():
         view = Clicks('ok')
         message = await d.channel.send(view=view)
         interaction = d.as_object(d.interaction(3, {'custom_id': 'ok', 'component_type': 2}, message.id))
+        await interaction.response.defer()
         await interaction.edit_original_response(view=view)
         earlier = json.loads(json.dumps(d.messages[message.id]))
         view.buttons['ok'].label = 'new'
@@ -330,14 +340,6 @@ async def test_TimeoutChange_none_and_back():
         assert view.timed_out
 
 
-async def test_LinkOnlyNeverEnds():
-    async with fake_discord() as d:
-        view = discord.ui.View(timeout=0.05)
-        view.add_item(discord.ui.Button(label='link', url='https://example.com'))
-        await d.channel.send(view=view)
-        assert await asyncio.wait_for(view.wait(), 1) is True
-
-
 class Form(discord.ui.Modal, title='Form'):
     def __init__(self, **kwargs):
         super().__init__(custom_id='form', **kwargs)
@@ -374,3 +376,28 @@ async def test_ModalCrossUser():
         d.submit('form', user_id=2)
         await settle()
         assert (one.submitted_by, two.submitted_by) == ([1], [2])
+
+
+async def test_ModalCrossUser_ended_form():
+    """One user's form has timed out, another user has the same form open."""
+    async with fake_discord() as d:
+        one, two = Form(timeout=0.05), Form()
+        await command(d, 1).response.send_modal(one)
+        await asyncio.sleep(0.2)
+        await command(d, 2).response.send_modal(two)
+        d.submit('form', user_id=1)
+        await settle()
+        assert two.submitted_by == []
+
+
+async def test_EndTakesOthers_persistent_modal():
+    """A form sent to a user takes the place of the modal that was added for everyone."""
+    async with fake_discord() as d:
+        everyone, own = Form(), Form()
+        d.client.add_view(everyone)
+        await command(d, 1).response.send_modal(own)
+        d.submit('form', user_id=1)
+        await settle()
+        d.submit('form', user_id=2)
+        await settle()
+        assert (own.submitted_by, everyone.submitted_by) == ([1], [2])

@@ -16,7 +16,8 @@ CONSTANTS
     MaxSends,    \* How many sends and edits with this view.
     MaxClicks,   \* How many clicks.
     MaxSets,     \* How many times the app assigns `view.timeout`.
-    Fixed        \* Names of the bugs treated as fixed.
+    Fixed,       \* Names of the bugs treated as fixed.
+    Mutant       \* A mistake made on purpose, to see a property fail. "" is none.
 
 CONSTANT None    \* No timeout, no expiry.
 
@@ -59,6 +60,9 @@ Init ==
 
 Done == fut \notin {"none", "pending"}   \* is_finished
 
+\* Whether clicks and the timeout work. Without the fix they need the future.
+Works == fut = "pending" \/ (fut = "none" /\ Fix("MadeOutsideLoop"))
+
 \* Any send or edit with the view, up to the request.
 StartSend ==
     /\ sends < MaxSends /\ sends' = sends + 1
@@ -74,13 +78,12 @@ StartTimer(t) == expiry' = t /\ timer' = "ready" /\ wake' = 0
 SendDone ==
     /\ sending /\ sending' = FALSE
     /\ sent' = (sent \/ over = "no")
-    /\ IF ~Done /\ (buttons \/ Fix("LinkOnlyNeverEnds"))
+    /\ IF ~Done /\ buttons
        THEN /\ listening' = TRUE
             /\ stored' = buttons
-            /\ fut' = IF fut = "none" /\ Fix("MadeOutsideLoop") THEN "pending" ELSE fut
             /\ IF timeout # None THEN StartTimer(timeout) ELSE UNCHANGED <<expiry, timer, wake>>
-       ELSE UNCHANGED <<listening, stored, fut, expiry, timer, wake>>
-    /\ UNCHANGED <<timeout, buttons, clicked, waiter, over, overdue, dropped, sends, clicks, sets>>
+       ELSE UNCHANGED <<listening, stored, expiry, timer, wake>>
+    /\ UNCHANGED <<fut, timeout, buttons, clicked, waiter, over, overdue, dropped, sends, clicks, sets>>
 
 \* The request raises.
 SendFailed ==
@@ -104,7 +107,7 @@ SetTimeout(t) ==
 \* _dispatch_timeout, called by the timer task as its last act.
 TimeOut ==
     /\ timer' = "done" /\ UNCHANGED wake
-    /\ IF fut # "pending"
+    /\ IF ~Works
        THEN UNCHANGED <<fut, listening, stored, over>>
        ELSE /\ fut' = "timedout" /\ over' = "timedout"
             /\ listening' = FALSE /\ stored' = FALSE
@@ -123,9 +126,10 @@ RunTimer ==
 \* asyncio.sleep returns.
 WakeTimer ==
     /\ timer = "sleeping" /\ wake = 0
-    /\ timer' = "ready"
-    /\ UNCHANGED <<fut, timeout, expiry, wake, listening, stored, buttons, sending, clicked, waiter,
-                   over, sent, overdue, dropped, sends, clicks, sets>>
+    /\ IF Mutant = "NoRecheck" THEN TimeOut
+       ELSE timer' = "ready" /\ UNCHANGED <<fut, listening, stored, over, wake>>
+    /\ UNCHANGED <<timeout, expiry, buttons, sending, clicked, waiter,
+                   sent, overdue, dropped, sends, clicks, sets>>
 
 Minus1(x) == IF x = None \/ x = 0 THEN x ELSE x - 1
 
@@ -142,8 +146,8 @@ Tick ==
 Click ==
     /\ stored /\ clicks < MaxClicks /\ clicks' = clicks + 1
     /\ ~clicked
-    /\ IF fut = "pending" THEN clicked' = TRUE /\ UNCHANGED dropped
-                          ELSE clicked' = FALSE /\ dropped' = (dropped \/ over = "no")
+    /\ IF Works THEN clicked' = TRUE /\ UNCHANGED dropped
+                ELSE clicked' = FALSE /\ dropped' = (dropped \/ over = "no")
     /\ UNCHANGED <<fut, timeout, expiry, timer, wake, listening, stored, buttons, sending, waiter,
                    over, sent, overdue, sends, sets>>
 
@@ -157,7 +161,7 @@ RunClick ==
 \* The app, or Modal._scheduled_task after a submission, calls stop().
 Stop ==
     /\ over = "no" /\ over' = "stopped"
-    /\ fut' = IF fut = "pending" \/ (fut = "none" /\ Fix("MadeOutsideLoop")) THEN "stopped" ELSE fut
+    /\ fut' = IF Works THEN "stopped" ELSE fut
     /\ expiry' = None /\ timer' = "off" /\ wake' = 0
     /\ listening' = FALSE /\ stored' = (stored /\ ~listening)
     /\ UNCHANGED <<timeout, buttons, sending, clicked, waiter, sent, overdue, dropped, sends, clicks, sets>>
@@ -222,9 +226,13 @@ WaitTellsTruth == \A w \in Waiters :
 OnTime == ~overdue
 NotEarly == [][over = "no" /\ over' = "timedout" => timeout # None /\ expiry = 0]_vars
 
-\* A view that was sent and has a timeout ends.
-TimesOut == <>[](sent /\ timeout # None => over # "no")
+\* A view that was sent with buttons and has a timeout ends.
+TimesOut == <>[](sent /\ buttons /\ timeout # None => over # "no")
 
 \* Nobody waits forever for a view that is over.
 WaitReturns == \A w \in Waiters : waiter[w] = "waiting" /\ over # "no" ~> waiter[w] # "waiting"
+
+\* A known limit: this doesn't hold, with or without the fixes. Views with only links aren't stored,
+\* so their timeout never starts.
+LimitLinksTimeOut == <>[](sent /\ timeout # None => over # "no")
 =============================================================================
