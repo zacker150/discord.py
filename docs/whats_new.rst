@@ -39,6 +39,16 @@ validated for DAVE and emits a warning at import.
 - Fail a join at once when the client is kicked meanwhile, or after the voice
   server rejects it five times. Survive being moved in the middle of one.
 - Retry the first gateway connection if it fails.
+- :meth:`VoiceClient.move_to` raises :exc:`asyncio.TimeoutError` when the move
+  times out, as documented, and :exc:`ClientException` when the client gets
+  disconnected. The client stays connected until Discord has moved it.
+- :meth:`VoiceClient.disconnect` also stops a client that is connecting or
+  reconnecting, and passes on a cancellation.
+- Cancelling ``channel.connect()`` disconnects the client. Being moved in the
+  middle of it no longer raises :exc:`asyncio.CancelledError`.
+- An old voice client no longer unregisters or disconnects the one that
+  replaced it.
+- :meth:`Client.close` no longer waits for voice events that nobody reads.
 
 Subclass :class:`VoiceClient` to override ``on_dave_transition_prepared``,
 ``on_dave_transition_executed`` and ``on_dave_epoch_prepared``. The

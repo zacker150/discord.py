@@ -190,7 +190,10 @@ class VoiceProtocol:
         connections to report that it's still connected.
         """
         key_id, _ = self.channel._get_voice_client_key()
-        self.client._connection._remove_voice_client(key_id)
+        state = self.client._connection
+        # Another client may have taken our place.
+        if state._get_voice_client(key_id) is self:
+            state._remove_voice_client(key_id)
 
 
 class VoiceClient(VoiceProtocol):
@@ -455,7 +458,13 @@ class VoiceClient(VoiceProtocol):
     async def disconnect(self, *, force: bool = False) -> None:
         """|coro|
 
-        Disconnects this voice client from voice.
+        Disconnects this voice client from voice, also while it's still connecting or reconnecting.
+        Afterwards, connecting to the channel again needs a new voice client.
+
+        Parameters
+        -----------
+        force: :class:`bool`
+            This has no effect.
         """
         self.stop()
         await self._connection.disconnect(force=force, wait=True)
@@ -479,6 +488,8 @@ class VoiceClient(VoiceProtocol):
         -------
         asyncio.TimeoutError
             The move did not complete in time, but may still be ongoing.
+        ~discord.ClientException
+            The client isn't connected to voice anymore.
         """
         await self._connection.move_to(channel, timeout)
 
