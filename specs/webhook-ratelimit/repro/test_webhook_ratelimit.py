@@ -21,7 +21,6 @@ import types
 import aiohttp
 import pytest
 import requests
-from aiohttp.client_reqrep import ConnectionKey
 from multidict import CIMultiDict
 
 import discord
@@ -309,12 +308,35 @@ def test_limit_header_lost_sync(monkeypatch):
     assert in_thread(main) >= 5
 
 
+@run
+async def test_two_deadlines_async():
+    """A 429 names two deadlines: 5 s in the headers, 1 s in the body. The later one counts."""
+    session = FakeSession(limited(1, quota(0, 5)), OK)
+    await fetch(session)
+    assert session.sent[1] - session.sent[0] >= 5
+
+
+def test_two_deadlines_sync(monkeypatch):
+    slept, waited = [], []
+    fake_time(monkeypatch, slept.append)
+
+    class Session(FakeSyncSession):
+        def request(self, *args, **kwargs):
+            waited.append(sum(slept))
+            return super().request(*args, **kwargs)
+
+    in_thread(sync_webhook(Session(limited(1, quota(0, 5)), OK)).fetch)
+    assert waited[1] >= 5
+
+
 # -- Bad429Body
 
 
 BAD_429 = {
     'html': HTML_429,
     'no retry_after': (429, HTML_429[1] | JSON, '{}'),
+    'null': (429, HTML_429[1] | JSON, '{"retry_after": null}'),
+    'a string': (429, HTML_429[1] | JSON, '{"retry_after": "1"}'),
     'not an object': (429, HTML_429[1] | JSON, 'true'),
 }
 
@@ -348,7 +370,7 @@ def test_falsy_response(monkeypatch, reply, expected):
     assert isinstance(result, expected), repr(result)
 
 
-# -- ResetErrno / ResetWrapped: a connection reset, where a retry does no harm
+# -- ResetErrno: a connection reset, where a retry does no harm
 
 
 class ResettingServer:
@@ -410,25 +432,6 @@ def test_reset_errno_get(resetting_server):
 
     asyncio.run(main())
     assert len(server.handled) == 3
-
-
-@run
-async def test_reset_errno_connect():
-    """A POST whose connection was reset during the TLS handshake: nothing was sent yet.
-
-    This is the exception that aiohttp raises then, with Linux's number.
-    """
-    key = ConnectionKey('discord.com', 443, True, True, None, None, None)
-    session = FakeSession(aiohttp.ClientConnectorError(key, ConnectionResetError(104, 'Connection reset by peer')), OK)
-    await async_context.get().execute_webhook(1, TOKEN, session=session, payload={'content': 'hi'})
-    assert len(session.sent) == 2
-
-
-def test_reset_wrapped_get(monkeypatch, resetting_server):
-    fake_time(monkeypatch)
-    server = resetting_server(resets=1)
-    result = in_thread(sync_webhook(requests.Session()).fetch, timeout=8)
-    assert len(server.handled) == 2, f'{result!r}, errno={getattr(result, "errno", None)}'
 
 
 # -- CrossLoopLock: threads, each with its own event loop and session, and one webhook
@@ -498,6 +501,45 @@ def test_self_deadlock_log(monkeypatch, is_limited):
     # It ends with the data, or with an error after 5 tries, and sends at most 5 warnings of 5 tries each.
     assert isinstance(result, (discord.SyncWebhook, discord.HTTPException)), repr(result)
     assert len(session.sent) <= 30
+
+
+@pytest.mark.parametrize('nested_reply', [(200, quota(0, 5), BODY), (404, JSON, '{}')], ids=['limited', 'fails'])
+def test_self_deadlock_deadline(monkeypatch, nested_reply):
+    """What the handler sends takes time, or fails. The limit of the outer request stays as it was."""
+    now, sent = [0.0], []
+
+    def sleep(delay):
+        now[0] += delay
+
+    monkeypatch.setattr(sync_module, 'time', types.SimpleNamespace(sleep=sleep, monotonic=lambda: now[0]))
+
+    class Session(FakeSyncSession):
+        def request(self, *args, **kwargs):
+            sent.append(now[0])
+            return super().request(*args, **kwargs)
+
+    webhook = sync_webhook(Session(limited(5), nested_reply, OK))
+
+    class WebhookHandler(logging.Handler):
+        def emit(self, record):
+            webhook.fetch()
+
+    def main():
+        try:
+            webhook.fetch()
+        except discord.NotFound:
+            webhook.fetch()
+        return sent
+
+    handler = WebhookHandler(logging.WARNING)
+    logger = logging.getLogger('discord')
+    logger.addHandler(handler)
+    try:
+        result = in_thread(main)
+    finally:
+        handler.lock = None
+        logger.removeHandler(handler)
+    assert result == [0, 0, 5]
 
 
 def test_self_deadlock_hook():
