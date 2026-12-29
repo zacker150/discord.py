@@ -1,0 +1,308 @@
+------------------------ MODULE CommandConcurrency ------------------------
+(***************************************************************************)
+(* How discord.ext.commands limits how many invocations of one command run *)
+(* at the same time (the max_concurrency decorator).                       *)
+(*                                                                         *)
+(* Python modeled:                                                         *)
+(*   discord/ext/commands/cooldowns.py  _Semaphore, MaxConcurrency         *)
+(*   discord/ext/commands/core.py       Command.prepare, Command.invoke,   *)
+(*                                      hooked_wrapped_callback, Group     *)
+(*   discord/ext/commands/hybrid.py     HybridAppCommand                   *)
+(*                                      ._invoke_with_namespace            *)
+(*                                                                         *)
+(* Everything runs on one event loop thread, so an action is one stretch   *)
+(* of Python between two awaits that really suspend.  Awaiting             *)
+(* MaxConcurrency.release never suspends.                                  *)
+(*                                                                         *)
+(* Fixed is the set of bugs treated as fixed.  {} is the code as written.  *)
+(***************************************************************************)
+EXTENDS Integers, Sequences, FiniteSets
+
+CONSTANTS
+    Tasks,       \* asyncio tasks.  Each one invokes the command again and again
+    Keys,        \* bucket keys: guild ids, role ids, category ids, ...
+    Limits,      \* values of `number` to check
+    Waits,       \* values of `wait` to check
+    Routes,      \* "text" = Command.invoke, "slash" = HybridAppCommand
+    KeyChanges,  \* TRUE: the key may be different (or raise) at release
+    Fixed
+
+BugNames == {"DeletedWhileWoken", "Overtaking", "CancelledWaiterLeaks",
+             "KeyRecomputed", "ExtraRelease"}
+ASSUME Fixed \subseteq BugNames
+ASSUME Limits \subseteq (Nat \ {0})
+
+VARIABLES
+    limit, wait, \* MaxConcurrency.number and .wait; never change
+    pc,          \* where each task is, see TypeOK
+    key,         \* the key when the invocation started
+    sem,         \* semaphore the task uses or waits for; 0 = none
+    mapping,     \* MaxConcurrency._mapping: key -> semaphore, 0 = no entry
+    value,       \* _Semaphore.value
+    waiters      \* _Semaphore._waiters: task = its pending future,
+                 \* 0 = one or more cancelled futures not yet popped
+
+vars == <<limit, wait, pc, key, sem, mapping, value, waiters>>
+
+(* One semaphore per key in the mapping and one per task is always enough. *)
+Sems == 1 .. (Cardinality(Tasks) + Cardinality(Keys))
+Gone == "gone"      \* computing the key raises (Thread.category does)
+AnyKey == CHOOSE k \in Keys : TRUE
+
+HandOff == "Overtaking" \in Fixed   \* release gives the slot to the waiter
+
+InAcquire(t) == pc[t] \in {"waiting", "woken", "cancelled"}
+Running(t) == pc[t] \in {"prep", "body", "errHold"}
+Holds(t) == Running(t) \/ (HandOff /\ pc[t] = "woken")
+
+TypeOK ==
+    /\ limit \in Limits /\ wait \in Waits
+    /\ pc \in [Tasks -> {
+         "idle",      \* no invocation
+         "checks",    \* before acquire: global checks, can_run
+         "waiting",   \* in _Semaphore.acquire, future pending
+         "woken",     \* future has a result, coroutine has not run yet
+         "cancelled", \* future cancelled, coroutine has not run yet
+         "prep",      \* in prepare's try: cooldown, converters, before hooks
+         "body",      \* the callback
+         "errHold",   \* slash: error handler runs, the slot is still held
+         "errFree",   \* slash: error handler runs, no slot is held
+         "after"}]    \* after_invoke hooks, the slot is already released
+    /\ key \in [Tasks -> Keys]
+    /\ sem \in [Tasks -> Sems \cup {0}]
+    /\ mapping \in [Keys -> Sems \cup {0}]
+    /\ \A s \in Sems : value[s] \in Nat
+    /\ \A s \in Sems : waiters[s] \in Seq(Tasks \cup {0})
+
+Init ==
+    /\ limit \in Limits /\ wait \in Waits
+    /\ pc = [t \in Tasks |-> "idle"]
+    /\ key = [t \in Tasks |-> AnyKey]
+    /\ sem = [t \in Tasks |-> 0]
+    /\ mapping = [k \in Keys |-> 0]
+    /\ value = [s \in Sems |-> limit]
+    /\ waiters = [s \in Sems |-> <<>>]
+
+---------------------------------------------------------------------------
+(* Helpers.  M is a record [pc, sem, map, val, wtr] of proposed new values. *)
+
+Now == [pc |-> pc, sem |-> sem, map |-> mapping, val |-> value, wtr |-> waiters]
+
+(* Install M.  Semaphores nobody refers to are reset (garbage collected),  *)
+(* and an idle task forgets its key, so equal states look equal.          *)
+Commit(M) ==
+    LET Used(s) == (\E k \in Keys : M.map[k] = s) \/ (\E t \in Tasks : M.sem[t] = s)
+    IN  /\ pc' = M.pc
+        /\ sem' = M.sem
+        /\ mapping' = M.map
+        /\ value' = [s \in Sems |-> IF Used(s) THEN M.val[s] ELSE limit]
+        /\ waiters' = [s \in Sems |-> IF Used(s) THEN M.wtr[s] ELSE <<>>]
+        /\ key' = [t \in Tasks |-> IF M.pc[t] = "idle" THEN AnyKey ELSE key[t]]
+        /\ UNCHANGED <<limit, wait>>
+
+Leave(M, t, where) == [M EXCEPT !.pc[t] = where, !.sem[t] = 0]
+
+(* Where a failed prepare leads.  Text: the invocation ends (bot.invoke    *)
+(* only reports the error).  Slash: dispatch_error is awaited inside       *)
+(* _invoke_with_namespace.  An invocation needs its route at most once,    *)
+(* when it fails, so the model picks it there and does not store it.       *)
+FailTo == (IF "text" \in Routes THEN {"idle"} ELSE {})
+          \cup (IF "slash" \in Routes THEN {"errFree"} ELSE {})
+
+(* _Semaphore.wake_up: pop futures until one was still pending. *)
+WakeUp(M, s) ==
+    LET q == M.wtr[s]
+        live == {i \in 1..Len(q) : q[i] # 0}
+        i == CHOOSE i \in live : \A j \in live : i <= j
+    IN  IF live = {} THEN [M EXCEPT !.wtr[s] = <<>>]
+        ELSE [M EXCEPT !.wtr[s] = SubSeq(q, i + 1, Len(q)), !.pc[q[i]] = "woken"]
+
+(* _Semaphore.release.  As written: value += 1, then wake_up().            *)
+(* Fixed (Overtaking): a pending waiter gets the slot; value stays.        *)
+SemRelease(M, s) ==
+    IF HandOff
+    THEN LET W == WakeUp(M, s)
+         IN  IF W.pc # M.pc THEN W ELSE [W EXCEPT !.val[s] = @ + 1]
+    ELSE WakeUp([M EXCEPT !.val[s] = @ + 1], s)
+
+(* May the mapping entry of s be deleted?  As written: no future in the    *)
+(* deque.  Fixed (DeletedWhileWoken): nobody is inside _Semaphore.acquire, *)
+(* also not a waiter that was woken but has not run yet.                   *)
+Unused(M, s) ==
+    /\ M.val[s] >= limit
+    /\ IF HandOff THEN TRUE
+       ELSE IF "DeletedWhileWoken" \in Fixed
+            THEN ~ \E t \in Tasks : M.sem[t] = s /\ M.pc[t] \in {"waiting", "woken", "cancelled"}
+            ELSE M.wtr[s] = <<>>
+
+(* MaxConcurrency.release(message) when get_key gives k. *)
+McRelease(M, k) ==
+    IF k = Gone \/ (k # Gone /\ M.map[k] = 0) THEN M    \* raises, or "...? peculiar"
+    ELSE LET s == M.map[k]
+             R == SemRelease(M, s)
+         IN  IF Unused(R, s) THEN [R EXCEPT !.map[k] = 0] ELSE R
+
+(* The keys a release may compute.  Fixed: the key is remembered. *)
+ReleaseKeys(t) ==
+    IF KeyChanges /\ "KeyRecomputed" \notin Fixed THEN Keys \cup {Gone} ELSE {key[t]}
+
+---------------------------------------------------------------------------
+(* bot.invoke / tree._call: a message or an interaction arrives.  Not fair. *)
+Arrive(t) ==
+    /\ pc[t] = "idle"
+    /\ \E k \in Keys : key' = [key EXCEPT ![t] = k]
+    /\ pc' = [pc EXCEPT ![t] = "checks"]
+    /\ UNCHANGED <<limit, wait, sem, mapping, value, waiters>>
+
+(* A check fails, raises or is cancelled, or get_key raises in acquire. *)
+ChecksFail(t) ==
+    /\ pc[t] = "checks"
+    /\ \E f \in FailTo : Commit(Leave(Now, t, f))
+
+(* Command.prepare after can_run: MaxConcurrency.acquire up to its first   *)
+(* suspension.                                                             *)
+TryAcquire(t) ==
+    /\ pc[t] = "checks"
+    /\ LET k == key[t]
+           free == {s \in Sems : (\A j \in Keys : mapping[j] # s) /\ (\A u \in Tasks : sem[u] # s)}
+           s == IF mapping[k] # 0 THEN mapping[k]
+                ELSE CHOOSE x \in free : \A y \in free : x <= y
+           M == [Now EXCEPT !.map[k] = s]
+       IN  IF value[s] > 0
+           THEN Commit([M EXCEPT !.val[s] = @ - 1, !.sem[t] = s, !.pc[t] = "prep"])
+           ELSE IF ~wait
+           THEN \E f \in FailTo : Commit(Leave(M, t, f))   \* MaxConcurrencyReached
+           ELSE Commit([M EXCEPT !.wtr[s] = Append(@, t), !.sem[t] = s, !.pc[t] = "waiting"])
+
+(* task.cancel() while the future is pending cancels the future at once. *)
+CancelWaiting(t) ==
+    /\ pc[t] = "waiting"
+    /\ LET s == sem[t]
+           q == [i \in 1..Len(waiters[s]) |-> IF waiters[s][i] = t THEN 0 ELSE waiters[s][i]]
+           \* Neighboring cancelled futures behave as one; keep one.
+           Keep(i) == ~(q[i] = 0 /\ i > 1 /\ q[i-1] = 0)
+           idx == {i \in 1..Len(q) : Keep(i)}
+           squeezed == [n \in 1..Cardinality(idx) |->
+                          q[CHOOSE i \in idx : Cardinality({j \in idx : j <= i}) = n]]
+       IN  Commit([Now EXCEPT !.pc[t] = "cancelled", !.wtr[s] = squeezed])
+
+(* Fixed (CancelledWaiterLeaks): MaxConcurrency.acquire drops an entry     *)
+(* that nobody uses when waiting ends with an exception.                   *)
+Forget(M, t, s) ==
+    IF "CancelledWaiterLeaks" \in Fixed /\ M.map[key[t]] = s /\ Unused(M, s)
+    THEN [M EXCEPT !.map[key[t]] = 0] ELSE M
+
+(* _Semaphore.acquire's except block, future cancelled: only re-raises. *)
+CancelledRuns(t) ==
+    /\ pc[t] = "cancelled"
+    /\ \E f \in FailTo : Commit(Forget(Leave(Now, t, f), t, sem[t]))
+
+(* _Semaphore.acquire continues after `await future`. *)
+WokenRuns(t) ==
+    /\ pc[t] = "woken"
+    /\ LET s == sem[t]
+       IN  IF HandOff THEN Commit([Now EXCEPT !.pc[t] = "prep"])
+           ELSE IF value[s] > 0
+           THEN Commit([Now EXCEPT !.val[s] = @ - 1, !.pc[t] = "prep"])
+           ELSE Commit([Now EXCEPT !.wtr[s] = Append(@, t), !.pc[t] = "waiting"])
+
+(* Cancelled after being woken, before running: the except block passes    *)
+(* the wake-up (Fixed: the slot) on.                                       *)
+WokenCancelled(t) ==
+    /\ pc[t] = "woken"
+    /\ \E f \in FailTo :
+       LET s == sem[t]
+           L == Leave(Now, t, f)
+           M == IF HandOff THEN SemRelease(L, s)
+                ELSE IF value[s] > 0 THEN WakeUp(L, s) ELSE L
+       IN  Commit(Forget(M, t, s))
+
+(* prepare: cooldown, a converter or before_invoke raises or is cancelled. *)
+PrepFails(t) ==
+    /\ pc[t] = "prep"
+    /\ \E k \in ReleaseKeys(t), f \in FailTo : Commit(McRelease(Leave(Now, t, f), k))
+
+PrepDone(t) ==
+    /\ pc[t] = "prep"
+    /\ Commit([Now EXCEPT !.pc[t] = "body"])
+
+(* The callback returns; for text also: raises or is cancelled.  Then      *)
+(* `finally` in hooked_wrapped_callback or _invoke_with_namespace releases *)
+(* and calls the after hooks.                                              *)
+BodyEnds(t) ==
+    /\ pc[t] = "body"
+    /\ \E k \in ReleaseKeys(t) : Commit(McRelease(Leave(Now, t, "after"), k))
+
+(* Slash only: the callback raises.  dispatch_error is awaited before the  *)
+(* `finally` block releases.                                               *)
+SlashBodyFails(t) ==
+    /\ pc[t] = "body" /\ "slash" \in Routes
+    /\ Commit([Now EXCEPT !.pc[t] = "errHold"])
+
+(* Slash only: `finally` in _invoke_with_namespace after an error.  As     *)
+(* written it releases even if prepare raised, although prepare then never *)
+(* acquired or has released already.  Fixed (ExtraRelease): it releases    *)
+(* only if prepare returned.  Cancellation skips the handler; that is this *)
+(* step directly after the failing one.                                    *)
+ErrorHandled(t) ==
+    /\ pc[t] \in {"errHold", "errFree"}
+    /\ IF pc[t] = "errFree" /\ "ExtraRelease" \in Fixed
+       THEN Commit(Leave(Now, t, "idle"))
+       ELSE \E k \in ReleaseKeys(t) : Commit(McRelease(Leave(Now, t, "idle"), k))
+
+(* after_invoke hooks return, raise or are cancelled. *)
+AfterDone(t) ==
+    /\ pc[t] = "after"
+    /\ Commit(Leave(Now, t, "idle"))
+
+(* Steps that must happen in the end if user code ends. *)
+Progress(t) ==
+    \/ TryAcquire(t) \/ WokenRuns(t) \/ CancelledRuns(t) \/ PrepDone(t)
+    \/ BodyEnds(t) \/ ErrorHandled(t) \/ AfterDone(t)
+
+Next == \E t \in Tasks :
+    \/ Arrive(t) \/ ChecksFail(t) \/ TryAcquire(t) \/ CancelWaiting(t)
+    \/ CancelledRuns(t) \/ WokenRuns(t) \/ WokenCancelled(t) \/ PrepFails(t)
+    \/ PrepDone(t) \/ BodyEnds(t) \/ SlashBodyFails(t) \/ ErrorHandled(t)
+    \/ AfterDone(t)
+
+Spec == Init /\ [][Next]_vars /\ \A t \in Tasks : WF_vars(Progress(t))
+
+---------------------------------------------------------------------------
+(* Safety *)
+
+(* Never more than `number` invocations with one key run at once. *)
+LimitRespected ==
+    \A k \in Keys : Cardinality({t \in Tasks : Running(t) /\ key[t] = k}) <= limit
+
+(* Each acquired slot is given back exactly once. *)
+SlotsAccounted ==
+    \A k \in Keys : mapping[k] # 0 =>
+        value[mapping[k]]
+          + Cardinality({t \in Tasks : sem[t] = mapping[k] /\ Holds(t)}) = limit
+
+(* With wait=False, "full" is true: a newcomer is refused only while       *)
+(* `number` invocations with its key are running.                          *)
+RefusedOnlyWhenFull ==
+    \A k \in Keys : (~wait /\ mapping[k] # 0 /\ value[mapping[k]] = 0) =>
+        Cardinality({t \in Tasks : Running(t) /\ key[t] = k}) >= limit
+
+(* A free slot is never left lying while someone waits and nobody was woken. *)
+NoLostWakeup ==
+    \A t \in Tasks : pc[t] = "waiting" =>
+        value[sem[t]] <= Cardinality({u \in Tasks : pc[u] = "woken" /\ sem[u] = sem[t]})
+
+(* The mapping keeps an entry only while some invocation uses it. *)
+NoIdleEntry ==
+    \A k \in Keys : mapping[k] # 0 => \E t \in Tasks : sem[t] = mapping[k]
+
+(* A waiter whose turn has come never goes back to the end of the queue. *)
+NoOvertaking ==
+    [][\A t \in Tasks : pc[t] = "woken" => pc'[t] # "waiting"]_vars
+
+(* Liveness: whoever invokes the command is done in the end.  Cancellation *)
+(* is never guaranteed, so a waiter must get a slot.  All tasks behave the *)
+(* same, so watching one of them is enough.                                *)
+Watched == CHOOSE t \in Tasks : TRUE
+EveryInvocationEnds == (pc[Watched] # "idle") ~> (pc[Watched] = "idle")
+============================================================================
