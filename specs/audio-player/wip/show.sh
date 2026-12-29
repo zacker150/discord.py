@@ -1,0 +1,1 @@
+for c in "$@"; do echo "== $c"; grep -A12 "Semantic errors" /tmp/ap/$c.out | cut -c1-300; grep -E "^Error|violated|distinct states|Finished|^State|^Progress|^/\\\\ (cl|pl|slot|bad|conn|speaking) " /tmp/ap/$c.out | cut -c1-700 | tail -${N:-50}; done
