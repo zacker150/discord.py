@@ -1,0 +1,275 @@
+-------------------------- MODULE ExtensionLifecycle --------------------------
+(* Loading, unloading and hot-reloading extensions.                         *)
+(*   discord/ext/commands/bot.py: load_extension, unload_extension,         *)
+(*   reload_extension, _load_from_module_spec, _remove_module_references,   *)
+(*   _call_module_finalizers, close.                                        *)
+(* A cog is either registered or not; CogRegistration.tla has its parts.    *)
+(*                                                                          *)
+(* One event loop thread runs all tasks. A task gives it up only when a     *)
+(* user hook suspends: setup, teardown, cog_load or cog_unload. So one      *)
+(* action here is what Python runs from the end of one hook to the start of *)
+(* the next. The operators below compute that: each takes the whole state   *)
+(* S and returns the next one, and is named after the code it stands for.   *)
+EXTENDS Naturals, Sequences, FiniteSets
+
+CONSTANTS
+  Tasks,       \* each task does one operation
+  Ops,         \* the operations to choose from: <<kind, extension>>
+  InitLoaded,  \* the possible sets of extensions that are loaded at the start
+  MaxFaults,   \* how many hooks and imports may raise, in total
+  MaxCancels,  \* how many times Task.cancel() lands, in total
+  Fixed,       \* names of the bugs treated as fixed
+  Design,      \* with Overlap fixed, an operation on a busy name: "reject" or "wait"
+  Hang         \* a task whose hooks may never return, or 0
+
+F(bug) == bug \in Fixed
+None   == <<>>
+Exts   == {"A", "B", "N"}      \* N is nested: its module is a submodule of A
+Cogs   == {"c1", "c2", "n"}
+CogsOf(e) == CASE e = "A" -> <<"c1", "c2">>
+               [] e = "B" -> <<"c2">>     \* added with override=True
+               [] e = "N" -> <<"n">>
+Range(q) == {q[j] : j \in 1..Len(q)}
+First(cs) == IF "c1" \in cs THEN "c1" ELSE IF "c2" \in cs THEN "c2" ELSE "n"
+Worst(a, b) == IF "cancel" \in {a, b} THEN "cancel" ELSE IF "err" \in {a, b} THEN "err" ELSE "ok"
+
+(* Operation sets for the configurations, since a .cfg can't spell tuples   *)
+OpsOn(e) == {<<"load", e>>, <<"unload", e>>, <<"reload", e>>}
+AllOps   == OpsOn("A") \cup OpsOn("B") \cup OpsOn("N") \cup {<<"close", "-">>}
+OpsOnA   == OpsOn("A") \cup {<<"close", "-">>}
+
+VARIABLES s, faults, cancels
+vars == <<s, faults, cancels>>
+(* s is a record. The registries:                                           *)
+(*   ext   bot.extensions: name -> module object                            *)
+(*   mods  sys.modules for the extension itself                             *)
+(*   sub   sys.modules for one submodule of it (tagged with its version)    *)
+(*   cogs  bot.cogs: name -> <<run of setup that added it, name>>           *)
+(*   lis   the runs of setup whose own listener is registered               *)
+(* A run is <<extension, task, slot>>. A module object has the name of the  *)
+(* run that executed it. Slot 1 is a load, slot 2 the setup of a roll-back. *)
+(*   t     what each task is doing; at says which hook it is suspended in   *)
+(* History, only read by the properties:                                    *)
+(*   want       what the last successful operation promised per extension   *)
+(*   gone       cogs that close or override=True took away on purpose       *)
+(*   cancelled  tasks that received a cancellation                          *)
+(*   otherCode  a module or a setup used a submodule of another version     *)
+
+Task0(o) == [op |-> o[1], e |-> "-", next |-> o[2], at |-> "start", stage |-> "-", j |-> 0, run |-> None,
+             lib |-> None, old |-> None, oldSub |-> None, todo |-> {}, snap |-> None, sweep |-> "ok",
+             err |-> "ok", queue |-> {}, result |-> "-"]
+Init ==
+  /\ \E loaded \in InitLoaded, ops \in [Tasks -> Ops] :
+       LET lib == [e \in Exts |-> IF e \in loaded THEN <<e, 0, 1>> ELSE None] IN
+       s = [ext |-> lib, mods |-> lib, sub |-> lib,
+            cogs |-> [c \in Cogs |-> IF \E e \in loaded : c \in Range(CogsOf(e))
+                                     THEN << <<CHOOSE e \in loaded : c \in Range(CogsOf(e)), 0, 1>>, c >> ELSE None],
+            lis |-> {<<e, 0, 1>> : e \in loaded},
+            t |-> [p \in Tasks |-> Task0(ops[p])],
+            want |-> lib, gone |-> {}, cancelled |-> {}, otherCode |-> FALSE, imports |-> 0]
+  /\ faults = MaxFaults /\ cancels = MaxCancels
+
+Active(S)  == {p \in Tasks : S.t[p].at \notin {"start", "done"}}
+Busy(S)    == {S.t[p].e : p \in {q \in Tasks : S.t[q].at \notin {"start", "wait", "done"}}} \ {"-"}
+Adding(S)  == {S.t[p].snap : p \in {q \in Active(S) : S.t[q].at \in {"cog_load", "replace"}}}
+Owner(i)   == i[1][1]
+(* _is_submodule(e, m). With NestedStrip fixed, an extension owns itself.   *)
+Under(S, e, m) == \/ m = e
+                  \/ e = "A" /\ m = "N" /\ ~(F("NestedStrip") /\ (S.ext["N"] # None \/ "N" \in Busy(S)))
+Set(S, p, r) == [S EXCEPT !.t[p] = r]
+Await(S, p, hook) == [S EXCEPT !.t[p].at = hook]
+
+RECURSIVE CloseNext(_, _), SetupEnds(_, _, _), LoadEnds(_, _, _), RollBack(_, _, _)
+
+(* ---- the end of an operation                                             *)
+End(S, p, out) ==
+  IF S.t[p].op = "close" /\ out # "cancel" THEN CloseNext([S EXCEPT !.t[p].e = "-"], p)
+  ELSE [S EXCEPT !.t[p].at = "done", !.t[p].e = "-", !.t[p].result = out]
+
+(* ---- _remove_module_references: remove the cogs one by one, then the rest*)
+SweepDone(S, p) ==
+  LET e == S.t[p].e
+      T == [S EXCEPT !.lis = {r \in S.lis : ~Under(S, e, r[1])}]
+  IN IF S.t[p].stage = "undo" /\ S.t[p].sweep = "cancel" /\ ~F("CancelLoad")
+     THEN LoadEnds(T, p, "cancel")                         \* the finalizers are skipped
+     ELSE Await(T, p, "teardown")
+SweepNext(S, p) ==
+  LET r == S.t[p]
+      left == {c \in r.todo : S.cogs[c] # None /\ (F("StaleSnapshot") => S.cogs[c] = r.snap[c])}
+      c == First(left)
+  IN IF left = {} THEN SweepDone(S, p)
+     ELSE Await([S EXCEPT !.cogs[c] = None, !.t[p].todo = left \ {c}], p, "cog_unload")
+SweepStart(S, p, stage) ==
+  SweepNext([S EXCEPT !.t[p].stage = stage, !.t[p].sweep = "ok", !.t[p].snap = S.cogs,
+                      !.t[p].todo = {c \in Cogs : S.cogs[c] # None /\ Under(S, S.t[p].e, Owner(S.cogs[c]))}], p)
+
+(* ---- setup: a listener, the cogs, and an await of its own at the end     *)
+AddCog(S, p) ==
+  LET r == S.t[p]
+      c == CogsOf(r.e)[r.j]
+  IN IF F("AddCogRace") /\ c \in Adding(S) THEN SetupEnds(S, p, "err")
+     ELSE IF S.cogs[c] = None THEN Await([S EXCEPT !.t[p].snap = c], p, "cog_load")
+     ELSE IF r.e = "B"
+     THEN Await([S EXCEPT !.t[p].snap = c, !.cogs[c] = None, !.gone = @ \cup {S.cogs[c]}], p, "replace")
+     ELSE SetupEnds(S, p, "err")
+AddNext(S, p) ==
+  IF S.t[p].j < Len(CogsOf(S.t[p].e)) THEN AddCog([S EXCEPT !.t[p].j = @ + 1], p) ELSE Await(S, p, "setup")
+SetupStart(S, p, stage, run, lib) ==
+  LET e == S.t[p].e
+      sub == IF S.sub[e] = None THEN <<e, p, "again">> ELSE S.sub[e]    \* setup imports the submodule
+  IN AddNext([S EXCEPT !.sub[e] = sub, !.otherCode = @ \/ sub # lib, !.lis = @ \cup {run},
+                       !.t[p].stage = stage, !.t[p].run = run, !.t[p].lib = lib, !.t[p].j = 0], p)
+
+(* ---- _load_from_module_spec                                              *)
+LoadStart(S, p) ==
+  LET e == S.t[p].e
+      lib == <<e, p, 1>>
+      sub == IF S.sub[e] = None THEN lib ELSE S.sub[e]     \* the module imports its submodule
+  IN IF S.ext[e] # None THEN LoadEnds(S, p, "err")         \* ExtensionAlreadyLoaded
+     ELSE IF S.imports = 1 THEN SetupStart([S EXCEPT !.mods[e] = lib, !.sub[e] = sub, !.imports = 0], p, "load", lib, lib)
+     ELSE \* the module raises, or it has no setup
+          LoadEnds([S EXCEPT !.mods[e] = None, !.sub[e] = IF F("SubmodulesKept") THEN @ ELSE sub, !.imports = 0], p, "err")
+
+SetupEnds(S, p, out) ==
+  LET r == S.t[p]
+      e == r.e
+  IN IF r.stage = "load"
+     THEN IF out = "ok" THEN LoadEnds([S EXCEPT !.ext[e] = r.lib], p, "ok")
+          ELSE IF out = "cancel" /\ ~F("CancelLoad") THEN LoadEnds(S, p, out)   \* not an Exception
+          ELSE IF S.mods[e] = None THEN LoadEnds(S, p, "err")                   \* del sys.modules[key]: KeyError
+          ELSE SweepStart([S EXCEPT !.t[p].err = out, !.mods[e] = None], p, "undo")
+     ELSE \* the roll-back of reload_extension
+          IF out = "ok" THEN End([S EXCEPT !.ext[e] = r.lib, !.mods[e] = r.lib, !.sub[e] = r.oldSub], p, r.err)
+          ELSE LET T == [S EXCEPT !.t[p].err = Worst(@, out), !.want[e] = None]
+               IN IF F("RollbackRemnants") THEN SweepStart(T, p, "wipe") ELSE End(T, p, T.t[p].err)
+
+LoadEnds(S, p, out) ==
+  IF out = "ok" THEN End([S EXCEPT !.want[S.t[p].e] = S.t[p].lib], p, "ok")
+  ELSE IF S.t[p].op = "reload" THEN RollBack(S, p, out) ELSE End(S, p, out)
+
+(* ---- the except clause of reload_extension                               *)
+RollBack(S, p, out) ==
+  LET r == S.t[p] IN
+  IF out = "cancel" /\ ~F("CancelReload") THEN End(S, p, out)
+  ELSE SetupStart([S EXCEPT !.t[p].err = out,
+                            !.mods[r.e] = IF F("RollbackNewCode") THEN r.old ELSE @,
+                            !.sub[r.e] = IF F("RollbackNewCode") THEN r.oldSub ELSE @],
+                  p, "back", <<r.e, p, 2>>, r.old)
+
+(* ---- _call_module_finalizers after teardown, and what follows it         *)
+TeardownEnds(S, p, out) ==
+  LET r == S.t[p]
+      gone == {e \in Exts : Under(S, r.e, e)}
+      err == Worst(Worst(r.err, r.sweep), out)
+      T == [S EXCEPT !.ext[r.e] = None, !.t[p].err = err,
+                     !.mods = [e \in Exts |-> IF e \in gone THEN None ELSE S.mods[e]],
+                     !.sub = [e \in Exts |-> IF e \in gone THEN None ELSE S.sub[e]]]
+  IN CASE r.stage = "unload" -> End([T EXCEPT !.want[r.e] = None], p, err)
+       [] r.stage = "swap"   -> IF err = "ok" THEN LoadStart(T, p) ELSE RollBack(T, p, err)
+       [] r.stage = "undo"   -> LoadEnds(T, p, err)
+       [] r.stage = "wipe"   -> End(T, p, err)
+
+(* ---- load_extension, unload_extension and reload_extension, with the name*)
+(* already reserved if Overlap is fixed                                     *)
+Run(S, p, e) ==
+  LET T == [S EXCEPT !.t[p].e = e]
+      loaded == S.ext[e] # None
+  IN CASE S.t[p].op = "load" -> LoadStart(T, p)
+       [] S.t[p].op \in {"unload", "close"} -> IF loaded THEN SweepStart(T, p, "unload") ELSE End(T, p, "err")
+       [] S.t[p].op = "reload" ->
+            IF loaded THEN SweepStart([T EXCEPT !.t[p].old = S.ext[e], !.t[p].oldSub = S.sub[e]], p, "swap")
+            ELSE End(T, p, "err")
+Reserve(S, p, e) ==
+  IF F("Overlap") /\ e \in Busy(S)
+  THEN IF Design = "wait" THEN [S EXCEPT !.t[p].at = "wait", !.t[p].next = e] ELSE End(S, p, "refused")
+  ELSE Run(S, p, e)
+
+(* ---- close: unload every extension, then remove every cog that is left   *)
+CloseNext(S, p) ==
+  LET q == S.t[p].queue
+      left == {c \in Cogs : S.cogs[c] # None}
+  IN IF q # {} THEN LET e == CHOOSE x \in q : TRUE IN
+                    Reserve([S EXCEPT !.t[p].queue = q \ {e}, !.t[p].err = "ok"], p, e)
+     ELSE IF left # {}
+     THEN LET c == First(left) IN Await([S EXCEPT !.cogs[c] = None, !.gone = @ \cup {S.cogs[c]}], p, "close_cog")
+     ELSE [S EXCEPT !.t[p].at = "done", !.t[p].result = "ok"]
+
+-----------------------------------------------------------------------------
+(* The actions. S.imports says if the next import works; Step sees to it    *)
+(* that an import that fails costs a fault, and only happens if there is one*)
+Step(T(_), cost) ==
+  \/ s' = [T([s EXCEPT !.imports = 1]) EXCEPT !.imports = 0] /\ faults >= cost /\ faults' = faults - cost
+  \/ LET N == T([s EXCEPT !.imports = 2]) IN
+     N.imports = 0 /\ T([s EXCEPT !.imports = 1]) # N /\ faults > cost /\ faults' = faults - cost - 1 /\ s' = N
+Calm(T(_))  == Step(T, 0) /\ UNCHANGED cancels
+Raise(T(_)) == Step(T, 1) /\ UNCHANGED cancels
+Cancel(p, T(_)) ==
+  /\ cancels > 0 /\ cancels' = cancels - 1
+  /\ Step(LAMBDA S : T([S EXCEPT !.cancelled = @ \cup {p}]), 0)
+In(p, hook) == s.t[p].at = hook
+
+Start(p) ==
+  /\ In(p, "start")
+  /\ Calm(LAMBDA S : IF S.t[p].op = "close"
+                     THEN CloseNext([S EXCEPT !.t[p].queue = {e \in Exts : S.ext[e] # None}, !.t[p].at = "-"], p)
+                     ELSE Reserve(S, p, S.t[p].next))
+StopWaiting(p) ==                                          \* only with Design = "wait"
+  In(p, "wait") /\ s.t[p].next \notin Busy(s) /\ Calm(LAMBDA S : Run(S, p, S.t[p].next))
+
+Register(S, p) ==                                          \* the end of add_cog, after cog_load
+  LET c == S.t[p].snap IN
+  IF S.cogs[c] # None THEN SetupEnds(S, p, "err")          \* its commands are registered already
+  ELSE AddNext([S EXCEPT !.cogs[c] = <<S.t[p].run, c>>], p)
+CogLoadReturns(p)   == In(p, "cog_load") /\ Calm(LAMBDA S : Register(S, p))
+CogLoadRaises(p)    == In(p, "cog_load") /\ Raise(LAMBDA S : SetupEnds(S, p, "err"))
+CogLoadCancelled(p) == In(p, "cog_load") /\ Cancel(p, LAMBDA S : SetupEnds(S, p, "cancel"))
+ReplaceReturns(p)   == In(p, "replace") /\ Calm(LAMBDA S : Await(S, p, "cog_load"))
+ReplaceCancelled(p) == In(p, "replace") /\ Cancel(p, LAMBDA S : SetupEnds(S, p, "cancel"))
+SetupReturns(p)     == In(p, "setup") /\ Calm(LAMBDA S : SetupEnds(S, p, "ok"))
+SetupRaises(p)      == In(p, "setup") /\ Raise(LAMBDA S : SetupEnds(S, p, "err"))
+SetupCancelled(p)   == In(p, "setup") /\ Cancel(p, LAMBDA S : SetupEnds(S, p, "cancel"))
+
+CogUnloadReturns(p) == In(p, "cog_unload") /\ Calm(LAMBDA S : SweepNext(S, p))
+SweepCancelled(S, p) ==
+  LET r == S.t[p] IN
+  IF F("CancelUnload") THEN SweepNext([S EXCEPT !.t[p].sweep = "cancel"], p)
+  ELSE CASE r.stage = "swap" -> RollBack(S, p, "cancel")
+         [] r.stage = "undo" -> LoadEnds(S, p, "cancel")
+         [] OTHER -> End(S, p, "cancel")
+CogUnloadCancelled(p) == In(p, "cog_unload") /\ Cancel(p, LAMBDA S : SweepCancelled(S, p))
+TeardownReturns(p)   == In(p, "teardown") /\ Calm(LAMBDA S : TeardownEnds(S, p, "ok"))
+TeardownCancelled(p) == In(p, "teardown") /\ Cancel(p, LAMBDA S : TeardownEnds(S, p, "cancel"))
+CloseCogReturns(p)   == In(p, "close_cog") /\ Calm(LAMBDA S : CloseNext(S, p))
+CloseCogCancelled(p) == In(p, "close_cog") /\ Cancel(p, LAMBDA S : End(S, p, "cancel"))
+
+Resume(p) ==
+  \/ CogLoadReturns(p) \/ CogLoadRaises(p) \/ CogLoadCancelled(p) \/ ReplaceReturns(p) \/ ReplaceCancelled(p)
+  \/ SetupReturns(p) \/ SetupRaises(p) \/ SetupCancelled(p) \/ CogUnloadReturns(p) \/ CogUnloadCancelled(p)
+  \/ TeardownReturns(p) \/ TeardownCancelled(p) \/ CloseCogReturns(p) \/ CloseCogCancelled(p)
+Next == \E p \in Tasks : Start(p) \/ StopWaiting(p) \/ Resume(p)
+(* A started task runs. Every hook ends, except those of the task Hang.     *)
+Spec == /\ Init /\ [][Next]_vars
+        /\ \A p \in Tasks : WF_vars(Start(p) \/ StopWaiting(p)) /\ (p # Hang => WF_vars(Resume(p)))
+
+-----------------------------------------------------------------------------
+Idle(e) == \A p \in Active(s) : s.t[p].e # e
+Registered == {s.cogs[c] : c \in Cogs} \ {None}
+(* An extension that no operation works on is there completely, or gone.    *)
+AllOrNothing == \A e \in Exts : Idle(e) =>
+  LET runs == {r \in s.lis : r[1] = e}
+      mine == {i \in Registered : Owner(i) = e}
+  IN IF s.ext[e] = None
+     THEN runs = {} /\ mine = {} /\ s.mods[e] = None /\ s.sub[e] = None
+     ELSE /\ s.mods[e] = s.ext[e] /\ s.sub[e] = s.ext[e]
+          /\ \E r \in runs : /\ runs = {r} /\ \A i \in mine : i[1] = r
+                             /\ \A c \in Range(CogsOf(e)) : <<r, c>> \in mine \cup s.gone
+(* It is what the last successful operation left. A failed load or reload   *)
+(* changes nothing, unless the old setup fails in the roll-back too.        *)
+LastSuccessWins == \A e \in Exts : Idle(e) => s.ext[e] = s.want[e]
+(* A module and its setup always use the submodule of their own version.    *)
+OwnCode == ~s.otherCode
+(* A task that was cancelled ends as cancelled.                             *)
+CancelIsRaised == \A p \in s.cancelled : s.t[p].at = "done" => s.t[p].result = "cancel"
+(* Nobody waits forever, not even if a hook of another task never returns.  *)
+EveryoneFinishes == \A p \in Tasks \ {Hang} : <>(s.t[p].at = "done")
+=============================================================================
