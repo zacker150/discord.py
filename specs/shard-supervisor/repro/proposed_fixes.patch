@@ -1,0 +1,440 @@
+diff --git a/discord/shard.py b/discord/shard.py
+index c2fb6b63..6c5a45e5 100644
+--- a/discord/shard.py
++++ b/discord/shard.py
+@@ -45,7 +45,7 @@ from .utils import MISSING
+ 
+ from .enums import Status
+ 
+-from typing import TYPE_CHECKING, Any, Callable, Tuple, Type, Optional, List, Dict
++from typing import TYPE_CHECKING, Any, Callable, Coroutine, Tuple, Type, Optional, List, Dict
+ 
+ if TYPE_CHECKING:
+     from typing_extensions import Unpack
+@@ -79,37 +79,31 @@ class EventType:
+ 
+ 
+ class EventItem:
+-    __slots__ = ('type', 'shard', 'error')
++    __slots__ = ('type', 'shard', 'error', 'ws')
+ 
+     def __init__(self, etype: int, shard: Optional['Shard'], error: Optional[Exception]) -> None:
+         self.type: int = etype
+-        self.shard: Optional['Shard'] = shard
+-        self.error: Optional[Exception] = error
+-
+-    def __lt__(self, other: object) -> bool:
+-        if not isinstance(other, EventItem):
+-            return NotImplemented
+-        return self.type < other.type
+-
+-    def __eq__(self, other: object) -> bool:
+-        if not isinstance(other, EventItem):
+-            return NotImplemented
+-        return self.type == other.type
+-
+-    def __hash__(self) -> int:
+-        return hash(self.type)
++        # Only clean_close has no shard, and only a cancelled ShardInfo.connect has no error
++        self.shard: Any = shard
++        self.error: Any = error
++        # The event is about this connection, and out of date once the shard has another
++        self.ws: Optional[DiscordWebSocket] = None if shard is None else shard.ws
+ 
+ 
+ class Shard:
+     def __init__(self, ws: DiscordWebSocket, client: AutoShardedClient, queue_put: Callable[[EventItem], None]) -> None:
+         self.ws: DiscordWebSocket = ws
+         self._client: Client = client
++        # A shard belongs to one opening of the client, and stays closed after it
++        self._closing = client._closing
+         self._dispatch: Callable[..., None] = client.dispatch
+         self._queue_put: Callable[[EventItem], None] = queue_put
+-        self._disconnect: bool = False
+         self._reconnect = client._reconnect
+         self._backoff: ExponentialBackoff = ExponentialBackoff()
++        # Reads the connection, or waits before the next attempt
+         self._task: Optional[asyncio.Task] = None
++        # Held while connecting, so that a shard never gets two connections
++        self._lock: asyncio.Lock = asyncio.Lock()
+         self._handled_exceptions: Tuple[Type[Exception], ...] = (
+             OSError,
+             HTTPException,
+@@ -124,8 +118,11 @@ class Shard:
+         # DiscordWebSocket.shard_id is set in the from_client classmethod
+         return self.ws.shard_id  # type: ignore
+ 
++    def _start_task(self, coro: Coroutine[Any, Any, None]) -> None:
++        self._task = asyncio.create_task(coro)
++
+     def launch(self) -> None:
+-        self._task = self._client.loop.create_task(self.worker())
++        self._start_task(self.worker())
+ 
+     def _cancel_task(self) -> None:
+         if self._task is not None and not self._task.done():
+@@ -133,27 +130,46 @@ class Shard:
+ 
+     async def close(self) -> None:
+         self._cancel_task()
+-        await self.ws.close(code=1000)
++        # Goes on if the caller is cancelled, as nobody reads this connection any more
++        await asyncio.shield(asyncio.create_task(self.ws.close(code=1000)))
+ 
+     async def disconnect(self) -> None:
+         await self.close()
+         self._dispatch('shard_disconnect', self.id)
+ 
+-    async def _handle_disconnect(self, e: Exception) -> None:
++    async def _handle_reconnect(self, e: ReconnectWebSocket, *, logged_in: bool) -> None:
++        if e.lost is not None and not self._reconnect:
++            return await self._handle_disconnect(e.lost, logged_in=logged_in)
++
++        if self._closing.started:
++            return
++
++        if not logged_in:
++            # The resume URL isn't tried again after it failed to log us in
++            self.ws.gateway = DiscordWebSocket.DEFAULT_GATEWAY
++            await asyncio.sleep(self._backoff.delay())
++
++        etype = EventType.resume if e.resume else EventType.identify
++        self._queue_put(EventItem(etype, self, e))
++
++    async def _handle_disconnect(self, e: Exception, *, logged_in: bool) -> None:
++        if self._closing is not self._client._closing:
++            # clear() has reopened the client, which isn't ours any more
++            return
++
+         self._dispatch('disconnect')
+         self._dispatch('shard_disconnect', self.id)
+-        if not self._reconnect:
+-            self._queue_put(EventItem(EventType.close, self, e))
++        if self._closing.started:
+             return
+ 
+-        if self._client.is_closed():
++        if not self._reconnect:
++            self._queue_put(EventItem(EventType.close, self, e))
+             return
+ 
+         if isinstance(e, OSError) and e.errno in (54, 10054):
+             # If we get Connection reset by peer then always try to RESUME the connection.
+             exc = ReconnectWebSocket(self.id, resume=True)
+-            self._queue_put(EventItem(EventType.resume, self, exc))
+-            return
++            return await self._handle_reconnect(exc, logged_in=logged_in)
+ 
+         if isinstance(e, ConnectionClosed):
+             if e.code == 4014:
+@@ -169,18 +185,15 @@ class Shard:
+         self._queue_put(EventItem(EventType.reconnect, self, e))
+ 
+     async def worker(self) -> None:
+-        while not self._client.is_closed():
++        while not self._closing.started:
+             try:
+                 await self.ws.poll_event()
+             except ReconnectWebSocket as e:
+-                if e.lost is not None and not self._reconnect:
+-                    await self._handle_disconnect(e.lost)
+-                    break
+-                etype = EventType.resume if e.resume else EventType.identify
+-                self._queue_put(EventItem(etype, self, e))
++                await self._handle_reconnect(e, logged_in=self.ws._logged_in)
+                 break
+             except self._handled_exceptions as e:
+-                await self._handle_disconnect(e)
++                await self.ws.close()
++                await self._handle_disconnect(e, logged_in=self.ws._logged_in)
+                 break
+             except asyncio.CancelledError:
+                 break
+@@ -188,49 +201,55 @@ class Shard:
+                 self._queue_put(EventItem(EventType.terminate, self, e))
+                 break
+ 
+-    async def reidentify(self, exc: ReconnectWebSocket) -> None:
++    async def _open(self, **params: Any) -> None:
+         self._cancel_task()
+-        self._dispatch('disconnect')
+-        self._dispatch('shard_disconnect', self.id)
+-        _log.debug('Got a request to %s the websocket at Shard ID %s.', exc.op, self.id)
+-        try:
+-            coro = DiscordWebSocket.from_client(
+-                self._client,
+-                resume=exc.resume,
+-                gateway=None if not exc.resume else self.ws.gateway,
+-                shard_id=self.id,
+-                session=self.ws.session_id,
+-                sequence=self.ws.sequence,
+-            )
+-            self.ws = await asyncio.wait_for(coro, timeout=60.0)
+-        except self._handled_exceptions as e:
+-            await self._handle_disconnect(e)
+-        except ReconnectWebSocket as e:
+-            if e.lost is not None and not self._reconnect:
+-                return await self._handle_disconnect(e.lost)
+-            _log.debug('Somehow got a signal to %s while trying to %s shard ID %s.', e.op, exc.op, self.id)
+-            op = EventType.resume if e.resume else EventType.identify
+-            self._queue_put(EventItem(op, self, e))
+-        except asyncio.CancelledError:
++        if self._closing.started:
+             return
+-        except Exception as e:
+-            self._queue_put(EventItem(EventType.terminate, self, e))
+-        else:
+-            self.launch()
+ 
+-    async def reconnect(self) -> None:
+-        self._cancel_task()
+         try:
+-            coro = DiscordWebSocket.from_client(self._client, shard_id=self.id)
+-            self.ws = await asyncio.wait_for(coro, timeout=60.0)
++            coro = DiscordWebSocket.from_client(self._client, shard_id=self.id, **params)
++            ws = await asyncio.wait_for(coro, timeout=60.0)
++        except ReconnectWebSocket as e:
++            retry = self._handle_reconnect(e, logged_in=False)
+         except self._handled_exceptions as e:
+-            await self._handle_disconnect(e)
+-        except asyncio.CancelledError:
+-            return
++            retry = self._handle_disconnect(e, logged_in=False)
+         except Exception as e:
+             self._queue_put(EventItem(EventType.terminate, self, e))
++            return
++        else:
++            if self._closing.started:
++                await ws.close(code=1000)
++                return
++            self.ws = ws
++            retry = self.worker()
++
++        # Neither the caller nor the other shards wait for this
++        self._start_task(retry)
++
++    async def reidentify(self, exc: ReconnectWebSocket) -> None:
++        self._dispatch('disconnect')
++        self._dispatch('shard_disconnect', self.id)
++        _log.debug('Got a request to %s the websocket at Shard ID %s.', exc.op, self.id)
++        if exc.resume and self.ws.session_id is not None:
++            await self._open(resume=True, gateway=self.ws.gateway, session=self.ws.session_id, sequence=self.ws.sequence)
+         else:
+-            self.launch()
++            await self._open()
++
++    async def reconnect(self) -> None:
++        await self._open()
++
++    async def connect(self, *, restart: bool) -> None:
++        async with self._lock:
++            if self.ws.open and not restart:
++                return
++            try:
++                if self.ws.open:
++                    await self.disconnect()
++                await self.reconnect()
++            except asyncio.CancelledError:
++                # Only the caller gives up. This has replaced our own attempts, so go on with those
++                self._queue_put(EventItem(EventType.reconnect, self, None))
++                raise
+ 
+ 
+ class ShardInfo:
+@@ -278,19 +297,14 @@ class ShardInfo:
+ 
+         Disconnects and then connects the shard again.
+         """
+-        if not self.is_closed():
+-            await self._parent.disconnect()
+-        await self._parent.reconnect()
++        await self._parent.connect(restart=True)
+ 
+     async def connect(self) -> None:
+         """|coro|
+ 
+         Connects a shard. If the shard is already connected this does nothing.
+         """
+-        if not self.is_closed():
+-            return
+-
+-        await self._parent.reconnect()
++        await self._parent.connect(restart=False)
+ 
+     @property
+     def latency(self) -> float:
+@@ -395,7 +409,7 @@ class AutoShardedClient(Client):
+         self.__shards = {}
+         self._connection._get_websocket = self._get_websocket
+         self._connection._get_client = lambda: self
+-        self.__queue: asyncio.PriorityQueue = MISSING
++        self.__queue: asyncio.Queue[EventItem] = MISSING
+ 
+     def _get_websocket(self, guild_id: Optional[int] = None, *, shard_id: Optional[int] = None) -> DiscordWebSocket:
+         if shard_id is None:
+@@ -485,25 +499,46 @@ class AutoShardedClient(Client):
+         return SessionStartLimits(**limits)
+ 
+     async def launch_shard(self, gateway: yarl.URL, shard_id: int, *, initial: bool = False) -> None:
+-        try:
+-            coro = DiscordWebSocket.from_client(self, initial=initial, gateway=gateway, shard_id=shard_id)
+-            ws = await asyncio.wait_for(coro, timeout=self.shard_connect_timeout)
+-        except Exception:
+-            _log.exception('Failed to connect for shard_id: %s. Retrying...', shard_id)
+-            await asyncio.sleep(5.0)
+-            return await self.launch_shard(gateway, shard_id)
++        closing = self._closing
++        while not closing.started:
++            try:
++                coro = DiscordWebSocket.from_client(self, initial=initial, gateway=gateway, shard_id=shard_id)
++                ws = await asyncio.wait_for(coro, timeout=self.shard_connect_timeout)
++            except Exception as exc:
++                if closing.started:
++                    return
++
++                error = exc.lost if isinstance(exc, ReconnectWebSocket) else exc
++                if error is not None and not self._reconnect:
++                    await self.close()
++                    if isinstance(error, ConnectionClosed) and error.code == 1000:
++                        return
++                    raise error from None
++
++                _log.exception('Failed to connect for shard_id: %s. Retrying...', shard_id)
++                await closing.wait(5.0)
++                initial = False
++                continue
+ 
+-        # keep reading the shard while others connect
+-        self.__shards[shard_id] = ret = Shard(ws, self, self.__queue.put_nowait)
+-        ret.launch()
++            if closing.started:
++                await ws.close(code=1000)
++                return
++
++            # keep reading the shard while others connect
++            self.__shards[shard_id] = ret = Shard(ws, self, self.__queue.put_nowait)
++            ret.launch()
++            return
+ 
+     async def launch_shards(self) -> None:
+-        if self.is_closed():
++        closing = self._closing
++        if closing.started:
+             return
+ 
+         if self.shard_count is None:
+             self.shard_count: int
+             self.shard_count, gateway_url, _session_start_limit = await self.http.get_bot_gateway()
++            if closing.started:
++                return
+             gateway = yarl.URL(gateway_url)
+         else:
+             gateway = DiscordWebSocket.DEFAULT_GATEWAY
+@@ -514,36 +549,46 @@ class AutoShardedClient(Client):
+         self._connection.shard_ids = shard_ids
+ 
+         for shard_id in shard_ids:
++            if closing.started:
++                return
+             initial = shard_id == shard_ids[0]
+             await self.launch_shard(gateway, shard_id, initial=initial)
+ 
+     async def _async_setup_hook(self) -> None:
+         await super()._async_setup_hook()
+-        self.__queue = asyncio.PriorityQueue()
++        self.__queue = asyncio.Queue()
+ 
+     async def connect(self, *, reconnect: bool = True) -> None:
+         self._reconnect = reconnect
++        closing = self._closing
+         await self.launch_shards()
+ 
+-        while not self.is_closed():
++        while not closing.started:
+             item = await self.__queue.get()
++            if closing.started:
++                return
+             if item.type == EventType.close:
+                 await self.close()
+                 if isinstance(item.error, ConnectionClosed):
+                     if item.error.code == 4014:
+                         raise PrivilegedIntentsRequired(item.shard.id) from None
+-                    if item.error.code != 1000:
+-                        raise item.error
+-                return
+-            elif item.type in (EventType.identify, EventType.resume):
+-                await item.shard.reidentify(item.error)
+-            elif item.type == EventType.reconnect:
+-                await item.shard.reconnect()
++                    if item.error.code == 1000:
++                        return
++                raise item.error
+             elif item.type == EventType.terminate:
+                 await self.close()
+                 raise item.error
+-            elif item.type == EventType.clean_close:
+-                return
++
++            async with item.shard._lock:
++                if closing.started:
++                    return
++                if item.ws is not item.shard.ws:
++                    # Somebody else has connected this shard since
++                    continue
++                if item.type == EventType.reconnect:
++                    await item.shard.reconnect()
++                else:
++                    await item.shard.reidentify(item.error)
+ 
+     async def close(self) -> None:
+         """|coro|
+@@ -551,21 +596,30 @@ class AutoShardedClient(Client):
+         Closes the connection to Discord.
+         """
+         if self._closing_task:
+-            return await self._closing_task
++            if self._closing_task is asyncio.current_task():
++                # Called by a cleanup that the closing itself runs, so it can't wait for the end
++                return
++            return await asyncio.shield(self._closing_task)
+ 
+         async def _close():
+-            await self._connection.close()
+-
+-            to_close = [asyncio.ensure_future(shard.close(), loop=self.loop) for shard in self.__shards.values()]
+-            if to_close:
+-                await asyncio.wait(to_close)
++            try:
++                await self._connection.close()
++            finally:
++                to_close = [asyncio.create_task(shard.close()) for shard in self.__shards.values()]
++                if to_close:
++                    await asyncio.wait(to_close)
+ 
+-            await self.http.close()
+-            if self.__queue is not MISSING:
+-                self.__queue.put_nowait(EventItem(EventType.clean_close, None, None))
++                await self.http.close()
++                if self.__queue is not MISSING:
++                    self.__queue.put_nowait(EventItem(EventType.clean_close, None, None))
+ 
++        self._closing.start()
+         self._closing_task = asyncio.create_task(_close())
+-        await self._closing_task
++        await asyncio.shield(self._closing_task)
++
++    def clear(self) -> None:
++        super().clear()
++        self.__shards = {}
+ 
+     async def change_presence(
+         self,
+@@ -619,7 +673,7 @@ class AutoShardedClient(Client):
+             status_value = str(status)
+ 
+         if shard_id is None:
+-            for shard in self.__shards.values():
++            for shard in list(self.__shards.values()):
+                 await shard.ws.change_presence(activity=activity, status=status_value)
+ 
+             guilds = self._connection.guilds
