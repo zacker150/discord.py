@@ -104,3 +104,77 @@ With all of them applied to a copy of the library, none of the scripts in `repro
 
 ## Configs
 
+Each bug config leaves out only the fix for that bug, and fixes that hide it. `DeletedWhileWoken.cfg` also leaves out
+`Overtaking`, because handing the slot over fixes both.
+
+State counts of failing configs vary a little between runs, because TLC stops at the first violation that a worker finds.
+Times are TLC's own, with 2 workers on a busy PC.
+
+| Config | Bounds | Expected result | Distinct states | Time |
+| --- | --- | --- | --- | --- |
+| `CommandConcurrency.cfg` | 3 tasks, 2 keys, `number` 1 and 2, both `wait` values | no error | 78,430 | 48 s |
+| `FourTasks.cfg` | 4 tasks, 1 key, `number` 1 and 2, both `wait` values | no error | 183,356 | 2 min 50 s |
+| `AsWritten.cfg` | 3 tasks, 2 keys, nothing fixed | fails (first found: `SlotsAccounted`) | 134 | 3 s |
+| `DeletedWhileWoken.cfg` | 3 tasks, 2 keys | fails `LimitRespected` | 7,185 | 3 s |
+| `ExtraRelease.cfg` | 3 tasks, 2 keys | fails `LimitRespected` | 4,051 | 3 s |
+| `KeyRecomputed.cfg` | 3 tasks, 2 keys | fails `RefusedOnlyWhenFull` | 201 | 10 s |
+| `KeyRecomputedLimit.cfg` | 3 tasks, 2 keys | fails `LimitRespected` | 7,516 | 4 s |
+| `KeyRecomputedHangs.cfg` | 2 tasks, 2 keys, `wait=True` | fails `EveryInvocationEnds` | 10,773 | 8 s |
+| `Overtaking.cfg` | 3 tasks, 2 keys | fails `NoOvertaking` | 7,308 | 7 s |
+| `OvertakingStarves.cfg` | 3 tasks, 1 key, `wait=True` | fails `EveryInvocationEnds` | 723 | 6 s |
+| `CancelledWaiterLeaks.cfg` | 3 tasks, 2 keys | fails `NoIdleEntry` | 2,100 | 2 s |
+| `CommandCooldown.cfg` | 3 messages, 2 keys, `rate` 1 and 2, both APIs | no error | 302,618 | 2 min 35 s |
+| `CooldownFourMessages.cfg` | 4 messages, 1 key, `rate` 2, both APIs | no error | 105,400 | 56 s |
+| `CooldownFiveMessages.cfg` | 5 messages, 1 key, `rate` 2, `ext.commands` only, safety only | no error | 205,774 | 14 s |
+| `CooldownAsWritten.cfg` | 3 messages, 2 keys, nothing fixed | fails (first found: `CooldownRespected`) | 42,645 | 12 s |
+| `LastGoesBack.cfg` | 3 messages, 2 keys | fails `CooldownRespected` | 55,069 | 5 s |
+| `FactoryRace.cfg` | 3 messages, 2 keys | fails `CooldownRespected` | 41,040 | 4 s |
+
+### Commands
+
+Run them in this folder. They need Java, `tla2tools.jar` and Python.
+
+```
+java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC -lncheck final -coverage 1 -config CommandConcurrency.cfg CommandConcurrency.tla
+java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC -lncheck final -coverage 1 -config CommandCooldown.cfg CommandCooldown.tla
+
+python run_all.py "java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC"      # all configs, one after another
+python mutations.py "java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC"    # can the properties fail?
+python repro/run_all.py                                                     # with the library installed; no network
+```
+
+### Is the model empty or too small?
+
+- `-coverage 1` shows that every action is taken, in both models.
+- `mutations.py` breaks a model in one place and checks that the right property notices. It covers the properties that no bug
+  config fails: `SlotsAccounted`, `NoLostWakeup` and `RefusedForAReason`. `EveryMessageDecided` is a plain sanity check. It
+  is not covered by a mutation.
+- Three tasks are one that holds a slot, one that waits and one that arrives. Every bug found needs at most three. With
+  `number` 2, two holders and two waiters need four tasks. `FourTasks.cfg` has them and finds nothing new. Tasks repeat
+  without end, so runs are not bounded in length.
+- Two keys are enough for "release under another key". Different keys share only the mapping, not a semaphore.
+- With `rate` 2, `LastGoesBack` needs five messages: two uses, a late older message, and two more uses. With four messages
+  the property cannot notice it. `CooldownFiveMessages.cfg` is there for this.
+- The clock runs for 4 or 5 ticks and `per` is 2 ticks. That fits two full windows.
+
+## Assumptions that TLC does not check
+
+- User code ends in the end: checks, converters, hooks, callbacks and error handlers. Without this, a callback that never
+  returns keeps its slot forever, and that is the user's bug. Arrivals, failures, cancellations and key changes are never
+  assumed to happen.
+- An invocation that can continue does continue (weak fairness for each task). asyncio gives this.
+- Everything runs on one event loop thread. An action is the code between two awaits that really suspend.
+  `MaxConcurrency.release` is a coroutine, but never suspends.
+- The model allows any number of steps between waking a waiter and running it. In asyncio it is at most about one loop
+  iteration. So the model has more orders than reality. That is why each bug was also reproduced in the library.
+- The clock never goes back, and the clocks of Discord and of the PC agree. If they differ by more than `per`,
+  `is_on_cooldown` can drop a running cooldown, because it cleans up with the local clock.
+
+## Left out
+
+- `after_invoke` hooks and error handlers do nothing in the model except take time.
+- Cooldown keys that change: each use computes its key once, so nothing has to match later.
+- Changing `max_concurrency` while the command runs (`Command.update`, or replacing the private attribute).
+- A callback that invokes its own command with `Command.invoke` while it holds the slot. With `wait=True` and `number=1` it
+  waits for itself, like any lock that is not reentrant.
+- Buckets that no later use cleans up. The cache is cleaned only when the command is used, so entries stay until then.

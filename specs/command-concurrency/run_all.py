@@ -1,4 +1,4 @@
-"""Run every config with TLC, several at once, and compare with the expected result.
+"""Run every config with TLC, one after another, and compare with the expected result.
 
 usage: python run_all.py <command that runs TLC> [NAME,NAME]
 e.g.   python run_all.py "java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC -workers 4"
@@ -9,7 +9,6 @@ import re
 import shlex
 import subprocess
 import sys
-from concurrent.futures import ThreadPoolExecutor
 
 C, D = 'CommandConcurrency.tla', 'CommandCooldown.tla'
 # config: (module, property that must fail, or None if TLC must find no error)
@@ -27,6 +26,7 @@ EXPECT = {
     'ExtraRelease': (C, 'LimitRespected'),
     'CommandCooldown': (D, None),
     'CooldownFourMessages': (D, None),
+    'CooldownFiveMessages': (D, None),
     'CooldownAsWritten': (D, 'any'),
     'LastGoesBack': (D, 'CooldownRespected'),
     'FactoryRace': (D, 'CooldownRespected'),
@@ -55,5 +55,4 @@ def run(name):
 
 CMD = shlex.split(sys.argv[1])
 names = sys.argv[2].split(',') if len(sys.argv) > 2 else list(EXPECT)
-with ThreadPoolExecutor(4) as pool:
-    sys.exit(not all(list(pool.map(run, names))))
+sys.exit(not all([run(name) for name in names]))

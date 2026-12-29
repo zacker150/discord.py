@@ -1,6 +1,6 @@
 """Check that properties can fail: break a model in one place and see which property notices.
 
-usage: python mutations.py <command that runs TLC>      (see run_all.py)
+usage: python mutations.py <command that runs TLC> [part of a name,...]      (see run_all.py)
 """
 
 import pathlib
@@ -9,7 +9,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from concurrent.futures import ThreadPoolExecutor
 
 HERE = pathlib.Path(__file__).parent
 C, D = 'CommandConcurrency', 'CommandCooldown'
@@ -26,7 +25,9 @@ MUTATIONS = {
     'an expired cooldown window gives no new tokens': (
         D, 'CommandCooldown.cfg', [], [('+ Per THEN rate ELSE Max', '+ Per THEN 0 ELSE Max')], 'RefusedForAReason'),
     'rate 2 without the LastGoesBack fix': (
-        D, 'CooldownFourMessages.cfg', [('"LastGoesBack", ', '')], [], 'CooldownRespected'),
+        D, 'CooldownFiveMessages.cfg', [('"LastGoesBack", ', '')], [], 'CooldownRespected'),
+    'rate 2 without the FactoryRace fix': (
+        D, 'CooldownFourMessages.cfg', [(', "FactoryRace"', '')], [], 'CooldownRespected'),
 }  # fmt: skip
 
 
@@ -50,5 +51,5 @@ def run(item):
 
 
 CMD = shlex.split(sys.argv[1])
-with ThreadPoolExecutor(3) as pool:
-    sys.exit(not all(list(pool.map(run, MUTATIONS.items()))))
+names = sys.argv[2].split(',') if len(sys.argv) > 2 else ['']
+sys.exit(not all([run(item) for item in MUTATIONS.items() if any(n in item[0] for n in names)]))
