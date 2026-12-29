@@ -1,0 +1,636 @@
+"""One case per bug. Each returns ``(reproduced, evidence)``.
+
+``python run.py`` runs all of them, each in its own process.
+"""
+
+import asyncio
+import contextlib
+import threading
+import time
+import zlib
+import json
+
+import aiohttp
+
+import discord
+from discord import app_commands
+from discord.backoff import ExponentialBackoff
+from discord.gateway import DiscordWebSocket, KeepAliveHandler
+from discord.http import HTTPClient
+
+from fake_discord import (
+    ACK, HEARTBEAT, IDENTIFY, INVALID, RECONNECT, RESUME, DISPATCH,
+    FakeDiscord, NoWaitClient, make_client, outcome, until,
+)  # fmt: skip
+
+
+def backoff(seconds):
+    """Pin the random wait between attempts. The real one is up to 2 s at first and up to 1024 s later."""
+    delays = []
+
+    def delay(self):
+        delays.append(seconds)
+        return seconds
+
+    ExponentialBackoff.delay = delay
+    return delays
+
+
+async def normal(server, conn):
+    await conn.hello()
+    first = await next_login(conn)
+    if first == IDENTIFY:
+        await conn.ready(server)
+    else:
+        await conn.send(DISPATCH, {}, t='RESUMED', s=2)
+    await conn.read_forever()
+
+
+async def next_login(conn):
+    """Read until the client identifies or resumes. Returns which."""
+    async for msg in conn.ws:
+        message = json.loads(msg.data)
+        conn.received.append(message)
+        if message['op'] == HEARTBEAT:
+            await conn.send(ACK)
+        elif message['op'] in (IDENTIFY, RESUME):
+            return message['op']
+    await asyncio.sleep(3600)
+
+
+def heartbeat_threads():
+    return [t for t in threading.enumerate() if isinstance(t, KeepAliveHandler)]
+
+
+@contextlib.asynccontextmanager
+async def running(client):
+    task = asyncio.create_task(client.start('token'))
+    try:
+        yield task
+    finally:
+        task.cancel()
+        await asyncio.wait([task])
+        with contextlib.suppress(BaseException):
+            await asyncio.wait_for(client.close(), 2)
+
+
+async def first_connection_dropped():
+    async def on_connection(server, conn):
+        if conn.number == 1:
+            return await conn.ws.close(code=4000)
+        await normal(server, conn)
+
+    backoff(0.01)
+    async with FakeDiscord(on_connection) as server:
+        client = make_client()
+        async with running(client) as task:
+            ended = await outcome(task, 2)
+            return 'AttributeError' in ended, f'connect(): {ended}; connections: {len(server.connections)}'
+
+
+async def close_while_waiting_for_hello():
+    async def on_connection(server, conn):
+        await conn.read_forever()
+
+    async with FakeDiscord(on_connection) as server:
+        client = make_client()
+        async with running(client) as task:
+            await until(lambda: server.connections)
+            await asyncio.sleep(0.1)
+            await client.close()
+            ended = await outcome(task, 2)
+            return 'AttributeError' in ended, f'connect() after close(): {ended}'
+
+
+async def resume_without_session():
+    # The connection drops between IDENTIFY and READY. RESUME needs a session ID, so a null one is an
+    # invalid payload, which is close code 4002.
+    async def on_connection(server, conn):
+        await conn.hello()
+        await next_login(conn)
+        await conn.ws.close(code=4000 if conn.number == 1 else 4002)
+
+    backoff(0.01)
+    async with FakeDiscord(on_connection) as server:
+        client = make_client()
+        async with running(client):
+            await until(lambda: len(server.connections) >= 20)
+            resumes = [r for c in server.connections for r in c.ops(RESUME)]
+            null = [r for r in resumes if r['session_id'] is None]
+            identifies = sum(len(c.ops(IDENTIFY)) for c in server.connections)
+            return len(null) > 1, f'{len(null)} RESUMEs with session_id=None, {identifies} IDENTIFY'
+
+
+async def identify_at_resume_url():
+    async def on_connection(server, conn):
+        await conn.hello()
+        op = await next_login(conn)
+        if conn.number == 1:
+            await conn.ready(server)
+            await conn.send(RECONNECT)
+        elif op == RESUME:
+            await conn.send(INVALID, False)
+        else:
+            await conn.ready(server)
+        await conn.read_forever()
+
+    async with FakeDiscord(on_connection) as server:
+        client = make_client()
+        async with running(client):
+            await until(lambda: len(server.connections) >= 3 and server.connections[2].ops(IDENTIFY))
+            path = server.connections[2].path
+            return path == '/resume', f'IDENTIFY for the new session went to {path}; ws paths: {[c.path for c in server.connections]}'
+
+
+async def dead_resume_url():
+    async def on_connection(server, conn):
+        await conn.hello()
+        await next_login(conn)
+        await conn.ready(server)
+        if conn.number == 1:
+            server.resume_status = 0  # the resume host is gone; the default gateway is fine
+            await conn.send(RECONNECT)
+        await conn.read_forever()
+
+    delays = backoff(0.01)
+    async with FakeDiscord(on_connection) as server:
+        client = make_client()
+        async with running(client):
+            await until(lambda: len(client.dials) >= 21 or len(server.connections) > 1)
+            paths = [u.path for u in client.dials[1:]]
+            return (
+                len(paths) >= 20 and set(paths) == {'/resume'},
+                f'{len(paths)} attempts after the drop, all to {set(paths)}, {len(delays)} backoffs',
+            )
+
+
+async def fallback_without_query():
+    async def on_connection(server, conn):
+        await conn.hello()
+        await next_login(conn)
+        if conn.number == 1:
+            await conn.ready(server)
+            server.resume_status = 503
+            await conn.send(RECONNECT)
+        else:
+            # IDENTIFY asked for payload compression and the URL didn't ask for a compressed transport
+            payload = {'op': DISPATCH, 'd': server.ready_payload(), 't': 'READY', 's': 1}
+            await conn.ws.send_bytes(zlib.compress(json.dumps(payload).encode()))
+        await conn.read_forever()
+
+    backoff(0.01)
+    async with FakeDiscord(on_connection) as server:
+        client = make_client()
+        async with running(client) as task:
+            await until(lambda: len(server.connections) >= 2)
+            ended = await outcome(task, 1)
+            first, second = server.connections[:2]
+            return second.query != first.query, f'query first {first.query}, fallback {second.query}; connect(): {ended}'
+
+
+async def invalid_seq_loop():
+    # 4007: "The sequence sent when resuming the session was invalid. Reconnect and start a new session."
+    async def on_connection(server, conn):
+        await conn.hello()
+        op = await next_login(conn)
+        if op == IDENTIFY:
+            await conn.ready(server)
+            await asyncio.sleep(0.05)
+            if conn.number == 1:
+                return await conn.ws.close(code=4000)
+            await conn.read_forever()
+        await conn.ws.close(code=4007)
+
+    backoff(0.01)
+    async with FakeDiscord(on_connection) as server:
+        client = make_client()
+        async with running(client):
+            await until(lambda: len(server.connections) >= 20)
+            logins = [IDENTIFY if c.ops(IDENTIFY) else RESUME for c in server.connections[1:]]
+            return logins.count(RESUME) >= 18 and logins.count(IDENTIFY) == 0, f'after the drop: {logins.count(RESUME)} RESUMEs, {logins.count(IDENTIFY)} IDENTIFYs'
+
+
+async def reconnect_without_backoff():
+    async def on_connection(server, conn):
+        await conn.hello()
+        op = await next_login(conn)
+        if op == IDENTIFY:
+            await conn.ready(server)
+        await conn.ws.close(code=4000)
+
+    delays = backoff(1.0)
+    async with FakeDiscord(on_connection) as server:
+        client = make_client()
+        async with running(client):
+            await until(lambda: server.connections)
+            await asyncio.sleep(2)
+            count = len(server.connections)
+            # With a pause of 1 s after each failure there would be at most 3
+            return count > 5 and not delays, f'{count} connections in 2 s, {len(delays)} backoffs'
+
+
+async def close_during_backoff():
+    async def on_connection(server, conn):
+        await normal(server, conn)
+
+    delays = backoff(1000.0)  # the real delay reaches 1024 s
+    async with FakeDiscord(on_connection) as server:
+        client = make_client()
+        await client.login('token')
+        DiscordWebSocket.DEFAULT_GATEWAY = DiscordWebSocket.DEFAULT_GATEWAY.with_path('/nothing')
+        task = asyncio.create_task(client.connect())
+        await until(lambda: delays)
+        await client.close()
+        ended = await outcome(task, 1.5)
+        task.cancel()
+        return ended == 'running', f'connect() 1.5 s after close() finished: {ended}'
+
+
+async def close_code():
+    async def on_connection(server, conn):
+        await normal(server, conn)
+
+    async with FakeDiscord(on_connection) as server:
+        client = make_client()
+        async with running(client) as task:
+            await client_ready(client)
+            await asyncio.sleep(0.1)
+            await client.close()
+            ended = await outcome(task)
+            conn = server.connections[0]
+            await until(lambda: conn.ws.close_code is not None)
+            return conn.ws.close_code != 1000, f'close() asked for 1000, Discord received {conn.ws.close_code}; connect(): {ended}'
+
+
+async def client_ready(client):
+    assert await until(lambda: client.is_ready()), 'never ready'
+
+
+class SlowVoice:
+    async def disconnect(self, *, force):
+        await asyncio.sleep(0.5)
+
+
+async def cancelled_close():
+    async def on_connection(server, conn):
+        await normal(server, conn)
+
+    async with FakeDiscord(on_connection) as server:
+        client = make_client()
+        async with running(client) as task:
+            await client_ready(client)
+            client._connection._voice_clients[1] = SlowVoice()
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(client.close(), 0.1)
+            ended = await outcome(task, 1.5)
+            second = await outcome(asyncio.ensure_future(client.close()), 1)
+            return (
+                ended == 'running' and client.ws.open,
+                f'is_closed()={client.is_closed()}, socket open={client.ws.open}, connect(): {ended}, second close(): {second}',
+            )
+
+
+async def cancelled_close_hits_other_callers():
+    async def on_connection(server, conn):
+        await normal(server, conn)
+
+    async with FakeDiscord(on_connection) as server:
+        client = make_client()
+        async with running(client):
+            await client_ready(client)
+            client._connection._voice_clients[1] = SlowVoice()
+            first = asyncio.ensure_future(client.close())
+            await asyncio.sleep(0)
+            second = asyncio.ensure_future(client.close())
+            await asyncio.sleep(0.1)
+            first.cancel()
+            ended = await outcome(second, 2)
+            return ended == 'cancelled', f'another close() caller, never cancelled itself, ended: {ended}'
+
+
+async def close_step_raises():
+    class Translator(app_commands.Translator):
+        async def translate(self, string, locale, context):
+            return None
+
+        async def unload(self):
+            raise ValueError('unload failed')
+
+    async def on_connection(server, conn):
+        await normal(server, conn)
+
+    async with FakeDiscord(on_connection) as server:
+        client = make_client()
+        tree = app_commands.CommandTree(client)
+        async with running(client) as task:
+            await client_ready(client)
+            await tree.set_translator(Translator())
+            first = await outcome(asyncio.ensure_future(client.close()), 1)
+            second = await outcome(asyncio.ensure_future(client.close()), 1)
+            ended = await outcome(task, 1)
+            return (
+                ended == 'running' and client.ws.open,
+                f'close(): {first}; again: {second}; is_closed()={client.is_closed()}, socket open={client.ws.open}, connect(): {ended}',
+            )
+
+
+async def dispatch_after_close():
+    class Listening(discord.Client):  # keeps the default 5 s pause before IDENTIFY
+        async def on_disconnect(self):
+            pass
+
+    async def on_connection(server, conn):
+        await conn.hello()
+        await next_login(conn)
+        await conn.ready(server)
+        await asyncio.sleep(0.2)
+        await conn.send(INVALID, False)
+        await conn.read_forever()
+
+    async with FakeDiscord(on_connection) as server:
+        client = make_client(Listening)
+        async with running(client) as task:
+            await until(lambda: len(server.connections) == 2)
+            await asyncio.sleep(0.2)
+            await client.close()
+            ended = await outcome(task, 8)
+            return 'AttributeError' in ended, f'connect() after close(): {ended}'
+
+
+async def dispatch_after_close_while_polling():
+    class Listening(NoWaitClient):
+        async def on_disconnect(self):
+            pass
+
+    async def on_connection(server, conn):
+        await normal(server, conn)
+
+    async with FakeDiscord(on_connection) as server:
+        client = make_client(Listening)
+        async with running(client) as task:
+            await client_ready(client)
+            await asyncio.sleep(0.1)
+            await client.close()
+            ended = await outcome(task, 3)
+            return 'AttributeError' in ended, f'connect() after close(): {ended}'
+
+
+class SlowHook(discord.Client):
+    async def before_identify_hook(self, shard_id, *, initial=False):
+        await asyncio.sleep(3600)
+
+
+async def orphan_connection():
+    # connect() gives up on an attempt after 60 s. Shortened to 0.5 s here.
+    wait_for = asyncio.wait_for
+    asyncio.wait_for = lambda coro, timeout: wait_for(coro, 0.5 if timeout == 60.0 else timeout)
+    backoff(1000.0)
+
+    async def on_connection(server, conn):
+        await conn.hello(0.2)
+        await conn.read_forever()
+
+    async with FakeDiscord(on_connection) as server:
+        client = make_client(SlowHook)
+        async with running(client):
+            await until(lambda: server.connections)
+            conn = server.connections[0]
+            await asyncio.sleep(1)
+            before = len(conn.ops(HEARTBEAT))
+            await asyncio.sleep(1)
+            after = len(conn.ops(HEARTBEAT))
+            return (
+                after > before and client.ws is None,
+                f'after the attempt was given up: client.ws={client.ws}, {len(heartbeat_threads())} heartbeat thread, '
+                f'{after - before} more heartbeats in 1 s, socket closed={conn.ws.closed}',
+            )
+
+
+async def orphan_thread_after_close():
+    async def on_connection(server, conn):
+        await conn.hello()
+        await conn.read_forever()
+
+    async with FakeDiscord(on_connection) as server:
+        client = make_client(SlowHook)
+        task = asyncio.create_task(client.start('token'))
+        await until(heartbeat_threads)
+        task.cancel()
+        await asyncio.wait([task])
+        await client.close()
+        await asyncio.sleep(1)
+        threads = heartbeat_threads()
+        return bool(threads), f'connect() and close() are done, heartbeat threads alive 1 s later: {len(threads)}'
+
+
+async def orphan_after_failed_reply():
+    # Discord asks for a heartbeat and the connection is lost before the answer: the send raises out of poll_event
+    async def on_connection(server, conn):
+        await normal(server, conn)
+
+    backoff(0.01)
+    async with FakeDiscord(on_connection) as server:
+        client = make_client()
+        async with running(client):
+            await client_ready(client)
+            old = client.ws
+            old.socket._response.connection.transport.close()
+            old.socket._reader.feed_data(aiohttp.WSMessage(aiohttp.WSMsgType.TEXT, '{"op": 1, "d": null}', None), 0)
+            await until(lambda: client.ws is not old)
+            await asyncio.sleep(1)
+            thread = old._keep_alive
+            alive = thread is not None and thread.is_alive()
+            return alive, f'client moved on to a new websocket: {client.ws is not old}; old heartbeat thread alive 1 s later: {alive}'
+
+
+async def reconnect_false_still_reconnects():
+    async def on_connection(server, conn):
+        await conn.hello()
+        await next_login(conn)
+        await conn.ready(server)
+        if conn.number == 1:
+            await asyncio.sleep(0.1)
+            return await conn.ws.close(code=4000)
+        await conn.read_forever()
+
+    async with FakeDiscord(on_connection) as server:
+        client = make_client()
+        task = asyncio.create_task(client.start('token', reconnect=False))
+        ended = await outcome(task, 1.5)
+        task.cancel()
+        await client.close()
+        return len(server.connections) > 1, f'connections with reconnect=False: {len(server.connections)}; connect(): {ended}'
+
+
+async def heartbeat_request_rate_limited():
+    async def on_connection(server, conn):
+        await conn.hello()
+        await next_login(conn)
+        await conn.ready(server)
+        reader = asyncio.ensure_future(conn.read_forever())
+        await server.go.wait()
+        server.before = len(conn.ops(HEARTBEAT))
+        await conn.send(HEARTBEAT)
+        await conn.send(DISPATCH, {}, t='SOMETHING', s=2)
+        await reader
+
+    async with FakeDiscord(on_connection) as server:
+        server.go = asyncio.Event()
+        client = make_client()
+        async with running(client):
+            await client_ready(client)
+            await asyncio.sleep(0.1)
+            sent = 0
+            while not client.ws.is_ratelimited():
+                await client.change_presence()
+                sent += 1
+            server.go.set()
+            await asyncio.sleep(1.5)
+            replies = len(server.connections[0].ops(HEARTBEAT)) - server.before
+            return (
+                replies == 0 and client.ws.sequence == 1,
+                f'after {sent} sends: {replies} replies to a heartbeat request in 1.5 s, '
+                f'and the next event was {"not " if client.ws.sequence == 1 else ""}read',
+            )
+
+
+async def heartbeat_thread_outlives_loop():
+    class Socket:
+        HEARTBEAT = 1
+        sequence = None
+        _max_heartbeat_timeout = 60.0
+        thread_id = threading.get_ident()
+
+        async def send_heartbeat(self, data):
+            pass
+
+    ws = Socket()
+    ws.loop = asyncio.new_event_loop()
+    handler = KeepAliveHandler(ws=ws, interval=0.05, shard_id=None)
+    handler.start()
+    await asyncio.sleep(0.3)  # the thread has scheduled a heartbeat; the loop ends before running it
+    handler.stop()
+    ws.loop.close()
+    await asyncio.sleep(10.5)  # it waits 10 s at a time
+    return handler.is_alive(), f'10 s after stop() and loop.close(): thread alive={handler.is_alive()}'
+
+
+async def reopen():
+    async def on_connection(server, conn):
+        await normal(server, conn)
+
+    async with FakeDiscord(on_connection) as server:
+        client = make_client()
+        task = asyncio.create_task(client.start('token'))
+        await client_ready(client)
+        await client.close()
+        await outcome(task)
+        client.clear()
+        async with running(client) as task:
+            ended = await outcome(task, 1.5)
+            return 'Session is closed' in ended, f'start() after close() and clear(): {ended}'
+
+
+def fix_connector():
+    """The proposed fix for ``reopen``, to reach what is behind it."""
+    clear = HTTPClient.clear
+
+    def fixed(self):
+        clear(self)
+        self.connector = discord.utils.MISSING
+
+    HTTPClient.clear = fixed
+
+
+async def reopen_without_loop():
+    fix_connector()
+
+    async def on_connection(server, conn):
+        await conn.hello(0.2)
+        await next_login(conn)
+        await conn.ready(server)
+        await conn.read_forever()
+
+    errors = []
+    threading.excepthook = lambda args: errors.append(repr(args.exc_value))
+    async with FakeDiscord(on_connection) as server:
+        client = make_client()
+        task = asyncio.create_task(client.start('token'))
+        await client_ready(client)
+        await client.close()
+        await outcome(task)
+        client.clear()
+        async with running(client) as task:
+            await until(lambda: len(server.connections) == 2)
+            await asyncio.sleep(1.5)
+            beats = len(server.connections[1].ops(HEARTBEAT))
+            return beats <= 1 and bool(errors), f'heartbeats in 1.5 s at a 0.2 s interval: {beats}; thread died with {errors}'
+
+
+async def reopen_resumes_old_session():
+    fix_connector()
+
+    async def on_connection(server, conn):
+        await normal(server, conn)
+
+    backoff(0.01)
+    async with FakeDiscord(on_connection) as server:
+        client = make_client()
+        async with client:
+            task = asyncio.create_task(client.start('token'))
+            await client_ready(client)
+            await client.close()
+            await outcome(task)
+        client.clear()
+        async with client:
+            real, failures = client.http.ws_connect, [aiohttp.ClientConnectionError('no network')]
+
+            async def flaky(url, **kwargs):
+                if failures:
+                    raise failures.pop()
+                return await real(url, **kwargs)
+
+            client.http.ws_connect = flaky
+            async with running(client):
+                await until(lambda: len(server.connections) == 2)
+                ready = await until(client.is_ready, 2)
+                resumes = server.connections[1].ops(RESUME)
+                return bool(resumes) and not ready, f'reopened client sent {len(resumes)} RESUME; is_ready() after 2 s: {ready}'
+
+
+async def old_loop_survives_clear():
+    fix_connector()
+
+    class Slow(discord.Client):
+        hold = True
+
+        async def before_identify_hook(self, shard_id, *, initial=False):
+            if self.hold:
+                await asyncio.sleep(0.5)
+
+    async def on_connection(server, conn):
+        await normal(server, conn)
+
+    backoff(0.01)
+    async with FakeDiscord(on_connection) as server:
+        client = make_client(Slow)
+        async with client:
+            old = asyncio.create_task(client.start('token'))
+            await until(lambda: server.connections)
+            await asyncio.sleep(0.1)
+            await client.close()
+        client.clear()
+        client.hold = False
+        async with client:
+            async with running(client) as new:
+                await asyncio.sleep(2)
+                live = [c for c in server.connections if (c.ops(IDENTIFY) or c.ops(RESUME)) and not c.ws.closed]
+                state = await outcome(old, 0.1), await outcome(new, 0.1)
+                old.cancel()
+                return len(live) > 1, f'{len(live)} live logged-in connections for one client; old and new connect(): {state}'
+
+
+NOT_BUGS = ('dispatch_after_close_while_polling',)
+CASES = {name: fn for name, fn in list(globals().items()) if asyncio.iscoroutinefunction(fn) and fn.__module__ == __name__}
+for helper in ('normal', 'next_login', 'client_ready'):
+    del CASES[helper]
