@@ -6,6 +6,7 @@ Use `--runxfail` to see the actual failures. Remove a marker when its bug is fix
 
 import asyncio
 import datetime
+import itertools
 import os
 import sys
 
@@ -119,12 +120,13 @@ def test_cancel_works_after_after_loop_raised_during_a_cancel():
         job.cancel()
         await settle()
         assert not job.is_running()
+        flag_when_idle = job.is_being_cancelled()
 
         job.start()
         await settle()
         job.cancel()
         await settle()
-        assert not job.is_running(), 'cancel() is ignored for ever'
+        assert not job.is_running() and not flag_when_idle, 'cancel() is ignored for ever'
 
     run(scenario)
 
@@ -232,7 +234,7 @@ def test_the_last_iteration_of_an_old_run_does_not_cause_a_burst():
     run(scenario)
 
 
-@bug('BeforeOutsideTry')
+@bug('BeforeErrorHidden')
 def test_an_error_in_before_loop_is_reported():
     async def scenario(loop):
         seen = []
@@ -257,29 +259,31 @@ def test_an_error_in_before_loop_is_reported():
     run(scenario)
 
 
-@bug('BeforeOutsideTry')
-def test_after_loop_runs_when_cancelled_during_before_loop():
+@bug('YieldOutsideTry')
+def test_after_loop_runs_when_before_loop_cancels_the_loop():
     async def scenario(loop):
-        seen = []
+        async def after_calls(**kwargs):
+            seen = []
 
-        @tasks.loop(seconds=5)
-        async def job():
-            pass
+            @tasks.loop(**kwargs)
+            async def job():
+                pass
 
-        @job.before_loop
-        async def before():
-            await asyncio.sleep(100)
+            @job.before_loop
+            async def before():
+                job.cancel()
 
-        @job.after_loop
-        async def after():
-            seen.append(job.is_being_cancelled())
+            @job.after_loop
+            async def after():
+                seen.append(job.is_being_cancelled())
 
-        job.start()
-        await settle()
-        job.cancel()
-        await settle()
-        assert not job.is_running()
-        assert seen == [True], 'after_loop did not run'
+            job.start()
+            await settle()
+            assert not job.is_running()
+            return seen
+
+        assert await after_calls(time=at(8)) == [True]
+        assert await after_calls(seconds=5) == [True], 'after_loop runs for time=, but not for seconds='
 
     run(scenario)
 
@@ -332,6 +336,34 @@ def test_after_loop_knows_about_a_cancel_during_the_error_handler():
         await settle()
         assert job.get_task().cancelled()
         assert seen == [True], f'is_being_cancelled() in after_loop: {seen}'
+
+    run(scenario)
+
+
+@bug('CancelInError')
+def test_cancel_during_the_error_handler_beats_a_restart_in_after_loop():
+    async def scenario(loop):
+        ran = []
+
+        @tasks.loop(seconds=5)
+        async def job():
+            ran.append(loop.time())
+            if len(ran) == 1:
+                raise ValueError
+
+        @job.error
+        async def error(exc):
+            await asyncio.sleep(100)
+
+        @job.after_loop
+        async def after():
+            job.restart()
+
+        job.start()
+        await settle()
+        job.cancel()
+        await settle()
+        assert not job.is_running(), 'the loop restarted itself, though it was cancelled'
 
     run(scenario)
 
@@ -419,5 +451,113 @@ def test_cancel_or_stop_after_restart_wins(method):
         getattr(job, method)()
         await asyncio.sleep(60)
         assert not ran and not job.is_running(), f'the loop still runs: {len(ran)} iterations since {method}()'
+
+    run(scenario)
+
+
+@bug('several')
+def test_every_method_from_every_hook():
+    """Each hook calls each method, before or after an await, while other code calls a second one a few steps later.
+
+    Whatever they did, the loop must then still obey: cancel() ends it, no flag is left over, after_loop ran once
+    for each finished before_loop, start() works, and asyncio logged nothing.
+    """
+
+    async def one(loop, kind, hook, late, first, second, delay):
+        used = False
+        entered, left, ran = [], [], []
+        job = tasks.loop(**({'seconds': 5} if kind == 'relative' else {'time': at(8)}))
+
+        def call(method):
+            if method == 'relative':
+                return job.change_interval(seconds=7)
+            if method == 'explicit':
+                return job.change_interval(time=at(9))
+            try:
+                getattr(job, method)()
+            except RuntimeError:
+                assert method == 'start'
+
+        async def user(name):
+            nonlocal used
+            for place in (False, True):
+                if (name, place) == (hook, late) and not used:
+                    used = True
+                    call(first)
+                if not place:
+                    await asyncio.sleep(0)
+
+        @job
+        async def job():
+            ran.append(1)
+            await user('body')
+            if hook == 'error' and not used:
+                raise ValueError
+
+        @job.before_loop
+        async def before():
+            await user('before')
+            entered.append(1)
+
+        @job.after_loop
+        async def after():
+            left.append(1)
+            await user('after')
+
+        @job.error
+        async def error(exc):
+            await user('error')
+
+        job.start()
+        if hook == 'after':
+            await settle(3)
+            job.stop()
+        if kind == 'explicit':
+            await asyncio.sleep(25 * HOUR)
+        await settle(delay)
+        if second:
+            used = True  # the second call is the newest request
+            call(second)
+            alive = job.is_running()
+            if second == 'restart' and alive:
+                before_restart = len(ran)
+                await asyncio.sleep(50 * HOUR if kind == 'explicit' or first == 'explicit' else 60)
+                assert len(ran) > before_restart, 'restart() was lost'
+        used = True
+        await settle()
+        job.cancel()
+        await settle()
+        assert not job.is_running(), 'cancel() was lost'
+        assert not job.is_being_cancelled() and job.current_loop == 0, 'a flag was left over'
+        assert len(entered) == len(left), f'before_loop finished {len(entered)} times, after_loop ran {len(left)} times'
+        ran.clear()
+        job.start()
+        await asyncio.sleep(25 * HOUR if job.time else 0)
+        await settle()
+        assert ran, 'the next run did not run the body'
+        job.cancel()
+        await settle()
+        assert not job.is_running()
+        # a task that failed also logs 'Task exception was never retrieved', which is right
+        callbacks = [e['message'] for e in loop.errors if 'callback' in e['message']]
+        assert not callbacks, callbacks[0]
+
+    async def scenario(loop):
+        cases = itertools.product(
+            ('relative', 'explicit'),
+            ('before', 'body', 'after', 'error'),
+            (False, True),
+            ('start', 'stop', 'cancel', 'restart', 'relative', 'explicit'),
+            (None, 'stop', 'cancel', 'restart'),
+            range(6),
+        )
+        problems = {}
+        for case in cases:
+            try:
+                await one(loop, *case)
+            except AssertionError as exc:
+                problems.setdefault(str(exc).split('\n')[0][:120], []).append(case)
+                loop.errors.clear()
+        assert not problems, {message: (len(found), found[0]) for message, found in problems.items()}
 
     run(scenario)

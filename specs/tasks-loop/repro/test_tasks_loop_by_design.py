@@ -1,13 +1,18 @@
-"""Behavior that looked like a bug but is documented, intended, or plain asyncio. All of these pass."""
+"""Behavior that looked like a bug but is documented, intended, or plain asyncio, and behavior a fix must keep.
+
+All of these pass on the current code and with proposed-fix.patch.
+"""
 
 import asyncio
 import datetime
+import gc
 import os
 import sys
+import weakref
 
 sys.path.insert(0, os.path.dirname(__file__))
 
-from discord.ext import tasks  # noqa: E402
+from discord.ext import commands, tasks  # noqa: E402
 from vclock import run, settle  # noqa: E402
 
 
@@ -107,5 +112,110 @@ def test_a_self_cancel_reaches_after_loop_when_the_body_never_awaits_again():
         job.start()
         await asyncio.sleep(7200)
         assert seen == [False] and job.get_task().cancelled()
+
+    run(scenario)
+
+
+def test_after_loop_is_skipped_when_before_loop_did_not_finish():
+    # Like `with`: no cleanup for a setup that did not complete.
+    async def scenario(loop):
+        seen = []
+
+        @tasks.loop(seconds=5)
+        async def job():
+            pass
+
+        @job.before_loop
+        async def before():
+            await asyncio.sleep(100)
+
+        @job.after_loop
+        async def after():
+            seen.append(1)
+
+        job.start()
+        await settle()
+        job.cancel()
+        await settle()
+        assert not job.is_running() and not seen
+
+    run(scenario)
+
+
+def test_cancel_ends_a_loop_that_restarts_itself_in_after_loop():
+    async def scenario(loop):
+        ran = []
+
+        @tasks.loop(seconds=5, count=1)
+        async def job():
+            ran.append(1)
+
+        @job.after_loop
+        async def after():
+            job.restart()
+            await asyncio.sleep(0)
+
+        job.start()
+        await asyncio.sleep(12)
+        assert len(ran) == 3 and job.is_running()
+        job.cancel()
+        await settle()
+        assert not job.is_running()
+
+    run(scenario)
+
+
+def test_cogs_have_their_own_loop_and_can_be_collected():
+    async def scenario(loop):
+        class Cog(commands.Cog):
+            def __init__(self):
+                self.ran = []
+                self.job.start('started')
+
+            async def cog_unload(self):
+                self.job.cancel()
+
+            @tasks.loop(seconds=5)
+            async def job(self, arg):
+                self.ran.append(arg)
+
+        first, second = Cog(), Cog()
+        await settle()
+        first.job.restart('restarted')
+        await settle()
+        assert first.ran == ['started', 'restarted'] and second.ran == ['started']
+        assert first.job is not second.job
+
+        await first.cog_unload()
+        await second.cog_unload()
+        await settle()
+        refs = [weakref.ref(first), weakref.ref(second)]
+        del first, second
+        gc.collect()
+        assert [ref() for ref in refs] == [None, None]
+
+    run(scenario)
+
+
+def test_restart_goes_through_an_overridden_start():
+    async def scenario(loop):
+        started, ran = [], []
+
+        class MyLoop(tasks.Loop):
+            def start(self, *args, **kwargs):
+                started.append(args)
+                return super().start(*args, **kwargs)
+
+        async def body(arg):
+            ran.append(arg)
+
+        missing = tasks.MISSING
+        job = MyLoop(body, seconds=5, minutes=0, hours=0, time=missing, count=None, reconnect=True, name=None)
+        job.start(1)
+        await settle()
+        job.restart(2)
+        await settle()
+        assert started == [(1,), (2,)] and ran == [1, 2]
+        job.cancel()
 
     run(scenario)

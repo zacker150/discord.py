@@ -41,7 +41,8 @@ VARIABLE s
      good    successful iterations of this run
      stopped stop() was called during this run
      dlv     CancelledError was thrown into this run
-     began, after   before_loop was reached / after_loop was reached
+     entered before_loop returned, so this run owes a call of after_loop
+     after   after_loop was reached
      live    number of unfinished tasks
      bad     names of rules that were broken
      calls, faults   budget used *)
@@ -49,7 +50,9 @@ VARIABLE s
 Fix(b) == b \in Fixed
 Flag(t, name, cond) == IF cond THEN [t EXCEPT !.bad = @ \cup {name}] ELSE t
 
-UserPcs   == {"before", "body", "error", "after", "aftererr"}
+(* "beforeerr", "error", "aftererr": the error handler, called because
+   before_loop, the body or after_loop raised. *)
+UserPcs   == {"before", "beforeerr", "body", "error", "after", "aftererr"}
 HandlePcs == {"presleep", "drift", "postsleep"}      \* SleepHandle, can be moved
 SleepPcs  == HandlePcs \cup {"yield", "backoff"}     \* plus plain asyncio.sleep
 Idle(t)   == t.pc = "idle"
@@ -63,7 +66,7 @@ Init ==
          lastBehind |-> FALSE, nextBehind |-> FALSE,
          nextNew |-> TRUE, hNew |-> TRUE, cbs |-> <<>>, ready |-> <<>>,
          want |-> "run", owed |-> FALSE, args |-> 0, good |-> 0,
-         stopped |-> FALSE, dlv |-> FALSE, began |-> FALSE, after |-> FALSE,
+         stopped |-> FALSE, dlv |-> FALSE, entered |-> FALSE, after |-> FALSE,
          live |-> 0, bad |-> {}, calls |-> 0, faults |-> 0]
 
 -----------------------------------------------------------------------------
@@ -73,14 +76,19 @@ User(t, p)  == [t EXCEPT !.pc = p, !.cpu = "fresh"]
 Sleep(t, p) == [t EXCEPT !.pc = p, !.fired = FALSE, !.armed = TRUE,
                          !.hNew = t.nextNew]
 
-(* The task is done. asyncio schedules its done callbacks. `reset` says whether
-   the last lines of the `finally` block were reached. *)
-End(t, reset) ==
-  LET u == Flag(t, "noafter", t.began /\ ~t.after)
-      v == [u EXCEPT !.pc = "idle", !.cpu = "fresh", !.creq = FALSE,
-                     !.fired = FALSE, !.live = @ - 1,
-                     !.ready = @ \o t.cbs, !.cbs = <<>>]
-  IN IF reset THEN [v EXCEPT !.cancF = FALSE, !.cur = 0, !.stopF = FALSE] ELSE v
+(* The task is done. asyncio schedules its done callbacks.
+   how = "clean":  the `finally` block ran to its end and reset the flags
+   how = "raised": after_loop raised or was cancelled inside `finally`
+   how = "early":  the run ended before the `try` block *)
+End(t, how) ==
+  LET u == Flag(t, "noafter", t.entered /\ ~t.after)
+      resets(b) == how = "clean" \/ (how = "raised" /\ Fix(b))
+  IN [u EXCEPT !.pc = "idle", !.cpu = "fresh", !.creq = FALSE,
+               !.fired = FALSE, !.live = @ - 1,
+               !.ready = @ \o t.cbs, !.cbs = <<>>,
+               !.cancF = IF resets("StaleCancelled") THEN FALSE ELSE @,
+               !.cur   = IF resets("StaleCount") THEN 0 ELSE @,
+               !.stopF = IF resets("StaleStop") THEN FALSE ELSE @]
 
 (* Enter the `finally` block: call after_loop. *)
 Exit(t) ==
@@ -118,7 +126,8 @@ LoopTop(t) ==
 FirstCheck(t) == IF t.stopF THEN {ExitStopped(t)} ELSE LoopTop(t)
 
 AfterBefore(t) ==    \* before_loop returned
-  LET u == [t EXCEPT !.lastFail = FALSE, !.nextNew = TRUE, !.nextBehind = FALSE]
+  LET u == [t EXCEPT !.entered = TRUE, !.lastFail = FALSE, !.nextNew = TRUE,
+                    !.nextBehind = FALSE]
   IN IF t.mode = "exp" \/ "NoYield" \in Break THEN FirstCheck(u)
      ELSE {Sleep(u, "yield")}
 
@@ -141,11 +150,11 @@ BodyOk(t) ==
 Deliver(t) ==
   LET u == [t EXCEPT !.creq = FALSE, !.dlv = TRUE, !.fired = FALSE]
       f == [u EXCEPT !.cancF = TRUE]
-  IN CASE t.pc = "new" -> End(u, FALSE)      \* _loop never ran a single line
-       [] t.pc \in {"before", "yield"} ->
-            IF Fix("BeforeOutsideTry") THEN Exit(f) ELSE End(u, FALSE)
+  IN CASE t.pc \in {"new", "before", "beforeerr"} -> End(u, "early")
+       [] t.pc = "yield" ->
+            IF Fix("YieldOutsideTry") THEN Exit(f) ELSE End(u, "early")
        [] t.pc = "error" -> Exit(IF Fix("CancelInError") THEN f ELSE u)
-       [] t.pc \in {"after", "aftererr"} -> End(u, FALSE)
+       [] t.pc \in {"after", "aftererr"} -> End(u, "raised")
        [] OTHER -> Exit(f)
 
 -----------------------------------------------------------------------------
@@ -153,7 +162,7 @@ Deliver(t) ==
 
 Begin ==        \* the first step of a new task
   /\ s.pc = "new" /\ ~s.creq
-  /\ s' = User([s EXCEPT !.began = TRUE], "before")
+  /\ s' = User(s, "before")
 
 DeliverCancel ==
   /\ s.creq
@@ -175,8 +184,9 @@ OnCpu(p) == s.pc = p /\ s.cpu # "wait"
 BeforeReturns == OnCpu("before") /\ s' \in AfterBefore(s)
 BodyReturns   == OnCpu("body") /\ s' \in BodyOk(s)
 ErrorReturns  == OnCpu("error") /\ s' = Exit(s)
-AfterReturns  == OnCpu("after") /\ s' = End(s, TRUE)
-AfterErrReturns == OnCpu("aftererr") /\ s' = End(s, FALSE)
+AfterReturns  == OnCpu("after") /\ s' = End(s, "clean")
+BeforeErrReturns == OnCpu("beforeerr") /\ s' = End(s, "early")
+AfterErrReturns  == OnCpu("aftererr") /\ s' = End(s, "raised")
 
 Fault == s.faults < MaxFaults
 Used  == [s EXCEPT !.faults = @ + 1]
@@ -187,15 +197,17 @@ BodyRetryable ==   \* OSError etc. with reconnect=True: back off, then retry
 BodyFails == Fault /\ OnCpu("body") /\ s' = Raise(Used)
 BeforeFails ==
   /\ Fault /\ OnCpu("before")
-  /\ s' = IF Fix("BeforeOutsideTry") THEN Raise(Used)
-          ELSE End(Flag(Used, "unreported", TRUE), FALSE)
+  /\ s' = IF Fix("BeforeErrorHidden")
+          THEN User([Used EXCEPT !.failF = TRUE], "beforeerr")
+          ELSE End(Flag(Used, "unreported", TRUE), "early")
 ErrorFails == Fault /\ OnCpu("error") /\ s' = Exit(Used)
 AfterFails ==
   /\ Fault /\ OnCpu("after")
   /\ s' = IF Fix("AfterErrorHidden")
           THEN User([Used EXCEPT !.failF = TRUE], "aftererr")
-          ELSE End(Flag(Used, "unreported", TRUE), FALSE)
-AfterErrFails == Fault /\ OnCpu("aftererr") /\ s' = End(Used, FALSE)
+          ELSE End(Flag(Used, "unreported", TRUE), "raised")
+BeforeErrFails == Fault /\ OnCpu("beforeerr") /\ s' = End(Used, "early")
+AfterErrFails  == Fault /\ OnCpu("aftererr") /\ s' = End(Used, "raised")
 
 Fire ==         \* time passes: the timer of the current sleep fires
   /\ s.pc \in SleepPcs /\ ~s.fired /\ ~s.creq /\ s.armed
@@ -215,11 +227,9 @@ Wake ==         \* the task resumes after a sleep
 NewRun(t) ==    \* the successful part of start()
   LET u == [t EXCEPT !.failF = FALSE, !.pc = "new", !.cpu = "fresh",
               !.creq = FALSE, !.fired = FALSE, !.live = @ + 1, !.owed = FALSE,
-              !.good = 0, !.stopped = FALSE, !.dlv = FALSE, !.began = FALSE,
+              !.good = 0, !.stopped = FALSE, !.dlv = FALSE, !.entered = FALSE,
               !.after = FALSE,
-              !.stopF  = IF Fix("StaleStop") THEN FALSE ELSE @,
-              !.cur    = IF Fix("StaleCount") THEN 0 ELSE @,
-              !.cancF  = IF Fix("StaleCancelled") THEN FALSE ELSE @]
+              !.stopF = IF Fix("StaleStop") THEN FALSE ELSE @]
   IN u
 
 May  == s.calls < MaxCalls
@@ -245,14 +255,20 @@ Cancel ==
   /\ LET t == Forget([Call EXCEPT !.owed = FALSE, !.want = "cancel"])
      IN s' = IF Idle(s) \/ s.cancF THEN t ELSE [t EXCEPT !.creq = TRUE]
 
-Restart ==      \* restart(); without an unfinished task it changes nothing
+(* restart(). Without an unfinished task it changes nothing. The hooks of a run
+   that is being cancelled cannot restart it either: after_loop may call
+   restart() to keep a loop alive, and cancel() must still end that loop. *)
+Restart ==
   /\ May /\ ~Idle(s)
-  /\ LET n == s.args + 1
-         t == [Call EXCEPT !.owed = TRUE, !.want = "run", !.args = n]
+  /\ LET own  == s.pc \in UserPcs /\ s.cpu # "wait"   \* called by the task itself
+         void == own /\ s.dlv /\ "SelfRestart" \notin Break
+         n == s.args + 1
+         t == IF own /\ s.dlv THEN Call
+              ELSE [Call EXCEPT !.owed = TRUE, !.want = "run", !.args = n]
          u == [t EXCEPT !.cbs = IF Fix("DoubleRestart") THEN <<n>>
                                 ELSE Append(@, n)]
      IN s' = IF ~s.cancF THEN [u EXCEPT !.creq = TRUE]
-             ELSE IF Fix("RestartLost") THEN u ELSE t
+             ELSE IF Fix("RestartLost") /\ ~void THEN u ELSE t
 
 RestartCallback ==   \* restart_when_over, called by asyncio
   /\ s.ready # <<>>
@@ -278,8 +294,9 @@ ChangeInterval == \E m \in {"rel", "exp"}, late \in BOOLEAN : Change(m, late)
 TaskStep ==
   \/ Begin \/ DeliverCancel \/ UserAwait \/ UserResume
   \/ BeforeReturns \/ BodyReturns \/ ErrorReturns \/ AfterReturns
-  \/ AfterErrReturns \/ BodyRetryable \/ BodyFails \/ BeforeFails
-  \/ ErrorFails \/ AfterFails \/ AfterErrFails \/ Fire \/ Wake
+  \/ BeforeErrReturns \/ AfterErrReturns \/ BodyRetryable \/ BodyFails \/ BeforeFails
+  \/ ErrorFails \/ AfterFails
+  \/ BeforeErrFails \/ AfterErrFails \/ Fire \/ Wake
 Api == Start \/ Stop \/ Cancel \/ Restart \/ ChangeInterval
 
 Next == TaskStep \/ RestartCallback \/ Api
@@ -294,6 +311,7 @@ OneTask             == s.live <= 1
 StopOnlyWhenAsked   == "stopleak" \notin s.bad
 CountExact          == "count" \notin s.bad
 CancelledFlagIsTrue == (~Idle(s) /\ s.cancF) => s.dlv
+IdleFlagsClear      == Idle(s) => (~s.cancF /\ s.cur = 0)
 StopIsFinal         == "extra" \notin s.bad
 NoBodyAfterCancel   == "cancelbody" \notin s.bad
 RetryAfterBackoff   == ~(s.pc = "presleep" /\ s.lastFail)
