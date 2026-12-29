@@ -262,6 +262,7 @@ class VoiceConnectionState:
 
         if state is ConnectionFlowState.connected:
             self._connected.set()
+            self.voice_client._connection_ready()
         else:
             self._connected.clear()
 
