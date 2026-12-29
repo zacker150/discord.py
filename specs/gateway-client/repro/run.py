@@ -38,5 +38,8 @@ if __name__ == '__main__':
         for name, (result, seconds) in zip(names, pool.map(one, names)):
             verdict = {0: 'BUG', 3: 'ok '}.get(result.returncode, 'ERR')
             failed += result.returncode != (3 if name in NOT_BUGS else 0)
-            print(f'{verdict} {seconds:4.1f}s {name}: {result.stdout.strip() if verdict != "ERR" else result.stderr[-1500:]}', flush=True)
+            print(
+                f'{verdict} {seconds:4.1f}s {name}: {result.stdout.strip() if verdict != "ERR" else result.stderr[-1500:]}',
+                flush=True,
+            )
     sys.exit(bool(failed))

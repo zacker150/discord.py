@@ -1,0 +1,349 @@
+--- a/discord/client.py
++++ b/discord/client.py
+@@ -173,6 +173,28 @@
+ _loop: Any = _LoopSentinel()
+ 
+ 
++class _Closing:
++    def __init__(self) -> None:
++        self.started = False
++        self._waiters: List[asyncio.Future[None]] = []
++
++    def start(self) -> None:
++        self.started = True
++        for waiter in self._waiters:
++            if not waiter.done():
++                waiter.set_result(None)
++
++    async def wait(self, timeout: float) -> None:
++        if self.started:
++            return
++        waiter = asyncio.get_running_loop().create_future()
++        self._waiters.append(waiter)
++        try:
++            await asyncio.wait([waiter], timeout=timeout)
++        finally:
++            self._waiters.remove(waiter)
++
++
+ class Client:
+     r"""Represents a client connection that connects to Discord.
+     This class is used to interact with the Discord WebSocket and API.
+@@ -331,6 +353,8 @@
+         self._connection: ConnectionState[Self] = self._get_state(intents=intents, **options)
+         self._connection.shard_count = self.shard_count
+         self._closing_task: Optional[asyncio.Task[None]] = None
++        # Done once close() was called. clear() makes a new one, so an old connect() still sees its own
++        self._closing: _Closing = _Closing()
+         self._ready: asyncio.Event = MISSING
+         self._application: Optional[AppInfo] = None
+         self._connection._get_websocket = self._get_websocket
+@@ -356,7 +380,7 @@
+     ) -> None:
+         # This avoids double-calling a user-provided .close()
+         if self._closing_task:
+-            await self._closing_task
++            await asyncio.shield(self._closing_task)
+         else:
+             await self.close()
+ 
+@@ -523,7 +547,7 @@
+     ) -> asyncio.Task:
+         wrapped = self._run_event(coro, event_name, *args, **kwargs)
+         # Schedules the task
+-        return self.loop.create_task(wrapped, name=f'discord.py: {event_name}')
++        return asyncio.create_task(wrapped, name=f'discord.py: {event_name}')
+ 
+     def dispatch(self, event: str, /, *args: Any, **kwargs: Any) -> None:
+         _log.debug('Dispatching event %s', event)
+@@ -722,19 +746,36 @@
+             'initial': True,
+             'shard_id': self.shard_id,
+         }
+-        while not self.is_closed():
++        closing = self._closing
++
++        def next_attempt(logged_in: bool, resume: bool) -> None:
++            if self.ws is None:
++                return
++            # Without a session there is nothing to resume, and a new session starts at the default gateway.
++            # The resume URL isn't tried again after it failed to log us in.
++            resume = resume and self.ws.session_id is not None
++            ws_params.update(
++                sequence=self.ws.sequence,
++                session=self.ws.session_id,
++                resume=resume,
++                gateway=self.ws.gateway if resume and logged_in else None,
++            )
++
++        while not closing.started:
++            ws = None
+             try:
+                 coro = DiscordWebSocket.from_client(self, **ws_params)
+-                self.ws = await asyncio.wait_for(coro, timeout=60.0)
++                ws = self.ws = await asyncio.wait_for(coro, timeout=60.0)
+                 ws_params['initial'] = False
+                 while True:
+-                    await self.ws.poll_event()
++                    await ws.poll_event()
+             except ReconnectWebSocket as e:
+                 _log.debug('Got a request to %s the websocket.', e.op)
+                 self.dispatch('disconnect')
+-                ws_params.update(sequence=self.ws.sequence, resume=e.resume, session=self.ws.session_id)
+-                if e.resume:
+-                    ws_params['gateway'] = self.ws.gateway
++                logged_in = ws is not None and ws._logged_in
++                next_attempt(logged_in, e.resume)
++                if not logged_in:
++                    await closing.wait(backoff.delay())
+                 continue
+             except (
+                 OSError,
+@@ -745,6 +786,9 @@
+                 asyncio.TimeoutError,
+             ) as exc:
+                 self.dispatch('disconnect')
++                if ws is not None:
++                    await ws.close()
++                logged_in = ws is not None and ws._logged_in
+                 if not reconnect:
+                     await self.close()
+                     if isinstance(exc, ConnectionClosed) and exc.code == 1000:
+@@ -752,18 +796,12 @@
+                         return
+                     raise
+ 
+-                if self.is_closed():
++                if closing.started:
+                     return
+ 
+                 # If we get connection reset by peer then try to RESUME
+-                if self.ws is not None and isinstance(exc, OSError) and exc.errno in (54, 10054):
+-                    ws_params.update(
+-                        sequence=self.ws.sequence,
+-                        gateway=self.ws.gateway,
+-                        initial=False,
+-                        resume=True,
+-                        session=self.ws.session_id,
+-                    )
++                if logged_in and isinstance(exc, OSError) and exc.errno in (54, 10054):
++                    next_attempt(logged_in, True)
+                     continue
+ 
+                 # We should only get this when an unhandled close code happens,
+@@ -779,19 +817,11 @@
+ 
+                 retry = backoff.delay()
+                 _log.exception('Attempting a reconnect in %.2fs', retry)
+-                await asyncio.sleep(retry)
+-                if self.ws is None:
+-                    # The first connection failed, so there's nothing to resume.
+-                    continue
++                await closing.wait(retry)
+                 # Always try to RESUME the connection
+                 # If the connection is not RESUME-able then the gateway will invalidate the session.
+                 # This is apparently what the official Discord client does.
+-                ws_params.update(
+-                    sequence=self.ws.sequence,
+-                    gateway=self.ws.gateway,
+-                    resume=True,
+-                    session=self.ws.session_id,
+-                )
++                next_attempt(logged_in, True)
+ 
+     async def close(self) -> None:
+         """|coro|
+@@ -799,23 +829,25 @@
+         Closes the connection to Discord.
+         """
+         if self._closing_task:
+-            return await self._closing_task
++            return await asyncio.shield(self._closing_task)
+ 
+         async def _close():
+-            await self._connection.close()
+-
+-            if self.ws is not None and self.ws.open:
+-                await self.ws.close(code=1000)
++            try:
++                await self._connection.close()
++            finally:
++                if self.ws is not None and self.ws.open:
++                    await self.ws.close(code=1000)
+ 
+-            await self.http.close()
++                await self.http.close()
+ 
+-            if self._ready is not MISSING:
+-                self._ready.clear()
++                if self._ready is not MISSING:
++                    self._ready.clear()
+ 
+-            self.loop = MISSING
++                self.loop = MISSING
+ 
++        self._closing.start()
+         self._closing_task = asyncio.create_task(_close())
+-        await self._closing_task
++        await asyncio.shield(self._closing_task)
+ 
+     def clear(self) -> None:
+         """Clears the internal state of the bot.
+@@ -825,6 +857,9 @@
+         cache cleared.
+         """
+         self._closing_task = None
++        self._closing = _Closing()
++        self.loop = _loop
++        self.ws = None  # type: ignore
+         self._ready.clear()
+         self._connection.clear()
+         self.http.clear()
+--- a/discord/gateway.py
++++ b/discord/gateway.py
+@@ -162,7 +162,13 @@
+                 f = asyncio.run_coroutine_threadsafe(coro, loop=self.ws.loop)
+ 
+                 try:
+-                    f.result()
++                    while True:
++                        try:
++                            f.result(10)
++                            break
++                        except concurrent.futures.TimeoutError:
++                            if self.ws.loop.is_closed():
++                                break
+                 except Exception:
+                     _log.exception('An error occurred while stopping the gateway. Ignoring.')
+                 except BaseException as exc:
+@@ -182,6 +188,8 @@
+                         f.result(10)
+                         break
+                     except concurrent.futures.TimeoutError:
++                        if self.ws.loop.is_closed():
++                            return
+                         total += 10
+                         try:
+                             frame = sys._current_frames()[self._main_thread_id]
+@@ -253,8 +261,13 @@
+ 
+ 
+ class DiscordClientWebSocketResponse(aiohttp.ClientWebSocketResponse):
++    # The first code asked for. Whoever sends the close frame uses it
++    _requested_code: Optional[int] = None
++
+     async def close(self, *, code: int = 4000, message: bytes = b'') -> bool:
+-        return await super().close(code=code, message=message)
++        if self._requested_code is None:
++            self._requested_code = code
++        return await super().close(code=self._requested_code, message=message)
+ 
+ 
+ DWS = TypeVar('DWS', bound='DiscordWebSocket')
+@@ -345,6 +358,8 @@
+         self.sequence: Optional[int] = None
+         self._decompressor: utils._DecompressionContext = utils._ActiveDecompressionContext()
+         self._close_code: Optional[int] = None
++        # Whether READY or RESUMED was received
++        self._logged_in: bool = False
+         self._rate_limiter: GatewayRatelimiter = GatewayRatelimiter()
+ 
+     @property
+@@ -383,21 +398,18 @@
+ 
+         gateway = gateway or cls.DEFAULT_GATEWAY
+ 
+-        if not compress:
+-            url = gateway.with_query(v=INTERNAL_API_VERSION, encoding=encoding)
+-        else:
+-            url = gateway.with_query(
+-                v=INTERNAL_API_VERSION, encoding=encoding, compress=utils._ActiveDecompressionContext.COMPRESSION_TYPE
+-            )
++        query = {'v': INTERNAL_API_VERSION, 'encoding': encoding}
++        if compress:
++            query['compress'] = utils._ActiveDecompressionContext.COMPRESSION_TYPE
+ 
+         try:
+-            socket = await client.http.ws_connect(str(url))
++            socket = await client.http.ws_connect(str(gateway.with_query(query)))
+         except aiohttp.WSServerHandshakeError as e:
+             # If the server errors out while connecting while under a non-default URL
+             # due to resume_gateway_url, then fallback to the older default
+             # See #10511
+             if e.status >= 500 and gateway != cls.DEFAULT_GATEWAY:
+-                socket = await client.http.ws_connect(str(cls.DEFAULT_GATEWAY))
++                socket = await client.http.ws_connect(str(cls.DEFAULT_GATEWAY.with_query(query)))
+                 gateway = cls.DEFAULT_GATEWAY
+                 resume = False
+             else:
+@@ -428,14 +440,17 @@
+ 
+         _log.debug('Created websocket connected to %s', gateway)
+ 
+-        # poll event for OP Hello
+-        await ws.poll_event()
+-
+-        if not resume:
+-            await ws.identify()
+-            return ws
++        try:
++            # poll event for OP Hello
++            await ws.poll_event()
+ 
+-        await ws.resume()
++            if not resume:
++                await ws.identify()
++            else:
++                await ws.resume()
++        except BaseException:
++            await ws.close()
++            raise
+         return ws
+ 
+     def wait_for(
+@@ -559,7 +574,7 @@
+             if op == self.HEARTBEAT:
+                 if self._keep_alive:
+                     beat = self._keep_alive.beat()
+-                    await self.send_as_json(beat)
++                    await self.send_heartbeat(beat)
+                 return
+ 
+             if op == self.HELLO:
+@@ -589,11 +604,13 @@
+             self.sequence = msg['s']
+             self.session_id = data['session_id']
+             self.gateway = yarl.URL(data['resume_gateway_url'])
++            self._logged_in = True
+             _log.info('Shard ID %s has connected to Gateway (Session ID: %s).', self.shard_id, self.session_id)
+ 
+         elif event == 'RESUMED':
+             # pass back the shard ID to the resumed handler
+             data['__shard_id__'] = self.shard_id
++            self._logged_in = True
+             _log.info('Shard ID %s has successfully RESUMED session %s.', self.shard_id, self.session_id)
+ 
+         try:
+@@ -673,6 +690,12 @@
+                 raise ReconnectWebSocket(self.shard_id) from None
+ 
+             code = self._close_code or self.socket.close_code
++            if code == 4007:
++                # Discord won't resume from our sequence, so start a new session
++                self.sequence = None
++                self.session_id = None
++                self.gateway = self.DEFAULT_GATEWAY
++                raise ReconnectWebSocket(self.shard_id, resume=False) from None
+             if self._can_handle_close():
+                 _log.debug('Websocket closed with %s, attempting a reconnect.', code)
+                 raise ReconnectWebSocket(self.shard_id) from None
+--- a/discord/http.py
++++ b/discord/http.py
+@@ -552,6 +552,7 @@
+     def clear(self) -> None:
+         if self.__session and self.__session.closed:
+             self.__session = MISSING
++            self.connector = MISSING
+ 
+     async def ws_connect(self, url: str, *, compress: int = 0) -> aiohttp.ClientWebSocketResponse:
+         try:

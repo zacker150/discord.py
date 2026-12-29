@@ -9,7 +9,6 @@ import contextlib
 import json
 import logging
 
-import aiohttp
 import yarl
 from aiohttp import web
 
