@@ -1,9 +1,10 @@
 """Runs every config, one after another, and compares the result with the expected one.
 
 usage: python run_all.py <path to tlc.py> [config names...]
+
+A config that should pass also reports the actions that TLC never took.
 """
 
-import concurrent.futures
 import pathlib
 import re
 import subprocess
@@ -12,50 +13,61 @@ import sys
 HERE = pathlib.Path(__file__).parent
 EXPECTED = {
     'InteractionResponse': None,
-    'MissingInFlight': 'NoNeedlessRequest',
+    'ContextMenu': None,
+    'DuplicateEvent': None,
+    'LateUnknown': None,
+    'AsWrittenCoverage': None,
+    'AsWritten': 'any',
+    'MissingLostAck': 'KnownIsRecorded',
+    'MissingLostAckAnswer': 'UserGetsAnswer',
+    'MissingRetryReported': 'DeferCarriesOn',
     'MissingSendRoute': 'SendNotLost',
     'MissingTypingRoute': 'TypingNotRefused',
-    'MissingLostAck': 'KnownIsRecorded',
-    'MissingLostAckLiveness': 'UserGetsAnswer',
-    'MissingRetryReported': 'SuccessNotDenied',
+    'MissingInFlight': 'RightException',
     'MissingHandlerTwice': 'HandlersRunOnce',
     'MissingOnErrorSkipped': 'GlobalHandlerHears',
+    'MissingFailedFlag': 'FlagIsRight',
+    'MissingFailedFlagMenu': 'FlagIsRight',
     'MissingDeleteNoise': 'DeleteIsQuiet',
-    'AsWritten': 'any',
-    'AsWrittenCoverage': None,
+    'LimitShownTwice': 'NeverTwice',
+    'LimitLateUnknown': 'UserGetsAnswer',
+    'LimiterLeakDelete': 'DeleteEnds',
+    'LimiterLeakCall': 'EveryCallReturns',
+    'MutantTrust40060': 'SuccessIsReal',
+    'MutantDeferAlwaysOk': 'DeferIsTrue',
+    'MutantGuessType': 'RecordedTypeIsRight',
     'MutantNaiveClaim': 'DoneMeansAccepted',
     'MutantNaiveClaimFollowUp': 'FollowUpAfterAccept',
-    'MutantTrustEvery40060': 'SuccessIsReal',
-    'MutantWrongType': 'RecordedTypeIsRight',
-    'MutantLeakLock': 'EveryCallReturns',
-    'MutantLeakLockEnd': 'CommandEnds',
 }
 
 
 def run(tlc, name):
-    cmd = [sys.executable, tlc, '-noGenerateSpecTE', '-config', f'{name}.cfg', 'InteractionResponse.tla']
+    want = EXPECTED[name]
+    options = ['-coverage', '1'] if want is None else []
+    cmd = [sys.executable, tlc, '-noGenerateSpecTE', *options, '-config', f'{name}.cfg', 'InteractionResponse.tla']
     text = subprocess.run(cmd, cwd=HERE, capture_output=True, text=True).stdout
-    violated = re.search(r'Error: (?:Invariant|Temporal property|Action property) (\w+) (?:is|was) violated', text)
+    violated = re.search(r'Error: (?:Invariant|Temporal property) (\w+) (?:is|was) violated', text)
     found = violated.group(1) if violated else None
     clean = 'No error has been found' in text
-    want = EXPECTED[name]
     good = clean if want is None else bool(found) and want in ('any', found)
-    states = re.findall(r'([\d,]+) distinct states found', text)
-    took = re.findall(r'Finished in (.+?) at', text)
+    states = re.findall(r'(\d+) distinct states found', text)
+    took = re.findall(r'Finished in (.+?) at \(', text)
     result = 'no error' if clean else (found or 'TLC FAILED')
-    return good, name, result, states[-1] if states else '?', took[-1] if took else '?', text
+    line = f'{"as expected" if good else "UNEXPECTED "}  {name:25} {result:20} {states[-1] if states else "?":>9} states  {took[-1] if took else "?"}'
+    # the last coverage report counts everything: <Action ...>: new states:all states
+    counts = dict(re.findall(r'^<(\w+) line .*>: \d+:(\d+)$', text, re.M))
+    never = [action for action, count in counts.items() if count == '0']
+    if clean:
+        line += f'  never taken: {", ".join(never) or "-"}'
+    return good, line, text
 
 
 if __name__ == '__main__':
-    names = sys.argv[2:] or list(EXPECTED)
     ok = True
-    with concurrent.futures.ThreadPoolExecutor(1) as pool:
-        for good, name, result, states, took, text in pool.map(lambda n: run(sys.argv[1], n), names):
-            ok &= good
-            print(
-                f'{"as expected" if good else "UNEXPECTED "}  {name:26} {result:22} {states:>10} states {took:>9}',
-                flush=True,
-            )
-            if not good:
-                print(text[-3000:])
+    for name in sys.argv[2:] or EXPECTED:
+        good, line, text = run(sys.argv[1], name)
+        ok &= good
+        print(line, flush=True)
+        if not good:
+            print(text[-3000:])
     sys.exit(not ok)

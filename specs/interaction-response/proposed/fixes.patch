@@ -1,0 +1,511 @@
+diff --git a/discord/app_commands/tree.py b/discord/app_commands/tree.py
+index 9350af4..4313484 100644
+--- a/discord/app_commands/tree.py
++++ b/discord/app_commands/tree.py
+@@ -1129,17 +1129,13 @@ class CommandTree(Generic[ClientT]):
+         try:
+             if isinstance(command, Command):
+                 await command._invoke_error_handlers(interaction, error)
++            elif isinstance(command, ContextMenu) and command.on_error is not None:
++                await command.on_error(interaction, error)
+         finally:
+             await self.on_error(interaction, error)
+ 
+     def _from_interaction(self, interaction: Interaction[ClientT]) -> None:
+-        async def wrapper():
+-            try:
+-                await self._call(interaction)
+-            except AppCommandError as e:
+-                await self._dispatch_error(interaction, e)
+-
+-        self.client.loop.create_task(wrapper(), name='CommandTree-invoker')
++        self.client.loop.create_task(self._call(interaction), name='CommandTree-invoker')
+ 
+     def _get_context_menu(self, data: ApplicationCommandInteractionData) -> Optional[ContextMenu]:
+         name = data['name']
+@@ -1235,14 +1231,8 @@ class CommandTree(Generic[ClientT]):
+             raise AppCommandError('This should not happen if Discord sent well-formed data.')
+ 
+         # I assume I don't have to type check here.
+-        try:
+-            await ctx_menu._invoke(interaction, value)
+-        except AppCommandError as e:
+-            if ctx_menu.on_error is not None:
+-                await ctx_menu.on_error(interaction, e)
+-            await self.on_error(interaction, e)
+-        else:
+-            self.client.dispatch('app_command_completion', interaction, ctx_menu)
++        await ctx_menu._invoke(interaction, value)
++        self.client.dispatch('app_command_completion', interaction, ctx_menu)
+ 
+     async def interaction_check(self, interaction: Interaction[ClientT], /) -> bool:
+         """|coro|
+@@ -1256,6 +1246,13 @@ class CommandTree(Generic[ClientT]):
+         return True
+ 
+     async def _call(self, interaction: Interaction[ClientT]) -> None:
++        # The only place that runs error handlers, so that one error runs them once.
++        try:
++            await self._invoke(interaction)
++        except AppCommandError as e:
++            await self._dispatch_error(interaction, e)
++
++    async def _invoke(self, interaction: Interaction[ClientT]) -> None:
+         if not await self.interaction_check(interaction):
+             interaction.command_failed = True
+             return
+@@ -1298,12 +1295,6 @@ class CommandTree(Generic[ClientT]):
+ 
+             return
+ 
+-        try:
+-            await command._invoke_with_namespace(interaction, namespace)
+-        except AppCommandError as e:
+-            interaction.command_failed = True
+-            await command._invoke_error_handlers(interaction, e)
+-            await self.on_error(interaction, e)
+-        else:
+-            if not interaction.command_failed:
+-                self.client.dispatch('app_command_completion', interaction, command)
++        await command._invoke_with_namespace(interaction, namespace)
++        if not interaction.command_failed:
++            self.client.dispatch('app_command_completion', interaction, command)
+diff --git a/discord/ext/commands/context.py b/discord/ext/commands/context.py
+index 54b3dd9..3dc450d 100644
+--- a/discord/ext/commands/context.py
++++ b/discord/ext/commands/context.py
+@@ -90,7 +90,10 @@ class DeferTyping(Generic[BotT]):
+ 
+     async def do_defer(self) -> None:
+         if self.ctx.interaction and not self.ctx.interaction.response.is_done():
+-            await self.ctx.interaction.response.defer(ephemeral=self.ephemeral)
++            try:
++                await self.ctx.interaction.response.defer(ephemeral=self.ephemeral)
++            except discord.InteractionResponded:
++                pass
+ 
+     def __await__(self) -> Generator[Any, None, None]:
+         return self.do_defer().__await__()
+@@ -845,7 +848,15 @@ class Context(discord.abc.Messageable, Generic[BotT]):
+         """
+ 
+         if self.interaction:
+-            await self.interaction.response.defer(ephemeral=ephemeral)
++            if self.interaction.response.is_done():
++                raise discord.InteractionResponded(self.interaction)
++            try:
++                await self.interaction.response.defer(ephemeral=ephemeral)
++            except discord.InteractionResponded:
++                # Something was accepted meanwhile, maybe this very request if its reply got lost.
++                # Followups work either way, but they may not be private.
++                if ephemeral:
++                    raise
+ 
+     @overload
+     async def send(
+@@ -1135,10 +1146,18 @@ class Context(discord.abc.Messageable, Generic[BotT]):
+             'poll': MISSING if poll is None else poll,
+         }
+ 
+-        if self.interaction.response.is_done():
++        response = None
++        if not self.interaction.response.is_done():
++            try:
++                response = await self.interaction.response.send_message(**kwargs)
++            except discord.InteractionResponded:
++                # The refused request may have read the files already
++                for f in files or ([file] if file is not None else []):
++                    f.reset()
++
++        if response is None:
+             msg = await self.interaction.followup.send(**kwargs, wait=True)
+         else:
+-            response = await self.interaction.response.send_message(**kwargs)
+             if not isinstance(response.resource, discord.InteractionMessage):
+                 msg = await self.interaction.original_response()
+             else:
+diff --git a/discord/ext/commands/core.py b/discord/ext/commands/core.py
+index bbccb64..91813d0 100644
+--- a/discord/ext/commands/core.py
++++ b/discord/ext/commands/core.py
+@@ -665,17 +665,17 @@ class Command(_BaseCommand, Generic[CogT, P, T]):
+         ctx.command_failed = True
+         cog = self.cog
+         try:
+-            coro = self.on_error
+-        except AttributeError:
+-            pass
+-        else:
+-            injected = wrap_callback(coro)  # type: ignore
+-            if cog is not None:
+-                await injected(cog, ctx, error)
++            try:
++                coro = self.on_error
++            except AttributeError:
++                pass
+             else:
+-                await injected(ctx, error)  # type: ignore
++                injected = wrap_callback(coro)  # type: ignore
++                if cog is not None:
++                    await injected(cog, ctx, error)
++                else:
++                    await injected(ctx, error)  # type: ignore
+ 
+-        try:
+             if cog is not None:
+                 local = Cog._get_overridden_method(cog.cog_command_error)
+                 if local is not None:
+diff --git a/discord/ext/commands/hybrid.py b/discord/ext/commands/hybrid.py
+index 6655efb..bcfdebe 100644
+--- a/discord/ext/commands/hybrid.py
++++ b/discord/ext/commands/hybrid.py
+@@ -528,6 +528,7 @@ class HybridAppCommand(discord.app_commands.Command[CogT, P, T]):
+         except CommandError as e:
+             await command.dispatch_error(ctx, e)
+         finally:
++            interaction.command_failed = ctx.command_failed
+             if command._max_concurrency is not None:
+                 await command._max_concurrency.release(ctx.message)
+ 
+diff --git a/discord/interactions.py b/discord/interactions.py
+index ebcec1a..5087465 100644
+--- a/discord/interactions.py
++++ b/discord/interactions.py
+@@ -31,6 +31,8 @@ from typing import Any, Dict, Optional, Generic, TYPE_CHECKING, Sequence, Tuple,
+ import asyncio
+ import datetime
+ 
++import aiohttp
++
+ from . import utils
+ from .enums import try_enum, Locale, InteractionType, InteractionResponseType
+ from .errors import InteractionResponded, HTTPException, ClientException, DiscordException
+@@ -801,25 +803,53 @@ class InteractionResponse(Generic[ClientT]):
+ 
+     __slots__: Tuple[str, ...] = (
+         '_response_type',
++        '_acknowledged',
+         '_parent',
+     )
+ 
+     def __init__(self, parent: Interaction[ClientT]):
+         self._parent: Interaction[ClientT] = parent
+         self._response_type: Optional[InteractionResponseType] = None
++        # Discord said that a response was accepted, without saying which one.
++        self._acknowledged: bool = False
+ 
+     def is_done(self) -> bool:
+         """:class:`bool`: Indicates whether an interaction response has been done before.
+ 
+         An interaction can only be responded to once.
+         """
+-        return self._response_type is not None
++        return self._acknowledged or self._response_type is not None
+ 
+     @property
+     def type(self) -> Optional[InteractionResponseType]:
+-        """:class:`InteractionResponseType`: The type of response that was sent, ``None`` if response is not done."""
++        """:class:`InteractionResponseType`: The type of response that was sent, ``None`` if response is not done.
++
++        This is also ``None`` if Discord reports that the interaction was already responded to,
++        but it is not known with which response.
++        """
+         return self._response_type
+ 
++    async def _respond(self, type: InteractionResponseType, params: MultipartParameters) -> InteractionCallbackPayload:
++        parent = self._parent
++        http = parent._state.http
++        try:
++            data = await async_context.get().create_interaction_response(
++                parent.id,
++                parent.token,
++                session=parent._session,
++                proxy=http.proxy,
++                proxy_auth=http.proxy_auth,
++                params=params,
++            )
++        except HTTPException as e:
++            if e.code == 40060:  # Interaction has already been acknowledged
++                self._acknowledged = True
++            if self.is_done():
++                raise InteractionResponded(parent) from e
++            raise
++        self._response_type = type
++        return data
++
+     async def defer(
+         self,
+         *,
+@@ -866,7 +896,7 @@ class InteractionResponse(Generic[ClientT]):
+         Optional[:class:`InteractionCallbackResponse`]
+             The interaction callback resource, or ``None``.
+         """
+-        if self._response_type:
++        if self.is_done():
+             raise InteractionResponded(self._parent)
+ 
+         defer_type: int = 0
+@@ -886,18 +916,8 @@ class InteractionResponse(Generic[ClientT]):
+                 data = {'flags': 64}
+ 
+         if defer_type:
+-            adapter = async_context.get()
+             params = interaction_response_params(type=defer_type, data=data)
+-            http = parent._state.http
+-            response = await adapter.create_interaction_response(
+-                parent.id,
+-                parent.token,
+-                session=parent._session,
+-                proxy=http.proxy,
+-                proxy_auth=http.proxy_auth,
+-                params=params,
+-            )
+-            self._response_type = InteractionResponseType(defer_type)
++            response = await self._respond(InteractionResponseType(defer_type), params)
+             return InteractionCallbackResponse(
+                 data=response,
+                 parent=self._parent,
+@@ -919,23 +939,13 @@ class InteractionResponse(Generic[ClientT]):
+         InteractionResponded
+             This interaction has already been responded to before.
+         """
+-        if self._response_type:
++        if self.is_done():
+             raise InteractionResponded(self._parent)
+ 
+         parent = self._parent
+         if parent.type is InteractionType.ping:
+-            adapter = async_context.get()
+             params = interaction_response_params(InteractionResponseType.pong.value)
+-            http = parent._state.http
+-            await adapter.create_interaction_response(
+-                parent.id,
+-                parent.token,
+-                session=parent._session,
+-                proxy=http.proxy,
+-                proxy_auth=http.proxy_auth,
+-                params=params,
+-            )
+-            self._response_type = InteractionResponseType.pong
++            await self._respond(InteractionResponseType.pong, params)
+ 
+     @overload
+     async def send_message(
+@@ -1053,7 +1063,7 @@ class InteractionResponse(Generic[ClientT]):
+         :class:`InteractionCallbackResponse`
+             The interaction callback data.
+         """
+-        if self._response_type:
++        if self.is_done():
+             raise InteractionResponded(self._parent)
+ 
+         if ephemeral or suppress_embeds or silent:
+@@ -1065,7 +1075,6 @@ class InteractionResponse(Generic[ClientT]):
+             flags = MISSING
+ 
+         parent = self._parent
+-        adapter = async_context.get()
+         params = interaction_message_response_params(
+             type=InteractionResponseType.channel_message.value,
+             content=content,
+@@ -1081,16 +1090,7 @@ class InteractionResponse(Generic[ClientT]):
+             poll=poll,
+         )
+ 
+-        http = parent._state.http
+-        data = await adapter.create_interaction_response(
+-            parent.id,
+-            parent.token,
+-            session=parent._session,
+-            proxy=http.proxy,
+-            proxy_auth=http.proxy_auth,
+-            params=params,
+-        )
+-        self._response_type = InteractionResponseType.channel_message
++        data = await self._respond(InteractionResponseType.channel_message, params)
+         response = InteractionCallbackResponse(
+             data=data,
+             parent=self._parent,
+@@ -1110,7 +1110,7 @@ class InteractionResponse(Generic[ClientT]):
+                 await asyncio.sleep(delay)
+                 try:
+                     await self._parent.delete_original_response()
+-                except HTTPException:
++                except (HTTPException, aiohttp.ClientError, OSError, asyncio.TimeoutError):
+                     pass
+ 
+             asyncio.create_task(inner_call())
+@@ -1194,7 +1194,7 @@ class InteractionResponse(Generic[ClientT]):
+         Optional[:class:`InteractionCallbackResponse`]
+             The interaction callback data, or ``None`` if editing the message was not possible.
+         """
+-        if self._response_type:
++        if self.is_done():
+             raise InteractionResponded(self._parent)
+ 
+         parent = self._parent
+@@ -1217,7 +1217,6 @@ class InteractionResponse(Generic[ClientT]):
+         else:
+             flags = MISSING
+ 
+-        adapter = async_context.get()
+         params = interaction_message_response_params(
+             type=InteractionResponseType.message_update.value,
+             content=content,
+@@ -1230,16 +1229,7 @@ class InteractionResponse(Generic[ClientT]):
+             flags=flags,
+         )
+ 
+-        http = parent._state.http
+-        data = await adapter.create_interaction_response(
+-            parent.id,
+-            parent.token,
+-            session=parent._session,
+-            proxy=http.proxy,
+-            proxy_auth=http.proxy_auth,
+-            params=params,
+-        )
+-        self._response_type = InteractionResponseType.message_update
++        data = await self._respond(InteractionResponseType.message_update, params)
+         response = InteractionCallbackResponse(
+             data=data,
+             parent=self._parent,
+@@ -1256,7 +1246,7 @@ class InteractionResponse(Generic[ClientT]):
+                 await asyncio.sleep(delay)
+                 try:
+                     await self._parent.delete_original_response()
+-                except HTTPException:
++                except (HTTPException, aiohttp.ClientError, OSError, asyncio.TimeoutError):
+                     pass
+ 
+             asyncio.create_task(inner_call())
+@@ -1288,26 +1278,15 @@ class InteractionResponse(Generic[ClientT]):
+         :class:`InteractionCallbackResponse`
+             The interaction callback data.
+         """
+-        if self._response_type:
++        if self.is_done():
+             raise InteractionResponded(self._parent)
+ 
+         parent = self._parent
+ 
+-        adapter = async_context.get()
+-        http = parent._state.http
+-
+         params = interaction_response_params(InteractionResponseType.modal.value, modal.to_dict())
+-        response = await adapter.create_interaction_response(
+-            parent.id,
+-            parent.token,
+-            session=parent._session,
+-            proxy=http.proxy,
+-            proxy_auth=http.proxy_auth,
+-            params=params,
+-        )
++        response = await self._respond(InteractionResponseType.modal, params)
+         if not modal.is_finished():
+             self._parent._state.store_view(modal)
+-        self._response_type = InteractionResponseType.modal
+ 
+         return InteractionCallbackResponse(
+             data=response,
+@@ -1335,7 +1314,7 @@ class InteractionResponse(Generic[ClientT]):
+         InteractionResponded
+             This interaction has already been responded to before.
+         """
+-        if self._response_type:
++        if self.is_done():
+             raise InteractionResponded(self._parent)
+ 
+         translator = self._parent._state._translator
+@@ -1353,19 +1332,8 @@ class InteractionResponse(Generic[ClientT]):
+         if parent.type is not InteractionType.autocomplete:
+             raise ValueError('cannot respond to this interaction with autocomplete.')
+ 
+-        adapter = async_context.get()
+-        http = parent._state.http
+         params = interaction_response_params(type=InteractionResponseType.autocomplete_result.value, data=payload)
+-        await adapter.create_interaction_response(
+-            parent.id,
+-            parent.token,
+-            session=parent._session,
+-            proxy=http.proxy,
+-            proxy_auth=http.proxy_auth,
+-            params=params,
+-        )
+-
+-        self._response_type = InteractionResponseType.autocomplete_result
++        await self._respond(InteractionResponseType.autocomplete_result, params)
+ 
+     async def launch_activity(self) -> InteractionCallbackResponse[ClientT]:
+         """|coro|
+@@ -1387,24 +1355,13 @@ class InteractionResponse(Generic[ClientT]):
+         :class:`InteractionCallbackResponse`
+             The interaction callback data.
+         """
+-        if self._response_type:
++        if self.is_done():
+             raise InteractionResponded(self._parent)
+ 
+         parent = self._parent
+ 
+-        adapter = async_context.get()
+-        http = parent._state.http
+-
+         params = interaction_response_params(InteractionResponseType.launch_activity.value)
+-        response = await adapter.create_interaction_response(
+-            parent.id,
+-            parent.token,
+-            session=parent._session,
+-            proxy=http.proxy,
+-            proxy_auth=http.proxy_auth,
+-            params=params,
+-        )
+-        self._response_type = InteractionResponseType.launch_activity
++        response = await self._respond(InteractionResponseType.launch_activity, params)
+ 
+         return InteractionCallbackResponse(
+             data=response,
+@@ -1646,7 +1603,7 @@ class InteractionMessage(Message):
+                 await asyncio.sleep(delay)
+                 try:
+                     await self._state._interaction.delete_original_response()
+-                except HTTPException:
++                except (HTTPException, aiohttp.ClientError, OSError, asyncio.TimeoutError):
+                     pass
+ 
+             asyncio.create_task(inner_call())
+diff --git a/discord/message.py b/discord/message.py
+index 31940b8..22f18b7 100644
+--- a/discord/message.py
++++ b/discord/message.py
+@@ -45,6 +45,8 @@ from typing import (
+     overload,
+ )
+ 
++import aiohttp
++
+ from . import utils
+ from .asset import Asset
+ from .reaction import Reaction
+@@ -1300,7 +1302,7 @@ class PartialMessage(Hashable):
+                 await asyncio.sleep(delay)
+                 try:
+                     await self._state.http.delete_message(self.channel.id, self.id)
+-                except HTTPException:
++                except (HTTPException, aiohttp.ClientError, OSError, asyncio.TimeoutError):
+                     pass
+ 
+             asyncio.create_task(delete(delay))
+diff --git a/discord/webhook/async_.py b/discord/webhook/async_.py
+index c30d286..19c07fe 100644
+--- a/discord/webhook/async_.py
++++ b/discord/webhook/async_.py
+@@ -973,7 +973,7 @@ class WebhookMessage(Message):
+                 await asyncio.sleep(delay)
+                 try:
+                     await self._state._webhook.delete_message(self.id, thread=self._state._thread)
+-                except HTTPException:
++                except (HTTPException, aiohttp.ClientError, OSError, asyncio.TimeoutError):
+                     pass
+ 
+             asyncio.create_task(inner_call())
