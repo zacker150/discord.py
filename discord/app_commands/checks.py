@@ -116,7 +116,7 @@ class Cooldown:
         # the calculated tokens should be non-negative
         tokens = max(self._tokens, 0)
 
-        if current > self._window + self.per:
+        if current >= self._window + self.per:
             tokens = self.rate
         return tokens
 
@@ -159,7 +159,7 @@ class Cooldown:
             The retry-after time in seconds if rate limited.
         """
         current = current or time.time()
-        self._last = current
+        self._last = max(self._last, current)
 
         self._tokens = self.get_tokens(current)
 
@@ -380,18 +380,32 @@ def _create_cooldown_decorator(
         key: CooldownFunction[Hashable] = key,
         factory: CooldownFunction[Optional[Cooldown]] = factory,
     ) -> Optional[Cooldown]:
+        cooldowns: Optional[Dict[Any, Any]] = getattr(interaction.command, '_cooldowns', None)
+        if cooldowns is not None:
+            # The command belongs to a cog
+            mapping = cooldowns.setdefault(predicate, {})
+
         current = interaction.created_at.timestamp()
-        dead_keys = [k for k, v in mapping.items() if current > v._last + v.per]
+        dead_keys = [k for k, v in mapping.items() if current >= v._last + v.per]
         for k in dead_keys:
             del mapping[k]
 
+        def get_live_bucket() -> Optional[Cooldown]:
+            # An entry can expire or appear while the key or the factory is awaited
+            bucket = mapping.get(k)
+            if bucket is None or current >= bucket._last + bucket.per:
+                return None
+            return bucket
+
         k = await maybe_coroutine(key, interaction)
-        if k not in mapping:
-            bucket: Optional[Cooldown] = await maybe_coroutine(factory, interaction)
-            if bucket is not None:
-                mapping[k] = bucket
-        else:
-            bucket = mapping[k]
+        bucket = get_live_bucket()
+        if bucket is None:
+            created: Optional[Cooldown] = await maybe_coroutine(factory, interaction)
+            if created is None:
+                return None
+            bucket = get_live_bucket()
+            if bucket is None:
+                bucket = mapping[k] = created
 
         return bucket
 

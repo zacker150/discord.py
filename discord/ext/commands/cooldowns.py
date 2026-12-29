@@ -28,6 +28,7 @@ from __future__ import annotations
 from typing import Any, Callable, Deque, Dict, Optional, Union, Generic, TypeVar, TYPE_CHECKING
 from discord.enums import Enum
 from discord.abc import PrivateChannel
+import copy
 import time
 import asyncio
 from collections import deque
@@ -96,9 +97,11 @@ class CooldownMapping(Generic[T_contra]):
         self._cooldown: Optional[Cooldown] = original
         self._type: Callable[[T_contra], Any] = type
 
-    def copy(self) -> CooldownMapping[T_contra]:
-        ret = CooldownMapping(self._cooldown, self._type)
-        ret._cache = self._cache.copy()
+    def copy(self) -> Self:
+        # The copy keeps the state, but shares no Cooldown with the original
+        ret = copy.copy(self)
+        ret._cooldown = copy.copy(self._cooldown)
+        ret._cache = {k: copy.copy(v) for k, v in self._cache.items()}
         return ret
 
     @property
@@ -121,7 +124,7 @@ class CooldownMapping(Generic[T_contra]):
         # in a cooldown window. e.g. if we have a  command that has a
         # cooldown of 60s and it has not been used in 60s then that key should be deleted
         current = current or time.time()
-        dead_keys = [k for k, v in self._cache.items() if current > v._last + v.per]
+        dead_keys = [k for k, v in self._cache.items() if current >= v._last + v.per]
         for k in dead_keys:
             del self._cache[k]
 
@@ -159,11 +162,6 @@ class DynamicCooldownMapping(CooldownMapping[T_contra]):
         super().__init__(None, type)
         self._factory: Callable[[T_contra], Optional[Cooldown]] = factory
 
-    def copy(self) -> DynamicCooldownMapping[T_contra]:
-        ret = DynamicCooldownMapping(self._factory, self._type)
-        ret._cache = self._cache.copy()
-        return ret
-
     @property
     def valid(self) -> bool:
         return True
@@ -198,38 +196,38 @@ class _Semaphore:
     def locked(self) -> bool:
         return self.value == 0
 
-    def is_active(self) -> bool:
-        return len(self._waiters) > 0
-
-    def wake_up(self) -> None:
-        while self._waiters:
-            future = self._waiters.popleft()
-            if not future.done():
-                future.set_result(None)
-                return
-
     async def acquire(self, *, wait: bool = False) -> bool:
         if not wait and self.value <= 0:
             # signal that we're not acquiring
             return False
 
-        while self.value <= 0:
-            future = self.loop.create_future()
-            self._waiters.append(future)
-            try:
-                await future
-            except:
-                future.cancel()
-                if self.value > 0 and not future.cancelled():
-                    self.wake_up()
-                raise
+        if self.value > 0:
+            self.value -= 1
+            return True
 
-        self.value -= 1
+        future = self.loop.create_future()
+        self._waiters.append(future)
+        try:
+            await future
+        except:
+            # Cancelling a task has already cancelled the future, unless release was faster
+            future.cancel()
+            if not future.cancelled():
+                # release gave us the slot, so pass it on
+                self.release()
+            elif future in self._waiters:
+                self._waiters.remove(future)
+            raise
         return True
 
     def release(self) -> None:
+        while self._waiters:
+            future = self._waiters.popleft()
+            if not future.done():
+                # The slot now belongs to this waiter, so the value stays the same
+                future.set_result(None)
+                return
         self.value += 1
-        self.wake_up()
 
 
 class MaxConcurrency:
@@ -248,7 +246,9 @@ class MaxConcurrency:
             raise TypeError(f"max_concurrency 'per' must be of type BucketType not {type(per)!r}")
 
     def copy(self) -> Self:
-        return self.__class__(self.number, per=self.per, wait=self.wait)
+        ret = copy.copy(self)
+        ret._mapping = {}
+        return ret
 
     def __repr__(self) -> str:
         return f'<MaxConcurrency per={self.per!r} number={self.number} wait={self.wait}>'
@@ -264,14 +264,22 @@ class MaxConcurrency:
         except KeyError:
             self._mapping[key] = sem = _Semaphore(self.number)
 
-        acquired = await sem.acquire(wait=self.wait)
+        try:
+            acquired = await sem.acquire(wait=self.wait)
+        except:
+            self._forget_unused(key, sem)
+            raise
         if not acquired:
             raise MaxConcurrencyReached(self.number, self.per)
+
+        # The key can change until release, for example if the member gets another top role
+        if isinstance(message, Context):
+            message._concurrency_keys += ((self, key),)
 
     async def release(self, message: Union[Message, Context[Any]]) -> None:
         # Technically there's no reason for this function to be async
         # But it might be more useful in the future
-        key = self.get_key(message)
+        key = self._take_key(message)
 
         try:
             sem = self._mapping[key]
@@ -281,5 +289,18 @@ class MaxConcurrency:
         else:
             sem.release()
 
-        if sem.value >= self.number and not sem.is_active():
+        self._forget_unused(key, sem)
+
+    def _take_key(self, message: Union[Message, Context[Any]]) -> Any:
+        if isinstance(message, Context):
+            keys = message._concurrency_keys
+            for index in reversed(range(len(keys))):
+                limiter, key = keys[index]
+                if limiter is self:
+                    message._concurrency_keys = keys[:index] + keys[index + 1 :]
+                    return key
+        return self.get_key(message)
+
+    def _forget_unused(self, key: Any, sem: _Semaphore) -> None:
+        if sem.value >= self.number and self._mapping.get(key) is sem:
             del self._mapping[key]

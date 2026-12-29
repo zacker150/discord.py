@@ -25,7 +25,21 @@ DEALINGS IN THE SOFTWARE.
 from __future__ import annotations
 
 import re
-from typing import TYPE_CHECKING, Any, Dict, Generator, Generic, List, Optional, TypeVar, Union, Sequence, Type, overload
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Dict,
+    Generator,
+    Generic,
+    List,
+    Optional,
+    TypeVar,
+    Union,
+    Sequence,
+    Tuple,
+    Type,
+    overload,
+)
 
 import discord.abc
 import discord.utils
@@ -54,6 +68,7 @@ if TYPE_CHECKING:
     from discord.poll import Poll
 
     from .cog import Cog
+    from .cooldowns import MaxConcurrency
     from .core import Command
     from .parameters import Parameter
 
@@ -214,6 +229,9 @@ class Context(discord.abc.Messageable, Generic[BotT]):
         self.current_argument: Optional[str] = current_argument
         self.interaction: Optional[Interaction[BotT]] = interaction
         self._state: ConnectionState = self.message._state
+        # The keys that MaxConcurrency.acquire took and that release has to give back.
+        # A tuple, so that a copy of the context has its own.
+        self._concurrency_keys: Tuple[Tuple[MaxConcurrency, Any], ...] = ()
 
     @classmethod
     async def from_interaction(cls, interaction: Interaction[BotT], /) -> Self:
