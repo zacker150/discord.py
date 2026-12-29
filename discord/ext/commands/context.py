@@ -89,8 +89,15 @@ class DeferTyping(Generic[BotT]):
         self.ephemeral: bool = ephemeral
 
     async def do_defer(self) -> None:
-        if self.ctx.interaction and not self.ctx.interaction.response.is_done():
-            await self.ctx.interaction.response.defer(ephemeral=self.ephemeral)
+        if self.ctx.interaction is None:
+            return
+        response = self.ctx.interaction.response
+        if response.type is None:
+            try:
+                await response.defer(ephemeral=self.ephemeral)
+            except discord.InteractionResponded:
+                if self.ephemeral or not response._allows_public_followup():
+                    raise
 
     def __await__(self) -> Generator[Any, None, None]:
         return self.do_defer().__await__()
@@ -845,7 +852,16 @@ class Context(discord.abc.Messageable, Generic[BotT]):
         """
 
         if self.interaction:
-            await self.interaction.response.defer(ephemeral=ephemeral)
+            response = self.interaction.response
+            if response.is_done():
+                raise discord.InteractionResponded(self.interaction)
+            try:
+                await response.defer(ephemeral=ephemeral)
+            except discord.InteractionResponded:
+                # Learned during the call, maybe about this very request. Followups work, which is all that
+                # a public defer is for.
+                if ephemeral or not response._allows_public_followup():
+                    raise
 
     @overload
     async def send(
@@ -1135,10 +1151,21 @@ class Context(discord.abc.Messageable, Generic[BotT]):
             'poll': MISSING if poll is None else poll,
         }
 
-        if self.interaction.response.is_done():
+        response = None
+        if self.interaction.response.type is None:
+            try:
+                response = await self.interaction.response.send_message(**kwargs)
+            except discord.InteractionResponded:
+                # A followup may be public even if it asks to be ephemeral
+                if ephemeral or not self.interaction.response._allows_public_followup():
+                    raise
+                # The refused request may have read the files already
+                for f in files or ([file] if file is not None else []):
+                    f.reset()
+
+        if response is None:
             msg = await self.interaction.followup.send(**kwargs, wait=True)
         else:
-            response = await self.interaction.response.send_message(**kwargs)
             if not isinstance(response.resource, discord.InteractionMessage):
                 msg = await self.interaction.original_response()
             else:

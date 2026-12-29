@@ -128,6 +128,9 @@ class HTTPException(DiscordException):
         The Discord specific error code for the failure.
     """
 
+    # An earlier attempt of the same request ended without a clear answer, so Discord may have done it already.
+    _unclear: bool = False
+
     def __init__(self, response: _ResponseType, message: Optional[Union[str, Dict[str, Any]]]):
         self.response: _ResponseType = response
         self.status: int = response.status  # type: ignore # This attribute is filled by the library even if using requests

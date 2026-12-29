@@ -528,6 +528,7 @@ class HybridAppCommand(discord.app_commands.Command[CogT, P, T]):
         except CommandError as e:
             await command.dispatch_error(ctx, e)
         finally:
+            interaction.command_failed = ctx.command_failed
             if command._max_concurrency is not None:
                 await command._max_concurrency.release(ctx.message)
 

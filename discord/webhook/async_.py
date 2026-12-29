@@ -167,6 +167,8 @@ class AsyncWebhookAdapter:
         url = route.url
         webhook_id = route.webhook_id
 
+        unclear = False  # whether Discord may have accepted an earlier attempt
+
         async with AsyncDeferredLock(lock) as lock:
             for attempt in range(5):
                 for file in files:
@@ -215,6 +217,7 @@ class AsyncWebhookAdapter:
                             continue
 
                         if response.status >= 500:
+                            unclear = True
                             await asyncio.sleep(1 + attempt * 2)
                             continue
 
@@ -225,8 +228,12 @@ class AsyncWebhookAdapter:
                         else:
                             raise HTTPException(response, data)
 
+                except HTTPException as e:
+                    e._unclear = unclear
+                    raise
                 except OSError as e:
                     if attempt < 4 and e.errno in (54, 10054):
+                        unclear = True
                         await asyncio.sleep(1 + attempt * 2)
                         continue
                     raise
@@ -234,7 +241,9 @@ class AsyncWebhookAdapter:
             if response:
                 if response.status >= 500:
                     raise DiscordServerError(response, data)
-                raise HTTPException(response, data)
+                error = HTTPException(response, data)
+                error._unclear = unclear
+                raise error
 
             raise RuntimeError('Unreachable code in HTTP handling.')
 
@@ -973,7 +982,7 @@ class WebhookMessage(Message):
                 await asyncio.sleep(delay)
                 try:
                     await self._state._webhook.delete_message(self.id, thread=self._state._thread)
-                except HTTPException:
+                except Exception:
                     pass
 
             asyncio.create_task(inner_call())
