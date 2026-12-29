@@ -9,7 +9,7 @@ The code is in two files that are almost copies of each other:
   so does every interaction response.
 - **sync**: `DeferredLock` and `WebhookAdapter.request` in `discord/webhook/sync.py`. `SyncWebhook` uses it.
 
-Result: 12 bugs. Each one is reproduced against the real code. Three can hang a program forever. The proposed design
+Result: 11 bugs. Each one is reproduced against the real code. Three can hang a program forever. The proposed design
 passes every check.
 
 ## How the code works
@@ -17,20 +17,28 @@ passes every check.
 1. A request looks up a lock for its webhook, by id and token. The lookup table is a weak dictionary: an entry vanishes
    once nobody uses the lock.
 2. It takes the lock, so requests to one webhook go out one at a time.
-3. It tries up to 5 times. It tries again after a 5xx status, a 429 ("too many requests") or a connection reset, and
+3. It tries up to 5 times. It tries again after a 5xx status, a 429 ("too many requests") and some connection resets, and
    sleeps before each new try. It keeps the lock while it sleeps.
 4. A reply can say "0 requests left, resets in N seconds". The request then sleeps N seconds before it releases the lock.
    This is the *deferred delay*.
 
+Async code has one lookup table for the whole process. Sync code has one per thread, so threads never share a lock. A sync
+lock can therefore only ever be taken already if its own thread took it.
+
 ## What is modeled
 
-- Up to 3 calls to one webhook, on 1 or 2 *hosts*. A host is an event loop (async) or an OS thread (sync).
-- The weak dictionary: which locks are still alive, who can find them, and two threads creating a lock at the same time.
-- Every kind of reply, with and without "0 requests left", and every kind of network failure.
+- Async: up to 3 calls to one webhook, on 1 or 2 event loops. Each loop runs in its own thread.
+- Sync: one thread, because threads share nothing. A call can start another call from inside itself, again and again. This
+  is what a logging handler, a `requests` response hook or a signal handler does when it sends to the same webhook.
+- The weak dictionary: which locks are still alive, and who can find them.
+- Every kind of reply. The headers and the body arrive in separate steps (async). Any status, 429 included, can say
+  "0 requests left".
+- Connection resets: which error number the platform reports, how far the request got (not sent, sent, or handled by the
+  server), and whether the request is safe to repeat.
 - Cancellation or a timeout at every `await` that can suspend (async). `KeyboardInterrupt` in the main thread, while it
   waits for the lock, for the reply or in a sleep (sync).
-- A logging handler that sends warnings to the same webhook (sync).
-- `asyncio.Lock` as it works in CPython: first in, first out, tied to one loop, and unable to wake another thread's loop.
+- `asyncio.Lock` as it works in CPython: first in, first out, tied to one loop, unable to wake another thread's loop, and
+  taken without suspending when it is free.
 
 Time is not a number. A wait for a rate limit ends when the step `WindowResets` happens.
 
@@ -42,20 +50,24 @@ The constant `Fixed` holds the names of the bugs to treat as fixed. `{}` is the 
 |---|---|---|
 | `EveryCallFinishes` | Every request that starts also ends. Nobody waits forever. | liveness |
 | `LockHasOwner` | If a lock is taken and can still be found, somebody will release it. | safety |
-| `OneSenderAtATime` | Two requests to one webhook never run at the same time, unless they are on different event loops. | safety |
-| `NoEarlySend` | No request goes out while the sender's side knows that the limit has not reset. | safety |
+| `OneSenderPerLoop` | Two tasks on one event loop never send to the webhook at the same time. | safety |
+| `NoEarlySend` | No request goes out while its loop or thread knows that the limit has not reset. | safety |
 | `NoStaleDelay` | A deferred delay starts only if the limit has not reset yet. | safety |
 | `HonestResult` | The caller gets data or a documented error, never an internal `TypeError` or `RuntimeError`. | safety |
-| `ResetsAreRetried` | A connection reset reaches the caller only after the last try. | safety |
+| `HarmlessResetsAreRetried` | If a connection is reset and the code can tell that a retry does no harm, it retries while it has tries left. | safety |
+| `NoAddedDuplicates` | No fix repeats a POST that the server already handled, where today's code would have stopped. | safety |
+| `NoLogRecursion` | A thread never logs a rate limit warning from inside another one. | safety |
 
-`NoEarlySend` has one exception. After Ctrl-C interrupts a sync wait, the next request may go out early. It gets a 429 and
-waits then.
+`NoEarlySend` has two exceptions, both sync only. After Ctrl-C interrupts a wait, the next request may go out early. And a
+call from inside another call goes out at once, because the outer call can't continue before the inner one ends. In both
+cases the request gets a 429 and waits then.
 
-Each property fails on the code as it is (checked one at a time with `Fixed = {}`).
+Six properties fail on the code as it is. `OneSenderPerLoop`, `NoAddedDuplicates` and `NoLogRecursion` hold today. They
+guard against bad fixes, and the three `Careless...` configs show that they can fail.
 
 **Fairness** is what the model assumes will happen sooner or later: the code takes its next step, each request gets a reply
 or an error, timers fire, and the limit resets. The model does *not* assume that a new call starts, that a cancellation
-arrives, that a logging handler sends anything, or that another thread's event loop happens to wake up.
+arrives, that a handler sends anything, or that another thread's event loop happens to wake up.
 
 ## Bugs
 
@@ -65,22 +77,34 @@ arrives, that a logging handler sends anything, or that another thread's event l
 |---|---|---|---|---|---|
 | `LeakedLock` | The lock is never released, so later requests to that webhook wait forever. | async 121-123, sync 106-108 | A timeout, cancellation or Ctrl-C during the deferred delay. Another request must be waiting, or the exception must still be alive, as in an `except` block that sends again. | `EveryCallFinishes`, `LockHasOwner` | high |
 | `CrossLoopLock` | All event loops in the process share one `asyncio.Lock`. The second loop is never woken, or gets `RuntimeError: ... is bound to a different event loop`. | async 146-152, 662 | Two threads, each with its own loop, session and `Webhook`, send to one webhook at the same time. | `EveryCallFinishes`, `HonestResult` | high |
-| `LogUnderLock` | The thread waits for a lock that it holds itself. | sync 209 | A logging handler sends warnings through the same `SyncWebhook`, and a 429 arrives. The warning is logged while the lock is held. | `EveryCallFinishes` | high |
-| `FalsyResponse` | After 5 failed tries the caller gets `RuntimeError('Unreachable code in HTTP handling.')` and not `DiscordServerError` or `HTTPException`. `except HTTPException` misses it. | sync 230 | Five 5xx or 429 replies. `requests.Response` counts as false for any 4xx or 5xx status. | `HonestResult` | medium |
-| `ResetErrno` | A connection reset is not retried. | async 229, sync 225 | Any reset on Linux (errno 104) or on Windows' default event loop (errno 22). The code knows only 54 and 10054. | `ResetsAreRetried` | medium |
-| `ResetWrapped` | A connection reset is never retried, on any platform. | sync 225 | Any reset. `requests` wraps the error, so its `errno` is `None`. | `ResetsAreRetried` | medium |
-| `PerThreadLocks` | Threads don't share the lock. Many threads get 429s together, use up their 5 tries and lose messages. | sync 386-396 | Several threads send to one webhook. In the test, 20 threads and 2 requests per window lose messages. | `NoEarlySend`, `OneSenderAtATime` | medium |
-| `Text429` | The caller gets a `TypeError`. | async 208, sync 204 | A 429 with a `Via` header whose body is not JSON, such as an HTML page from a proxy. `discord/http.py` has the missing check. | `HonestResult` | medium |
+| `SelfDeadlock` | The thread waits for a lock that it holds itself. | sync 135, 209 | Code that runs inside a request sends to the same `SyncWebhook`: a logging handler that gets the 429 warning, a response hook, or a signal handler. | `EveryCallFinishes` | high |
+| `FalsyResponse` | After 5 failed tries the caller gets `RuntimeError('Unreachable code in HTTP handling.')` and not `DiscordServerError` or `HTTPException`. | sync 230 | Five 5xx or 429 replies. `requests.Response` counts as false for any 4xx or 5xx status. | `HonestResult` | medium |
+| `Bad429Body` | The caller gets a `TypeError` or `KeyError`. | async 208-212, sync 204-208 | A 429 with a `Via` header whose body has no `retry_after`, such as an HTML page from a proxy. `discord/http.py` has part of the missing check. | `HonestResult` | medium |
+| `ResetErrno` | A connection reset is not retried, although a retry does no harm. | async 229 | A reset on Linux (errno 104) or on Windows' default event loop (errno 22), for a GET or DELETE, or while the connection is being set up. The code knows only 54 and 10054. | `HarmlessResetsAreRetried` | low |
+| `ResetWrapped` | The same in sync code, on every platform. | sync 225 | A reset during a GET or DELETE. `requests` wraps the error, so its `errno` is `None`. | `HarmlessResetsAreRetried` | low |
 | `ForgottenDelay` | The next request goes out before the limit resets. | async 214, and 122 once `LeakedLock` is fixed | The request that was told to wait is cancelled. | `NoEarlySend` | low |
 | `RetryBeforeReset` | The retry goes out before the limit resets, and wastes a try. | async 218, sync 214 | A 5xx reply that also says "0 requests left". | `NoEarlySend` | low |
 | `StaleDelay` | The caller waits for a reset that has already passed. | async 121, sync 106 | A 5xx reply that says "0 requests left", then a good reply. The full delay is counted again from the end. | `NoStaleDelay` | low |
-| `HeadersAfterBody` | "0 requests left" is ignored. | async 192-202 | A timeout or broken connection after the headers but before the end of the body. | `NoEarlySend` | low |
+| `LimitHeaderLost` | "0 requests left" is ignored. | async 192-202, sync 190-198 | A timeout or broken connection after the headers but before the end of the body (async). Or a 429 that is not retried. | `NoEarlySend` | low |
 
 Two effects of the deferred delay go away with the same fixes:
 
 - `asyncio.wait_for(webhook.send(...), 5)` can time out although the message was delivered, because `send` returns only
   after the delay. A caller that sends again posts the message twice.
 - A cancelled request can take the whole delay to stop.
+
+### What happens to a POST when the connection is reset
+
+A reset does not tell whether the server handled the request. A second POST can post the message twice.
+
+- Today the async code repeats any request, POST included, if the errno is 54 (macOS) or 10054 (Windows with
+  `SelectorEventLoop`). If the server handles each POST and then resets the connection, it gets the same message **5
+  times**. Measured on Windows with `SelectorEventLoop`.
+- On Linux, on Windows' default loop, and in all sync code, a POST is sent once and the caller gets the error.
+- The proposed fix leaves both as they are. It adds a retry only for GET and DELETE, and in async code for
+  `aiohttp.ClientConnectorError`: the connection failed before any part of the request was sent. `requests` has no such
+  signal for a reset, so a sync POST is never repeated.
+- A 5xx reply is retried for every method, on every platform. That is a separate decision of the library.
 
 ### Smallest fixes
 
@@ -89,60 +113,67 @@ The model contains exactly these changes.
 | Name | Fix |
 |---|---|
 | `LeakedLock` | `try: sleep` / `finally: self.lock.release()`. |
-| `ForgottenDelay` | async: don't sleep in `__aexit__`. Call `loop.call_later(rest, self.lock.release)` and return. The timer can't be cancelled with the task, and it keeps the lock alive. Also call `lock.delay_by(retry_after)` on a 429. In async code this also fixes `LeakedLock`. |
-| `StaleDelay` | Store the time of the reset, not the length of the delay. Wait only for what is left. |
+| `ForgottenDelay` | async: don't sleep in `__aexit__`. Call `loop.call_later(rest, self.lock.release)` and return. The timer can't be cancelled with the task, and it keeps the lock alive. Also call `lock.delay_by(retry_after)` on a 429. In async code this replaces the `LeakedLock` fix. Don't combine the two: see `CarelessReleaseTwice.cfg`. |
+| `StaleDelay` | Store the time of the reset, not the length of the delay, and keep the latest one. Wait only for what is left. |
 | `RetryBeforeReset` | Sleep for the longer of the backoff and the rest of the delay. |
-| `HeadersAfterBody` | Handle the rate limit headers before reading the body. |
-| `Text429` | `if not response.headers.get('Via') or not isinstance(data, dict): raise HTTPException(...)`. |
+| `LimitHeaderLost` | Store the limit before reading the body, and for a 429 too: drop `and response.status != 429`. |
+| `Bad429Body` | Raise `HTTPException` unless the body is a JSON object with `retry_after`. Pass any other body as text. |
 | `FalsyResponse` | `if response is not None:`. |
-| `ResetErrno`, `ResetWrapped` | One helper that looks for a `ConnectionResetError` or errno 54, 104 or 10054 in the exception and its causes. |
+| `ResetErrno`, `ResetWrapped` | Keep today's check. Also retry if a `ConnectionResetError` is among the causes, and the method is GET or DELETE or the error is an `aiohttp.ClientConnectorError`. |
 | `CrossLoopLock` | Add the running loop to the dictionary key. |
-| `PerThreadLocks` | One adapter for the process, with a small `threading.Lock` around "find or create the lock". |
-| `LogUnderLock` | Log the 429 warning after the lock is released. |
+| `SelfDeadlock` | `threading.RLock()`. Also skip the 429 warning if this thread is already logging one: a flag on the adapter, which is per thread already. |
 
-`UnguardedCreation.cfg` shows why `PerThreadLocks` needs the small lock: without it, two threads can create two locks for
-one webhook.
+Both halves of the `SelfDeadlock` fix are needed. With the `RLock` alone, a handler that is rate limited too calls itself
+until `RecursionError` (`CarelessUnguardedLog.cfg`). Logging after the lock is released recurses in the same way. With the
+flag, a request logs at most 5 warnings, and the requests that a handler sends for them log none.
 
 ### Reproductions
 
-`repro/test_webhook_ratelimit.py` has 19 tests. They use the real library code with a fake network, a fake clock or a local
-server. Each test states the correct behavior, so on the current code all 19 fail.
+`repro/test_webhook_ratelimit.py` has 26 tests. They use the real library code with a fake network, a fake clock or a local
+server. Each states the correct behavior, so on the current code all 26 fail. `repro/test_webhook_guards.py` has 3 tests for
+behavior that works today and that a fix must keep. They pass on the current code. With all the fixes above applied
+together, all 29 pass. Both results are the same on Windows (Python 3.14) and Linux (Python 3.10).
+
+The sync tests need `requests`, which is not part of the `voice` and `test` extras:
 
 ```
+uv pip install -p .venv -e '.[voice,test]' requests
 .venv/Scripts/python -m pytest -q specs/webhook-ratelimit/repro
 ```
-
-With all the fixes above applied together, all 19 pass.
 
 ## Configs
 
 | Config | `Fixed` | Expected result | Distinct states |
 |---|---|---|---|
-| `WebhookRatelimit.cfg` | all bugs | no error | 75,018 |
-| `AsWritten.cfg` | nothing | fails: `HonestResult` (the first one found) | about 130 |
-| `LeakedLock.cfg` | all but `LeakedLock` and `ForgottenDelay`, async | fails: `EveryCallFinishes` | about 75,000 |
-| `LeakedLockSync.cfg` | all but `LeakedLock`, sync | fails: `LockHasOwner` | about 230 |
-| `ForgottenDelay.cfg` | all but this one, async | fails: `NoEarlySend` | about 3,600 |
-| `RetryBeforeReset.cfg` | all but this one | fails: `NoEarlySend` | about 1,100 |
-| `StaleDelay.cfg` | all but this one | fails: `NoStaleDelay` | about 610 |
-| `HeadersAfterBody.cfg` | all but this one, async | fails: `NoEarlySend` | about 1,800 |
-| `Text429.cfg` | all but this one | fails: `HonestResult` | about 330 |
-| `FalsyResponse.cfg` | all but this one, sync | fails: `HonestResult` | about 760 |
-| `ResetErrno.cfg` | all but this one | fails: `ResetsAreRetried` | about 150 |
-| `ResetWrapped.cfg` | all but this one, sync | fails: `ResetsAreRetried` | about 70 |
-| `CrossLoopLock.cfg` | all but this one, async | fails: `EveryCallFinishes` | about 230 |
-| `PerThreadLocks.cfg` | all but this one, sync | fails: `NoEarlySend` | about 630 |
-| `LogUnderLock.cfg` | all but this one, sync | fails: `EveryCallFinishes` | about 1,100 |
-| `UnguardedCreation.cfg` | all, with a careless `PerThreadLocks` fix, sync | fails: `OneSenderAtATime` | about 250 |
+| `WebhookRatelimit.cfg` | all bugs | no error | 115,359 |
+| `Reentry.cfg` | all bugs, sync, 5 calls, 3 tries | no error | 259,013 |
+| `AsWritten.cfg` | nothing | fails: `HarmlessResetsAreRetried` (the first one found) | about 50 |
+| `LeakedLock.cfg` | all but `LeakedLock` and `ForgottenDelay`, async | fails: `EveryCallFinishes` | about 95,000 |
+| `LeakedLockSync.cfg` | all but `LeakedLock` and `SelfDeadlock`, sync | fails: `EveryCallFinishes` | about 470 |
+| `LeakedLockState.cfg` | all but `LeakedLock` and `ForgottenDelay` | fails: `LockHasOwner` | about 470 |
+| `CrossLoopLock.cfg` | all but this one, async | fails: `EveryCallFinishes` | about 2,800 |
+| `SelfDeadlock.cfg` | all but this one, sync | fails: `EveryCallFinishes` | about 450 |
+| `FalsyResponse.cfg` | all but this one, sync | fails: `HonestResult` | about 600 |
+| `Bad429Body.cfg` | all but this one | fails: `HonestResult` | about 390 |
+| `ResetErrno.cfg` | all but this one, async | fails: `HarmlessResetsAreRetried` | about 40 |
+| `ResetWrapped.cfg` | all but this one, sync | fails: `HarmlessResetsAreRetried` | about 70 |
+| `ForgottenDelay.cfg` | all but this one, async | fails: `NoEarlySend` | about 2,400 |
+| `RetryBeforeReset.cfg` | all but this one | fails: `NoEarlySend` | about 2,500 |
+| `StaleDelay.cfg` | all but this one | fails: `NoStaleDelay` | about 420 |
+| `LimitHeaderLost.cfg` | all but this one, async | fails: `NoEarlySend` | about 790 |
+| `LimitHeaderLostSync.cfg` | all but this one, sync | fails: `NoEarlySend` | about 370 |
+| `CarelessRetryAnyReset.cfg` | all, and every reset is retried | fails: `NoAddedDuplicates` | about 50 |
+| `CarelessUnguardedLog.cfg` | all, without the logging flag, sync | fails: `NoLogRecursion` | about 330 |
+| `CarelessReleaseTwice.cfg` | all, with a timer and a `finally` that both release, async | fails: `OneSenderPerLoop` | about 6,900 |
 
-A failing run stops at the first error, so its count changes a little from run to run. `LeakedLock.cfg` leaves out
-`ForgottenDelay` too, because that fix hides the leak in async code.
+A failing run stops at the first error, so its count changes a little from run to run. Two configs leave out a second fix
+that would hide the bug: the release timer hides the async leak, and the `RLock` hides the sync one.
 
 Run from this directory, with `tla2tools.jar` from the TLA+ project:
 
 ```
-java -Xmx2500m -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC -workers 4 -config WebhookRatelimit.cfg WebhookRatelimit.tla
-java -Xmx2500m -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC -workers 4 -config LeakedLock.cfg WebhookRatelimit.tla
+java -Xmx2500m -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC -workers 2 -config WebhookRatelimit.cfg WebhookRatelimit.tla
+java -Xmx2500m -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC -workers 2 -config LeakedLock.cfg WebhookRatelimit.tla
 ```
 
 Add `-coverage 1` to see how often each step was taken. In `WebhookRatelimit.cfg` every step is taken except `StrayWake`,
@@ -150,46 +181,54 @@ which needs two event loops that share a lock. It exists only while `CrossLoopLo
 
 ### Why these sizes are enough
 
-The configs use 3 calls, 2 hosts, 2 tries and 1 cancellation.
+The configs use 3 calls, 2 tries and 1 cancellation, and 2 event loops in async mode.
 
 - 3 calls give one that holds the lock, one that waits and one that arrives later.
 - 2 tries give a first try and a last try. The code treats all tries before the last one alike.
+- `Reentry.cfg` has more calls and tries, so that a handler sends several times during one request. How deep handlers nest
+  does not depend on the number of calls: `NoLogRecursion` says that a second level is never entered.
 - Calls on one host start in number order, and hosts are sorted. This drops only mirror images of the same run.
 
-The fixed design also passes with larger sizes:
-
-| Change | Distinct states |
-|---|---|
-| 3 tries | 171,107 |
-| 3 cancellations | 80,974 |
-| 2 calls, the real 5 tries, 2 cancellations | 53,515 |
+The fixed design also passes with 3 calls, 3 tries and 2 cancellations: 280,749 distinct states.
 
 ## Assumptions that TLC does not check
 
-- `asyncio.Lock`, `threading.Lock` and `WeakValueDictionary` work as documented.
+- `asyncio.Lock`, `threading.RLock` and `WeakValueDictionary` work as documented.
 - A dead lock leaves the weak dictionary at once. CPython does this by counting references.
 - Every request ends at some point. aiohttp has a 5 minute default timeout. `requests` has **no** default timeout, so a
   silent server can hang a sync request.
 - `reset_after` and `retry_after` are correct.
+- Timers are exact. asyncio may fire a timer up to one tick of its clock early, 15.6 ms on Windows with older Python
+  versions. So "never early" means "at most one tick early". This holds for `asyncio.sleep` in today's code too.
+- One request of the model may be two on the wire: aiohttp itself repeats a GET or DELETE once after a reset.
 
 ## Looked like bugs, but aren't
 
-- **Two async tasks creating two locks.** There is no `await` between lookup and creation, so one loop can't do it.
+- **Threads don't share the sync lock.** The adapter is thread-local on purpose (commits a6f7213c and 658b61d4). The cost:
+  threads that send to one webhook get 429s together. In a test with 20 threads and 2 requests per window, 9 requests used
+  up their 5 tries. A shared lock would be worse. A response hook that starts a thread, sends to the same webhook from it
+  and waits for it works today, and would hang. A guard test keeps this.
+- **Two async tasks creating two locks.** There is no `await` between lookup, creation and taking a free lock, so one loop
+  can't do it.
 - **The weak dictionary dropping a lock in use.** Every request that holds or waits for the lock keeps it alive.
 - **Sleeping after the last failed try.** It wastes up to 9 seconds, but `discord/http.py` does the same, and the lock stays
   taken until the limit resets.
 - **A 429 without a `Via` header is not retried.** This is on purpose: it means a Cloudflare ban.
 - **One lock for all routes of a webhook.** Discord counts them separately, so this can be slower than needed. It is safe.
 - **`ValueError` from `time.sleep` with a negative delay (sync).** It needs a reply with "0 requests left" but no
-  `X-Ratelimit-Reset-After`. Discord documents that it always sends both. The `LeakedLock` and `StaleDelay` fixes cover it.
+  `X-Ratelimit-Reset-After`. Discord documents that it always sends both. The `StaleDelay` fix covers it.
 
 ## Left out
 
 - Ctrl-C between two bytecodes, for example right after `acquire()` and before the `with` body. Python code can't fully
-  prevent this. Ctrl-C while a logging handler runs is left out too.
-- A signal handler or `__del__` that sends to the webhook its thread is already sending to. It hangs like `LogUnderLock`,
-  and the fix for that does not help.
-- A handler that sends `DEBUG` records to the webhook. Each request logs one, so it would never end.
+  prevent this. Ctrl-C during a call that was made from inside another call is left out too.
+- A response hook that sends through the session it is attached to, every time. It never ends, with or without discord.py.
+  The same is true for a handler that sends `DEBUG` records, because each request logs one.
+- Two threads with event loops that create the lock for a webhook at the same instant. The `CrossLoopLock` fix covers it.
+- A 429 whose headers don't say "0 requests left" and whose body is lost, such as a global limit. The limit is then
+  not stored.
+- A body that is labeled JSON but is not valid JSON. It raises `JSONDecodeError` for any status. The async code shares this
+  with `discord/http.py`.
 - Event loops still don't share limits with each other after the `CrossLoopLock` fix. Each one learns from its own replies.
 - Discord's global rate limit across webhooks, and the bot's REST limiter in `discord/http.py`.
 - `ServerDisconnectedError` from aiohttp (a clean close). The code does not treat it as a reset.

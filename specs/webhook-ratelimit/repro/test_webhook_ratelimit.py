@@ -1,7 +1,7 @@
 """Reproductions for specs/webhook-ratelimit. Only the network is fake.
 
 Every test states the CORRECT behavior, so every test fails on the code as written.
-Run: .venv/Scripts/python -m pytest -q specs/webhook-ratelimit/repro
+test_webhook_guards.py has the opposite: behavior that works today and that a fix must keep.
 """
 
 from __future__ import annotations
@@ -21,6 +21,7 @@ import types
 import aiohttp
 import pytest
 import requests
+from aiohttp.client_reqrep import ConnectionKey
 from multidict import CIMultiDict
 
 import discord
@@ -35,8 +36,8 @@ def quota(remaining, reset_after=0.0):
     return {**JSON, 'X-Ratelimit-Remaining': str(remaining), 'X-Ratelimit-Reset-After': str(reset_after)}
 
 
-def limited(retry_after):
-    return 429, {**JSON, 'Via': '1.1 google'}, json.dumps({'retry_after': retry_after, 'message': 'slow down'})
+def limited(retry_after, headers=JSON):
+    return 429, {**headers, 'Via': '1.1 google'}, json.dumps({'retry_after': retry_after, 'message': 'slow down'})
 
 
 BODY = json.dumps({'id': '1', 'type': 1, 'token': TOKEN})
@@ -267,33 +268,72 @@ async def test_stale_delay():
     assert asyncio.get_running_loop().time() - session.sent[1] < 0.1
 
 
-# -- HeadersAfterBody
+# -- LimitHeaderLost
 
 
-@run
-async def test_headers_after_body():
-    """The used-up quota is in the headers. A timeout while the body arrives must not lose it."""
-    session = FakeSession((200, quota(0, 5), BODY, 60), OK)
-    first = asyncio.create_task(asyncio.wait_for(fetch(session), 1))
-    await asyncio.sleep(0.5)
-    second = asyncio.create_task(fetch(session))
-    await asyncio.wait([first])
-    await second
-    assert session.sent[1] - session.sent[0] >= 5
+@pytest.mark.parametrize('status', [200, 429])
+def test_limit_header_lost_async(status):
+    """The headers say that the quota is used up. A timeout while the body arrives must not lose it."""
+
+    @run
+    async def main():
+        headers = {**quota(0, 5), 'Via': '1.1 google'}
+        body = BODY if status == 200 else limited(5)[2]
+        session = FakeSession((status, headers, body, 60), OK)
+        first = asyncio.create_task(asyncio.wait_for(fetch(session), 1))
+        await asyncio.sleep(0.5)
+        second = asyncio.create_task(fetch(session))
+        await asyncio.wait([first])
+        await second
+        assert session.sent[1] - session.sent[0] >= 5
+
+    main()
 
 
-# -- Text429
+def test_limit_header_lost_sync(monkeypatch):
+    """A 429 that is not retried says that the quota is used up. The next request must wait."""
+    slept = []
+    fake_time(monkeypatch, slept.append)
+    headers = {**HTML_429[1], 'X-Ratelimit-Remaining': '0', 'X-Ratelimit-Reset-After': '5'}
+    webhook = sync_webhook(FakeSyncSession((429, headers, HTML_429[2]), OK))
+
+    def main():
+        try:
+            webhook.fetch()
+        except Exception:
+            pass
+        waited = sum(slept)
+        webhook.fetch()
+        return waited
+
+    assert in_thread(main) >= 5
 
 
-@run
-async def test_text_429_async():
-    with pytest.raises(discord.HTTPException):
-        await fetch(FakeSession(HTML_429))
+# -- Bad429Body
 
 
-def test_text_429_sync(monkeypatch):
+BAD_429 = {
+    'html': HTML_429,
+    'no retry_after': (429, HTML_429[1] | JSON, '{}'),
+    'not an object': (429, HTML_429[1] | JSON, 'true'),
+}
+
+
+@pytest.mark.parametrize('reply', BAD_429.values(), ids=BAD_429)
+def test_bad_429_body_async(reply):
+    @run
+    async def main():
+        with pytest.raises(discord.HTTPException):
+            await fetch(FakeSession(reply))
+
+    main()
+
+
+@pytest.mark.parametrize('reply', BAD_429.values(), ids=BAD_429)
+def test_bad_429_body_sync(monkeypatch, reply):
     fake_time(monkeypatch)
-    assert isinstance(in_thread(sync_webhook(FakeSyncSession(HTML_429)).fetch), discord.HTTPException)
+    result = in_thread(sync_webhook(FakeSyncSession(reply)).fetch)
+    assert isinstance(result, discord.HTTPException), repr(result)
 
 
 # -- FalsyResponse
@@ -308,7 +348,35 @@ def test_falsy_response(monkeypatch, reply, expected):
     assert isinstance(result, expected), repr(result)
 
 
-# -- ResetErrno / ResetWrapped: a real local server that resets the first connection
+# -- ResetErrno / ResetWrapped: a connection reset, where a retry does no harm
+
+
+class ResettingServer:
+    """A real local server. It reads each request completely, and resets the first few connections."""
+
+    def __init__(self, resets):
+        self.resets, self.handled = resets, []
+        self.socket = socket.create_server(('127.0.0.1', 0))
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def serve(self):
+        while True:
+            try:
+                conn, _ = self.socket.accept()
+            except OSError:
+                return
+            # Read the whole request: closing with unread data would cause another reset.
+            with conn.makefile('rb') as request:
+                method, length = request.readline().split()[0].decode(), 0
+                for line in iter(request.readline, b'\r\n'):
+                    if line.lower().startswith(b'content-length:'):
+                        length = int(line.split(b':')[1])
+                self.handled.append((method, request.read(length)))
+            if len(self.handled) <= self.resets:
+                conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('HH' if os.name == 'nt' else 'ii', 1, 0))
+            else:
+                conn.sendall(HTTP_OK)
+            conn.close()
 
 
 HTTP_OK = (
@@ -318,62 +386,49 @@ HTTP_OK = (
 
 @pytest.fixture
 def resetting_server(monkeypatch):
-    server = socket.create_server(('127.0.0.1', 0))
-    connections = []
+    servers = []
 
-    def serve():
-        while True:
-            try:
-                conn, _ = server.accept()
-            except OSError:
-                return
-            connections.append(conn)
-            # Read the whole request: closing with unread data would cause another reset.
-            request = conn.makefile('rb')
-            length = 0
-            for line in iter(request.readline, b'\r\n'):
-                if line.lower().startswith(b'content-length:'):
-                    length = int(line.split(b':')[1])
-            request.read(length)
-            request.close()
-            if len(connections) == 1:
-                conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('HH' if os.name == 'nt' else 'ii', 1, 0))
-            else:
-                conn.sendall(HTTP_OK)
-            conn.close()
+    def start(resets):
+        servers.append(ResettingServer(resets))
+        monkeypatch.setattr(discord.http.Route, 'BASE', f'http://127.0.0.1:{servers[0].socket.getsockname()[1]}')
+        return servers[0]
 
-    threading.Thread(target=serve, daemon=True).start()
-    monkeypatch.setattr(discord.http.Route, 'BASE', f'http://127.0.0.1:{server.getsockname()[1]}')
-    yield connections
-    server.close()
+    yield start
+    servers[0].socket.close()
 
 
-def test_reset_errno_real(resetting_server):
+def test_reset_errno_get(resetting_server):
     """Linux reports errno 104, the default Windows loop errno 22. Neither is in the list.
 
-    This is a POST, like sending a message: aiohttp itself retries a GET once.
+    aiohttp itself sends a GET twice, so the library sees one reset after two connections.
     """
+    server = resetting_server(resets=2)
 
     async def main():
         async with aiohttp.ClientSession() as session:
-            await async_context.get().execute_webhook(4, TOKEN, session=session, payload={'content': 'hi'})
+            await fetch(session, 4)
 
     asyncio.run(main())
-    assert len(resetting_server) == 2
+    assert len(server.handled) == 3
 
 
 @run
-async def test_reset_errno_104():
-    """The same on any platform, with Linux's number."""
-    session = FakeSession(aiohttp.ClientOSError(104, 'Connection reset by peer'), OK)
-    await fetch(session)
+async def test_reset_errno_connect():
+    """A POST whose connection was reset during the TLS handshake: nothing was sent yet.
+
+    This is the exception that aiohttp raises then, with Linux's number.
+    """
+    key = ConnectionKey('discord.com', 443, True, True, None, None, None)
+    session = FakeSession(aiohttp.ClientConnectorError(key, ConnectionResetError(104, 'Connection reset by peer')), OK)
+    await async_context.get().execute_webhook(1, TOKEN, session=session, payload={'content': 'hi'})
     assert len(session.sent) == 2
 
 
-def test_reset_wrapped(monkeypatch, resetting_server):
+def test_reset_wrapped_get(monkeypatch, resetting_server):
     fake_time(monkeypatch)
-    result = in_thread(lambda: sync_webhook(requests.Session()).send('hi'), timeout=8)
-    assert len(resetting_server) == 2, f'{result!r}, errno={getattr(result, "errno", None)}'
+    server = resetting_server(resets=1)
+    result = in_thread(sync_webhook(requests.Session()).fetch, timeout=8)
+    assert len(server.handled) == 2, f'{result!r}, errno={getattr(result, "errno", None)}'
 
 
 # -- CrossLoopLock: threads, each with its own event loop and session, and one webhook
@@ -408,76 +463,24 @@ def test_cross_loop_error():
     assert cross_loop(3, loops=3) == [1, 1, 1]
 
 
-# -- PerThreadLocks
+# -- SelfDeadlock
 
 
-def test_per_thread_locks_early_send(monkeypatch):
-    """Thread 1 learns that the quota is used up. Thread 2 must wait for the reset."""
-    reset, sleeping, early = threading.Event(), threading.Event(), []
-
-    def sleep(delay):
-        sleeping.set()
-        reset.wait()
-
-    fake_time(monkeypatch, sleep)
+@pytest.mark.parametrize(
+    'is_limited',
+    [lambda n: n == 1, lambda n: n % 2 == 1, lambda n: True],
+    ids=['first reply is a 429', 'every second reply is a 429', 'every reply is a 429'],
+)
+def test_self_deadlock_log(monkeypatch, is_limited):
+    """A logging handler that sends warnings to the webhook must not hang, or call itself without end."""
+    fake_time(monkeypatch)
 
     class Session(FakeSyncSession):
         def request(self, *args, **kwargs):
-            early.append(sleeping.is_set() and not reset.is_set())
-            return super().request(*args, **kwargs)
+            self.sent.append(None)
+            return sync_response(*(limited(1) if is_limited(len(self.sent)) else OK))
 
-    session = Session((200, quota(0, 5), BODY), OK)
-    threads = [threading.Thread(target=sync_webhook(session).fetch, daemon=True) for _ in range(2)]
-    threads[0].start()
-    assert sleeping.wait(5)
-    threads[1].start()
-    threads[1].join(1)
-    reset.set()
-    for thread in threads:
-        thread.join(5)
-    assert early == [False, False]
-
-
-def test_per_thread_locks_lose_messages():
-    """A webhook with 2 requests per 0.25 s and 20 threads: nobody may lose a message."""
-    window, permits, senders = 0.25, 2, 20
-    guard, used, start = threading.Lock(), {}, time.monotonic()
-
-    class Server(requests.Session):
-        def request(self, method, url, **kwargs):
-            with guard:
-                now = time.monotonic() - start
-                slot = int(now / window)
-                used[slot] = used.get(slot, 0) + 1
-                left = (slot + 1) * window - now + 0.02
-                if used[slot] > permits:
-                    return sync_response(*limited(left))
-                return sync_response(200, quota(permits - used[slot], left), BODY)
-
-    results, server = [], Server()
-
-    def send():
-        try:
-            results.append(sync_webhook(server).fetch())
-        except Exception as exc:
-            results.append(exc)
-
-    threads = [threading.Thread(target=send, daemon=True) for _ in range(senders)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(10)
-    lost = [r for r in results if isinstance(r, Exception)]
-    assert len(results) == senders and not lost, f'{len(lost)} of {senders} lost: {lost[:1]!r}'
-
-
-# -- LogUnderLock
-
-
-def test_log_under_lock(monkeypatch):
-    """A logging handler that posts warnings to the webhook must not hang the request that logs one."""
-    fake_time(monkeypatch)
-    session = FakeSyncSession(limited(1), OK, OK)
+    session = Session()
     webhook = sync_webhook(session)
 
     class WebhookHandler(logging.Handler):
@@ -492,4 +495,20 @@ def test_log_under_lock(monkeypatch):
     finally:
         handler.lock = None  # the hung thread holds it, and logging.shutdown would wait for it
         logger.removeHandler(handler)
-    assert result != 'HANG'
+    # It ends with the data, or with an error after 5 tries, and sends at most 5 warnings of 5 tries each.
+    assert isinstance(result, (discord.SyncWebhook, discord.HTTPException)), repr(result)
+    assert len(session.sent) <= 30
+
+
+def test_self_deadlock_hook():
+    """Code that runs inside a request, such as a response hook or a signal handler, sends one too."""
+
+    class Session(FakeSyncSession):
+        def request(self, *args, **kwargs):
+            if not self.sent:
+                self.sent.append(None)
+                webhook.fetch()
+            return super().request(*args, **kwargs)
+
+    webhook = sync_webhook(Session(OK, OK))
+    assert isinstance(in_thread(webhook.fetch), discord.SyncWebhook)
