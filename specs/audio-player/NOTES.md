@@ -38,10 +38,11 @@ folder has not been run in one go; the edited tests were run by themselves.
 
 - `FFmpegSource.cfg` (all fixed, Blocks = 3): no error, 115,348 distinct states, 35 s.
 - `FFmpegAsWritten`, `FFmpeg-ExitRace`: fail with FailureReported. `FFmpeg-WriterCrash`: NoCrash. `FFmpeg-ReaderSpins`: HelpersEnd.
+  `FFmpeg-LostStderr`: MessageQuoted. `FFmpeg-StuckRead`: StopEnds.
 
 ## Not confirmed
 
-- `FFmpeg-HelperOwnsSource`, `-HiddenError`, `-LostStderr`, `-StreamError`, `-StuckRead`: were waiting for a TLC slot.
+- `FFmpeg-HelperOwnsSource`, `-HiddenError`, `-StreamError`: were waiting for a TLC slot at the pause.
 - `AudioPlayer.tla` with every bug fixed has never finished a run. An earlier version ran until TLC found `AbortedStillPlaying`
   (that is how it was found). Since then no complete result. Its state count, coverage and per-bug configs are unknown.
 - Existing tests: 414 passed, 2 failed in `test_voice_dave_client.py` (`test_free_threaded_import_warning`: a 20 s subprocess
@@ -52,6 +53,6 @@ folder has not been run in one go; the edited tests were run by themselves.
 1. Run the remaining FFmpeg configs; read the coverage of `FFmpegSource`.
 2. Run `tmp2` and `tmpS`. If too large, cut Calls or drop Worker for liveness and keep it for safety.
 3. Write `AudioPlayer.cfg`, `AsWritten.cfg` and one config per player bug with `gen.py`, and run them. `AudioPlayer.cfg` is a draft without
-   `AbortedStillPlaying`. PauseAfterStop's hang needs both UnlockedSlot and UnlockedPlayer left out.
+   `AbortedStillPlaying`. The hang of pause() crossing stop() needs both UnlockedSlot and UnlockedPlayer left out.
 4. Compare larger bounds (3 players, more calls, 2 drops). Check that every action is taken and every property can fail.
 5. Run all of `repro/` once more. Write `README.md`, remove this file, `wip/` and the scratch configs, commit.
