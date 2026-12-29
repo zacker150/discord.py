@@ -2,9 +2,11 @@
 
 usage: python specs/socket-reader/repro/repro.py [case ...]     (all cases by default)
 
+DISCORD_SRC=<checkout> tests that checkout instead of this one.
 Only Discord is fake: a UDP socket on 127.0.0.1, or a gateway that is down. Where a bug needs one thread to
 be overtaken by another, `Hold` stops that thread in front of one line of the library, as the OS could.
-Every case prints what happened, and the last line of each says whether the bug is there.
+Every case prints what happened, and the last line of each says whether the bug is there. The exit status is
+the number of cases that reproduced.
 """
 
 import asyncio
@@ -19,7 +21,8 @@ import time
 import types
 from unittest.mock import Mock
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', '..'))
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.environ.get('DISCORD_SRC') or os.path.join(HERE, '..', '..', '..'))
 
 from discord.gateway import DiscordVoiceWebSocket  # noqa: E402
 from discord.voice_state import SocketReader, VoiceConnectionState  # noqa: E402
@@ -36,8 +39,8 @@ def case(func):
 class Hold:
     """Stops one thread the first time it is about to run a line of a SocketReader method."""
 
-    def __init__(self, method, text, *, thread=None):
-        self.code, self.text, self.thread = getattr(SocketReader, method).__code__, text, thread
+    def __init__(self, method, text=''):
+        self.code, self.text = getattr(SocketReader, method).__code__, text
         self.reached, self.release = threading.Event(), threading.Event()
         with open(self.code.co_filename, encoding='utf-8') as f:
             self.source = f.readlines()
@@ -57,6 +60,10 @@ class Hold:
     def __exit__(self, *_):
         threading.settrace(None)
         self.release.set()
+
+    def release_soon(self):
+        """Time for the others to overtake it, unless a lock keeps them waiting for it."""
+        threading.Timer(0.5, self.release.set).start()
 
     def wait(self):
         assert self.reached.wait(5), 'the thread never got there'
@@ -120,7 +127,7 @@ async def settle():
 @case
 async def startup_forgets_stop():
     """StartupReset: a connect that fails at once stops the thread before run() has started."""
-    with Hold('run', 'self._end.clear()') as run:
+    with Hold('run') as run:
         state = make_state()
         await in_thread(run.wait)
         with contextlib.suppress(ConnectionResetError):
@@ -145,7 +152,7 @@ async def startup_forgets_stop():
 async def startup_forgets_resume():
     """StartupReset: run() pauses a reader that a new socket had already set going."""
     with voice_server() as server:
-        with Hold('run', 'self.pause()') as run:
+        with Hold('run') as run:
             state = make_state()
             await in_thread(run.wait)
             open_socket(state, server)
@@ -178,8 +185,8 @@ async def lost_listener():
             thread = threading.Thread(target=state.remove_socket_listener, args=(first,))
             thread.start()
             leaving.wait()
+            leaving.release_soon()
             state.add_socket_listener(got.append)
-            leaving.release.set()
             thread.join()
         await settle()  # Lets a select that had already started time out.
         for _ in range(5):
@@ -193,15 +200,20 @@ async def lost_listener():
 
 @contextlib.contextmanager
 def count_selects():
-    calls, real = [0], select.select
+    calls = [0]
 
-    def counting(*args):
-        calls[0] += 1
-        return real(*args)
+    def counting(real):
+        def call(*args):
+            calls[0] += 1
+            return real(*args)
+
+        return call
 
     with contextlib.ExitStack() as stack:
-        select.select = counting
-        stack.callback(setattr, select, 'select', real)
+        for name in ('select', 'poll'):
+            if hasattr(select, name):
+                stack.callback(setattr, select, name, getattr(select, name))
+                setattr(select, name, counting(getattr(select, name)))
         yield calls
 
 
@@ -216,8 +228,8 @@ async def spin_on_closed_socket():
             thread = threading.Thread(target=state.add_socket_listener, args=(Mock(),))
             thread.start()
             joining.wait()
+            joining.release_soon()
             await state.soft_disconnect()
-            joining.release.set()
             thread.join()
         with count_selects() as calls:
             before = time.process_time()
@@ -285,8 +297,8 @@ async def stop_undone_without_lock():
         thread = threading.Thread(target=run_traced, args=(leaving, state.remove_socket_listener, listener))
         thread.start()
         leaving.wait()
+        leaving.release_soon()
         await state.disconnect()
-        leaving.release.set()
         thread.join()
 
     done = await stop_with_reader_held(stop)
@@ -399,4 +411,4 @@ async def main(names):
 if __name__ == '__main__':
     found = asyncio.run(main(sys.argv[1:] or list(CASES)))
     sys.stdout.flush()
-    os._exit(0 if False not in found.values() else 1)  # Leaked threads mustn't matter here.
+    os._exit(sum(result is True for result in found.values()))  # The number still there. Leaked threads mustn't matter.

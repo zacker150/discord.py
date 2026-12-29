@@ -20,7 +20,7 @@ EXTENDS Integers, Sequences, FiniteSets, TLC
 CONSTANTS
     Fixed,      \* names of the fixed bugs, a subset of Bugs
     MaxSock,    \* how many sockets the event loop may create
-    MaxGen,     \* how many IP discoveries it may start
+    MaxGen,     \* how many voice servers it may connect to, one IP discovery each
     MaxSoft,    \* how many soft disconnects
     MaxOps,     \* how many times an extension registers or unregisters
     MaxAudio,   \* how many audio packets arrive
@@ -33,8 +33,11 @@ ASSUME Fixed \subseteq Bugs
 IsFixed(b) == b \in Fixed
 
 Threads == {"loop", "ext", "reader"}
-Gens    == 1..MaxGen     \* a discovery; also names its listener and its answer
-Audio   == 0             \* a packet is Audio, or the answer to a discovery
+Gens    == 1..MaxGen     \* a voice server; also names its discovery's listener
+\* A packet is g, the answer of server g to a discovery, or -g, audio from it.
+Nothing == 0
+Packets == (-MaxGen)..MaxGen
+From(p) == IF p < 0 THEN -p ELSE p
 NoOp    == [n |-> "none", pc |-> 0, cb |-> 0]
 QMax    == 2             \* packets the kernel holds for the socket
 
@@ -51,7 +54,7 @@ VARIABLES
     rpc,        \* its position in run/_do_run
     rsel,       \* the socket it passed to select
     pkt,        \* the packet it holds
-    snap,       \* the fix's copy of _callbacks
+    snap,       \* what is left of the fix's copy of _callbacks
     idx,        \* position in the for loop
     \* the socket
     sock,       \* number of the current socket, 0 = MISSING
@@ -92,7 +95,7 @@ Init ==
     /\ idle = ~IsFixed("StartupReset")
     /\ rpc = IF IsFixed("StartupReset") THEN "top" ELSE "run_clear_end"
     /\ op = [t \in Threads |-> NoOp]
-    /\ rsel = 0 /\ pkt = Audio /\ snap = <<>> /\ idx = 1
+    /\ rsel = 0 /\ pkt = Nothing /\ snap = <<>> /\ idx = 1
     /\ sock = 0 /\ sopen = FALSE /\ bigfd = FALSE /\ q = <<>>
     /\ lpc = "idle" /\ gen = 0 /\ disc = "none" /\ got = 0
     /\ net = {} /\ ready = {} /\ unregs = {}
@@ -285,16 +288,32 @@ Recv ==                 \* _do_run: self.state.socket.recv(2048)
 StartDelivery ==        \* _do_run: for cb in self._callbacks (the fix copies the list)
     /\ At("deliver")
     /\ snap' = IF IsFixed("SkippedListener") THEN cbs ELSE <<>>
-    /\ idx' = 1
-    /\ rpc' = "next_cb"
-    /\ UNCHANGED <<fields, op, rsel, pkt, svars, lvars, bounds, history>>
+    /\ rpc' = IF IsFixed("StaleAnswer") THEN "check_peer" ELSE "next_cb"
+    /\ UNCHANGED <<fields, op, rsel, pkt, idx, svars, lvars, bounds, history>>
 
-Listeners == IF IsFixed("SkippedListener") THEN snap ELSE cbs
+\* The server that the current socket is connected to, as getpeername() says.
+\* A closed or new socket has none.
+Peer == IF disc = "none" THEN 0 ELSE gen
+
+\* The StaleAnswer fix, after the list is copied: a packet from another server
+\* than the socket's was waiting since before the move. It is dropped.
+CheckPeer ==
+    /\ At("check_peer")
+    /\ IF Peer # 0 /\ From(pkt) # Peer
+       THEN /\ rpc' = "top" /\ pkt' = Nothing /\ snap' = <<>> /\ owed' = {}
+       ELSE rpc' = "next_cb" /\ UNCHANGED <<pkt, snap, owed>>
+    /\ UNCHANGED <<fields, op, rsel, idx, svars, lvars, bounds, missed, errs>>
+
+\* The rest of the for loop: over the copy, or by position in the live list.
+Rest == IF IsFixed("SkippedListener") THEN snap ELSE SubSeq(cbs, idx, Len(cbs))
+Advance == IF IsFixed("SkippedListener")
+           THEN snap' = Tail(snap) /\ UNCHANGED idx
+           ELSE idx' = idx + 1 /\ UNCHANGED snap
 
 EndDelivery ==          \* _do_run: the for loop ends
-    /\ At("next_cb") /\ idx > Len(Listeners)
+    /\ At("next_cb") /\ Rest = <<>>
     /\ missed' = (missed \/ owed # {})
-    /\ owed' = {} /\ pkt' = Audio /\ snap' = <<>> /\ idx' = 1
+    /\ owed' = {} /\ pkt' = Nothing /\ snap' = <<>> /\ idx' = 1
     /\ rpc' = "top"
     /\ UNCHANGED <<fields, op, rsel, svars, lvars, bounds, errs>>
 
@@ -302,35 +321,34 @@ EndDelivery ==          \* _do_run: the for loop ends
 \* a discovery that already ended does nothing (set_result sees fut.done()), so
 \* the model doesn't keep it.
 CallDiscovery ==
-    /\ At("next_cb") /\ idx <= Len(Listeners) /\ Listeners[idx] \in Gens
-    /\ LET cb == Listeners[idx] IN
+    /\ At("next_cb") /\ Rest # <<>> /\ Head(Rest) \in Gens
+    /\ LET cb == Head(Rest) IN
        /\ owed' = owed \ {cb}
-       /\ ready' = IF /\ pkt # Audio /\ (IsFixed("StaleAnswer") => pkt = cb)
-                      /\ disc = "wait" /\ cb = gen
+       /\ ready' = IF pkt > 0 /\ disc = "wait" /\ cb = gen
                    THEN ready \cup {pkt} ELSE ready
-    /\ idx' = idx + 1
-    /\ UNCHANGED <<fields, op, rpc, rsel, pkt, snap, svars, lpc, gen, disc, got, net,
+    /\ Advance
+    /\ UNCHANGED <<fields, op, rpc, rsel, pkt, svars, lpc, gen, disc, got, net,
                    unregs, softs, ends, bounds, missed, errs>>
 
 \* _do_run: cb(data), where cb is an extension's listener. It may remove itself
 \* or add another listener before it returns.
 CallExtension ==
-    /\ At("next_cb") /\ idx <= Len(Listeners) /\ Listeners[idx] \in ExtCbs
-    /\ LET cb == Listeners[idx] IN
+    /\ At("next_cb") /\ Rest # <<>> /\ Head(Rest) \in ExtCbs
+    /\ LET cb == Head(Rest) IN
        /\ owed' = owed \ {cb}
        /\ \/ UNCHANGED <<op, ops>>
           \/ /\ ops < MaxOps /\ ops' = ops + 1
              /\ \/ Begin("reader", "unregister", cb)
                 \/ \E c \in ExtCbs \ Range(cbs) : Begin("reader", "register", c)
-    /\ idx' = idx + 1
-    /\ UNCHANGED <<fields, rpc, rsel, pkt, snap, svars, lvars, audio, missed, errs>>
+    /\ Advance
+    /\ UNCHANGED <<fields, rpc, rsel, pkt, svars, lvars, audio, missed, errs>>
 
 ReaderStep ==
     \/ MethodStep("reader")
     \/ RunClearEnd \/ RunSetRunning \/ RunPause
     \/ CheckEnd \/ CheckRunning \/ EnterWait
     \/ EnterSelect \/ LeaveSelect \/ Recv
-    \/ StartDelivery \/ EndDelivery \/ CallDiscovery \/ CallExtension
+    \/ StartDelivery \/ CheckPeer \/ EndDelivery \/ CallDiscovery \/ CallExtension
 
 ---------------------------------------------------------------------------
 (* The event loop. lpc = "idle" means other tasks can run.                 *)
@@ -345,8 +363,9 @@ CreateSocket ==
     /\ Begin("loop", "resume", 0)
     /\ UNCHANGED <<fields, rpc, rvars, lvars, bounds, owed, missed>>
 
-\* initial_connection and the start of discover_ip. After "done" this is a move
-\* to another voice server, which goes on using the same socket.
+\* initial_connection (sock_connect doesn't suspend for UDP) and the start of
+\* discover_ip. After "done" this is a move to another voice server, which goes
+\* on using the same socket.
 StartDiscovery ==
     /\ LoopFree /\ sopen /\ disc # "wait" /\ gen < MaxGen
     /\ gen' = gen + 1 /\ disc' = "wait" /\ got' = 0
@@ -441,9 +460,9 @@ AnswerLost ==
                    ends, bounds, history>>
 
 AudioArrives ==
-    /\ sopen /\ Len(q) < QMax /\ audio < MaxAudio
+    /\ Peer # 0 /\ Len(q) < QMax /\ audio < MaxAudio
     /\ audio' = audio + 1
-    /\ q' = Append(q, Audio)
+    /\ q' = Append(q, -Peer)
     /\ UNCHANGED <<fields, op, rpc, rvars, sock, sopen, bigfd, lvars, ops, history>>
 
 ---------------------------------------------------------------------------
@@ -481,7 +500,8 @@ TypeOK ==
     /\ Range(cbs) \subseteq Gens \cup ExtCbs
     /\ lock \in Threads \cup {"free"}
     /\ sock \in 0..MaxSock /\ gen \in 0..MaxGen
-    /\ Len(q) <= QMax /\ errs \in 0..2
+    /\ Range(q) \subseteq Packets \ {Nothing} /\ Len(q) <= QMax
+    /\ pkt \in Packets /\ errs \in 0..2
     /\ disc \in {"none", "wait", "done"}
     /\ net \subseteq Gens /\ ready \subseteq Gens /\ unregs \subseteq Gens
     /\ ready # {} => disc = "wait"
@@ -492,6 +512,7 @@ Symmetry == Permutations(ExtCbs)
 NoSpin == errs <= 1
 
 \* A packet reaches every listener that stays registered while it is handed out.
+\* (The StaleAnswer fix drops packets of a server we have left on purpose.)
 EveryListenerGetsIt == ~missed
 
 \* discover_ip uses the answer to its own question.

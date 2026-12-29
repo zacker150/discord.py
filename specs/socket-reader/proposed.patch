@@ -1,0 +1,167 @@
+diff --git a/discord/voice_state.py b/discord/voice_state.py
+index 3e055e5..655084b 100644
+--- a/discord/voice_state.py
++++ b/discord/voice_state.py
+@@ -43,6 +43,7 @@ import select
+ import socket
+ import asyncio
+ import logging
++import sys
+ import threading
+ 
+ from typing import TYPE_CHECKING, Optional, Dict, List, Callable, Coroutine, Any, Set, Tuple
+@@ -84,59 +85,77 @@ __all__ = ('VoiceConnectionState',)
+ _log = logging.getLogger(__name__)
+ 
+ 
++def _wait_readable(sock: socket.socket, timeout: float) -> bool:
++    # select() can't watch a descriptor of 1024 or more. Windows has no poll(), and no such limit either.
++    if sys.platform != 'win32':
++        poller = select.poll()
++        poller.register(sock, select.POLLIN)
++        return bool(poller.poll(timeout * 1000))
++    readable, _, _ = select.select([sock], [], [], timeout)
++    return bool(readable)
++
++
+ class SocketReader(threading.Thread):
+     def __init__(self, state: VoiceConnectionState, *, start_paused: bool = True) -> None:
+         super().__init__(daemon=True, name=f'voice-socket-reader:{id(self):#x}')
+         self.state: VoiceConnectionState = state
+         self.start_paused = start_paused
++        # Any thread can call the methods below. Never held while calling a callback.
++        self._lock = threading.RLock()
+         self._callbacks: List[SocketReaderCallback] = []
+         self._running = threading.Event()
+         self._end = threading.Event()
+         # If we have paused reading due to having no callbacks
+-        self._idle_paused: bool = True
++        self._idle_paused: bool = False
++        # Not in run(), which can come after the first calls.
++        if not start_paused:
++            self._running.set()
+ 
+     def register(self, callback: SocketReaderCallback) -> None:
+-        self._callbacks.append(callback)
+-        if self._idle_paused:
+-            self._idle_paused = False
+-            self._running.set()
++        with self._lock:
++            self._callbacks.append(callback)
++            if self._idle_paused:
++                self._idle_paused = False
++                self._running.set()
+ 
+     def unregister(self, callback: SocketReaderCallback) -> None:
+-        try:
+-            self._callbacks.remove(callback)
+-        except ValueError:
+-            pass
+-        else:
+-            if not self._callbacks and self._running.is_set():
++        with self._lock:
++            try:
++                self._callbacks.remove(callback)
++            except ValueError:
++                return
++            # Once stopped, clearing running could leave the thread waiting forever.
++            if not self._callbacks and self._running.is_set() and not self._end.is_set():
+                 # If running is not set, we are either explicitly paused and
+                 # should be explicitly resumed, or we are already idle paused
+                 self._idle_paused = True
+                 self._running.clear()
+ 
+     def pause(self) -> None:
+-        self._idle_paused = False
+-        self._running.clear()
++        with self._lock:
++            if self._end.is_set():
++                return
++            self._idle_paused = False
++            self._running.clear()
+ 
+     def resume(self, *, force: bool = False) -> None:
+-        if self._running.is_set():
+-            return
+-        # Don't resume if there are no callbacks registered
+-        if not force and not self._callbacks:
+-            # We tried to resume but there was nothing to do, so resume when ready
+-            self._idle_paused = True
+-            return
+-        self._idle_paused = False
+-        self._running.set()
++        with self._lock:
++            if self._running.is_set():
++                return
++            # Don't resume if there are no callbacks registered
++            if not force and not self._callbacks:
++                # We tried to resume but there was nothing to do, so resume when ready
++                self._idle_paused = True
++                return
++            self._idle_paused = False
++            self._running.set()
+ 
+     def stop(self) -> None:
+-        self._end.set()
+-        self._running.set()
++        with self._lock:
++            self._end.set()
++            self._running.set()
+ 
+     def run(self) -> None:
+-        self._end.clear()
+-        self._running.set()
+-        if self.start_paused:
+-            self.pause()
+         try:
+             self._do_run()
+         except Exception:
+@@ -152,11 +171,11 @@ class SocketReader(threading.Thread):
+                 self._running.wait()
+                 continue
+ 
+-            # Since this socket is a non blocking socket, select has to be used to wait on it for reading.
++            # Since this socket is a non blocking socket, we have to wait until it can be read.
+             # On Linux, it doesn't notice another thread closing the socket, so the timeout is how long
+             # a reconnect can wait for this thread to start reading the new one.
+             try:
+-                readable, _, _ = select.select([self.state.socket], [], [], 0.25)
++                readable = _wait_readable(self.state.socket, 0.25)
+             except (ValueError, TypeError, OSError) as e:
+                 _log.debug(
+                     'Select error handling socket in reader, this should be safe to ignore: %s: %s', e.__class__.__name__, e
+@@ -168,15 +187,28 @@ class SocketReader(threading.Thread):
+                 continue
+ 
+             try:
+-                data = self.state.socket.recv(2048)
++                data, sender = self.state.socket.recvfrom(2048)
+             except OSError:
+                 _log.debug('Error reading from socket in %s, this should be safe to ignore', self, exc_info=True)
+             else:
+-                for cb in self._callbacks:
+-                    try:
+-                        cb(data)
+-                    except Exception:
+-                        _log.exception('Error calling %s in %s', cb, self)
++                self._deliver(data, sender)
++
++    def _deliver(self, data: bytes, sender: Any) -> None:
++        # A copy, because callbacks come and go while we call them. It's taken before looking at the server,
++        # so a callback for a new server can't get a packet from the old one.
++        callbacks = list(self._callbacks)
++        try:
++            server = self.state.socket.getpeername()
++        except OSError:
++            server = sender  # Not connected.
++        if sender != server:
++            # It has been waiting since before the socket was connected to another server.
++            return
++        for cb in callbacks:
++            try:
++                cb(data)
++            except Exception:
++                _log.exception('Error calling %s in %s', cb, self)
+ 
+ 
+ class ConnectionFlowState(Enum):
