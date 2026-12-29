@@ -20,7 +20,8 @@ import aiohttp
 import davey
 import nacl.secret
 
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', '..')))
+# DISCORD_PATH points at another copy of the library, such as one with ../proposed.patch applied.
+sys.path.insert(0, os.environ.get('DISCORD_PATH') or os.path.join(os.path.dirname(__file__), '..', '..', '..'))
 
 from discord.voice_client import VoiceClient  # noqa: E402
 
@@ -92,6 +93,11 @@ class Mls:
     def _propose(self, epoch, proposal):
         content = b'\x00\x01\x00\x01' + vec(self.group_id) + struct.pack('>QBI', epoch, 2, 0) + vec(b'') + b'\x02' + proposal
         return b'\x00' + vec(content + vec(self._sign(vec(b'MLS 1.0 FramedContentTBS') + vec(content))))
+
+    @staticmethod
+    def batch(*proposals):
+        """Several proposals in one frame."""
+        return b'\x00' + vec(b''.join(p[2 if p[1] < 64 else 3 :] for p in proposals))
 
     def add(self, epoch, key_package):
         return self._propose(epoch, struct.pack('>H', 1) + key_package)

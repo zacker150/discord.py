@@ -27,7 +27,7 @@ async def main():
     await asyncio.sleep(0.05)
     heard = [alice.hears(frame) for frame in voice.audio]
     detail += f', frames sent=5 dropped={discord.bot._dave_frames_dropped} heard={len(heard)}'
-    if NEW_DAVEY:  # The two calls the library leaves out are all that is missing.
+    if NEW_DAVEY and not heard:  # The two calls the library leaves out are all that is missing.
         session.prepare_transition(7, 1)
         session.execute_transition(7)
         discord.bot.send_audio_packet(b'\xfcopus frame', encode=False)

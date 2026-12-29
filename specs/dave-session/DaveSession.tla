@@ -15,18 +15,20 @@
 (* without releasing `dave_lock`.  Every such stretch that touches DAVE    *)
 (* state holds the lock, so other threads see it as one step.              *)
 (***************************************************************************)
-EXTENDS Naturals, Sequences, FiniteSets
+EXTENDS Naturals, Sequences, FiniteSets, TLC
 
 CONSTANTS
   Fixed,         \* Names of the bugs treated as fixed.
   Events,        \* Which optional things may happen.
   MaxEvents,     \* How many of them may happen in one run, in any mix.
   MaxAdds,       \* How often the server adds the client; CapNotHit checks it.
+  OldDavey,      \* TRUE: davey before 0.2.0, FALSE: 0.2.0 and later.
+  Crossing,      \* TRUE: the server uses a key package that was sent before its opcode 24 arrived.
   ReadyFlag      \* TRUE: can_encrypt asks session.ready, FALSE: session.can_encrypt.
 
 Bugs == {"NoDaveyTransitions", "LostSender", "StaleChannel", "PlaintextAfterReset",
-         "LateDowngrade", "StuckPassthrough", "IgnoredCommitAcked", "PhantomExecuted"}
-AllEvents == {"drop", "moveStateFirst", "moveServerFirst", "sendFails", "bad", "stale",
+         "LateDowngrade", "StuckPassthrough", "IgnoredCommitAcked", "PhantomExecuted", "KeyPackageChase"}
+AllEvents == {"drop", "moveStateFirst", "moveServerFirst", "sendFails", "bad",
               "churn", "downgrade", "upgrade", "sole"}
 ASSUME Fixed \subseteq Bugs /\ Events \subseteq AllEvents
 Fix(b) == b \in Fixed
@@ -52,6 +54,7 @@ VARIABLES
   grp, est,  \* The number of the current group state, and whether the group is established.
   mem, kp,   \* Whether it counts the client as a member; the key package it holds.
   sent,      \* Whether it sent its external sender on this connection.
+  asked,     \* Whether it sent the client the proposals for a first group.
   nextT, adds, events,
   \* What the properties look at
   told,      \* The version the server's frames have told the client is in force.
@@ -60,7 +63,7 @@ VARIABLES
 
 lib == <<ver, pend, downg, saved, sess>>
 net == <<toC, toS>>
-server == <<ann, exe, out, grp, est, mem, kp, sent, nextT, adds>>
+server == <<ann, exe, out, grp, est, mem, kp, sent, asked, nextT, adds>>
 vars == <<conn, chan, lib, pc, cur, player, lock, net, server, events, told, failed, bad>>
 
 NoSession == [has |-> FALSE, sender |-> FALSE, group |-> 0, props |-> FALSE, key |-> 0,
@@ -86,16 +89,20 @@ VerOf(t) == (CHOOSE p \in pend : p[1] = t)[2]
 Known(t) == \E p \in pend : p[1] = t
 Without(t) == {p \in pend : p[1] # t}
 
+\* A frame to the server.  x: the server has replaced the group meanwhile, and the client hasn't heard yet.
+ToServer(r) == Append(toS, [x |-> \E i \in DOMAIN toC : toC[i].t = "epoch"] @@ r)
+Cross(q) == [i \in DOMAIN q |-> [q[i] EXCEPT !.x = TRUE]]
+
 \* davey: DaveSession.apply_transition
 Apply(s, v) == IF v = 0 THEN [s EXCEPT !.group = NONE, !.props = FALSE, !.key = 0, !.pending = {}]
                ELSE [s EXCEPT !.key = IF s.group > OWN THEN s.group ELSE 0]
-\* davey: DaveSession.prepare_transition.  The library doesn't call it.
+\* davey: DaveSession.prepare_transition, since 0.2.0.  The library doesn't call it.
 Prepare(s, t, v) ==
-  IF ~Fix("NoDaveyTransitions") \/ ~s.has THEN s
+  IF OldDavey \/ ~Fix("NoDaveyTransitions") \/ ~s.has THEN s
   ELSE LET r == [s EXCEPT !.ready = @ \/ (v = 1 /\ s.group > OWN)]
        IN IF t = 0 THEN Apply(r, v) ELSE [r EXCEPT !.pending = @ \cup {<<t, v>>}]
 \* davey: DaveSession.execute_transition.  The library doesn't call it.
-Execute(s, t) ==
+Execute(s, t) ==   \* Without prepare_transition, s.pending is empty.
   LET mine == {p \in s.pending : p[1] = t}
   IN IF mine = {} THEN s
      ELSE Apply([s EXCEPT !.pending = @ \ mine], (CHOOSE p \in mine : TRUE)[2])
@@ -104,7 +111,8 @@ Execute(s, t) ==
 (* The event loop: one frame from the server.  The first part of a handler  *)
 (* runs together with taking the frame.                                     *)
 
-Take(kind) == /\ conn \in {"open", "connected"} /\ Idle /\ toC # <<>> /\ Head(toC).t = kind
+\* After a failed send, frames that had already arrived are still read before the closure.
+Take(kind) == /\ conn \in {"open", "connected", "broken"} /\ Idle /\ toC # <<>> /\ Head(toC).t = kind
               /\ conn = "open" => kind \in {"desc", "sender"}
               /\ lock = "free"
               /\ toC' = Tail(toC)
@@ -171,13 +179,15 @@ HandleEpoch ==
   /\ pc' = "reinit"
   /\ UNCHANGED <<conn, chan, downg, saved, sess, cur, player, lock, toS, server, events, told, failed, bad>>
 
-\* _handle_dave_binary: MLS_PROPOSALS.  Proposals for another state of the group raise ValueError.
+\* _handle_dave_binary: MLS_PROPOSALS.  davey raises ValueError for proposals for another state of the group, and for
+\* a user the client doesn't know to be in the call (good is FALSE).
 HandleProposals ==
   /\ Take("proposals")
   /\ IF ~sess.has THEN UNCHANGED <<sess, pc>>
-     ELSE IF sess.gid /\ sess.group = msg.g
+     ELSE IF msg.good /\ sess.group = msg.g /\ (sess.gid \/ sess.group > OWN)
           THEN sess' = [sess EXCEPT !.props = TRUE] /\ pc' = "sendCommit"
-          ELSE pc' = "reinit" /\ UNCHANGED sess
+          ELSE /\ pc' = IF Fix("KeyPackageChase") /\ sess.group <= OWN THEN "idle" ELSE "reinit"
+               /\ UNCHANGED sess
   /\ UNCHANGED <<conn, chan, ver, pend, downg, saved, cur, player, lock, toS, server, events, told, failed, bad>>
 
 \* What follows a commit or welcome that davey applied (s is the session after it).
@@ -195,34 +205,39 @@ Joined(s) ==
           /\ sess' = Prepare(s, msg.id, ver)
           /\ pc' = "sendReady" /\ UNCHANGED <<told, downg>>
 
+\* davey: process_welcome and process_commit.  Before 0.2.0 they installed the new keys at once.
+Processed == [sess EXCEPT !.group = msg.g, !.props = FALSE,
+                          !.key = IF OldDavey THEN msg.g ELSE @, !.ready = OldDavey \/ @]
+
 Refused == cur' = msg.id /\ failed' = TRUE /\ pc' = "sendInvalid" /\ UNCHANGED <<pend, downg, sess, told>>
 
 \* _handle_dave_binary: MLS_WELCOME, with davey's process_welcome
 HandleWelcome ==
   /\ Take("welcome")
   /\ IF ~sess.has THEN UNCHANGED <<pend, downg, sess, pc, cur, told, failed>>
-     ELSE IF msg.good /\ msg.kp = "new" /\ sess.sender /\ sess.gid /\ sess.group <= OWN
-          THEN Joined([sess EXCEPT !.group = msg.g, !.props = FALSE])
+     ELSE IF msg.good /\ msg.kp = "new" /\ sess.sender /\ (sess.gid \/ OldDavey) /\ sess.group <= OWN
+          THEN Joined(Processed)
           ELSE Refused
   /\ UNCHANGED <<conn, chan, ver, saved, player, lock, toS, server, events, bad>>
 
 \* _handle_dave_binary: MLS_ANNOUNCE_COMMIT_TRANSITION, with davey's process_commit.
-\* davey returns False when there is nothing the commit could apply to.
+\* When there is nothing the commit could apply to, davey returns False; before 0.2.0 it raised an exception.
 CommitIgnored == sess.group = NONE \/ (sess.group = OWN /\ ~sess.props)
 HandleCommit ==
   /\ Take("commit")
   /\ IF ~sess.has THEN UNCHANGED <<pend, downg, sess, pc, cur, told, failed, bad>>
      ELSE IF CommitIgnored
           THEN /\ IF Fix("IgnoredCommitAcked")
-                  THEN UNCHANGED <<pend, pc, cur, bad>>
+                  THEN UNCHANGED <<pend, downg, sess, pc, cur, told, failed, bad>>
+                  ELSE IF OldDavey THEN Refused /\ UNCHANGED bad
                   ELSE /\ cur' = msg.id
                        /\ pend' = Without(msg.id) \cup {<<msg.id, ver>>}
                        /\ pc' = "sendReady"
                        /\ Break({"ReadyWithoutGroup"})
-               /\ UNCHANGED <<downg, sess, told, failed>>
-          ELSE /\ IF /\ msg.good /\ sess.props /\ sess.gid
+                       /\ UNCHANGED <<downg, sess, told, failed>>
+          ELSE /\ IF /\ msg.good /\ sess.props
                      /\ IF msg.own THEN sess.group = OWN /\ msg.kp = "new" ELSE sess.group = msg.g - 1
-                  THEN Joined([sess EXCEPT !.group = msg.g, !.props = FALSE])
+                  THEN Joined(Processed)
                   ELSE Refused
                /\ UNCHANGED bad
   /\ UNCHANGED <<conn, chan, ver, saved, player, lock, toS, server, events>>
@@ -231,7 +246,7 @@ HandleCommit ==
 Reinit ==
   /\ pc \in {"reinit", "reinitFirst"} /\ lock = "free"
   /\ LET gid == chan = "ok"
-         same == sess.has /\ sess.gid = gid
+         same == sess.has /\ sess.gid = gid /\ ~OldDavey   \* davey 0.2.0 and later keep the keys for the same channel.
          sender == IF sess.has THEN sess.sender ELSE saved
          clean == [sess EXCEPT !.props = FALSE, !.pending = {}]
      IN IF ver = 1
@@ -246,15 +261,15 @@ Reinit ==
              /\ pc' = "idle"
              /\ UNCHANGED <<net, kp>>
   /\ UNCHANGED <<conn, chan, ver, pend, downg, saved, cur, player, lock, ann, exe, out, grp, est, mem, sent,
-                 nextT, adds, events, told, failed, bad>>
+                 asked, nextT, adds, events, told, failed, bad>>
 
 (* The awaits.  Another task can run here, and the connection can be lost.  *)
 Awaits == {"sendReady", "sendInvalid", "sendKey", "sendFirstKey", "sendCommit"}
 Send ==
   /\ pc \in Awaits /\ conn \in {"open", "connected"}
-  /\ toS' = CASE pc = "sendInvalid" -> Append(toS, [t |-> "invalid"])
-              [] pc \in {"sendKey", "sendFirstKey"} -> Append(toS, [t |-> "key", kp |-> "new"])
-              [] pc = "sendCommit" /\ sess.group = OWN -> Append(toS, [t |-> "commit", kp |-> "new"])
+  /\ toS' = CASE pc = "sendInvalid" -> ToServer([t |-> "invalid"])
+              [] pc \in {"sendKey", "sendFirstKey"} -> ToServer([t |-> "key", kp |-> "new"])
+              [] pc = "sendCommit" /\ sess.group = OWN -> ToServer([t |-> "commit", kp |-> "new"])
               [] OTHER -> toS      \* Ready frames don't change what this server does: it also has a timeout.
   /\ pc' = CASE pc = "sendInvalid" -> "reinit" [] pc = "sendFirstKey" -> "described" [] OTHER -> "idle"
   /\ UNCHANGED <<conn, chan, lib, cur, player, lock, toC, server, events, told, failed, bad>>
@@ -265,6 +280,10 @@ SendFails ==
   /\ pc \in Awaits /\ conn = "connected"
   /\ conn' = "broken" /\ pc' = "idle"
   /\ UNCHANGED <<chan, lib, cur, player, lock, net, server, told, failed, bad>>
+
+SendFailsAgain ==
+  /\ pc \in Awaits /\ conn = "broken" /\ pc' = "idle"
+  /\ UNCHANGED <<conn, chan, lib, cur, player, lock, net, server, events, told, failed, bad>>
 
 -----------------------------------------------------------------------------
 (* The connection, only as far as it matters here *)
@@ -279,12 +298,12 @@ Connected ==
 \* disconnect); the event loop can't get here in the middle of anything else.
 Lose(why) ==
   /\ May(why) /\ Used
-  /\ conn = "connected" /\ pc \in Awaits \cup {"idle"}
+  /\ conn \in {"open", "connected"} /\ pc \in Awaits \cup {"idle"}
   /\ conn' = "lost" /\ pc' = "idle"
   /\ chan' = CASE why = "moveStateFirst" -> "ok" [] why = "moveServerFirst" -> "late" [] OTHER -> chan
   /\ UNCHANGED <<lib, cur, player, lock, net, server, told, failed, bad>>
 Notice ==
-  /\ conn = "broken" /\ conn' = "lost"
+  /\ conn = "broken" /\ Idle /\ conn' = "lost"
   /\ UNCHANGED <<chan, lib, pc, cur, player, lock, net, server, events, told, failed, bad>>
 
 \* VoiceConnectionState._reset_dave_state
@@ -302,12 +321,13 @@ Greetings(v) ==
   IN {<<s, d>>} \cup (IF v = 1 THEN {<<d, s>>} ELSE {<<d>>})
 Welcomed(v, q) ==
   /\ toC' = q /\ toS' = <<>> /\ ann' = v /\ exe' = v /\ out' = <<>> /\ mem' = FALSE /\ kp' = "none"
-  /\ sent' = (Len(q) = 2)
+  /\ sent' = (Len(q) = 2) /\ asked' = FALSE
+  /\ grp' = OWN /\ nextT' = 1 /\ adds' = 0      \* Nothing of the old connection is left that could refer to them.
 Open ==
   /\ conn = "fresh" /\ conn' = "open"
   /\ \E v \in 0..1 : \E q \in Greetings(v) : Welcomed(v, q)
   /\ \E e \in BOOLEAN : est' = e
-  /\ UNCHANGED <<chan, lib, pc, cur, player, lock, grp, nextT, adds, events, told, failed, bad>>
+  /\ UNCHANGED <<chan, lib, pc, cur, player, lock, events, told, failed, bad>>
 
 \* voice_state_update, when a move's server event came first
 ChannelEvent ==
@@ -354,80 +374,83 @@ ServerReceive ==
   /\ Up /\ toS # <<>>
   /\ toS' = Tail(toS)
   /\ LET m == Head(toS)
-     IN \/ m.t = "invalid" /\ mem' = FALSE /\ kp' = "none"
-           /\ UNCHANGED <<toC, out, grp, est, nextT, adds, exe>>
-        \/ m.t = "key" /\ mem' = FALSE /\ kp' = m.kp
-           /\ UNCHANGED <<toC, out, grp, est, nextT, adds, exe>>
-        \/ m.t = "commit" /\ UNCHANGED <<toC, out, grp, est, mem, kp, nextT, adds, exe>>
-        \* The client's own first commit wins, and creates the group.
-        \/ /\ m.t = "commit" /\ ~est /\ ~mem /\ ann = 1 /\ Room(1) /\ adds < MaxAdds
-           /\ Push(<<[t |-> "commit", id |-> nextT, g |-> grp + 1, good |-> TRUE, own |-> TRUE, kp |-> m.kp]>>)
-           /\ grp' = grp + 1 /\ est' = TRUE /\ mem' = TRUE /\ kp' = "none"
-           /\ out' = Append(out, <<nextT, 1>>) /\ nextT' = nextT + 1 /\ adds' = adds + 1 /\ UNCHANGED exe
-  /\ UNCHANGED <<client, ann, sent, events>>
+         Ignore == UNCHANGED <<toC, out, grp, est, mem, kp, nextT, adds>>
+     IN CASE m.x /\ (m.t # "key" \/ ~Crossing) -> Ignore
+          [] m.t = "invalid" -> mem' = FALSE /\ kp' = "none" /\ UNCHANGED <<toC, out, grp, est, nextT, adds>>
+          [] m.t = "key" -> mem' = FALSE /\ kp' = m.kp /\ UNCHANGED <<toC, out, grp, est, nextT, adds>>
+          [] OTHER ->
+             \/ Ignore
+             \* The client's own first commit wins, and creates the group.
+             \/ /\ ~est /\ ~mem /\ ann = 1 /\ Room(1) /\ adds < MaxAdds
+                /\ Push(<<[t |-> "commit", id |-> nextT, g |-> grp + 1, good |-> TRUE, own |-> TRUE, kp |-> m.kp]>>)
+                /\ grp' = grp + 1 /\ est' = TRUE /\ mem' = TRUE /\ kp' = "none"
+                /\ out' = Append(out, <<nextT, 1>>) /\ nextT' = nextT + 1 /\ adds' = adds + 1
+  /\ UNCHANGED <<client, ann, exe, sent, asked, events>>
 
 \* The first people in a call each get proposals to add the others.
 ServerFirstProposals ==
-  /\ Up /\ ~est /\ ~mem /\ kp = "new" /\ ann = 1 /\ Room(1) /\ toS = <<>>
-  /\ ~sess.props /\ \A i \in DOMAIN toC : toC[i].t # "proposals"
-  /\ Push(<<[t |-> "proposals", g |-> OWN]>>)
-  /\ UNCHANGED <<client, toS, server, events>>
+  /\ Up /\ ~est /\ ~mem /\ kp # "none" /\ ann = 1 /\ sent /\ ~asked /\ Room(1)
+  /\ Push(<<[t |-> "proposals", g |-> OWN, good |-> TRUE]>>)
+  /\ asked' = TRUE
+  /\ UNCHANGED <<client, toS, ann, exe, out, grp, est, mem, kp, sent, nextT, adds, events>>
 
-\* The others commit the client's key package.  Transition 0 is for a first group, and takes effect at once.
+\* The others commit the client's key package: the newest one the server has, though the client may have replaced it.
+\* The proposals, their commit and the welcome are one step: only the welcome reaches the client.  Transition 0 is for a first group, and takes effect at once.
 Add(good, id) ==
-  /\ Up /\ ~mem /\ ann = 1 /\ sent /\ Room(1) /\ adds < MaxAdds
+  /\ Up /\ ~mem /\ kp # "none" /\ ann = 1 /\ sent /\ Room(1) /\ adds < MaxAdds
   /\ id = 0 => (~est /\ out = <<>>)
+  /\ chan = "late" => adds < 2     \* The move's event comes before the server has tried many times.
   /\ Push(<<[t |-> "welcome", id |-> id, g |-> grp + 1, good |-> good, kp |-> kp]>>)
   /\ grp' = grp + 1 /\ est' = TRUE /\ mem' = TRUE /\ kp' = "none" /\ adds' = adds + 1
   /\ IF id = 0 THEN exe' = 1 /\ UNCHANGED <<out, nextT>>
      ELSE out' = Append(out, <<id, 1>>) /\ nextT' = nextT + 1 /\ UNCHANGED exe
-  /\ UNCHANGED <<client, toS, ann, sent>>
-ServerAdd == /\ kp = "new" /\ toS = <<>> /\ \E id \in {0, nextT} : Add(TRUE, id)
-             /\ UNCHANGED events
-\* A welcome the client can't use: damaged, or for a key package it has replaced meanwhile.
-ServerAddBadly == \/ May("bad") /\ kp # "none" /\ Used /\ \E id \in {0, nextT} : Add(FALSE, id)
-                  \/ May("stale") /\ kp # "none" /\ (kp = "old" \/ toS # <<>>) /\ Used /\ Add(TRUE, nextT)
+  /\ UNCHANGED <<client, toS, ann, sent, asked>>
+ServerAdd == (\E id \in {0, nextT} : Add(TRUE, id)) /\ UNCHANGED events
+\* Another member made a welcome that the client can't use.  The server can't check it.
+ServerAddBadly == May("bad") /\ Used /\ \E id \in {0, nextT} : Add(FALSE, id)
 
 \* Someone else joins or leaves: proposals and the commit that wins.
 ServerChurn ==
   /\ May("churn") /\ Up /\ mem /\ ann = 1 /\ Room(2)
-  /\ \E good \in {TRUE} \cup (IF May("bad") THEN {FALSE} ELSE {}) :
-       Push(<<[t |-> "proposals", g |-> grp],
-              [t |-> "commit", id |-> nextT, g |-> grp + 1, good |-> good, own |-> FALSE]>>)
+  /\ \E p, c \in {TRUE} \cup (IF "bad" \in Events THEN {FALSE} ELSE {}) :
+       Push(<<[t |-> "proposals", g |-> grp, good |-> p],
+              [t |-> "commit", id |-> nextT, g |-> grp + 1, good |-> c, own |-> FALSE]>>)
   /\ Used
   /\ grp' = grp + 1 /\ out' = Append(out, <<nextT, 1>>) /\ nextT' = nextT + 1
-  /\ UNCHANGED <<client, toS, ann, exe, est, mem, kp, sent, adds>>
+  /\ UNCHANGED <<client, toS, ann, exe, est, mem, kp, sent, asked, adds>>
 
 \* Everybody is ready, or the server's timeout passed.
 ServerExecute ==
   /\ Up /\ out # <<>> /\ Room(1)
   /\ Push(<<[t |-> "execute", id |-> Head(out)[1], v |-> Head(out)[2]]>>)
   /\ out' = Tail(out) /\ exe' = Head(out)[2]
-  /\ UNCHANGED <<client, toS, ann, grp, est, mem, kp, sent, nextT, adds, events>>
+  /\ UNCHANGED <<client, toS, ann, grp, est, mem, kp, sent, asked, nextT, adds, events>>
 
 \* A client without DAVE joins.
 ServerDowngrade ==
-  /\ May("downgrade") /\ Used /\ conn = "connected" /\ ann = 1 /\ Room(1)
+  /\ May("downgrade") /\ Used /\ conn \in {"open", "connected"} /\ ann = 1 /\ Room(1)
   /\ Push(<<[t |-> "prepare", id |-> nextT, v |-> 0]>>)
   /\ ann' = 0 /\ out' = Append(out, <<nextT, 0>>) /\ nextT' = nextT + 1
-  /\ UNCHANGED <<client, toS, exe, grp, est, mem, kp, sent, adds>>
+  /\ UNCHANGED <<client, toS, exe, grp, est, mem, kp, sent, asked, adds>>
 
 \* The last client without DAVE leaves.  An unfinished downgrade is dropped, or still executed.
 ServerUpgrade ==
-  /\ May("upgrade") /\ Used /\ conn = "connected" /\ ann = 0 /\ Room(2)
+  /\ May("upgrade") /\ Used /\ conn \in {"open", "connected"} /\ ann = 0 /\ Room(2)
   /\ LET e == [t |-> "epoch"]
          s == [t |-> "sender"]
      IN IF sent THEN Push(<<e>>) ELSE Push(<<e, s>>) \/ Push(<<s, e>>)
+  /\ toS' = Cross(toS) /\ asked' = FALSE
   /\ sent' = TRUE /\ ann' = 1 /\ est' = FALSE /\ mem' = FALSE /\ kp' = "none"
   /\ out' = out \/ out' = SelectSeq(out, LAMBDA p : FALSE)
-  /\ UNCHANGED <<client, toS, exe, grp, nextT, adds>>
+  /\ UNCHANGED <<client, exe, grp, nextT, adds>>
 
 \* Everybody else leaves: a new group, executed at once.  Later someone joins again.
 ServerSoleMember ==
   /\ May("sole") /\ Used /\ Up /\ mem /\ ann = 1 /\ Room(2)
   /\ Push(<<[t |-> "epoch"], [t |-> "prepare", id |-> 0, v |-> 1]>>)
+  /\ toS' = Cross(toS) /\ asked' = FALSE
   /\ est' = FALSE /\ mem' = FALSE /\ kp' = "none" /\ out' = <<>> /\ exe' = 1
-  /\ UNCHANGED <<client, toS, ann, grp, sent, nextT, adds>>
+  /\ UNCHANGED <<client, ann, grp, sent, nextT, adds>>
 
 -----------------------------------------------------------------------------
 Init ==
@@ -436,11 +459,11 @@ Init ==
   /\ pc = "idle" /\ cur = 0 /\ player = "idle" /\ lock = "free"
   /\ toC = <<>> /\ toS = <<>>
   /\ ann = 0 /\ exe = 0 /\ out = <<>> /\ grp = OWN /\ est = FALSE /\ mem = FALSE /\ kp = "none"
-  /\ sent = FALSE /\ nextT = 1 /\ adds = 0 /\ events = 0
+  /\ sent = FALSE /\ asked = FALSE /\ nextT = 1 /\ adds = 0 /\ events = 0
   /\ told = 0 /\ failed = FALSE /\ bad = {}
 
 Loop == \/ HandleDescription \/ HandleSender \/ HandlePrepare \/ ExecuteNow \/ HandleExecute \/ HandleEpoch
-        \/ HandleProposals \/ HandleWelcome \/ HandleCommit \/ Reinit \/ Send \/ Connected
+        \/ HandleProposals \/ HandleWelcome \/ HandleCommit \/ Reinit \/ Send \/ SendFailsAgain \/ Connected
 Connection == Notice \/ Reset \/ Open
 ServerMust == ServerReceive \/ ServerExecute
 Next == \/ Loop \/ Connection \/ ServerMust \/ ServerAdd \/ ChannelEvent \/ SendFails
@@ -450,10 +473,12 @@ Next == \/ Loop \/ Connection \/ ServerMust \/ ServerAdd \/ ChannelEvent \/ Send
         \/ ServerDowngrade \/ ServerUpgrade \/ ServerSoleMember
 
 \* What has to happen eventually.  Nothing is assumed about the optional events.
-Fairness == /\ SF_vars(Loop) /\ SF_vars(Connection) /\ WF_vars(ChannelEvent)
+Fairness == /\ SF_vars(Loop) /\ SF_vars(Connection) /\ SF_vars(ChannelEvent)
             /\ WF_vars(ServerReceive) /\ WF_vars(ServerExecute) /\ WF_vars(ServerAdd)
             /\ SF_vars(PlayerSend) /\ WF_vars(Unlock)
 Spec == Init /\ [][Next]_vars /\ Fairness
+\* The same, but a receive extension may keep `dave_lock` forever.  Only the AssumptionUnlock configs use it.
+SpecWithoutUnlock == Init /\ [][Next]_vars /\ SF_vars(Loop) /\ SF_vars(Connection) /\ SF_vars(PlayerSend)
 
 -----------------------------------------------------------------------------
 (* Safety *)

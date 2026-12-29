@@ -1,0 +1,234 @@
+--- a/discord/gateway.py
++++ b/discord/gateway.py
+@@ -1080,19 +1080,19 @@
+                     protocol_version,
+                 )
+                 with state.dave_lock:
+-                    state.dave_pending_transitions[transition_id] = protocol_version
+                     needs_session = protocol_version > 0 and state.dave_session is None
+                     if protocol_version == 0 and state.dave_session is not None:
+                         state.dave_session.set_passthrough_mode(True, 120)
+                     elif needs_session:
+                         state.dave_protocol_version = protocol_version
++                    state._prepare_transition(transition_id, protocol_version)
+                 if needs_session:
+                     await state.reinit_dave_session()
+ 
+                 self._call_dave_callback(state.voice_client.on_dave_transition_prepared, transition_id, protocol_version)
+ 
+                 if transition_id == 0:
+-                    await state._execute_transition(transition_id)
++                    state._transition_executed(protocol_version)
+                     self._call_dave_callback(
+                         state.voice_client.on_dave_transition_executed, transition_id, state.dave_protocol_version
+                     )
+@@ -1100,10 +1100,10 @@
+                     await self.send_transition_ready(transition_id)
+             elif op == self.DAVE_EXECUTE_TRANSITION:
+                 _log.debug('Executing DAVE transition id %d', transition_id)
+-                await state._execute_transition(transition_id)
+-                self._call_dave_callback(
+-                    state.voice_client.on_dave_transition_executed, transition_id, state.dave_protocol_version
+-                )
++                if await state._execute_transition(transition_id):
++                    self._call_dave_callback(
++                        state.voice_client.on_dave_transition_executed, transition_id, state.dave_protocol_version
++                    )
+             elif op == self.DAVE_PREPARE_EPOCH:
+                 epoch = data['epoch']
+                 protocol_version = data['protocol_version']
+@@ -1113,6 +1113,8 @@
+                 if epoch == 1:
+                     with state.dave_lock:
+                         state.dave_protocol_version = protocol_version
++                        # They were for the group this one replaces.
++                        state.dave_pending_transitions.clear()
+                     await state.reinit_dave_session()
+                 self._call_dave_callback(state.voice_client.on_dave_epoch_prepared, epoch, protocol_version)
+         except Exception:
+@@ -1136,6 +1138,9 @@
+         state = self._connection
+ 
+         try:
++            if op == self.MLS_EXTERNAL_SENDER:
++                with state.dave_lock:
++                    state.dave_external_sender = payload
+             if state.dave_session is not None:
+                 await self._handle_dave_binary(op, msg)
+         except Exception:  # noqa: BLE001 - contain handler failures at the polling boundary
+@@ -1174,6 +1179,11 @@
+                         expected_user_ids=expected_user_ids,
+                     )
+             except ValueError:
++                if not state.dave_session.epoch:
++                    # We aren't in the group, so these are for the one we just left. A new key package now would
++                    # make the one on its way useless.
++                    _log.debug('Ignoring MLS proposals while waiting to join the group', exc_info=True)
++                    return
+                 _log.warning('Invalid MLS proposals, re-keying', exc_info=True)
+                 await state.reinit_dave_session()
+                 return
+@@ -1189,12 +1199,18 @@
+                 if len(msg) < 5:
+                     raise ValueError('Missing MLS commit transition ID')
+                 transition_id = struct.unpack_from('>H', msg, 3)[0]
++                if state.dave_session.status in (davey.SessionStatus.inactive, davey.SessionStatus.pending):
++                    _log.debug('Ignoring MLS commit for transition id %d while waiting to join the group', transition_id)
++                    return
+                 with state.dave_lock:
+                     started = time.perf_counter()
+                     try:
+                         state.dave_session.process_commit(msg[5:])
+                     finally:
+                         self.dave_mls_processing_ms = (time.perf_counter() - started) * 1000
++                    state._prepare_transition(transition_id, state.dave_protocol_version)
++                    if transition_id == 0:
++                        state._transition_executed(state.dave_protocol_version)
+             except Exception:
+                 _log.exception('Failed to process MLS commit for transition id %d', transition_id)
+                 await state._recover_from_invalid_commit(transition_id)
+@@ -1202,8 +1218,6 @@
+                 state._log_dave_ready()
+                 # A transport failure must not invalidate an already applied commit.
+                 if transition_id != 0:
+-                    with state.dave_lock:
+-                        state.dave_pending_transitions[transition_id] = state.dave_protocol_version
+                     await self.send_transition_ready(transition_id)
+                 _log.debug('MLS commit processed for transition id %d', transition_id)
+         elif op == self.MLS_WELCOME:
+@@ -1218,6 +1232,9 @@
+                         state.dave_session.process_welcome(msg[5:])
+                     finally:
+                         self.dave_mls_processing_ms = (time.perf_counter() - started) * 1000
++                    state._prepare_transition(transition_id, state.dave_protocol_version)
++                    if transition_id == 0:
++                        state._transition_executed(state.dave_protocol_version)
+             except Exception:
+                 _log.exception('Failed to process MLS welcome for transition id %d', transition_id)
+                 await state._recover_from_invalid_commit(transition_id)
+@@ -1225,8 +1242,6 @@
+                 state._log_dave_ready()
+                 # A transport failure must not invalidate an already applied welcome.
+                 if transition_id != 0:
+-                    with state.dave_lock:
+-                        state.dave_pending_transitions[transition_id] = state.dave_protocol_version
+                     await self.send_transition_ready(transition_id)
+                 _log.debug('MLS welcome processed for transition id %d', transition_id)
+ 
+--- a/discord/voice_client.py
++++ b/discord/voice_client.py
+@@ -491,6 +491,9 @@
+     def _get_voice_packet(self, data: bytes) -> Optional[bytes]:
+         with self.dave_lock:
+             state = self._connection
++            if not state.is_connected():
++                # We may have been moved since the caller looked. A reset state looks like an unencrypted call.
++                return None
+             if state.dave_protocol_version > 0:
+                 session = state.dave_session
+                 if session is None or not state.can_encrypt:
+--- a/discord/voice_state.py
++++ b/discord/voice_state.py
+@@ -236,6 +236,8 @@
+         self.dave_pending_transitions: Dict[int, int] = {}
+         self.dave_downgraded: bool = False
+         self.dave_known_user_ids: Set[int] = set()
++        # The server may send it before there is a session, and won't send it again.
++        self.dave_external_sender: Optional[bytes] = None
+ 
+         self._state: ConnectionFlowState = ConnectionFlowState.disconnected
+         self._expecting_disconnect: bool = False
+@@ -288,7 +290,20 @@
+     @property
+     def can_encrypt(self) -> bool:
+         with self.dave_lock:
+-            return self.dave_protocol_version != 0 and self.dave_session is not None and self.dave_session.ready
++            return self.dave_protocol_version != 0 and self.dave_session is not None and self._dave_has_key(self.dave_session)
++
++    @staticmethod
++    def _dave_has_key(session: davey.DaveSession) -> bool:
++        # Since davey 0.2.0 a ready session can be without a key.
++        return getattr(session, 'can_encrypt', session.ready)
++
++    def _prepare_transition(self, transition_id: int, protocol_version: int) -> None:
++        """Get ready for a transition. Must be called with ``dave_lock`` held."""
++        if transition_id != 0:
++            self.dave_pending_transitions[transition_id] = protocol_version
++        # davey before 0.2.0 installs the keys as soon as it processes a commit or welcome.
++        if self.dave_session is not None and hasattr(self.dave_session, 'prepare_transition'):
++            self.dave_session.prepare_transition(transition_id, protocol_version)
+ 
+     def _reset_dave_state(self) -> None:
+         with self.dave_lock:
+@@ -304,6 +319,7 @@
+                 self.dave_pending_transitions.clear()
+                 self.dave_downgraded = False
+                 self.dave_known_user_ids.clear()
++                self.dave_external_sender = None
+ 
+     def _log_dave_ready(self) -> None:
+         with self.dave_lock:
+@@ -329,6 +345,8 @@
+                     self.dave_session.reinit(self.dave_protocol_version, self.user.id, channel.id)
+                 else:
+                     self.dave_session = davey.DaveSession(self.dave_protocol_version, self.user.id, channel.id)
++                    if self.dave_external_sender is not None:
++                        self.dave_session.set_external_sender(self.dave_external_sender)
+                 assert self.dave_session is not None
+                 key_package = self.dave_session.get_serialized_key_package()
+             else:
+@@ -351,27 +369,37 @@
+         await self.ws.send_as_json(payload)
+         await self.reinit_dave_session()
+ 
+-    async def _execute_transition(self, transition_id: int) -> None:
++    async def _execute_transition(self, transition_id: int) -> bool:
+         with self.dave_lock:
+             _log.debug('Executing transition id %d', transition_id)
+             if transition_id not in self.dave_pending_transitions:
+                 _log.warning("Received execute transition, but we don't have a pending transition for id %d", transition_id)
+-                return
++                return False
++
++            protocol_version = self.dave_pending_transitions.pop(transition_id)
++            if self.dave_session is not None and hasattr(self.dave_session, 'execute_transition'):
++                self.dave_session.execute_transition(transition_id)
++                if protocol_version == 0:
++                    self.dave_session_generation += 1  # davey dropped the group
++            self._transition_executed(protocol_version)
++            _log.debug('Transition id %d executed', transition_id)
++            return True
+ 
++    def _transition_executed(self, protocol_version: int) -> None:
++        with self.dave_lock:
+             old_version = self.dave_protocol_version
+-            self.dave_protocol_version = self.dave_pending_transitions.pop(transition_id)
++            self.dave_protocol_version = protocol_version
+ 
+             if old_version != self.dave_protocol_version and self.dave_protocol_version == 0:
+                 self.dave_downgraded = True
+                 _log.info('DAVE Session downgraded')
+-            elif self.dave_protocol_version > 0 and self.dave_downgraded:
+-                self.dave_downgraded = False
++            elif self.dave_protocol_version > 0:
++                # Always: a downgrade that was announced and never executed opened it too. This never extends it.
+                 if self.dave_session:
+                     self.dave_session.set_passthrough_mode(False, 10)
+-                _log.info('DAVE Session upgraded')
+-
+-            # In the future, the session should be signaled too, but for now theres just v1
+-            _log.debug('Transition id %d executed', transition_id)
++                if self.dave_downgraded:
++                    self.dave_downgraded = False
++                    _log.info('DAVE Session upgraded')
+ 
+     async def voice_state_update(self, data: GuildVoiceStatePayload) -> None:
+         channel_id = data['channel_id']
+@@ -403,6 +431,7 @@
+ 
+             else:
+                 self.state = ConnectionFlowState.got_both_voice_updates
++                self._update_voice_channel(channel_id)
+             return
+ 
+         if self.state is ConnectionFlowState.connected:
