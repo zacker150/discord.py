@@ -1,7 +1,16 @@
 diff --git a/discord/app_commands/checks.py b/discord/app_commands/checks.py
-index 0ee65de..1d0e201 100644
+index 0ee65de..ef594e9 100644
 --- a/discord/app_commands/checks.py
 +++ b/discord/app_commands/checks.py
+@@ -116,7 +116,7 @@ class Cooldown:
+         # the calculated tokens should be non-negative
+         tokens = max(self._tokens, 0)
+ 
+-        if current > self._window + self.per:
++        if current >= self._window + self.per:
+             tokens = self.rate
+         return tokens
+ 
 @@ -159,7 +159,7 @@ class Cooldown:
              The retry-after time in seconds if rate limited.
          """
@@ -11,26 +20,35 @@ index 0ee65de..1d0e201 100644
  
          self._tokens = self.get_tokens(current)
  
-@@ -385,13 +385,23 @@ def _create_cooldown_decorator(
+@@ -380,18 +380,32 @@ def _create_cooldown_decorator(
+         key: CooldownFunction[Hashable] = key,
+         factory: CooldownFunction[Optional[Cooldown]] = factory,
+     ) -> Optional[Cooldown]:
++        cooldowns: Optional[Dict[Any, Any]] = getattr(interaction.command, '_cooldowns', None)
++        if cooldowns is not None:
++            # The command belongs to a cog
++            mapping = cooldowns.setdefault(predicate, {})
++
+         current = interaction.created_at.timestamp()
+-        dead_keys = [k for k, v in mapping.items() if current > v._last + v.per]
++        dead_keys = [k for k, v in mapping.items() if current >= v._last + v.per]
          for k in dead_keys:
              del mapping[k]
  
--        k = await maybe_coroutine(key, interaction)
++        def get_live_bucket() -> Optional[Cooldown]:
++            # An entry can expire or appear while the key or the factory is awaited
++            bucket = mapping.get(k)
++            if bucket is None or current >= bucket._last + bucket.per:
++                return None
++            return bucket
++
+         k = await maybe_coroutine(key, interaction)
 -        if k not in mapping:
 -            bucket: Optional[Cooldown] = await maybe_coroutine(factory, interaction)
 -            if bucket is not None:
 -                mapping[k] = bucket
 -        else:
 -            bucket = mapping[k]
-+        def get_live_bucket() -> Optional[Cooldown]:
-+            # The entry can expire or appear while the key or the factory is awaited
-+            bucket = mapping.get(k)
-+            if bucket is None or current > bucket._last + bucket.per:
-+                return None
-+            return bucket
-+
-+        # Each copy of the command, for example in another instance of its cog, has its own cooldown
-+        k = (interaction.command, await maybe_coroutine(key, interaction))
 +        bucket = get_live_bucket()
 +        if bucket is None:
 +            created: Optional[Cooldown] = await maybe_coroutine(factory, interaction)
@@ -42,8 +60,78 @@ index 0ee65de..1d0e201 100644
  
          return bucket
  
+diff --git a/discord/app_commands/commands.py b/discord/app_commands/commands.py
+index 4000f29..fe2e38b 100644
+--- a/discord/app_commands/commands.py
++++ b/discord/app_commands/commands.py
+@@ -686,11 +686,15 @@ class Command(Generic[GroupT, P, T]):
+         self.binding: Optional[GroupT] = None
+         self.on_error: Optional[Error[GroupT]] = None
+         self.module: Optional[str] = callback.__module__
++        # The state of app_commands.checks.cooldown in the cog that this command belongs to.
++        # The binding is not enough, since it can be a group inside of the cog.
++        self._cooldowns: Optional[Dict[Any, Any]] = None
+ 
+         # Unwrap __self__ for bound methods
+         try:
+             self.binding = callback.__self__
+             self._callback = callback = callback.__func__
++            self._cooldowns = getattr(self.binding, '__discord_app_commands_cooldowns__', None)
+         except AttributeError:
+             pass
+ 
+@@ -750,6 +754,7 @@ class Command(Generic[GroupT, P, T]):
+         copy._params = self._params.copy()
+         copy.parent = parent
+         copy.binding = bindings.get(self.binding) if self.binding is not None else binding
++        copy._cooldowns = getattr(binding, '__discord_app_commands_cooldowns__', self._cooldowns)
+ 
+         if copy._attr and set_on_binding:
+             setattr(copy.binding, copy._attr, copy)
+@@ -1248,6 +1253,10 @@ class ContextMenu:
+         self.name: str = validate_context_menu_name(name)
+         self._locale_name: Optional[locale_str] = locale
+         self._callback: ContextMenuCallback = callback
++        # See Command._cooldowns
++        self._cooldowns: Optional[Dict[Any, Any]] = getattr(
++            getattr(callback, '__self__', None), '__discord_app_commands_cooldowns__', None
++        )
+         (param, annotation, actual_type) = _get_context_menu_parameter(callback)
+         if type is MISSING:
+             type = actual_type
+diff --git a/discord/ext/commands/cog.py b/discord/ext/commands/cog.py
+index 7f553c4..5bc9a08 100644
+--- a/discord/ext/commands/cog.py
++++ b/discord/ext/commands/cog.py
+@@ -299,12 +299,26 @@ class Cog(metaclass=CogMeta):
+         # since we modify them to inject `self` to them.
+         # To do this, we need to interfere with the Cog creation process.
+         self = super().__new__(cls)
++        # app_commands.checks.cooldown keeps its state here: each instance of the cog has its own,
++        # and the commands of one instance share it if they have the same check
++        self.__discord_app_commands_cooldowns__ = {}
+         cmd_attrs = cls.__cog_settings__
+ 
+         # Either update the command with the cog provided defaults or copy it.
+         # r.e type ignore, type-checker complains about overriding a ClassVar
+         self.__cog_commands__ = tuple(c._update_copy(cmd_attrs) for c in cls.__cog_commands__)  # type: ignore
+ 
++        # The commands that were given the same limiter share it, but only within this instance
++        limiters: Dict[int, Any] = {}
++        for original, command in zip(cls.__cog_commands__, self.__cog_commands__):
++            # What the original does not have comes from command_attrs, which is not copied yet
++            buckets = original._buckets if original._buckets.valid else command._buckets
++            if buckets.valid:
++                command._buckets = limiters.setdefault(id(buckets), buckets.copy())
++            max_concurrency = original._max_concurrency or command._max_concurrency
++            if max_concurrency is not None:
++                command._max_concurrency = limiters.setdefault(id(max_concurrency), max_concurrency.copy())
++
+         lookup = {cmd.qualified_name: cmd for cmd in self.__cog_commands__}
+ 
+         # Register the application commands
 diff --git a/discord/ext/commands/context.py b/discord/ext/commands/context.py
-index 54b3dd9..8085865 100644
+index 54b3dd9..68022e5 100644
 --- a/discord/ext/commands/context.py
 +++ b/discord/ext/commands/context.py
 @@ -25,7 +25,21 @@ DEALINGS IN THE SOFTWARE.
@@ -77,26 +165,18 @@ index 54b3dd9..8085865 100644
      from .core import Command
      from .parameters import Parameter
  
-@@ -210,11 +225,17 @@ class Context(discord.abc.Messageable, Generic[BotT]):
-         self.invoked_subcommand: Optional[Command[Any, ..., Any]] = invoked_subcommand
-         self.subcommand_passed: Optional[str] = subcommand_passed
-         self.command_failed: bool = command_failed
-+        # The (limiter, key) of the slot that Command.prepare acquired
-+        self._concurrency_slot: Optional[Tuple[MaxConcurrency, Any]] = None
-         self.current_parameter: Optional[Parameter] = current_parameter
+@@ -214,6 +229,9 @@ class Context(discord.abc.Messageable, Generic[BotT]):
          self.current_argument: Optional[str] = current_argument
          self.interaction: Optional[Interaction[BotT]] = interaction
          self._state: ConnectionState = self.message._state
++        # The keys that MaxConcurrency.acquire took and that release has to give back.
++        # A tuple, so that a copy of the context has its own.
++        self._concurrency_keys: Tuple[Tuple[MaxConcurrency, Any], ...] = ()
  
-+    def _take_concurrency_slot(self) -> Optional[Tuple[MaxConcurrency, Any]]:
-+        slot, self._concurrency_slot = self._concurrency_slot, None
-+        return slot
-+
      @classmethod
      async def from_interaction(cls, interaction: Interaction[BotT], /) -> Self:
-         """|coro|
 diff --git a/discord/ext/commands/cooldowns.py b/discord/ext/commands/cooldowns.py
-index fb68944..8f64ff5 100644
+index fb68944..d98526d 100644
 --- a/discord/ext/commands/cooldowns.py
 +++ b/discord/ext/commands/cooldowns.py
 @@ -28,6 +28,7 @@ from __future__ import annotations
@@ -107,28 +187,43 @@ index fb68944..8f64ff5 100644
  import time
  import asyncio
  from collections import deque
-@@ -97,8 +98,9 @@ class CooldownMapping(Generic[T_contra]):
+@@ -96,9 +97,11 @@ class CooldownMapping(Generic[T_contra]):
+         self._cooldown: Optional[Cooldown] = original
          self._type: Callable[[T_contra], Any] = type
  
-     def copy(self) -> CooldownMapping[T_contra]:
+-    def copy(self) -> CooldownMapping[T_contra]:
 -        ret = CooldownMapping(self._cooldown, self._type)
 -        ret._cache = self._cache.copy()
++    def copy(self) -> Self:
 +        # The copy keeps the state, but shares no Cooldown with the original
-+        ret = CooldownMapping(copy.copy(self._cooldown), self._type)
++        ret = copy.copy(self)
++        ret._cooldown = copy.copy(self._cooldown)
 +        ret._cache = {k: copy.copy(v) for k, v in self._cache.items()}
          return ret
  
      @property
-@@ -161,7 +163,7 @@ class DynamicCooldownMapping(CooldownMapping[T_contra]):
+@@ -121,7 +124,7 @@ class CooldownMapping(Generic[T_contra]):
+         # in a cooldown window. e.g. if we have a  command that has a
+         # cooldown of 60s and it has not been used in 60s then that key should be deleted
+         current = current or time.time()
+-        dead_keys = [k for k, v in self._cache.items() if current > v._last + v.per]
++        dead_keys = [k for k, v in self._cache.items() if current >= v._last + v.per]
+         for k in dead_keys:
+             del self._cache[k]
  
-     def copy(self) -> DynamicCooldownMapping[T_contra]:
-         ret = DynamicCooldownMapping(self._factory, self._type)
+@@ -159,11 +162,6 @@ class DynamicCooldownMapping(CooldownMapping[T_contra]):
+         super().__init__(None, type)
+         self._factory: Callable[[T_contra], Optional[Cooldown]] = factory
+ 
+-    def copy(self) -> DynamicCooldownMapping[T_contra]:
+-        ret = DynamicCooldownMapping(self._factory, self._type)
 -        ret._cache = self._cache.copy()
-+        ret._cache = {k: copy.copy(v) for k, v in self._cache.items()}
-         return ret
- 
+-        return ret
+-
      @property
-@@ -198,38 +200,34 @@ class _Semaphore:
+     def valid(self) -> bool:
+         return True
+@@ -198,38 +196,38 @@ class _Semaphore:
      def locked(self) -> bool:
          return self.value == 0
  
@@ -168,9 +263,13 @@ index fb68944..8f64ff5 100644
 +        try:
 +            await future
 +        except:
-+            if not future.cancel():
-+                # release already gave us the slot, so pass it on
++            # Cancelling a task has already cancelled the future, unless release was faster
++            future.cancel()
++            if not future.cancelled():
++                # release gave us the slot, so pass it on
 +                self.release()
++            elif future in self._waiters:
++                self._waiters.remove(future)
 +            raise
          return True
  
@@ -186,16 +285,18 @@ index fb68944..8f64ff5 100644
  
  
  class MaxConcurrency:
-@@ -257,29 +255,36 @@ class MaxConcurrency:
-         return self.per.get_key(message)
+@@ -248,7 +246,9 @@ class MaxConcurrency:
+             raise TypeError(f"max_concurrency 'per' must be of type BucketType not {type(per)!r}")
  
-     async def acquire(self, message: Union[Message, Context[Any]]) -> None:
--        key = self.get_key(message)
-+        await self._acquire_key(self.get_key(message))
+     def copy(self) -> Self:
+-        return self.__class__(self.number, per=self.per, wait=self.wait)
++        ret = copy.copy(self)
++        ret._mapping = {}
++        return ret
  
-+    async def _acquire_key(self, key: Any) -> None:
-         try:
-             sem = self._mapping[key]
+     def __repr__(self) -> str:
+         return f'<MaxConcurrency per={self.per!r} number={self.number} wait={self.wait}>'
+@@ -264,14 +264,22 @@ class MaxConcurrency:
          except KeyError:
              self._mapping[key] = sem = _Semaphore(self.number)
  
@@ -208,66 +309,158 @@ index fb68944..8f64ff5 100644
          if not acquired:
              raise MaxConcurrencyReached(self.number, self.per)
  
++        # The key can change until release, for example if the member gets another top role
++        if isinstance(message, Context):
++            message._concurrency_keys += ((self, key),)
++
      async def release(self, message: Union[Message, Context[Any]]) -> None:
          # Technically there's no reason for this function to be async
          # But it might be more useful in the future
 -        key = self.get_key(message)
-+        self._release_key(self.get_key(message))
++        key = self._take_key(message)
  
-+    def _release_key(self, key: Any) -> None:
          try:
              sem = self._mapping[key]
-         except KeyError:
-             # ...? peculiar
-             return
--        else:
--            sem.release()
-+        sem.release()
-+        self._forget_unused(key, sem)
+@@ -281,5 +289,18 @@ class MaxConcurrency:
+         else:
+             sem.release()
  
 -        if sem.value >= self.number and not sem.is_active():
++        self._forget_unused(key, sem)
++
++    def _take_key(self, message: Union[Message, Context[Any]]) -> Any:
++        if isinstance(message, Context):
++            keys = message._concurrency_keys
++            for index in reversed(range(len(keys))):
++                limiter, key = keys[index]
++                if limiter is self:
++                    message._concurrency_keys = keys[:index] + keys[index + 1 :]
++                    return key
++        return self.get_key(message)
++
 +    def _forget_unused(self, key: Any, sem: _Semaphore) -> None:
 +        if sem.value >= self.number and self._mapping.get(key) is sem:
              del self._mapping[key]
 diff --git a/discord/ext/commands/core.py b/discord/ext/commands/core.py
-index bbccb64..d96fbc7 100644
+index bbccb64..2bfde66 100644
 --- a/discord/ext/commands/core.py
 +++ b/discord/ext/commands/core.py
-@@ -260,6 +260,9 @@ def wrap_callback(coro: Callable[P, Coro[T]], /) -> Callable[P, Coro[Optional[T]
- def hooked_wrapped_callback(
-     command: Command[Any, ..., Any], ctx: Context[BotT], coro: Callable[P, Coro[T]], /
- ) -> Callable[P, Coro[Optional[T]]]:
-+    # Taken before the callback runs, since it may invoke other commands with this context
-+    slot = ctx._take_concurrency_slot()
+@@ -25,6 +25,7 @@ DEALINGS IN THE SOFTWARE.
+ from __future__ import annotations
+ 
+ import asyncio
++import contextvars
+ import datetime
+ import functools
+ import inspect
+@@ -32,6 +33,7 @@ from typing import (
+     TYPE_CHECKING,
+     Any,
+     Callable,
++    ClassVar,
+     Dict,
+     Generator,
+     Generic,
+@@ -257,8 +259,60 @@ def wrap_callback(coro: Callable[P, Coro[T]], /) -> Callable[P, Coro[Optional[T]
+     return wrapped
+ 
+ 
++class _Invocation:
++    """Owns the max_concurrency slots of one invocation of a command, from prepare to the end of the callback.
 +
++    Leaving the context manager releases what is left, whatever happened since prepare acquired it.
++    """
++
++    __slots__ = ('command', 'ctx', '_held')
++
++    # The invocation whose Command.prepare runs in this task. Not kept in the Context, since
++    # hooks, callbacks and overrides of prepare can invoke other commands with the same one.
++    _preparing: ClassVar[contextvars.ContextVar[Optional[_Invocation]]] = contextvars.ContextVar(
++        'discord_ext_commands_preparing', default=None
++    )
++
++    def __init__(self, command: Command[Any, ..., Any], ctx: Context[Any]) -> None:
++        self.command: Command[Any, ..., Any] = command
++        self.ctx: Context[Any] = ctx
++        self._held: List[Tuple[MaxConcurrency, Context[Any]]] = []
++
++    @classmethod
++    def current(cls, command: Command[Any, ..., Any], ctx: Context[Any]) -> _Invocation:
++        invocation = cls._preparing.get()
++        if invocation is not None and invocation.command is command:
++            return invocation
++        # prepare was called directly, then the caller has to release
++        return cls(command, ctx)
++
++    async def __aenter__(self) -> Self:
++        return self
++
++    async def __aexit__(self, *args: Any) -> None:
++        await self.release()
++
++    async def prepare(self) -> None:
++        previous = self._preparing.get()
++        self._preparing.set(self)
++        try:
++            await self.command.prepare(self.ctx)
++        finally:
++            self._preparing.set(previous)
++
++    async def acquire(self, limiter: MaxConcurrency, ctx: Context[Any]) -> None:
++        # For this application, context can be duck-typed as a Message
++        await limiter.acquire(ctx)
++        self._held.append((limiter, ctx))
++
++    async def release(self) -> None:
++        while self._held:
++            limiter, ctx = self._held.pop()
++            await limiter.release(ctx)
++
++
+ def hooked_wrapped_callback(
+-    command: Command[Any, ..., Any], ctx: Context[BotT], coro: Callable[P, Coro[T]], /
++    command: Command[Any, ..., Any], ctx: Context[BotT], coro: Callable[P, Coro[T]], invocation: _Invocation, /
+ ) -> Callable[P, Coro[Optional[T]]]:
      @functools.wraps(coro)
      async def wrapped(*args: P.args, **kwargs: P.kwargs) -> Optional[T]:
-         try:
-@@ -274,8 +277,9 @@ def hooked_wrapped_callback(
+@@ -274,9 +328,7 @@ def hooked_wrapped_callback(
              ctx.command_failed = True
              raise CommandInvokeError(exc) from exc
          finally:
 -            if command._max_concurrency is not None:
 -                await command._max_concurrency.release(ctx.message)
-+            if slot is not None:
-+                limiter, key = slot
-+                limiter._release_key(key)
- 
+-
++            await invocation.release()
              await command.call_after_hooks(ctx)
          return ret
-@@ -630,9 +634,9 @@ class Command(_BaseCommand, Generic[CogT, P, T]):
+ 
+@@ -599,7 +651,13 @@ class Command(_BaseCommand, Generic[CogT, P, T]):
+         subclass constructors, sans the name and callback.
+         """
+         cog = self.cog
++        buckets, max_concurrency = self._buckets, self._max_concurrency
+         self.__init__(self.callback, **dict(self.__original_kwargs__, **kwargs))
++        # Keep the state of the limiters. A decorator below the command takes precedence over kwargs.
++        if 'cooldown' not in kwargs or hasattr(self.callback, '__commands_cooldown__'):
++            self._buckets = buckets
++        if 'max_concurrency' not in kwargs or hasattr(self.callback, '__commands_max_concurrency__'):
++            self._max_concurrency = max_concurrency
+         self.cog = cog
+ 
+     async def __call__(self, context: Context[BotT], /, *args: P.args, **kwargs: P.kwargs) -> T:
+@@ -630,9 +688,9 @@ class Command(_BaseCommand, Generic[CogT, P, T]):
          other.extras = self.extras
          if self.checks != other.checks:
              other.checks = self.checks.copy()
 -        if self._buckets.valid and not other._buckets.valid:
-+        if self._buckets.valid and (other._buckets is self._buckets or not other._buckets.valid):
++        if self._buckets.valid:
              other._buckets = self._buckets.copy()
 -        if self._max_concurrency and self._max_concurrency != other._max_concurrency:
 +        if self._max_concurrency is not None:
              other._max_concurrency = self._max_concurrency.copy()
  
          try:
-@@ -944,14 +948,17 @@ class Command(_BaseCommand, Generic[CogT, P, T]):
+@@ -944,14 +1002,17 @@ class Command(_BaseCommand, Generic[CogT, P, T]):
          if hook is not None:
              await hook(ctx)
  
@@ -288,38 +481,29 @@ index bbccb64..d96fbc7 100644
                      raise CommandOnCooldown(bucket, retry_after, self._buckets.type)  # type: ignore
  
      async def prepare(self, ctx: Context[BotT], /) -> None:
-@@ -960,9 +967,12 @@ class Command(_BaseCommand, Generic[CogT, P, T]):
+@@ -960,9 +1021,9 @@ class Command(_BaseCommand, Generic[CogT, P, T]):
          if not await self.can_run(ctx):
              raise CheckFailure(f'The check functions for command {self.qualified_name} failed.')
  
--        if self._max_concurrency is not None:
-+        limiter = self._max_concurrency
-+        key = None
-+        if limiter is not None:
-             # For this application, context can be duck-typed as a Message
++        invocation = _Invocation.current(self, ctx)
+         if self._max_concurrency is not None:
+-            # For this application, context can be duck-typed as a Message
 -            await self._max_concurrency.acquire(ctx)
-+            key = limiter.get_key(ctx)
-+            await limiter._acquire_key(key)
++            await invocation.acquire(self._max_concurrency, ctx)
  
          try:
              if self.cooldown_after_parsing:
-@@ -974,10 +984,13 @@ class Command(_BaseCommand, Generic[CogT, P, T]):
+@@ -974,8 +1035,7 @@ class Command(_BaseCommand, Generic[CogT, P, T]):
  
              await self.call_before_hooks(ctx)
          except:
 -            if self._max_concurrency is not None:
 -                await self._max_concurrency.release(ctx)
-+            if limiter is not None:
-+                limiter._release_key(key)
++            await invocation.release()
              raise
  
-+        # Only now, since the hooks may invoke other commands with this context
-+        ctx._concurrency_slot = (limiter, key) if limiter is not None else None
-+
      def is_on_cooldown(self, ctx: Context[BotT], /) -> bool:
-         """Checks whether the command is currently on cooldown.
- 
-@@ -998,11 +1011,10 @@ class Command(_BaseCommand, Generic[CogT, P, T]):
+@@ -998,11 +1058,10 @@ class Command(_BaseCommand, Generic[CogT, P, T]):
          if not self._buckets.valid:
              return False
  
@@ -333,7 +517,7 @@ index bbccb64..d96fbc7 100644
          return bucket.get_tokens(current) == 0
  
      def reset_cooldown(self, ctx: Context[BotT], /) -> None:
-@@ -1018,7 +1030,7 @@ class Command(_BaseCommand, Generic[CogT, P, T]):
+@@ -1018,7 +1077,7 @@ class Command(_BaseCommand, Generic[CogT, P, T]):
              The invocation context to reset the cooldown under.
          """
          if self._buckets.valid:
@@ -342,7 +526,7 @@ index bbccb64..d96fbc7 100644
              if bucket is not None:
                  bucket.reset()
  
-@@ -1043,11 +1055,10 @@ class Command(_BaseCommand, Generic[CogT, P, T]):
+@@ -1043,25 +1102,25 @@ class Command(_BaseCommand, Generic[CogT, P, T]):
              If this is ``0.0`` then the command isn't on cooldown.
          """
          if self._buckets.valid:
@@ -356,31 +540,97 @@ index bbccb64..d96fbc7 100644
              return bucket.get_retry_after(current)
  
          return 0.0
+ 
+     async def invoke(self, ctx: Context[BotT], /) -> None:
+-        await self.prepare(ctx)
+-
+-        # terminate the invoked_subcommand chain.
+-        # since we're in a regular command (and not a group) then
+-        # the invoked subcommand is None.
+-        ctx.invoked_subcommand = None
+-        ctx.subcommand_passed = None
+-        injected = hooked_wrapped_callback(self, ctx, self.callback)  # type: ignore
+-        await injected(*ctx.args, **ctx.kwargs)  # type: ignore
++        async with _Invocation(self, ctx) as invocation:
++            await invocation.prepare()
++
++            # terminate the invoked_subcommand chain.
++            # since we're in a regular command (and not a group) then
++            # the invoked subcommand is None.
++            ctx.invoked_subcommand = None
++            ctx.subcommand_passed = None
++            injected = hooked_wrapped_callback(self, ctx, self.callback, invocation)  # type: ignore
++            await injected(*ctx.args, **ctx.kwargs)  # type: ignore
+ 
+     async def reinvoke(self, ctx: Context[BotT], /, *, call_hooks: bool = False) -> None:
+         ctx.command = self
+@@ -1625,21 +1684,22 @@ class Group(GroupMixin[CogT], Command[CogT, P, T]):
+         ctx.invoked_subcommand = None
+         ctx.subcommand_passed = None
+         early_invoke = not self.invoke_without_command
+-        if early_invoke:
+-            await self.prepare(ctx)
++        async with _Invocation(self, ctx) as invocation:
++            if early_invoke:
++                await invocation.prepare()
+ 
+-        view = ctx.view
+-        previous = view.index
+-        view.skip_ws()
+-        trigger = view.get_word()
++            view = ctx.view
++            previous = view.index
++            view.skip_ws()
++            trigger = view.get_word()
+ 
+-        if trigger:
+-            ctx.subcommand_passed = trigger
+-            ctx.invoked_subcommand = self.all_commands.get(trigger, None)
++            if trigger:
++                ctx.subcommand_passed = trigger
++                ctx.invoked_subcommand = self.all_commands.get(trigger, None)
+ 
+-        if early_invoke:
+-            injected = hooked_wrapped_callback(self, ctx, self.callback)  # type: ignore
+-            await injected(*ctx.args, **ctx.kwargs)  # type: ignore
++            if early_invoke:
++                injected = hooked_wrapped_callback(self, ctx, self.callback, invocation)  # type: ignore
++                await injected(*ctx.args, **ctx.kwargs)  # type: ignore
+ 
+         ctx.invoked_parents.append(ctx.invoked_with)  # type: ignore
+ 
 diff --git a/discord/ext/commands/hybrid.py b/discord/ext/commands/hybrid.py
-index 6655efb..7e80511 100644
+index 6655efb..5fe690c 100644
 --- a/discord/ext/commands/hybrid.py
 +++ b/discord/ext/commands/hybrid.py
-@@ -506,9 +506,11 @@ class HybridAppCommand(discord.app_commands.Command[CogT, P, T]):
+@@ -44,7 +44,7 @@ import discord
+ import inspect
+ from discord import app_commands
+ from discord.utils import MISSING, maybe_coroutine, async_all
+-from .core import Command, Group
++from .core import Command, Group, _Invocation
+ from .errors import BadArgument, CommandRegistrationError, CommandError, HybridCommandError, ConversionError, DisabledCommand
+ from .converter import Converter, Range, Greedy, run_converters, CONVERTER_MAPPING
+ from .parameters import Parameter
+@@ -506,9 +506,10 @@ class HybridAppCommand(discord.app_commands.Command[CogT, P, T]):
          command = self.wrapped
          bot.dispatch('command', ctx)
          value = None
-+        slot = None
++        invocation = _Invocation(command, ctx)
          callback_completed = False
          try:
-             await command.prepare(ctx)
-+            slot = ctx._take_concurrency_slot()
+-            await command.prepare(ctx)
++            await invocation.prepare()
              # This lies and just always passes a Context instead of an Interaction.
              value = await self._do_call(ctx, ctx.kwargs)  # type: ignore
              callback_completed = True
-@@ -528,8 +530,9 @@ class HybridAppCommand(discord.app_commands.Command[CogT, P, T]):
+@@ -528,8 +529,7 @@ class HybridAppCommand(discord.app_commands.Command[CogT, P, T]):
          except CommandError as e:
              await command.dispatch_error(ctx, e)
          finally:
 -            if command._max_concurrency is not None:
 -                await command._max_concurrency.release(ctx.message)
-+            if slot is not None:
-+                limiter, key = slot
-+                limiter._release_key(key)
++            await invocation.release()
  
              if callback_completed:
                  await command.call_after_hooks(ctx)

@@ -32,7 +32,7 @@ CONSTANTS
     Fixed
 
 BugNames == {"LastGoesBack", "FactoryRace", "StaleBucket", "ExpiryBoundary",
-             "QueryClock", "SharedLimiter"}
+             "QueryClock", "SharedLimiter", "UpdateDropsLimiter"}
 ASSUME Fixed \subseteq BugNames
 
 Msgs == 1..N
@@ -45,11 +45,12 @@ VARIABLES
     stamp, use,  \* of messages that are not decided: time sent, <<instance, key>>
     per,         \* what the factory returns for the message
     bucket,      \* the cache: <<instance, key>> -> [win, tok, last, per] or None
+    dropped,     \* instances whose command lost its cooldown
     open,        \* history: the running window [start, per, n] of each use
     tooMany,     \* history: a use was accepted that should have been refused
     wrong        \* history: a refusal without a reason happened
 
-vars == <<api, rate, skew, now, pc, stamp, use, per, bucket, open, tooMany, wrong>>
+vars == <<api, rate, skew, now, pc, stamp, use, per, bucket, dropped, open, tooMany, wrong>>
 
 Uses == Instances \X Keys
 AnyUse == CHOOSE u \in Uses : TRUE
@@ -69,13 +70,14 @@ Init ==
     /\ use = [m \in Msgs |-> AnyUse]
     /\ per = [m \in Msgs |-> 0]
     /\ bucket = [u \in Uses |-> None]
+    /\ dropped = {}
     /\ open = [u \in Uses |-> Closed]
     /\ tooMany = FALSE
     /\ wrong = FALSE
 
-Config == UNCHANGED <<api, rate, skew>>
+Same == UNCHANGED <<api, rate, skew, dropped>>
 
-Tick == /\ now < LastTime /\ now' = now + 1 /\ Config
+Tick == /\ now < LastTime /\ now' = now + 1 /\ Same
         /\ UNCHANGED <<pc, stamp, use, per, bucket, open, tooMany, wrong>>
 
 Send(m) ==
@@ -84,7 +86,7 @@ Send(m) ==
     /\ stamp' = [stamp EXCEPT ![m] = now]
     /\ \E u \in Uses, p \in Pers : /\ use' = [use EXCEPT ![m] = u]
                                    /\ per' = [per EXCEPT ![m] = p]
-    /\ Config /\ UNCHANGED <<now, bucket, open, tooMany, wrong>>
+    /\ Same /\ UNCHANGED <<now, bucket, open, tooMany, wrong>>
 
 (* The message is decided.  It forgets its data, so equal states look equal. *)
 Done(m) ==
@@ -92,10 +94,14 @@ Done(m) ==
     /\ stamp' = [stamp EXCEPT ![m] = 0]
     /\ use' = [use EXCEPT ![m] = AnyUse]
     /\ per' = [per EXCEPT ![m] = 0]
-    /\ Config /\ UNCHANGED now
+    /\ Same /\ UNCHANGED now
 
-(* The bucket was used at most `per` before c.  Older ones are expired. *)
-Live(b, c) == b # None /\ c <= b.last + b.per
+(* Is a time c after the end of what began at `start`?  As written, not    *)
+(* yet at exactly `per` after it.  Fixed (ExpiryBoundary): `>=`, not `>`.  *)
+Over(c, start, length) ==
+    IF "ExpiryBoundary" \in Fixed THEN c >= start + length ELSE c > start + length
+
+Live(b, c) == b # None /\ ~Over(c, b.last, b.per)
 
 (* CooldownMapping._verify_cache_integrity; dead_keys in get_bucket. *)
 Purge(b, c) == [u \in Uses |-> IF Live(b[u], c) THEN b[u] ELSE None]
@@ -104,15 +110,17 @@ Purge(b, c) == [u \in Uses |-> IF Live(b[u], c) THEN b[u] ELSE None]
 (* cooldown that should apply: that of the live bucket, or else what the   *)
 (* factory says.  (0: none.  Only a stale bucket is ever used then.)       *)
 (*                                                                         *)
-(* tooMany: count the accepted uses of each window.  A new window that     *)
-(* begins while the previous one still runs by the clock does not reset    *)
-(* the count.  wrong: refused, though the running window (if any) ended    *)
-(* before the message was sent.                                            *)
+(* A window lasts from its first use until exactly `per` later.  The next  *)
+(* use then begins a new one.                                              *)
+(* tooMany: count the accepted uses of each window.  If the code begins    *)
+(* one while the previous one still runs by the clock, the count goes on.  *)
+(* wrong: refused, though the window (if any) ended before the message was *)
+(* sent.                                                                   *)
 Use(m, b, length) ==
     LET u == use[m]
         c == stamp[m]
         old == b[Slot(u)]
-        tokens == IF c > old.win + old.per THEN rate ELSE Max(old.tok, 0)
+        tokens == IF Over(c, old.win, old.per) THEN rate ELSE Max(old.tok, 0)
         new == [win |-> IF tokens = rate THEN c ELSE old.win,
                 tok |-> tokens - 1,
                 last |-> IF "LastGoesBack" \in Fixed THEN Max(old.last, c) ELSE c,
@@ -123,16 +131,17 @@ Use(m, b, length) ==
         ok == \/ new.tok >= 0
               \/ api = "ext" /\ "ExpiryBoundary" \notin Fixed /\ retryAfter = 0
         w == open[u]
-        running == w # Closed /\ now <= w.start + w.per
-        opens == tokens = rate
-        n == IF opens /\ ~running THEN 1 ELSE w.n + 1
+        end == w.start + w.per
+        running == w # Closed /\ now < end
+        begins == w = Closed \/ c >= end \/ (tokens = rate /\ ~running)
     IN  /\ bucket' = [b EXCEPT ![Slot(u)] = new]
         /\ open' = IF ~ok \/ length = 0 THEN open
-                   ELSE IF opens /\ ~running
+                   ELSE IF begins
                    THEN [open EXCEPT ![u] = [start |-> c, per |-> length, n |-> 1]]
-                   ELSE [open EXCEPT ![u].n = n]
-        /\ tooMany' = (tooMany \/ (ok /\ length # 0 /\ n > rate /\ (running \/ new.tok < 0)))
-        /\ wrong' = (wrong \/ (~ok /\ (length = 0 \/ w = Closed \/ c > w.start + w.per)))
+                   ELSE [open EXCEPT ![u].n = @ + 1]
+        /\ tooMany' = (tooMany \/ (/\ ok /\ length # 0 /\ ~begins
+                                   /\ w.n >= rate /\ (running \/ new.tok < 0)))
+        /\ wrong' = (wrong \/ (~ok /\ (length = 0 \/ w = Closed \/ c >= end)))
         /\ Done(m)
 
 (* The factory returned None: accepted, no bucket is used. *)
@@ -141,12 +150,28 @@ Exempt(m, b) ==
     /\ Done(m)
     /\ UNCHANGED <<open, tooMany, wrong>>
 
+(* The command lost its cooldown: accepted, whatever window runs. *)
+Unlimited(m) ==
+    LET w == open[use[m]]
+    IN  /\ tooMany' = (tooMany \/ (w # Closed /\ now < w.start + w.per /\ w.n >= rate))
+        /\ Done(m)
+        /\ UNCHANGED <<bucket, open, wrong>>
+
+(* Command.update(help=...), or any other argument.  It runs __init__      *)
+(* again.  As written, with the cooldown above @command, the command then  *)
+(* has none.  Fixed (UpdateDropsLimiter): it keeps it and its buckets.     *)
+Update(i) ==
+    /\ api = "ext" /\ "UpdateDropsLimiter" \notin Fixed
+    /\ dropped' = dropped \cup {i}
+    /\ UNCHANGED <<api, rate, skew, now, pc, stamp, use, per, bucket, open, tooMany, wrong>>
+
 (* ext.commands: Command._prepare_cooldowns has no await, and neither has  *)
 (* the factory.  Checks, waiting for max_concurrency and converters run    *)
 (* before it and take any time.                                            *)
 ExtUse(m) ==
     /\ api = "ext" /\ pc[m] = "sent"
-    /\ LET b == Purge(bucket, stamp[m])
+    /\ IF use[m][1] \in dropped THEN Unlimited(m) ELSE
+       LET b == Purge(bucket, stamp[m])
            s == Slot(use[m])
        IN  IF b[s] # None THEN Use(m, b, b[s].per)
            ELSE IF per[m] = 0 THEN Exempt(m, b)
@@ -157,7 +182,7 @@ AppStart(m) ==
     /\ api = "app" /\ pc[m] = "sent"
     /\ bucket' = Purge(bucket, stamp[m])
     /\ pc' = [pc EXCEPT ![m] = "key"]
-    /\ Config /\ UNCHANGED <<now, stamp, use, per, open, tooMany, wrong>>
+    /\ Same /\ UNCHANGED <<now, stamp, use, per, open, tooMany, wrong>>
 
 (* May the entry in the cache be used after an await?  As written: if      *)
 (* there is one.  Fixed (StaleBucket): if it is not expired.               *)
@@ -174,7 +199,7 @@ AppKeyKnown(m) ==
     /\ pc[m] = "key"
     /\ IF Usable(m) THEN UseCached(m)
        ELSE /\ pc' = [pc EXCEPT ![m] = "factory"]
-            /\ Config /\ UNCHANGED <<now, stamp, use, per, bucket, open, tooMany, wrong>>
+            /\ Same /\ UNCHANGED <<now, stamp, use, per, bucket, open, tooMany, wrong>>
 
 (* The factory returned a new Cooldown or None.  As written a new one      *)
 (* replaces an entry that another interaction made meanwhile.  Fixed       *)
@@ -194,7 +219,7 @@ QueryTimes == IF "QueryClock" \in Fixed THEN Start..now ELSE {now + skew}
 Query ==
     /\ api = "ext"
     /\ \E c \in QueryTimes : bucket' = Purge(bucket, c)
-    /\ Config /\ UNCHANGED <<now, pc, stamp, use, per, open, tooMany, wrong>>
+    /\ Same /\ UNCHANGED <<now, pc, stamp, use, per, open, tooMany, wrong>>
 
 (* reset_cooldown: the same cleanup, then Cooldown.reset, which sets _last *)
 (* to 0.0: that bucket too is dropped before anyone uses it.  Earlier uses *)
@@ -203,7 +228,7 @@ Reset(u) ==
     /\ api = "ext"
     /\ \E c \in QueryTimes : bucket' = [Purge(bucket, c) EXCEPT ![Slot(u)] = None]
     /\ open' = [v \in Uses |-> IF Slot(v) = Slot(u) THEN Closed ELSE open[v]]
-    /\ Config /\ UNCHANGED <<now, pc, stamp, use, per, tooMany, wrong>>
+    /\ Same /\ UNCHANGED <<now, pc, stamp, use, per, tooMany, wrong>>
 
 (* A check, converter or cooldown coroutine raises, or the task is         *)
 (* cancelled: the message is never decided and uses no token.              *)
@@ -220,6 +245,7 @@ Next ==
                        \/ AppFactoryDone(m) \/ Abort(m)
     \/ Query
     \/ \E u \in Uses : Reset(u)
+    \/ \E i \in Instances : Update(i)
 
 Spec == Init /\ [][Next]_vars /\ \A m \in Msgs : WF_vars(Handle(m))
 

@@ -87,13 +87,18 @@ class FakeBot(commands.Bot):
             'pinned': False, 'type': 0,
         })  # fmt: skip
 
-    def slash(self, name: str, author: int, *, at: float = NOW, options=()) -> None:
+    def slash(self, name: str, author: int, *, at: float = NOW, options=(), target=None) -> None:
+        """With target, a user id: the user context menu `name` on that user."""
+        data = {'id': '1', 'type': 1, 'name': name, 'options': list(options)}
+        if target is not None:
+            data = {'id': '1', 'type': 2, 'name': name, 'target_id': str(target)}
+            data['resolved'] = {'users': {str(target): user(target)}}
         self._connection.parse_interaction_create({
             'id': snowflake(at), 'application_id': '1', 'type': 2, 'token': 'x', 'version': 1, 'guild_id': str(GUILD),
             'channel_id': str(CHANNEL), 'channel': {**text_channel(CATEGORY_A), 'permissions': '0'},
             'member': {**member(author), 'permissions': '0'}, 'app_permissions': '0', 'locale': 'en-US', 'entitlements': [],
             'authorizing_integration_owners': {}, 'context': 0, 'attachment_size_limit': 0,
-            'data': {'id': '1', 'type': 1, 'name': name, 'options': list(options)},
+            'data': data,
         })  # fmt: skip
 
     def change_roles(self, author: int, roles) -> None:

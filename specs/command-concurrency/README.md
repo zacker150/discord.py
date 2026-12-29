@@ -13,6 +13,7 @@ The first model has that failure.
 
 TLC, the model checker, tries every order in which the steps can happen and checks the properties below in every state.
 `Fixed` in a config is the set of bugs that are treated as fixed. With `Fixed = {}` a model describes the code as written.
+`Wrong` is a set of mistakes in a fix. Two configs use it to show that the properties notice them.
 
 ## What is modeled
 
@@ -24,7 +25,10 @@ cancelled.
    of futures. The entry is created on first use and deleted when nobody uses it. Waiting has two parts: the future is
    pending, and later it has a result (or is cancelled) but the coroutine has not run yet.
 3. With the slot held: cooldown, converters and `before_invoke` hooks. If one fails, `prepare` releases the slot.
-4. The callback runs. Then the slot is released, then the `after_invoke` hooks run.
+4. If a subclass overrides `prepare`, the rest of its code runs. It can fail, or invoke another command.
+5. The callback runs. Then the slot is released, then the `after_invoke` hooks run.
+
+`Command.update` can run at any time.
 
 Slash invocations of hybrid commands (`HybridAppCommand._invoke_with_namespace`) use the same `prepare`, but have their own
 error handling and their own release.
@@ -46,11 +50,15 @@ Both models have several instances of a cog, for example one in each of two bots
 | `RefusedOnlyWhenFull` | With `wait=False`, a command counts as full only while `number` invocations of it with that key run. |
 | `NoLostWakeup` | If somebody waits, every free slot already has a woken waiter on its way. |
 | `NoIdleEntry` | The mapping has an entry only while an invocation uses it. |
+| `NoDeadFutures` | The queue has only futures of tasks that are still inside `acquire`. |
 | `EveryInvocationEnds` | Liveness: every invocation ends, so nobody waits forever. |
 | `WokenWaiterRuns` | A waiter whose turn has come runs or is cancelled. It never goes back to the end of the queue. This is not promised by the docs. It is a property of the fix for `WaiterStarves`, so only configs with that fix check it. |
 | `CooldownRespected` | While a cooldown window runs, at most `rate` uses are accepted. |
 | `RefusedForAReason` | A message is refused only if it was sent before the end of a window of the same command and key. |
 | `EveryMessageDecided` | Liveness: every message is accepted, refused or aborted. |
+
+A window begins with its first use and ends exactly `per` seconds later. A message sent at that moment begins the next one.
+So messages at 0, 60, 60, 60 and 61 seconds, with one use per 60 seconds, give uses at 0 and 60.
 
 A cooldown is a fixed window, not a sliding one. With `rate` 2, one use at the end of a window and two in the next can be
 close together. That is not counted as a bug.
@@ -64,14 +72,16 @@ All are in the current code, and each has a script in `repro/` that shows it wit
 | `DeletedWhileWoken` | The limit stops working. `release` deletes the mapping entry when the queue looks empty, but the last waiter was just taken off the queue and is about to run. The next invocation gets a new semaphore and runs beside it. | `ext/commands/cooldowns.py:284` | `wait=True`; the last waiter gets its turn; another invocation arrives at any time while it runs. | `LimitRespected` | `DeletedWhileWoken.cfg` |
 | `ExtraRelease` | A slash invocation that fails before its callback releases a slot that it does not hold. A refused user frees the slot of the running one, so the next user gets in. | `ext/commands/hybrid.py:531` | A hybrid command used as a slash command. The limit is reached, or a check, converter, cooldown or `before_invoke` fails while another invocation runs. | `LimitRespected` | `ExtraRelease.cfg` |
 | `KeyRecomputed` | The key is computed again at release. If it changed, the old key's slot is never given back: with `number=1` the command is refused, or waits, forever for that key. Or it frees another invocation's slot, and too many run. | `ext/commands/cooldowns.py:274` | While the command runs: with `BucketType.role` the member's top role changes, or with `BucketType.category` the channel moves or a thread's parent channel leaves the cache (then the key raises). | `RefusedOnlyWhenFull`, `LimitRespected`, `EveryInvocationEnds` | `KeyRecomputed.cfg`, `KeyRecomputedLimit.cfg`, `KeyRecomputedHangs.cfg` |
-| `SharedLimiter` | Instances of one cog limit each other, for example in two bots in one process. One bot refuses a command although nothing runs there. | `ext/commands/core.py:633`, `core.py:635`, `ext/commands/cooldowns.py:101`, `app_commands/checks.py:374` | Two instances of a cog class. `max_concurrency` or a per-key cooldown below `@command`, or a global cooldown or an `app_commands.checks` cooldown in any place. | `RefusedOnlyWhenFull`, `RefusedForAReason` | `SharedLimiter.cfg`, `SharedCooldown.cfg` |
+| `OverrideLeaks` | The slot is never given back. A subclass overrides `prepare`, calls `super().prepare(ctx)`, and what it does after that fails or is cancelled. Only the wrapper of the callback releases, and it never starts. With `number=1` the command is refused, or waits, forever. | `ext/commands/core.py:1056`, `core.py:1629` | A text invocation of such a command. Slash invocations release in a `finally`. | `RefusedOnlyWhenFull` | `OverrideLeaks.cfg` |
+| `UpdateDropsLimiter` | `Command.update(help=...)`, or any other argument, removes the limit and the cooldown. If it happens while the command runs, that slot is never released, and those who wait for it wait forever. | `ext/commands/core.py:602` | `max_concurrency` or `cooldown` above `@command`. | `LimitRespected`, `EveryInvocationEnds`, `CooldownRespected` | `UpdateDropsLimiter.cfg`, `UpdateHangs.cfg`, `UpdateDropsCooldown.cfg` |
+| `SharedLimiter` | Instances of one cog limit each other, for example in two bots in one process. One bot refuses a command although nothing runs there. Copies of a copied command share a limiter again, too. | `ext/commands/core.py:633`, `core.py:635`, `ext/commands/cooldowns.py:101`, `app_commands/checks.py:374` | Two instances of a cog class. `max_concurrency` or a per-key cooldown below `@command`, or a global cooldown or an `app_commands.checks` cooldown in any place. | `RefusedOnlyWhenFull`, `RefusedForAReason` | `SharedLimiter.cfg`, `SharedCooldown.cfg` |
 | `WaiterStarves` | A waiter can wait forever while others keep running. A woken waiter competes for its slot. If a newcomer takes it first, the waiter goes to the end of the queue, and this can repeat without end. | `ext/commands/cooldowns.py:216` | `wait=True`; messages keep arriving in the event loop iteration in which a slot is released. | `EveryInvocationEnds` | `WaiterStarves.cfg` |
 | `LastGoesBack` | A running cooldown is forgotten. Handling an older message sets the bucket's `_last` back, so the cache cleanup thinks that the bucket is expired. | `app_commands/checks.py:162` | An older message of the same key is handled after a newer one, for example after a slow check, or after waiting in another channel's queue. | `CooldownRespected` | `LastGoesBack.cfg` |
 | `QueryClock` | Asking about a cooldown ends it, also for other keys. `is_on_cooldown`, `get_cooldown_retry_after` and `reset_cooldown` clean up the cache with the local clock, but buckets have Discord's time. | `ext/commands/core.py:1001`, `1021`, `1046` | The local clock is ahead. The last part of the cooldown, as long as the difference, is lost. | `CooldownRespected` | `QueryClock.cfg` |
-| `ExpiryBoundary` | All messages sent exactly `per` seconds after the window began are accepted. `update_rate_limit` returns 0.0 for them, and `if retry_after:` takes that for "accepted". | `ext/commands/core.py:954` | Equal times, to the millisecond. `ext.commands` only: `app_commands` compares with `None`. | `CooldownRespected` | `ExpiryBoundary.cfg` |
+| `ExpiryBoundary` | At exactly `per` seconds after the window began, `ext.commands` accepts every message, and `app_commands` refuses every one with "Try again in 0.00s". The window is compared with `>`. So `update_rate_limit` returns 0.0, and `if retry_after:` takes that for "accepted". | `app_commands/checks.py:119`, `checks.py:384`, `ext/commands/cooldowns.py:124`, `ext/commands/core.py:954` | Equal times, to the millisecond. | `CooldownRespected`, `RefusedForAReason` | `ExpiryBoundary.cfg`, `ExpiryRefuses.cfg` |
 | `FactoryRace` | Simultaneous uses each get a cooldown of their own, so all are accepted. | `app_commands/checks.py:392` | `app_commands.checks.dynamic_cooldown` with a coroutine that really waits. | `CooldownRespected` | `FactoryRace.cfg` |
 | `StaleBucket` | A use gets the length of an old, expired cooldown instead of its own. If the old one was shorter, the next use is accepted too early. | `app_commands/checks.py:389` | `app_commands.checks.dynamic_cooldown` with a `key` coroutine that really waits, and lengths that differ. | `CooldownRespected` | `StaleBucket.cfg` |
-| `CancelledWaiterLeaks` | An entry nobody uses stays in the mapping until the key is used again. | `ext/commands/cooldowns.py:267` | `wait=True`; a waiter is cancelled after it was woken and before it runs, and all others in the queue are cancelled too. | `NoIdleEntry` | `CancelledWaiterLeaks.cfg` |
+| `CancelledWaiterLeaks` | Cancelled waiters leave things behind: an entry that nobody uses stays in the mapping until the key is used again, and their futures stay in the queue until the next release. | `ext/commands/cooldowns.py:267`, `cooldowns.py:222` | `wait=True`. For the entry: a waiter is cancelled after it was woken and before it runs, and all others in the queue are cancelled too. For the futures: any waiter is cancelled. | `NoIdleEntry`, `NoDeadFutures` | `CancelledWaiterLeaks.cfg`, `CancelledFuturesStay.cfg` |
 
 ### Is `SharedLimiter` deliberate?
 
@@ -93,35 +103,68 @@ Nothing says so, and the history points the other way.
   `WaiterStarves` fix does this as well, so it is enough to do that one.
 - `WaiterStarves`: `release` hands the slot to the first pending waiter and leaves `value` alone. `value` grows only if
   nobody waits. A waiter that is cancelled after it got the slot calls `release`.
-- `CancelledWaiterLeaks`: when `_Semaphore.acquire` raises, `MaxConcurrency` deletes the entry if all slots are free and
-  the entry is still this semaphore.
-- `KeyRecomputed`: `prepare` keeps the limiter and the key in local variables. It publishes them on the context only after
-  the `before_invoke` hooks succeeded. The release code takes them from the context before the callback starts. So a hook or
-  callback that invokes another command with the same context cannot mix them up. The public
-  `MaxConcurrency.acquire(message)` and `release(message)` stay, as wrappers around private methods that take the key.
-- `ExtraRelease`: `_invoke_with_namespace` releases only what `prepare` published. If `prepare` raised, that is nothing.
-- `SharedLimiter`: copying a command always copies its limiter and its cooldown, and the copy of a `CooldownMapping`
-  shares no `Cooldown`. Text and slash use of a hybrid command go through one command object, so they still share.
-  `app_commands.checks` adds the command to the key.
+- `CancelledWaiterLeaks`: a waiter that is cancelled before it got a slot removes its future from the queue, and gives back
+  nothing. When `_Semaphore.acquire` raises, `MaxConcurrency` deletes the entry if all slots are free and the entry is still
+  this semaphore.
+- `KeyRecomputed`: the built-in `MaxConcurrency.acquire(ctx)` remembers the limiter and the key in the context, and
+  `release(ctx)` takes them from there. With a plain message, `release` computes the key, as it does today.
+- `ExtraRelease` and `OverrideLeaks` have one fix. Each invocation has its own record (`_Invocation`) of the slots it holds.
+  `Command.invoke`, `Group.invoke` and `_invoke_with_namespace` create it before `prepare` and release what it still holds
+  in the end, whatever happened in between. Releasing twice does nothing. `Command.prepare` finds the record in a context
+  variable, not in the `Context`: a hook, callback or override of `prepare` can invoke other commands with the same
+  `Context`. The record only calls `limiter.acquire(ctx)` and `limiter.release(ctx)`, so subclasses of `MaxConcurrency` can
+  override them.
+- `UpdateDropsLimiter`: `update` keeps the limiter and the cooldown, unless it gets a new one as an argument. After a
+  replacement, whoever holds a slot of the old limiter gives it back there. The `SharedLimiter` fix needs this as well:
+  otherwise `update` would bring back the limiter below `@command`, which all instances share.
+- `SharedLimiter`: copying a command always copies its limiter and its cooldown, with their class. The copies share no
+  `Cooldown`. Commands that were given one limiter object as an argument, or with `command_attrs`, share one copy of it in
+  each cog instance. For `app_commands.checks`, each cog instance has a dictionary with the state of each decorator. Commands
+  get it when they are copied into the cog. So one decorator object on several commands is one cooldown, within a cog
+  instance or outside of cogs, and a removed cog can be freed. Text and slash use of a hybrid command go through one command
+  object, so they still share.
 - `LastGoesBack`: `self._last = max(self._last, current)`.
 - `QueryClock`: pass the message's time to `get_bucket` in all three methods.
-- `ExpiryBoundary`: `if retry_after is not None:`.
+- `ExpiryBoundary`: `>=` instead of `>` in all three comparisons, and `if retry_after is not None:`.
 - `StaleBucket` and `FactoryRace`: after `key` and again after the factory, use an entry only if it exists and is not
   expired. If the factory returned `None`, there is no cooldown, whatever the cache has.
-  A plain `mapping.setdefault` is not enough: it can keep an entry that expired while the factory was awaited.
 
-With the patch, none of the bug scripts shows its bug, `must_hold.py` and `not_bugs.py` still pass, and so do the 416 tests
-of the library.
+Three simpler fixes are wrong:
 
-Two effects of the patch that users can see:
+- A cancelled waiter that releases if `future.cancel()` returns `False`. It also returns `False` if cancelling the task
+  has already cancelled the future. Then a waiter gives away a slot it never had, and too many run.
+  `PendingCancelReleases.cfg` shows it.
+- One record in the `Context`. A nested invocation takes it, and the outer slot is never given back. `SharedRecord.cfg`
+  shows it.
+- `mapping.setdefault` after the factory. It can keep an entry that expired while the factory was awaited. `mutations.py`
+  shows it.
 
-- A message sent exactly at the end of a cooldown is refused with a `retry_after` of 0.0. `app_commands` does this today.
-- One `app_commands.checks.cooldown(...)` object that is applied to several commands no longer gives them a common cooldown.
-  The docs only speak of a cooldown for "a command".
+With the patch, none of the bug scripts shows its bug, `after_fixes.py`, `must_hold.py` and `not_bugs.py` pass, and so do the
+416 tests of the library.
+
+Effects of the patch that users can see:
+
+- Cog instances no longer share limits and cooldowns. Two bots in one process each have their own. If a cog is removed and a
+  new instance of the same class is added, its cooldowns start from zero.
+- Waiting commands run in the order they came. A new one no longer gets a free slot before them.
+- A message sent exactly at the end of a cooldown is accepted, once per `rate`.
+- `Command.update` no longer resets or removes a limiter that is not among its arguments.
+- `MaxConcurrency.release` gets the `Context` instead of its message, like `acquire`.
+- `hooked_wrapped_callback`, which is not documented, needs a fourth argument. An extension that calls it gets a
+  `TypeError`, not a slot that is lost silently.
+
+Known limits of the patch:
+
+- A subclass whose `acquire` fails after `super().acquire()` succeeded has to release that slot itself. The library cannot
+  know that there is one.
+- Code that calls `Command.prepare` directly has to release the slot itself, as today.
+- `app_commands` groups that are not in a cog share a cooldown between their instances, as today: the decorator does not
+  belong to any cog.
 
 ## Looked like bugs, but aren't
 
-`repro/not_bugs.py` shows the first three.
+`repro/not_bugs.py` shows the first three. `repro/must_hold.py` shows other things that work today and that a fix can break:
+nested invocations, overrides of `prepare` and of `MaxConcurrency`, cooldowns shared on purpose, and removed cogs.
 
 - **Cancelling a woken waiter** does not lose the wake-up. The `except` block in `_Semaphore.acquire` wakes the next one.
 - **Text and slash use of a hybrid command** in a cog, also in groups, share one limit. The copies are linked correctly.
@@ -130,8 +173,7 @@ Two effects of the patch that users can see:
 - **Waiters that do not run in the order they came.** The docs only say that the command waits "for the queue to be over".
   The bug is that a waiter can wait forever.
 - **A group and its subcommand** never hold slots at the same time. `Group.invoke` releases the group's slot before it
-  invokes the subcommand. Nothing between `prepare` and the callback can suspend or raise. So each is a separate
-  invocation in the model.
+  invokes the subcommand. So each is a separate invocation in the model.
 - **`Context.invoke` and `reinvoke`** ignore the limit and the cooldown. The docs say so for cooldowns, and that they call
   the callback directly. They acquire nothing and release nothing.
 - **The slot is released before the `after_invoke` hooks.** The limit is about running the command.
@@ -148,28 +190,36 @@ Times are TLC's own, with 2 workers on a busy PC.
 
 | Config | Bounds | Expected result | Distinct states | Time |
 | --- | --- | --- | --- | --- |
-| `CommandConcurrency.cfg` | 3 tasks, 1 instance, 2 keys, `number` 1 and 2, both `wait` values | no error | 78,430 | 44 s |
-| `FourTasks.cfg` | 4 tasks, 1 instance, 1 key, otherwise the same | no error | 183,356 | 2 min 1 s |
-| `TwoInstances.cfg` | 3 tasks, 2 instances, 1 key, otherwise the same | no error | 78,430 | 41 s |
-| `CommandCooldown.cfg` | 3 messages, 2 instances, 1 key, `rate` 1 and 2, clocks equal or 3 ticks apart, both APIs | no error | 377,360 | 2 min 59 s |
-| `CooldownRateTwo.cfg` | 4 messages, 1 instance, `rate` 2, otherwise the same, safety only | no error | 124,842 | 11 s |
-| `CooldownDynamic.cfg` | 3 messages, 1 instance, `rate` 1, the factory returns `None`, 1 or 3 ticks, safety only | no error | 426,996 | 22 s |
-| `AsWritten.cfg` | 3 tasks, 1 instance, 2 keys, nothing fixed | fails (first found: `SlotsAccounted`) | 134 | 2 s |
-| `DeletedWhileWoken.cfg` | 3 tasks, 2 keys | fails `LimitRespected` | 7,544 | 4 s |
-| `ExtraRelease.cfg` | 3 tasks, 2 keys | fails `LimitRespected` | 4,072 | 3 s |
-| `KeyRecomputed.cfg` | 3 tasks, 2 keys | fails `RefusedOnlyWhenFull` | 134 | 2 s |
-| `KeyRecomputedLimit.cfg` | 3 tasks, 2 keys | fails `LimitRespected` | 7,397 | 3 s |
-| `KeyRecomputedHangs.cfg` | 2 tasks, 2 keys, `wait=True` | fails `EveryInvocationEnds` | 10,773 | 5 s |
-| `WaiterStarves.cfg` | 3 tasks, 1 key, `wait=True` | fails `EveryInvocationEnds` | 723 | 3 s |
-| `CancelledWaiterLeaks.cfg` | 3 tasks, 2 keys | fails `NoIdleEntry` | 2,129 | 2 s |
-| `SharedLimiter.cfg` | 3 tasks, 2 instances, 1 key | fails `RefusedOnlyWhenFull` | 52 | 1 s |
-| `CooldownAsWritten.cfg` | 3 messages, 2 instances, nothing fixed | fails (first found: `RefusedForAReason`) | 641 | 2 s |
-| `LastGoesBack.cfg` | 3 messages, 2 instances | fails `CooldownRespected` | 35,429 | 4 s |
-| `FactoryRace.cfg` | 3 messages, 2 instances | fails `CooldownRespected` | 27,304 | 3 s |
-| `StaleBucket.cfg` | 3 messages, 1 instance, the factory returns `None`, 1 or 3 ticks | fails `CooldownRespected` | 207,626 | 11 s |
-| `ExpiryBoundary.cfg` | 3 messages, 2 instances | fails `CooldownRespected` | 3,788 | 2 s |
-| `QueryClock.cfg` | 3 messages, 2 instances, local clock 3 ticks ahead | fails `CooldownRespected` | 1,646 | 2 s |
-| `SharedCooldown.cfg` | 3 messages, 2 instances | fails `RefusedForAReason` | 388 | 2 s |
+| `CommandConcurrency.cfg` | 3 tasks, 1 instance, 2 keys, `number` 1 and 2, both `wait` values | no error | 47,542 | 30 s |
+| `FourTasks.cfg` | 4 tasks, 1 instance, 1 key, otherwise the same | no error | 114,748 | 1 min 29 s |
+| `TwoInstances.cfg` | 3 tasks, 2 instances, 1 key, otherwise the same | no error | 47,542 | 28 s |
+| `CommandCooldown.cfg` | 3 messages, 2 instances, 1 key, `rate` 1 and 2, clocks equal or 3 ticks apart, both APIs | no error | 396,816 | 3 min 14 s |
+| `CooldownRateTwo.cfg` | 4 messages, 1 instance, `rate` 2, otherwise the same, safety only | no error | 128,330 | 12 s |
+| `CooldownDynamic.cfg` | 3 messages, 1 instance, `rate` 1, the factory returns `None`, 1 or 3 ticks, safety only | no error | 440,486 | 24 s |
+| `AsWritten.cfg` | 3 tasks, 1 instance, 2 keys, nothing fixed | fails (first found: `SlotsAccounted`) | 164 | 2 s |
+| `DeletedWhileWoken.cfg` | 3 tasks, 2 keys | fails `LimitRespected` | 7,052 | 3 s |
+| `ExtraRelease.cfg` | 3 tasks, 2 keys | fails `LimitRespected` | 4,034 | 3 s |
+| `KeyRecomputed.cfg` | 3 tasks, 2 keys | fails `RefusedOnlyWhenFull` | 212 | 2 s |
+| `KeyRecomputedLimit.cfg` | 3 tasks, 2 keys | fails `LimitRespected` | 7,626 | 3 s |
+| `KeyRecomputedHangs.cfg` | 2 tasks, 2 keys, `wait=True` | fails `EveryInvocationEnds` | 4,209 | 4 s |
+| `OverrideLeaks.cfg` | 3 tasks, 2 keys | fails `RefusedOnlyWhenFull` | 518 | 2 s |
+| `UpdateDropsLimiter.cfg` | 3 tasks, 2 keys | fails `LimitRespected` | 1,611 | 2 s |
+| `UpdateHangs.cfg` | 2 tasks, 2 keys, `wait=True` | fails `EveryInvocationEnds` | 1,768 | 3 s |
+| `WaiterStarves.cfg` | 3 tasks, 1 key, `wait=True` | fails `EveryInvocationEnds` | 471 | 3 s |
+| `CancelledWaiterLeaks.cfg` | 3 tasks, 2 keys | fails `NoIdleEntry` | 2,233 | 2 s |
+| `CancelledFuturesStay.cfg` | 3 tasks, 2 keys | fails `NoDeadFutures` | 2,231 | 2 s |
+| `SharedLimiter.cfg` | 3 tasks, 2 instances, 1 key | fails `RefusedOnlyWhenFull` | 56 | 2 s |
+| `PendingCancelReleases.cfg` | 3 tasks, 2 keys, everything fixed, but one fix is wrong | fails `LimitRespected` | 7,018 | 3 s |
+| `SharedRecord.cfg` | the same, another fix is wrong | fails `SlotsAccounted` | 1,012 | 2 s |
+| `CooldownAsWritten.cfg` | 3 messages, 2 instances, nothing fixed | fails (first found: `RefusedForAReason`) | 857 | 2 s |
+| `LastGoesBack.cfg` | 3 messages, 2 instances | fails `CooldownRespected` | 19,235 | 3 s |
+| `FactoryRace.cfg` | 3 messages, 2 instances | fails `CooldownRespected` | 27,879 | 3 s |
+| `StaleBucket.cfg` | 3 messages, 1 instance, the factory returns `None`, 1 or 3 ticks | fails `CooldownRespected` | 168,527 | 9 s |
+| `ExpiryBoundary.cfg` | 3 messages, 2 instances | fails `CooldownRespected` | 18,088 | 3 s |
+| `ExpiryRefuses.cfg` | 3 messages, 2 instances, `app_commands` only | fails `RefusedForAReason` | 28,710 | 3 s |
+| `UpdateDropsCooldown.cfg` | 3 messages, 2 instances | fails `CooldownRespected` | 2,328 | 2 s |
+| `QueryClock.cfg` | 3 messages, 2 instances, local clock 3 ticks ahead | fails `CooldownRespected` | 1,683 | 2 s |
+| `SharedCooldown.cfg` | 3 messages, 2 instances | fails `RefusedForAReason` | 488 | 2 s |
 
 ### Commands
 
@@ -184,14 +234,17 @@ python mutations.py "java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC"    # ca
 python repro/run_all.py                                                     # with the library installed; no network
 ```
 
-To see the fixes: apply `fixes.patch` to a copy of the repository, and run `repro/run_all.py` with that copy in
-`PYTHONPATH`.
+To see the fixes: apply `fixes.patch` to a copy of the repository, and run `repro/run_all.py` and `repro/after_fixes.py`
+with that copy in `PYTHONPATH`. The bug scripts then print `NOT REPRODUCED`. `after_fixes.py` checks what happens instead, and
+fails without the patch.
 
 ### Is the model empty or too small?
 
-- `-coverage 1` shows that every action is taken, in both models.
+- `-coverage 1` shows that every action is taken, in both models, except two. `Update` does nothing once
+  `UpdateDropsLimiter` is fixed, and `NestedInvoke` only does something with one shared record. So they are only enabled in
+  the configs that show those mistakes.
 - `mutations.py` breaks a model in one place and checks that the right property notices. It covers `SlotsAccounted`,
-  `NoLostWakeup`, `EveryInvocationEnds`, `CooldownRespected` with `rate` 2, `RefusedForAReason`, and the plain `setdefault`.
+  `NoLostWakeup`, `NoDeadFutures`, `EveryInvocationEnds`, `CooldownRespected` with `rate` 2, `RefusedForAReason`, and the plain `setdefault`.
   `EveryMessageDecided` and `WokenWaiterRuns` are not covered.
 - Three tasks are one that holds a slot, one that waits and one that arrives. Every bug found needs at most three. With
   `number` 2, two holders and two waiters need four tasks. `FourTasks.cfg` has them and finds nothing new. Tasks repeat
@@ -219,11 +272,18 @@ To see the fixes: apply `fixes.patch` to a copy of the repository, and run `repr
 ## Left out
 
 - `after_invoke` hooks and error handlers do nothing in the model except take time.
-- Nested invocations with the same context. The model has one invocation per task. `repro/must_hold.py` checks them.
+- Nested invocations as invocations of their own. The model has one per task, and `NestedInvoke` is only what a nested one
+  can do to the outer one. `repro/must_hold.py` and `repro/after_fixes.py` run real ones.
 - Cooldown keys that change: each use computes its key once, so nothing has to match later.
 - A local clock that is behind. The cleanup then only keeps buckets longer.
-- One limiter object that the user gives to several commands, for example with `command_attrs`. They share it on purpose.
-- Changing `max_concurrency` while the command runs (`Command.update`, or replacing the private attribute).
+- One limiter object or decorator object that the user gives to several commands. They share it on purpose, which
+  `repro/must_hold.py` checks. For the models, they are one command.
+- `Command.update` with a new limiter while the command runs. `repro/after_fixes.py` checks it. For a moment, holders of the
+  old and the new limiter run together.
+- `Command.update` also removes checks that were added with a decorator above `@command`, for example `is_owner()`. That is
+  not about limits, so neither the models nor `fixes.patch` have it.
+- Rounding. With a `per` that a float cannot hold exactly, such as 0.1, a window can end a fraction of a microsecond early
+  or late.
 - A callback that invokes its own command with `Command.invoke` while it holds the slot. With `wait=True` and `number=1` it
   waits for itself, like any lock that is not reentrant.
 - Buckets that no later use cleans up. The cache is cleaned only when the command is used, so entries stay until then.

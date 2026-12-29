@@ -22,13 +22,15 @@ MUTATIONS = {
     'the same, checking only liveness': (
         C, 'CommandConcurrency.cfg', [('INVARIANTS', '\\* INVARIANTS'), ('WokenWaiterRuns ', ''), ('k1, k2', 'k1')],
         [KEEP_SLOT], 'EveryInvocationEnds'),
+    'a cancelled waiter leaves its future in the queue': (
+        C, 'CommandConcurrency.cfg', [], [('THEN SelectSeq(q, NotT)', 'THEN q')], 'NoDeadFutures'),
     'rate 2 without the LastGoesBack fix': (
         D, 'CooldownRateTwo.cfg', [('"LastGoesBack", ', '')], [], 'CooldownRespected'),
     'after the factory, any entry is kept (plain setdefault)': (
         D, 'CooldownDynamic.cfg', [],
         [('/\\ Usable(m) THEN', '/\\ bucket[Slot(use[m])] # None THEN')], 'CooldownRespected'),
     'an expired window gives no new tokens': (
-        D, 'CommandCooldown.cfg', [], [('+ old.per THEN rate ELSE Max', '+ old.per THEN 0 ELSE Max')], 'RefusedForAReason'),
+        D, 'CommandCooldown.cfg', [], [('old.per) THEN rate ELSE Max', 'old.per) THEN 0 ELSE Max')], 'RefusedForAReason'),
 }  # fmt: skip
 
 
