@@ -3,7 +3,7 @@
 A TLA+ model of how one `discord.Client` without sharding keeps its connection to Discord. TLC, the TLA+ model
 checker, tries every order in which the tasks, the heartbeat thread, Discord and the network can act.
 
-The code has 19 bugs that the model finds and that also happen in the real library. With all of them fixed, TLC finds no
+The code has 23 bugs that the model finds and that also happen in the real library. With all of them fixed, TLC finds no
 error within the limits listed under [Results](#results).
 
 ## How it works
@@ -20,16 +20,16 @@ error within the limits listed under [Results](#results).
 | Part of the model | Code |
 | --- | --- |
 | `Dial`, `Connected`, `FallBack`, `Hello`, `HookEnds`, `AttemptTimesOut` | `DiscordWebSocket.from_client` under the 60 s `wait_for` |
-| `Ready`, `Resumed`, `InvalidSession`, `AskedToReconnect`, `ConnectionLost`, `Notice`, `ShutEnds` | `poll_event`, `received_message` |
+| `Ready`, `Resumed`, `InvalidSession`, `LoginRefused`, `AskedToReconnect`, `ConnectionLost`, `SessionExpires`, `Notice`, `ShutEnds` | `poll_event`, `received_message` |
 | `OnReconnect`, `OnError`, `NextPar`, `BackoffEnds`, `FatalClose` | the `except` branches of `Client.connect` |
-| `UserCloses`, `CloseVoice`, `CloseSocketEnds`, `CloseEnds`, `CloseCallerCancelled` | `Client.close`, `HTTPClient.close` |
-| `Clear`, `Login` | `Client.clear`, `HTTPClient.clear`, `HTTPClient.static_login` |
+| `UserCloses`, `CloseVoice`, `CleanupCallsClose`, `CloseSocketEnds`, `CloseEnds`, `CloseCallerCancelled` | `Client.close`, `HTTPClient.close` |
+| `Clear`, `Login`, `SetupEnds` | `Client.clear`, `HTTPClient.clear`, `HTTPClient.static_login`, `Client.start` around `setup_hook` |
 | `Thread...`, `Loop...` | `KeepAliveHandler.run` and what it schedules on the event loop |
 | `HeartbeatRequested`, `LimiterOpens`, `ReplyFails` | the reply to a heartbeat request, through `GatewayRatelimiter` |
 
 An action runs from one `await` that really suspends to the next. The heartbeat thread's steps can fall between any two
 of them. The constant `Fixed` names the bugs that are treated as fixed, so the same model describes the current code
-(`{}`) and the proposed one (all 19).
+(`{}`) and the proposed one (all of them). The constant `Reconnect` is the argument `reconnect` of `start()`.
 
 ## Properties
 
@@ -48,6 +48,10 @@ of them. The constant `Fixed` names the bugs that are treated as fixed, so the s
 | `HeartbeatHasLoop` | Every heartbeat thread has an event loop to send with. |
 | `LoggedInMeansReady` | A client that is logged in has received READY since it was opened, so its cache is filled. |
 | `OldLoopStops` | A `connect()` from before `clear()` opens no connection after it. |
+| `OldLoopIsQuiet` | Nor does it dispatch events or call `close()` there. |
+| `ReconnectFalseHolds` | With `reconnect=False`, a lost connection isn't dialled again. |
+| `CloseCalledOnce` | `connect()` doesn't call `close()` on a client that is already being closed. |
+| `FatalClosesClient` | When `connect()` raises for a fatal close code, the client is closed. |
 | `Connects` (liveness) | The client gets logged in, unless it is closed or `connect()` ends. |
 | `CloseCompletes` (liveness) | After `close()` is called, closing finishes, `connect()` returns and no socket stays open. |
 | `CloseStopsConnect` (liveness) | The part of `CloseCompletes` that a user notices: after `close()` is called, `connect()` returns and no socket stays open. |
@@ -66,13 +70,13 @@ the property given here. `repro` names the case in `repro/cases.py`.
 | Bug | What happens | Where | Trigger | Property | Severity | repro |
 | --- | --- | --- | --- | --- | --- | --- |
 | `DeadResumeUrl` | The client tries the same dead resume URL forever and never the default gateway. | `client.py:791`, `gateway.py:399` | The resume host refuses, hangs up, times out or answers 4xx. Only 5xx falls back. | `Connects` | high | `dead_resume_url` |
-| `BareFallbackUrl` | The fallback after a 5xx connects without version, encoding and compression. If Discord then compresses a payload, `connect()` dies with `ZstdError`. | `gateway.py:400` | The resume URL answers 5xx. | `FormatRequested` | high | `fallback_without_query` |
+| `BareFallbackUrl` | The fallback after a 5xx connects without version, encoding and compression, so nothing guarantees the format that the client decodes. A crash with `ZstdError` follows only if Discord compresses the payload, which nobody has observed: see [Assumptions](#assumptions-that-tlc-doesnt-check). | `gateway.py:400` | The resume URL answers 5xx. | `FormatRequested` | high | `fallback_without_query` |
 | `BackoffIgnoresClose` | `connect()` keeps sleeping after `close()`, for up to 1024 s, and the program doesn't exit. | `client.py:782` | `close()` during a pause between attempts. | `CloseEndsBackoff` | high | `close_during_backoff` |
 | `CancelledClose` | Cancelling one caller of `close()` cancels the closing itself. The socket stays open, `connect()` goes on, `is_closed()` is true, and every later `close()` raises `CancelledError`. | `client.py:802`, `818`, `359` | `wait_for(client.close(), ...)` runs out, for example while voice disconnects. | `CloseStopsConnect` | high | `cancelled_close`, `cancelled_close_hits_other_callers` |
 | `NoSocketYet` | `connect()` dies with `AttributeError: 'NoneType' object has no attribute 'sequence'`. | `client.py:735` | The very first connection is lost, or the client is closed, before HELLO. | `NoCrash` | high | `first_connection_dropped`, `close_while_waiting_for_hello` |
 | `NoBackoff` | The client reconnects with no pause, as fast as the network allows. | `client.py:738`, `767` | Discord accepts connections but drops each one. | `FailuresArePaced` | medium | `reconnect_without_backoff` |
-| `ResumeWithoutSession` | The client sends RESUME with `session_id: null`. If Discord answers with 4002, it does so forever. | `client.py:735`, `788` | The connection is lost between IDENTIFY and READY, or the first attempt after INVALID_SESSION fails. | `ResumeHasSession` | medium | `resume_without_session` |
-| `InvalidSeqLoop` | The client repeats the same rejected RESUME forever. Discord documents 4007 as "reconnect and start a new session". | `gateway.py:678` | Discord closes with 4007. | `Connects` | medium | `invalid_seq_loop` |
+| `ResumeWithoutSession` | The client sends RESUME with `session_id: null`. How Discord answers is unknown. If it is with 4002, the client repeats it forever. | `client.py:735`, `788` | The connection is lost between IDENTIFY and READY, or the first attempt after INVALID_SESSION fails. | `ResumeHasSession` | medium | `resume_without_session` |
+| `RefusedSessionLoop` | The client repeats the same rejected RESUME forever. Discord documents both 4007 (invalid sequence) and 4009 (session timed out) as "reconnect and start a new session". Sharded clients do the same. | `gateway.py:678` | Discord answers RESUME with 4007 or 4009. | `Connects` | high | `invalid_seq_loop`, `expired_session_loop`, `expired_session_loop_sharded` |
 | `DispatchAfterClose` | `connect()` dies with `AttributeError: '_MissingSentinel' object has no attribute 'create_task'`. | `client.py:526`, `815` | The client has `on_disconnect`, and `close()` is called during the 5 s pause before IDENTIFY. | `NoCrash` | medium | `dispatch_after_close` |
 | `CloseCodeLost` | Discord receives 4000 instead of 1000, which leaves the session alive, so the bot can look online after it closed. | `gateway.py:670`, `256` | Any `close()` while the client is reading, which is almost always. | `CloseCodeKept` | medium | `close_code` |
 | `HeartbeatReplyQueued` | The reader waits for the send limit before it answers a heartbeat request, and reads nothing meanwhile, for up to 60 s or longer if other messages queue. | `gateway.py:562` | Discord asks for a heartbeat after 110 sends within a minute. | `ReaderNeverLimited` | medium | `heartbeat_request_rate_limited` |
@@ -83,7 +87,16 @@ the property given here. `repro` names the case in `repro/cases.py`.
 | `ReopenClosedConnector` | `start()` after `close()` and `clear()` raises `RuntimeError: Session is closed`, though `clear()` is documented to reopen the client. | `http.py:552`, `831` | Every reopening. | `ReopenLogsIn` | medium | `reopen` |
 | `ReopenWithoutLoop` | The reopened client's heartbeat thread dies at once, so Discord drops the connection again and again. | `client.py:820`, `672` | Reopening with `start()` and without `async with`. Hidden by `ReopenClosedConnector`. | `HeartbeatHasLoop` | medium | `reopen_without_loop` |
 | `ReopenResumesOldSession` | The reopened client resumes the session from before. No READY comes, so the cache stays empty and `wait_until_ready()` never returns. | `client.py:820` | The first connection after reopening fails while Discord still has the old session. Hidden by `ReopenClosedConnector`. | `LoggedInMeansReady` | low | `reopen_resumes_old_session` |
-| `OldLoopSurvivesClear` | Two `connect()` loops run for one client. | `client.py:827`, `725` | `clear()` before the old `connect()` has returned. Hidden by `ReopenClosedConnector`. | `OldLoopStops` | low | `old_loop_survives_clear` |
+| `OldLoopSurvivesClear` | Two `connect()` loops run for one client. | `client.py:827`, `725`, `853` | `close()`, `clear()` and `start()` while the old `start()` is still in a hook or an attempt. Hidden by `ReopenClosedConnector`. | `OldLoopStops` | low | `old_loop_survives_clear`, `setup_hook_outlives_clear` |
+| `OldLoopDisturbsNew` | The old loop dispatches `disconnect` to the reopened client, and with `reconnect=False` closes it. | `client.py:734`, `747` | As above, with the old `before_identify_hook` suspended. | `OldLoopIsQuiet` | low | `identify_hook_outlives_clear`, `identify_hook_outlives_clear_without_reconnect` |
+| `ReconnectFalseIgnored` | `connect(reconnect=False)` reconnects anyway, though it is documented to cover internet failure. Sharded clients do the same. | `client.py:732`, `shard.py:171`, `205` | The network is lost, Discord closes the connection, or it is silent for 60 s. | `ReconnectFalseHolds` | medium | `reconnect_false_after_loss`, `reconnect_false_after_loss_sharded` |
+| `CloseCalledTwice` | `connect()` calls the bot's own `close()` again after the bot closed itself. | `client.py:748` | `reconnect=False` and an overridden `close()`. | `CloseCalledOnce` | low | `close_called_twice` |
+| `PrivilegedLeavesOpen` | `PrivilegedIntentsRequired` is raised with the client and its HTTP session still open. Other fatal codes close both. | `client.py:775` | Close code 4014, and `start()` without `async with`. | `FatalClosesClient` | low | `privileged_intents_leave_client_open` |
+
+`CloseWaitsForItself` isn't in this table because the code as written doesn't have it. The `asyncio.shield` that fixes
+`CancelledClose` would add it: a cleanup such as `Translator.unload` that awaits `client.close()` would make the closing
+wait for itself forever. Today that is a `RuntimeError` that leaves the socket open, one way to get `CloseStepRaises`
+(`cleanup_calls_close`). It has a config and a fix like the others.
 
 ### Smallest fixes
 
@@ -94,11 +107,11 @@ The model's `Fix(...)` branches describe exactly these.
 | `DeadResumeUrl` | If an attempt ended without READY or RESUMED, the next one goes to the default gateway, still as a RESUME. |
 | `BareFallbackUrl` | Build the fallback URL with the same query. |
 | `BackoffIgnoresClose` | Wait for "closing has started" with the delay as timeout, instead of sleeping. |
-| `CancelledClose` | Await the closing task through `asyncio.shield`, in `close()` and `__aexit__`. |
+| `CancelledClose` | Await the closing task through `asyncio.shield`, in `close()` and `__aexit__`. This needs `CloseWaitsForItself` below. |
 | `NoSocketYet` | Leave `ws_params` alone if `self.ws` is None, as the other branch does. |
 | `NoBackoff` | In the `ReconnectWebSocket` and connection-reset branches, back off if the attempt ended without READY or RESUMED. |
 | `ResumeWithoutSession` | IDENTIFY if there is no session ID. |
-| `InvalidSeqLoop` | On 4007, forget the session and raise `ReconnectWebSocket(resume=False)`. |
+| `RefusedSessionLoop` | On 4007 and 4009, forget the session and raise `ReconnectWebSocket(resume=False)`. `poll_event` is shared, so `shard.py` needs no change for this. |
 | `DispatchAfterClose` | Schedule event handlers with `asyncio.create_task`, not `self.loop`. |
 | `CloseCodeLost` | `DiscordClientWebSocketResponse.close` remembers the first code and always sends that. A change in `poll_event` alone isn't enough: aiohttp's `receive()` can also be the one that closes. |
 | `HeartbeatReplyQueued` | Answer with `send_heartbeat`, which skips the limit, as the thread does. |
@@ -109,9 +122,15 @@ The model's `Fix(...)` branches describe exactly these.
 | `ReopenClosedConnector` | `HTTPClient.clear` also forgets the closed connector. |
 | `ReopenWithoutLoop` | `Client.clear` sets `self.loop` back to its initial value. |
 | `ReopenResumesOldSession` | `Client.clear` sets `self.ws` to None. |
-| `OldLoopSurvivesClear` | `connect()` keeps the "closing has started" object it began with, and `clear()` makes a new one. |
+| `OldLoopSurvivesClear` | One "closing has started" token per opening. `start()` takes it before `login()`, `connect()` when it begins, and `clear()` makes a new one. |
+| `OldLoopDisturbsNew` | `connect()` returns quietly if its token isn't the client's current one. |
+| `ReconnectFalseIgnored` | `poll_event` attaches a `ConnectionClosed` to `ReconnectWebSocket` when the connection was lost. With `reconnect=False`, `connect()` closes the client and raises that. The same in `Shard`. |
+| `CloseCalledTwice` | Check whether the client is being closed before `reconnect`. |
+| `PrivilegedLeavesOpen` | Close the client first, then raise. |
+| `CloseWaitsForItself` | `close()` returns at once if the closing task itself calls it. |
 
-`repro/proposed_fixes.patch` has all of them as one change to the library, to show that they work together. It isn't applied.
+`repro/proposed_fixes.patch` has all of them as one change to the library. It isn't applied. With it, every bug case in
+`repro/` ends well, and the 416 existing tests pass.
 
 ## Results
 
@@ -121,35 +140,43 @@ Run from this directory, one after another (`tlc.py` is a wrapper that starts `t
 python tlc.py -config GatewayClient.cfg -coverage 1 -lncheck final GatewayClient.tla
 python tlc.py -config AsWritten.cfg GatewayClient.tla
 python tlc.py -config DeadResumeUrl.cfg GatewayClient.tla      (and so on for each bug)
-python repro/run.py                                            (every bug against the installed library, about 30 s)
+python repro/run.py                                            (every bug against the installed library)
+python repro/limits.py                                         (the known limits)
 ```
 
 | Config | What is fixed | Result | Distinct states | Time |
 | --- | --- | --- | --- | --- |
-| `GatewayClient.cfg` | all fixed, one opening, 2 faults | no error | 20,070 (all) | 37 s |
-| `MoreFaults.cfg` | all fixed, one opening, 3 faults, invariants only | no error | 157,411 (all) | 18 s |
-| `Reopen.cfg` | all fixed, close, clear and start again, 2 faults | no error | 651,713 (all) | 23 min 37 s |
-| `AsWritten.cfg` | nothing fixed | `NoCrash` fails | 29 | 2 s |
-| `Coverage.cfg` | nothing fixed but `ReopenClosedConnector`, checks only `TypeOK` | no error | 4,786,194 (all) | 6 min |
-| `DeadResumeUrl.cfg` | all fixed but this one | `Connects` fails | 5,967 | 5 s |
-| `BareFallbackUrl.cfg` | same | `FormatRequested` fails | 1,393 | 2 s |
-| `BackoffIgnoresClose.cfg` | same | `CloseEndsBackoff` fails | 81 | 2 s |
-| `CancelledClose.cfg` | same | `CloseStopsConnect` fails | 6,303 | 5 s |
-| `NoSocketYet.cfg` | same | `NoCrash` fails | 63 | 2 s |
-| `NoBackoff.cfg` | same | `FailuresArePaced` fails | 100 | 2 s |
-| `ResumeWithoutSession.cfg` | same | `ResumeHasSession` fails | 1,241 | 2 s |
-| `InvalidSeqLoop.cfg` | same | `Connects` fails | 29,032 (all) | 20 s |
-| `DispatchAfterClose.cfg` | same | `NoCrash` fails | 161 | 2 s |
-| `CloseCodeLost.cfg` | same | `CloseCodeKept` fails | 301 | 2 s |
-| `HeartbeatReplyQueued.cfg` | same | `ReaderNeverLimited` fails | 77 | 2 s |
-| `OrphanConnection.cfg` | same | `NoOrphans` fails | 19 | 2 s |
-| `CloseStepRaises.cfg` | same | `CloseStopsConnect` fails | 6,327 | 5 s |
-| `IdentifyAtResumeUrl.cfg` | same | `NewSessionAtDefault` fails | 4,753 | 2 s |
-| `ThreadOutlivesLoop.cfg` | same | `ThreadsEnd` fails | 9,848 | 5 s |
-| `ReopenClosedConnector.cfg` | same, with reopening | `ReopenLogsIn` fails | 167 | 2 s |
-| `ReopenWithoutLoop.cfg` | same, with reopening | `HeartbeatHasLoop` fails | 1,376 | 2 s |
-| `ReopenResumesOldSession.cfg` | same, with reopening | `LoggedInMeansReady` fails | 25,098 | 3 s |
-| `OldLoopSurvivesClear.cfg` | same, with reopening | `OldLoopStops` fails | 207 | 2 s |
+| `GatewayClient.cfg` | all fixed, one opening, 2 faults | no error | 20,426 (all) | 36 s |
+| `NoReconnect.cfg` | the same with `reconnect=False` | no error | 14,920 (all) | 29 s |
+| `MoreFaults.cfg` | all fixed, one opening, 3 faults, 4 sockets | no error | 257,449 (all) | 13 min 53 s |
+| `Reopen.cfg` | all fixed, close, clear and start again, 2 faults | no error | 719,149 (all) | 35 min 50 s |
+| `ReopenNoReconnect.cfg` | the same with `reconnect=False` and 1 fault | no error | 58,563 (all) | 2 min 16 s |
+| `AsWritten.cfg` | nothing fixed | `NoCrash` fails | 44 | 1 s |
+| `Coverage.cfg` | nothing fixed but `ReopenClosedConnector`, checks only `TypeOK` | no error | 12,596,958 (all) | 17 min 4 s |
+| `DeadResumeUrl.cfg` | all but this one | `Connects` fails | 5,965 | 4 s |
+| `BareFallbackUrl.cfg` | all but this one | `FormatRequested` fails | 1,518 | 2 s |
+| `BackoffIgnoresClose.cfg` | all but this one | `CloseEndsBackoff` fails | 94 | 1 s |
+| `CancelledClose.cfg` | all but this one | `CloseStopsConnect` fails | 6,771 | 4 s |
+| `NoSocketYet.cfg` | all but this one | `NoCrash` fails | 55 | 2 s |
+| `RefusedSessionLoop.cfg` | all but this one | `Connects` fails | 119,174 | 1 min 7 s |
+| `NoBackoff.cfg` | all but this one | `FailuresArePaced` fails | 120 | 1 s |
+| `ResumeWithoutSession.cfg` | all but this one | `ResumeHasSession` fails | 1,221 | 2 s |
+| `DispatchAfterClose.cfg` | all but this one | `NoCrash` fails | 169 | 1 s |
+| `CloseCodeLost.cfg` | all but this one | `CloseCodeKept` fails | 341 | 1 s |
+| `HeartbeatReplyQueued.cfg` | all but this one | `ReaderNeverLimited` fails | 98 | 1 s |
+| `ReconnectFalseIgnored.cfg` | all but this one, `reconnect=False` | `ReconnectFalseHolds` fails | 65 | 2 s |
+| `OrphanConnection.cfg` | all but this one | `NoOrphans` fails | 42 | 2 s |
+| `CloseStepRaises.cfg` | all but this one | `CloseStopsConnect` fails | 7,479 | 4 s |
+| `IdentifyAtResumeUrl.cfg` | all but this one | `NewSessionAtDefault` fails | 3,538 | 2 s |
+| `ThreadOutlivesLoop.cfg` | all but this one | `ThreadsEnd` fails | 10,526 | 4 s |
+| `CloseCalledTwice.cfg` | all but this one, `reconnect=False` | `CloseCalledOnce` fails | 72 | 1 s |
+| `PrivilegedLeavesOpen.cfg` | all but this one | `FatalClosesClient` fails | 104 | 2 s |
+| `CloseWaitsForItself.cfg` | all but this one | `CloseCompletes` fails | 5,904 | 5 s |
+| `ReopenClosedConnector.cfg` | all but this one, with reopening | `ReopenLogsIn` fails | 93 | 2 s |
+| `ReopenWithoutLoop.cfg` | all but this one, with reopening | `HeartbeatHasLoop` fails | 1,260 | 2 s |
+| `ReopenResumesOldSession.cfg` | all but this one, with reopening | `LoggedInMeansReady` fails | 35,397 | 3 s |
+| `OldLoopSurvivesClear.cfg` | all but this one, with reopening | `OldLoopStops` fails | 112 | 2 s |
+| `OldLoopDisturbsNew.cfg` | all but this one, with reopening | `OldLoopIsQuiet` fails | 216 | 2 s |
 
 "(all)" means that TLC visited every state the model can reach. A failing run stops at the first error, so its number of
 states varies a little between runs. All numbers are with two workers on a busy PC.
@@ -158,24 +185,26 @@ states varies a little between runs. All numbers are with two workers on a busy 
 taken in `GatewayClient.cfg`. With everything fixed, `SeesDead` and `LimiterOpens` can't happen: they are parts of
 `OldLoopSurvivesClear` and `HeartbeatReplyQueued`.
 
-**Every property can fail.** Each one except `TypeOK` and `CloseCompletes` is the one that some bug config breaks.
-`CloseCompletes` implies `CloseStopsConnect`, so the same two configs break it.
+**Every property can fail.** Each one except `TypeOK` is the one that some bug config breaks.
 
 **Bounds.**
 
-- *Faults.* Every bug shows with at most two. Three find nothing new in the invariants. Liveness was checked with two.
+- *Faults.* Every bug shows with at most two. Three find nothing new, neither in the invariants nor in liveness.
 - *Openings.* Two, because the bugs in reopening are about what the first one leaves behind.
 - *Sockets.* Three `DiscordWebSocket` objects at once: `Client.ws`, the one being opened, and an old one whose thread is
-  about to end. If a fourth were needed, the model waits for that thread first. Four weren't tried.
+  about to end. If another were needed, the model waits for that thread first. Four are allowed in `MoreFaults.cfg`, and find
+  nothing new. With reopening, only three were tried.
 
 ## Assumptions that TLC doesn't check
 
 - aiohttp 3.14 behaves as read in its source: `close()` wakes a task that is inside `receive()`, and that task sends the
   close frame. Closing the session closes every transport.
-- Discord behaves as documented: close codes 1000 and 1001 end a session, 4007 asks for a new one, and RESUME needs a session
-  ID. That a null ID is answered with 4002 is a guess from "invalid payload". No real Discord was contacted.
-- Discord compresses payloads after an IDENTIFY with `compress: true` if the URL asked for no transport compression. The
-  crash in `BareFallbackUrl` depends on this. The missing query string doesn't.
+- Discord behaves as documented: close codes 1000 and 1001 end a session, and 4007 and 4009 ask for a new one.
+- **Assumed, never observed:** that Discord answers a RESUME without a session ID with 4002. The endless repetition in
+  `ResumeWithoutSession` depends on it, the null session ID doesn't.
+- **Assumed, never observed:** that Discord compresses payloads after an IDENTIFY with `compress: true` if the URL asked for
+  no transport compression. The `ZstdError` crash in `BareFallbackUrl` depends on it, the missing query string doesn't.
+- The server in the reproductions is a local fake. No real Discord was contacted.
 - Sending HELLO's heartbeat, IDENTIFY and RESUME doesn't suspend. It would only if 64 KiB were waiting to be written.
 
 ## Looked like bugs, but aren't
@@ -188,20 +217,32 @@ taken in `GatewayClient.cfg`. With everything fixed, `SeesDead` and `LimiterOpen
 - **The thread and the reader both close the socket.** The second close does nothing.
 - **`GatewayRatelimiter.block` doesn't count a message that had to wait.** That is one message per wait, and the limit of 110
   leaves room for ten below Discord's 120.
-- **`wait_until_ready()` never returns if the client is closed.** The client may be reopened and become ready later.
+- **After a 503 fallback, an IDENTIFY that is dropped before READY is followed by a RESUME of the old session**
+  (`fallback_dropped_before_ready`). This is deliberate: the client always tries the session it has first, and Discord
+  invalidates the session if it is gone.
+- **`connect(reconnect=False)` still reconnects when Discord asks for it** with RECONNECT or INVALID_SESSION
+  (`reconnect_false_follows_discord`). Only losses and timeouts count as failures. The patch says so in the docs.
 
-## Unsure
+## Known limits
 
-- **`connect(reconnect=False)` still reconnects** when the connection is lost or Discord asks for it
-  (`reconnect_false_still_reconnects`). The docs read as if it shouldn't. The code may mean only failures that can't be
-  resumed. This needs a decision, so it isn't counted as a bug.
-- **Close code 4014** makes `connect()` raise without closing the client, unlike the other fatal codes. `async with` or
-  `run()` closes it.
+These happen in the library as it is and with the proposed fixes. `repro/limits.py` shows those without a case name.
+
+- **A `wait_until_ready()` from before `close()` never returns**, not even when the client is reopened and becomes ready
+  (`waiter_from_before_close`). Reopening makes a new event, and the waiter holds the old one.
+- **A ready task from before `clear()` can mark the reopened client as ready too early.** `ConnectionState.clear` doesn't
+  cancel `_ready_task`, which runs until no guild has arrived for `guild_ready_timeout` (2 s). It takes `close()`, `clear()`
+  and `start()` within that time. The cause is in `state.py`, which this model leaves out.
+- **A cleanup that waits for another task, which in turn awaits `client.close()`, hangs forever**, today and with the patch.
+  Only a direct call from the closing task can be told apart.
+- **An overridden `close()` can still run twice** if the connection is lost with `reconnect=False` while the override does
+  its own work, before it calls `super().close()`. Until then the library can't know that the client is closing.
+- **`AutoShardedClient` has its own `connect()` and `close()`.** The fixes in `gateway.py` and `http.py`, and
+  `reconnect=False`, cover it. The other fixes in `client.py` don't.
+- With `reconnect=False`, close code 4014 raises `ConnectionClosed`, not `PrivilegedIntentsRequired`, as before.
 
 ## Left out
 
 - Sharding (`shard.py`), READY and member chunking (`state.py`), and voice. `_ready` is set at READY here.
 - Real time. A pause is a state that ends some time later, so TLC can't tell 5 s from 1024 s.
-- `reconnect=False`. It leads to the same `await self.close()` as a fatal close code, which is modeled.
 - Python before 3.12, where `wait_for` runs `from_client` in a task of its own.
 - A `clear()` before `close()` has returned, and more than one reopening.

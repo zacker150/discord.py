@@ -19,7 +19,8 @@ CONSTANTS
     Fixed,      \* names of the bugs treated as fixed
     MaxFaults,  \* how many things may go wrong, in total
     W,          \* number of DiscordWebSocket objects that can exist at once
-    Reopen      \* TRUE: the user may call clear() and start() after close()
+    Reopen,     \* TRUE: the user may call clear() and start() after close()
+    Reconnect   \* the argument `reconnect` of start() and connect()
 
 Fix(b) == b \in Fixed
 
@@ -37,7 +38,7 @@ VARIABLES
     par,        \* par[l]: ws_params, the arguments of the next from_client
     exc,        \* exc[l]: what loop l raises once the close handshake is over
     failed,     \* failed[l]: the last attempt never logged in, and no pause since
-    hot,        \* some attempt started right after a failed one, with no pause
+    bad,        \* things that happened and shouldn't have (see Bad)
     closing,    \* closing[o]: close() was called in opening o (_closing_task is set)
     closer,     \* closer[o]: where the _close() task of opening o is
     opening,    \* the current opening
@@ -50,7 +51,7 @@ VARIABLES
     sessLive,   \* Discord still has the session
     faults      \* how many things may still go wrong
 
-vars == <<ws, cws, pc, cur, par, exc, failed, hot, closing, closer, opening, ready,
+vars == <<ws, cws, pc, cur, par, exc, failed, bad, closing, closer, opening, ready,
           loopAttr, loopAlive, http, host, badSeq, sessLive, faults>>
 
 Blank == [
@@ -96,7 +97,8 @@ Update(s, k, c) == /\ ws' = Collect(s, k, c)
 Fault == faults > 0 /\ faults' = faults - 1
 
 (* Client.is_closed(), as loop l sees it. As written, clear() resets it    *)
-(* for a loop of the opening before, too.                                  *)
+(* for a loop of the opening before, too. The fix is a token per opening   *)
+(* that start() takes before it logs in.                                   *)
 IsClosed(l) == IF Fix("OldLoopSurvivesClear") THEN closing[l] ELSE closing[opening]
 
 (* What a loop's reader is suspended in: aiohttp's receive().              *)
@@ -135,31 +137,72 @@ NextPar(l, s, wantRes, setGw, ok) ==
              gw2  == IF Fix("DeadResumeUrl") /\ ~ok THEN "D" ELSE gw1
          IN [gw |-> gw2, resume |-> res, sess |-> sess]
 
+(* What may go wrong without a trace in the state. Each has its invariant: *)
+(* "hot"    a new attempt right after a failed one, with no pause          *)
+(* "late"   a loop of the first opening dispatches or closes in the second *)
+(* "redial" a new attempt after a loss, in spite of reconnect=False        *)
+(* "twice"  connect() calls close() of a client that is being closed       *)
+(* "open"   connect() raised for a fatal close code and closed nothing     *)
+Bad == {"hot", "late", "redial", "twice", "open"}
+Late(l) == IF opening # l THEN {"late"} ELSE {}
+
+(* close() was called: _closing_task is set. With the fix this also ends   *)
+(* a backoff. p is pc after the step.                                      *)
+StartClosing(p) ==
+    /\ closing' = [closing EXCEPT ![opening] = TRUE]
+    /\ closer' = [closer EXCEPT ![opening] = "voice"]
+    /\ pc' = [l \in Openings |->
+                IF Fix("BackoffIgnoresClose") /\ l = opening /\ p[l] = "backoff" THEN "top" ELSE p[l]]
+
+(* connect() does `await self.close()` before it raises.                   *)
+SelfClose(l) ==
+    /\ IF closing[opening]
+       THEN pc' = [pc EXCEPT ![l] = "fatal"] /\ UNCHANGED <<closing, closer>>
+       ELSE StartClosing([pc EXCEPT ![l] = "fatal"])
+    /\ bad' = bad \union Late(l) \union (IF closing[opening] THEN {"twice"} ELSE {})
+    /\ par' = [par EXCEPT ![l] = FirstPar]
+    /\ failed' = [failed EXCEPT ![l] = FALSE]
+
+(* connect() returns.                                                      *)
+Return(l) ==
+    /\ pc' = [pc EXCEPT ![l] = "done"]
+    /\ par' = [par EXCEPT ![l] = FirstPar]
+    /\ failed' = [failed EXCEPT ![l] = FALSE]
+    /\ UNCHANGED <<closing, closer>>
+
+Crash(l) == pc' = [pc EXCEPT ![l] = "crashed"] /\ UNCHANGED <<par, failed, closing, closer, bad>>
+
+(* clear() has reopened the client, and the fix makes this loop go quietly *)
+Superseded(l) == opening # l /\ Fix("OldLoopDisturbsNew")
+
 (* `except ReconnectWebSocket`. s, k: sockets and cur after the attempt.   *)
-OnReconnect(l, s, k, resume, ok) ==
+(* lost: the connection was lost. Otherwise Discord asked for this.        *)
+OnReconnect(l, s, k, resume, lost, ok) ==
     /\ Update(s, k, cws)
-    /\ IF DispatchFails \/ (cws = 0 /\ ~Fix("NoSocketYet"))
-       THEN /\ pc' = [pc EXCEPT ![l] = "crashed"]
-            /\ UNCHANGED <<par, failed>>
-       ELSE /\ par' = [par EXCEPT ![l] = IF IsClosed(l) THEN FirstPar ELSE NextPar(l, s, resume, resume, ok)]
-            /\ failed' = [failed EXCEPT ![l] = ~ok /\ ~IsClosed(l)]
-            /\ pc' = [pc EXCEPT ![l] =
-                        IF IsClosed(l) THEN "done"
-                        ELSE IF Fix("NoBackoff") /\ ~ok THEN "backoff" ELSE "top"]
+    /\ IF Superseded(l) THEN Return(l) /\ UNCHANGED bad
+       ELSE IF DispatchFails \/ (cws = 0 /\ ~Fix("NoSocketYet")) THEN Crash(l)
+       ELSE IF IsClosed(l) THEN Return(l) /\ bad' = bad \union Late(l)
+       ELSE IF lost /\ ~Reconnect /\ Fix("ReconnectFalseIgnored") THEN SelfClose(l)
+       ELSE /\ par' = [par EXCEPT ![l] = NextPar(l, s, resume, resume, ok)]
+            /\ failed' = [failed EXCEPT ![l] = ~ok]
+            /\ pc' = [pc EXCEPT ![l] = IF Fix("NoBackoff") /\ ~ok THEN "backoff" ELSE "top"]
+            /\ bad' = bad \union Late(l) \union (IF lost /\ ~Reconnect THEN {"redial"} ELSE {})
+            /\ UNCHANGED <<closing, closer>>
 
 (* `except (OSError, ...)`: a lost network, a refused connection, a        *)
 (* timeout, or ConnectionClosed with 1000. `reset` is errno 54/10054.      *)
 OnError(l, s, k, ok, reset) ==
     /\ Update(s, k, cws)
-    /\ IF DispatchFails
-       THEN /\ pc' = [pc EXCEPT ![l] = "crashed"]
-            /\ UNCHANGED <<par, failed>>
-       ELSE /\ par' = [par EXCEPT ![l] = IF IsClosed(l) THEN FirstPar ELSE NextPar(l, s, TRUE, TRUE, ok)]
-            /\ failed' = [failed EXCEPT ![l] = ~ok /\ ~IsClosed(l)]
-            /\ pc' = [pc EXCEPT ![l] =
-                        IF IsClosed(l) THEN "done"
-                        ELSE IF reset /\ cws # 0 /\ ~(Fix("NoBackoff") /\ ~ok) THEN "top"
-                        ELSE "backoff"]
+    /\ IF Superseded(l) THEN Return(l) /\ UNCHANGED bad
+       ELSE IF DispatchFails THEN Crash(l)
+       \* As written, `if not reconnect` comes before `if self.is_closed()`
+       ELSE IF ~Reconnect /\ (~IsClosed(l) \/ ~Fix("CloseCalledTwice")) THEN SelfClose(l)
+       ELSE IF IsClosed(l) THEN Return(l) /\ bad' = bad \union Late(l)
+       ELSE /\ par' = [par EXCEPT ![l] = NextPar(l, s, TRUE, TRUE, ok)]
+            /\ failed' = [failed EXCEPT ![l] = ~ok]
+            /\ pc' = [pc EXCEPT ![l] = IF reset /\ cws # 0 /\ ~(Fix("NoBackoff") /\ ~ok) THEN "top" ELSE "backoff"]
+            /\ bad' = bad \union Late(l)
+            /\ UNCHANGED <<closing, closer>>
 
 (* from_client raises something other than ReconnectWebSocket. As written  *)
 (* the socket and the heartbeat thread are left as they are.               *)
@@ -179,6 +222,9 @@ LoggedIn(l) == ws[cur[l]].phase = "up"
 
 Others == <<exc, closing, closer, opening, ready, loopAttr, loopAlive, http, host, badSeq, sessLive>>
 
+(* The same for steps that end in OnReconnect or OnError.                  *)
+Rest == <<exc, opening, ready, loopAttr, loopAlive, http, host, badSeq, sessLive>>
+
 (* Client.login: HTTPClient.static_login opens a new aiohttp session. As   *)
 (* written the second one gets the connector that close() has closed.      *)
 Login(l) ==
@@ -186,12 +232,18 @@ Login(l) ==
     /\ IF l = 2 /\ ~Fix("ReopenClosedConnector")
        THEN /\ pc' = [pc EXCEPT ![l] = "loginFailed"]
             /\ UNCHANGED <<http, loopAttr>>
-       ELSE /\ pc' = [pc EXCEPT ![l] = "top"]
+       ELSE /\ pc' = [pc EXCEPT ![l] = "setup"]
             /\ http' = "open"
             \* `if self.loop is _loop: await self._async_setup_hook()`
             /\ loopAttr' = IF loopAttr = "unset" THEN "ok" ELSE loopAttr
-    /\ UNCHANGED <<ws, cws, cur, par, exc, failed, hot, closing, closer, opening, ready, loopAlive,
+    /\ UNCHANGED <<ws, cws, cur, par, exc, failed, bad, closing, closer, opening, ready, loopAlive,
                    host, badSeq, sessLive, faults>>
+
+(* The user's setup_hook returns, and start() goes on to connect().        *)
+SetupEnds(l) ==
+    /\ pc[l] = "setup"
+    /\ pc' = [pc EXCEPT ![l] = "top"]
+    /\ UNCHANGED <<ws, cws, cur, par, failed, bad, faults>> /\ UNCHANGED Others
 
 (* `while not self.is_closed()`, then from_client up to ws_connect.        *)
 Dial(l) ==
@@ -200,12 +252,12 @@ Dial(l) ==
        THEN /\ pc' = [pc EXCEPT ![l] = "done"]
             /\ Update(ws, [cur EXCEPT ![l] = 0], cws)
             /\ par' = [par EXCEPT ![l] = FirstPar]
-            /\ UNCHANGED hot
+            /\ UNCHANGED bad
        ELSE LET free == {w \in Sockets : ws[w] = Blank /\ ~Referenced(cws, [cur EXCEPT ![l] = 0], w)}
                 w    == CHOOSE x \in free : \A y \in free : x <= y
             IN /\ free # {}
                /\ pc' = [pc EXCEPT ![l] = "dial"]
-               /\ hot' = (hot \/ failed[l])
+               /\ bad' = IF failed[l] THEN bad \union {"hot"} ELSE bad
                \* Only the code as written reads the old 'gateway' again, in NextPar
                /\ par' = IF Fix("IdentifyAtResumeUrl") THEN [par EXCEPT ![l] = FirstPar] ELSE par
                /\ Update([ws EXCEPT ![w] = [Blank EXCEPT !.owner = l, !.born = opening, !.at = par[l].gw,
@@ -225,7 +277,7 @@ Connected(l) ==
     /\ ws[w].at = "D" \/ host \in {"ok", "drops"}
     /\ Update([ws EXCEPT ![w].sock = "open", ![w].lp = (loopAttr = "ok")], cur, cws)
     /\ pc' = [pc EXCEPT ![l] = "hello"]
-    /\ UNCHANGED <<par, failed, hot, faults>> /\ UNCHANGED Others
+    /\ UNCHANGED <<par, failed, bad, faults>> /\ UNCHANGED Others
 
 (* The resume host answers 5xx: from_client tries the default gateway in   *)
 (* the same attempt. As written, without the query string.                 *)
@@ -234,19 +286,19 @@ FallBack(l) ==
     /\ pc[l] = "dial" /\ SessionOpen(l) /\ ws[w].at = "R" /\ host = "5xx"
     /\ Update([ws EXCEPT ![w].at = "D", ![w].gw = "D", ![w].resume = FALSE,
                          ![w].fmt = IF Fix("BareFallbackUrl") THEN "asked" ELSE "bare"], cur, cws)
-    /\ UNCHANGED <<pc, par, failed, hot, faults>> /\ UNCHANGED Others
+    /\ UNCHANGED <<pc, par, failed, bad, faults>> /\ UNCHANGED Others
 
 (* ws_connect raises: the host is gone, or close() has closed the session. *)
 DialFails(l) ==
     /\ pc[l] = "dial"
     /\ ~SessionOpen(l) \/ (ws[cur[l]].at = "R" /\ host = "down")
     /\ AttemptFails(l)
-    /\ UNCHANGED <<hot, faults>> /\ UNCHANGED Others
+    /\ UNCHANGED faults /\ UNCHANGED Rest
 
 DialFault(l) ==
     /\ pc[l] = "dial" /\ SessionOpen(l) /\ Fault
     /\ AttemptFails(l)
-    /\ UNCHANGED hot /\ UNCHANGED Others
+    /\ UNCHANGED Rest
 
 (* poll_event reads HELLO: the thread starts. resume() doesn't suspend, so *)
 (* from_client returns at once and connect() assigns self.ws.              *)
@@ -259,7 +311,7 @@ Hello(l) ==
             /\ pc' = [pc EXCEPT ![l] = "recv"]
        ELSE /\ Update(s, cur, cws)
             /\ pc' = [pc EXCEPT ![l] = "hook"]
-    /\ UNCHANGED <<par, failed, hot, faults>> /\ UNCHANGED Others
+    /\ UNCHANGED <<par, failed, bad, faults>> /\ UNCHANGED Others
 
 (* The connection is lost before HELLO: poll_event cleans up after itself  *)
 (* and raises ReconnectWebSocket out of from_client, with self.ws unset.   *)
@@ -267,8 +319,8 @@ LostBeforeHello(l) ==
     /\ pc[l] = "hello"
     /\ \/ ws[cur[l]].sock = "dead" /\ UNCHANGED faults
        \/ ws[cur[l]].sock = "open" /\ Fault
-    /\ OnReconnect(l, [ws EXCEPT ![cur[l]].sock = "closed"], [cur EXCEPT ![l] = 0], TRUE, FALSE)
-    /\ UNCHANGED hot /\ UNCHANGED Others
+    /\ OnReconnect(l, [ws EXCEPT ![cur[l]].sock = "closed"], [cur EXCEPT ![l] = 0], TRUE, TRUE, FALSE)
+    /\ UNCHANGED Rest
 
 (* before_identify_hook returns (5 s by default, or the user's own hook).  *)
 HookEnds(l) ==
@@ -277,15 +329,15 @@ HookEnds(l) ==
     /\ IF ws[w].sock = "open"
        THEN /\ Update([ws EXCEPT ![w].phase = "identified"], cur, w)
             /\ pc' = [pc EXCEPT ![l] = "recv"]
-            /\ UNCHANGED <<par, failed>>
+            /\ UNCHANGED <<par, failed, bad, closing, closer>>
        ELSE AttemptFails(l)  \* sending IDENTIFY raises ClientConnectionResetError
-    /\ UNCHANGED <<hot, faults>> /\ UNCHANGED Others
+    /\ UNCHANGED faults /\ UNCHANGED Rest
 
 (* asyncio.wait_for(from_client, 60) cancels the attempt.                  *)
 AttemptTimesOut(l) ==
     /\ pc[l] \in {"dial", "hello", "hook"} /\ Fault
     /\ AttemptFails(l)
-    /\ UNCHANGED hot /\ UNCHANGED Others
+    /\ UNCHANGED Rest
 
 (* ------------------------------------------------ polling: poll_event -- *)
 
@@ -298,7 +350,7 @@ Dropped(l, resume, forget) ==
         s == [ws EXCEPT ![w].sock = "closed", ![w].stop = TRUE,
                         ![w].sess = IF forget THEN FALSE ELSE @,
                         ![w].gw = IF forget THEN "D" ELSE @]
-    IN OnReconnect(l, s, [cur EXCEPT ![l] = 0], resume, LoggedIn(l))
+    IN OnReconnect(l, s, [cur EXCEPT ![l] = 0], resume, TRUE, LoggedIn(l))
 
 (* The host at the resume URL takes connections and drops each one.        *)
 HostDrops(l) == ws[cur[l]].at = "R" /\ host = "drops"
@@ -309,7 +361,7 @@ Ready(l) ==
     /\ Update([ws EXCEPT ![cur[l]].phase = "up", ![cur[l]].sess = TRUE, ![cur[l]].gw = "R"], cur, cws)
     /\ ready' = TRUE /\ sessLive' = TRUE /\ badSeq' = FALSE
     /\ failed' = [failed EXCEPT ![l] = FALSE]
-    /\ UNCHANGED <<pc, par, hot, exc, closing, closer, opening, loopAttr, loopAlive, http, host, faults>>
+    /\ UNCHANGED <<pc, par, bad, exc, closing, closer, opening, loopAttr, loopAlive, http, host, faults>>
 
 (* RESUMED.                                                                *)
 Resumed(l) ==
@@ -317,19 +369,22 @@ Resumed(l) ==
     /\ ws[cur[l]].sess /\ sessLive /\ ~badSeq
     /\ Update([ws EXCEPT ![cur[l]].phase = "up"], cur, cws)
     /\ failed' = [failed EXCEPT ![l] = FALSE]
-    /\ UNCHANGED <<pc, par, hot, faults>> /\ UNCHANGED Others
+    /\ UNCHANGED <<pc, par, bad, faults>> /\ UNCHANGED Others
 
 (* Discord turns the login down by closing: 4002 for a RESUME without a    *)
-(* session ID, 4007 for a bad sequence, or the broken resume host.         *)
+(* session ID, 4007 for a bad sequence, 4009 for a session that timed out, *)
+(* or the broken resume host.                                              *)
 LoginRefused(l) ==
     LET w == cur[l]
-        seq == ws[w].phase = "resuming" /\ ws[w].sess /\ sessLive /\ badSeq
-        null == ws[w].phase = "resuming" /\ ~ws[w].sess IN
-    /\ Polling(l) /\ ws[w].phase # "up" /\ (HostDrops(l) \/ null \/ seq)
-    /\ IF seq /\ ~HostDrops(l) /\ Fix("InvalidSeqLoop")
+        res  == ws[w].phase = "resuming"
+        null == res /\ ~ws[w].sess
+        seq  == res /\ ws[w].sess /\ sessLive /\ badSeq
+        old  == res /\ ws[w].sess /\ ~sessLive IN
+    /\ Polling(l) /\ ws[w].phase # "up" /\ (HostDrops(l) \/ null \/ seq \/ old)
+    /\ IF (seq \/ old) /\ ~HostDrops(l) /\ Fix("RefusedSessionLoop")
        THEN Dropped(l, FALSE, TRUE)
        ELSE Dropped(l, TRUE, FALSE)
-    /\ UNCHANGED <<hot, faults>> /\ UNCHANGED Others
+    /\ UNCHANGED faults /\ UNCHANGED Rest
 
 (* INVALID_SESSION with d=false: forget the session, close with 1000.      *)
 (* The close handshake can take 30 s, so this suspends.                    *)
@@ -343,31 +398,38 @@ InvalidSession(l) ==
     /\ sessLive' = FALSE
     /\ exc' = [exc EXCEPT ![l] = "identify"]
     /\ pc' = [pc EXCEPT ![l] = "shut"]
-    /\ UNCHANGED <<par, failed, hot, closing, closer, opening, ready, loopAttr, loopAlive, http, host, badSeq>>
+    /\ UNCHANGED <<par, failed, bad, closing, closer, opening, ready, loopAttr, loopAlive, http, host, badSeq>>
 
-(* RECONNECT, INVALID_SESSION with d=true, or 60 s of silence: close with  *)
-(* 4000, then resume.                                                      *)
+(* RECONNECT, INVALID_SESSION with d=true, or 60 s of silence ("lost"):    *)
+(* close with 4000, then resume.                                           *)
 AskedToReconnect(l) ==
     LET w == cur[l] IN
     /\ Polling(l) /\ Fault
     /\ Update([ws EXCEPT ![w].stop = TRUE, ![w].code = 4000, ![w].want = 4000, ![w].sent = 4000,
                          ![w].sock = "closed"], cur, cws)
-    /\ exc' = [exc EXCEPT ![l] = "resume"]
+    /\ \E why \in {"resume", "lost"} : exc' = [exc EXCEPT ![l] = why]
     /\ pc' = [pc EXCEPT ![l] = "shut"]
-    /\ UNCHANGED <<par, failed, hot, closing, closer, opening, ready, loopAttr, loopAlive, http, host, badSeq, sessLive>>
+    /\ UNCHANGED <<par, failed, bad, closing, closer, opening, ready, loopAttr, loopAlive, http, host, badSeq, sessLive>>
 
 (* Discord closes with a retryable code, or the connection is lost.        *)
 ConnectionLost(l) ==
     /\ Polling(l) /\ Fault
     /\ Dropped(l, TRUE, FALSE)
-    /\ UNCHANGED hot /\ UNCHANGED Others
+    /\ UNCHANGED Rest
+
+(* Discord closes the connection because the session timed out (4009).      *)
+SessionExpires(l) ==
+    /\ Polling(l) /\ ws[cur[l]].phase = "up" /\ sessLive /\ Fault
+    /\ IF Fix("RefusedSessionLoop") THEN Dropped(l, FALSE, TRUE) ELSE Dropped(l, TRUE, FALSE)
+    /\ sessLive' = FALSE
+    /\ UNCHANGED <<exc, opening, ready, loopAttr, loopAlive, http, host, badSeq>>
 
 (* The resume host breaks for good. It could happen at any time, but only  *)
 (* an attempt to connect there can tell.                                   *)
 HostBreaks(l) ==
     /\ pc[l] = "dial" /\ ws[cur[l]].at = "R" /\ host = "ok" /\ Fault
     /\ host' \in {"5xx", "down", "drops"}
-    /\ UNCHANGED <<ws, cws, pc, cur, par, exc, failed, hot, closing, closer, opening, ready, loopAttr, loopAlive,
+    /\ UNCHANGED <<ws, cws, pc, cur, par, exc, failed, bad, closing, closer, opening, ready, loopAttr, loopAlive,
                    http, badSeq, sessLive>>
 
 (* Discord has dropped the session, or takes our sequence for wrong. Only  *)
@@ -376,7 +438,7 @@ SessionBreaks(l) ==
     /\ Polling(l) /\ ws[cur[l]].phase = "resuming" /\ sessLive /\ ~badSeq /\ Fault
     /\ \/ sessLive' = FALSE /\ badSeq' = FALSE
        \/ sessLive' = TRUE /\ badSeq' = TRUE
-    /\ UNCHANGED <<ws, cws, pc, cur, par, exc, failed, hot, closing, closer, opening, ready, loopAttr, loopAlive,
+    /\ UNCHANGED <<ws, cws, pc, cur, par, exc, failed, bad, closing, closer, opening, ready, loopAttr, loopAlive,
                    http, host>>
 
 (* Discord asks for a heartbeat while the user's own messages have used up *)
@@ -385,7 +447,7 @@ SessionBreaks(l) ==
 HeartbeatRequested(l) ==
     /\ Polling(l) /\ Fault
     /\ pc' = IF Fix("HeartbeatReplyQueued") THEN pc ELSE [pc EXCEPT ![l] = "limiter"]
-    /\ UNCHANGED <<ws, cws, cur, par, failed, hot>> /\ UNCHANGED Others
+    /\ UNCHANGED <<ws, cws, cur, par, failed, bad>> /\ UNCHANGED Others
 
 (* A send inside poll_event raises OSError because the connection is lost. *)
 (* poll_event doesn't handle it, so nobody stops the thread or closes.     *)
@@ -398,15 +460,15 @@ SendFails(l) ==
 ReplyFails(l) ==
     /\ Polling(l) /\ Fault
     /\ SendFails(l)
-    /\ UNCHANGED hot /\ UNCHANGED Others
+    /\ UNCHANGED Rest
 
 LimiterOpens(l) ==
     /\ pc[l] = "limiter"
     /\ IF ws[cur[l]].sock = "open"
        THEN /\ pc' = [pc EXCEPT ![l] = "recv"]
-            /\ UNCHANGED <<ws, cws, cur, par, failed>>
+            /\ UNCHANGED <<ws, cws, cur, par, failed, bad, closing, closer>>
        ELSE SendFails(l)
-    /\ UNCHANGED <<hot, faults>> /\ UNCHANGED Others
+    /\ UNCHANGED faults /\ UNCHANGED Rest
 
 (* Somebody else called ws.close() while this loop was in receive().       *)
 (* poll_event wakes first and closes the socket itself. As written it      *)
@@ -418,9 +480,9 @@ Notice(l) ==
     /\ pc[l] = "recv" /\ ws[w].sock = "closing"
     /\ Update(s, cur, cws)
     /\ sessLive' = Forget(s, w)
-    /\ exc' = [exc EXCEPT ![l] = IF ws[w].code = 1000 THEN "closed" ELSE "resume"]
+    /\ exc' = [exc EXCEPT ![l] = IF ws[w].code = 1000 THEN "closed" ELSE "lost"]
     /\ pc' = [pc EXCEPT ![l] = "shut"]
-    /\ UNCHANGED <<par, failed, hot, closing, closer, opening, ready, loopAttr, loopAlive, http, host, badSeq, faults>>
+    /\ UNCHANGED <<par, failed, bad, closing, closer, opening, ready, loopAttr, loopAlive, http, host, badSeq, faults>>
 
 (* The transport was closed under the reader, by HTTPClient.close().       *)
 SeesDead(l) ==
@@ -429,8 +491,8 @@ SeesDead(l) ==
            k == [cur EXCEPT ![l] = 0]
        IN IF ws[cur[l]].code = 1000
           THEN OnError(l, s, k, LoggedIn(l), FALSE)
-          ELSE OnReconnect(l, s, k, TRUE, LoggedIn(l))
-    /\ UNCHANGED <<hot, faults>> /\ UNCHANGED Others
+          ELSE OnReconnect(l, s, k, TRUE, TRUE, LoggedIn(l))
+    /\ UNCHANGED faults /\ UNCHANGED Rest
 
 (* The close handshake is over (or its 30 s are): raise.                   *)
 ShutEnds(l) ==
@@ -438,52 +500,46 @@ ShutEnds(l) ==
     /\ LET k == [cur EXCEPT ![l] = 0] IN
        IF exc[l] = "closed"
        THEN OnError(l, ws, k, LoggedIn(l), FALSE)
-       ELSE OnReconnect(l, ws, k, exc[l] = "resume", LoggedIn(l))
+       ELSE OnReconnect(l, ws, k, exc[l] # "identify", exc[l] = "lost", LoggedIn(l))
     /\ exc' = [exc EXCEPT ![l] = "none"]
-    /\ UNCHANGED <<hot, faults, closing, closer, opening, ready, loopAttr, loopAlive, http, host, badSeq, sessLive>>
+    /\ UNCHANGED <<faults, opening, ready, loopAttr, loopAlive, http, host, badSeq, sessLive>>
 
 (* backoff.delay(): up to 1024 s.                                          *)
 BackoffEnds(l) ==
     /\ pc[l] = "backoff"
     /\ pc' = [pc EXCEPT ![l] = "top"]
     /\ failed' = [failed EXCEPT ![l] = FALSE]
-    /\ UNCHANGED <<ws, cws, cur, par, hot, faults>> /\ UNCHANGED Others
+    /\ UNCHANGED <<ws, cws, cur, par, bad, faults>> /\ UNCHANGED Others
 
 (* ---------------------------------------------------------------- close() *)
-
-(* close() was called: _closing_task is set. With the fix this also ends   *)
-(* a backoff.                                                              *)
-StartClosing(p) ==
-    /\ closing' = [closing EXCEPT ![opening] = TRUE]
-    /\ closer' = [closer EXCEPT ![opening] = "voice"]
-    /\ pc' = [l \in Openings |->
-                IF Fix("BackoffIgnoresClose") /\ l = opening /\ p[l] = "backoff" THEN "top" ELSE p[l]]
 
 (* The user calls close(), at any moment after start().                    *)
 UserCloses ==
     /\ loopAlive /\ pc[opening] \notin {"idle", "loginFailed"} /\ ~closing[opening]
     /\ StartClosing(pc)
-    /\ UNCHANGED <<ws, cws, cur, par, exc, failed, hot, opening, ready, loopAttr, loopAlive, http, host, badSeq, sessLive, faults>>
+    /\ UNCHANGED <<ws, cws, cur, par, exc, failed, bad, opening, ready, loopAttr, loopAlive, http, host, badSeq, sessLive, faults>>
 
 (* Discord closes with a code that a new attempt can't fix (4004, 4010-14).*)
-(* connect() closes the client and raises. For 4014 it only raises.        *)
+(* connect() closes the client and raises. As written, not for 4014.       *)
 FatalClose(l) ==
     LET s == [ws EXCEPT ![cur[l]].sock = "closed", ![cur[l]].stop = TRUE] IN
     /\ Polling(l) /\ Fault
     /\ Update(s, [cur EXCEPT ![l] = 0], cws)
-    /\ IF DispatchFails THEN pc' = [pc EXCEPT ![l] = "crashed"] /\ UNCHANGED <<closing, closer>>
-       ELSE IF IsClosed(l) THEN pc' = [pc EXCEPT ![l] = "done"] /\ UNCHANGED <<closing, closer>>
-       ELSE \/ pc' = [pc EXCEPT ![l] = "done"] /\ UNCHANGED <<closing, closer>>
-            \/ l = opening /\ StartClosing([pc EXCEPT ![l] = "fatal"])
-    /\ UNCHANGED <<par, exc, failed, hot, opening, ready, loopAttr, loopAlive, http, host, badSeq, sessLive>>
+    /\ IF Superseded(l) THEN Return(l) /\ UNCHANGED bad
+       ELSE IF DispatchFails THEN Crash(l)
+       ELSE IF IsClosed(l) /\ (Reconnect \/ Fix("CloseCalledTwice")) THEN Return(l) /\ bad' = bad \union Late(l)
+       ELSE \/ SelfClose(l)
+            \/ /\ Reconnect /\ ~Fix("PrivilegedLeavesOpen")
+               /\ Return(l) /\ bad' = bad \union {"open"} \union Late(l)
+    /\ UNCHANGED Rest
 
 (* `await self.close()` in connect() returns, or raises what the task did. *)
 FatalEnds(l) ==
-    /\ pc[l] = "fatal" /\ closer[l] \in {"done", "failed", "cancelled"}
+    /\ pc[l] = "fatal" /\ \E o \in Openings : o >= l /\ closer[o] \in {"done", "failed", "cancelled"}
     /\ pc' = [pc EXCEPT ![l] = "done"]
-    /\ UNCHANGED <<ws, cws, cur, par, failed, hot, faults>> /\ UNCHANGED Others
+    /\ UNCHANGED <<ws, cws, cur, par, failed, bad, faults>> /\ UNCHANGED Others
 
-CloserOnly == <<cws, pc, cur, par, exc, failed, hot, closing, opening, loopAlive, host, badSeq>>
+CloserOnly == <<cws, pc, cur, par, exc, failed, bad, closing, opening, loopAlive, host, badSeq>>
 
 (* HTTPClient.close(): closes the session, its connector, and with it the  *)
 (* transport of every socket, including one that is still being opened.    *)
@@ -517,6 +573,16 @@ CloseVoiceRaises(o) ==
        ELSE closer' = [closer EXCEPT ![o] = "failed"] /\ UNCHANGED <<ws, sessLive, http>>
     /\ UNCHANGED CloserOnly /\ UNCHANGED <<ready, loopAttr>>
 
+(* A cleanup that close() runs calls client.close() itself. As written the *)
+(* task would await itself, which raises RuntimeError. Behind the shield   *)
+(* of CancelledClose nothing notices, and it waits forever.                *)
+CleanupCallsClose(o) ==
+    /\ closer[o] = "voice" /\ Fault
+    /\ IF Fix("CloseWaitsForItself") THEN CloseSocket(o)
+       ELSE /\ closer' = [closer EXCEPT ![o] = IF Fix("CancelledClose") THEN "stuck" ELSE "failed"]
+            /\ UNCHANGED <<ws, sessLive, http>>
+    /\ UNCHANGED CloserOnly /\ UNCHANGED <<ready, loopAttr>>
+
 CloseSocketEnds(o) ==
     /\ closer[o] = "socket" /\ (cws = 0 \/ ws[cws].sock # "closing")
     /\ CloseHttp(o)
@@ -538,14 +604,14 @@ CloseCallerCancelled(o) ==
 
 (* The task running connect() is cancelled at an await.                    *)
 ConnectCancelled(l) ==
-    /\ pc[l] \in {"dial", "hello", "hook", "recv", "limiter", "shut", "backoff"} /\ Fault
+    /\ pc[l] \in {"setup", "dial", "hello", "hook", "recv", "limiter", "shut", "backoff"} /\ Fault
     /\ pc' = [pc EXCEPT ![l] = "done"]
     /\ Update(IF pc[l] \in {"dial", "hello", "hook"} THEN Abandon(l)
               \* receive() was cancelled after it was told to stop: whoever closes sends the frame
               ELSE IF cur[l] # 0 /\ ws[cur[l]].sock = "closing"
               THEN [ws EXCEPT ![cur[l]].sock = "closed", ![cur[l]].sent = ws[cur[l]].want]
               ELSE ws, [cur EXCEPT ![l] = 0], cws)
-    /\ UNCHANGED <<par, failed, hot>> /\ UNCHANGED Others
+    /\ UNCHANGED <<par, failed, bad>> /\ UNCHANGED Others
 
 (* Client.clear(), once close() has returned.                              *)
 Clear ==
@@ -555,7 +621,7 @@ Clear ==
     /\ http' = "none"
     /\ loopAttr' = IF Fix("ReopenWithoutLoop") THEN "unset" ELSE loopAttr
     /\ Update(ws, cur, IF Fix("ReopenResumesOldSession") THEN 0 ELSE cws)
-    /\ UNCHANGED <<pc, par, exc, failed, hot, closing, closer, loopAlive, host, badSeq, sessLive, faults>>
+    /\ UNCHANGED <<pc, par, exc, failed, bad, closing, closer, loopAlive, host, badSeq, sessLive, faults>>
 
 (* The program is over: asyncio.run() closes the event loop.               *)
 Finished(l) == pc[l] \in {"done", "crashed", "loginFailed"}
@@ -564,13 +630,13 @@ LoopEnds ==
     /\ loopAlive /\ Finished(opening) /\ (opening = 2 => Finished(1))
     /\ closer[opening] \in {"done", "failed", "cancelled"}
     /\ loopAlive' = FALSE
-    /\ UNCHANGED <<ws, cws, pc, cur, par, exc, failed, hot, closing, closer, opening, ready, loopAttr, http, host, badSeq, sessLive, faults>>
+    /\ UNCHANGED <<ws, cws, pc, cur, par, exc, failed, bad, closing, closer, opening, ready, loopAttr, http, host, badSeq, sessLive, faults>>
 
 (* ------------------------------------ KeepAliveHandler: an OS thread per *)
 (* socket. "beat" and "close" are the two places where it blocks on a      *)
 (* future that only the event loop can finish.                             *)
 
-ThreadOnly == <<pc, par, exc, failed, hot, closing, closer, opening, ready, loopAttr, loopAlive, http, host, badSeq>>
+ThreadOnly == <<pc, par, exc, failed, bad, closing, closer, opening, ready, loopAttr, loopAlive, http, host, badSeq>>
 
 (* `while not self._stop_ev.wait(interval)`                                *)
 ThreadWakes(w) ==
@@ -621,7 +687,7 @@ Init ==
     /\ par = [l \in Openings |-> FirstPar]
     /\ exc = [l \in Openings |-> "none"]
     /\ failed = [l \in Openings |-> FALSE]
-    /\ hot = FALSE
+    /\ bad = {}
     /\ closing = [o \in Openings |-> FALSE]
     /\ closer = [o \in Openings |-> "none"]
     /\ opening = 1
@@ -637,7 +703,7 @@ Init ==
 (* What happens by itself, given time: replies from a working Discord,     *)
 (* timers that run out, tasks that are ready to run.                       *)
 Progress(l) ==
-    \/ Login(l) \/ Dial(l) \/ Connected(l) \/ FallBack(l) \/ DialFails(l) \/ Hello(l)
+    \/ Login(l) \/ SetupEnds(l) \/ Dial(l) \/ Connected(l) \/ FallBack(l) \/ DialFails(l) \/ Hello(l)
     \/ (LostBeforeHello(l) /\ faults' = faults) \/ HookEnds(l)
     \/ Ready(l) \/ Resumed(l) \/ LoginRefused(l) \/ (InvalidSession(l) /\ faults' = faults)
     \/ LimiterOpens(l) \/ Notice(l) \/ SeesDead(l) \/ ShutEnds(l) \/ BackoffEnds(l) \/ FatalEnds(l)
@@ -653,13 +719,14 @@ Trouble(l) ==
     \/ DialFault(l) \/ (LostBeforeHello(l) /\ faults' # faults) \/ AttemptTimesOut(l)
     \/ (InvalidSession(l) /\ faults' # faults) \/ AskedToReconnect(l) \/ ConnectionLost(l)
     \/ HeartbeatRequested(l) \/ ReplyFails(l) \/ FatalClose(l) \/ ConnectCancelled(l)
-    \/ HostBreaks(l) \/ SessionBreaks(l)
+    \/ HostBreaks(l) \/ SessionBreaks(l) \/ SessionExpires(l)
 
 (* The program has ended. ThreadsEnd says that no thread is stuck by then. *)
 Done == ~loopAlive /\ UNCHANGED vars
 
 Next ==
     \/ \E l \in Openings : Progress(l) \/ Trouble(l) \/ CloserSteps(l) \/ CloseVoiceRaises(l) \/ CloseCallerCancelled(l)
+                          \/ CleanupCallsClose(l)
     \/ \E w \in Sockets : ThreadWakes(w) \/ ThreadStops(w) \/ ThreadSchedules(w) \/ LoopSendsBeat(w)
                           \/ LoopClosesSocket(w) \/ ThreadGivesUp(w)
     \/ UserCloses \/ Clear \/ LoopEnds \/ Done
@@ -677,8 +744,9 @@ Spec == Init /\ [][Next]_vars /\ Fairness
 TypeOK ==
     /\ cws \in 0..W /\ cur \in [Openings -> 0..W] /\ faults \in 0..MaxFaults
     /\ pc \in [Openings -> {"idle", "loginFailed", "top", "dial", "hello", "hook", "recv", "limiter", "shut",
-                            "backoff", "fatal", "done", "crashed"}]
-    /\ closer \in [Openings -> {"none", "voice", "socket", "http", "done", "failed", "cancelled"}]
+                            "backoff", "fatal", "done", "crashed", "setup"}]
+    /\ bad \subseteq Bad
+    /\ closer \in [Openings -> {"none", "voice", "socket", "http", "done", "failed", "cancelled", "stuck"}]
     /\ \A w \in Sockets : /\ ws[w].sock \in {"none", "open", "closing", "closed", "dead"}
                           /\ ws[w].thr \in {"none", "wait", "woke", "beat", "close", "dead"}
 
@@ -695,7 +763,7 @@ NewSessionAtDefault == \A w \in Sockets : (ws[w].sock # "none" /\ ~ws[w].resume)
 FormatRequested == \A w \in Sockets : ws[w].sock # "none" => ws[w].fmt = "asked"
 
 (* After an attempt that didn't log in, there is a pause.                  *)
-FailuresArePaced == ~hot
+FailuresArePaced == "hot" \notin bad
 
 (* Once close() has returned, no backoff is still running.                 *)
 CloseEndsBackoff == \A l \in Openings : closer[l] = "done" => pc[l] # "backoff"
@@ -723,6 +791,18 @@ LoggedInMeansReady ==
 
 (* A connect() from before clear() opens nothing afterwards.               *)
 OldLoopStops == \A w \in Sockets : ws[w].owner # 0 => ws[w].born = ws[w].owner
+
+(* Nor does it dispatch events or call close() there.                      *)
+OldLoopIsQuiet == "late" \notin bad
+
+(* With reconnect=False, a lost connection isn't dialled again.            *)
+ReconnectFalseHolds == "redial" \notin bad
+
+(* connect() doesn't call close() again on a client that is being closed.  *)
+CloseCalledOnce == "twice" \notin bad
+
+(* When connect() raises for a fatal close code, the client is closed.     *)
+FatalClosesClient == "open" \notin bad
 
 (* The client gets logged in, unless it is closed or connect() ends.       *)
 Connects ==

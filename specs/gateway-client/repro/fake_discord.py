@@ -75,6 +75,7 @@ class FakeDiscord:
             'v': 10,
             'user': {'id': '1', 'username': 'bot', 'discriminator': '0', 'avatar': None},
             'guilds': [],
+            'shard': [0, 1],
             'session_id': f'session-{len(self.connections)}',
             'resume_gateway_url': self.url('/resume'),
             'application': {'id': '1', 'flags': 0},

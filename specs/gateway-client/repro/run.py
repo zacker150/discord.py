@@ -2,6 +2,7 @@
 
 import asyncio
 import concurrent.futures
+import os
 import subprocess
 import sys
 import time
@@ -13,8 +14,8 @@ if __name__ == '__main__':
         from cases import CASES
 
         reproduced, evidence = asyncio.run(CASES[sys.argv[2]]())
-        print(evidence)
-        sys.exit(0 if reproduced else 3)
+        print(evidence, flush=True)
+        os._exit(0 if reproduced else 3)  # don't wait for a thread that a bug left behind
 
     from cases import CASES, NOT_BUGS
 
@@ -24,12 +25,7 @@ if __name__ == '__main__':
         return result, time.perf_counter() - start
 
     def attempt(name):
-        try:
-            return subprocess.run(
-                [sys.executable, '-W', 'ignore', __file__, '--one', name], capture_output=True, text=True, timeout=60
-            )
-        except subprocess.TimeoutExpired as exc:
-            return subprocess.CompletedProcess(exc.cmd, 1, '', 'timed out after 60 s')
+        return subprocess.run([sys.executable, '-W', 'ignore', __file__, '--one', name], capture_output=True, text=True)
 
     # The slowest case first, so that it doesn't run alone at the end
     names = sys.argv[1:] or sorted(CASES, key=lambda name: name != 'heartbeat_thread_outlives_loop')
