@@ -70,9 +70,11 @@ if TYPE_CHECKING:
 class ReconnectWebSocket(Exception):
     """Signals to safely reconnect the websocket."""
 
-    def __init__(self, shard_id: Optional[int], *, resume: bool = True) -> None:
+    def __init__(self, shard_id: Optional[int], *, resume: bool = True, lost: Optional[ConnectionClosed] = None) -> None:
         self.shard_id: Optional[int] = shard_id
         self.resume: bool = resume
+        # Set if the connection was lost, and None if Discord asked for a reconnect
+        self.lost: Optional[ConnectionClosed] = lost
         self.op: str = 'RESUME' if resume else 'IDENTIFY'
 
 
@@ -162,7 +164,13 @@ class KeepAliveHandler(threading.Thread):
                 f = asyncio.run_coroutine_threadsafe(coro, loop=self.ws.loop)
 
                 try:
-                    f.result()
+                    while True:
+                        try:
+                            f.result(10)
+                            break
+                        except concurrent.futures.TimeoutError:
+                            if self.ws.loop.is_closed():
+                                break
                 except Exception:
                     _log.exception('An error occurred while stopping the gateway. Ignoring.')
                 except BaseException as exc:
@@ -182,6 +190,8 @@ class KeepAliveHandler(threading.Thread):
                         f.result(10)
                         break
                     except concurrent.futures.TimeoutError:
+                        if self.ws.loop.is_closed():
+                            return
                         total += 10
                         try:
                             frame = sys._current_frames()[self._main_thread_id]
@@ -253,8 +263,13 @@ class VoiceKeepAliveHandler(KeepAliveHandler):
 
 
 class DiscordClientWebSocketResponse(aiohttp.ClientWebSocketResponse):
+    # The first code asked for. Whoever sends the close frame uses it
+    _requested_code: Optional[int] = None
+
     async def close(self, *, code: int = 4000, message: bytes = b'') -> bool:
-        return await super().close(code=code, message=message)
+        if self._requested_code is None:
+            self._requested_code = code
+        return await super().close(code=self._requested_code, message=message)
 
 
 DWS = TypeVar('DWS', bound='DiscordWebSocket')
@@ -345,6 +360,8 @@ class DiscordWebSocket:
         self.sequence: Optional[int] = None
         self._decompressor: utils._DecompressionContext = utils._ActiveDecompressionContext()
         self._close_code: Optional[int] = None
+        # Whether READY or RESUMED was received
+        self._logged_in: bool = False
         self._rate_limiter: GatewayRatelimiter = GatewayRatelimiter()
 
     @property
@@ -383,21 +400,18 @@ class DiscordWebSocket:
 
         gateway = gateway or cls.DEFAULT_GATEWAY
 
-        if not compress:
-            url = gateway.with_query(v=INTERNAL_API_VERSION, encoding=encoding)
-        else:
-            url = gateway.with_query(
-                v=INTERNAL_API_VERSION, encoding=encoding, compress=utils._ActiveDecompressionContext.COMPRESSION_TYPE
-            )
+        query = {'v': INTERNAL_API_VERSION, 'encoding': encoding}
+        if compress:
+            query['compress'] = utils._ActiveDecompressionContext.COMPRESSION_TYPE
 
         try:
-            socket = await client.http.ws_connect(str(url))
+            socket = await client.http.ws_connect(str(gateway.with_query(query)))
         except aiohttp.WSServerHandshakeError as e:
             # If the server errors out while connecting while under a non-default URL
             # due to resume_gateway_url, then fallback to the older default
             # See #10511
             if e.status >= 500 and gateway != cls.DEFAULT_GATEWAY:
-                socket = await client.http.ws_connect(str(cls.DEFAULT_GATEWAY))
+                socket = await client.http.ws_connect(str(cls.DEFAULT_GATEWAY.with_query(query)))
                 gateway = cls.DEFAULT_GATEWAY
                 resume = False
             else:
@@ -428,14 +442,17 @@ class DiscordWebSocket:
 
         _log.debug('Created websocket connected to %s', gateway)
 
-        # poll event for OP Hello
-        await ws.poll_event()
+        try:
+            # poll event for OP Hello
+            await ws.poll_event()
 
-        if not resume:
-            await ws.identify()
-            return ws
-
-        await ws.resume()
+            if not resume:
+                await ws.identify()
+            else:
+                await ws.resume()
+        except BaseException:
+            await ws.close()
+            raise
         return ws
 
     def wait_for(
@@ -559,7 +576,7 @@ class DiscordWebSocket:
             if op == self.HEARTBEAT:
                 if self._keep_alive:
                     beat = self._keep_alive.beat()
-                    await self.send_as_json(beat)
+                    await self.send_heartbeat(beat)
                 return
 
             if op == self.HELLO:
@@ -589,11 +606,13 @@ class DiscordWebSocket:
             self.sequence = msg['s']
             self.session_id = data['session_id']
             self.gateway = yarl.URL(data['resume_gateway_url'])
+            self._logged_in = True
             _log.info('Shard ID %s has connected to Gateway (Session ID: %s).', self.shard_id, self.session_id)
 
         elif event == 'RESUMED':
             # pass back the shard ID to the resumed handler
             data['__shard_id__'] = self.shard_id
+            self._logged_in = True
             _log.info('Shard ID %s has successfully RESUMED session %s.', self.shard_id, self.session_id)
 
         try:
@@ -668,17 +687,24 @@ class DiscordWebSocket:
                 self._keep_alive = None
 
             await self.socket.close(code=4000)
+            code = self._close_code or self.socket.close_code
+            closed = ConnectionClosed(self.socket, shard_id=self.shard_id, code=code)
             if isinstance(e, asyncio.TimeoutError):
                 _log.debug('Timed out receiving packet. Attempting a reconnect.')
-                raise ReconnectWebSocket(self.shard_id) from None
+                raise ReconnectWebSocket(self.shard_id, lost=closed) from None
 
-            code = self._close_code or self.socket.close_code
+            if code in (4007, 4009):
+                # Discord won't resume this session (invalid sequence, or timed out), so start a new one
+                self.sequence = None
+                self.session_id = None
+                self.gateway = self.DEFAULT_GATEWAY
+                raise ReconnectWebSocket(self.shard_id, resume=False, lost=closed) from None
             if self._can_handle_close():
                 _log.debug('Websocket closed with %s, attempting a reconnect.', code)
-                raise ReconnectWebSocket(self.shard_id) from None
+                raise ReconnectWebSocket(self.shard_id, lost=closed) from None
             else:
                 _log.debug('Websocket closed with %s, cannot reconnect.', code)
-                raise ConnectionClosed(self.socket, shard_id=self.shard_id, code=code) from None
+                raise closed from None
 
     async def debug_send(self, data: str, /) -> None:
         await self._rate_limiter.block()

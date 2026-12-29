@@ -173,6 +173,28 @@ class _LoopSentinel:
 _loop: Any = _LoopSentinel()
 
 
+class _Closing:
+    def __init__(self) -> None:
+        self.started = False
+        self._waiters: List[asyncio.Future[None]] = []
+
+    def start(self) -> None:
+        self.started = True
+        for waiter in self._waiters:
+            if not waiter.done():
+                waiter.set_result(None)
+
+    async def wait(self, timeout: float) -> None:
+        if self.started:
+            return
+        waiter = asyncio.get_running_loop().create_future()
+        self._waiters.append(waiter)
+        try:
+            await asyncio.wait([waiter], timeout=timeout)
+        finally:
+            self._waiters.remove(waiter)
+
+
 class Client:
     r"""Represents a client connection that connects to Discord.
     This class is used to interact with the Discord WebSocket and API.
@@ -331,6 +353,8 @@ class Client:
         self._connection: ConnectionState[Self] = self._get_state(intents=intents, **options)
         self._connection.shard_count = self.shard_count
         self._closing_task: Optional[asyncio.Task[None]] = None
+        # Tells one opening of the client from the next: close() starts it, and clear() makes a new one
+        self._closing: _Closing = _Closing()
         self._ready: asyncio.Event = MISSING
         self._application: Optional[AppInfo] = None
         self._connection._get_websocket = self._get_websocket
@@ -356,7 +380,7 @@ class Client:
     ) -> None:
         # This avoids double-calling a user-provided .close()
         if self._closing_task:
-            await self._closing_task
+            await asyncio.shield(self._closing_task)
         else:
             await self.close()
 
@@ -523,7 +547,7 @@ class Client:
     ) -> asyncio.Task:
         wrapped = self._run_event(coro, event_name, *args, **kwargs)
         # Schedules the task
-        return self.loop.create_task(wrapped, name=f'discord.py: {event_name}')
+        return asyncio.create_task(wrapped, name=f'discord.py: {event_name}')
 
     def dispatch(self, event: str, /, *args: Any, **kwargs: Any) -> None:
         _log.debug('Dispatching event %s', event)
@@ -706,7 +730,9 @@ class Client:
             If we should attempt reconnecting, either due to internet
             failure or a specific failure on Discord's part. Certain
             disconnects that lead to bad state will not be handled (such as
-            invalid sharding payloads or bad tokens).
+            invalid sharding payloads or bad tokens). If this is ``False``,
+            the client still reconnects when Discord asks it to, or when
+            Discord invalidates the session.
 
         Raises
         -------
@@ -722,19 +748,46 @@ class Client:
             'initial': True,
             'shard_id': self.shard_id,
         }
-        while not self.is_closed():
+        closing = self._closing
+
+        def next_attempt(logged_in: bool, resume: bool) -> None:
+            if self.ws is None:
+                return
+            # Without a session there is nothing to resume, and a new session starts at the default gateway.
+            # The resume URL isn't tried again after it failed to log us in.
+            resume = resume and self.ws.session_id is not None
+            ws_params.update(
+                sequence=self.ws.sequence,
+                session=self.ws.session_id,
+                resume=resume,
+                gateway=self.ws.gateway if resume and logged_in else None,
+            )
+
+        while not closing.started:
+            ws = None
             try:
                 coro = DiscordWebSocket.from_client(self, **ws_params)
-                self.ws = await asyncio.wait_for(coro, timeout=60.0)
+                ws = self.ws = await asyncio.wait_for(coro, timeout=60.0)
                 ws_params['initial'] = False
                 while True:
-                    await self.ws.poll_event()
+                    await ws.poll_event()
             except ReconnectWebSocket as e:
+                if closing is not self._closing:
+                    # clear() has reopened the client, which isn't ours any more
+                    return
                 _log.debug('Got a request to %s the websocket.', e.op)
                 self.dispatch('disconnect')
-                ws_params.update(sequence=self.ws.sequence, resume=e.resume, session=self.ws.session_id)
-                if e.resume:
-                    ws_params['gateway'] = self.ws.gateway
+                if closing.started:
+                    return
+                if e.lost is not None and not reconnect:
+                    await self.close()
+                    if e.lost.code == 1000:
+                        return
+                    raise e.lost from None
+                logged_in = ws is not None and ws._logged_in
+                next_attempt(logged_in, e.resume)
+                if not logged_in:
+                    await closing.wait(backoff.delay())
                 continue
             except (
                 OSError,
@@ -744,7 +797,14 @@ class Client:
                 aiohttp.ClientError,
                 asyncio.TimeoutError,
             ) as exc:
+                if ws is not None:
+                    await ws.close()
+                if closing is not self._closing:
+                    return
                 self.dispatch('disconnect')
+                if closing.started:
+                    return
+                logged_in = ws is not None and ws._logged_in
                 if not reconnect:
                     await self.close()
                     if isinstance(exc, ConnectionClosed) and exc.code == 1000:
@@ -752,18 +812,9 @@ class Client:
                         return
                     raise
 
-                if self.is_closed():
-                    return
-
                 # If we get connection reset by peer then try to RESUME
-                if self.ws is not None and isinstance(exc, OSError) and exc.errno in (54, 10054):
-                    ws_params.update(
-                        sequence=self.ws.sequence,
-                        gateway=self.ws.gateway,
-                        initial=False,
-                        resume=True,
-                        session=self.ws.session_id,
-                    )
+                if logged_in and isinstance(exc, OSError) and exc.errno in (54, 10054):
+                    next_attempt(logged_in, True)
                     continue
 
                 # We should only get this when an unhandled close code happens,
@@ -771,27 +822,19 @@ class Client:
                 # sometimes, discord sends us 1000 for unknown reasons so we should reconnect
                 # regardless and rely on is_closed instead
                 if isinstance(exc, ConnectionClosed):
-                    if exc.code == 4014:
-                        raise PrivilegedIntentsRequired(exc.shard_id) from None
                     if exc.code != 1000:
                         await self.close()
+                        if exc.code == 4014:
+                            raise PrivilegedIntentsRequired(exc.shard_id) from None
                         raise
 
                 retry = backoff.delay()
                 _log.exception('Attempting a reconnect in %.2fs', retry)
-                await asyncio.sleep(retry)
-                if self.ws is None:
-                    # The first connection failed, so there's nothing to resume.
-                    continue
+                await closing.wait(retry)
                 # Always try to RESUME the connection
                 # If the connection is not RESUME-able then the gateway will invalidate the session.
                 # This is apparently what the official Discord client does.
-                ws_params.update(
-                    sequence=self.ws.sequence,
-                    gateway=self.ws.gateway,
-                    resume=True,
-                    session=self.ws.session_id,
-                )
+                next_attempt(logged_in, True)
 
     async def close(self) -> None:
         """|coro|
@@ -799,23 +842,28 @@ class Client:
         Closes the connection to Discord.
         """
         if self._closing_task:
-            return await self._closing_task
+            if self._closing_task is asyncio.current_task():
+                # Called by a cleanup that the closing itself runs, so it can't wait for the end
+                return
+            return await asyncio.shield(self._closing_task)
 
         async def _close():
-            await self._connection.close()
+            try:
+                await self._connection.close()
+            finally:
+                if self.ws is not None and self.ws.open:
+                    await self.ws.close(code=1000)
 
-            if self.ws is not None and self.ws.open:
-                await self.ws.close(code=1000)
+                await self.http.close()
 
-            await self.http.close()
+                if self._ready is not MISSING:
+                    self._ready.clear()
 
-            if self._ready is not MISSING:
-                self._ready.clear()
+                self.loop = MISSING
 
-            self.loop = MISSING
-
+        self._closing.start()
         self._closing_task = asyncio.create_task(_close())
-        await self._closing_task
+        await asyncio.shield(self._closing_task)
 
     def clear(self) -> None:
         """Clears the internal state of the bot.
@@ -825,6 +873,9 @@ class Client:
         cache cleared.
         """
         self._closing_task = None
+        self._closing = _Closing()
+        self.loop = _loop
+        self.ws = None  # type: ignore
         self._ready.clear()
         self._connection.clear()
         self.http.clear()
@@ -843,15 +894,19 @@ class Client:
             If we should attempt reconnecting, either due to internet
             failure or a specific failure on Discord's part. Certain
             disconnects that lead to bad state will not be handled (such as
-            invalid sharding payloads or bad tokens).
+            invalid sharding payloads or bad tokens). If this is ``False``,
+            the client still reconnects when Discord asks it to, or when
+            Discord invalidates the session.
 
         Raises
         -------
         TypeError
             An unexpected keyword argument was received.
         """
+        closing = self._closing
         await self.login(token)
-        await self.connect(reconnect=reconnect)
+        if not closing.started:
+            await self.connect(reconnect=reconnect)
 
     def run(
         self,
@@ -890,7 +945,9 @@ class Client:
             If we should attempt reconnecting, either due to internet
             failure or a specific failure on Discord's part. Certain
             disconnects that lead to bad state will not be handled (such as
-            invalid sharding payloads or bad tokens).
+            invalid sharding payloads or bad tokens). If this is ``False``,
+            the client still reconnects when Discord asks it to, or when
+            Discord invalidates the session.
         log_handler: Optional[:class:`logging.Handler`]
             The log handler to use for the library's logger. If this is ``None``
             then the library will not set up anything logging related. Logging

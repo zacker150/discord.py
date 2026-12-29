@@ -552,6 +552,7 @@ class HTTPClient:
     def clear(self) -> None:
         if self.__session and self.__session.closed:
             self.__session = MISSING
+            self.connector = MISSING
 
     async def ws_connect(self, url: str, *, compress: int = 0) -> aiohttp.ClientWebSocketResponse:
         try:
