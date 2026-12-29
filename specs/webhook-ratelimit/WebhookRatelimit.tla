@@ -11,6 +11,12 @@
 (*            runs one call at a time, but a call can start another call   *)
 (*            from inside itself (see Reenter).                            *)
 (*                                                                         *)
+(* NOT COVERED: an async call can also start another one from inside       *)
+(* itself. The trace callbacks of an aiohttp session are awaited in the    *)
+(* middle of a request. If one of them sends to the same webhook, the two  *)
+(* calls wait for each other forever, with or without the fixes. Reenter   *)
+(* is for sync mode only, so EveryCallFinishes does not speak about this.  *)
+(*                                                                         *)
 (* `Fixed` is the set of bug names treated as fixed. {} is the code as     *)
 (* written. AllBugs is the proposed design.                                *)
 (***************************************************************************)
@@ -26,7 +32,7 @@ CONSTANTS
 
 AllBugs == {"LeakedLock", "ForgottenDelay", "RetryBeforeReset", "StaleDelay",
             "LimitHeaderLost", "Bad429Body", "FalsyResponse", "ResetErrno",
-            "CrossLoopLock", "SelfDeadlock"}
+            "CrossLoopLock", "SelfDeadlock", "EndlessDelay", "NullMessage"}
 
 \* Fixes that look right but add a new problem. Put a name in Fixed to see it.
 Careless == {"RetryAnyReset",  \* retry every connection reset
@@ -79,6 +85,8 @@ Has(bug) == bug \notin Fixed
 \* A reply can name two deadlines. They can pass in any order.
 \*   "quota"  the header X-Ratelimit-Reset-After, with "0 requests left"
 \*   "retry"  retry_after in the body of a 429
+\* "never" is a time that is not a finite number, such as 1e999, which Python
+\* reads as infinity. It never passes.
 Deadlines == {"quota", "retry"}
 
 (***************************************************************************)
@@ -88,7 +96,9 @@ Headers == {"final", "final0",      \* handled without a retry: 2xx, 4xx, and 42
                                     \* without a Via header (a Cloudflare ban)
             "err5xx", "err5xx0",
             "429json", "429json0",  \* a normal rate limit: JSON with retry_after
-            "429bad", "429bad0"}    \* the same status, but no retry_after in the body
+            "429bad", "429bad0",    \* the same status, but no retry_after in the body,
+                                    \* or a body that HTTPException can't handle
+            "finalInf", "429inf"}   \* the reset time or retry_after is not finite
 Exhausted(r) == r \in {"final0", "err5xx0", "429json0", "429bad0"}
 Is429(r) == r \in {"429json", "429json0", "429bad", "429bad0"}
 
@@ -121,7 +131,7 @@ Retried(f) ==
 (* What the caller gets. "documented" is data, a discord.py exception, a   *)
 (* network error, or the caller's own cancellation.                        *)
 (***************************************************************************)
-Results == {"documented", "TypeError", "RuntimeError", "resetNotRetried"}
+Results == {"documented", "TypeError", "RuntimeError", "OverflowError", "resetNotRetried"}
 
 (***************************************************************************)
 (* Which calls share a lock, and which locks still exist                   *)
@@ -327,7 +337,9 @@ Send(c) ==
                    limited, excused, added, cancels>>
 
 Tell(c, deadlines) == limited' = [limited EXCEPT ![host[c]] = @ \cup deadlines]
-HeaderLimit(r) == IF Exhausted(r) THEN {"quota"} ELSE {}
+\* Fixed (EndlessDelay): a reset time that is not finite is ignored
+HeaderLimit(r) == IF Exhausted(r) THEN {"quota"}
+                  ELSE IF r = "finalInf" /\ Async /\ Has("EndlessDelay") THEN {"never"} ELSE {}
 
 \* The status line and headers arrive. async: the body is a second await
 \* (`await json_or_text(response)`). sync: requests has read the body already.
@@ -367,10 +379,19 @@ Backoff(c) ==
     /\ waits' = [waits EXCEPT ![c] =
                     IF Has("RetryBeforeReset") THEN {} ELSE delta[c] \cap limited[host[c]]]
 
+\* Without the EndlessDelay fix, async code sleeps or sets a timer forever, and
+\* time.sleep() in sync code raises OverflowError. With it, an endless
+\* retry_after is one more body without a usable one.
+WaitsForever(r) == r = "429inf" /\ Async /\ Has("EndlessDelay")
+
 HandleFinal(c) ==
-    LET bad == resp[c] \in {"429bad", "429bad0"} IN
-    /\ pc[c] = "handle" /\ (bad \/ resp[c] \in {"final", "final0"})
-    /\ Leave(c, IF bad /\ Has("Bad429Body") THEN "TypeError" ELSE "documented")
+    LET bad == resp[c] \in {"429bad", "429bad0"}
+        inf == resp[c] \in {"finalInf", "429inf"} /\ ~WaitsForever(resp[c])
+    IN
+    /\ pc[c] = "handle" /\ (bad \/ inf \/ resp[c] \in {"final", "final0"})
+    /\ Leave(c, IF bad /\ (Has("Bad429Body") \/ Has("NullMessage")) THEN "TypeError"
+                ELSE IF inf /\ Sync /\ Has("EndlessDelay") THEN "OverflowError"
+                ELSE "documented")
     /\ UNCHANGED <<constVars, parent, pinned, locks, queue, slept, loopOf, limited, excused,
                    early, added, cancels>>
 
@@ -387,7 +408,7 @@ AlreadyLogging == \E d \in Calls : pc[d] = "logging"
 \* What the wait after a 429 lasts until, if it starts with the limits `lim`.
 \* As written: retry_after. Fixed: the later one of both deadlines.
 RetryWait(c, lim) ==
-    lim \cap ({"retry"} \cup
+    lim \cap ({"retry", "never"} \cup
         IF Has("LimitHeaderLost") \/ "OneDeadline" \in Fixed THEN {} ELSE delta[c])
 
 \* The end of a sleep between two attempts: `continue`
@@ -405,13 +426,14 @@ Handle429(c) ==
     LET store == IF Async THEN ~Has("ForgottenDelay")
                  ELSE ~Has("SelfDeadlock") /\ "LateDeadline" \notin Fixed
         logs == Sync /\ (Has("SelfDeadlock") \/ "UnguardedLog" \in Fixed \/ ~AlreadyLogging)
-    IN /\ pc[c] = "handle" /\ resp[c] \in {"429json", "429json0"}
-       /\ Tell(c, {"retry"})
+        until == IF WaitsForever(resp[c]) THEN {"never"} ELSE {"retry"}
+    IN /\ pc[c] = "handle" /\ (resp[c] \in {"429json", "429json0"} \/ WaitsForever(resp[c]))
+       /\ Tell(c, until)
        /\ resp' = [resp EXCEPT ![c] = "none"]
-       /\ delta' = [delta EXCEPT ![c] = @ \cup IF store THEN {"retry"} ELSE {}]
+       /\ delta' = [delta EXCEPT ![c] = @ \cup IF store THEN until ELSE {}]
        /\ pc' = [pc EXCEPT ![c] = IF logs THEN "logging" ELSE "sleep"]
        /\ waits' = [waits EXCEPT ![c] =
-                       IF logs THEN {} ELSE RetryWait(c, limited[host[c]] \cup {"retry"})]
+                       IF logs THEN {} ELSE RetryWait(c, limited[host[c]] \cup until)]
        /\ UNCHANGED <<constVars, result, attempt, parent, pinned, lockOf, locks, lockVars, excused,
                       early, added, cancels>>
 
@@ -561,9 +583,10 @@ TypeOK ==
     /\ result \in [Calls -> Results \cup {"none"}]
     /\ attempt \in [Calls -> 0..MaxAttempts]
     /\ resp \in [Calls -> Headers \cup {"none"}]
-    /\ timer \in [Locks -> SUBSET (Deadlines \cup {"on"})]
-    /\ limited \in [Hosts -> SUBSET Deadlines]
-    /\ delta \in [Calls -> SUBSET Deadlines] /\ waits \in [Calls -> SUBSET Deadlines]
+    /\ timer \in [Locks -> SUBSET (Deadlines \cup {"never", "on"})]
+    /\ limited \in [Hosts -> SUBSET (Deadlines \cup {"never"})]
+    /\ delta \in [Calls -> SUBSET (Deadlines \cup {"never"})]
+    /\ waits \in [Calls -> SUBSET (Deadlines \cup {"never"})]
     /\ parent \in [Calls -> Calls \cup {0}] /\ lockOf \in [Calls -> Locks \cup {0}]
 
 \* Two tasks on one event loop never send at the same time
@@ -588,7 +611,7 @@ NoStaleDelay == [][\A c \in Calls :
     => limited[host[c]] # {}]_vars
 
 \* The caller gets data or a documented exception, not an internal error
-HonestResult == \A c \in Calls : result[c] \notin {"TypeError", "RuntimeError"}
+HonestResult == \A c \in Calls : result[c] \notin {"TypeError", "RuntimeError", "OverflowError"}
 
 \* A reset of a GET or DELETE is retried while tries are left. Async only.
 HarmlessResetsAreRetried == \A c \in Calls : result[c] # "resetNotRetried"
@@ -602,7 +625,8 @@ NoAddedDuplicates == ~added
 NoLogRecursion ==
     \A c, d \in Calls : (c # d /\ pc[c] = "logging") => pc[d] # "logging"
 
-\* Every call that starts ends: nobody waits forever
+\* Every call that starts ends: nobody waits forever. An async call that is made
+\* from inside another one is not covered (see the top).
 EveryCallFinishes == \A c \in Calls : (pc[c] # "idle") ~> (pc[c] = "done")
 
 (***************************************************************************)
@@ -620,6 +644,8 @@ Without_FalsyResponse == AllBugs \ {"FalsyResponse"}
 Without_ResetErrno == AllBugs \ {"ResetErrno"}
 Without_CrossLoopLock == AllBugs \ {"CrossLoopLock"}
 Without_SelfDeadlock == AllBugs \ {"SelfDeadlock"}
+Without_EndlessDelay == AllBugs \ {"EndlessDelay"}
+Without_NullMessage == AllBugs \ {"NullMessage"}
 With_RetryAnyReset == AllBugs \cup {"RetryAnyReset"}
 With_UnguardedLog == AllBugs \cup {"UnguardedLog"}
 With_OneDeadline == AllBugs \cup {"OneDeadline"}

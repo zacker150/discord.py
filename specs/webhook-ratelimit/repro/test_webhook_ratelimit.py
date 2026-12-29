@@ -11,6 +11,7 @@ import contextvars
 import functools
 import json
 import logging
+import math
 import os
 import socket
 import struct
@@ -356,6 +357,103 @@ def test_bad_429_body_sync(monkeypatch, reply):
     fake_time(monkeypatch)
     result = in_thread(sync_webhook(FakeSyncSession(reply)).fetch)
     assert isinstance(result, discord.HTTPException), repr(result)
+
+
+# -- EndlessDelay: a time that is not a finite number
+
+
+ODD_TIMES = {
+    'infinity': '1e999',
+    'nan': 'NaN',
+    'too large for a float': '1' + '0' * 400,
+    'boolean': 'true',
+}
+
+
+def odd_429(value):
+    return 429, HTML_429[1] | JSON, '{"retry_after": %s}' % value
+
+
+@pytest.mark.parametrize('value', ODD_TIMES.values(), ids=ODD_TIMES)
+def test_odd_retry_after_async(value):
+    """The caller gets an HTTPException, and the next request is not held up."""
+
+    @run
+    async def main():
+        session = FakeSession(odd_429(value), OK, OK)
+        with pytest.raises(discord.HTTPException):
+            await asyncio.wait_for(fetch(session), 60)
+        await asyncio.wait_for(fetch(session), 60)
+
+    main()
+
+
+@pytest.mark.parametrize('value', ODD_TIMES.values(), ids=ODD_TIMES)
+def test_odd_retry_after_sync(monkeypatch, value):
+    fake_time(monkeypatch, real_errors)
+    result = in_thread(sync_webhook(FakeSyncSession(odd_429(value), OK)).fetch)
+    assert isinstance(result, discord.HTTPException), repr(result)
+
+
+def real_errors(delay):
+    """time.sleep raises an error for infinity and NaN."""
+    if not math.isfinite(delay):
+        time.sleep(delay)
+
+
+ODD_HEADERS = {
+    'infinity': {'X-Ratelimit-Reset-After': 'inf'},
+    'nan': {'X-Ratelimit-Reset-After': 'nan'},
+    'text': {'X-Ratelimit-Reset-After': 'soon'},
+    'missing': {},
+    'infinite reset time': {'X-Ratelimit-Reset': 'inf'},
+    'reset time out of range': {'X-Ratelimit-Reset': '1e18'},
+}
+
+
+def odd_quota(headers):
+    return {**JSON, 'X-Ratelimit-Remaining': '0', **headers}
+
+
+@pytest.mark.parametrize('headers', ODD_HEADERS.values(), ids=ODD_HEADERS)
+def test_odd_header_async(headers):
+    """Discord handled the request. An odd header must not turn that into an error or a hang."""
+
+    @run
+    async def main():
+        session = FakeSession((200, odd_quota(headers), BODY), OK)
+        await asyncio.wait_for(fetch(session), 60)
+        await asyncio.wait_for(fetch(session), 60)
+
+    main()
+
+
+@pytest.mark.parametrize('headers', ODD_HEADERS.values(), ids=ODD_HEADERS)
+def test_odd_header_sync(monkeypatch, headers):
+    fake_time(monkeypatch, real_errors)
+    result = in_thread(sync_webhook(FakeSyncSession((200, odd_quota(headers), BODY))).fetch)
+    assert isinstance(result, discord.SyncWebhook), repr(result)
+
+
+def test_negative_retry_after_sync(monkeypatch):
+    """The time has passed already: try again at once. The async code does this today."""
+    fake_time(monkeypatch)
+    result = in_thread(sync_webhook(FakeSyncSession(limited(-3), OK)).fetch)
+    assert isinstance(result, discord.SyncWebhook), repr(result)
+
+
+# -- NullMessage
+
+
+@pytest.mark.parametrize('body', ['{"message": null}', '{"message": null, "errors": {"a": "b"}}', '{"message": 5}'])
+@pytest.mark.parametrize('status, expected', [(404, discord.NotFound), (429, discord.HTTPException)])
+def test_null_message(status, expected, body):
+    @run
+    async def main():
+        with pytest.raises(expected):
+            await fetch(FakeSession((status, HTML_429[1] | JSON, body)))
+
+    main()
 
 
 # -- FalsyResponse

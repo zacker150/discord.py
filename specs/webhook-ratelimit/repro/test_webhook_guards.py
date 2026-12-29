@@ -22,6 +22,7 @@ from test_webhook_ratelimit import (  # noqa: F401
     fake_time,
     fetch,
     in_thread,
+    limited,
     quota,
     resetting_server,
     run,
@@ -71,6 +72,25 @@ async def test_unrelated_error_is_not_repeated():
     for error in (unrelated, circular):
         with pytest.raises(type(error)):
             await fetch(FakeSession(error, OK))
+
+
+ODD_HEADERS = [{'X-Ratelimit-Reset-After': 'inf'}, {'X-Ratelimit-Reset-After': 'soon'}, {'X-Ratelimit-Reset': '1e18'}, {}]
+
+
+@pytest.mark.parametrize('headers', ODD_HEADERS, ids=str)
+def test_429_with_odd_header_is_retried(monkeypatch, headers):
+    """The headers of a 429 are not read today. If a fix reads them, an odd one must not become an error."""
+    reply = limited(1, {'Content-Type': 'application/json', 'X-Ratelimit-Remaining': '0', **headers})
+
+    @run
+    async def main():
+        session = FakeSession(reply, OK)
+        await asyncio.wait_for(fetch(session), 60)
+        assert 1 <= session.sent[1] < 1.1
+
+    main()
+    fake_time(monkeypatch)
+    assert isinstance(in_thread(sync_webhook(FakeSyncSession(reply, OK)).fetch), discord.SyncWebhook)
 
 
 @pytest.mark.parametrize('close', [True, False])
