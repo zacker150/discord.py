@@ -700,7 +700,8 @@ class BaseView:
         if self.__stopped is None:
             self.__stopped = asyncio.get_running_loop().create_future()
 
-        return await self.__stopped
+        # The future is shared, so cancelling one waiting task must not cancel it
+        return await asyncio.shield(self.__stopped)
 
     def walk_children(self) -> Generator[Item[Any], None, None]:
         """An iterator that recursively walks through all the children of this view
