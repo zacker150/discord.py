@@ -36,8 +36,11 @@ class VirtualLoop(asyncio.SelectorEventLoop):
         return self.now
 
 
-def run(coro_function):
-    """Runs a scenario to the end on a fresh virtual clock and returns its result."""
+def run(coro_function, expected=None):
+    """Runs a scenario to the end on a fresh virtual clock and returns its result.
+
+    Fails if asyncio logged an error, except one with the message `expected`.
+    """
     loop = VirtualLoop()
 
     class FakeDatetime(real.datetime):
@@ -50,7 +53,10 @@ def run(coro_function):
     shim.datetime = FakeDatetime
     try:
         with mock.patch.object(tasks, 'datetime', shim), mock.patch.object(discord.utils, 'datetime', shim):
-            return loop.run_until_complete(coro_function(loop))
+            result = loop.run_until_complete(coro_function(loop))
+        unexpected = [e for e in loop.errors if expected is None or str(e.get('exception')) != expected]
+        assert not unexpected, f'asyncio logged {unexpected}'
+        return result
     finally:
         for _ in range(3):  # a loop with a pending restart starts once more
             for task in asyncio.all_tasks(loop):
