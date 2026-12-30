@@ -14,7 +14,7 @@ import aiohttp
 import discord
 from discord import app_commands
 from discord.backoff import ExponentialBackoff
-from discord.gateway import DiscordWebSocket, KeepAliveHandler
+from discord.gateway import DiscordClientWebSocketResponse, DiscordWebSocket, KeepAliveHandler
 from discord.http import HTTPClient
 
 from fake_discord import (
@@ -636,11 +636,16 @@ NOT_BUGS = (
     'dispatch_after_close_while_polling',
     'reconnect_false_follows_discord',
     'fallback_dropped_before_ready',
-    'waiter_from_before_close',
     'dispatch_from_thread',
     'dispatch_from_other_loop',
     'own_connector_after_reopening',
     'clear_while_connected',
+    'sharded_close_after_clear',
+    'sharded_dispatch_after_clear',
+    'sharded_restart_loop',
+    'close_from_everywhere',
+    'cancel_while_closing',
+    'cancelled_attempt_with_silent_server',
 )
 
 
@@ -665,7 +670,7 @@ async def refused_resumes(code, client):
     backoff(0.01)
     async with FakeDiscord(on_connection) as server:
         async with running(client):
-            await until(lambda: len(server.connections) >= 20, 3)
+            await until(lambda: len(server.connections) >= 20 or any(c.ops(IDENTIFY) for c in server.connections[1:]), 15)
             logins = [IDENTIFY if c.ops(IDENTIFY) else RESUME for c in server.connections[1:]]
             resumes, identifies = logins.count(RESUME), logins.count(IDENTIFY)
             return resumes >= 5 and not identifies, f'{code}: {resumes} RESUMEs, {identifies} IDENTIFYs after the drop'
@@ -889,7 +894,7 @@ async def waiter_from_before_close():
                 await client_ready(client)
                 ended = await outcome(waiter, 0.2)
                 waiter.cancel()
-                return ended != 'running', f'the reopened client is ready, the old wait_until_ready() is {ended}'
+                return ended == 'running', f'the reopened client is ready, the old wait_until_ready() is {ended}'
 
 
 def live_connections(server):
@@ -1049,6 +1054,252 @@ async def clear_while_connected():
             )
 
 
+async def restarts(client, *, enter=False, cancel=False):
+    """start(), closed by another task, then clear(), three times. What each round ended with."""
+    seen = []
+
+    async def closed_soon():
+        await client_ready(client)
+        await asyncio.sleep(0.1)
+        if cancel:
+            start.cancel()
+            await asyncio.wait([start])
+        await client.close()
+
+    async def rounds():
+        nonlocal start
+        for _ in range(3):
+            client.http.connector = aiohttp.TCPConnector(limit=0)  # ReopenClosedConnector is another case
+            start = asyncio.create_task(client.start('token'))
+            closing = asyncio.create_task(closed_soon())
+            try:
+                await start
+                ended = 'returned'
+            except asyncio.CancelledError:
+                ended = 'cancelled'
+            if cancel:
+                await asyncio.wait([closing])
+            seen.append((ended, client.is_closed()))
+            client.clear()  # at once, with no other await after start()
+            await asyncio.wait([closing])
+
+    start = None
+    if enter:
+        async with client:
+            await rounds()
+    else:
+        await rounds()
+    await client.close()
+    return seen
+
+
+async def restart_loop():
+    ready = []
+
+    class Listening(NoWaitClient):
+        async def on_ready(self):
+            ready.append(self.is_closed())
+
+    async with FakeDiscord(normal):
+        try:
+            result = await asyncio.wait_for(restarts(make_client(Listening)), 20)
+        except Exception as exc:
+            result = f'{type(exc).__name__}: {exc}'
+        return (
+            ready != [False] * 3 or result != [('returned', True)] * 3,
+            f'on_ready ran {len(ready)} times in 3 rounds; rounds: {result}',
+        )
+
+
+async def sharded_restart(**options):
+    async with FakeDiscord(normal) as server:
+        client = make_client(Sharded, shard_count=1)
+        try:
+            result = await asyncio.wait_for(restarts(client, **options), 20)
+        except Exception as exc:
+            result = f'{type(exc).__name__}: {exc}'
+        expected = [('cancelled' if options.get('cancel') else 'returned', True)] * 3
+        return (
+            result != expected or len(server.connections) != 3,
+            f'{len(server.connections)} connections; rounds: {result}',
+        )
+
+
+async def sharded_restart_loop():
+    results = [await sharded_restart(), await sharded_restart(enter=True)]
+    return any(bug for bug, _ in results), '; '.join(text for _, text in results)
+
+
+async def sharded_restart_after_cancelled_start():
+    # Closing leaves a "clean close" item in the shard queue that a cancelled start() never takes
+    return await sharded_restart(cancel=True)
+
+
+async def sharded_reopened(action):
+    """close() and clear() on a sharded client, then ``action``. Then whether it still connects."""
+    async with FakeDiscord(normal):
+        client = make_client(Sharded, shard_count=1)
+        task = asyncio.create_task(client.start('token'))
+        await client_ready(client)
+        await client.close()
+        await outcome(task)
+        client.clear()
+        return await outcome(asyncio.ensure_future(action(client)), 2)
+
+
+async def sharded_close_after_clear():
+    async def close_twice(client):
+        await client.close()
+        await client.close()
+
+    ended = await sharded_reopened(close_twice)
+    return ended != 'returned', f'close() after close() and clear(): {ended}'
+
+
+async def sharded_dispatch_after_clear():
+    handled = []
+
+    async def dispatch(client):
+        async def on_song_end():
+            handled.append(1)
+
+        client.on_song_end = on_song_end
+        client.dispatch('song_end')
+        await asyncio.sleep(0.1)
+
+    ended = await sharded_reopened(dispatch)
+    return ended != 'returned' or not handled, f'dispatch() between clear() and start(): {ended}, handled={bool(handled)}'
+
+
+async def close_from_everywhere():
+    """start() ends, and the client is closed by then, wherever close() was called."""
+
+    def closing_in(name, how):
+        async def hook(self, *args, **kwargs):
+            if how == 'await':
+                await self.close()
+            else:
+                self.other = asyncio.create_task(self.close())
+
+        return type(f'{name}_{how}', (NoWaitClient,), {name: hook})
+
+    class Override(NoWaitClient):
+        async def on_ready(self):
+            await self.close()
+
+        async def close(self):
+            await super().close()
+            await asyncio.sleep(0.05)
+
+    hooks = ('setup_hook', 'before_identify_hook', 'on_connect', 'on_ready')
+    classes = [closing_in(name, how) for name in hooks for how in ('await', 'task')] + [Override]
+    results = {}
+    for cls in classes:
+        async with FakeDiscord(normal):
+            client = make_client(cls)
+            results[cls.__name__] = await outcome(asyncio.create_task(client.start('token')), 15), client.is_closed()
+    bad = {name: result for name, result in results.items() if result != ('returned', True)}
+    return bool(bad), f'{len(results)} places, of which start() did not return: {bad}'
+
+
+async def cancel_while_closing():
+    # start() is between attempts, and disconnecting voice takes a minute
+    class Slow(SlowVoice):
+        async def disconnect(self, *, force):
+            await asyncio.sleep(60)
+
+    delays = backoff(30)
+    async with FakeDiscord(normal):
+        client = make_client()
+
+        async def fails(url, **kwargs):
+            raise aiohttp.ClientConnectionError('no network')
+
+        client.http.ws_connect = fails
+        task = asyncio.create_task(client.start('token'))
+        await until(lambda: delays)
+        client._connection._voice_clients[1] = Slow()
+        closing = asyncio.create_task(client.close())
+        await asyncio.sleep(0.2)
+        before = await outcome(task, 0.1)
+        task.cancel()
+        after = await outcome(task, 0.5)
+        return after == 'running' or closing.done(), f'start() while closing: {before}; after cancelling it: {after}'
+
+
+async def cancelled_attempt_with_silent_server():
+    entered = asyncio.Event()
+
+    class Hook(discord.Client):
+        async def before_identify_hook(self, shard_id, *, initial=False):
+            entered.set()
+            await asyncio.sleep(3600)
+
+    async def on_connection(server, conn):
+        await conn.hello()
+        await server.go.wait()  # reads nothing before that
+        msg = await conn.ws.receive()
+        while msg.type is aiohttp.WSMsgType.TEXT:
+            msg = await conn.ws.receive()
+        server.got = msg.data
+
+    async with FakeDiscord(on_connection) as server:
+        server.go, server.got = asyncio.Event(), None
+        client = make_client(Hook)
+        task = asyncio.create_task(client.start('token'))
+        await entered.wait()
+        task.cancel()
+        ended = await outcome(task, 2)
+        server.go.set()
+        await asyncio.sleep(0.3)
+        return ended == 'running', f'2 s after cancelling: {ended}; close code that the server got: {server.got}'
+
+
+async def discord_closed_for_good(code):
+    """Discord closes with this code, and the connection is already going down when the client reads that."""
+
+    async def on_connection(server, conn):
+        await conn.hello()
+        await next_login(conn)
+        await conn.ready(server)
+        if conn.number == 1:
+            await server.go.wait()
+            return await conn.ws.close(code=code)
+        await conn.read_forever()
+
+    # With TLS, the end of the stream can arrive together with the close frame. Without, it needs help.
+    receive = DiscordClientWebSocketResponse.receive
+
+    async def ending(self, *args, **kwargs):
+        msg = await receive(self, *args, **kwargs)
+        if msg.type is aiohttp.WSMsgType.CLOSE and msg.data == code:
+            self._response.connection.transport.close()
+        return msg
+
+    DiscordClientWebSocketResponse.receive = ending
+    backoff(0.01)
+    async with FakeDiscord(on_connection) as server:
+        server.go = asyncio.Event()
+        client = make_client()
+        async with running(client) as task:
+            await client_ready(client)
+            server.go.set()
+            await until(lambda: task.done() or len(server.connections) > 1, 3)
+            await asyncio.sleep(0.2)
+            logins = ['IDENTIFY' if c.ops(IDENTIFY) else 'RESUME' for c in server.connections[1:]]
+            return logins, f'{code}: then {logins}, connect(): {(await outcome(task, 0.1))[:90]}'
+
+
+async def expired_session_code_overwritten():
+    logins, result = await discord_closed_for_good(4009)
+    return logins != ['IDENTIFY'], result
+
+
+async def close_code_overwritten():
+    logins, result = await discord_closed_for_good(4004)
+    return bool(logins), result
+
+
 CASES = {name: fn for name, fn in list(globals().items()) if asyncio.iscoroutinefunction(fn) and fn.__module__ == __name__}
 for helper in (
     'normal',
@@ -1059,5 +1310,9 @@ for helper in (
     'reopened_under_a_held_hook',
     'reopened_while_closing',
     'dispatched_from_thread',
+    'restarts',
+    'sharded_restart',
+    'sharded_reopened',
+    'discord_closed_for_good',
 ):
     del CASES[helper]

@@ -1,12 +1,14 @@
 --- a/discord/client.py
 +++ b/discord/client.py
-@@ -173,6 +173,28 @@
+@@ -173,6 +173,30 @@
  _loop: Any = _LoopSentinel()
  
  
 +class _Closing:
 +    def __init__(self) -> None:
 +        self.started = False
++        # Whether the asyncio objects of this opening exist
++        self.set_up = False
 +        self._waiters: List[asyncio.Future[None]] = []
 +
 +    def start(self) -> None:
@@ -29,7 +31,7 @@
  class Client:
      r"""Represents a client connection that connects to Discord.
      This class is used to interact with the Discord WebSocket and API.
-@@ -331,6 +353,8 @@
+@@ -331,6 +355,8 @@
          self._connection: ConnectionState[Self] = self._get_state(intents=intents, **options)
          self._connection.shard_count = self.shard_count
          self._closing_task: Optional[asyncio.Task[None]] = None
@@ -38,7 +40,7 @@
          self._ready: asyncio.Event = MISSING
          self._application: Optional[AppInfo] = None
          self._connection._get_websocket = self._get_websocket
-@@ -356,7 +380,7 @@
+@@ -356,7 +382,7 @@
      ) -> None:
          # This avoids double-calling a user-provided .close()
          if self._closing_task:
@@ -47,19 +49,36 @@
          else:
              await self.close()
  
-@@ -522,8 +546,10 @@
+@@ -522,8 +548,10 @@
          **kwargs: Any,
      ) -> asyncio.Task:
          wrapped = self._run_event(coro, event_name, *args, **kwargs)
-+        # close() takes our loop away, and the connection that it ends still dispatches its disconnect
-+        loop = self._connection.loop if self.loop is MISSING else self.loop
++        # close() and clear() take our loop away, and what they end can still dispatch events
++        loop = self._connection.loop or self.loop
          # Schedules the task
 -        return self.loop.create_task(wrapped, name=f'discord.py: {event_name}')
 +        return loop.create_task(wrapped, name=f'discord.py: {event_name}')
  
      def dispatch(self, event: str, /, *args: Any, **kwargs: Any) -> None:
          _log.debug('Dispatching event %s', event)
-@@ -665,9 +691,12 @@
+@@ -614,11 +642,14 @@
+     async def _async_setup_hook(self) -> None:
+         # Called whenever the client needs to initialise asyncio objects with a running loop
+         loop = asyncio.get_running_loop()
++        if self._ready is MISSING or self._connection.loop is not loop:
++            # Otherwise the client was reopened, and somebody may be waiting for this already
++            self._ready = asyncio.Event()
++
+         self.loop = loop
+         self.http.loop = loop
+         self._connection.loop = loop
+-
+-        self._ready = asyncio.Event()
++        self._closing.set_up = True
+ 
+     async def setup_hook(self) -> None:
+         """|coro|
+@@ -665,11 +696,14 @@
              An unknown HTTP related error occurred,
              usually when it isn't 200 or the known incorrect credentials
              passing status code.
@@ -70,9 +89,12 @@
          _log.info('logging in using static token')
 +        closing = self._closing
  
-         if self.loop is _loop:
+-        if self.loop is _loop:
++        if not closing.set_up:
              await self._async_setup_hook()
-@@ -692,6 +721,10 @@
+ 
+         if not isinstance(token, str):
+@@ -692,6 +726,10 @@
  
          await self.setup_hook()
  
@@ -83,7 +105,7 @@
      async def connect(self, *, reconnect: bool = True) -> None:
          """|coro|
  
-@@ -706,7 +739,9 @@
+@@ -706,7 +744,9 @@
              If we should attempt reconnecting, either due to internet
              failure or a specific failure on Discord's part. Certain
              disconnects that lead to bad state will not be handled (such as
@@ -94,7 +116,7 @@
  
          Raises
          -------
-@@ -722,19 +757,46 @@
+@@ -722,19 +762,46 @@
              'initial': True,
              'shard_id': self.shard_id,
          }
@@ -134,7 +156,7 @@
 -                if e.resume:
 -                    ws_params['gateway'] = self.ws.gateway
 +                if closing.started:
-+                    return
++                    break
 +                if e.lost is not None and not reconnect:
 +                    await self.close()
 +                    if e.lost.code == 1000:
@@ -147,7 +169,7 @@
                  continue
              except (
                  OSError,
-@@ -744,7 +806,14 @@
+@@ -744,7 +811,14 @@
                  aiohttp.ClientError,
                  asyncio.TimeoutError,
              ) as exc:
@@ -157,12 +179,12 @@
 +                    return
                  self.dispatch('disconnect')
 +                if closing.started:
-+                    return
++                    break
 +                logged_in = ws is not None and ws._logged_in
                  if not reconnect:
                      await self.close()
                      if isinstance(exc, ConnectionClosed) and exc.code == 1000:
-@@ -752,18 +821,9 @@
+@@ -752,18 +826,9 @@
                          return
                      raise
  
@@ -183,7 +205,7 @@
                      continue
  
                  # We should only get this when an unhandled close code happens,
-@@ -771,27 +831,19 @@
+@@ -771,27 +836,23 @@
                  # sometimes, discord sends us 1000 for unknown reasons so we should reconnect
                  # regardless and rely on is_closed instead
                  if isinstance(exc, ConnectionClosed):
@@ -212,10 +234,14 @@
 -                    session=self.ws.session_id,
 -                )
 +                next_attempt(logged_in, True)
++
++        if closing is self._closing and self._closing_task not in (None, asyncio.current_task()):
++            # Return once the client is closed, so that clear() can follow. Errors go to whoever called close().
++            await asyncio.wait([self._closing_task])
  
      async def close(self) -> None:
          """|coro|
-@@ -799,23 +851,28 @@
+@@ -799,23 +860,28 @@
          Closes the connection to Discord.
          """
          if self._closing_task:
@@ -254,7 +280,7 @@
  
      def clear(self) -> None:
          """Clears the internal state of the bot.
-@@ -823,8 +880,20 @@
+@@ -823,8 +889,19 @@
          After this, the bot can be considered "re-opened", i.e. :meth:`is_closed`
          and :meth:`is_ready` both return ``False`` along with the bot's internal
          cache cleared.
@@ -271,12 +297,11 @@
 +            # Only a closed client gets a new opening. One that is connected goes on with an empty cache.
 +            self._closing_task = None
 +            self._closing = _Closing()
-+            self.loop = _loop
 +            self.ws = None  # type: ignore
          self._ready.clear()
          self._connection.clear()
          self.http.clear()
-@@ -843,7 +912,9 @@
+@@ -843,7 +920,9 @@
              If we should attempt reconnecting, either due to internet
              failure or a specific failure on Discord's part. Certain
              disconnects that lead to bad state will not be handled (such as
@@ -287,7 +312,7 @@
  
          Raises
          -------
-@@ -890,7 +961,9 @@
+@@ -890,7 +969,9 @@
              If we should attempt reconnecting, either due to internet
              failure or a specific failure on Discord's part. Certain
              disconnects that lead to bad state will not be handled (such as
@@ -388,7 +413,7 @@
                  gateway = cls.DEFAULT_GATEWAY
                  resume = False
              else:
-@@ -428,14 +442,17 @@
+@@ -428,14 +442,23 @@
  
          _log.debug('Created websocket connected to %s', gateway)
  
@@ -408,12 +433,18 @@
 +            else:
 +                await ws.resume()
 +        except BaseException:
-+            await ws.close()
++            # Say goodbye, but don't wait for the answer: this may be a cancellation
++            closing = asyncio.create_task(ws.close())
++            try:
++                await asyncio.sleep(0)
++            finally:
++                closing.cancel()
++            await asyncio.wait([closing])
 +            raise
          return ws
  
      def wait_for(
-@@ -559,7 +576,7 @@
+@@ -559,7 +582,7 @@
              if op == self.HEARTBEAT:
                  if self._keep_alive:
                      beat = self._keep_alive.beat()
@@ -422,7 +453,7 @@
                  return
  
              if op == self.HELLO:
-@@ -589,11 +606,13 @@
+@@ -589,11 +612,13 @@
              self.sequence = msg['s']
              self.session_id = data['session_id']
              self.gateway = yarl.URL(data['resume_gateway_url'])
@@ -436,11 +467,16 @@
              _log.info('Shard ID %s has successfully RESUMED session %s.', self.shard_id, self.session_id)
  
          try:
-@@ -668,17 +687,24 @@
+@@ -667,18 +692,29 @@
+                 self._keep_alive.stop()
                  self._keep_alive = None
  
-             await self.socket.close(code=4000)
++            # The close code has to be read before closing the socket ourselves
++            # aiohttp replaces it with 1006 if the transport is already closing
 +            code = self._close_code or self.socket.close_code
++            can_handle_close = self._can_handle_close()
++
+             await self.socket.close(code=4000)
 +            closed = ConnectionClosed(self.socket, shard_id=self.shard_id, code=code)
              if isinstance(e, asyncio.TimeoutError):
                  _log.debug('Timed out receiving packet. Attempting a reconnect.')
@@ -448,13 +484,14 @@
 +                raise ReconnectWebSocket(self.shard_id, lost=closed) from None
  
 -            code = self._close_code or self.socket.close_code
+-            if self._can_handle_close():
 +            if code in (4007, 4009):
 +                # Discord won't resume this session (invalid sequence, or timed out), so start a new one
 +                self.sequence = None
 +                self.session_id = None
 +                self.gateway = self.DEFAULT_GATEWAY
 +                raise ReconnectWebSocket(self.shard_id, resume=False, lost=closed) from None
-             if self._can_handle_close():
++            if can_handle_close:
                  _log.debug('Websocket closed with %s, attempting a reconnect.', code)
 -                raise ReconnectWebSocket(self.shard_id) from None
 +                raise ReconnectWebSocket(self.shard_id, lost=closed) from None
