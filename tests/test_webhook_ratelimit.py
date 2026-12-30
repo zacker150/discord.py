@@ -95,8 +95,8 @@ def test_first_call_ends_early(monkeypatch, point, how):
 
     A second call is cancelled while it waits or runs. A third call must then get through, on time.
     """
-    # The limit is stored once the body has arrived.
-    limit_known = point not in ('enter', 'body', 'wait after reset')
+    # Until the headers are read, nobody knows about the limit.
+    limit_known = point not in ('enter', 'wait after reset')
 
     @run
     async def main():
@@ -741,3 +741,73 @@ def test_odd_header_sync(monkeypatch, headers):
     for _ in range(2):
         result = in_thread(webhook.fetch)
         assert isinstance(result, discord.SyncWebhook), repr(result)
+
+
+# -- LimitHeaderLost
+
+
+@pytest.mark.parametrize('status', [200, 429])
+def test_timeout_after_the_headers(status):
+    """The headers say that no requests are left. A timeout while the body arrives must not lose that."""
+
+    @run
+    async def main():
+        headers = {**quota(0, 5), 'Via': '1.1 google'}
+        body = BODY if status == 200 else limited(5)[2]
+        session = FakeSession((status, headers, body, 60), OK)
+        first = asyncio.create_task(asyncio.wait_for(fetch(session), 1))
+        await asyncio.sleep(0.5)
+        second = asyncio.create_task(fetch(session))
+        await asyncio.wait([first])
+        await second
+        assert session.sent[1] - session.sent[0] >= 5
+
+    main()
+
+
+def test_headers_of_a_429_that_is_not_retried(monkeypatch):
+    """They say that no requests are left. The next request must wait."""
+    fake_time(monkeypatch)
+    headers = {**HTML_429[1], 'X-Ratelimit-Remaining': '0', 'X-Ratelimit-Reset-After': '5'}
+    session = FakeSyncSession((429, headers, HTML_429[2]), OK)
+    webhook = sync_webhook(session)
+
+    def main():
+        try:
+            webhook.fetch()
+        except discord.HTTPException:
+            webhook.fetch()
+
+    in_thread(main)
+    assert session.sent == [0, 5]
+
+
+@run
+async def test_later_time_in_the_headers_async():
+    """A 429 names two times: 5 s in the headers, 1 s in the body. The later one counts."""
+    session = FakeSession(limited(1, quota(0, 5)), OK)
+    await fetch(session)
+    assert session.sent[1] - session.sent[0] >= 5
+
+
+def test_later_time_in_the_headers_sync(monkeypatch):
+    fake_time(monkeypatch)
+    session = FakeSyncSession(limited(1, quota(0, 5)), OK)
+    in_thread(sync_webhook(session).fetch)
+    assert session.sent == [0, 5]
+
+
+@pytest.mark.parametrize('headers', ODD_HEADERS.values(), ids=ODD_HEADERS)
+def test_429_with_an_odd_header_is_retried(monkeypatch, headers):
+    """The body has a usable time, so an odd header must not become an error."""
+    reply = limited(1, {**JSON, 'X-Ratelimit-Remaining': '0', **headers})
+
+    @run
+    async def main():
+        session = FakeSession(reply, OK)
+        await asyncio.wait_for(fetch(session), 60)
+        assert 1 <= session.sent[1] < 1.1
+
+    main()
+    fake_time(monkeypatch, no_endless_sleep)
+    assert isinstance(in_thread(sync_webhook(FakeSyncSession(reply, OK)).fetch), discord.SyncWebhook)

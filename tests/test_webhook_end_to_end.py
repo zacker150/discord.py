@@ -154,3 +154,11 @@ def test_infinite_times(kind):
         assert type(send(kind, server, '2')) is discord.HTTPException
         assert send(kind, server, '3') is None
     assert server.messages == ['1', '3']
+
+
+@both
+def test_429_with_a_later_time_in_the_headers(kind):
+    with WebhookServer(limited(0.1, quota(0, 0.6))) as server:
+        assert send(kind, server, 'hi') is None
+    (_, _, first), (_, _, second) = server.requests
+    assert second - first >= 0.6

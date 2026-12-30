@@ -168,7 +168,7 @@ class WebhookAdapter:
                             pass
 
                         remaining = response.headers.get('X-Ratelimit-Remaining')
-                        if remaining == '0' and response.status_code != 429:
+                        if remaining == '0':
                             delta = utils._parse_ratelimit_header(response)
                             _log.debug(
                                 'Webhook ID %s has exhausted its rate limit bucket (retry: %s).',

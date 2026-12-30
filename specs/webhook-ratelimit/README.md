@@ -194,6 +194,7 @@ The tests also cover what the model leaves out:
   | `true`, `false` | `HTTPException` | - |
   | text, or missing | `HTTPException` | ignored |
   | negative | the time has passed: try again at once | the time has passed: no wait |
+- The reset time in the headers counts for a 429 too, and also if the body never arrives.
 
 ## Configs
 

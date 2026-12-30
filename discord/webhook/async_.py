@@ -196,10 +196,9 @@ class AsyncWebhookAdapter:
                             url,
                             response.status,
                         )
-                        data = await json_or_text(response)
 
                         remaining = response.headers.get('X-Ratelimit-Remaining')
-                        if remaining == '0' and response.status != 429:
+                        if remaining == '0':
                             delta = utils._parse_ratelimit_header(response)
                             _log.debug(
                                 'Webhook ID %s has exhausted its rate limit bucket (retry: %s).',
@@ -207,6 +206,8 @@ class AsyncWebhookAdapter:
                                 delta,
                             )
                             self._resets.delay_by(bucket, delta, time.monotonic())
+
+                        data = await json_or_text(response)
 
                         if 300 > response.status >= 200:
                             return data
