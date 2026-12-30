@@ -119,22 +119,66 @@ _reloading: contextvars.ContextVar[Optional[Tuple[Any, str]]] = contextvars.Cont
     'discord_ext_commands_reloading', default=None
 )
 
-
-def _more_important(first: Optional[BaseException], second: BaseException) -> BaseException:
-    # A cancellation always has to be raised in the end. Otherwise the first error matters most.
-    if first is None or (isinstance(second, asyncio.CancelledError) and not isinstance(first, asyncio.CancelledError)):
-        return second
-    return first
+# The task that runs a step of a _CleanUp, and how often it was cancelled before. For operations inside of the step.
+_cancelled_before: contextvars.ContextVar[Tuple[Any, int]] = contextvars.ContextVar(
+    'discord_ext_commands_cancelled_before', default=(None, 0)
+)
 
 
-async def _attempt(error: Optional[BaseException], func: Callable[..., Any], *args: Any) -> Optional[BaseException]:
-    # One step of a clean-up that has to go on despite errors and cancellation.
-    # Takes the error from the steps before it, and returns the one to raise after the last step.
-    try:
-        await func(*args)
-    except (Exception, asyncio.CancelledError) as e:
-        return _more_important(error, e)
-    return error
+class _CleanUp:
+    """Runs steps of user code that all have to happen, although each of them can raise or be cancelled.
+
+    A cancellation ends the step that is running, and the next ones still run. After a second one
+    nobody wants to wait any more: each step that is left is cancelled where it first has to wait.
+    """
+
+    __slots__ = ('error', '_cancellations')
+
+    def __init__(self) -> None:
+        # What to raise in the end: a cancellation, or else the first error
+        self.error: Optional[BaseException] = None
+        task, cancellations = _cancelled_before.get()
+        self._cancellations: int = cancellations if task is asyncio.current_task() else 0
+
+    async def run(self, func: Callable[..., Any], *args: Any, ignore_errors: bool = False) -> None:
+        task: Any = asyncio.current_task()
+        cancellations = self._cancellations
+        if cancellations and hasattr(task, 'cancelling'):
+            # More exact (Python 3.11+), since a step can also raise CancelledError without being cancelled
+            cancellations = task.cancelling()
+        interrupted = False
+
+        def interrupt() -> None:
+            nonlocal interrupted
+            interrupted = True
+            task.cancel()
+
+        # This runs as soon as the step waits, and never if it doesn't
+        handle = asyncio.get_running_loop().call_soon(interrupt) if cancellations > 1 else None
+        token = _cancelled_before.set((task, self._cancellations))
+        try:
+            await func(*args)
+        except asyncio.CancelledError as e:
+            self._cancellations += 1
+            if not self.cancelled:
+                self.error = e
+        except Exception as e:
+            if self.error is None and not ignore_errors:
+                self.error = e
+        finally:
+            _cancelled_before.reset(token)
+            if handle is not None:
+                handle.cancel()
+            if interrupted and hasattr(task, 'uncancel'):
+                task.uncancel()
+
+    @property
+    def cancelled(self) -> bool:
+        return isinstance(self.error, asyncio.CancelledError)
+
+    def finish(self) -> None:
+        if self.error is not None:
+            raise self.error
 
 
 def when_mentioned(bot: _Bot, msg: Message, /) -> List[str]:
@@ -308,6 +352,10 @@ class BotBase(GroupMixin[None]):
     def remove_command(self, name: str, /) -> Optional[Command[Any, ..., Any]]:
         cmd: Optional[Command[Any, ..., Any]] = super().remove_command(name)
         if isinstance(cmd, (HybridCommand, HybridGroup)) and cmd.app_command:
+            # Only an alias was removed, the command is still there
+            if name in cmd.aliases:
+                return cmd
+
             # See above
             if cmd.cog is not None and cmd.cog.__cog_is_app_commands_group__:
                 return cmd
@@ -824,6 +872,8 @@ class BotBase(GroupMixin[None]):
 
         if not isinstance(cog, Cog):
             raise TypeError('cogs must derive from Cog')
+        if guild is not MISSING and guilds is not MISSING:
+            raise TypeError('cannot mix guild and guilds keyword arguments')
 
         cog_name = cog.__cog_name__
         existing = self.__cogs.get(cog_name)
@@ -942,7 +992,9 @@ class BotBase(GroupMixin[None]):
         # Two operations on one extension would undo each other's work. The second one is refused, since
         # waiting for the first can take forever: it runs user code, which can even be what called us.
         if name in self.__busy_extensions:
-            raise error(name=name)
+            exc = error(name=name)
+            exc.args = (f'Extension {name!r} is still being loaded, unloaded or reloaded.',)
+            raise exc
 
         self.__busy_extensions.add(name)
         try:
@@ -967,22 +1019,18 @@ class BotBase(GroupMixin[None]):
             del sys.modules[key]
         sys.modules.update({key: module for key, module in modules.items() if self._owns_module(name, key)})
 
-    async def _remove_module_references(self, name: str) -> None:
-        # This has to finish even if it is cancelled, or half of the extension stays
-        error: Optional[BaseException] = None
-
+    async def _remove_module_references(self, name: str, clean_up: _CleanUp) -> None:
         # find all references to the module
         # remove the cogs registered from the module
         for cogname, cog in self.__cogs.copy().items():
             # the name can belong to another cog by now
             if self._owns_module(name, cog.__module__) and self.__cogs.get(cogname) is cog:
-                error = await _attempt(error, self.remove_cog, cogname)
+                await clean_up.run(self.remove_cog, cogname)
 
         # remove all the commands from the module
         for cmd in self.all_commands.copy().values():
             if self._owns_module(name, cmd.module):
-                if isinstance(cmd, GroupMixin):
-                    cmd.recursively_remove_all_commands()
+                # a group keeps its subcommands, since a failed reload adds the same group again
                 self.remove_command(cmd.name)
 
         # remove all the listeners from the module
@@ -998,36 +1046,22 @@ class BotBase(GroupMixin[None]):
         # remove all relevant application commands from the tree
         self.__tree._remove_with_module(lambda module: self._owns_module(name, module))
 
-        if error is not None:
-            try:
-                raise error
-            finally:
-                del error
-
-    async def _call_module_finalizers(self, lib: types.ModuleType, key: str) -> None:
+    async def _call_module_finalizers(self, lib: types.ModuleType, key: str, clean_up: _CleanUp) -> None:
         try:
             func = getattr(lib, 'teardown')
         except AttributeError:
             pass
         else:
-            try:
-                await func(self)
-            except Exception:
-                pass
+            await clean_up.run(func, self, ignore_errors=True)
         finally:
             self.__extensions.pop(key, None)
             sys.modules.pop(key, None)
             self._restore_modules(lib.__name__, {})
 
-    async def _unload_module(self, lib: types.ModuleType, key: str) -> None:
-        # Always runs to the end. If it was cancelled on the way then it raises CancelledError after that.
-        error = await _attempt(None, self._remove_module_references, lib.__name__)
-        error = await _attempt(error, self._call_module_finalizers, lib, key)
-        if error is not None:
-            try:
-                raise error
-            finally:
-                del error
+    async def _unload_module(self, lib: types.ModuleType, key: str, clean_up: _CleanUp) -> None:
+        # Always leaves nothing behind. The caller has to raise the error in clean_up.
+        await self._remove_module_references(lib.__name__, clean_up)
+        await self._call_module_finalizers(lib, key, clean_up)
 
     async def _load_from_module_spec(self, spec: importlib.machinery.ModuleSpec, key: str) -> None:
         # precondition: key not in self.__extensions
@@ -1046,19 +1080,17 @@ class BotBase(GroupMixin[None]):
             self._restore_modules(key, modules)
             raise errors.NoEntryPointError(key)
 
-        error = await _attempt(None, setup, self)
-        if error is None:
+        clean_up = _CleanUp()
+        await clean_up.run(setup, self)
+        if clean_up.error is None:
             self.__extensions[key] = lib
             return
 
-        error = await _attempt(error, self._unload_module, lib, key)
+        await self._unload_module(lib, key, clean_up)
         self._restore_modules(key, modules)
-        try:
-            if isinstance(error, Exception):
-                raise errors.ExtensionFailed(key, error) from error
-            raise error  # type: ignore # it was not None, so it still isn't
-        finally:
-            del error
+        if isinstance(clean_up.error, Exception):
+            raise errors.ExtensionFailed(key, clean_up.error) from clean_up.error
+        clean_up.finish()
 
     def _resolve_name(self, name: str, package: Optional[str]) -> str:
         try:
@@ -1110,9 +1142,6 @@ class BotBase(GroupMixin[None]):
         """
 
         name = self._resolve_name(name, package)
-        if name in self.__extensions:
-            raise errors.ExtensionAlreadyLoaded(name)
-
         if _reloading.get() == (self, name):
             # reload_extension has reserved the name for us, but not for what setup does
             token = _reloading.set(None)
@@ -1125,6 +1154,9 @@ class BotBase(GroupMixin[None]):
                 await self._find_and_load(name)
 
     async def _find_and_load(self, name: str) -> None:
+        if name in self.__extensions:
+            raise errors.ExtensionAlreadyLoaded(name)
+
         spec = importlib.util.find_spec(name)
         if spec is None:
             raise errors.ExtensionNotFound(name)
@@ -1138,6 +1170,9 @@ class BotBase(GroupMixin[None]):
 
         When the extension is unloaded, all commands, listeners, and cogs are
         removed from the bot and the module is un-imported.
+
+        This includes the submodules of the extension, except for those that were loaded as
+        extensions themselves. Unload these separately, for example in ``teardown``.
 
         The extension can provide an optional global function, ``teardown``,
         to do miscellaneous clean-up if necessary. This function takes a single
@@ -1171,12 +1206,14 @@ class BotBase(GroupMixin[None]):
         """
 
         name = self._resolve_name(name, package)
-        lib = self.__extensions.get(name)
-        if lib is None:
-            raise errors.ExtensionNotLoaded(name)
-
         with self._reserve_extension(name, errors.ExtensionNotLoaded):
-            await self._unload_module(lib, name)
+            lib = self.__extensions.get(name)
+            if lib is None:
+                raise errors.ExtensionNotLoaded(name)
+
+            clean_up = _CleanUp()
+            await self._unload_module(lib, name, clean_up)
+            clean_up.finish()
 
     async def reload_extension(self, name: str, *, package: Optional[str] = None) -> None:
         """|coro|
@@ -1187,6 +1224,9 @@ class BotBase(GroupMixin[None]):
         equivalent to a :meth:`unload_extension` followed by a :meth:`load_extension`
         except done in an atomic way. That is, if an operation fails mid-reload then
         the bot will roll-back to the prior working state.
+
+        If the reload is cancelled, for example by a timeout, then there is no roll-back since that
+        would run ``setup`` again. The extension is unloaded in this case.
 
         Parameters
         ------------
@@ -1216,49 +1256,53 @@ class BotBase(GroupMixin[None]):
         """
 
         name = self._resolve_name(name, package)
-        lib = self.__extensions.get(name)
-        if lib is None:
-            raise errors.ExtensionNotLoaded(name)
-
         with self._reserve_extension(name, errors.ExtensionNotLoaded):
+            lib = self.__extensions.get(name)
+            if lib is None:
+                raise errors.ExtensionNotLoaded(name)
+
             # get the previous module states from sys modules
             modules = self._get_modules(lib.__name__)
 
-            try:
-                # Unload and then load the module...
-                await self._unload_module(lib, name)
+            # Unload and then load the module...
+            clean_up = _CleanUp()
+            await self._unload_module(lib, name, clean_up)
+            if clean_up.error is None:
                 token = _reloading.set((self, name))
                 try:
-                    await self.load_extension(name)
+                    await clean_up.run(self.load_extension, name)
                 finally:
                     _reloading.reset(token)
-            except (Exception, asyncio.CancelledError) as e:
-                error = await self._roll_back(lib, name, modules, e)
-                try:
-                    raise error
-                finally:
-                    del error
+                if clean_up.error is None:
+                    return
+
+            # if the load failed, the remnants have been cleaned by the load_extension
+            # call, unless it is overridden and failed after the extension was loaded
+            loaded = self.__extensions.get(name)
+            if loaded is not None:
+                await self._unload_module(loaded, name, clean_up)
+
+            # a cancelled task has to end, but setup could take forever
+            if not clean_up.cancelled:
+                await self._roll_back(lib, name, modules, clean_up.error)
+            clean_up.finish()
 
     async def _roll_back(
-        self, lib: types.ModuleType, name: str, modules: Dict[str, types.ModuleType], error: BaseException
-    ) -> BaseException:
-        # if the load failed, the remnants have been cleaned by the load_extension
-        # call, unless it is overridden and failed after the extension was loaded
-        loaded = self.__extensions.get(name)
-        if loaded is not None:
-            error = await _attempt(error, self._unload_module, loaded, name) or error
-
-        # so let's load it from our old compiled library.
+        self, lib: types.ModuleType, name: str, modules: Dict[str, types.ModuleType], error: Optional[BaseException]
+    ) -> None:
+        # let's load it from our old compiled library.
         # its modules have to be back before that, since setup can import them
         self._restore_modules(lib.__name__, modules)
-        failure = await _attempt(None, lib.setup, self)
-        if failure is None:
+        clean_up = _CleanUp()
+        await clean_up.run(lib.setup, self)
+        if clean_up.error is None:
             self.__extensions[name] = lib
-            return error
+            return
 
         # neither version works, so nothing may stay
-        error = _more_important(failure, error)
-        return await _attempt(error, self._unload_module, lib, name) or error
+        clean_up.error.__context__ = error
+        await self._unload_module(lib, name, clean_up)
+        clean_up.finish()
 
     @property
     def extensions(self) -> Mapping[str, types.ModuleType]:

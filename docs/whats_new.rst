@@ -38,6 +38,12 @@ validated for DAVE and emits a warning at import.
   server crash (4015) reconnects from scratch, because the resume never finished.
 - Fail a join at once when the client is kicked meanwhile, or after the voice
   server rejects it five times. Survive being moved in the middle of one.
+- Unloading or reloading an extension no longer removes the commands, listeners
+  and cogs of an extension nested in it, such as ``cogs.admin`` in ``cogs``. If
+  ``setup`` loads such an extension then ``teardown`` has to unload it.
+- Refuse to load, unload or reload an extension while another task does so. A
+  cancelled reload leaves the extension unloaded, and a failed one brings the
+  old version back completely, including the subcommands of its groups.
 - Retry the first gateway connection if it fails.
 
 Subclass :class:`VoiceClient` to override ``on_dave_transition_prepared``,
