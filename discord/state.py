@@ -131,6 +131,7 @@ class ChunkRequest:
         self.cache: bool = cache
         self.nonce: str = os.urandom(16).hex()
         self.buffer: Dict[int, Member] = {}  # by ID
+        self.left: Set[int] = set()  # Who left since the request was sent
         self.waiters: List[asyncio.Future[List[Member]]] = []
         self.ended: bool = False
         # The rest is only used by chunk_guild, whose requests are sent again if the answer may be lost.
@@ -143,6 +144,7 @@ class ChunkRequest:
     def start_over(self, ws: DiscordWebSocket) -> None:
         self.nonce = os.urandom(16).hex()
         self.buffer = {}
+        self.left = set()
         self.ws = ws
 
     def enable_cache(self) -> None:
@@ -151,8 +153,16 @@ class ChunkRequest:
             self._cache_members(self.buffer.values())
 
     def add_members(self, members: List[Member]) -> None:
-        self.buffer.update((member.id, member) for member in members)
-        self._cache_members(members)
+        # Discord may have made this chunk before an event that came first, so what the events said stays
+        self._cache_members([self.buffer.setdefault(member.id, member) for member in members if member.id not in self.left])
+
+    def member_joined(self, member: Member) -> None:
+        self.buffer[member.id] = member
+        self._cache_members([member])
+
+    def member_left(self, user_id: int) -> None:
+        self.buffer.pop(user_id, None)
+        self.left.add(user_id)
 
     def _cache_members(self, members: Iterable[Member]) -> None:
         if self.cache:
@@ -1211,13 +1221,13 @@ class ConnectionState(Generic[ClientT]):
         if member is not None:
             _log.debug('GUILD_MEMBER_ADD referencing an already cached member ID: %s. Discarding.', member_id)
             if request is not None:
-                request.add_members([member])
+                request.member_joined(member)
             return
 
         member = Member(guild=guild, data=data, state=self)
         if request is not None:
             # The answer may have been made before that, or the member left after it was
-            request.add_members([member])
+            request.member_joined(member)
         if self.member_cache_flags.joined:
             guild._add_member(member)
 
@@ -1241,9 +1251,9 @@ class ConnectionState(Generic[ClientT]):
                 guild._remove_member(member)
                 self.dispatch('member_remove', member)
 
-            request = self._chunk_requests.get(guild.id)
-            if request is not None:
-                request.buffer.pop(user.id, None)
+            for request in self._chunk_requests.values():
+                if request.guild_id == guild.id:
+                    request.member_left(user.id)
         else:
             _log.debug('GUILD_MEMBER_REMOVE referencing an unknown guild ID: %s. Discarding.', data['guild_id'])
 
@@ -1594,7 +1604,7 @@ class ConnectionState(Generic[ClientT]):
 
                 if member is not None:
                     raw_presence = RawPresenceUpdateEvent(data=presence, state=self)
-                    member._presence_update(raw_presence, user)
+                    member._presence_update(raw_presence, ())  # type: ignore # It doesn't change a known user
 
         complete = data.get('chunk_index', 0) + 1 == data.get('chunk_count')
         self.process_chunk_requests(guild_id, data.get('nonce'), members, complete)

@@ -113,7 +113,7 @@ This is what each name in `Fixed` stands for.
 | `Phantom` | On READY, remove the shard's guilds before adding the listed ones. |
 | `Closing` | Dispatch no guild event, `on_ready` or `on_shard_ready` once `close()` was called. After the sockets are closed: cancel and forget the ready tasks, end all requests, clear `_ready`. `clear()` ends requests too. |
 | `QueryLeak` | `finally: self._chunk_requests.pop(...)`. |
-| `CacheIgnored` | Turn on caching for the shared request, and cache what already arrived. Until then, keep that up to date when a member joins, leaves or changes, also if another copy of it is cached. |
+| `CacheIgnored` | Turn on caching for the shared request, and cache what already arrived. Until then, keep that up to date when a member joins, leaves or changes, also if another copy of it is cached. A chunk never replaces a member that the request already has, and never brings back one who left since the request was sent. |
 
 It isn't enough to log a failed send and go on. The bot becomes ready, but the guild never gets its members. TLC then
 finds an error in `Faults.cfg`: `RestMembers` fails.
@@ -129,9 +129,10 @@ These tests in `tests/` run the real library:
 
 - `test_state_ready.py` tests the ready tasks, guild events and `close()`.
 - `test_state_chunking.py` tests member requests.
+- `test_state_members.py` tests what `chunk()` and the cache have for a member, for every order of up to 5 different events.
 - `test_state_end_to_end.py` logs clients in to a fake Discord on 127.0.0.1.
 
-The first two use the real client, state, `DiscordWebSocket` and send limit. Only the socket and the clock are fake
+The first three use the real client, state, `DiscordWebSocket` and send limit. Only the socket and the clock are fake
 (`fake_gateway.py`).
 
 ### Behavior that differs from `6a4a72e4`
@@ -153,7 +154,8 @@ The first two use the real client, state, `DiscordWebSocket` and send limit. Onl
 - `AutoShardedClient.is_ready()` is false after `close()`, like `Client.is_ready()`.
 - No guild event, `on_ready` or `on_shard_ready` comes once `close()` was called.
 - `chunk()` doesn't return members that left while the rest of the answer was still to come. It returns those that joined
-  meanwhile, and all of them with their latest changes.
+  meanwhile, and all of them with the changes since they arrived.
+- `query_members()` doesn't return or cache a member who left before the answer came.
 
 ### Known limits
 
@@ -164,6 +166,8 @@ The first two use the real client, state, `DiscordWebSocket` and send limit. Onl
 - **A connection that is down.** `chunk()` raises the connection's error if its request is due while no connection is open.
 - **Slow answers.** If an answer takes longer than 30 s and the session is resumed meanwhile, the request starts over.
 - **`query_members()`** isn't sent again. It keeps its 30 s timeout.
+- **Changes of unknown members.** A change that comes before the member does is dropped, so if Discord made the chunk before
+  that change, the member has the old details until the next event.
 - **Many guilds.** With shards, each READY goes through the IDs of all cached guilds. It takes about 0.1 s longer for
   400,000 guilds in one process.
 
@@ -230,6 +234,8 @@ python run_all.py "java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC -workers 4
   RATE_LIMITED. That is what its documentation says. No real server was contacted.
 - Nobody has observed whether an outage swallows a request. The fix for `NoAnswer` only sends it again if no answer
   came.
+- Discord's documentation doesn't say whether a chunk can be older than an event that came before it. The library allows
+  for that.
 - An answer's chunks arrive in order on one connection. So a lost chunk means that the rest of the answer is lost too.
 - The numbers of guilds, callers, READYs and faults are small. Requests of different guilds don't affect each other, one
   guild per shard is enough for the shards, and two callers are enough for "the first one" and "somebody who joins".
@@ -238,6 +244,7 @@ python run_all.py "java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC -workers 4
 ## Left out
 
 - The contents of guilds and members, and members that join, leave or change while a guild loads.
+  `test_state_members.py` tests the members.
 - The length of timers. A timeout can fire at any time, so the model allows more orders than the real clock does. So TLC
   doesn't check that a guild is asked at most once in 30 s, or that the wait after a RATE_LIMITED is kept.
 - The send limit itself and the order of sends. A send takes any time, then succeeds or raises.
