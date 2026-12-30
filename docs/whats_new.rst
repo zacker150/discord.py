@@ -44,6 +44,14 @@ Views and modals:
 
 - Keep a view alive if a task that awaits :meth:`~ui.View.wait` is cancelled, for example
   by :func:`asyncio.wait_for`. Clicks were ignored and the timeout never came.
+- Answer clicks on a :class:`ui.View` that is made while no event loop runs, let it
+  time out, and return from :meth:`~ui.View.wait` after :meth:`~ui.View.stop`.
+- Behavior change: a :class:`ui.Modal` that is made while no event loop runs, for
+  example at import time, now times out if it has a ``timeout``. Then
+  :meth:`~ui.Modal.on_timeout` runs, and submissions are ignored until the modal is
+  sent again. The timeout was ignored before. The default is still no timeout.
+- Behavior change: :meth:`~ui.Modal.is_finished` of such a modal returns ``True`` after a
+  submission, until the modal is sent again. It can still be sent any number of times.
 
 The fork requires Python 3.10 or newer and validates CI on Python 3.14.
 Install the ``voice`` extra for DAVE support. Free-threaded Python is not yet
