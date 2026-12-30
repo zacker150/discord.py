@@ -233,7 +233,7 @@ class Shard:
 
         try:
             coro = DiscordWebSocket.from_client(self._client, shard_id=self.id, **params)
-            self.ws = await asyncio.wait_for(coro, timeout=60.0)
+            ws = await asyncio.wait_for(coro, timeout=60.0)
         except ReconnectWebSocket as e:
             self.ws._logged_in = False
             retry = self._handle_reconnect(e, resuming=bool(params))
@@ -244,6 +244,10 @@ class Shard:
             self._queue_put(EventItem(EventType.terminate, self, e))
             return
         else:
+            if self._client.is_closed():
+                await ws.close(code=1000)
+                return
+            self.ws = ws
             retry = self.worker()
 
         # Neither the caller nor the other shards wait for this
@@ -536,6 +540,10 @@ class AutoShardedClient(Client):
                 await self._closing.wait(5.0)
                 initial = False
                 continue
+
+            if self._closing.started:
+                await ws.close(code=1000)
+                return
 
             # keep reading the shard while others connect
             self.__shards[shard_id] = ret = Shard(ws, self, self.__queue.put_nowait)
