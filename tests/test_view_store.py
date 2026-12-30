@@ -1,14 +1,15 @@
 """Which view answers a click, which modal a submission, and how they end.
 
-Most sections have the names of bugs in specs/view-store/README.md, and so have their tests. These fail without the
-bug's fix. The section about a mistake that a fix could make comes right after that fix. The last one shows behavior
-that must stay.
+Most sections have the names of the bugs in specs/view-store/README.md, and so have their tests. These fail without the
+bug's fix. The sections about a mistake that a fix could make come right after that fix. The last one shows behavior that
+must stay.
 """
 
 from __future__ import annotations
 
 import asyncio
 import gc
+import threading
 import weakref
 
 import aiohttp
@@ -487,6 +488,159 @@ async def test_shared_dynamic_the_other_view_keeps_its_dynamic_button(d, how):
         await other.edit(view=two)
     await d.click(message.id, 'counter:1')
     assert Counter.clicks == ['counter:1']
+
+
+# TimeoutChange
+
+
+@on_fake_clock
+async def test_timeout_change_zero_means_no_timeout(d):
+    """As in View(timeout=0)."""
+    view = Clicks('ok', timeout=10)
+    await d.send(view)
+    view.timeout = 0
+    await asyncio.sleep(100)
+    assert not view.is_finished()
+
+
+@on_fake_clock
+async def test_timeout_change_shorter(d):
+    view = Clicks('ok', timeout=60)
+    await d.send(view)
+    await asyncio.sleep(5)
+    view.timeout = 10
+    await asyncio.sleep(9)
+    assert not view.is_finished()
+    await asyncio.sleep(2)
+    assert view.timed_out
+
+
+@on_fake_clock
+async def test_timeout_change_from_none(d):
+    view = Clicks('ok', timeout=None)
+    await d.send(view)
+    view.timeout = 10
+    await asyncio.sleep(11)
+    assert view.timed_out
+
+
+@on_fake_clock
+async def test_timeout_change_to_none_and_back(d):
+    view = Clicks('ok', timeout=10)
+    await d.send(view)
+    await settle()
+    view.timeout = None
+    await asyncio.sleep(20)
+    view.timeout = 10
+    await asyncio.sleep(11)
+    assert view.timed_out
+
+
+@on_fake_clock
+async def test_timeout_change_view_that_was_added_before_the_client_ran(d):
+    view = Clicks('ok')
+
+    def module():
+        other = World()
+        other.client.add_view(view)
+        return other
+
+    async with in_a_thread(module).running() as started:
+        view.timeout = 10
+        await asyncio.sleep(11)
+        assert view.timed_out
+        assert started.anything_stored() == {}
+
+
+# TimeoutFromAnotherThread. `view.timeout = x` can't restart the timer there. The new timeout counts when the old one runs out.
+
+
+@on_fake_clock
+async def test_timeout_from_another_thread_thread_without_an_event_loop(d):
+    view = Clicks('ok', timeout=10)
+    await d.send(view)
+    await settle()
+    in_a_thread(lambda: setattr(view, 'timeout', 100))
+    await asyncio.sleep(50)
+    assert not view.is_finished()
+    await asyncio.sleep(51)
+    assert view.timed_out
+    assert d.anything_stored() == {}
+
+
+@pytest.mark.parametrize('client', ['started', 'only HTTP'])
+@pytest.mark.parametrize('ends', [True, False])
+@on_fake_clock
+async def test_timeout_from_another_thread_thread_with_an_event_loop(d, ends, client):
+    """A job in asyncio.run, whose loop ends, or a web dashboard, whose loop goes on."""
+    ran_in = []
+
+    class Here(Clicks):
+        async def on_timeout(self):
+            ran_in.append(threading.current_thread())
+
+    view = Here('ok', timeout=10)
+    world = World()
+    async with world.running() if client == 'started' else world.only_http():
+        await world.send(view)
+        await settle()
+        waiter = asyncio.create_task(view.wait())
+
+        async def shorten():
+            view.timeout = 5
+
+        if ends:
+            in_a_thread(lambda: asyncio.run(shorten()))
+            await asyncio.sleep(11)
+        else:
+            other = asyncio.new_event_loop()
+            thread = threading.Thread(target=other.run_forever)
+            thread.start()
+            try:
+                asyncio.run_coroutine_threadsafe(shorten(), other).result()
+                await asyncio.sleep(11)
+            finally:
+                other.call_soon_threadsafe(other.stop)
+                thread.join()
+                other.close()
+        assert ran_in == [threading.current_thread()]
+        assert await asyncio.wait_for(waiter, 1) is True
+        assert world.anything_stored() == {}
+
+
+@on_fake_clock
+async def test_timeout_from_another_thread_view_without_a_timeout(d):
+    """No timer runs, so there is nothing that could notice the new timeout."""
+    view = Clicks('ok', timeout=None)
+    await d.send(view)
+
+    async def shorten():
+        view.timeout = 5
+
+    in_a_thread(lambda: asyncio.run(shorten()))
+    await asyncio.sleep(11)
+    assert not view.is_finished()
+
+
+@on_fake_clock
+async def test_timeout_from_another_thread_view_that_was_added_before_the_client_ran(d):
+    view = Clicks('ok')
+    started = in_a_thread(World)
+    in_a_thread(lambda: started.client.add_view(view))
+
+    async def shorten():
+        view.timeout = 5
+        assert asyncio.all_tasks() == {asyncio.current_task()}  # no timer in this loop
+        return True
+
+    async with started.running():
+        assert in_a_thread(lambda: asyncio.run(shorten()))
+        message = started.message_from_before_a_restart('ok')
+        await started.click(message, 'ok')
+        assert view.clicks == ['ok']
+        view.timeout = 10  # in the client's loop, so the timer starts
+        await asyncio.sleep(11)
+        assert view.timed_out
 
 
 # Known limits, and behavior that looks like a bug

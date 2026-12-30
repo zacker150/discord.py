@@ -108,6 +108,18 @@ class World:
         self.restarts.append(asyncio.create_task(self.client.start(self.gateway.token)))
         await self.ready()
 
+    @contextlib.asynccontextmanager
+    async def only_http(self):
+        """Without the gateway. The client doesn't know its event loop, because that is what Client.login tells it."""
+        with memory(self.rest):
+            await self.client.http.static_login(self.gateway.token)
+            self.channel = self.client.get_partial_messageable(CHANNEL)
+            try:
+                yield self
+            finally:
+                await self.client.http.close()
+        self.api.assert_clean()
+
     @property
     def store(self):
         return self.state._view_store  # Client.clear makes a new one
