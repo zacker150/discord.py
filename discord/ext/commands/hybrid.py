@@ -810,6 +810,46 @@ class HybridGroup(Group[CogT, P, T]):
         copy.fallback = self.fallback
         return copy
 
+    def update(self, **kwargs: Unpack[_HybridGroupDecoratorKwargs]) -> None:
+        group, fallback = self.app_command, self._fallback_command
+        name = dict(self.__original_kwargs__, **kwargs).get('fallback')
+        if group and name is not None:
+            name = name.message if isinstance(name, app_commands.locale_str) else name
+            if group.get_command(name) not in (None, fallback):
+                raise CommandRegistrationError(name)
+            if fallback is None and len(group._children) >= 25:
+                raise ValueError('maximum number of child commands exceeded')
+
+        super().update(**kwargs)  # type: ignore # description
+        updated, updated_fallback = self.app_command, self._fallback_command
+        if not updated:
+            return
+
+        if not group:
+            for command in self.commands:
+                if isinstance(command, (HybridCommand, HybridGroup)) and command.app_command:
+                    updated.add_command(command.app_command)
+            return
+
+        # The command tree, the parent and the cog have the old group, so keep it and change its texts. It also
+        # has the subcommands, and what was set on it or on its fallback command after they were made.
+        changed: List[Tuple[Any, Any]] = [(updated, group)]
+        children = {name: child for name, child in group._children.items() if child is not fallback}
+        if updated_fallback:
+            if fallback:
+                changed.append((updated_fallback, fallback))
+            else:
+                fallback = updated_fallback
+                fallback.parent = group
+            children = {updated_fallback.name: fallback, **children}
+        for source, target in changed:
+            target.name, target._locale_name = source.name, source._locale_name
+            target.description, target._locale_description = source.description, source._locale_description
+        if 'guild_ids' in kwargs:
+            group._guild_ids = updated._guild_ids
+        group._children = children
+        self.app_command = group
+
     def _update_copy(self, kwargs: Dict[str, Any]) -> Self:
         copy = super()._update_copy(kwargs)
         # This is only really called inside CogMeta
