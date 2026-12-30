@@ -88,7 +88,11 @@ async def test_a_failed_join_leaves_no_thread_behind(late_thread):  # StartupRes
 async def test_a_bot_joins_although_the_thread_is_late(late_thread):  # StartupReset
     async with VoiceServer() as server, FakeCall(server) as call:
         joining = asyncio.ensure_future(call.join(timeout=3))
-        await server.asked.wait()
-        late_thread.set()
-        await joining
-        assert call.bot.is_connected()
+        try:
+            await asyncio.wait_for(server.asked.wait(), 3)
+            late_thread.set()
+            await joining
+            assert call.bot.is_connected()
+        finally:
+            joining.cancel()
+            await asyncio.gather(joining, return_exceptions=True)
