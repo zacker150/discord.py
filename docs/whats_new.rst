@@ -179,6 +179,8 @@ Shards:
 - Pause between the attempts of a shard if Discord accepts the connection but ends it
   before the shard is logged in. If Discord refuses to resume a session, the pause is 1
   to 5 seconds.
+- Connect lost shards in the order in which they were lost. One that kept failing could
+  keep others from getting a turn.
 
 .. _vp2p7p1:
 
