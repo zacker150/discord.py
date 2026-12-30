@@ -1746,10 +1746,21 @@ class Group(GroupMixin[CogT], Command[CogT, P, T]):
         super().__init__(*args, **attrs)
 
     def update(self, **kwargs: Unpack[_GroupKwargs]) -> None:
-        all_commands = self.all_commands
+        old, new = self.all_commands, {}
+        case_insensitive = dict(self.__original_kwargs__, **kwargs).get('case_insensitive', False)
+        for key, command in old.items():
+            names = [key]
+            if case_insensitive:
+                names = [key.casefold()]
+            elif isinstance(old, _CaseInsensitiveDict):
+                # The keys are casefolded, so look up how the command spells them
+                names = [name for name in (command.name, *command.aliases) if name.casefold() == key] or names
+            for name in names:
+                if new.setdefault(name, command) is not command:
+                    raise CommandRegistrationError(key, alias_conflict=key in command.aliases)
+
         super().update(**kwargs)
-        for name, command in all_commands.items():
-            self.all_commands[name] = command
+        self.all_commands.update(new)
 
     def copy(self) -> Self:
         """Creates a copy of this :class:`Group`.
