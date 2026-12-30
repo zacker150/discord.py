@@ -352,13 +352,42 @@ async def test_closing_goes_on_if_a_cleanup_raises(gateway):
     task, connection = await gateway.connected(client)
 
     with pytest.raises(ValueError, match='unload failed'):
-        await client.close()
+        await close(client)
 
     await ended(task, 'start() to return')  # the error was for the caller of close()
     await until(lambda: not connection.open, 'the connection to close')
     assert connection.close_code == 1000
     assert all(session.closed for session in gateway.http_sessions)
     assert not client.is_ready()
+
+
+@pytest.mark.asyncio
+async def test_closing_goes_on_if_it_is_cancelled(gateway, monkeypatch):
+    # The network stalls while the client answers Discord. Then every task is cancelled, as at the end of asyncio.run()
+    client, gate = gateway.client(), gateway.gate()
+    task, connection = await gateway.connected(client)
+    send = aiohttp.ClientWebSocketResponse.send_str
+
+    async def stall(self, *args, **kwargs):
+        await gate()
+        return await send(self, *args, **kwargs)
+
+    monkeypatch.setattr(aiohttp.ClientWebSocketResponse, 'send_str', stall)
+    await connection.send(HEARTBEAT)
+    await gate.reached()
+    connection.stop_reading()
+    closing = asyncio.create_task(client.close())
+    await settle()
+    assert not closing.done()  # it waits for Discord's close frame
+
+    client._closing_task.cancel()
+    await until(closing.done, 'close() to end')
+    assert closing.cancelled()
+    assert all(session.closed for session in gateway.http_sessions)
+    assert not client.is_ready()
+    gate.open()
+    await ended(task, 'start() to return')
+    connection.abort()
 
 
 @pytest.mark.asyncio
@@ -373,7 +402,7 @@ async def test_start_up_ends_if_a_cleanup_raises(gateway):
     ready = client._connection._ready_task
 
     with pytest.raises(ValueError, match='unload failed'):
-        await client.close()
+        await close(client)
 
     await until(ready.done, 'the ready task to end')
     assert not client.is_ready()
