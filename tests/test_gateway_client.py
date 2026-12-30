@@ -1214,6 +1214,61 @@ async def test_wait_until_ready_from_before_close(world):
         await closed(client, task)
 
 
+# ReturnsWhileClosing: start() returns while the client is still closing, so a clear() after it breaks the client
+
+
+@pytest.mark.asyncio
+async def test_restart_loop(world):
+    class Listening(Client):
+        ready = 0
+
+        async def on_ready(self):
+            self.ready += 1
+            self.closing = asyncio.create_task(self.close())
+
+    client = world.client(Listening)
+
+    async def restart():
+        for _ in range(3):
+            client.http.connector = aiohttp.TCPConnector(limit=0)
+            await client.start(world.gateway.token)
+            client.clear()  # at once, without another await
+
+    await ended(asyncio.create_task(restart()), 'three rounds')
+    assert client.ready == 3
+    assert len(world.gateway.sessions) == 3
+
+
+@pytest.mark.asyncio
+async def test_start_returns_after_the_closing(world):
+    class Listening(Client):
+        disconnects = 0
+
+        async def on_disconnect(self):
+            self.disconnects += 1
+
+    client, gate, order = world.client(Listening), world.gate(), []
+
+    async def cleanup():
+        await gate()
+        order.append('cleaned up')
+
+    await clean_up_with(client, cleanup)
+    task, connection = await world.connected(client)
+    task.add_done_callback(lambda _: order.append('returned'))
+    closing = asyncio.create_task(client.close())
+    await gate.reached()
+    await hang_up(connection, 4000)
+    await until(lambda: client.disconnects == 1, 'on_disconnect')
+    await settle()
+    gate.open()
+
+    await ended(closing, 'close()')
+    await ended(task, 'start() to return')
+    await settle()
+    assert order == ['cleaned up', 'returned']
+
+
 # CloseCodeOverwritten: the close code is lost if the connection is already going down when the client reads it
 
 
@@ -1494,6 +1549,25 @@ async def test_close_from_a_hook(world, hook, wait):
 
 
 @pytest.mark.asyncio
+async def test_start_can_be_cancelled_while_closing(world):
+    world.delay = 1000.0
+    world.server.hosts[DEFAULT] = Plan(refuse=0)
+    client, gate = world.client(), world.gate()
+    await clean_up_with(client, gate)
+    task = world.start(client)
+    await until(lambda: 'pause' in world.history, 'a pause')
+    closing = asyncio.create_task(client.close())
+    await gate.reached()
+    await settle()
+
+    task.cancel()
+    await until(task.done, 'start() to end')
+    assert not closing.done()
+    gate.open()
+    await ended(closing, 'close()')
+
+
+@pytest.mark.asyncio
 async def test_pauses_leave_nothing_behind(world, caplog):
     # pytest would keep the logged exceptions with all that their tracebacks refer to
     caplog.set_level('CRITICAL', logger='discord')
@@ -1524,6 +1598,70 @@ async def test_login_again_while_a_sharded_client_is_connected(world):
     await send(second, RECONNECT)
     await world.connection(3, logged_in=True)
     await closed(client, task)
+
+
+@pytest.mark.asyncio
+async def test_cleanup_calls_connect(world):
+    client = world.client()
+    await clean_up_with(client, lambda: client.connect())
+    task, _ = await world.connected(client)
+
+    await ended(asyncio.create_task(client.close()), 'close()')
+    await ended(task, 'start() to return')
+
+
+@pytest.mark.asyncio
+async def test_start_after_close_without_clear(world):
+    client = world.client()
+    task, _ = await world.connected(client)
+    await closed(client, task)
+
+    with pytest.raises(RuntimeError, match='Session is closed'):
+        await ended(world.start(client))
+
+
+@pytest.mark.parametrize('method', ['connect', 'start'])
+def test_closed_client_in_a_second_event_loop(monkeypatch, method):
+    client = Client(intents=discord.Intents.none(), guild_ready_timeout=0.01)
+
+    async def use():
+        async with World.running(monkeypatch) as world:
+            world.serve(client)
+            task, _ = await world.connected(client)
+            await closed(client, task)
+
+    async def use_again():
+        # There was no clear(), so the client is closed and there is nothing to do
+        async with World.running(monkeypatch) as world:
+            world.serve(client)
+            if method == 'connect':
+                await ended(asyncio.create_task(client.connect()), 'connect() to return')
+            else:
+                client.http.connector = aiohttp.TCPConnector(limit=0)
+                await ended(world.start(client), 'start() to return')
+                await client.http.close()
+            assert world.history == []
+
+    asyncio.run(use())
+    asyncio.run(use_again())
+
+
+def test_client_in_a_second_event_loop(monkeypatch):
+    client = Client(intents=discord.Intents.none(), guild_ready_timeout=0.01)
+
+    async def use():
+        async with World.running(monkeypatch) as world:
+            world.serve(client)
+            if client.is_closed():
+                reopen(client)
+            async with client:
+                task = world.start(client)
+                await ended(asyncio.create_task(client.wait_until_ready()), 'wait_until_ready()')
+                await closed(client, task)
+            assert len(world.gateway.sessions) == 1
+
+    for _ in range(2):
+        asyncio.run(use())
 
 
 @pytest.mark.filterwarnings('ignore:coroutine .* was never awaited:RuntimeWarning')
