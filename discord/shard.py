@@ -718,7 +718,7 @@ class AutoShardedClient(Client):
             status_value = str(status)
 
         if shard_id is None:
-            for shard in self.__shards.values():
+            for shard in list(self.__shards.values()):
                 await shard.ws.change_presence(activity=activity, status=status_value)
 
             guilds = self._connection.guilds

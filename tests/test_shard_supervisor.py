@@ -1270,6 +1270,25 @@ async def test_clear_while_closing_keeps_the_shards(gateway):
     assert [c.close_code for c in gateway.connections] == [1000, 1000]
 
 
+# PresenceDuringLaunch: change_presence() raises if a shard is launched meanwhile
+
+
+@pytest.mark.asyncio
+async def test_change_presence_during_the_launch(gateway):
+    client = gateway.client(Bot, shard_count=2)
+    gate = client.held[1] = gateway.gate()
+    task = gateway.start(client)
+    await gate.reached()
+    await up(gateway, client, 0)
+    async with client.get_shard(0)._parent.ws._rate_limiter.lock:  # as when the shard is rate limited
+        call = asyncio.create_task(client.change_presence())
+        await settle()
+        gate.open()
+        await up(gateway, client, 0, 1, task=task)
+    await ended(call, 'change_presence()')
+    await closed(client, task)
+
+
 # What has to stay as it is
 
 

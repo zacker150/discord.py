@@ -208,6 +208,8 @@ Shards:
   :meth:`Client.clear`. It went on in the reopened client.
 - Return from :meth:`Client.start` only when an :class:`AutoShardedClient` has finished
   closing. :meth:`Client.clear` can follow at once.
+- Don't raise :exc:`RuntimeError` from :meth:`AutoShardedClient.change_presence` if a
+  shard is launched meanwhile.
 
 .. _vp2p7p1:
 
