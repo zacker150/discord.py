@@ -37,6 +37,8 @@ Answering interactions:
 - |commands| Send a public :meth:`Context.send <.ext.commands.Context.send>` even if a
   timeout or a lost connection hid that Discord had accepted a response. The user saw
   "thinking..." and never got a message.
+- |commands| Don't raise from a public :meth:`Context.defer <.ext.commands.Context.defer>`
+  if Discord accepted it but the reply was lost, or if another task responds first.
 
 The fork requires Python 3.10 or newer and validates CI on Python 3.14.
 Install the ``voice`` extra for DAVE support. Free-threaded Python is not yet

@@ -271,7 +271,7 @@ async def test_send_after_a_lost_defer_reaches_the_user(how):
     assert [entry for entry in session.log if entry == ('callback', 400)] == [('callback', 400)]
 
 
-@pytest.mark.parametrize('call', [lambda ctx: ctx.typing()])
+@pytest.mark.parametrize('call', [lambda ctx: ctx.typing(), lambda ctx: ctx.defer()])
 @fake_clock
 async def test_public_defers_after_a_lost_defer_succeed(call):
     session = FakeSession(['lost_hang'])
@@ -327,6 +327,46 @@ async def test_refused_response_changes_nothing():
     assert response.type is None
     assert await outcome(response.defer()) == 'returned'
     assert response.type is discord.InteractionResponseType.deferred_channel_message
+
+
+# ---- a defer that the library sends again (RetryReported) ----
+
+
+@pytest.mark.parametrize('fault', ['lost_502', 'lost_reset'])
+@fake_clock
+async def test_command_carries_on_if_the_reply_to_its_defer_is_lost(fault):
+    session = FakeSession([fault])
+    bot = make_bot(session)
+    errors = []
+
+    @bot.hybrid_command()
+    async def go(ctx):
+        await ctx.defer()
+        await ctx.send('the answer')
+
+    @go.error
+    async def go_error(ctx, error):
+        errors.append(error)
+
+    await dispatch(bot, make_interaction(bot))
+    assert errors == []
+    assert session.visible == ['the answer']
+
+
+@fake_clock
+async def test_defer_that_loses_carries_on():
+    ctx = await make_context(FakeSession())
+    results = await asyncio.gather(outcome(ctx.interaction.response.send_message('hi')), outcome(ctx.defer()))
+    assert results == ['returned', 'returned']
+
+
+@fake_clock
+async def test_defer_after_a_known_response_raises():
+    """Guard. This is documented."""
+    ctx = await make_context(FakeSession())
+    await ctx.defer()
+    error = await outcome(ctx.defer())
+    assert is_responded(error) and not isinstance(error, discord.HTTPException)
 
 
 # ---- one event that is delivered twice ----

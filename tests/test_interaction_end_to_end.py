@@ -156,6 +156,24 @@ async def test_error_message_arrives_after_a_lost_defer(monkeypatch, fault):
         assert user.server.requests == [('callback', 200), ('callback', 400), ('followup', 200)]
 
 
+@pytest.mark.asyncio
+async def test_command_carries_on_if_the_library_defers_twice(monkeypatch):
+    bot = Bot()
+
+    @bot.hybrid_command()
+    async def work(ctx):
+        await ctx.defer()
+        await ctx.send('the answer')
+
+    async with connect(monkeypatch, bot) as user:
+        user.server.faults = ['502']
+        await user.server.interact(slash('work'))
+        await user.replied('the answer')
+        await end()
+        assert bot.heard == []
+        assert user.server.requests == [('callback', 200), ('callback', 400), ('followup', 200)]
+
+
 @pytest.mark.parametrize('private', [False, True])
 @pytest.mark.asyncio
 async def test_helper_that_defers_while_the_command_answers(monkeypatch, private):
