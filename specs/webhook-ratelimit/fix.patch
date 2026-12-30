@@ -1,0 +1,428 @@
+diff --git a/discord/errors.py b/discord/errors.py
+index 11f5cfa..4fab60c 100644
+--- a/discord/errors.py
++++ b/discord/errors.py
+@@ -92,6 +92,12 @@ class GatewayNotFound(DiscordException):
+         super().__init__(message)
+ 
+ 
++def _join_errors(errors: Any) -> str:
++    if not isinstance(errors, list):
++        return str(errors)
++    return ' '.join(str(x.get('message') or '') if isinstance(x, dict) else str(x) for x in errors)
++
++
+ def _flatten_error_dict(d: Dict[str, Any], key: str = '') -> Dict[str, str]:
+     items: List[Tuple[str, str]] = []
+     for k, v in d.items():
+@@ -103,7 +109,7 @@ def _flatten_error_dict(d: Dict[str, Any], key: str = '') -> Dict[str, str]:
+             except KeyError:
+                 items.extend(_flatten_error_dict(v, new_key).items())
+             else:
+-                items.append((new_key, ' '.join(x.get('message', '') for x in _errors)))
++                items.append((new_key, _join_errors(_errors)))
+         else:
+             items.append((new_key, v))
+ 
+@@ -131,22 +137,26 @@ class HTTPException(DiscordException):
+     def __init__(self, response: _ResponseType, message: Optional[Union[str, Dict[str, Any]]]):
+         self.response: _ResponseType = response
+         self.status: int = response.status  # type: ignore # This attribute is filled by the library even if using requests
+-        self.code: int
+-        self.text: str
+-        if isinstance(message, dict):
+-            self.code = message.get('code', 0)
+-            base = message.get('message', '')
+-            errors = message.get('errors')
+-            self._errors: Optional[Dict[str, Any]] = errors
+-            if errors:
+-                errors = _flatten_error_dict(errors)
+-                helpful = '\n'.join('In %s: %s' % t for t in errors.items())
+-                self.text = base + '\n' + helpful
++        self.code: int = 0
++        self.text: str = ''
++        # The body can be any JSON value, for example if it comes from a proxy
++        try:
++            if isinstance(message, dict):
++                code = message.get('code')
++                if isinstance(code, int):
++                    self.code = code
++                self.text = str(message.get('message') or '')
++                errors = message.get('errors')
++                self._errors: Optional[Dict[str, Any]] = errors if isinstance(errors, dict) else None
++                if self._errors:
++                    helpful = '\n'.join('In %s: %s' % t for t in _flatten_error_dict(self._errors).items())
++                    self.text += '\n' + helpful
++                elif errors:
++                    self.text += '\n' + str(errors)
+             else:
+-                self.text = base
+-        else:
+-            self.text = message or ''
+-            self.code = 0
++                self.text = str(message or '')
++        except RecursionError:
++            pass  # nested too deeply to show
+ 
+         fmt = '{0.status} {0.reason} (error code: {1})'
+         if len(self.text):
+diff --git a/discord/utils.py b/discord/utils.py
+index c4793b7..8d2ca0b 100644
+--- a/discord/utils.py
++++ b/discord/utils.py
+@@ -67,6 +67,7 @@ from inspect import isawaitable as _isawaitable, signature as _signature
+ from operator import attrgetter
+ from urllib.parse import urlencode
+ import json
++import math
+ import re
+ import os
+ import sys
+@@ -675,13 +676,30 @@ else:
+ 
+ def _parse_ratelimit_header(request: Any, *, use_clock: bool = False) -> float:
+     reset_after: Optional[str] = request.headers.get('X-Ratelimit-Reset-After')
+-    if use_clock or not reset_after:
+-        utc = datetime.timezone.utc
+-        now = datetime.datetime.now(utc)
+-        reset = datetime.datetime.fromtimestamp(float(request.headers['X-Ratelimit-Reset']), utc)
+-        return (reset - now).total_seconds()
+-    else:
+-        return float(reset_after)
++    try:
++        if use_clock or not reset_after:
++            utc = datetime.timezone.utc
++            now = datetime.datetime.now(utc)
++            reset = datetime.datetime.fromtimestamp(float(request.headers['X-Ratelimit-Reset']), utc)
++            delta = (reset - now).total_seconds()
++        else:
++            delta = float(reset_after)
++    except (KeyError, ValueError, OverflowError, OSError):
++        return 0.0
++    # The request itself may have worked, so a header without a usable time is no reason to fail or to wait
++    return delta if math.isfinite(delta) else 0.0
++
++
++def _parse_retry_after(data: Any) -> Optional[float]:
++    """The ``retry_after`` in the body of a 429, or ``None`` if there is no finite number."""
++    try:
++        retry_after = data['retry_after']
++        # JSON has no bool numbers, and an int can be too large for a float
++        if not isinstance(retry_after, bool) and math.isfinite(retry_after):
++            return float(retry_after)
++    except (KeyError, TypeError, OverflowError):
++        pass
++    return None
+ 
+ 
+ async def maybe_coroutine(f: MaybeAwaitableFunc[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
+diff --git a/discord/webhook/async_.py b/discord/webhook/async_.py
+index c30d286..c627352 100644
+--- a/discord/webhook/async_.py
++++ b/discord/webhook/async_.py
+@@ -27,9 +27,11 @@ from __future__ import annotations
+ import logging
+ import asyncio
+ import re
++import threading
++import time
+ 
+ from urllib.parse import quote as urlquote
+-from typing import Any, Dict, List, Literal, Optional, TYPE_CHECKING, Sequence, Tuple, Union, TypeVar, Type, overload
++from typing import Any, Dict, List, Literal, Optional, TYPE_CHECKING, Sequence, Tuple, Union, overload
+ from contextvars import ContextVar
+ import weakref
+ 
+@@ -59,7 +61,6 @@ _log = logging.getLogger(__name__)
+ 
+ if TYPE_CHECKING:
+     from typing_extensions import Self
+-    from types import TracebackType
+ 
+     from ..embeds import Embed
+     from ..client import Client
+@@ -94,38 +95,39 @@ if TYPE_CHECKING:
+         InteractionCallback as InteractionCallbackResponsePayload,
+     )
+ 
+-    BE = TypeVar('BE', bound=BaseException)
+     _State = Union[ConnectionState, '_WebhookState']
+ 
+ MISSING: Any = utils.MISSING
+ 
+ 
+-class AsyncDeferredLock:
+-    def __init__(self, lock: asyncio.Lock):
+-        self.lock = lock
+-        self.delta: Optional[float] = None
++class _ResetTimes:
++    """When each rate limited webhook may be used again, as a time.monotonic() value.
+ 
+-    async def __aenter__(self) -> Self:
+-        await self.lock.acquire()
+-        return self
++    This is shared by all threads, and outlives the request and the event loop that learned it.
++    """
+ 
+-    def delay_by(self, delta: float) -> None:
+-        self.delta = delta
++    def __init__(self) -> None:
++        self._lock = threading.RLock()  # a signal handler may send to a webhook in the middle of delay_by
++        self._times: Dict[Any, float] = {}
+ 
+-    async def __aexit__(
+-        self,
+-        exc_type: Optional[Type[BE]],
+-        exc: Optional[BE],
+-        traceback: Optional[TracebackType],
+-    ) -> None:
+-        if self.delta:
+-            await asyncio.sleep(self.delta)
+-        self.lock.release()
++    def delay_by(self, bucket: Any, delta: float, now: float) -> None:
++        with self._lock:
++            for key, until in list(self._times.items()):
++                if until <= now:
++                    self._times.pop(key, None)
++            self._times[bucket] = max(self._times.get(bucket, now), now + delta)
++
++    def remaining(self, bucket: Any, now: float) -> float:
++        return max(0.0, self._times.get(bucket, now) - now)
+ 
+ 
+ class AsyncWebhookAdapter:
+     def __init__(self):
+-        self._locks: weakref.WeakValueDictionary[Any, asyncio.Lock] = weakref.WeakValueDictionary()
++        # An asyncio.Lock belongs to one event loop
++        self._locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, weakref.WeakValueDictionary[Any, asyncio.Lock]] = (
++            weakref.WeakKeyDictionary()
++        )
++        self._resets = _ResetTimes()
+ 
+     async def request(
+         self,
+@@ -146,10 +148,11 @@ class AsyncWebhookAdapter:
+         to_send: Optional[Union[str, aiohttp.FormData]] = None
+         bucket = (route.webhook_id, route.webhook_token)
+ 
++        locks = self._locks.setdefault(asyncio.get_running_loop(), weakref.WeakValueDictionary())
+         try:
+-            lock = self._locks[bucket]
++            lock = locks[bucket]
+         except KeyError:
+-            self._locks[bucket] = lock = asyncio.Lock()
++            locks[bucket] = lock = asyncio.Lock()
+ 
+         if payload is not None:
+             headers['Content-Type'] = 'application/json'
+@@ -167,8 +170,11 @@ class AsyncWebhookAdapter:
+         url = route.url
+         webhook_id = route.webhook_id
+ 
+-        async with AsyncDeferredLock(lock) as lock:
++        async with lock:
+             for attempt in range(5):
++                while delay := self._resets.remaining(bucket, time.monotonic()):
++                    await asyncio.sleep(delay)
++
+                 for file in files:
+                     file.reset(seek=attempt)
+ 
+@@ -189,29 +195,30 @@ class AsyncWebhookAdapter:
+                             url,
+                             response.status,
+                         )
+-                        data = await json_or_text(response)
+ 
+                         remaining = response.headers.get('X-Ratelimit-Remaining')
+-                        if remaining == '0' and response.status != 429:
++                        if remaining == '0':
+                             delta = utils._parse_ratelimit_header(response)
+                             _log.debug(
+                                 'Webhook ID %s has exhausted its rate limit bucket (retry: %s).',
+                                 webhook_id,
+                                 delta,
+                             )
+-                            lock.delay_by(delta)
++                            self._resets.delay_by(bucket, delta, time.monotonic())
++
++                        data = await json_or_text(response)
+ 
+                         if 300 > response.status >= 200:
+                             return data
+ 
+                         if response.status == 429:
+-                            if not response.headers.get('Via'):
++                            retry_after = utils._parse_retry_after(data)
++                            if not response.headers.get('Via') or retry_after is None:
+                                 raise HTTPException(response, data)
+                             fmt = 'Webhook ID %s is rate limited. Retrying in %.2f seconds.'
+ 
+-                            retry_after: float = data['retry_after']  # type: ignore
++                            self._resets.delay_by(bucket, retry_after, time.monotonic())
+                             _log.warning(fmt, webhook_id, retry_after)
+-                            await asyncio.sleep(retry_after)
+                             continue
+ 
+                         if response.status >= 500:
+@@ -226,7 +233,10 @@ class AsyncWebhookAdapter:
+                             raise HTTPException(response, data)
+ 
+                 except OSError as e:
+-                    if attempt < 4 and e.errno in (54, 10054):
++                    # The number differs by platform. Only repeat what is safe to repeat: the server
++                    # may have handled the request before the connection was reset.
++                    reset = isinstance(e, ConnectionResetError) or isinstance(e.__cause__, ConnectionResetError)
++                    if attempt < 4 and (e.errno in (54, 10054) or (reset and method in ('GET', 'DELETE'))):
+                         await asyncio.sleep(1 + attempt * 2)
+                         continue
+                     raise
+diff --git a/discord/webhook/sync.py b/discord/webhook/sync.py
+index b76af83..bb50dec 100644
+--- a/discord/webhook/sync.py
++++ b/discord/webhook/sync.py
+@@ -37,7 +37,7 @@ import time
+ import re
+ 
+ from urllib.parse import quote as urlquote
+-from typing import Any, Dict, List, Literal, Optional, TYPE_CHECKING, Sequence, Tuple, Union, TypeVar, Type, overload
++from typing import Any, Dict, List, Literal, Optional, TYPE_CHECKING, Sequence, Tuple, Union, overload
+ import weakref
+ 
+ from .. import utils
+@@ -46,7 +46,7 @@ from ..message import Message, MessageFlags
+ from ..http import Route, handle_message_parameters
+ from ..channel import PartialMessageable, ForumTag
+ 
+-from .async_ import BaseWebhook, _WebhookState
++from .async_ import BaseWebhook, _ResetTimes, _WebhookState
+ 
+ __all__ = (
+     'SyncWebhook',
+@@ -56,9 +56,6 @@ __all__ = (
+ _log = logging.getLogger(__name__)
+ 
+ if TYPE_CHECKING:
+-    from typing_extensions import Self
+-    from types import TracebackType
+-
+     from ..file import File
+     from ..embeds import Embed
+     from ..poll import Poll
+@@ -75,8 +72,6 @@ if TYPE_CHECKING:
+     )
+     from ..types.snowflake import SnowflakeList
+ 
+-    BE = TypeVar('BE', bound=BaseException)
+-
+     try:
+         from requests import Session, Response
+     except ModuleNotFoundError:
+@@ -85,32 +80,13 @@ if TYPE_CHECKING:
+ MISSING: Any = utils.MISSING
+ 
+ 
+-class DeferredLock:
+-    def __init__(self, lock: threading.Lock) -> None:
+-        self.lock: threading.Lock = lock
+-        self.delta: Optional[float] = None
+-
+-    def __enter__(self) -> Self:
+-        self.lock.acquire()
+-        return self
+-
+-    def delay_by(self, delta: float) -> None:
+-        self.delta = delta
+-
+-    def __exit__(
+-        self,
+-        exc_type: Optional[Type[BE]],
+-        exc: Optional[BE],
+-        traceback: Optional[TracebackType],
+-    ) -> None:
+-        if self.delta:
+-            time.sleep(self.delta)
+-        self.lock.release()
+-
+-
+ class WebhookAdapter:
++    # Each thread has its own adapter and locks, but a limit holds for all of them
++    _resets = _ResetTimes()
++
+     def __init__(self):
+-        self._locks: weakref.WeakValueDictionary[Any, threading.Lock] = weakref.WeakValueDictionary()
++        self._logging = False
++        self._locks: weakref.WeakValueDictionary[Any, threading.RLock] = weakref.WeakValueDictionary()
+ 
+     def request(
+         self,
+@@ -132,7 +108,7 @@ class WebhookAdapter:
+         try:
+             lock = self._locks[bucket]
+         except KeyError:
+-            self._locks[bucket] = lock = threading.Lock()
++            self._locks[bucket] = lock = threading.RLock()
+ 
+         if payload is not None:
+             headers['Content-Type'] = 'application/json; charset=utf-8'
+@@ -151,8 +127,11 @@ class WebhookAdapter:
+         url = route.url
+         webhook_id = route.webhook_id
+ 
+-        with DeferredLock(lock) as lock:
++        with lock:
+             for attempt in range(5):
++                while delay := self._resets.remaining(bucket, time.monotonic()):
++                    time.sleep(min(delay, threading.TIMEOUT_MAX))
++
+                 for file in files:
+                     file.reset(seek=attempt)
+ 
+@@ -188,26 +167,32 @@ class WebhookAdapter:
+                             pass
+ 
+                         remaining = response.headers.get('X-Ratelimit-Remaining')
+-                        if remaining == '0' and response.status_code != 429:
++                        if remaining == '0':
+                             delta = utils._parse_ratelimit_header(response)
+                             _log.debug(
+                                 'Webhook ID %s has exhausted its rate limit bucket (retry: %s).',
+                                 webhook_id,
+                                 delta,
+                             )
+-                            lock.delay_by(delta)
++                            self._resets.delay_by(bucket, delta, time.monotonic())
+ 
+                         if 300 > response.status_code >= 200:
+                             return data
+ 
+                         if response.status_code == 429:
+-                            if not response.headers.get('Via'):
++                            retry_after = utils._parse_retry_after(data)
++                            if not response.headers.get('Via') or retry_after is None:
+                                 raise HTTPException(response, data)
+                             fmt = 'Webhook ID %s is rate limited. Retrying in %.2f seconds.'
+ 
+-                            retry_after: float = data['retry_after']  # type: ignore
+-                            _log.warning(fmt, webhook_id, retry_after)
+-                            time.sleep(retry_after)
++                            self._resets.delay_by(bucket, retry_after, time.monotonic())
++                            # A logging handler may send to this webhook from here, and be limited too.
++                            if not self._logging:
++                                self._logging = True
++                                try:
++                                    _log.warning(fmt, webhook_id, retry_after)
++                                finally:
++                                    self._logging = False
+                             continue
+ 
+                         if response.status_code >= 500:
+@@ -227,7 +212,7 @@ class WebhookAdapter:
+                         continue
+                     raise
+ 
+-            if response:
++            if response is not None:
+                 if response.status_code >= 500:
+                     raise DiscordServerError(response, data)
+                 raise HTTPException(response, data)

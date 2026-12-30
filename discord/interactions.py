@@ -33,7 +33,13 @@ import datetime
 
 from . import utils
 from .enums import try_enum, Locale, InteractionType, InteractionResponseType
-from .errors import InteractionResponded, HTTPException, ClientException, DiscordException
+from .errors import (
+    InteractionResponded,
+    HTTPException,
+    ClientException,
+    DiscordException,
+    _InteractionRespondedHTTPException,
+)
 from .flags import MessageFlags
 from .channel import ChannelType
 from ._types import ClientT
@@ -813,32 +819,27 @@ class InteractionResponse(Generic[ClientT]):
         self._response_type: Optional[InteractionResponseType] = None
         # A request ended without an answer from Discord, which may have accepted it.
         self._unclear: bool = False
-        # Discord refused a later request, so the unclear one was accepted.
+        # Discord refused a later request, so the unclear one was accepted. Only Context asks for this.
         self._acknowledged: bool = False
+        # The accepted response is a private defer, or may be one if that is what was unclear.
         self._private_defer: bool = False
 
     def is_done(self) -> bool:
         """:class:`bool`: Indicates whether an interaction response has been done before.
 
         An interaction can only be responded to once.
-
-        This is about responses sent through this object. If Discord delivers the same interaction twice,
-        the other delivery may have been responded to although this is ``False``.
         """
-        return self._acknowledged or self._response_type is not None
+        return self._response_type is not None
 
     @property
     def type(self) -> Optional[InteractionResponseType]:
-        """:class:`InteractionResponseType`: The type of response that was sent, ``None`` if response is not done.
-
-        This is also ``None`` if it is not known which response was accepted, because its reply got lost.
-        """
+        """:class:`InteractionResponseType`: The type of response that was sent, ``None`` if response is not done."""
         return self._response_type
 
     def _allows_public_followup(self) -> bool:
-        # Whether a public answer that lost against another response can be sent as a followup instead.
+        # Whether Context can send a public answer as a followup, because some response was accepted.
         # The first followup after a private defer is always private, and belongs to whoever deferred.
-        return self.is_done() and not self._private_defer
+        return (self._acknowledged or self._response_type is not None) and not self._private_defer
 
     async def _respond(
         self, type: InteractionResponseType, params: MultipartParameters, *, private_defer: bool = False
@@ -857,15 +858,24 @@ class InteractionResponse(Generic[ClientT]):
         except HTTPException as e:
             if e._unclear or e.status >= 500:
                 self._unclear = True
-            refused = e.code == 40060  # Interaction has already been acknowledged
-            if refused and self._unclear:
-                self._acknowledged = True
-            # Otherwise the response came from somewhere else, such as a second delivery of this interaction
-            if refused or self.is_done():
-                raise InteractionResponded(parent) from e
+                self._private_defer = self._private_defer or private_defer
+            if e.code == 40060:  # Interaction has already been acknowledged
+                # Without an unclear request, the response came from somewhere else, such as a second
+                # delivery of this interaction.
+                if self._unclear:
+                    self._acknowledged = True
+                # Callers answer InteractionResponded with a followup. Only after a message does that have the
+                # visibility that it asks for.
+                if not private_defer and self._response_type not in (
+                    None,
+                    InteractionResponseType.deferred_channel_message,
+                    InteractionResponseType.deferred_message_update,
+                ):
+                    raise _InteractionRespondedHTTPException(parent, e) from e
             raise
         except BaseException:
             self._unclear = True
+            self._private_defer = self._private_defer or private_defer
             raise
         self._response_type = type
         self._private_defer = private_defer
@@ -917,7 +927,7 @@ class InteractionResponse(Generic[ClientT]):
         Optional[:class:`InteractionCallbackResponse`]
             The interaction callback resource, or ``None``.
         """
-        if self.is_done():
+        if self._response_type:
             raise InteractionResponded(self._parent)
 
         defer_type: int = 0
@@ -961,7 +971,7 @@ class InteractionResponse(Generic[ClientT]):
         InteractionResponded
             This interaction has already been responded to before.
         """
-        if self.is_done():
+        if self._response_type:
             raise InteractionResponded(self._parent)
 
         parent = self._parent
@@ -1085,7 +1095,7 @@ class InteractionResponse(Generic[ClientT]):
         :class:`InteractionCallbackResponse`
             The interaction callback data.
         """
-        if self.is_done():
+        if self._response_type:
             raise InteractionResponded(self._parent)
 
         if ephemeral or suppress_embeds or silent:
@@ -1216,7 +1226,7 @@ class InteractionResponse(Generic[ClientT]):
         Optional[:class:`InteractionCallbackResponse`]
             The interaction callback data, or ``None`` if editing the message was not possible.
         """
-        if self.is_done():
+        if self._response_type:
             raise InteractionResponded(self._parent)
 
         parent = self._parent
@@ -1300,7 +1310,7 @@ class InteractionResponse(Generic[ClientT]):
         :class:`InteractionCallbackResponse`
             The interaction callback data.
         """
-        if self.is_done():
+        if self._response_type:
             raise InteractionResponded(self._parent)
 
         params = interaction_response_params(InteractionResponseType.modal.value, modal.to_dict())
@@ -1334,7 +1344,7 @@ class InteractionResponse(Generic[ClientT]):
         InteractionResponded
             This interaction has already been responded to before.
         """
-        if self.is_done():
+        if self._response_type:
             raise InteractionResponded(self._parent)
 
         translator = self._parent._state._translator
@@ -1375,7 +1385,7 @@ class InteractionResponse(Generic[ClientT]):
         :class:`InteractionCallbackResponse`
             The interaction callback data.
         """
-        if self.is_done():
+        if self._response_type:
             raise InteractionResponded(self._parent)
 
         params = interaction_response_params(InteractionResponseType.launch_activity.value)

@@ -83,21 +83,26 @@ def is_cog(obj: Any) -> TypeGuard[Cog]:
     return hasattr(obj, '__cog_commands__')
 
 
+async def _defer(response: discord.InteractionResponse[Any], *, ephemeral: bool) -> None:
+    # Whether some response was accepted, maybe an earlier one whose reply got lost, is all that matters
+    # for a public defer: followups work then.
+    if response.type is None and not ephemeral and response._allows_public_followup():
+        return
+    try:
+        await response.defer(ephemeral=ephemeral)
+    except discord.HTTPException:
+        if ephemeral or not response._allows_public_followup():
+            raise
+
+
 class DeferTyping(Generic[BotT]):
     def __init__(self, ctx: Context[BotT], *, ephemeral: bool):
         self.ctx: Context[BotT] = ctx
         self.ephemeral: bool = ephemeral
 
     async def do_defer(self) -> None:
-        if self.ctx.interaction is None:
-            return
-        response = self.ctx.interaction.response
-        if response.type is None:
-            try:
-                await response.defer(ephemeral=self.ephemeral)
-            except discord.InteractionResponded:
-                if self.ephemeral or not response._allows_public_followup():
-                    raise
+        if self.ctx.interaction and not self.ctx.interaction.response.is_done():
+            await _defer(self.ctx.interaction.response, ephemeral=self.ephemeral)
 
     def __await__(self) -> Generator[Any, None, None]:
         return self.do_defer().__await__()
@@ -852,16 +857,7 @@ class Context(discord.abc.Messageable, Generic[BotT]):
         """
 
         if self.interaction:
-            response = self.interaction.response
-            if response.is_done():
-                raise discord.InteractionResponded(self.interaction)
-            try:
-                await response.defer(ephemeral=ephemeral)
-            except discord.InteractionResponded:
-                # Learned during the call, maybe about this very request. Followups work, which is all that
-                # a public defer is for.
-                if ephemeral or not response._allows_public_followup():
-                    raise
+            await _defer(self.interaction.response, ephemeral=ephemeral)
 
     @overload
     async def send(
@@ -1152,12 +1148,13 @@ class Context(discord.abc.Messageable, Generic[BotT]):
         }
 
         response = None
-        if self.interaction.response.type is None:
+        may_follow_up = self.interaction.response._allows_public_followup
+        if not self.interaction.response.is_done() and (ephemeral or not may_follow_up()):
             try:
                 response = await self.interaction.response.send_message(**kwargs)
-            except discord.InteractionResponded:
+            except discord.HTTPException:
                 # A followup may be public even if it asks to be ephemeral
-                if ephemeral or not self.interaction.response._allows_public_followup():
+                if ephemeral or not may_follow_up():
                     raise
                 # The refused request may have read the files already
                 for f in files or ([file] if file is not None else []):
