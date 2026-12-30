@@ -18,7 +18,7 @@ from hypothesis import given, settings, strategies as st
 
 from fakes import clock, payloads
 from fakes.http import JSON, Bucket, FakeSession, FakeSyncSession, Fault, Limits, Rest, server
-from test_fakes_http import AUTH, CHANNEL, HOOK, NOW, UA, Echo, call, client
+from test_fakes_http import AUTH, CHANNEL, HOOK, NOW, UA, Echo, call, client, form
 
 profile = settings(max_examples=200 if os.getenv('FAKES_HTTP_LONG') else 12, deadline=None, derandomize=True, database=None)
 content = st.text(min_size=1)
@@ -73,6 +73,7 @@ def test_fractional_windows(limit, micros, fraction):
 )
 def test_history(steps, thread):
     with Rest() as rest:
+        rest.threads[str(thread)] = dict(parent_id='2', archived=True)
         rest.webhook()
         expected = {}
         target = '0'
@@ -143,13 +144,6 @@ def test_bad_wire(run_async, raw, mime, path):
         assert status == 404 and len(rest.violations) == 2
 
     run_async(run())
-
-
-def form(raw, text, index):
-    result = aiohttp.FormData(quote_fields=False)
-    result.add_field('payload_json', json.dumps({'content': text, 'attachments': [{'id': index}]}))
-    result.add_field(f'files[{index}]', raw, filename='x.dat', content_type='application/octet-stream')
-    return result
 
 
 @profile
@@ -235,6 +229,7 @@ def test_concurrent_sessions(run_async, count, limit, channel):
 def test_webhook_client(run_async, text, thread, raw, network):
     async def run():
         rules = Rest()
+        rules.threads[str(thread)] = dict(parent_id='2', archived=True)
         rules.webhook()
         async with server(rules):
             session: Any = aiohttp.ClientSession(headers=UA) if network else FakeSession(rules, headers=UA)
@@ -256,6 +251,7 @@ def test_webhook_client(run_async, text, thread, raw, network):
 def test_sync_client(text, thread, raw):
     pytest.importorskip('requests')
     rest = Rest()
+    rest.threads[str(thread)] = dict(parent_id='2', archived=True)
     rest.webhook()
     with FakeSyncSession(rest, headers=UA) as session:
         hook = discord.SyncWebhook.partial(1, 'hook', session=session)

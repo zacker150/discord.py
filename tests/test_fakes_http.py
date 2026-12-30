@@ -1,8 +1,12 @@
 """Regression examples, including the real clients against loopback and memory."""
 
 import asyncio
+import errno
+import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
 import time
-from decimal import ROUND_HALF_UP
+from decimal import ROUND_HALF_UP, ROUND_FLOOR, Decimal
 from typing import Any
 from unittest.mock import patch
 
@@ -12,6 +16,7 @@ import pytest
 from discord.http import HTTPClient, Route
 
 from fakes import clock, payloads
+from fakes.interactions import Interactions
 from fakes.http import AGENT, JSON, MIB, Bucket, FakeSession, FakeSyncSession, Fault, Limits, Rest, server
 
 NOW = 1700000000
@@ -26,7 +31,7 @@ def call(rest, path=HOOK, method='GET', body=None, headers=AUTH, at: Any = NOW, 
 
 
 def test_login():
-    with Rest(bots={'bot': '42', 'alt': '77'}) as rest:
+    with Rest(agent='strict', bots={'bot': '42', 'alt': '77'}) as rest:
         rest.expect(401, 401, 401, 401, 403)
         for path in ('/users/@me', '/applications/@me', '/gateway/bot'):
             assert call(rest, path, headers=UA)[0] == 401
@@ -62,7 +67,7 @@ def test_login():
 
 
 class Echo:
-    def handle(self, method, path, query, body, now):
+    def handle(self, method, path, query, body, now, files=None):
         return 200, {'X-Reply': 'yes'}, [method, path, dict(query), body, now()]
 
 
@@ -192,14 +197,14 @@ def test_validation():
             {'embeds': [{'title': 'x' * 257}]},
             {'embeds': [{'description': 'x' * 3001}] * 2},
             {'embeds': [{'fields': [{'name': 'a', 'value': 'v'}] * 26}]},
-            {'allowed_mentions': {'parse': ['roles'], 'roles': ['1']}},
-            {'allowed_mentions': {'users': ['1'] * 101}},
+            {'content': 'x', 'allowed_mentions': {'parse': ['roles'], 'roles': ['1']}},
+            {'content': 'x', 'allowed_mentions': {'users': ['1'] * 101}},
         ]
         for body in errors:
             rest.expect(400)
             status, _, data = call(rest, CHANNEL, 'POST', body)
             assert status == 400 and data['code'] == 50035 and data['message'] == 'Invalid Form Body'
-            error = next(iter(data['errors'].values()))['_errors'][0]
+            error = data['errors']['_errors'][0]
             assert all(isinstance(error[key], str) for key in ('code', 'message'))
         data = call(
             rest, CHANNEL, 'POST', {'content': 'x' * 2000, 'embeds': [{'title': ' x ', 'type': 'video', 'provider': {}}]}
@@ -214,7 +219,7 @@ def test_validation():
 def test_attachments():
     with Rest() as rest:
         rest.webhook()
-        body = {'attachments': [{'id': 42, 'description': 'sample'}]}
+        body = {'content': 'file', 'attachments': [{'id': 42, 'description': 'sample'}]}
         sent = call(rest, method='POST', body=body, files={'42': ('a.txt', b'abc')}, query={'wait': 'false'})[2]
         assert sent is not None
         attachment = sent['attachments'][0]
@@ -299,7 +304,7 @@ async def test_faults(network):
     rest.webhook()
     async with server(rest) as base:
         async with aiohttp.ClientSession(headers=UA) if network else FakeSession(rest, headers=UA) as session:
-            for kind in ('drop', 'reset', 502, 503):
+            for kind in ('drop', 'reset', ConnectionResetError(errno.ECONNRESET, 'example'), 502, 503):
                 for after in (False, True):
                     rest.plans.append(Fault(kind, after=after))
                     before = len(rest.messages)
@@ -310,13 +315,20 @@ async def test_faults(network):
 
                     if isinstance(kind, int):
                         assert await post() == kind
-                    else:
-                        with pytest.raises((aiohttp.ClientConnectionError, ConnectionError)):
+                    elif kind == 'drop':
+                        with pytest.raises(aiohttp.ServerDisconnectedError):
                             await post()
+                    else:
+                        with pytest.raises(OSError) as reset:
+                            await post()
+                        assert reset.value.errno == errno.ECONNRESET or getattr(reset.value, 'winerror', None) == 64
                     assert len(rest.messages) == before + after
             rest.plans.extend([Fault('type'), Fault('json'), Fault(body_delay=0.001)])
             async with session.request('GET', base + HOOK) as response:
                 assert response.headers['Content-Type'] == 'text/plain'
+                with pytest.raises(aiohttp.ContentTypeError):
+                    await response.json()
+                assert (await response.json(content_type=None))['id'] == '1'
             async with session.request('GET', base + HOOK) as response:
                 with pytest.raises(ValueError):
                     await response.json()
@@ -327,7 +339,7 @@ async def test_faults(network):
 @pytest.mark.asyncio
 @pytest.mark.xfail(strict=True, raises=discord.Forbidden, reason='HTTPClient omits the comma in DiscordBot (URL, version)')
 async def test_http_user_agent():
-    rest = Rest()
+    rest = Rest(agent='strict')
     rest.expect(403)
     await client(FakeSession(rest)).request(Route('GET', '/users/@me'))
 
@@ -335,7 +347,7 @@ async def test_http_user_agent():
 @pytest.mark.asyncio
 @pytest.mark.xfail(strict=True, raises=discord.Forbidden, reason='Webhook does not send a DiscordBot User-Agent')
 async def test_webhook_user_agent():
-    rest = Rest()
+    rest = Rest(agent='strict')
     rest.webhook()
     rest.expect(403)
     session: Any = FakeSession(rest)
@@ -345,7 +357,7 @@ async def test_webhook_user_agent():
 @pytest.mark.xfail(strict=True, raises=discord.Forbidden, reason='SyncWebhook does not send a DiscordBot User-Agent')
 def test_sync_user_agent():
     pytest.importorskip('requests')
-    rest = Rest()
+    rest = Rest(agent='strict')
     rest.webhook()
     rest.expect(403)
     with FakeSyncSession(rest) as session:
@@ -358,8 +370,14 @@ def test_sync_exhausted():
     rest = Rest()
     rest.plans.extend(Fault(503) for _ in range(5))
     with FakeSyncSession(rest) as session, patch('discord.webhook.sync.time.sleep'):
-        with pytest.raises(discord.DiscordServerError):
-            discord.SyncWebhook.partial(1, 'hook', session=session).send('x')
+        try:
+            with pytest.raises(discord.DiscordServerError):
+                discord.SyncWebhook.partial(1, 'hook', session=session).send('x')
+        except RuntimeError as exc:
+            assert str(exc) == 'Unreachable code in HTTP handling.'
+            raise
+        finally:
+            assert [req.status for req in rest.requests] == [503] * 5
 
 
 @pytest.mark.asyncio
@@ -459,6 +477,7 @@ def test_policies():
         assert call(rest, '/gateway', at=NOW + 0.75)[2]['code'] == 40062
         assert call(rest, method='POST', body={'content': 'lost'})[0] == 204
         assert not rest.messages
+        rest.threads['7'] = dict(parent_id='2', archived=True)
         msg = call(rest, HOOK, 'POST', {'content': 'sent'}, query={'wait': 'true', 'thread_id': '7'})[2]
         path = HOOK + '/messages/' + msg['id']
         assert call(rest, path)[2]['channel_id'] == '7'
@@ -473,7 +492,9 @@ def test_interaction_entrypoint():
         request = Echo.handle
 
     with Rest() as rest:
-        rest.mount(Handler(), ('PUT', '/applications/1/commands'), auth=True)
+        with pytest.raises(AttributeError):
+            rest.mount(Handler(), ('PUT', '/applications/1/commands'))
+        rest.mount(Echo(), ('PUT', '/applications/1/commands'), auth=True)
         assert call(rest, '/applications/1/commands', 'PUT', [])[2] == ['PUT', '/applications/1/commands', {}, [], NOW]
 
 
@@ -493,3 +514,277 @@ async def test_sync_loopback():
     async with server(rest):
         await asyncio.get_running_loop().run_in_executor(None, send)
     assert [r.status for r in rest.requests] == [200]
+
+
+def test_mutable_inputs():
+    with Rest() as rest:
+        data = {'content': 'x', 'embeds': [{'title': 'title'}], 'attachments': [{'id': 0}]}
+        files = {'0': ('x', b'abc')}
+        query = {'key': ['one']}
+        result = call(rest, CHANNEL, 'POST', data, query=query, files=files)[2]
+        data['embeds'].clear()
+        files.clear()
+        query['key'].clear()
+        request = rest.requests[0]
+        assert request.body['embeds'] == [{'title': 'title'}] and request.query['key'] == ['one']
+        assert request.files == {'0': ('x', b'abc')}
+        result['embeds'].clear()
+        assert rest.messages[result['id']]['embeds'] == [{'type': 'rich', 'title': 'title'}]
+
+
+def test_rebind():
+    limits = Limits(code=0)
+    route = ('GET', '/gateway')
+    with Rest(limits=limits) as rest:
+        limits.bind(Bucket('old', 3, 1), route)
+        for _ in range(2):
+            assert call(rest, '/gateway')[0] == 200
+        limits.bind(Bucket('old', 1, 1), route)
+        status, h, body = call(rest, '/gateway')
+        assert (status, h['X-RateLimit-Remaining'], body['code']) == (429, '0', 0)
+        limits.bind(Bucket('new', 1, 1, identity='old'), route)
+        status, h, _ = call(rest, '/gateway')
+        assert (status, h['X-RateLimit-Bucket']) == (429, 'new')
+        limits.bind(Bucket('new', 1, 1, identity='independent'), route)
+        assert call(rest, '/gateway')[0] == 200
+        limits.bind(Bucket('collision', 1, 1), ('*', '/webhooks/.*'), ('*', '/channels/.*'))
+        rest.mount(Echo(), ('*', '/webhooks/.*'), ('*', '/channels/.*'))
+        assert call(rest, '/webhooks/channels/1')[0] == 200
+        assert call(rest, '/channels/1')[0] == 200
+
+
+def test_boundaries():
+    for grace, expected in [(0, 429), (0.001, 200)]:
+        with Rest(limits=Limits(grace=grace)) as rest:
+            rest.limits.bind(Bucket('h', 1, 5), ('GET', '/gateway'))
+            assert call(rest, '/gateway')[0] == 200
+            assert call(rest, '/gateway', at=Decimal(NOW) + Decimal('4.999'))[0] == expected
+    with Rest(limits=Limits(rounding=ROUND_FLOOR)) as rest:
+        rest.limits.bind(Bucket('h', 1, 0.0004), ('GET', '/gateway'))
+        assert call(rest, '/gateway')[1]['X-RateLimit-Reset-After'] == '0.001'
+        assert call(rest, '/gateway')[2]['retry_after'] == 0.001
+    with Rest() as rest:
+        for agent in ('DiscordBot (https://example.invalid 1.0)', 'python-requests/2'):
+            assert call(rest, '/users/@me', headers={**AUTH, 'User-Agent': agent})[0] == 200
+
+
+def test_webhook_constraints():
+    with Rest() as rest:
+        rest.webhook()
+        rest.threads['9'] = dict(parent_id='42', archived=True)
+        rest.threads['8'] = dict(parent_id='2', archived=True)
+        for ident in ('9', '7'):
+            rest.expect(400)
+            assert call(rest, HOOK, 'POST', {'content': 'x'}, query={'thread_id': ident})[0] == 400
+        assert rest.threads['9'] == dict(parent_id='42', archived=True)
+        rest.expect(400)
+        assert call(rest, '/webhooks/1', 'PATCH', {'channel_id': 'wrong'})[2]['code'] == 50035
+        assert call(rest, '/webhooks/1', 'PATCH', {'channel_id': 3})[2]['channel_id'] == '3'
+        assert call(rest, '/webhooks/1', 'PATCH', {'channel_id': 2})[2]['channel_id'] == '2'
+        rest.expect(400)
+        status, _, error = call(rest, HOOK, 'POST', {}, query={'thread_id': '8'})
+        assert rest.threads['8']['archived'] and status == 400 and error['code'] == 50006
+        rest.save_quiet = False
+        for body in ({'content': 'x' * 2001}, {'content': 'x', 'flags': 32768}):
+            rest.expect(400)
+            assert call(rest, HOOK, 'POST', body, query={'wait': '0'})[2]['code'] == 50035
+        assert call(rest, HOOK, 'POST', {'content': 'x'}, query={'thread_id': '8'})[0] == 204
+        assert not rest.messages and not rest.store.events and rest.threads['8']['archived']
+        query = {'with_components': '1', 'wait': '1'}
+        button = {'type': 2, 'style': 1, 'label': 'go', 'custom_id': 'x'}
+        controls = {'components': [{'type': 1, 'components': [button]}]}
+        rest.expect(400)
+        assert call(rest, HOOK, 'POST', controls, query=query)[2]['code'] == 50035
+        rest.webhook(2, application_id='1')
+        assert call(rest, '/webhooks/2/hook', 'POST', controls, query={'wait': '1'})[0] == 200
+        sent = call(rest, HOOK, 'POST', {'content': 'x', 'embeds': [{'title': 'x'}]}, files={'0': ('a', b'abc')})[2]
+        path = HOOK + '/messages/' + sent['id']
+        v2 = {
+            'flags': 32768,
+            'content': None,
+            'embeds': None,
+            'attachments': None,
+            'components': [{'type': 10, 'content': 'abc'}],
+        }
+        for field in ('content', 'embeds', 'attachments'):
+            rest.expect(400)
+            partial = {k: v for k, v in v2.items() if k != field}
+            assert call(rest, path, 'PATCH', partial, query=query)[2]['code'] == 50035
+            assert call(rest, path)[2] == sent
+        changed = call(rest, path, 'PATCH', v2, query=query)[2]
+        assert changed['flags'] == 32768 and not any(changed[k] for k in ('content', 'embeds', 'attachments'))
+        assert call(rest, path, 'PATCH', {'flags': 0})[2]['flags'] == 32768
+
+
+def test_field_limits():
+    with Rest() as rest:
+        rest.webhook()
+        for embed in (
+            {'footer': {'text': 'x' * 2049}},
+            {'author': {'name': 'x' * 257}},
+            {'fields': [{'value': 'x' * 1025, 'name': 'y'}]},
+        ):
+            rest.expect(400)
+            assert call(rest, CHANNEL, 'POST', {'embeds': [embed]})[2]['code'] == 50035
+        assert call(rest, CHANNEL, 'POST', {'embeds': [{'video': {}, 'title': 'x'}]})[2]['embeds'] == [
+            {'type': 'rich', 'title': 'x'}
+        ]
+        for path in (HOOK, CHANNEL):
+            rest.expect(400)
+            assert (
+                call(rest, path, 'POST', {'content': 'x', 'allowed_mentions': {'replied_user': 'bad'}})[2]['code'] == 50035
+            )
+            for meta in (
+                {'filename': 7},
+                {'title': False},
+                {'description': 'a' * 1025},
+                {'waveform': 7},
+                {'duration_secs': False},
+            ):
+                rest.expect(400)
+                assert (
+                    call(rest, path, 'POST', {'attachments': [{'id': 0, **meta}]}, files={'0': ('x', b'x')})[2]['code']
+                    == 50035
+                )
+            assert (
+                call(rest, path, 'POST', {'attachments': [{'id': 0, 'description': 'a' * 1024}]}, files={'0': ('x', b'x')})[
+                    0
+                ]
+                == 200
+            )
+            poll = {'question': {'text': 'Choice?'}, 'answers': [{'poll_media': {'text': c}} for c in 'ab'], 'duration': 1}
+            assert call(rest, path, 'POST', {'poll': poll}, query={'wait': '1'})[2]['poll'] == poll
+        for nonce in (0, ''):
+            body = {'content': 'x', 'nonce': nonce, 'enforce_nonce': True}
+            assert call(rest, CHANNEL, 'POST', body)[2] == call(rest, CHANNEL, 'POST', body)[2]
+
+
+def form(raw, text, index):
+    result = aiohttp.FormData(quote_fields=False)
+    result.add_field('payload_json', json.dumps({'content': text, 'attachments': [{'id': index}]}))
+    result.add_field(f'files[{index}]', raw, filename='x.dat', content_type='application/octet-stream')
+    return result
+
+
+@pytest.mark.asyncio
+async def test_mount_files():
+    rest = Rest()
+    api = Interactions()
+    rest.mount(api, ('*', '/interactions/.*'), ('*', '/webhooks/.*'), interaction=True)
+    event = api.deliver(lambda: NOW)
+    callback = f'/interactions/{event["id"]}/{event["token"]}/callback'
+    hook = f'/webhooks/{event["application_id"]}/{event["token"]}'
+    assert call(rest, callback, 'POST', {'type': 4, 'data': {'content': 'start'}})[0] == 204
+    local = FakeSession(rest, now=lambda: NOW)
+    async with server(rest, now=lambda: NOW) as base, local as memory, aiohttp.ClientSession() as network:
+        for session in (memory, network):
+            async with session.request('POST', base + hook, data=form(b'abc', 'follow', 0)) as response:
+                item = (await response.json())['attachments'][0]
+                assert (item['filename'], item['size']) == ('x.dat', 3)
+        try:
+            import requests
+        except ImportError:
+            pass
+        else:
+            with FakeSyncSession(rest, now=lambda: NOW) as sync:
+                result = sync.post(
+                    base + hook,
+                    data={'payload_json': json.dumps({'attachments': [{'id': 0}]})},
+                    files={'files[0]': ('x.dat', b'abc')},
+                )
+                assert isinstance(result, requests.Response)
+                assert result.json()['attachments'][0]['size'] == 3
+        rest.expect(400)
+        assert call(rest, hook, 'POST', {'attachments': [{'id': 1}]}, files={'0': ('x', b'abc')})[2]['code'] == 50035
+        api.assert_clean(50035)
+
+
+@pytest.mark.asyncio
+async def test_session_contract():
+    class Handler:
+        def handle(self, method, path, query, body, now, files=None):
+            return 200, {}, dict(flags=4, embeds=[{}], keys=query.getall('k'))
+
+    with pytest.raises(AssertionError, match='Unused plans'):
+        with Rest() as rest:
+            rest.plans.append(Fault())
+    rest = Rest()
+    rest.mount(Handler(), ('GET', '/gateway'))
+    async with FakeSession(rest) as session:
+        async with session.request('GET', '/gateway?k=a&k=b', params=[('k', 'c'), ('k', 'd')]) as response:
+            assert await response.json() == dict(flags=4, embeds=[{}], keys=['a', 'b', 'c', 'd'])
+    with pytest.raises(RuntimeError, match='Session is closed'):
+        async with session.request('GET', '/gateway'):
+            pytest.fail('closed request ran')
+
+
+@clock.fake_clock
+async def test_async_timeouts():
+    rest = Rest()
+    async with FakeSession(rest) as session:
+        for plan, timeout in [
+            (Fault('hang'), 0.02),
+            (Fault(gate=asyncio.Event()), aiohttp.ClientTimeout(sock_read=0.02)),
+            (Fault(delay=0.01, body_delay=0.02), aiohttp.ClientTimeout(total=0.02)),
+        ]:
+            rest.plans.append(plan)
+            before = time.monotonic()
+            with pytest.raises(asyncio.TimeoutError):
+                async with session.request('GET', '/gateway', timeout=timeout) as response:
+                    await response.read()
+            assert time.monotonic() - before == pytest.approx(0.02)
+        rest.plans.append(Fault(ValueError('timed'), delay=1))
+        before = time.monotonic()
+        with pytest.raises(ValueError, match='timed'):
+            async with session.request('GET', '/gateway'):
+                pytest.fail()
+        assert time.monotonic() - before == pytest.approx(1)
+        gate = threading.Event()
+        gate.set()
+        rest.plans.append(Fault(gate=gate))
+        with pytest.raises(TypeError, match='asyncio.Event'):
+            async with session.request('GET', '/gateway'):
+                pytest.fail()
+
+
+@pytest.mark.asyncio
+async def test_sync_waits():
+    requests = pytest.importorskip('requests')
+    rest = Rest()
+    url = 'https://example.invalid/gateway'
+    delays = []
+    with FakeSyncSession(rest, sleep=delays.append) as session:
+        rest.plans.append(Fault(ValueError('timed'), delay=1))
+        with pytest.raises(ValueError, match='timed'):
+            session.get(url)
+        assert delays == [1]
+        for plan in (Fault('hang'), Fault(gate=threading.Event()), Fault(delay=1), Fault(body_delay=1)):
+            rest.plans.append(plan)
+            with pytest.raises(requests.ReadTimeout):
+                session.get(url, timeout=(None, 0.01))
+        rest.plans.append(Fault(gate=asyncio.Event()))
+        with pytest.raises(TypeError, match='threading.Event'):
+            session.get(url)
+    for kind in ('hang', None):
+        entered = threading.Event()
+
+        class Gate(threading.Event):
+            def wait(self, timeout=None):
+                entered.set()
+                return super().wait(timeout)
+
+        session = FakeSyncSession(rest)
+        gate = Gate()
+        if kind:
+            session.closed = gate
+        rest.plans.append(Fault(kind, gate=None if kind else gate))
+        with ThreadPoolExecutor(1) as pool:
+            future = pool.submit(session.get, url)
+            try:
+                assert entered.wait(5)
+                session.close()
+                assert session.closed.is_set()
+                with pytest.raises(requests.ConnectionError, match='closed'):
+                    future.result(timeout=5)
+            finally:
+                gate.set()
