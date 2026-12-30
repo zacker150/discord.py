@@ -686,11 +686,15 @@ class Command(Generic[GroupT, P, T]):
         self.binding: Optional[GroupT] = None
         self.on_error: Optional[Error[GroupT]] = None
         self.module: Optional[str] = callback.__module__
+        # The state of app_commands.checks.cooldown in the cog that this command belongs to.
+        # The binding is not enough, since it can be a group inside of the cog.
+        self._cooldowns: Optional[Dict[Any, Any]] = None
 
         # Unwrap __self__ for bound methods
         try:
             self.binding = callback.__self__
             self._callback = callback = callback.__func__
+            self._cooldowns = getattr(self.binding, '__discord_app_commands_cooldowns__', None)
         except AttributeError:
             pass
 
@@ -750,6 +754,7 @@ class Command(Generic[GroupT, P, T]):
         copy._params = self._params.copy()
         copy.parent = parent
         copy.binding = bindings.get(self.binding) if self.binding is not None else binding
+        copy._cooldowns = getattr(binding, '__discord_app_commands_cooldowns__', self._cooldowns)
 
         if copy._attr and set_on_binding:
             setattr(copy.binding, copy._attr, copy)
@@ -1248,6 +1253,10 @@ class ContextMenu:
         self.name: str = validate_context_menu_name(name)
         self._locale_name: Optional[locale_str] = locale
         self._callback: ContextMenuCallback = callback
+        # See Command._cooldowns
+        self._cooldowns: Optional[Dict[Any, Any]] = getattr(
+            getattr(callback, '__self__', None), '__discord_app_commands_cooldowns__', None
+        )
         (param, annotation, actual_type) = _get_context_menu_parameter(callback)
         if type is MISSING:
             type = actual_type

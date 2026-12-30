@@ -143,9 +143,10 @@ This is what each name in `Fixed` stands for.
   there. This also holds for an override of `prepare` that calls `acquire` itself. The `SharedLimiter` fix needs
   `update` to keep them as well: otherwise it would bring back the limiter below `@command`, which all instances share.
 - `SharedLimiter`: copying a command always copies its limiter and its cooldown, with their class. The copies share no
-  `Cooldown`. A subclass of `MaxConcurrency` or `CooldownMapping` is copied by calling its constructor with the arguments
-  of the base class. If that raises, the copy is a shallow one. Commands that were given one limiter object as an
-  argument, or with `command_attrs`, share one copy of it in each cog instance. For `app_commands.checks`, each cog
+  `Cooldown`. The copies are shallow, so attributes of subclasses are kept, and only the state is new. Commands that were
+  given one limiter object as an argument, or with `command_attrs`, share one copy of it in each cog instance, and in a
+  copy of the group that they belong to. A copy has no limit that `update` removed. A cooldown above `@command` beats the
+  one of `command_attrs`, like one below it and like `max_concurrency` do. For `app_commands.checks`, each cog
   instance has a dictionary with the state of each decorator. Commands get it when they are copied into the cog. So one
   decorator object on several commands is one cooldown, within a cog instance or outside of cogs, and a removed cog can be
   freed. Text and slash use of a hybrid command go through one command object, so they still share.
@@ -174,12 +175,17 @@ Four simpler fixes are wrong:
 `tests/test_ext_commands_end_to_end.py` logs a `Bot` in to a fake Discord on 127.0.0.1. Run them from the root of the
 repository with `python -m pytest tests`.
 
+The tests also cover what the models leave out: nested invocations, `Command.update` with a new limiter, and limiters that
+commands share on purpose.
+
 ### Behavior that differs from `6a4a72e4`
 
 - Waiting commands run in the order they came. A new one does not get a free slot before them.
 - A command can not free the slot of somebody else's running use by releasing with its own message. It can still free one
   that was acquired by hand.
 - `Command.update` does not reset or remove a limiter that is not among its arguments.
+- Cog instances do not share limits and cooldowns. Two bots in one process each have their own. If a cog is removed and a
+  new instance of the same class is added, its cooldowns start from zero.
 
 ### Known limits
 
@@ -192,6 +198,11 @@ repository with `python -m pytest tests`.
   fails between the two, the slot is lost. If `Command.update` replaces the limiter between the two, the slot of
   the old one is lost. Such an override also releases the latest slot of its message, so two invocations that run at
   once with one `Context` can mix up theirs if their keys differ.
+- Copies of a subclass of `MaxConcurrency` or `CooldownMapping` are shallow, so they share a dictionary or list that the
+  subclass keeps in an attribute of its own. If that counts uses, for example a semaphore, the copies limit each other.
+  Such a class has to override `copy`.
+- `app_commands` groups that are not in a cog share a cooldown between their instances: the decorator does not belong to
+  any cog.
 - An override of `prepare` that calls `super().prepare` with another `Context`, or in a task with an empty
   `contextvars.Context`, has to release the slot itself. The invocation only gives back what was acquired for its own
   `Context`, and finds it with a context variable.
