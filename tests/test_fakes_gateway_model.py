@@ -1,4 +1,4 @@
-"""Exercise every edge of Gateway.tla, including inputs a well-behaved client would avoid."""
+"""Drive every bounded stimulus. The observer derives expected data from the graph and the fixture."""
 
 from __future__ import annotations
 
@@ -7,19 +7,19 @@ import json
 from pathlib import Path
 
 from fakes.gateway import Gateway
-from fakes.payloads import user
 
 GRAPH = Path(__file__).resolve().parents[1] / 'specs/fakes-gateway/gateway.graph'
 BOUND = 4
 NAMES = ('', 'READY', 'USER_UPDATE', 'RESUMED')
 LOGIN = dict(token='test', intents=0, properties=dict(os='x', browser='x', device='x'))
+BOT = dict(id='1', username='user', discriminator='0', global_name=None, avatar=None, bot=True)
+URL = 'ws://127.0.0.1/resume'
 
 
-def inputs(gw):
-    # Enumerate stimuli from the concrete peer and bounds independently of the DOT edges.
+def inputs(gw, sid):
     c = gw.connections[-1] if gw.connections else None
-    s = gw.sessions.get(str(len(gw.sessions)))
-    size = len(s.events) if s and s.alive else 0
+    session = gw.sessions.get(sid)
+    size = len(session.events) if session and session.alive else 0
     if 0 < size < BOUND:
         yield 6
     if not c or not c.open:
@@ -32,99 +32,156 @@ def inputs(gw):
             yield 20 + k
 
 
-def step(gw, i, clock):
-    if i == 1:
-        gw.connect(gw.resume_url)
-    c = gw.connections[-1]
+class Observer:
+    def __init__(self):
+        self.now = 0
+        self.gw = Gateway(lambda: self.now)
+        self.sid = 'unknown'
+        self.logs: dict[str, list] = {}
+        self.live = set()
+        self.phase = 0
+        self.toggle = False
 
-    def send(op, data):
-        c.receive(json.dumps(dict(op=op, d=data)))
+    def drive(self, i):
+        if i == 1:
+            self.gw.connect(URL)
+        c = self.gw.connections[-1]
 
-    if i == 2:
-        send(1, len(c.session.events) if c.session else None)
-    elif i == 3:
-        c.signal(1)
-    elif i == 4:
-        clock[0] = c.deadline + 1
-        gw.tick()
-    elif i == 5:
-        clock[0] += 5
-        send(2, LOGIN)
-    elif i == 6:
-        gw.dispatch('USER_UPDATE', user(1))
-    elif i in (7, 8):
-        c.close(1000 if i == 7 else 4000, client=True)
-    elif i == 9:
-        c.close(4009)
-    elif i == 10:
-        c.signal(7)
-    elif i in (11, 12):
-        c.signal(9, i == 11)
-    elif i in (13, 14):
-        send(99 if i == 13 else 3, {})
-    elif i >= 20:
-        send(6, dict(token='test', session_id=str(len(gw.sessions)), seq=i - 20))
-    output, c.out = c.out, []
-    return output
+        def send(op, d):
+            c.receive(json.dumps(dict(op=op, d=d)))
 
+        if i == 2:
+            send(1, len(self.logs[self.sid]) if self.phase == 2 else None)
+        elif i == 3:
+            c.signal(1)
+        elif i == 4:
+            self.now += 46
+            self.gw.tick()
+        elif i == 5:
+            self.now += 5
+            send(2, LOGIN)
+        elif i == 6:
+            data = dict(BOT, username=f'event-{len(self.logs[self.sid])}')
+            self.gw.dispatch('USER_UPDATE', data)
+            for sid in self.live:
+                self.record(sid, 2, data)
+        elif i in (7, 8):
+            c.close(1000 if i == 7 else 4000, client=True)
+        elif i == 9:
+            c.close(4009)
+        elif i == 10:
+            c.signal(7)
+        elif i in (11, 12):
+            c.signal(9, i == 11)
+        elif i in (13, 14):
+            send(99 if i == 13 else 3, {})
+        elif i >= 20:
+            send(6, dict(token='test', session_id=self.sid, seq=i - 20))
+        output, c.out = c.out, []
+        return c, output
 
-def abstract(gw, i, output):
-    c = gw.connections[-1]
-    phase = 0 if not c.open else 2 if c.session else 1
-    s = gw.sessions.get(str(len(gw.sessions)))
-    log = s.events if s and s.alive else []
-    if phase == 2:
-        assert s and s.alive and s.connection is c and s is c.session
-    elif s:
-        assert s.connection is None
-    assert [m['s'] for m in log] == list(range(1, len(log) + 1))
-    codes = []
-    for m in output:
-        if type(m) is int:
-            codes.append(m)
-        elif m['op'] == 0:
-            assert m == log[m['s'] - 1]
-            if m['t'] == 'USER_UPDATE':
-                assert m['d'] == user(1)
-            elif m['t'] == 'RESUMED':
-                assert m['d'] == {}
-            codes.append(100 * NAMES.index(m['t']) + m['s'])
-        else:
-            assert m['s'] is None and m['t'] is None
-            if m['op'] == 9:
-                assert type(m['d']) is bool
-                codes.append(9 if m['d'] else -9)
+    def record(self, sid, kind, data):
+        log = self.logs[sid]
+        log.append(dict(op=0, t=NAMES[kind], s=len(log) + 1, d=data))
+
+    def step(self, state):
+        phase, history, owed, i, codes, toggle = state
+        c, output = self.drive(i)
+        if i == 5 and self.phase == 1:
+            expected = str(len(self.logs) + 1)
+            self.sid = output[0]['d']['session_id']
+            assert self.sid == expected
+            self.logs[expected] = []
+            self.live.add(expected)
+            self.record(
+                expected,
+                1,
+                dict(
+                    v=10,
+                    user=BOT,
+                    guilds=[],
+                    session_id=expected,
+                    resume_gateway_url=URL,
+                    application=dict(id='1', flags=0, flags_new='0'),
+                ),
+            )
+        if i >= 20 and phase == 2:
+            self.record(self.sid, 3, {})
+        if not history:
+            self.live.discard(self.sid)
+
+        expected_output = []
+        for code in codes:
+            if code >= 4000:
+                expected_output.append(code)
+            elif code >= 100:
+                kind, j = divmod(code, 100)
+                event = self.logs[self.sid][j - 1]
+                assert event['t'] == NAMES[kind]
+                expected_output.append(event)
             else:
-                assert m['d'] == ({'heartbeat_interval': 45000} if m['op'] == 10 else None)
-                codes.append(m['op'])
-    return [phase, [NAMES.index(m['t']) for m in log], c.owed, i, codes]
+                data = {10: dict(heartbeat_interval=45000), 9: True, -9: False}.get(code)
+                expected_output.append(dict(op=abs(code), d=data, t=None, s=None))
+        assert output == expected_output
+        reason = {4: 'heartbeat timeout', 13: 'opcode', 14: 'invalidated' if self.phase == 3 else 'unauthenticated'}.get(i)
+        if i == 5 or i >= 20:
+            reason = {2: 'duplicate login', 3: 'invalidated'}.get(self.phase)
+            if codes == [4007]:
+                reason = 'resume sequence'
+        self.gw.check(*([reason] if reason else []))
+        self.toggle = not self.toggle
+        assert toggle == self.toggle and c.owed == owed
+        self.phase = phase
+        assert phase == (0 if not c.open else 2 if c.session else 3 if c.invalidated else 1)
+        assert self.logs.keys() == self.gw.sessions.keys()
+        for sid, log in self.logs.items():
+            session = self.gw.sessions[sid]
+            assert session.id == sid and session.alive == (sid in self.live)
+            assert session.events == log
+            attached = phase == 2 and sid == self.sid
+            assert session.connection is (c if attached else None)
+            if attached:
+                assert c.session is session and session.alive
+        assert history == ([NAMES.index(e['t']) for e in self.logs[self.sid]] if self.sid in self.live else [])
 
 
 def test_all_transitions():
     rows = [json.loads(line) for line in GRAPH.read_text().splitlines()]
-    initial = 0
-    assert rows[initial][0] == [0, [], False, 0, []]
-    paths: dict[int, tuple] = {initial: ()}
-    queue = deque([initial])
-    actions = set()
+    assert rows[0][0] == [0, [], False, 0, [], False]
+    links = [{rows[t][0][3]: t for t in edges} for _, edges in rows]
+    assert all(len(link) == len(edges) for link, (_, edges) in zip(links, rows))
+    paths: dict[int, tuple] = {0: ()}
+    queue = deque([0])
     while queue:
         source = queue.popleft()
-        state, links = rows[source]
-        choices = {rows[target][0][3]: target for target in links}
-        assert len(choices) == len(links)
-        actions.update(choices)
-        for action, target in choices.items():
-            clock = [0.0]
-            gw = Gateway(lambda: clock[0])
-            for prior in paths[source]:
-                result = step(gw, prior, clock)
-            if paths[source]:
-                assert abstract(gw, state[3], result) == state
-            assert set(inputs(gw)) == choices.keys()
-            output = step(gw, action, clock)
-            assert abstract(gw, action, output) == rows[target][0], (source, action, target)
+        for target in links[source].values():
             if target not in paths:
-                paths[target] = paths[source] + (action,)
+                paths[target] = paths[source] + (target,)
                 queue.append(target)
     assert len(paths) == len(rows)
-    assert actions == set(range(1, 15)) | set(range(20, 22 + BOUND))
+    assert set().union(*links) == set(range(1, 15)) | set(range(20, 22 + BOUND))
+
+    # A second prefix visits the same state with an earlier login and
+    # repeated/interleaved heartbeats. The initial stimulus has no predecessor.
+    for source, path in paths.items():
+        for target in links[source].values():
+            for alternate in range(2 if path else 1):
+                observer = Observer()
+                if alternate:
+                    cursor = 0
+                    for i in (1, 5, 2, 2, 3, 2, 7, 1, 2, 8):
+                        cursor = links[cursor][i]
+                        observer.step(rows[cursor][0])
+                for prior in path:
+                    observer.step(rows[prior][0])
+                assert set(inputs(observer.gw, observer.sid)) == links[source].keys()
+                observer.step(rows[target][0])
+
+
+def test_repeated():
+    rows = [json.loads(line) for line in GRAPH.read_text().splitlines()]
+    observer = Observer()
+    current = 0
+    for i in (1, 5, 2, 2, 2, 3, 6, 8, 1, 21, 3, 2, 6):
+        current = next(t for t in rows[current][1] if rows[t][0][3] == i)
+        observer.step(rows[current][0])

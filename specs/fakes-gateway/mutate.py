@@ -2,6 +2,7 @@
 
 import asyncio
 import inspect
+import itertools
 from pathlib import Path
 import runpy
 import sys
@@ -20,7 +21,7 @@ CASES = [
     ('H2', 'heartbeat', 'self.owed = True', 'self.owed = False'),
     ('H3', 'heartbeat', 'now > c.deadline', 'now >= c.deadline'),
     ('H3', 'heartbeat', 'self.gateway.interval / 1000', 'self.gateway.interval / 10'),
-    ('H4', 'heartbeat', 'd != len(self.session.events)', 'False'),
+    ('H4', 'heartbeat', 'not self.heartbeat_ok(d)', 'False'),
     ('P1', 'wire_size', 'len(raw.encode())', 'len(raw)'),
     ('P1', 'wire_size', '> 4096', '>= 4096'),
     ('P2', 'schema', 'payloads.validate(kind, data)', 'pass'),
@@ -32,7 +33,7 @@ CASES = [
         'not isinstance(props, dict)\n            or not all',
         'not isinstance(props, dict)\n            and not all',
     ),
-    ('I1', 'login_errors', "not presence(d['presence'])", 'False'),
+    ('I1', 'login_errors', "not presence(d['presence'], self.policy.strict_since)", 'False'),
     ('I2', 'login_errors', 'intents & ~VALID', 'False'),
     ('I2', 'login_errors', 'intents & PRIVILEGED', '0 & PRIVILEGED'),
     ('I3', 'intents', 'if required and', 'if False and'),
@@ -54,7 +55,7 @@ CASES = [
     ('S2', 'replay', 'session.events[seq:]', 'session.events[seq:][::-1]'),
     ('S2', 'replay', "session.emit('RESUMED', self.policy.resumed)", 'pass'),
     ('S2', 'parameters', 'session.version, session.encoding', 'self.version, self.encoding'),
-    ('S2', 'parameters', 'self.url != URL(self.gateway.resume_url)', 'False'),
+    ('S2', 'parameters', 'self.url != URL(session.resume_url)', 'False'),
     ('S3', 'replay', 'if not data and self.session', 'if data and self.session'),
     ('S3', 'parameters', 'elif first == 7:', 'elif first == 77:'),
     ('R1', 'rates', 'len(self.times) >= 120', 'len(self.times) > 120'),
@@ -102,6 +103,66 @@ CASES = [
     ('Z1', 'payload_compression', 'and self.policy.payload_compression', 'and False'),
     ('Z2', 'same_wire', 'zlib.Z_SYNC_FLUSH', 'zlib.Z_FINISH'),
     ('Z3', 'same_wire', 'self.encoder.FLUSH_BLOCK', 'self.encoder.FLUSH_FRAME'),
+    ('S2', 'identity', 'session_id=session.id', "session_id='bogus'"),
+    ('I1', 'identity', 'v=self.version,', 'v=7,'),
+    ('I1', 'identity', "application=dict(id=gw.user['id']", "application=dict(id='975'"),
+    (
+        'S2',
+        'identity',
+        'if not session or not session.alive',
+        'if not session or len(self.gateway.sessions)>1 or not session.alive',
+    ),
+    ('H4', 'bad_heartbeat', 'type(d) is not int or d < 0', 'False'),
+    ('I1', 'login_errors', "type(d.get('capabilities', 0)) is not int", 'False'),
+    ('I1', 'legacy', "props.get(k, props.get('$' + k))", 'props.get(k)'),
+    ('I1', 'login_errors', "type(d.get('compress', False)) is not bool", "type(d.get('compress', False)) not in (bool,str)"),
+    ('R4', 'windows', 'self.status_times, now, 20', 'self.status_times, now, 200'),
+    ('R1', 'windows', 'prune(self.times, now, 60', 'self.session or prune(self.times, now, 60'),
+    (
+        'R4',
+        'activities',
+        'if not presence(d, self.policy.strict_since):',
+        "if 'activities' in d and not presence(d, self.policy.strict_since):",
+    ),
+    ('R4', 'activities', "a['type'] in range(6)", 'True'),
+    ('P2', 'parameters', "conn.compression not in (None, 'zlib-stream', 'zstd-stream')", "conn.compression == 'zlib'"),
+    (
+        'S2',
+        'identity',
+        'session.expires = None',
+        "session.expires = None\n        session.events[0]['d']['session_id']='wrong'",
+    ),
+    ('M2', 'members', 'len(self.events) + 1', "1 if name=='GUILD_MEMBERS_CHUNK' else len(self.events)+1"),
+    ('I3', 'subscriptions', 'VOICE_CHANNEL_EFFECT_SEND VOICE_STATE_UPDATE', 'VOICE_CHANNEL_EFFECT_SEND'),
+    ('I3', 'subscriptions', "25: 'MESSAGE_POLL_VOTE_ADD MESSAGE_POLL_VOTE_REMOVE'", "25: ''"),
+    ('I3', 'subscriptions', "5: 'WEBHOOKS_UPDATE'", "5: ''"),
+    ('M1', 'selectors', 'if not q and not limit:', 'if not q:'),
+    ('M1', 'selectors', 'ids = [ids]', "return self.invalid('scalar')"),
+    ('M1', 'selectors', 'if not all(snow(i) for i in ids):', 'if not all(type(i) is int and snow(i) for i in ids):'),
+    ('C3', 'expiry', 'if self.policy.lifetime is not None:', 'if not client and self.policy.lifetime is not None:'),
+    ('R3', 'identity', 'gw.starts.append(now)', "if 'shard' not in d: gw.starts.append(now)"),
+    (
+        'S1',
+        'repeated',
+        'def route(self, name, data: dict):',
+        "def route(self, name, data: dict):\n        if name=='USER_UPDATE' and self.connection and self.connection.data(1)==[1,1,1] and self.connection.owed: return",
+    ),
+    ('S2', 'second_resume', 'if session.connection and not self.policy.concurrent_resume:', 'if False:'),
+    (
+        'S2',
+        'second_resume',
+        'session.expire()\n                return self.signal(9, False)',
+        'return self.signal(9, False)',
+    ),
+    ('S3', 'invalidated', 'not data and not self.policy.retry_invalid', 'False'),
+    ('I4', 'nested_messages', "if data.get('referenced_message'):", 'if False:'),
+    ('I4', 'nested_messages', "if 'message_snapshots' in data:", 'if False:'),
+    ('I3', 'thread_intent', "GUILD['THREAD_MEMBERS_UPDATE'] = 1 | 2", "GUILD['THREAD_MEMBERS_UPDATE'] = 2"),
+    ('M1', 'invalid_members', "type(d.get('limit', 0)) is not int", 'False'),
+    ('G2', 'outage', 'if self.policy.outage_code is not None:', 'if False:'),
+    ('H4', 'delivered_cursor', 'conn.buffered = True', 'conn.buffered = False'),
+    ('H4', 'delivered_cursor', 'd in s.delivered', 'True'),
+    ('S2', 'identity', 'self.out.append(deepcopy(event))', 'self.out.append(event)'),
 ]
 
 
@@ -109,17 +170,21 @@ def check(source, name):
     module = types.ModuleType('fakes.gateway')
     sys.modules[module.__name__] = module
     exec(compile(source, str(SOURCE), 'exec'), module.__dict__)
-    wire = name in ('same_wire', 'payload_compression')
-    test = runpy.run_path(str(TESTS / ('test_fakes_gateway_wire.py' if wire else 'test_fakes_gateway.py')))['test_' + name]
+    wire = name in ('same_wire', 'payload_compression', 'delivered_cursor')
+    suffix = '_wire' if wire else '_model' if name == 'repeated' else ''
+    test = runpy.run_path(str(TESTS / f'test_fakes_gateway{suffix}.py'))['test_' + name]
     if name == 'same_wire':
         for method in ['zlib-stream', 'zstd-stream']:
             test.hypothesis.inner_test(method, ['a', 'b'], 1)
     elif inspect.iscoroutinefunction(test):
         asyncio.run(test())
     elif hasattr(test, 'pytestmark'):
-        labels, values = test.pytestmark[0].args
-        for row in values:
-            test(*(row if ',' in labels else (row,)))
+        grids = []
+        for mark in test.pytestmark:
+            labels, values = mark.args
+            grids.append([dict(zip(labels.split(','), row if ',' in labels else (row,))) for row in values])
+        for args in itertools.product(*grids):
+            test(**{key: value for group in args for key, value in group.items()})
     else:
         test()
 
