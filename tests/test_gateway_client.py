@@ -8,9 +8,20 @@ import types
 import pytest
 import pytest_asyncio
 
+import discord
 from discord.gateway import KeepAliveHandler
 
-from fake_gateway_server import DEFAULT, HEARTBEAT, RECONNECT, RESUME_HOST, FakeGateway, ended, settle, until
+from fake_gateway_server import (
+    DEFAULT,
+    HEARTBEAT,
+    RECONNECT,
+    RESUME_HOST,
+    FakeGateway,
+    ended,
+    refuse_login,
+    settle,
+    until,
+)
 
 
 @pytest_asyncio.fixture
@@ -128,6 +139,20 @@ def test_heartbeat_thread_ends_with_the_loop(monkeypatch, heartbeat_timeout):
         give_up.set()
         thread.stop()
         thread.join(10)
+
+
+# PrivilegedLeavesOpen: PrivilegedIntentsRequired is raised with the client and its HTTP session still open
+
+
+@pytest.mark.asyncio
+async def test_privileged_intents_required_closes_the_client(gateway):
+    gateway.hosts[DEFAULT] = refuse_login(4014)
+    client = gateway.client()
+
+    with pytest.raises(discord.PrivilegedIntentsRequired):
+        await ended(gateway.start(client), 'start() to raise')
+    assert client.is_closed()
+    assert [session.closed for session in gateway.http_sessions] == [True]
 
 
 # What works and has to stay that way
