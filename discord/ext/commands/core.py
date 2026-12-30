@@ -670,17 +670,17 @@ class Command(_BaseCommand, Generic[CogT, P, T]):
         ctx.command_failed = True
         cog = self.cog
         try:
-            coro = self.on_error
-        except AttributeError:
-            pass
-        else:
-            injected = wrap_callback(coro)  # type: ignore
-            if cog is not None:
-                await injected(cog, ctx, error)
+            try:
+                coro = self.on_error
+            except AttributeError:
+                pass
             else:
-                await injected(ctx, error)  # type: ignore
+                injected = wrap_callback(coro)  # type: ignore
+                if cog is not None:
+                    await injected(cog, ctx, error)
+                else:
+                    await injected(ctx, error)  # type: ignore
 
-        try:
             if cog is not None:
                 local = Cog._get_overridden_method(cog.cog_command_error)
                 if local is not None:
