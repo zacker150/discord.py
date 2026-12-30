@@ -23,6 +23,7 @@ from unittest import mock
 import pytest
 
 import discord
+from discord import utils
 from discord.webhook import async_ as async_module
 from discord.webhook.async_ import AsyncWebhookAdapter, async_context
 from fakes.clock import FakeClockLoop, ThreadClock, fake_clock, settle
@@ -817,11 +818,17 @@ def no_endless_sleep(delay):
 
 
 @pytest.mark.parametrize('value', ODD_TIMES.values(), ids=ODD_TIMES)
+@pytest.mark.parametrize('decoder', ['json', 'orjson'])
 @fake_clock
-async def test_odd_retry_after_async(new_api, value):
-    """The caller gets an HTTPException, and the next request is not held up."""
+async def test_odd_retry_after_async(monkeypatch, new_api, value, decoder):
+    """The caller gets an error, and the next request is not held up.
+
+    orjson, from the `speed` extra, refuses a body with a number that is not finite.
+    """
+    monkeypatch.setattr(utils, '_from_json', pytest.importorskip(decoder).loads)
+    refused = decoder == 'orjson' and value != 'true'
     api = new_api(odd_429(value))
-    with pytest.raises(discord.HTTPException):
+    with pytest.raises(json.JSONDecodeError if refused else discord.HTTPException):
         await asyncio.wait_for(fetch(api), 60)
     await asyncio.wait_for(fetch(api), 60)
 

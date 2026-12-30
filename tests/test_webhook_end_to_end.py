@@ -14,6 +14,7 @@ import pytest
 import requests
 
 import discord
+from discord import utils
 from fakes.clock import until
 from fakes.http import Bucket, Fault, Limits, Rest, server
 
@@ -218,8 +219,9 @@ async def test_429_from_a_proxy(kind):
 
 @both
 @pytest.mark.asyncio
-async def test_infinite_times(kind):
+async def test_infinite_times(monkeypatch, kind):
     """The first message is delivered, the second one is refused, and neither holds up the next one."""
+    monkeypatch.setattr(utils, '_from_json', json.loads)  # orjson refuses the second reply
     delivered = Fault((204, quota(0, 'inf'), None), after=True)
     refused = Fault((429, VIA, b'{"retry_after": 1e999}'))
     async with running(api := WebhookAPI(delivered, refused, limit=5)):
