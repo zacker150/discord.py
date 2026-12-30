@@ -52,6 +52,8 @@ Views and modals:
   sent again. The timeout was ignored before. The default is still no timeout.
 - Behavior change: :meth:`~ui.Modal.is_finished` of such a modal returns ``True`` after a
   submission, until the modal is sent again. It can still be sent any number of times.
+- Keep the buttons and modals of other views when a view ends. A newer view with the
+  same ``custom_id`` stopped working.
 
 The fork requires Python 3.10 or newer and validates CI on Python 3.14.
 Install the ``voice`` extra for DAVE support. Free-threaded Python is not yet

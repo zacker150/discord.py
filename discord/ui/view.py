@@ -904,8 +904,8 @@ class LayoutView(BaseView):
 
 class ViewStore:
     def __init__(self, state: ConnectionState):
-        # entity_id: {(component_type, custom_id): Item}
-        self._views: Dict[Optional[int], Dict[Tuple[int, str], Item[BaseView]]] = {}
+        # message_id: {(component_type, custom_id): (the view that stored it, Item)}
+        self._views: Dict[Optional[int], Dict[Tuple[int, str], Tuple[BaseView, Item[BaseView]]]] = {}
         # message_id: View
         self._synced_message_views: Dict[int, BaseView] = {}
         # custom_id: Modal
@@ -921,7 +921,7 @@ class ViewStore:
         views = {
             item.view.id: item.view
             for items in self._views.values()
-            for item in items.values()
+            for _, item in items.values()
             if item.view and item.view.is_persistent()
         }
         # fmt: on
@@ -941,6 +941,19 @@ class ViewStore:
             pattern = item.__discord_ui_compiled_template__
             self._dynamic_items.pop(pattern, None)
 
+    def _remove_items(self, view: BaseView, message_id: Optional[int], keys: Set[Tuple[int, str]]) -> None:
+        dispatch_info = self._views.get(message_id)
+        if dispatch_info is None:
+            return
+
+        for key in keys:
+            # Another view on the same message may have replaced the item
+            if key in dispatch_info and dispatch_info[key][0] is view:
+                del dispatch_info[key]
+
+        if not dispatch_info:
+            del self._views[message_id]
+
     def add_view(self, view: BaseView, message_id: Optional[int] = None) -> None:
         view._start_listening_from_store(self)
         if view.__discord_ui_modal__:
@@ -949,45 +962,45 @@ class ViewStore:
 
         dispatch_info = self._views.get(message_id, {})
         is_fully_dynamic = True
-        snapshot = view._get_snapshot_diff()
+        removed = view._get_snapshot_diff()
         for item in view.walk_children():
             if isinstance(item, DynamicItem):
                 pattern = item.__discord_ui_compiled_template__
                 self._dynamic_items[pattern] = item.__class__
             elif item.is_dispatchable():
-                dispatch_info[(item.type.value, item.custom_id)] = item  # type: ignore
+                dispatch_info[(item.type.value, item.custom_id)] = (view, item)  # type: ignore
                 is_fully_dynamic = False
-
-        if snapshot is not None:
-            for key in snapshot.items:
-                dispatch_info.pop(key, None)
-            for key in snapshot.dynamic_items:
-                self._dynamic_items.pop(key, None)
 
         view._cache_key = message_id
         if dispatch_info:
             self._views[message_id] = dispatch_info
+
+        if removed is not None:
+            self._remove_items(view, message_id, removed.items)
+            for pattern in removed.dynamic_items:
+                self._dynamic_items.pop(pattern, None)
 
         if message_id is not None and not is_fully_dynamic:
             self._synced_message_views[message_id] = view
 
     def remove_view(self, view: BaseView) -> None:
         if view.__discord_ui_modal__:
-            self._modals.pop(view.custom_id, None)  # type: ignore
+            custom_id: str = view.custom_id  # type: ignore
+            if self._modals.get(custom_id) is view:
+                del self._modals[custom_id]
             return
 
-        dispatch_info = self._views.get(view._cache_key)
+        message_id = view._cache_key
         snapshot = view._snapshot
-        if dispatch_info and snapshot:
-            for key in snapshot.items:
-                dispatch_info.pop(key, None)
-            for key in snapshot.dynamic_items:
-                self._dynamic_items.pop(key, None)
+        if snapshot is not None:
+            if message_id in self._views:
+                for pattern in snapshot.dynamic_items:
+                    self._dynamic_items.pop(pattern, None)
 
-        if dispatch_info is not None and len(dispatch_info) == 0:
-            self._views.pop(view._cache_key, None)
+            self._remove_items(view, message_id, snapshot.items)
 
-        self._synced_message_views.pop(view._cache_key, None)  # type: ignore
+        if message_id is not None and self._synced_message_views.get(message_id) is view:
+            del self._synced_message_views[message_id]
 
     async def schedule_dynamic_item_call(
         self,
@@ -1067,19 +1080,20 @@ class ViewStore:
         key = (component_type, custom_id)
 
         # The entity_id can either be message_id, interaction_id, or None in that priority order.
-        item: Optional[Item[BaseView]] = None
+        entry: Optional[Tuple[BaseView, Item[BaseView]]] = None
         if message_id is not None:
-            item = self._views.get(message_id, {}).get(key)
+            entry = self._views.get(message_id, {}).get(key)
 
-        if item is None:
+        if entry is None:
             # Fallback to None message_id searches in case a persistent view
             # was added without an associated message_id
-            item = self._views.get(None, {}).get(key)
+            entry = self._views.get(None, {}).get(key)
 
         # If 3 lookups failed at this point then just discard it
-        if item is None:
+        if entry is None:
             return
 
+        _, item = entry
         if item.view is None:
             _log.warning('View interaction referencing unknown view for item %s. Discarding', item)
             return

@@ -156,6 +156,59 @@ async def test_made_outside_loop_a_submission_after_the_timeout_is_dropped_until
     assert form.submitted_by == [1]
 
 
+# EndTakesOthers
+
+
+@pytest.mark.parametrize('end', ['stop', 'timeout'])
+@on_fake_clock
+async def test_end_takes_others_clicks_reach_the_newer_view(d, end):
+    old, new = Clicks('ok', timeout=10), Clicks('ok')
+    message = await d.channel.send(view=old)
+    await message.edit(view=new)
+    if end == 'stop':
+        old.stop()
+    await asyncio.sleep(11)
+    assert old.timed_out is (end == 'timeout')
+    d.click(message.id, 'ok')
+    await settle()
+    assert new.clicks == ['ok']
+
+
+@on_fake_clock
+async def test_end_takes_others_the_newer_view_follows_its_message(d):
+    old, new = Clicks('a'), Clicks('b')
+    message = await d.channel.send(view=old)
+    await message.edit(view=new)
+    old.stop()
+    d.disable(message.id)
+    assert new.buttons['b'].disabled
+
+
+@on_fake_clock
+async def test_end_takes_others_a_newer_persistent_view_stays(d):
+    old, new = Clicks('ok'), Clicks('ok')
+    message = d.message_from_before_a_restart('ok')
+    d.client.add_view(old)
+    d.client.add_view(new)
+    old.stop()
+    d.click(message, 'ok')
+    await settle()
+    assert new.clicks == ['ok']
+
+
+@on_fake_clock
+async def test_end_takes_others_a_form_that_was_opened_twice(d):
+    """A user opens a form, closes it, and opens it again. The first one times out."""
+    old, new = Form(timeout=10), Form()
+    await d.command().response.send_modal(old)
+    await d.command().response.send_modal(new)
+    await asyncio.sleep(11)
+    assert old.timeouts == 1
+    d.submit('form')
+    await settle()
+    assert new.submitted_by == [1]
+
+
 # Known limits, and behavior that looks like a bug
 
 
