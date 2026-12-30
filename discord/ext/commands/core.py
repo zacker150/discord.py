@@ -1615,6 +1615,12 @@ class Group(GroupMixin[CogT], Command[CogT, P, T]):
         self.invoke_without_command: bool = attrs.pop('invoke_without_command', False)
         super().__init__(*args, **attrs)
 
+    def update(self, **kwargs: Unpack[_GroupKwargs]) -> None:
+        all_commands = self.all_commands
+        super().update(**kwargs)
+        for name, command in all_commands.items():
+            self.all_commands[name] = command
+
     def copy(self) -> Self:
         """Creates a copy of this :class:`Group`.
 

@@ -130,3 +130,60 @@ async def test_update_keeps_hooks(kind):
     test.update(help='new')
     await test.invoke(make_context())
     assert calls == ['before', 'callback', 'after']
+
+
+@pytest.mark.parametrize('kind', [commands.group, commands.hybrid_group])
+@pytest.mark.asyncio
+async def test_update_keeps_subcommands(kind):
+    calls = []
+
+    @kind(invoke_without_command=True)
+    async def group(ctx):
+        calls.append('group')
+
+    @group.command(aliases=['other'])
+    async def child(ctx):
+        calls.append('child')
+
+    group.update(help='new')
+    assert group.help == 'new'
+    assert group.all_commands == {'child': child, 'other': child}
+    for text in ('child', 'other', ''):
+        await group.invoke(make_context(text))
+    assert calls == ['child', 'child', 'group']
+
+
+def test_update_can_make_a_group_case_insensitive():
+    @commands.group()
+    async def group(ctx):
+        ...
+
+    @group.command(name='Child')
+    async def child(ctx):
+        ...
+
+    group.update(case_insensitive=True)
+    assert group.get_command('CHILD') is child
+
+
+@pytest.mark.asyncio
+async def test_update_in_a_cog():
+    class Cog(commands.Cog):
+        @commands.check(refuse)
+        @commands.group()
+        async def group(self, ctx):
+            ...
+
+        @group.command()
+        async def child(self, ctx):
+            ...
+
+    first, second = Cog(), Cog()
+    bot = commands.Bot('!', intents=discord.Intents.none(), help_command=None)
+    await bot.add_cog(first)
+    first.group.update(help='new')
+    assert first.group.cog is first
+    assert first.group.all_commands == {'child': first.child}
+    assert second.group.help != 'new'
+    with pytest.raises(commands.CheckFailure):
+        await first.group.invoke(make_context())
