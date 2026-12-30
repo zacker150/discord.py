@@ -17,7 +17,7 @@ def compact(dot):
             edges[edge[1]].add(edge[2])
         elif 'result = <<' in line:
             fields = dict(re.findall(r'(\w+) = (\d+)', line))
-            state = tuple(int(fields[key]) for key in ('age', 'ack', 'original', 'flags', 'sent'))
+            state = tuple(int(fields[key]) for key in ('age', 'ack', 'original', 'flags', 'sent', 'phase'))
             output = tuple(map(int, line.split('<<')[1].split('>>')[0].split(',')))
             nodes[line.split()[0]] = state, output
 
@@ -46,17 +46,26 @@ def compact(dot):
 def mutants(runner, tmp):
     config = Path('Interactions.cfg').read_text().splitlines()
     pairs = []
-    for prop in ('Once', 'Prompt', 'Valid', 'Body', 'Delete', 'PrivateReply', 'Limit', 'Expires'):
-        cfg = tmp / (prop + '.cfg')
+    for fault in ('Retry', 'Once', 'Prompt', 'Valid', 'Body', 'Delete', 'PrivateReply', 'Limit', 'Expires'):
+        prop = 'Once' if fault == 'Retry' else fault
+        cfg = tmp / (fault + '.cfg')
         key = 'INVARIANT' if prop == 'Limit' else 'PROPERTY'
-        cfg.write_text(f'{config[0]}\nCONSTANT Fault = "{prop.replace("Reply", "")}"\n{key} {prop}\n')
+        cfg.write_text(f'{config[0]}\nCONSTANT Fault = "{fault.replace("Reply", "")}"\n{key} {prop}\n')
         pairs.append(f'{cfg}:Interactions.tla')
     subprocess.run([*runner, '--all', str(tmp), *pairs, '--', '-noGenerateSpecTE'])
     for pair in pairs:
         log = Path(pair.split(':Interactions')[0]).with_suffix('.log')
         reasons = [line for line in log.read_text().splitlines() if 'violated' in line]
         assert reasons, log.read_text()
-        print(log.stem, reasons[0])
+        print(
+            log.stem,
+            reasons[0],
+            *[
+                line
+                for line in log.read_text().splitlines()
+                if 'distinct states found' in line or line.startswith('Finished in')
+            ],
+        )
 
 
 if __name__ == '__main__':
