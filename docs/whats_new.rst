@@ -158,6 +158,8 @@ Shards:
 
 - Try again if Discord drops the new connection of a shard before it has said hello.
   :meth:`Client.start` raised an internal error, and the client stopped.
+- Let each shard pause on its own between attempts to connect. The pause of one shard
+  held up all others, and :meth:`Client.start` after the client was closed.
 
 .. _vp2p7p1:
 
