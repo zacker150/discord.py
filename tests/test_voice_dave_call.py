@@ -401,7 +401,7 @@ async def test_encrypted_call_stops_accepting_plaintext(no_grace_period, execute
         assert not discord.state.dave_session.can_passthrough(ALICE)
 
 
-# --- Frames about a group that the bot isn't in ----------------------------
+# --- A commit for a group that the bot isn't in ----------------------------
 
 
 async def test_commit_that_does_not_concern_the_bot():
@@ -415,6 +415,9 @@ async def test_commit_that_does_not_concern_the_bot():
         assert voice.transitions(TRANSITION_READY) == []
         assert voice.transitions(INVALID) == [7]
         assert len(voice.key_packages()) == 2
+
+
+# --- The executed callback -------------------------------------------------
 
 
 async def test_executed_callback_is_only_for_transitions_that_were_executed():
