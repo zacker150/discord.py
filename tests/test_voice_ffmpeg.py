@@ -133,6 +133,27 @@ def test_a_failure_is_reported_even_if_the_child_exits_after_its_output_ends(rig
     assert isinstance(error, discord.FFmpegProcessError), f'the child failed, but after got {error!r}'
 
 
+def test_stop_ends_the_wait_for_a_child_that_outlives_its_output(rig):
+    source = child('os.close(1);time.sleep(60)', 'audio.mp3')
+    process, waiting = source._process, threading.Event()
+    wait = process.wait
+
+    def wait_for_exit(timeout=None):
+        waiting.set()
+        return wait(timeout)
+
+    process.wait = wait_for_exit
+    rig.play(source)
+    given(waiting.wait(PATIENCE))
+    assert not rig.ended
+    rig.vc.stop()
+    ended = until(lambda: rig.ended, HANG)
+    alive = process.poll() is None
+    process.kill()
+    assert ended and not alive, 'the player waits for a child that nobody ends'
+    assert rig.ended == [('audio', None)]
+
+
 def test_a_failure_is_reported_if_the_child_is_already_gone(rig):
     source = child('os._exit(1)', 'audio.mp3')
     source._process.wait()
