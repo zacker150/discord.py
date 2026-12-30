@@ -57,6 +57,8 @@ Starting up and loading members:
   and request the members in the new session.
 - Return from :meth:`Guild.chunk` and :meth:`Guild.query_members` if the request
   ends before its send returns.
+- Send the request of :meth:`Guild.chunk` even if the first of several callers is
+  cancelled. If the send fails, all of them get the error.
 
 .. _vp2p7p1:
 
