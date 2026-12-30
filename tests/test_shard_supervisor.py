@@ -806,6 +806,43 @@ async def test_cleanup_calls_the_client(world, method):
     assert close_codes(world) == [1000, 1000]
 
 
+# DeadResumeUrl: a shard dials a dead resume URL forever, and never the default gateway
+
+
+@pytest.mark.parametrize('answer', [dict(first=4000), dict(login=4000)], ids=['before HELLO', 'after RESUME'])
+@pytest.mark.asyncio
+async def test_dead_resume_url_costs_one_attempt_per_reconnect(world, answer):
+    client, task = await started(world)
+    world.server.hosts[RESUME_URL] = Plan(**answer)
+    connection = world.connections[1]
+    for number in (4, 6, 8):
+        world.server.history.clear()
+        await send(connection, RECONNECT)
+        connection = await world.connection(number, login=True)
+        await up(world, client, 0, 1, task=task)
+        assert (login_of(connection), shard_of(world, connection)) == (RESUME, 1)
+        assert [step for step in world.history if step != 'pause'] == [RESUME_URL, DEFAULT]
+    await closed(client, task)
+
+
+@pytest.mark.asyncio
+async def test_resume_url_that_resets_connections_is_given_up(world, monkeypatch):
+    client, task = await started(world, 1)
+    dial = client.http.ws_connect
+
+    async def flaky(url, **kwargs):
+        if URL(url).path == RESUME_URL:
+            raise ConnectionResetError(54, 'reset')
+        return await dial(url, **kwargs)
+
+    monkeypatch.setattr(client.http, 'ws_connect', flaky)
+    await send(world.connections[0], RECONNECT)
+    connection = await world.connection(2, login=True)
+    await up(world, client, 0, task=task)
+    assert (connection.conn.url.path, login_of(connection)) == (DEFAULT, RESUME)
+    await closed(client, task)
+
+
 # ResumeUrlForgotten: a session that was resumed at the default gateway never goes back to its resume URL
 
 
@@ -816,6 +853,21 @@ async def reconnected(world, client, connection, task):
     connection = await world.connection(number, login=True)
     await up(world, client, shard, task=task)
     return connection
+
+
+@pytest.mark.asyncio
+async def test_session_keeps_its_resume_url_after_a_failed_attempt(world):
+    client, task = await started(world)
+    world.server.plans.extend([Plan(first=4000)])
+    await send(world.connections[1], RECONNECT)
+    connection = await world.connection(4, login=True)
+    await up(world, client, 0, 1, task=task)
+    assert (connection.conn.url.path, login_of(connection)) == (DEFAULT, RESUME)
+
+    for _ in range(3):
+        connection = await reconnected(world, client, connection, task)
+        assert (connection.conn.url.path, login_of(connection)) == (RESUME_URL, RESUME)
+    await closed(client, task)
 
 
 @pytest.mark.asyncio
@@ -859,6 +911,21 @@ async def test_clear_while_closing_keeps_the_shards(world):
 
 
 # What has to stay as it is
+
+
+@pytest.mark.parametrize('answer', [dict(refuse=0), dict(refuse=404), dict(first=None)], ids=['refuses', '404', 'silent'])
+@pytest.mark.asyncio
+async def test_unreachable_resume_url_is_given_up(world, answer):
+    client, task = await started(world, 1)
+    world.server.hosts[RESUME_URL] = Plan(**answer)
+    await send(world.connections[0], RECONNECT)
+    if 'first' in answer:
+        await (await world.connection(2)).seen()
+        clock.skip(61)
+    await until(lambda: logins(world, 1), 'a login')
+    await up(world, client, 0, task=task)
+    assert world.connections[-1].conn.url.path == DEFAULT
+    await closed(client, task)
 
 
 @pytest.mark.asyncio
