@@ -182,6 +182,7 @@ class FakeBot(commands.Bot):
         self.order = []  # users in the order their commands started
         self.tasks = {}  # user -> task of the latest command, see remember_tasks
         self._gates = {}
+        self._finishing = False  # see finish_all
 
     @classmethod
     async def create(cls, roles=None):
@@ -207,13 +208,20 @@ class FakeBot(commands.Bot):
         self.order.append(user)
         self.most = max(self.most, len(self.running))
         try:
-            await self._gates.setdefault(user, asyncio.Event()).wait()
+            if not self._finishing:
+                await self._gates.setdefault(user, asyncio.Event()).wait()
         finally:
             self.running.discard(user)
             self._gates.pop(user, None)
 
     def finish(self, user):
         self._gates[user].set()
+
+    def finish_all(self):
+        """End the commands that are inside of body(), and let those that get there later end at once."""
+        self._finishing = True
+        for gate in self._gates.values():
+            gate.set()
 
     def remember_tasks(self, command):
         def check(ctx):
