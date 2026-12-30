@@ -44,8 +44,10 @@ def run(item):
                 assert old in text, (name, old)
                 text = text.replace(old, new)
             (pathlib.Path(folder) / target).write_text(text)
-        args = ['-noGenerateSpecTE', '-lncheck', 'final', '-config', 'M.cfg', module + '.tla']
-        out = subprocess.run(CMD + args, cwd=folder, capture_output=True, text=True, stdin=subprocess.DEVNULL).stdout
+        # Full paths, because a relative path to the jar only works from the current folder
+        args = ['-noGenerateSpecTE', '-lncheck', 'final', '-metadir', folder]
+        args += ['-config', str(pathlib.Path(folder, 'M.cfg')), str(pathlib.Path(folder, module + '.tla'))]
+        out = subprocess.run(CMD + args, capture_output=True, text=True, stdin=subprocess.DEVNULL).stdout
     finally:
         shutil.rmtree(folder, ignore_errors=True)
     ok = any(expected in line and 'violated' in line for line in out.splitlines())
@@ -55,4 +57,7 @@ def run(item):
 
 CMD = shlex.split(sys.argv[1])
 names = sys.argv[2].split(',') if len(sys.argv) > 2 else ['']
-sys.exit(not all([run(item) for item in MUTATIONS.items() if any(n in item[0] for n in names)]))
+chosen = [item for item in MUTATIONS.items() if any(n in item[0] for n in names)]
+if not chosen:
+    sys.exit('No mutation has such a name')
+sys.exit(not all([run(item) for item in chosen]))
