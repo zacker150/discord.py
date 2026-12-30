@@ -3,7 +3,7 @@
 import pytest
 import pytest_asyncio
 
-from fake_gateway_server import FakeGateway, ended, settle, until
+from fake_gateway_server import DEFAULT, RECONNECT, RESUME_HOST, FakeGateway, ended, settle, until
 
 
 @pytest_asyncio.fixture
@@ -15,6 +15,24 @@ async def gateway(monkeypatch):
 async def closed(client, task):
     await client.close()
     await ended(task, 'start() to return')
+
+
+# BareFallbackUrl: the fallback after a 5xx doesn't ask for the version, encoding and compression that the client decodes
+
+
+@pytest.mark.asyncio
+async def test_fallback_after_a_5xx_asks_for_the_same_format(gateway):
+    client = gateway.client()
+    task, first = await gateway.connected(client)
+
+    gateway.hosts[RESUME_HOST] = 503
+    await first.send(RECONNECT)
+
+    second = await gateway.connection(2, login=True)
+    assert second.path == DEFAULT
+    assert first.query.keys() == {'v', 'encoding', 'compress'}
+    assert second.query == first.query
+    await closed(client, task)
 
 
 # CloseCodeLost: Discord receives 4000 instead of 1000, so the session stays alive and the bot can look online
