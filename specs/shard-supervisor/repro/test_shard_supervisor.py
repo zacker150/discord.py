@@ -1,8 +1,4 @@
-"""One test per bug in ../README.md. Each states the correct behavior, so each fails today.
-
-python -m pytest -q specs/shard-supervisor/repro              every test is an expected failure
-python -m pytest -q specs/shard-supervisor/repro --runxfail   shows what goes wrong
-"""
+"""One test per bug in ../README.md. Each states the correct behavior, so each fails without the fix."""
 
 import asyncio
 import contextlib
@@ -25,7 +21,7 @@ def bug(name):
 
         run.__name__ = test.__name__
         run.__doc__ = test.__doc__
-        return pytest.mark.xfail(strict=True, raises=AssertionError, reason=name)(run)
+        return run
 
     return decorate
 
