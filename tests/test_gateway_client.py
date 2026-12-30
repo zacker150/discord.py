@@ -82,6 +82,27 @@ async def test_fallback_after_a_5xx_asks_for_the_same_format(gateway):
     await closed(client, task)
 
 
+# DispatchAfterClose: connect() dies of an AttributeError if it dispatches an event after close()
+
+
+@pytest.mark.asyncio
+async def test_disconnect_event_after_close(gateway):
+    class Listening(HeldClient):
+        seen = 0
+
+        async def on_disconnect(self):
+            self.seen += 1
+
+    client, gate = held_client(gateway, 'before_identify_hook', Listening)
+    task = gateway.start(client)
+    await gate.reached()
+    await client.close()
+    gate.open()
+
+    await ended(task, 'start() to return')
+    await until(lambda: client.seen == 1, 'on_disconnect')
+
+
 # CloseCodeLost: Discord receives 4000 instead of 1000, so the session stays alive and the bot can look online
 
 
@@ -274,6 +295,54 @@ async def test_privileged_intents_required_closes_the_client(gateway):
 
 
 # What works and has to stay that way
+
+
+@pytest.mark.asyncio
+async def test_disconnect_event_when_closed_while_reading(gateway):
+    class Listening(Client):
+        async def on_disconnect(self):
+            pass
+
+    client = gateway.client(Listening)
+    task, _ = await gateway.connected(client)
+    await settle()
+    await closed(client, task)
+
+
+@pytest.mark.parametrize('own_loop', [False, True])
+@pytest.mark.asyncio
+async def test_dispatch_from_another_thread(gateway, own_loop):
+    """For example the `after` callback of VoiceClient.play, or a web server that runs next to the bot."""
+    where = []
+
+    class Listening(Client):
+        async def on_song_end(self):
+            where.append((threading.current_thread(), asyncio.get_running_loop()))
+
+    client = gateway.client(Listening)
+    task, _ = await gateway.connected(client)
+
+    async def dispatch():
+        client.dispatch('song_end')
+
+    target = (lambda: asyncio.run(dispatch())) if own_loop else (lambda: client.dispatch('song_end'))
+    thread = threading.Thread(target=target)
+    thread.start()
+    await until(lambda: where, 'on_song_end')
+    await until(lambda: not thread.is_alive(), 'the thread')
+    assert where == [(threading.current_thread(), asyncio.get_running_loop())]
+    await closed(client, task)
+
+
+@pytest.mark.filterwarnings('ignore:coroutine .* was never awaited:RuntimeWarning')
+@pytest.mark.asyncio
+async def test_dispatch_before_the_client_has_a_loop(gateway):
+    class Listening(Client):
+        async def on_song_end(self):
+            pass
+
+    with pytest.raises(AttributeError, match='loop attribute cannot be accessed'):
+        gateway.client(Listening).dispatch('song_end')
 
 
 @pytest.mark.asyncio
