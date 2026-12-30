@@ -289,7 +289,10 @@ class FFmpegAudio(AudioSource):
         while True:
             data = source.read(cls.BLOCKSIZE)
             if not data:
-                stdin.close()
+                try:
+                    stdin.close()
+                except Exception:
+                    _log.debug('Ignoring error closing the input of ffmpeg process %s', process.pid, exc_info=True)
                 return
             try:
                 stdin.write(data)
