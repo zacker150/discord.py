@@ -166,6 +166,8 @@ Shards:
   because of an earlier loss, or connect it after :meth:`ShardInfo.disconnect`.
 - End :meth:`Client.start` when it is cancelled while a shard connects. The client went
   on, for example after the first Ctrl+C.
+- Connect a shard in the background if a call of :meth:`ShardInfo.connect` or
+  :meth:`ShardInfo.reconnect` is cancelled. It stayed down.
 
 .. _vp2p7p1:
 

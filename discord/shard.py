@@ -240,9 +240,14 @@ class Shard:
         async with self._lock:
             if self.ws.open and not restart:
                 return
-            if self.ws.open:
-                await self.disconnect()
-            await self.reconnect()
+            try:
+                if self.ws.open:
+                    await self.disconnect()
+                await self.reconnect()
+            except asyncio.CancelledError:
+                # Only the caller gives up. This has replaced our own attempts, so go on with those
+                self._request(EventType.reconnect, None)
+                raise
 
 
 class ShardInfo:
