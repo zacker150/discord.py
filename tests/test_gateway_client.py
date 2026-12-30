@@ -101,7 +101,7 @@ async def test_disconnect_event_after_close(gateway):
     client, gate = held_client(gateway, 'before_identify_hook', Listening)
     task = gateway.start(client)
     await gate.reached()
-    await client.close()
+    await close(client)
     gate.open()
 
     await ended(task, 'start() to return')
