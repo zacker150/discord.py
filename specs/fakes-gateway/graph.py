@@ -10,11 +10,18 @@ def convert(path):
     states = {}
     edges = []
     for line in path.read_text().splitlines():
-        node = re.match(r'(-?\d+) \[label="x = (.*?)"', line)
+        node = re.match(r'(-?\d+) \[label="(.*?)"', line)
         edge = re.match(r'(-?\d+) -> (-?\d+) ', line)
         if node:
             key, value = node.groups()
-            states[key] = json.loads(value.replace('<<', '[').replace('>>', ']').lower())
+            parts = dict(re.findall(r'(turn|x) = (<<.*?>>)(?=\\n|$)', value))
+
+            def decode(k):
+                return json.loads(parts[k].replace('<<', '[').replace('>>', ']').lower())
+
+            phase, log, owed, output = decode('x')
+            action, toggle = decode('turn')
+            states[key] = [phase, log, owed, action, output, toggle]
         elif edge:
             edges.append(edge.groups())
         elif ' -> ' in line or 'label="x =' in line:
