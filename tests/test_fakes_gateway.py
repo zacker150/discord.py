@@ -59,7 +59,8 @@ def test_client_disconnect(code):
 
 def test_parameters():
     t = 0
-    gw = Gateway(lambda: t, policy=Policy(versions=(9, 10), lifetime=60))
+    gw = Gateway(lambda: t, policy=Policy(lifetime=60))
+    assert gw.connect(gw.url + '?v=9').out[0]['op'] == 10
     assert gw.connect(gw.url + '?v=5').out == [4012]
     assert gw.connect(gw.url + '?encoding=bson').out == [4002]
     assert gw.connect(gw.url + '?compress=zlib').out == [4002]
@@ -349,10 +350,6 @@ def test_other_requests():
     send(c, 4, d)
     assert voice == [d]
     assert [m['t'] for m in c.out[2:]] == ['VOICE_STATE_UPDATE', 'VOICE_SERVER_UPDATE']
-    assert send(c, 31, dict(guild_ids=['1']))['d'] == dict(guild_id='1', soundboard_sounds=[])
-    assert send(c, 43, dict(guild_id='1', fields=['status']))['d'] == dict(
-        guild_id='1', channels=[dict(id='2', status=None)]
-    )
     assert send(c, 4, {}) == 4001
     gw.check('voice')
 
@@ -387,8 +384,9 @@ def test_replay():
     assert c.out[-1] == dict(op=7, d=None, t=None, s=None)
     c.signal(9, True)
     assert c.out[-1] == dict(op=9, d=True, t=None, s=None)
+    gw.dispatch('USER_UPDATE', p.user(2))
     c.close()
-    for i in range(2, 6):
+    for i in range(3, 6):
         gw.dispatch('USER_UPDATE', p.user(i))
     r = resume(gw, seq=2)
     assert [e['s'] for e in r.out[1:]] == [3, 4, 5, 6]
@@ -509,7 +507,7 @@ def test_subscriptions():
         ('WEBHOOKS_UPDATE', dict(guild_id='1', channel_id='2')),
         ('MESSAGE_POLL_VOTE_ADD', dict(channel_id='2', message_id='3', user_id='4', answer_id=1)),
     ]:
-        gw = Gateway(lambda: 0, policy=Policy(event_schemas={event: lambda x: None}))
+        gw = Gateway(lambda: 0)
         c = login(gw, intents=1 << 24)
         gw.dispatch(event, body)
         assert len(c.out) == 2
@@ -534,13 +532,13 @@ def test_selectors():
 
 def test_expiry():
     t = 0
-    for lifetime in (10, None):
+    for lifetime in (10, math.inf):
         gw = Gateway(lambda: t, policy=Policy(lifetime=lifetime))
         c = login(gw)
         c.close(1006, client=True)
         t += 100000
         r = resume(gw)
-        assert bool(r.session) == (lifetime is None)
+        assert bool(r.session) == (lifetime == math.inf)
         if r.session:
             r.session.expire()
             assert not r.open and r.out[-1] == 4009
@@ -554,51 +552,37 @@ def test_second_resume():
     assert resume(gw, seq=9).out[-1]['d'] is True
     assert c.session and c.session.alive and c.session.connection is c
     gw.policy.concurrent_resume = True
-    gw.policy.survive = set()
     assert resume(gw, seq=9).out[-1] == 4007
     assert c.session.alive and c.session.connection is c
     r = resume(gw)
     assert not c.open and r.session is c.session and c.session.connection is r and c.session.alive
     gw.dispatch('USER_UPDATE', p.user(1))
     assert r.out[-1]['t'] == 'USER_UPDATE'
-    gw.policy.survive.add(4000)
-    r.close()
-    gw.policy.reject_wrong_url = True
-    assert resume(gw, gw.url).out[-1]['d'] is False
-    assert not c.session.alive and not resume(gw).session
-    gw.check('resume sequence', 'resume URL')
+    gw.check('resume sequence')
 
 
-@pytest.mark.parametrize('retry', [False, True])
-def test_invalidated(retry):
-    gw = Gateway(lambda: 0, policy=Policy(retry_invalid=retry))
+def test_invalidated():
+    gw = Gateway(lambda: 0)
     c = resume(gw)
-    send(c, 2, dict(token='test', intents=0, properties=dict(browser='', os='', device='')))
-    assert bool(c.session) == retry
-    gw.check(*([] if retry else ['invalidated']))
+    assert send(c, 2, dict(token='test', intents=0, properties=dict(browser='', os='', device=''))) == 4003
+    gw.check('invalidated')
 
 
 @pytest.mark.parametrize('initial', [False, True])
-@pytest.mark.parametrize('code', [None, 4000])
-def test_outage(initial, code):
-    gw = Gateway(lambda: 0, [p.unavailable_guild(1) if initial else p.guild(1)], policy=Policy(outage_code=code))
+def test_outage(initial):
+    gw = Gateway(lambda: 0, [p.unavailable_guild(1) if initial else p.guild(1)])
     c = login(gw, intents=1)
     if not initial:
         gw.delete(1, outage=True)
     assert c.out[-1]['t'] == 'GUILD_DELETE'
     before = len(c.out)
-    for op, d in [(8, dict(guild_id=1, user_ids=[1])), (31, dict(guild_ids=[1])), (43, dict(guild_id=1, fields=['status']))]:
-        send(c, op, d)
-        if code:
-            assert c.out[-1] == code
-            break
-        assert len(c.out) == before
-    if not code:
-        gw.available(p.guild(1))
-        assert c.out[-1]['d']['unavailable'] is False
-        gw.delete(1, outage=False)
-        gw.join(p.guild(1))
-        assert 'unavailable' not in c.out[-1]['d']
+    send(c, 8, dict(guild_id=1, user_ids=[1]))
+    assert len(c.out) == before
+    gw.available(p.guild(1))
+    assert c.out[-1]['d']['unavailable'] is False
+    gw.delete(1, outage=False)
+    gw.join(p.guild(1))
+    assert 'unavailable' not in c.out[-1]['d']
     gw.check()
 
 
@@ -617,31 +601,33 @@ def test_nested_messages():
                 content='visible',
                 type=19,
                 referenced_message=nested,
-                message_snapshots=[dict(message=dict(content='quoted', mentions=nested['mentions']))],
+                message_reference=dict(guild_id='1', channel_id='1', message_id='2'),
             ),
         )
         event = c.out[-1]['d']
         assert event['content'] == 'visible'
         assert event['referenced_message']['content'] == ('quoted' if visible else '')
+        gw.dispatch(
+            'MESSAGE_CREATE',
+            p.message(
+                4,
+                author=p.user(1),
+                guild_id='1',
+                message_reference=dict(type=1, channel_id='1', message_id='2'),
+                message_snapshots=[dict(message=dict(content='quoted', mentions=nested['mentions']))],
+            ),
+        )
+        event = c.out[-1]['d']
         assert event['message_snapshots'][0]['message']['content'] == ('quoted' if 'mentions' in extra else '')
         assert inner['content'] == 'quoted'
     gw.check()
 
 
 def test_resume_negotiation():
-    gw = Gateway(lambda: 0, policy=Policy(payload_compression=True))
-    c = login(gw, compress=True)
-    c.close()
-    r = resume(gw)
-    assert r.compress
-    r.close()
-    r = resume(gw, gw.resume_url + '?compress=zlib-stream')
-    assert not r.compress and r.session
-    gw.check('resume compression')
-    r.close()
-    gw.policy.check_compression = False
+    gw = Gateway(lambda: 0)
+    login(gw, compress=True).close()
     assert resume(gw, gw.resume_url + '?compress=zlib-stream').session
-    gw.check()
+    gw.check('resume compression')
 
 
 def test_bad_resume_policy():
@@ -651,3 +637,100 @@ def test_bad_resume_policy():
     assert resume(gw, seq=None).out[-1] == dict(op=9, d=False, s=None, t=None)
     assert c.session and not c.session.alive and not resume(gw).session
     gw.check('resume fields')
+
+
+def test_retention():
+    now = 0
+    gw = Gateway(lambda: now)
+    login(gw).close(4000, client=True)
+    now = 86400
+    with pytest.raises(ValueError, match='Policy.lifetime'):
+        gw.tick()
+    with pytest.raises(ValueError, match='Policy.lifetime'):
+        resume(gw)
+
+
+def test_impossible():
+    gw = Gateway(lambda: 0)
+    login(gw).close()
+    gw.dispatch('USER_UPDATE', p.user(2))
+    assert resume(gw, seq=2).out[-1] == 4007
+    gw.check('resume sequence')
+
+
+def test_presence_fields():
+    d = dict(activities=[dict(name='ok', type=0)], since=None, afk=False, status='online')
+    c = login(Gateway(lambda: 0), presence=d)
+    assert c.session and c.session.presence == d
+    for k in ('afk', 'since'):
+        assert send(login(Gateway(lambda: 0)), 3, {key: v for key, v in d.items() if k != key}) == 4001
+    for a in [
+        dict(type=0),
+        dict(name='x', type=True),
+        dict(name='x', type=1, url=1),
+        dict(name='x', type=1, state=[]),
+        dict(name='x', type=1, details='x'),
+    ]:
+        assert send(login(Gateway(lambda: 0)), 3, dict(d, activities=[a])) == 4001
+    gw = Gateway(lambda: 0, policy=Policy(strict_since=True, legacy_game=False))
+    assert login(gw, presence=dict(game=None, status='online', afk=False, since=0)).out[-1] == 4001
+    c = login(gw)
+    for val in (None, 1):
+        send(c, 3, dict(d, since=val))
+        assert c.open
+    assert send(c, 3, dict(d, since=1.5)) == 4001
+    gw.check('identify fields', 'presence')
+
+
+def test_extra_members():
+    gw = Gateway(lambda: 0, [p.guild(1, members=[p.member(1)])])
+    c = login(gw)
+    assert send(c, 8, dict(guild_id=1, user_ids=['1', 1]))['d']['members'] == [p.member(1)]
+    assert send(c, 8, dict(guild_id=1, user_ids=[3]))['d']['not_found'] == ['3']
+    gw.check()
+
+
+def test_thread_schema():
+    gw = Gateway(lambda: 0, privileged=2)
+    login(gw, intents=2)
+    item = dict(id='1', user_id='1', flags=1, member=p.member(1), presence=None)
+    body = dict(id='1', guild_id='2', member_count=5, added_members=[item])
+    with pytest.raises(ValueError, match='join_timestamp'):
+        gw.dispatch('THREAD_MEMBERS_UPDATE', body)
+    item.update(join_timestamp='2026-01-01T00:00:00+00:00', presence={})
+    with pytest.raises(ValueError, match='presence_update'):
+        gw.dispatch('THREAD_MEMBERS_UPDATE', body)
+
+
+def test_poll():
+    for bit in (24, 25):
+        gw = Gateway(lambda: 0, privileged=32768)
+        c = login(gw, intents=(1 << bit) | 512 | 32768)
+        gw.dispatch('MESSAGE_CREATE', p.message(2, guild_id='1', author=p.user(2), content='ok'))
+        assert c.out[-1]['d']['content'] == 'ok'
+        data = dict(channel_id='1', user_id='1', message_id='1', answer_id=1)
+        for body in (data, dict(data, guild_id='1')):
+            gw.dispatch('MESSAGE_POLL_VOTE_ADD', body)
+        assert [m['d'] for m in c.out[3:]] == [dict(data, guild_id='1') if bit == 24 else data]
+        gw.check()
+
+
+def test_refused():
+    for op in (31, 43):
+        gw = Gateway(lambda: 0, [p.unavailable_guild(1)])
+        assert send(login(gw), op, dict(guild_id=1, fields=42)) == 4001
+        gw.check(f'opcode {op} not modelled')
+    for d in (dict(guild_id=1), dict(guild_id=1, user_ids=[False]), dict(guild_id=1, query='', limit='0')):
+        gw = Gateway(lambda: 0, [p.unavailable_guild(1)])
+        assert send(login(gw), 8, d) == 4001
+    for d in (dict(self_mute='no', channel_id=2), dict(self_mute=False)):
+        gw = Gateway(lambda: 0, [p.guild(1)], voice=lambda x: [])
+        assert send(login(gw), 4, dict(d, guild_id=1, self_deaf=False)) == 4001
+        gw.check('voice')
+    for guild, reason in ((1, 'voice placement not modelled'), (2, 'voice guild')):
+        gw = Gateway(lambda: 0, [p.guild(1)])
+        assert send(login(gw), 4, dict(guild_id=guild, channel_id=2, self_deaf=False, self_mute=False)) == 4001
+        gw.check(reason)
+    gw = Gateway(lambda: 0)
+    assert send(gw.connect(first=None), 2, {}) == 4003
+    gw.check('command before HELLO')

@@ -68,37 +68,11 @@ PRIVILEGED = 2 | 256 | 32768
 class Policy:
     """Undocumented choices. See specs/fakes-gateway for alternatives."""
 
-    grace: float = 0
-    missed_code: int = 4000
     lifetime: Optional[float] = None
-    survive: set = field(default_factory=lambda: RESUMABLE | {1006})
-    versions: tuple = (10,)
-    invalid_command: int = 4001
-    reject_wrong_url: bool = False
-    empty_chunk: bool = True
-    case_sensitive: bool = False
-    large_at_threshold: bool = False
-    reset_on_last: bool = True
-    rolling: bool = True
-    payload_compression: bool = False
-    leave_flag: Optional[bool] = None
-    startup_order: bool = True
-    outage_delete: bool = True
-    rate_invalid: bool = False
-    invalid_resume: bool = False
-    resumed: dict = field(default_factory=dict)
-    event_schemas: dict = field(default_factory=dict)
-    latest_heartbeat: bool = True
     concurrent_resume: bool = False
-    retry_invalid: bool = False
     malformed_resume: Optional[int] = 4001
-    outage_code: Optional[int] = None
     strict_since: bool = False
     legacy_game: bool = True
-    presence_limit_code: Optional[int] = None
-    check_compression: bool = True
-    round_allowance: Callable = int
-    join_flag: Optional[bool] = None
 
 
 def require(valid, field):
@@ -106,10 +80,10 @@ def require(valid, field):
         raise ValueError(f'Invalid gateway {field}')
 
 
-def packet(op, data=None, name=None, seq=None, schemas=None):
+def packet(op, data=None, name=None, seq=None):
     if op == 0:
         require(isinstance(name, str) and type(seq) is int and seq > 0, 'dispatch name or sequence')
-        validate_event(name, data, schemas)
+        validate_event(name, data)
     else:
         require(op in (1, 7, 9, 10, 11) and name is None and seq is None, 'control opcode or envelope')
         if op == 10:
@@ -121,12 +95,9 @@ def packet(op, data=None, name=None, seq=None, schemas=None):
     return dict(op=op, d=data, t=name, s=seq)
 
 
-def validate_event(name, data, schemas):
+def validate_event(name, data):
     # Core covers the common events. Check the remaining gateway replies here.
     require(isinstance(data, dict), 'dispatch data')
-    if schemas and name in schemas:
-        schemas[name](data)
-        return
     if name == 'RESUMED':
         return
     if name == 'RATE_LIMITED':
@@ -158,17 +129,12 @@ def validate_event(name, data, schemas):
             payloads.validate('member', m['member'])
             if m['presence'] is not None:
                 payloads.validate('presence_update', m['presence'])
-    elif name == 'CHANNEL_INFO':
-        require(isinstance(data['channels'], list), 'channel list')
-        for c in data['channels']:
-            require(isinstance(c['id'], str) and snow(c['id']), 'channel id')
-            require(c.get('status') is None or isinstance(c['status'], str), 'channel status')
-            require(c.get('voice_start_time') is None or type(c['voice_start_time']) is int, 'voice start time')
-    elif name == 'SOUNDBOARD_SOUNDS':
-        require(
-            isinstance(data['soundboard_sounds'], list) and all(isinstance(x, dict) for x in data['soundboard_sounds']),
-            'sound list',
-        )
+    elif name in ('MESSAGE_POLL_VOTE_ADD', 'MESSAGE_POLL_VOTE_REMOVE'):
+        for key in ('user_id', 'channel_id', 'message_id'):
+            require(isinstance(data[key], str) and snow(data[key]), key)
+        require(type(data['answer_id']) is int, 'answer id')
+        if 'guild_id' not in data:
+            return
     else:
         kind = {
             'USER_UPDATE': 'user',
@@ -191,7 +157,7 @@ def snow(value):
     return type(value) is int and 0 < value < 2**64
 
 
-def presence(d, strict_since):
+def presence(d, strict_since, *, legacy=False):
     return (
         isinstance(d, dict)
         and type(d.get('afk')) is bool
@@ -200,17 +166,19 @@ def presence(d, strict_since):
         and d.get('status') in ('online', 'offline', 'idle', 'dnd', 'invisible')
         and isinstance(d.get('activities'), list)
         and all(
-            isinstance(a, dict) and isinstance(a.get('name'), str) and type(a.get('type')) is int and a['type'] in range(6)
+            isinstance(a, dict)
+            and isinstance(a.get('name'), str)
+            and type(a.get('type')) is int
+            and a['type'] in range(6)
+            and all(a.get(k) is None or isinstance(a[k], str) for k in ('url', 'state'))
+            and (legacy or a.keys() <= {'name', 'type', 'url', 'state'})
             for a in d['activities']
         )
     )
 
 
-def prune(times, now, seconds, rolling):
+def prune(times, now, seconds):
     while times and now >= times[0] + seconds:
-        if not rolling:
-            times.clear()
-            break
         times.popleft()
 
 
@@ -261,8 +229,8 @@ class Gateway:
 
     def limit(self):
         now = self.now()
-        prune(self.starts, now, 86400, self.policy.rolling)
-        total = 1000 if len(self.guilds) <= 150000 else max(2000, self.policy.round_allowance(len(self.guilds) / 200))
+        prune(self.starts, now, 86400)
+        total = 1000 if len(self.guilds) <= 150000 else max(2000, int(len(self.guilds) / 200))
         left = self.starts[0] + 86400 - now if self.starts else 86400
         return dict(
             total=total,
@@ -271,11 +239,12 @@ class Gateway:
             max_concurrency=self.max_concurrency,
         )
 
-    def connect(self, url=None, *, first=10):
+    def connect(self, url=None, *, first: Optional[int] = 10):
         conn = Connection(self, URL(url or self.url))
+        conn.hello = first == 10
         self.connections.append(conn)
         self.active.add(conn)
-        if conn.version not in self.policy.versions:
+        if conn.version is None:
             conn.reject(4012, 'version')
         elif conn.encoding != 'json' or conn.compression not in (None, 'zlib-stream', 'zstd-stream'):
             conn.reject(4002, 'encoding or compression')
@@ -291,7 +260,7 @@ class Gateway:
         now = self.now()
         for c in tuple(self.active):
             if now > c.deadline:
-                c.reject(self.policy.missed_code, 'heartbeat timeout')
+                c.reject(4000, 'heartbeat timeout')
         for session in self.sessions.values():
             session.expire(now)
 
@@ -310,15 +279,10 @@ class Gateway:
             data['unavailable'] = True
         else:
             del self.guilds[key]
-            if self.policy.leave_flag is not None:
-                data['unavailable'] = self.policy.leave_flag
         self.dispatch('GUILD_DELETE', data)
 
     def join(self, guild):
-        data = dict(guild)
-        data.pop('unavailable', None)
-        if self.policy.join_flag is not None:
-            data['unavailable'] = self.policy.join_flag
+        data = {k: v for k, v in guild.items() if k != 'unavailable'}
         self.guilds[str(data['id'])] = data
         self.dispatch('GUILD_CREATE', data)
 
@@ -338,27 +302,35 @@ class Session:
         self.shard, self.count = d.get('shard', [0, 1])
         self.resume_url = self.gateway.resume_urls.get(self.shard, self.gateway.resume_url)
         self.compression = c.compression
-        self.compress = c.compress
         self.threshold = d.get('large_threshold', 50)
         self.intents = d['intents']
         self.presence = d.get('presence')
         self.alive = True
-        self.expires: Optional[float] = None
+        self.disconnected: Optional[float] = None
         self.events: list[dict] = []
         self.delivered: set[int] = set()
 
     def expire(self, now=None):
         """Force expiry, or check a configured deadline at now."""
-        if now is None or (self.expires is not None and now >= self.expires):
-            if self.connection:
-                self.connection.close(4009)
-            self.alive = False
+        if now is not None:
+            if not self.alive or self.disconnected is None:
+                return
+            lifetime = self.gateway.policy.lifetime
+            if lifetime is None:
+                if now > self.disconnected:
+                    raise ValueError('Choose Policy.lifetime before advancing time with a retained session')
+                return
+            if now < self.disconnected + lifetime:
+                return
+        if self.connection:
+            self.connection.close(4009)
+        self.alive = False
 
     def owns(self, gid):
         return (int(gid) >> 22) % self.count == self.shard if gid is not None else self.shard == 0
 
     def emit(self, name, data):
-        event = packet(0, deepcopy(data), name, len(self.events) + 1, self.gateway.policy.event_schemas)
+        event = packet(0, deepcopy(data), name, len(self.events) + 1)
         self.events.append(event)
         if self.connection is not None:
             self.connection.enqueue(event)
@@ -399,7 +371,7 @@ class Session:
 
     def initial(self, g) -> dict:
         size = g['member_count']
-        large = size > self.threshold or (size == self.threshold and self.gateway.policy.large_at_threshold)
+        large = size > self.threshold
         restricted = not self.intents & 256 or size > 75000
         voice = {v['user_id'] for v in g['voice_states']}
         online = {p['user']['id'] for p in g['presences'] if p['status'] != 'offline'}
@@ -424,10 +396,9 @@ class Connection:
         self.gateway = gateway
         self.policy = gateway.policy
         self.url = url.with_query(None)
-        self.version = next((v for v in gateway.policy.versions if str(v) == url.query.get('v', '10')), None)
+        self.version = next((v for v in (9, 10) if str(v) == url.query.get('v', '10')), None)
         self.encoding = url.query.get('encoding', 'json')
         self.compression = url.query.get('compress')
-        self.compress = False
         self.open = True
         self.owed = False
         self.session: Optional[Session] = None
@@ -438,6 +409,8 @@ class Connection:
         self.client_code: Optional[int] = None
         self.invalidated = False
         self.buffered = False
+        self.loopback = False
+        self.hello = self.manual_members = self.manual_guilds = False
         self.delivered: Optional[int] = None
         self.sent: set[int] = set()
         self.restart_timer()
@@ -445,31 +418,33 @@ class Connection:
     def enqueue(self, event):
         self.out.append(deepcopy(event))
         if not self.buffered:
-            self.deliver(event)
+            self.deliver(event['s'])
 
-    def deliver(self, event):
-        if event['op'] == 0:
-            self.delivered = event['s']
-            self.sent.add(event['s'])
+    def deliver(self, seq):
+        if seq is not None:
+            self.delivered = seq
+            self.sent.add(seq)
 
     def heartbeat_ok(self, d):
         if self.session:
-            if self.policy.latest_heartbeat:
+            if not self.loopback:
                 return d == self.delivered
             return d is None or d in self.sent
         if d is None:
             return True
         # discord.py sends its previous cursor with the first beat before RESUME.
-        return any(
-            s.alive and not s.connection and self.url == URL(s.resume_url) and d in s.delivered
-            for s in self.gateway.sessions.values()
-        )
+        for s in self.gateway.sessions.values():
+            if not s.connection and self.url == URL(s.resume_url) and d in s.delivered:
+                s.expire(self.gateway.now())
+                if s.alive:
+                    return True
+        return False
 
     def data(self, op):
         return [m['d'] for m in self.received if m['op'] == op]
 
     def restart_timer(self):
-        self.deadline = self.gateway.now() + self.gateway.interval / 1000 + self.policy.grace
+        self.deadline = self.gateway.now() + self.gateway.interval / 1000
 
     def signal(self, op, data=None):
         if not self.open or op not in (1, 7, 9):
@@ -478,7 +453,7 @@ class Connection:
             self.owed = True
         if op == 9:
             require(type(data) is bool, 'invalid session flag')
-            self.invalidated = not data and not self.policy.retry_invalid
+            self.invalidated = not data
             if not data and self.session:
                 self.session.alive = False
                 self.session.connection = None
@@ -496,26 +471,25 @@ class Connection:
             keep = code not in (1000, 1001)
         else:
             self.out.append(code)
-            keep = code in self.policy.survive
+            keep = code in RESUMABLE or code == 1006
         if self.session and self.session.connection is self:
             self.session.connection = None
             self.session.alive = keep
             self.session.delivered.update(self.sent)
-            if self.policy.lifetime is not None:
-                self.session.expires = self.gateway.now() + self.policy.lifetime
+            self.session.disconnected = self.gateway.now()
 
     def reject(self, code, reason):
         self.gateway.violations.append(reason)
         self.close(code)
 
     def invalid(self, reason):
-        self.reject(self.policy.invalid_command, reason)
+        self.reject(4001, reason)
 
     def receive(self, raw):
         if not self.open:
             raise ConnectionResetError
         if self.gateway.now() > self.deadline:
-            return self.reject(self.policy.missed_code, 'heartbeat timeout')
+            return self.reject(4000, 'heartbeat timeout')
         try:
             if not isinstance(raw, str) or len(raw.encode()) > 4096:
                 raise ValueError
@@ -532,11 +506,15 @@ class Connection:
             return self.reject(4002, 'decode')
         now = self.gateway.now()
         self.received.append(obj)
-        prune(self.times, now, 60, self.policy.rolling)
+        prune(self.times, now, 60)
         if len(self.times) >= 120:
             return self.reject(4008, 'event rate')
         self.times.append(now)
         op, d = obj['op'], obj['d']
+        if not self.hello:
+            return self.reject(4003, 'command before HELLO')
+        if op in (31, 43):
+            return self.invalid(f'opcode {op} not modelled')
         if op == 1:
             if d is not None and (type(d) is not int or d < 0):
                 return self.invalid('heartbeat sequence')
@@ -546,7 +524,7 @@ class Connection:
             self.owed = False
             self.out.append(packet(11))
             return
-        if op not in (2, 3, 4, 6, 8, 31, 43):
+        if op not in (2, 3, 4, 6, 8):
             return self.reject(4001, 'opcode')
         if not isinstance(d, dict):
             return self.invalid('data')
@@ -562,17 +540,13 @@ class Connection:
             return self.resume(d)
         if not self.session:
             return self.reject(4003, 'unauthenticated')
-        if op in (8, 43) and self.outage(d.get('guild_id')):
-            return
         if op == 8:
             return self.members(d, self.session)
         if op == 3:
             if not presence(d, self.policy.strict_since):
                 return self.invalid('presence')
-            prune(self.status_times, now, 20, self.policy.rolling)
+            prune(self.status_times, now, 20)
             if len(self.status_times) >= 5:
-                if self.policy.presence_limit_code is not None:
-                    self.reject(self.policy.presence_limit_code, 'presence rate')
                 return
             self.status_times.append(now)
             self.session.presence = d
@@ -584,58 +558,32 @@ class Connection:
                 or any(type(d.get(k)) is not bool for k in ('self_deaf', 'self_mute'))
             ):
                 return self.invalid('voice')
-            if self.gateway.voice:
-                for name, body in self.gateway.voice(d):
-                    self.gateway.dispatch(name, body)
-        if op == 31:
-            ids = d.get('guild_ids')
-            if not isinstance(ids, list) or not all(snow(i) for i in ids):
-                return self.invalid('soundboard')
-            for gid in ids:
-                if self.outage(gid):
-                    if not self.open:
-                        break
-                    continue
-                g = self.gateway.guilds.get(str(gid))
-                if g and self.session.owns(gid):
-                    self.session.emit('SOUNDBOARD_SOUNDS', dict(guild_id=str(gid), soundboard_sounds=g['soundboard_sounds']))
-        if op == 43:
-            fields = d.get('fields')
-            if (
-                not snow(d.get('guild_id'))
-                or not isinstance(fields, list)
-                or not all(f in ('status', 'voice_start_time') for f in fields)
-            ):
-                return self.invalid('channel info')
-            g = self.gateway.guilds.get(str(d['guild_id']))
-            if g and self.session.owns(g['id']):
-                channels = [dict(id=c['id'], **{f: c.get(f) for f in fields}) for c in g['channels']]
-                self.session.emit('CHANNEL_INFO', dict(guild_id=g['id'], channels=channels))
-
-    def outage(self, gid):
-        if not self.gateway.guilds.get(str(gid), {}).get('unavailable'):
-            return False
-        if self.policy.outage_code is not None:
-            self.close(self.policy.outage_code)
-        return True
+            if not self.session.owns(d['guild_id']) or str(d['guild_id']) not in self.gateway.guilds:
+                return self.invalid('voice guild')
+            if not self.gateway.voice:
+                return self.invalid('voice placement not modelled')
+            for name, body in self.gateway.voice(d):
+                self.gateway.dispatch(name, body)
 
     def identify(self, d):
         props = d.get('properties')
         activity = d.get('presence')
+        legacy = False
         if self.policy.legacy_game and isinstance(activity, dict) and 'game' in activity and 'activities' not in activity:
+            legacy = True
             game = activity['game']
             if game is None:
                 activity = {'since': None, 'afk': False, **activity}
             d = dict(d, presence=dict(activity, activities=[] if game is None else [game]))
         threshold = d.get('large_threshold', 50)
+        if type(threshold) is not int or not 50 <= threshold <= 250:
+            return self.invalid('large_threshold must be an integer from 50 to 250')
         if (
             not isinstance(props, dict)
             or not all(isinstance(props.get(k, props.get('$' + k)), str) for k in ('os', 'browser', 'device'))
-            or type(threshold) is not int
-            or not 50 <= threshold <= 250
             or type(d.get('compress', False)) is not bool
             or type(d.get('capabilities', 0)) is not int
-            or ('presence' in d and not presence(d['presence'], self.policy.strict_since))
+            or ('presence' in d and not presence(d['presence'], self.policy.strict_since, legacy=legacy))
         ):
             return self.invalid('identify fields')
         gw = self.gateway
@@ -660,7 +608,7 @@ class Connection:
         now = gw.now()
         limit = gw.limit()
         gw.starts.append(now)
-        if limit['remaining'] <= int(self.policy.reset_on_last):
+        if limit['remaining'] <= 1:
             gw.revoked = True
             for c in gw.connections:
                 if c is not self and c.open:
@@ -671,17 +619,12 @@ class Connection:
         key = shard % gw.max_concurrency
         if key in gw.buckets and now < gw.buckets[key] + 5:
             gw.violations.append('identify rate')
-            return self.signal(9, self.policy.rate_invalid)
+            return self.signal(9, False)
         previous = shard // gw.max_concurrency * gw.max_concurrency
-        if (
-            self.policy.startup_order
-            and previous
-            and sum(1 for i, n in gw.started if n == count and i < previous) < previous
-        ):
+        if previous and sum(1 for i, n in gw.started if n == count and i < previous) < previous:
             gw.violations.append('shard order')
         gw.buckets[key] = now
         gw.started.add((shard, count))
-        self.compress = d.get('compress', False) and not self.compression and self.policy.payload_compression
         session = self.session = Session(self, d)
         ready = dict(
             v=self.version,
@@ -694,11 +637,13 @@ class Connection:
         if 'shard' in d:
             ready['shard'] = pair
         session.emit('READY', ready)
+        if self.manual_guilds:
+            return
         for g in guilds:
-            if g.get('unavailable') and self.policy.outage_delete:
+            if g.get('unavailable'):
                 session.route('GUILD_DELETE', payloads.unavailable_guild(g['id']))
             else:
-                session.route('GUILD_CREATE', g if not g.get('unavailable') else payloads.unavailable_guild(g['id']))
+                session.route('GUILD_CREATE', g)
 
     def resume(self, d):
         sid, seq = d.get('session_id'), d.get('seq')
@@ -713,19 +658,16 @@ class Connection:
         if session:
             session.expire(self.gateway.now())
         if not session or not session.alive:
-            return self.signal(9, self.policy.invalid_resume)
+            return self.signal(9, False)
         if session.connection and not self.policy.concurrent_resume:
             return self.signal(9, True)
         if self.url != URL(session.resume_url):
             self.gateway.violations.append('resume URL')
-            if self.policy.reject_wrong_url:
-                session.expire()
-                return self.signal(9, False)
         if (session.version, session.encoding) != (self.version, self.encoding):
             return self.reject(4012, 'resume parameters')
-        if session.compression != self.compression and self.policy.check_compression:
+        if session.compression != self.compression:
             self.gateway.violations.append('resume compression')
-        if not 1 <= seq <= len(session.events):
+        if seq not in session.delivered and not (session.connection and seq in session.connection.sent):
             if not session.connection:
                 session.expire()
             return self.reject(4007, 'resume sequence')
@@ -735,14 +677,12 @@ class Connection:
             session.connection = None
             previous.close(4000)
         self.session = session
-        self.compress = session.compress and not self.compression
-        self.delivered = seq
-        self.sent.add(seq)
+        self.deliver(seq)
         session.connection = self
-        session.expires = None
+        session.disconnected = None
         for event in session.events[seq:]:
             self.enqueue(event)
-        session.emit('RESUMED', self.policy.resumed)
+        session.emit('RESUMED', {})
 
     def members(self, d, session):
         gid = str(d.get('guild_id'))
@@ -765,13 +705,15 @@ class Connection:
             and not any(0xD800 <= ord(c) <= 0xDFFF for c in nonce)
         ):
             meta['nonce'] = nonce
-        found = g['members']
+        found = g.get('members', [])
         if 'query' in d:
             q, limit = d['query'], d.get('limit')
             if not isinstance(q, str) or type(limit) is not int or limit < 0:
                 return self.invalid('member query')
             if not q and not session.intents & 2:
                 return self.invalid('members intent')
+            if g.get('unavailable') or self.manual_members:
+                return
             if not q and not limit:
                 now = self.gateway.now()
                 until = self.gateway.requests.get(gid, now)
@@ -780,7 +722,7 @@ class Connection:
                     return
                 self.gateway.requests[gid] = now + 30
             else:
-                normalize = str if self.policy.case_sensitive else str.casefold
+                normalize = str.casefold
                 found = [m for m in found if normalize(m['user']['username']).startswith(normalize(q))]
                 found = found[: min(limit, 100) if q else limit]
         else:
@@ -789,13 +731,15 @@ class Connection:
                 ids = [ids]
             if not all(snow(i) for i in ids):
                 return self.invalid('user ids')
+            if g.get('unavailable') or self.manual_members:
+                return
             lookup = {m['user']['id']: m for m in found}
             keys = list(dict.fromkeys(map(str, ids)))
             found = [lookup[i] for i in keys if i in lookup][:100]
             missing = [i for i in keys if i not in lookup]
             if missing:
                 meta['not_found'] = missing
-        count = max(int(self.policy.empty_chunk), (len(found) + 999) // 1000)
+        count = max(1, (len(found) + 999) // 1000)
         for index in range(count):
             members = found[index * 1000 : (index + 1) * 1000]
             chunk = dict(meta, members=members, chunk_index=index, chunk_count=count)
@@ -825,6 +769,8 @@ class Plan:
     pause_gate: Optional[asyncio.Event] = None
     proxy_close: Optional[Callable[[int], int]] = None
     reset_on: Optional[int] = None
+    manual_members: bool = False
+    manual_guilds: bool = False
 
     def unblock(self):
         for gate in (self.hello_gate, self.pause_gate, self.close_gate):
@@ -838,6 +784,11 @@ class Wire:
     def __init__(self, conn: Connection, plan: Plan, socket=None):
         self.conn = conn
         conn.buffered = True
+        conn.loopback = socket is not None
+        conn.manual_members = plan.manual_members
+        conn.manual_guilds = plan.manual_guilds
+        conn.hello = False
+        self.check: Optional[Callable] = None
         self.failure: Optional[Exception] = None
         self.plan = plan
         self.socket = socket
@@ -865,15 +816,20 @@ class Wire:
         self.close_code = code
         self.held.clear()
         self.plan.unblock()
-        if discard:
-            while not self.messages.empty():
-                self.messages.get_nowait()
-        if self.socket is None:
+        self.encoder = self.transport = self.socket = None
+        self.conn.out.clear()
+        while not self.messages.empty():
+            self.messages.get_nowait()
+        if not self.conn.loopback:
             if code != 1006 and not discard:
                 self.messages.put_nowait(aiohttp.WSMessage(aiohttp.WSMsgType.CLOSE, code, ''))
             self.messages.put_nowait(aiohttp.WSMessage(aiohttp.WSMsgType.CLOSED, None, ''))
 
     async def flush(self):
+        if self.check and self.conn.gateway.violations:
+            self.check(None)
+        if self.plan.hello_gate and not self.plan.hello_gate.is_set():
+            return
         async with self.lock:
             while self.conn.out and not self.closed:
                 items, self.conn.out = self.conn.out, []
@@ -885,21 +841,17 @@ class Wire:
                             try:
                                 item = self.plan.proxy_close(item)
                             except Exception as exc:
-                                self.failure = exc
+                                await self.failed(exc)
                                 raise
+                        socket, transport = self.socket, self.transport
                         self.finish(item)
-                        if self.socket is not None:
+                        if socket is not None:
                             if item == 1006:
-                                self.transport.abort()
+                                transport.abort()
                             else:
-                                await self.socket.close(code=item)
+                                await socket.close(code=item)
                         return
                     key = item['t'] or item['op']
-                    if key == 10 and self.plan.hello_gate:
-                        await self.plan.hello_gate.wait()
-                        if self.closed:
-                            return
-                        self.conn.restart_timer()
                     if key in self.plan.hold:
                         self.held.append(item)
                     elif key not in self.plan.lose:
@@ -913,21 +865,20 @@ class Wire:
     async def deliver(self, item):
         if self.closed:
             return
+        if item['op'] == 10:
+            self.conn.hello = True
+            self.conn.restart_timer()
         raw = json.dumps(item, separators=(',', ':'))
-        if self.encoder:
-            data = self.encoder.compress(raw.encode()) + self.encoder.flush(self.mode)
-        elif self.conn.compress and item['op'] == 0:
-            data = zlib.compress(raw.encode())
-        else:
-            data = raw
+        data = self.encoder.compress(raw.encode()) + self.encoder.flush(self.mode) if self.encoder else raw
         if self.socket is None:
             kind = aiohttp.WSMsgType.TEXT if isinstance(data, str) else aiohttp.WSMsgType.BINARY
-            self.messages.put_nowait(aiohttp.WSMessage(kind, data, ''))
-        elif isinstance(data, str):
+            self.messages.put_nowait((aiohttp.WSMessage(kind, data, ''), item['s']))
+            return
+        if isinstance(data, str):
             await self.socket.send_str(data)
         else:
             await self.socket.send_bytes(data)
-        self.conn.deliver(item)
+        self.conn.deliver(item['s'])
 
     async def unpause(self):
         gate = self.plan.pause_gate
@@ -948,14 +899,22 @@ class Wire:
             return
         try:
             self.conn.receive(data)
+            if self.check and self.conn.gateway.violations:
+                self.check(None)
             if self.plan.reset_on is not None and self.conn.received and self.conn.received[-1]['op'] == self.plan.reset_on:
                 return await self.abort()
             if self.plan.intercept:
                 await self.plan.intercept(self)
         except Exception as exc:
-            self.failure = exc
+            await self.failed(exc)
             raise
         await self.flush()
+
+    async def failed(self, exc):
+        self.failure = exc
+        await self.abort()
+        if self.check:
+            self.check(exc)
 
     async def receive(self, timeout=None):
         if self.messages.empty():
@@ -964,6 +923,9 @@ class Wire:
             item = await self.messages.get() if timeout is None else await asyncio.wait_for(self.messages.get(), timeout)
         else:
             item = self.messages.get_nowait()
+        if not isinstance(item, aiohttp.WSMessage):
+            item, seq = item
+            self.conn.deliver(seq)
         if item.type == aiohttp.WSMsgType.CLOSED:
             self.messages.put_nowait(item)
         return item
@@ -977,11 +939,10 @@ class Wire:
 
     async def abort(self):
         if not self.closed:
-            self.conn.out.clear()
             self.conn.close(1006, client=True)
-            self.finish(1006, discard=True)
             if self.transport:
                 self.transport.abort()
+            self.finish(1006, discard=True)
 
 
 class Server:
@@ -996,9 +957,10 @@ class Server:
         self.errors: list[Exception] = []
         self.tasks: set[asyncio.Task] = set()
         self.runner: Optional[web.AppRunner] = None
+        self.check: Optional[Callable] = None
 
     @asynccontextmanager
-    async def running(self, client, *, memory=False, shards=1, **options):
+    async def running(self, client, *, memory=False, shards=1, expected=(), **options):
         """Start a real client using local login responses. Other HTTP calls are errors."""
         from discord.gateway import DiscordWebSocket
 
@@ -1026,13 +988,47 @@ class Server:
         http = patch.object(client.http, 'request', request)
         with http, patch.object(client.http, 'ws_connect', local):
             task = asyncio.create_task(client.start(gw.token, **options))
+            owner = asyncio.current_task()
+            failure = None
+
+            def check(error):
+                nonlocal failure
+                if failure is not None:
+                    return
+                if error is None and gw.violations != list(expected[: len(gw.violations)]):
+                    error = AssertionError(f'Unexpected gateway violation {gw.violations[-1]}')
+                if error is not None:
+                    failure = error
+                    if owner is asyncio.current_task():
+                        raise error
+                    if owner:
+                        owner.cancel()
+
+            self.check = check
             primary = False
             try:
                 yield task
+                if failure:
+                    raise failure
+                gw.check(*expected)
+            except asyncio.CancelledError:
+                primary = True
+                if failure:
+                    if sys.version_info >= (3, 11) and owner:
+                        owner.uncancel()
+                    raise failure from None
+                raise
             except BaseException:
                 primary = True
                 raise
             finally:
+                self.check = None
+                for wire in self.wires:
+                    wire.check = None
+                if not task.done() and not client.is_closed():
+                    task.cancel()
+                    # wait_for may own a separate connection task on older Python.
+                    await asyncio.sleep(0)
                 self.unblock()
                 try:
                     try:
@@ -1062,10 +1058,18 @@ class Server:
         wire = Wire(self.gateway.connect(url, first=plan.first), plan, socket)
         wire.transport = transport
         self.wires.append(wire)
-        await wire.flush()
+        wire.check = self.check
+        try:
+            if plan.hello_gate and plan.first == 10:
+                await plan.hello_gate.wait()
+            await wire.flush()
+        except BaseException:
+            await wire.abort()
+            raise
         return wire
 
     async def memory(self, url=None, **kwargs):
+        await asyncio.sleep(0)
         url = url or self.gateway.url
         plan = self.attempt(url)
         if plan.refuse == 0:
@@ -1091,7 +1095,7 @@ class Server:
                 return
             delay = wire.conn.deadline - self.gateway.now()
             if delay < 0:
-                wire.conn.reject(self.gateway.policy.missed_code, 'heartbeat timeout')
+                wire.conn.reject(4000, 'heartbeat timeout')
                 await wire.flush()
                 return
             await asyncio.sleep(delay or time.get_clock_info('monotonic').resolution)
@@ -1130,14 +1134,15 @@ class Server:
             self.errors.append(exc)
         finally:
             self.tasks.discard(task)
-            if wire:
+            if wire and not wire.closed:
                 wire.conn.close(1006, client=True)
-                if not wire.closed:
-                    wire.finish(1006, discard=True)
+                wire.finish(1006, discard=True)
             if watch:
                 watch.cancel()
                 for result in await asyncio.gather(watch, return_exceptions=True):
-                    if isinstance(result, Exception) and not isinstance(result, ConnectionError):
+                    if isinstance(result, Exception) and (
+                        not isinstance(result, ConnectionError) or wire and wire.failure is result
+                    ):
                         self.errors.append(result)
         return socket
 

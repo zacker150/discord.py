@@ -16,6 +16,28 @@ sys.path[:0] = [str(ROOT), str(TESTS)]
 
 # rule, witness, original, replacement. One mutation per execution.
 CASES = [
+    ('I1', 'threshold', '50 <= threshold <= 250', '50 <= threshold < 250'),
+    ('I1', 'presence_fields', "self.presence = d.get('presence')", 'self.presence = None'),
+    ('R4', 'presence_fields', "and type(d.get('afk')) is bool", 'and True'),
+    ('R4', 'presence_fields', "and 'since' in d", 'and True'),
+    ('R4', 'presence_fields', "and isinstance(a.get('name'), str)", 'and True'),
+    ('R4', 'presence_fields', "and type(a.get('type')) is int", ''),
+    ('I1', 'presence_fields', 'self.policy.legacy_game and', 'True and'),
+    ('I4', 'poll', 'and not self.intents & 32768:', 'and True:'),
+    ('I3', 'poll', 'DM_BITS = {12, 13, 14, 25}', 'DM_BITS = {12, 13, 14}'),
+    ('M1', 'extra_members', 'list(dict.fromkeys(map(str, ids)))', 'list(map(str,ids))'),
+    ('M2', 'extra_members', 'if missing:', 'if missing and found:'),
+    ('V1', 'refused', "('self_deaf', 'self_mute')", "('self_deaf',)"),
+    ('V1', 'refused', "or 'channel_id' not in d", 'or False'),
+    ('I3', 'thread_schema', "payloads.validate('thread_member', m, allow_extra=True)", 'pass'),
+    ('I3', 'thread_schema', "payloads.validate('presence_update', m['presence'])", 'pass'),
+    ('H1', 'yield_memory', 'self.hosts.get(URL(url).path, Plan())', 'Plan()'),
+    ('H4', 'plausible', 'return d is None or d in self.sent', 'return True'),
+    ('H4', 'memory_read', 'if not self.loopback:', 'if False:'),
+    ('S2', 'impossible', 'seq not in session.delivered', 'seq > len(session.events)'),
+    ('C3', 'retention', 'if now > self.disconnected:', 'if False:'),
+    ('G1', 'manual_replies', 'if self.manual_guilds:', 'if False:'),
+    ('M2', 'manual_replies', 'conn.manual_members = plan.manual_members', 'conn.manual_members = False'),
     ('S3', 'bad_resume_policy', 'self.gateway.sessions[sid].expire()', 'pass'),
     ('H1', 'heartbeat', 'heartbeat_interval=self.interval', 'heartbeat_interval=0'),
     ('H2', 'heartbeat', 'packet(11)', 'packet(1)'),
@@ -34,7 +56,7 @@ CASES = [
         'not isinstance(props, dict)\n            or not all',
         'not isinstance(props, dict)\n            and not all',
     ),
-    ('I1', 'login_errors', "not presence(d['presence'], self.policy.strict_since)", 'False'),
+    ('I1', 'login_errors', "not presence(d['presence'], self.policy.strict_since, legacy=legacy)", 'False'),
     ('I2', 'login_errors', 'intents & ~VALID', 'False'),
     ('I2', 'login_errors', 'intents & PRIVILEGED', '0 & PRIVILEGED'),
     ('I3', 'intents', 'if required and', 'if False and'),
@@ -50,11 +72,11 @@ CASES = [
     ('C2', 'client_disconnect', '(1000, 1001)', '(1000,)'),
     ('C2', 'client_disconnect', 'code not in (1000', 'code in (1000'),
     ('C3', 'disconnect', 'RECONNECT - {4007, 4009}', 'RECONNECT'),
-    ('C3', 'disconnect', 'code in self.policy.survive', 'False'),
-    ('C3', 'parameters', 'now >= self.expires', 'now > self.expires'),
+    ('C3', 'disconnect', 'code in RESUMABLE or code == 1006', 'False'),
+    ('C3', 'parameters', 'now < self.disconnected + lifetime', 'now <= self.disconnected + lifetime'),
     ('S1', 'replay', 'len(self.events) + 1', 'len(self.events) + 2'),
     ('S2', 'replay', 'session.events[seq:]', 'session.events[seq:][::-1]'),
-    ('S2', 'replay', "session.emit('RESUMED', self.policy.resumed)", 'pass'),
+    ('S2', 'replay', "session.emit('RESUMED', {})", 'pass'),
     ('S2', 'parameters', 'session.version, session.encoding', 'self.version, self.encoding'),
     ('S2', 'parameters', 'self.url != URL(session.resume_url)', 'False'),
     ('S3', 'replay', 'if not data and self.session', 'if data and self.session'),
@@ -63,7 +85,7 @@ CASES = [
     ('R1', 'rates', 'self.times, now, 60', 'self.times, now, 59'),
     ('R2', 'buckets', 'shard % gw.max_concurrency', 'shard'),
     ('R2', 'buckets', 'gw.buckets[key] + 5', 'gw.buckets[key] + 4'),
-    ('R2', 'buckets', 'self.policy.startup_order\n', 'False\n'),
+    ('R2', 'buckets', 'if previous and sum', 'if False and sum'),
     ('R3', 'day', '1000 if len(self.guilds)', '1001 if len(self.guilds)'),
     ('R3', 'day', 'self.starts, now, 86400', 'self.starts, now, 86401'),
     ('R3', 'day', 'gw.revoked = True', 'gw.revoked = False'),
@@ -99,9 +121,6 @@ CASES = [
     ('M3', 'members', 'retry_after=float(until - now)', 'retry_after=0.0'),
     ('V1', 'other_requests', 'self.gateway.voice(d)', '[]'),
     ('V1', 'other_requests', "return self.invalid('voice')", 'return None'),
-    ('A1', 'other_requests', "soundboard_sounds=g['soundboard_sounds']", 'soundboard_sounds=[{}]'),
-    ('A1', 'other_requests', 'f: c.get(f)', 'f: 2'),
-    ('Z1', 'payload_compression', 'and self.policy.payload_compression', 'and False'),
     ('Z2', 'same_wire', 'zlib.Z_SYNC_FLUSH', 'zlib.Z_FINISH'),
     ('Z3', 'same_wire', 'self.encoder.FLUSH_BLOCK', 'self.encoder.FLUSH_FRAME'),
     ('S2', 'identity', 'session_id=session.id', "session_id='bogus'"),
@@ -130,8 +149,8 @@ CASES = [
     (
         'S2',
         'identity',
-        'session.expires = None',
-        "session.expires = None\n        session.events[0]['d']['session_id']='wrong'",
+        'session.disconnected = None',
+        "session.disconnected = None\n        session.events[0]['d']['session_id']='wrong'",
     ),
     ('M2', 'members', 'len(self.events) + 1', "1 if name=='GUILD_MEMBERS_CHUNK' else len(self.events)+1"),
     ('I3', 'subscriptions', 'VOICE_CHANNEL_EFFECT_SEND VOICE_STATE_UPDATE', 'VOICE_CHANNEL_EFFECT_SEND'),
@@ -140,7 +159,7 @@ CASES = [
     ('M1', 'selectors', 'if not q and not limit:', 'if not q:'),
     ('M1', 'selectors', 'ids = [ids]', "return self.invalid('scalar')"),
     ('M1', 'selectors', 'if not all(snow(i) for i in ids):', 'if not all(type(i) is int and snow(i) for i in ids):'),
-    ('C3', 'expiry', 'if self.policy.lifetime is not None:', 'if not client and self.policy.lifetime is not None:'),
+    ('C3', 'expiry', 'self.session.disconnected = self.gateway.now()', 'self.session.disconnected = None'),
     ('R3', 'identity', 'gw.starts.append(now)', "if 'shard' not in d: gw.starts.append(now)"),
     (
         'S1',
@@ -149,18 +168,17 @@ CASES = [
         "def route(self, name, data: dict):\n        if name=='USER_UPDATE' and self.connection and self.connection.data(1)==[1,1,1] and self.connection.owed: return",
     ),
     ('S2', 'second_resume', 'if session.connection and not self.policy.concurrent_resume:', 'if False:'),
-    (
-        'S2',
-        'second_resume',
-        'session.expire()\n                return self.signal(9, False)',
-        'return self.signal(9, False)',
-    ),
-    ('S3', 'invalidated', 'not data and not self.policy.retry_invalid', 'False'),
+    ('S3', 'invalidated', 'self.invalidated = not data', 'self.invalidated = False'),
     ('I4', 'nested_messages', "if data.get('referenced_message'):", 'if False:'),
     ('I4', 'nested_messages', "if 'message_snapshots' in data:", 'if False:'),
     ('I3', 'thread_intent', "GUILD['THREAD_MEMBERS_UPDATE'] = 1 | 2", "GUILD['THREAD_MEMBERS_UPDATE'] = 2"),
     ('M1', 'invalid_members', "type(d.get('limit', 0)) is not int", 'False'),
-    ('G2', 'outage', 'if self.policy.outage_code is not None:', 'if False:'),
+    (
+        'G2',
+        'outage',
+        "if g.get('unavailable') or self.manual_members:\n                return\n            lookup",
+        'if self.manual_members:\n                return\n            lookup',
+    ),
     ('H4', 'delivered_cursor', 'conn.buffered = True', 'conn.buffered = False'),
     ('H4', 'delivered_cursor', 'd in s.delivered', 'True'),
     ('S2', 'identity', 'self.out.append(deepcopy(event))', 'self.out.append(event)'),
@@ -171,7 +189,15 @@ def check(source, name):
     module = types.ModuleType('fakes.gateway')
     sys.modules[module.__name__] = module
     exec(compile(source, str(SOURCE), 'exec'), module.__dict__)
-    wire = name in ('same_wire', 'payload_compression', 'delivered_cursor')
+    wire = name in (
+        'same_wire',
+        'threshold',
+        'delivered_cursor',
+        'yield_memory',
+        'plausible',
+        'memory_read',
+        'manual_replies',
+    )
     suffix = '_wire' if wire else '_model' if name == 'repeated' else ''
     test = runpy.run_path(str(TESTS / f'test_fakes_gateway{suffix}.py'))['test_' + name]
     if name == 'same_wire':
@@ -196,7 +222,8 @@ def main():
         check(source, test)
     survivors = []
     for rule, test, old, new in CASES:
-        assert source.count(old) == 1, (old, source.count(old))
+        if source.count(old) != 1:
+            raise ValueError(old, source.count(old))
         broken = source.replace(old, new)
         compile(broken, str(SOURCE), 'exec')
         try:
