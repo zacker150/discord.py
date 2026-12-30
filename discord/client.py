@@ -189,9 +189,11 @@ class _Closing:
     async def wait(self, timeout: float) -> None:
         waiter = asyncio.get_running_loop().create_future()
         self._waiters.append(waiter)
-        await asyncio.wait([waiter], timeout=timeout)
-        # A client that stays open can get here any number of times
-        self._waiters.remove(waiter)
+        try:
+            await asyncio.wait([waiter], timeout=timeout)
+        finally:
+            # A client that stays open can get here any number of times
+            self._waiters.remove(waiter)
 
 
 class Client:
@@ -804,7 +806,9 @@ class Client:
                 next_attempt(logged_in, e.resume)
                 if not logged_in:
                     # Discord is back if it refuses to resume, so this doesn't add to the pauses of an outage
-                    await closing.wait(random.uniform(1.0, 5.0) if refused else backoff.delay())
+                    retry = random.uniform(1.0, 5.0) if refused else backoff.delay()
+                    _log.info('Attempting a reconnect in %.2fs', retry)
+                    await closing.wait(retry)
                 continue
             except (
                 OSError,
@@ -814,11 +818,13 @@ class Client:
                 aiohttp.ClientError,
                 asyncio.TimeoutError,
             ) as exc:
+                # First, because closing waits for Discord and can be cancelled
+                if closing is self._closing:
+                    self.dispatch('disconnect')
                 if ws is not None:
                     await ws.close()
                 if closing is not self._closing:
                     return
-                self.dispatch('disconnect')
                 if closing.started:
                     break
                 logged_in = ws is not None and ws._logged_in
@@ -878,16 +884,19 @@ class Client:
             try:
                 await self._connection.close()
             finally:
-                if self.ws is not None and self.ws.open:
-                    await self.ws.close(code=1000)
+                # Each of these can be cancelled, for example when asyncio.run() ends
+                try:
+                    if self.ws is not None and self.ws.open:
+                        await self.ws.close(code=1000)
+                finally:
+                    try:
+                        await self.http.close()
+                    finally:
+                        self._connection.stop()
+                        if self._ready is not MISSING:
+                            self._ready.clear()
 
-                await self.http.close()
-
-                self._connection.stop()
-                if self._ready is not MISSING:
-                    self._ready.clear()
-
-                self.loop = MISSING
+                        self.loop = MISSING
 
         self._closing.start()
         self._closing_task = asyncio.create_task(_close())
