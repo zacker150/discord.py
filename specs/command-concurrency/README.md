@@ -14,7 +14,7 @@ The first model has that failure.
 TLC, the model checker, tries every order in which the steps can happen and checks the properties below in every state.
 `Fixed` in a config is the set of bugs that are treated as fixed. With `Fixed = {}` a model describes the library at commit
 `6a4a72e4`, which has them all. "As written" in the models and in config names means that commit.
-`Wrong` is a set of mistakes in a fix. Two configs use it to show that the properties notice them.
+`Wrong` is a set of mistakes in a fix. Three configs use it to show that the properties notice them.
 
 ## What is modeled
 
@@ -113,8 +113,9 @@ This is what each name in `Fixed` stands for.
   holds. `Command.invoke`, `Group.invoke` and `_invoke_with_namespace` create it before `prepare` and release what it
   still holds in the end, whatever happened in between. Releasing twice does nothing. `Command.prepare` finds the record
   in a context variable, not in the `Context`: a hook, callback or override of `prepare` can invoke other commands with
-  the same `Context`. Only one call of `prepare` can use a record at a time. A further call inside of it gets its own, so
-  if that one fails, it only gives back what it acquired itself. The record only calls `limiter.acquire(ctx)` and
+  the same `Context`. `prepare` claims it before the checks run, and only one call can use it at a time. A further
+  call inside of it gets a record of its own, so if that one fails, it only gives back what it acquired itself. So does
+  a call for another `Context`, and one by a task that was started during `prepare` and is still there after it. The record only calls `limiter.acquire(ctx)` and
   `limiter.release(ctx)`, so subclasses of `MaxConcurrency` can override them.
 - `UpdateDropsLimiter`: `update` keeps the limiter and the cooldown, unless it gets a new one as an argument. After a
   replacement, whoever holds a slot of the old limiter gives it back there. The `SharedLimiter` fix needs this as well:
@@ -132,13 +133,15 @@ This is what each name in `Fixed` stands for.
 - `StaleBucket` and `FactoryRace`: after `key` and again after the factory, use an entry only if it exists and is not
   expired. If the factory returned `None`, there is no cooldown, whatever the cache has.
 
-Three simpler fixes are wrong:
+Four simpler fixes are wrong:
 
 - A cancelled waiter that releases if `future.cancel()` returns `False`. It also returns `False` if cancelling the task
   has already cancelled the future. Then a waiter gives away a slot it never had, and too many run.
   `PendingCancelReleases.cfg` shows it.
 - One record in the `Context`. A nested invocation takes it, and the outer slot is never given back. `SharedRecord.cfg`
   shows it.
+- Claiming the record after the checks. A check that calls `prepare` of the same command, for example for another user,
+  claims it, and the outer slot is never given back. `ClaimAfterChecks.cfg` shows it.
 - `mapping.setdefault` after the factory. It can keep an entry that expired while the factory was awaited. `mutations.py`
   shows it.
 
@@ -161,6 +164,8 @@ repository with `python -m pytest tests`.
 - Code that calls `Command.prepare` directly has to release the slot itself. An override of `Command.invoke` that calls
   `prepare` and then `hooked_wrapped_callback` without a record gets the slot released when the callback ends. If it fails
   between the two, the slot is lost.
+- An override of `prepare` that calls `super().prepare` with another `Context` has to release the slot itself. The
+  invocation only gives back what was acquired for its own `Context`.
 
 ## Looked like bugs, but aren't
 
@@ -210,6 +215,7 @@ Times are TLC's own, with 2 workers on a busy PC.
 | `SharedLimiter.cfg` | 3 tasks, 2 instances, 1 key | fails `RefusedOnlyWhenFull` | 56 | 2 s |
 | `PendingCancelReleases.cfg` | 3 tasks, 2 keys, everything fixed, but one fix is wrong | fails `LimitRespected` | 7,018 | 3 s |
 | `SharedRecord.cfg` | the same, another fix is wrong | fails `SlotsAccounted` | 1,012 | 2 s |
+| `ClaimAfterChecks.cfg` | the same, another fix is wrong | fails `SlotsAccounted` | 2,254 | 5 s |
 | `CooldownAsWritten.cfg` | 3 messages, 2 instances, nothing fixed | fails (first found: `RefusedForAReason`) | 857 | 2 s |
 | `LastGoesBack.cfg` | 3 messages, 2 instances | fails `CooldownRespected` | 19,235 | 3 s |
 | `FactoryRace.cfg` | 3 messages, 2 instances | fails `CooldownRespected` | 27,879 | 3 s |
@@ -235,8 +241,8 @@ python mutations.py "java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC"    # ca
 ### Is the model empty or too small?
 
 - `-coverage 1` shows that every action is taken, in both models, except two. `Update` does nothing once
-  `UpdateDropsLimiter` is fixed, and `NestedInvoke` only does something with one shared record. So they are only enabled
-  in the configs that show those mistakes.
+  `UpdateDropsLimiter` is fixed, and `NestedInvoke` only does something if it can take the record of the outer
+  invocation. So they are only enabled in the configs that show those mistakes.
 - `mutations.py` breaks a model in one place and checks that the right property notices. It covers `SlotsAccounted`,
   `NoLostWakeup`, `NoDeadFutures`, `EveryInvocationEnds`, `CooldownRespected` with `rate` 2, `RefusedForAReason`, and the
   plain `setdefault`. `EveryMessageDecided` and `WokenWaiterRuns` are not covered.
@@ -267,7 +273,8 @@ python mutations.py "java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC"    # ca
 
 - `after_invoke` hooks and error handlers do nothing in the model except take time.
 - Nested invocations as invocations of their own. The model has one per task, and `NestedInvoke` is only what a nested one
-  can do to the outer one.
+  can do to the outer one. If it takes the outer one's record, its own slot is also given back too early, by the outer
+  one. The model does not have that, and neither a nested one that claims the record after the callback ended.
 - Cooldown keys that change: each use computes its key once, so nothing has to match later.
 - A local clock that is behind. The cleanup then only keeps buckets longer.
 - One limiter object or decorator object that the user gives to several commands. They share it on purpose. For
