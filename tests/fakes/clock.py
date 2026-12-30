@@ -1,12 +1,16 @@
 """Run in-memory scenarios on virtual time. For network tests use a real loop and skip()."""
 
 import asyncio
+import concurrent.futures
 import contextlib
+import contextvars
 import datetime
 import functools
 import math
+import threading
 import time
 import types
+import weakref
 from typing import Any
 from unittest.mock import patch
 
@@ -22,6 +26,8 @@ class UnsafeJump(RuntimeError):
 def _advance(now, seconds):
     if seconds < 0 or not math.isfinite(now + seconds):
         raise ValueError(seconds)
+    if seconds and now + seconds == now:
+        raise ValueError('skip is smaller than the clock precision')
     return now + seconds
 
 
@@ -46,18 +52,20 @@ class FakeClockLoop(asyncio.SelectorEventLoop):
     _scheduled: Any
     _ready: Any
     _default_executor: Any
+    _asyncgens: Any
 
     def __init__(self, start=0.0):
         super().__init__()
         self._now = _advance(0, float(start))
         self.wall_offset = 0.0
         self.errors = []
-        self._tasks = set()
+        self._tasks = weakref.WeakSet()
         self._conditions = {}
         self._settling = []
         self._external = 0
+        self._workers = set()
         self.set_exception_handler(lambda _, context: self.errors.append(context))
-        self._select = self._selector.select
+        self._select_io = self._selector.select
         self._selector.select = self._poll
 
     @property
@@ -67,22 +75,64 @@ class FakeClockLoop(asyncio.SelectorEventLoop):
     def time(self):
         return self._now
 
+    def _make_self_pipe(self):
+        # On Windows each socketpair consumes a local TCP connection. A loop
+        # without real I/O needs only its own event for cross-thread wakeups.
+        self._wake = threading.Event()
+        self._pipe = False
+
+    def _close_self_pipe(self):
+        if self._pipe:
+            getattr(super(), '_close_self_pipe')()
+
+    def _write_to_self(self):
+        self._wake.set()
+        if self._pipe:
+            getattr(super(), '_write_to_self')()
+
     def _sockets(self):
-        # The loop owns a self-pipe used by call_soon_threadsafe.
-        return len(self._selector.get_map()) > 1
+        return len(self._selector.get_map()) > int(self._pipe)
+
+    def _select(self, timeout):
+        if self._sockets() or self._pipe:
+            if timeout != 0 and not self._pipe:
+                # Only a blocking wait on both sockets and a thread needs a pipe.
+                getattr(super(), '_make_self_pipe')()
+                self._pipe = True
+                if self._wake.is_set():
+                    timeout = 0
+            events = self._select_io(timeout)
+        else:
+            self._wake.wait(timeout)
+            events = []
+        self._wake.clear()
+        return events
 
     def _poll(self, timeout=None):
         events = self._select(0)
         # asyncio has removed cancelled heap heads. Read the absolute deadline:
         # the selector timeout can be rounded or capped at one day.
         deadline = self._scheduled[0].when() if self._scheduled else None
-        now = _poll(self.now, deadline, events or self._ready or timeout == 0, self._external, self._sockets())
+        now = _poll(
+            self.now, deadline, events or self._ready or timeout == 0, self._external or self._workers, self._sockets()
+        )
         if now is None:
-            events = self._select(None)
+            if self._external or self._sockets() or deadline is None or deadline == math.inf:
+                events = self._select(None)
+            else:
+                # A worker may itself await a coroutine with a timer. Pace
+                # virtual time by actual elapsed time while it is running.
+                start = time.perf_counter_ns()
+                events = self._select(min(deadline - self.now, threading.TIMEOUT_MAX))
+                elapsed = (time.perf_counter_ns() - start) / 1e9
+                self._now = min(deadline, self.now + elapsed)
         else:
             self._now = now
         # asyncio selects handles strictly below time() + _clock_resolution.
-        self._clock_resolution = math.ldexp(1.0, max(-1074, math.frexp(self.now)[1] - 53)) if self.now else 5e-324
+        if hasattr(math, 'ulp'):
+            self._clock_resolution = math.ulp(self.now)
+        else:
+            self._clock_resolution = math.ldexp(1.0, max(-1074, math.frexp(self.now)[1] - 53)) if self.now else 5e-324
         return events
 
     def _run_once(self):
@@ -97,7 +147,7 @@ class FakeClockLoop(asyncio.SelectorEventLoop):
                 else:
                     future.set_result(None)
             del self._conditions[future]
-        if self._settling and not self._ready:
+        if self._settling and not self._ready and not _due(self):
             for future in self._settling:
                 if not future.done():
                     future.set_result(None)
@@ -118,23 +168,36 @@ class FakeClockLoop(asyncio.SelectorEventLoop):
         return super().call_at(when, callback, *args, context=context)
 
     def run_in_executor(self, executor, func, *args):
-        future = super().run_in_executor(executor, func, *args)
-        self._external += 1
+        getattr(self, '_check_closed')()
+        if executor is None:
+            if hasattr(self, '_check_default_executor'):
+                getattr(self, '_check_default_executor')()
+            if self._default_executor is None:
+                self.set_default_executor(concurrent.futures.ThreadPoolExecutor())
+            executor = self._default_executor
+        # Cancellation of wrap_future does not imply the worker stopped.
+        job = executor.submit(func, *args)
+        self._workers.add(job)
+        job.add_done_callback(lambda done: self.call_soon_threadsafe(self._workers.discard, done))
+        return asyncio.wrap_future(job, loop=self)
 
-        def done(_):
-            self._external -= 1
-
-        future.add_done_callback(done)
-        return future
+    def call_soon(self, callback: Any, *args, context=None):
+        # Task.__init__ schedules its first step even for directly built tasks.
+        # GC reports unobserved errors through our exception handler. Only
+        # still-referenced tasks need an explicit check at shutdown.
+        task = getattr(callback, '__self__', None)
+        if isinstance(task, asyncio.Task):
+            self._tasks.add(task)
+        return super().call_soon(callback, *args, context=context)
 
     def create_task(self, coro, **kwargs):
+        # Eager task factories may finish before scheduling a first step.
         task = super().create_task(coro, **kwargs)
-        # Keep failed tasks until the end: asyncio otherwise logs only on GC.
         self._tasks.add(task)
         return task
 
     def check_errors(self):
-        for task in self._tasks:
+        for task in list(self._tasks):
             if getattr(task, '_log_traceback', False):
                 self.errors.append(dict(message='Task exception was never retrieved', exception=task.exception()))
         self._tasks.clear()
@@ -142,17 +205,25 @@ class FakeClockLoop(asyncio.SelectorEventLoop):
             errors, self.errors = self.errors, []
             raise AssertionError(errors) from errors[0].get('exception')
 
+    def _cancel_tasks(self):
+        while True:
+            tasks = asyncio.all_tasks(self)
+            if not tasks:
+                break
+            for task in tasks:
+                task.cancel()
+            self.run_until_complete(asyncio.wait(tasks))
+
     def finish(self):
-        """Cancel remaining tasks, including those started by cancellation handlers."""
+        """Cancel remaining tasks, including those started by finalizers."""
         try:
-            while True:
-                tasks = asyncio.all_tasks(self)
-                if not tasks:
-                    break
-                for task in tasks:
-                    task.cancel()
-                self.run_until_complete(asyncio.wait(tasks))
-            self.run_until_complete(self.shutdown_asyncgens())
+            self._cancel_tasks()
+            while self._asyncgens or self._workers:
+                if self._asyncgens:
+                    self.run_until_complete(self.shutdown_asyncgens())
+                if self._workers:
+                    self.run_until_complete(until(lambda: not self._workers))
+                self._cancel_tasks()
             if self._default_executor is not None:
                 if hasattr(self, 'shutdown_default_executor'):
                     with self.external():
@@ -209,8 +280,6 @@ class ThreadClock:
     """A module-local replacement for time in synchronous adapters."""
 
     def __init__(self, before_sleep=None):
-        import threading
-
         self._lock = threading.Lock()
         self._now = 0.0
         self.before_sleep = before_sleep
@@ -231,16 +300,23 @@ def skip(seconds):
     """Expire timers on a dedicated real loop after a protocol barrier, e.g. an ACK."""
     loop: Any = asyncio.get_running_loop()
     if isinstance(loop, FakeClockLoop):
-        if loop._sockets() or loop._external:
+        if loop._sockets() or loop._external or loop._workers:
             raise UnsafeJump('a real producer is active')
         loop._now = _advance(loop.time(), seconds)
     else:
+        target = _advance(loop.time(), seconds)
+        if target + loop._clock_resolution == target:
+            raise ValueError('skip would make the clock resolution unrepresentable')
         # Keep a single offset on this loop, even after many skips.
         if not hasattr(loop, '_fake_offset'):
             original = loop.time
             loop._fake_offset = 0.0
             loop.time = lambda: original() + loop._fake_offset
         loop._fake_offset = _advance(loop._fake_offset, seconds)
+
+
+def _due(loop):
+    return any(not handle.cancelled() and handle.when() <= loop.time() for handle in loop._scheduled)
 
 
 async def settle():
@@ -251,10 +327,19 @@ async def settle():
         loop._settling.append(future)
         await future
         return
-    while True:
-        await asyncio.sleep(0)
-        if not loop._ready:
-            return
+    # A single observer avoids keeping other settle() callers runnable.
+    if not hasattr(loop, '_fake_settled'):
+        done = loop._fake_settled = loop.create_future()
+
+        def check():
+            if loop._ready or _due(loop):
+                loop.call_soon(check)
+            else:
+                del loop._fake_settled
+                done.set_result(None)
+
+        loop.call_soon(check)
+    await asyncio.shield(loop._fake_settled)
 
 
 async def until(condition):
@@ -263,7 +348,7 @@ async def until(condition):
     if isinstance(loop, FakeClockLoop):
         if not condition():
             future = loop.create_future()
-            loop._conditions[future] = condition
+            loop._conditions[future] = functools.partial(contextvars.copy_context().run, condition)
             await future
     else:
         while not condition():
