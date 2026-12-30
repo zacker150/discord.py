@@ -270,8 +270,11 @@ Changing commands:
   :class:`HybridGroup <.ext.commands.HybridGroup>` is updated, and update the slash group
   that is in the command tree. If the group gets a new name, both its text and its slash
   command keep the old one until the group is removed and added again.
-- |commands| Change nothing if the update of a
-  :class:`HybridGroup <.ext.commands.HybridGroup>` raises an error.
+- |commands| Change nothing if :meth:`Command.update <.ext.commands.Command.update>`
+  raises an error.
+- |commands| Run the checks of a command in the order of their decorators also in a cog.
+  Each new instance of the cog reversed them, and a check that was added to the command of
+  one instance was added to all.
 
 Voice:
 
