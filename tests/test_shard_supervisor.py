@@ -762,6 +762,52 @@ async def test_identify_if_the_connection_is_lost_before_ready(gateway):
 # ReconnectFalseIgnored: start(reconnect=False) repeats the launch of a shard forever
 
 
+@pytest.mark.parametrize('shard', [0, 1])
+@pytest.mark.parametrize(
+    'answer, error, attribute, code',
+    [(503, aiohttp.WSServerHandshakeError, 'status', 503), (drop(4000), discord.ConnectionClosed, 'code', 4000)],
+    ids=['503', 'dropped'],
+)
+@pytest.mark.asyncio
+async def test_failed_launch_ends_start_without_reconnect(gateway, shard, answer, error, attribute, code):
+    gateway.plans = [accept] * shard + [answer]
+    client = gateway.client(Bot, shard_count=2)
+    task = gateway.start(client, reconnect=False)
+
+    with pytest.raises(error) as caught:
+        await ended(task, 'start() to raise')
+    assert getattr(caught.value, attribute) == code
+    assert client.is_closed()
+    assert client.closes == 1
+    assert gateway.history == [DEFAULT] * (shard + 1)
+
+
+@pytest.mark.asyncio
+async def test_launch_closed_with_1000_ends_start_quietly_without_reconnect(gateway):
+    gateway.plans = [accept, drop(1000)]
+    client = gateway.client(Bot, shard_count=2)
+    task = gateway.start(client, reconnect=False)
+
+    await ended(task, 'start() to return')
+    assert client.is_closed()
+    assert client.closes == 1
+
+
+@pytest.mark.parametrize('shard', [0, 1])
+@pytest.mark.asyncio
+async def test_close_during_the_launch_is_no_error_without_reconnect(gateway, shard):
+    gate = gateway.gate()
+    gateway.plans = [accept] * shard + [held_until(gate)]
+    client = gateway.client(Bot, shard_count=2)
+    task = gateway.start(client, reconnect=False)
+    await gate.reached()
+
+    await close(client)
+    gate.open()
+    await ended(task, 'start() to return')
+    assert client.closes == 1
+
+
 @pytest.mark.asyncio
 async def test_repeated_launch_is_not_the_first_identify(gateway):
     # The first IDENTIFY of a client doesn't have to wait. A repeated one does
