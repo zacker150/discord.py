@@ -221,6 +221,7 @@ The tests also cover what the model leaves out:
   | negative | the time has passed: try again at once | the time has passed: no wait |
 - The reset time in the headers counts also if the body never arrives. For a 429 it counts only if the body names no usable
   `retry_after`.
+- `Webhook` repeats a GET or DELETE after a connection reset on every platform.
 
 ## Configs
 
