@@ -3,7 +3,7 @@
 `@tasks.loop(...)` turns a coroutine (the *body*) into a background job that runs again and again. A `Loop` object owns at
 most one asyncio task and steers it with a handful of flags. This folder holds a TLA+ model of that object and the 15 bugs
 that it has in `discord/ext/tasks/__init__.py` at c9cd76e6, called the original library here.
-Some of them are fixed, see the last column of the table.
+All of them are fixed.
 
 | File | Content |
 |---|---|
@@ -12,6 +12,7 @@ Some of them are fixed, see the last column of the table.
 | `../../tests/test_ext_tasks_loop.py` | Tests for each fixed bug, and for behavior that looked like a bug but has to stay. |
 | `../../tests/vclock.py` | An event loop whose clock jumps to the next timer, for these tests. Only the clock is fake. |
 | `../../tests/test_ext_tasks_end_to_end.py` | Loops in cogs of a real `Bot` that is connected to a fake Discord on 127.0.0.1. |
+| `combinations.py` | 2304 combinations of two method calls. Too slow for every run of the test suite, so pytest does not collect it. |
 
 ## What is modeled
 
@@ -61,23 +62,23 @@ Errors are limited to `MaxFaults`, so a body that fails forever is not covered: 
 
 Lines are those of the original library. Each bug has a config of the same name.
 
-| Name | What goes wrong | Trigger | Where | Severity | Smallest fix | Property | Fixed |
-|---|---|---|---|---|---|---|---|
-| StaleCancelled | The next run ignores `cancel()` and `restart()` | `after_loop` raises while the loop is being cancelled, so the flag is never cleared | 281-284 | high | reset the flags in an inner `finally` | CancelEnds | yes |
-| StaleCount | The next run skips past `count` and never ends (or ends early) | `after_loop` raises or is cancelled, so the iteration number is kept | 281-285 | high | same | CountExact | yes |
-| RetryWaits | The retry happens at the next scheduled time, and then the body runs twice in a row | a handled error (such as `OSError`) in a `time=` loop | 222 | high | skip the scheduled sleep after a failure | RetryAfterBackoff | yes |
-| DoubleRestart | The older arguments win, and a `RuntimeError` appears in an asyncio callback | two `restart()` calls in a row, or `start()` just before the restart happens | 465-468 | low | keep one pending restart, the newest | NewestRestartWins | yes |
-| RestartOutlivesCancel | The loop runs on | `cancel()` or `stop()` after `restart()`, for example a cog that is unloaded | 417-468 | high | both drop the pending restart | NoRunAfterCancel | yes |
-| RestartLost | `restart()` does nothing and the loop stays dead | `restart()` while `after_loop` cleans up after a cancel | 470 | high | register the restart, only skip the second cancel | RestartHappens | yes |
-| StaleStop | The next run ends without running the body | `start()`, `stop()`, `cancel()` in a row, or `after_loop` raises after `stop()` | 281-286, 386 | medium | `start()` clears the flag | StopOnlyWhenAsked | yes |
-| StopExtraRun | The body runs once more, up to a day later | `stop()` while the loop sleeps | 222-251 | medium | check the flag right before the body, except for a retry | StopIsFinal | yes |
-| ChangeSkipsIteration | An iteration that is due does not run. A `time=` loop also logs a false "Clock drift detected" | `change_interval()` when the time has come but the loop has not woken up yet, for example from another loop with the same `time` | 791-794 | medium | leave an iteration that is due alone | ChangeTakesEffect | yes |
-| ChangeIgnored | The loop keeps waiting for the old time | `change_interval()` before the first iteration of a `time=` loop | 790 | medium | recompute then too | ChangeTakesEffect | yes |
-| ChangeBurst | Many iterations at once: 720 for a change from 24 h to 60 s after 12 h | `change_interval()` to an interval that is already over | 791 | medium | next iteration = the later of "last + interval" and now | NoInventedBacklog | yes |
-| BeforeErrorHidden | No error handler call, no log, `failed()` is False | `before_loop` raises | 210 | medium | report it like an error in the body | ErrorsReported | yes |
-| AfterErrorHidden | No error handler call, no log, `failed()` is False | `after_loop` raises | 281 | medium | report it like an error in the body | ErrorsReported | yes |
-| CancelInError | `after_loop` is told that nothing was cancelled. If it calls `restart()`, the cancel is lost | `cancel()` while the error handler waits | 278 | medium | set the flag there too | AfterLoopSeesCancel | yes |
-| YieldOutsideTry | `after_loop` is skipped, though it runs for a `time=` loop | `before_loop` cancels its own `seconds=` loop, or a cancel arrives right after it | 216 | low | move that `sleep(0)` into the `try` (it was there in 1.x) | AfterLoopRuns | no |
+| Name | What goes wrong | Trigger | Where | Severity | Smallest fix | Property |
+|---|---|---|---|---|---|---|
+| StaleCancelled | The next run ignores `cancel()` and `restart()` | `after_loop` raises while the loop is being cancelled, so the flag is never cleared | 281-284 | high | reset the flags in an inner `finally` | CancelEnds |
+| StaleCount | The next run skips past `count` and never ends (or ends early) | `after_loop` raises or is cancelled, so the iteration number is kept | 281-285 | high | same | CountExact |
+| RetryWaits | The retry happens at the next scheduled time, and then the body runs twice in a row | a handled error (such as `OSError`) in a `time=` loop | 222 | high | skip the scheduled sleep after a failure | RetryAfterBackoff |
+| DoubleRestart | The older arguments win, and a `RuntimeError` appears in an asyncio callback | two `restart()` calls in a row, or `start()` just before the restart happens | 465-468 | low | keep one pending restart, the newest | NewestRestartWins |
+| RestartOutlivesCancel | The loop runs on | `cancel()` or `stop()` after `restart()`, for example a cog that is unloaded | 417-468 | high | both drop the pending restart | NoRunAfterCancel |
+| RestartLost | `restart()` does nothing and the loop stays dead | `restart()` while `after_loop` cleans up after a cancel | 470 | high | register the restart, only skip the second cancel | RestartHappens |
+| StaleStop | The next run ends without running the body | `start()`, `stop()`, `cancel()` in a row, or `after_loop` raises after `stop()` | 281-286, 386 | medium | `start()` clears the flag | StopOnlyWhenAsked |
+| StopExtraRun | The body runs once more, up to a day later | `stop()` while the loop sleeps | 222-251 | medium | check the flag right before the body, except for a retry | StopIsFinal |
+| ChangeSkipsIteration | An iteration that is due does not run. A `time=` loop also logs a false "Clock drift detected" | `change_interval()` when the time has come but the loop has not woken up yet, for example from another loop with the same `time` | 791-794 | medium | leave an iteration that is due alone | ChangeTakesEffect |
+| ChangeIgnored | The loop keeps waiting for the old time | `change_interval()` before the first iteration of a `time=` loop | 790 | medium | recompute then too | ChangeTakesEffect |
+| ChangeBurst | Many iterations at once: 720 for a change from 24 h to 60 s after 12 h | `change_interval()` to an interval that is already over | 791 | medium | next iteration = the later of "last + interval" and now | NoInventedBacklog |
+| BeforeErrorHidden | No error handler call, no log, `failed()` is False | `before_loop` raises | 210 | medium | report it like an error in the body | ErrorsReported |
+| AfterErrorHidden | No error handler call, no log, `failed()` is False | `after_loop` raises | 281 | medium | report it like an error in the body | ErrorsReported |
+| CancelInError | `after_loop` is told that nothing was cancelled. If it calls `restart()`, the cancel is lost | `cancel()` while the error handler waits | 278 | medium | set the flag there too | AfterLoopSeesCancel |
+| YieldOutsideTry | `after_loop` is skipped, though it runs for a `time=` loop | `before_loop` cancels its own `seconds=` loop, or a cancel arrives right after it | 216 | low | move that `sleep(0)` into the `try` (it was there in 1.x) | AfterLoopRuns |
 
 ChangeBurst is partly a matter of taste: catching up on missed iterations is intended after a slow body (commit f1ac2580). It
 counts as a bug here because the new interval never had those iterations, and the loop was not behind.
@@ -103,8 +104,9 @@ counts as a bug here because the new interval never had those iterations, and th
   if `before_loop` keeps failing, because nothing waits between the attempts. A body that keeps failing does the same.
 - Errors in `after_loop` reach the error handler too. It is called twice in one run if both the body and `after_loop` fail.
 - `is_being_cancelled()` is True in `after_loop`, also if the error handler was interrupted.
+- `after_loop` always runs once `before_loop` has finished.
 
-## Known limits, also with every fix
+## Known limits
 
 - A stopped loop finishes its current sleep first. Until then `is_running()` is True and `start()` raises.
 - A body that calls `cancel()` and does not await anything afterwards is cancelled in `after_loop` instead, at its first await,
@@ -174,6 +176,11 @@ From this folder, with `tla2tools.jar`:
 From the root of the repository:
 
     python -m pytest tests/test_ext_tasks_loop.py
+    python -m pytest tests/test_ext_tasks_end_to_end.py
+    python -m pytest specs/tasks-loop/combinations.py
+
+In the last one, each hook calls each method before or after an await, in both kinds of loop, while other code calls a second
+method up to 5 steps later. It takes about half a minute. Its 8 parts are independent, `-k` selects some of them.
 
 ## What TLC does not check
 
@@ -182,4 +189,4 @@ From the root of the repository:
 - User code that swallows `CancelledError`, and calls from other threads.
 - `add_exception_type`, `remove_exception_type`, `clear_exception_types` and `reconnect=False`. The last one behaves like an
   unhandled error in the body.
-- That the Python code matches the model. The tests cover that for each fixed bug.
+- That the Python code matches the model. The tests cover that for each bug and for the combinations above.
