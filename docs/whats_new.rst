@@ -51,6 +51,8 @@ validated for DAVE and emits a warning at import.
   discovery could be taken for the new server's.
 - End the thread that reads voice packets when connecting fails before it has
   started, and don't miss a socket that is opened before that.
+- End the thread that reads voice packets when a socket listener is removed right
+  after a disconnect.
 
 Subclass :class:`VoiceClient` to override ``on_dave_transition_prepared``,
 ``on_dave_transition_executed`` and ``on_dave_epoch_prepared``. The
