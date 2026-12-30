@@ -78,6 +78,26 @@
       15,
       16
     ],
+    "client_status.desktop": [
+      "idle",
+      "dnd",
+      "online"
+    ],
+    "client_status.mobile": [
+      "idle",
+      "dnd",
+      "online"
+    ],
+    "client_status.vr": [
+      "idle",
+      "dnd",
+      "online"
+    ],
+    "client_status.web": [
+      "idle",
+      "dnd",
+      "online"
+    ],
     "embed.type": [
       "rich",
       "image",
@@ -242,6 +262,21 @@
       4,
       5
     ],
+    "message_create.channel_type": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16
+    ],
     "message_interaction.type": [
       1,
       2,
@@ -263,6 +298,12 @@
     "overwrite.type": [
       0,
       1
+    ],
+    "presence_update.status": [
+      "idle",
+      "dnd",
+      "online",
+      "offline"
     ],
     "shared_client_theme.base_theme": [
       0,
