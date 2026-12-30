@@ -192,16 +192,19 @@ class FFmpegAudio(AudioSource):
         self._current_error: Optional[Exception] = None
         self._stopped: bool = False
 
+        # These threads mustn't hold a reference to this source, or it would never be cleaned up when it's dropped.
         if piping_stdin:
             n = f'popen-stdin-writer:pid-{self._process.pid}'
             self._stdin = self._process.stdin
-            self._pipe_writer_thread = threading.Thread(target=self._pipe_writer, args=(source,), daemon=True, name=n)
+            args = (source, self._process)
+            self._pipe_writer_thread = threading.Thread(target=self._pipe_writer, args=args, daemon=True, name=n)
             self._pipe_writer_thread.start()
 
         if piping_stderr:
             n = f'popen-stderr-reader:pid-{self._process.pid}'
             self._stderr = self._process.stderr
-            self._pipe_reader_thread = threading.Thread(target=self._pipe_reader, args=(stderr,), daemon=True, name=n)
+            args = (self._stderr, stderr)
+            self._pipe_reader_thread = threading.Thread(target=self._pipe_reader, args=args, daemon=True, name=n)
             self._pipe_reader_thread.start()
 
     def _spawn_process(self, args: Any, **subprocess_kwargs: Any) -> subprocess.Popen:
@@ -280,38 +283,37 @@ class FFmpegAudio(AudioSource):
                 getattr(proc, 'returncode', 'unknown'),
             )
 
-    def _pipe_writer(self, source: io.BufferedIOBase) -> None:
-        while self._process:
-            data = source.read(self.BLOCKSIZE)
+    @classmethod
+    def _pipe_writer(cls, source: io.BufferedIOBase, process: subprocess.Popen) -> None:
+        stdin: IO[bytes] = process.stdin  # type: ignore # this thread is only started when stdin is a pipe
+        while True:
+            data = source.read(cls.BLOCKSIZE)
             if not data:
-                if self._stdin is not None:
-                    self._stdin.close()
+                stdin.close()
                 return
             try:
-                if self._stdin is not None:
-                    self._stdin.write(data)
+                stdin.write(data)
             except Exception:
-                _log.debug('Write error for %s, this is probably not a problem', self, exc_info=True)
+                _log.debug('Write error for ffmpeg process %s, this is probably not a problem', process.pid, exc_info=True)
                 # at this point the source data is either exhausted or the process is fubar
-                self._process.terminate()
+                process.terminate()
                 return
 
-    def _pipe_reader(self, dest: IO[bytes]) -> None:
-        while self._process:
-            if self._stderr is None:
-                return
+    @classmethod
+    def _pipe_reader(cls, stderr: IO[bytes], dest: IO[bytes]) -> None:
+        while True:
             try:
-                data: bytes = self._stderr.read(self.BLOCKSIZE)
+                data = stderr.read(cls.BLOCKSIZE)
             except Exception:
-                _log.debug('Read error for %s, this is probably not a problem', self, exc_info=True)
+                _log.debug('Read error for the stderr of ffmpeg, this is probably not a problem', exc_info=True)
                 return
             if not data:
                 return
             try:
                 dest.write(data)
             except Exception:
-                _log.exception('Write error for %s', self)
-                self._stderr.close()
+                _log.exception('Write error for the stderr of ffmpeg')
+                stderr.close()
                 return
 
     def _interrupt(self) -> None:

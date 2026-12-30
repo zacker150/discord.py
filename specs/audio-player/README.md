@@ -65,7 +65,7 @@ wrong.
 | `CleanupBeforeSpawn` | "Exception ignored in `__del__`" is printed. Not modeled. | `FFmpegPCMAudio('file', pipe=True)`, which rightly raises TypeError | player.py:219, 244 | low | `cleanup()` no longer checks the exit code, whose result it ignored | none | yes |
 | `ExitRace` | `after` gets None although ffmpeg failed. | Nearly always: 50 of 50 runs with a real ffmpeg and a missing file, on Windows and on Linux | player.py:222 | high | Wait for the exit once the output has ended | `FailureReported` | yes |
 | `ReaderSpins` | The thread that copies stderr uses a whole CPU: 66,554 empty writes in half a second. | From the end of ffmpeg until `cleanup()`, which is long during a pause | player.py:309 | medium | Stop at the end of stderr | `HelpersEnd` | yes |
-| `HelperOwnsSource` | A source that nobody uses any more keeps its ffmpeg process and thread forever. | It has a helper thread and was replaced through `source`, or never played | player.py:195, 201 | high | The helper threads don't refer to the source | `NothingLeft` | no |
+| `HelperOwnsSource` | A source that nobody uses any more keeps its ffmpeg process and thread forever. | It has a helper thread and was replaced through `source`, or never played | player.py:195, 201 | high | The helper threads don't refer to the source | `NothingLeft` | yes |
 | `WriterCrash` | An unhandled exception is printed from the writer thread. | `cleanup()` before the stream ends, or ffmpeg quits early | player.py:289, 297 | low | Ignore errors when closing | `NoCrash` | no |
 | `StreamError` | The audio never ends. | Reading the user's stream raises, with `pipe=True` | player.py:286 | high | Close stdin and report the error to `after` | `SongEnds` | no |
 | `HiddenError` | `after` gets None although ffmpeg failed. | The source is a `PCMVolumeTransformer`, as in the basic_voice example | player.py:805, 711 | medium | The transformer passes on the error of its source | `FailureReported` | no |
@@ -88,6 +88,7 @@ wrong.
 - `stop()` ends ffmpeg at once, also when it stalls.
 - `after` gets the failures of ffmpeg.
 - `after` waits for ffmpeg to exit once its output has ended. See the known limits.
+- A source that is replaced or never played takes its ffmpeg process with it.
 
 ## Tests
 
