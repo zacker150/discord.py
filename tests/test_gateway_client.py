@@ -514,7 +514,7 @@ async def test_rejected_session_of_a_shard_leaves_its_resume_url(gateway):
     await first.close(4009)
 
     await gateway.connection(3, login=True)
-    assert gateway.history == [DEFAULT] * 3
+    assert gateway.history == [DEFAULT, DEFAULT, 'pause', DEFAULT]
     await until(lambda: len(gateway.sessions) == 2, 'a new session')
     await closed(client, task)
 

@@ -174,8 +174,8 @@ The fixes leave these as they were:
 For a client that stays open, these are different:
 
 - After 4007 and 4009 the client starts a new session, so READY comes instead of RESUMED.
-- Without sharding, after an attempt that didn't log in there is a pause (up to 2 s at first), and the next attempt goes to
-  the default gateway. After a refused RESUME the pause is 1 to 5 s.
+- After an attempt that didn't log in there is a pause (up to 2 s at first), and the next attempt goes to the default
+  gateway. After a refused RESUME the pause is 1 to 5 s.
 - An attempt that is cancelled or times out after the connection opened now closes that connection. It sends the close
   frame and doesn't wait for the answer (`cancelled_attempt_with_silent_server`).
 - With `reconnect=False`, a lost connection ends `connect()`.

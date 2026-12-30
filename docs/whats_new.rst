@@ -176,6 +176,9 @@ Shards:
   new session, the shard resumed at the default gateway.
 - Try the default gateway if a shard's address for resuming ends each connection before
   the shard is logged in. The shard tried the same address forever.
+- Pause between the attempts of a shard if Discord accepts the connection but ends it
+  before the shard is logged in. If Discord refuses to resume a session, the pause is 1
+  to 5 seconds.
 
 .. _vp2p7p1:
 

@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import random
 
 import aiohttp
 import yarl
@@ -151,9 +152,22 @@ class Shard:
         await self.close()
         self._dispatch('shard_disconnect', self.id)
 
-    async def _handle_reconnect(self, e: ReconnectWebSocket) -> None:
+    async def _handle_reconnect(self, e: ReconnectWebSocket, *, resuming: bool = False) -> None:
         if e.lost is not None and not self._reconnect:
             return await self._handle_disconnect(e.lost)
+
+        if self._client.is_closed():
+            return
+
+        if not self.ws._logged_in:
+            if resuming and not e.resume:
+                # Discord answered, but the session is gone. That happens once per session, so it needs no backoff.
+                # A new session that is refused does, because Discord limits how many a bot can start per day
+                retry = random.uniform(1.0, 5.0)
+            else:
+                retry = self._backoff.delay()
+            _log.info('Attempting a reconnect for shard ID %s in %.2fs', self.id, retry)
+            await asyncio.sleep(retry)
 
         self._request(EventType.resume if e.resume else EventType.identify, e)
 
@@ -170,8 +184,7 @@ class Shard:
         if isinstance(e, OSError) and e.errno in (54, 10054):
             # If we get Connection reset by peer then always try to RESUME the connection.
             exc = ReconnectWebSocket(self.id, resume=True)
-            self._request(EventType.resume, exc)
-            return
+            return await self._handle_reconnect(exc)
 
         if isinstance(e, ConnectionClosed):
             if e.code == 4014:
@@ -187,11 +200,12 @@ class Shard:
         self._request(EventType.reconnect, e)
 
     async def worker(self) -> None:
+        resuming = self.ws.session_id is not None
         while not self._client.is_closed():
             try:
                 await self.ws.poll_event()
             except ReconnectWebSocket as e:
-                await self._handle_reconnect(e)
+                await self._handle_reconnect(e, resuming=resuming)
                 break
             except self._handled_exceptions as e:
                 await self._handle_disconnect(e)
@@ -222,7 +236,7 @@ class Shard:
             self.ws = await asyncio.wait_for(coro, timeout=60.0)
         except ReconnectWebSocket as e:
             self.ws._logged_in = False
-            retry = self._handle_reconnect(e)
+            retry = self._handle_reconnect(e, resuming=bool(params))
         except self._handled_exceptions as e:
             self.ws._logged_in = False
             retry = self._handle_disconnect(e)
