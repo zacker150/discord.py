@@ -727,3 +727,30 @@ def test_a_slow_body_is_caught_up_also_when_it_sets_its_interval():
         assert ran[:3] == [0, 30, 60] and ran.count(60) == 11 and ran[-1] == 65, ran
 
     run(scenario)
+
+
+# BeforeErrorHidden
+
+
+def test_an_error_in_before_loop_is_reported():
+    async def scenario(loop):
+        seen = []
+
+        @tasks.loop(seconds=5)
+        async def job():
+            pass
+
+        @job.before_loop
+        async def before():
+            raise ValueError('setup failed')
+
+        @job.error
+        async def error(exc):
+            seen.append(exc)
+
+        job.start()
+        await settle()
+        assert not job.is_running()
+        assert seen and job.failed(), f'error handler calls: {seen}, failed(): {job.failed()}'
+
+    run(scenario)
