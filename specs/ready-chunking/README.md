@@ -40,7 +40,7 @@ constant `Fixed` names the bugs that are treated as fixed: `{}` is the library a
 
 | Property | In plain words |
 | --- | --- |
-| `GuildEventsAreTrue` | `on_guild_available` and `on_guild_join` say what really happened, and never name a removed guild. |
+| `GuildEventsAreTrue` | `on_guild_available` and `on_guild_join` say what really happened, never name a removed guild, and have the `Guild` object that is in the cache. |
 | `ReadyIsNotEarly` | `on_ready` comes only after every shard's latest READY was worked through. |
 | `OneReadyTask` | A shard never has two ready tasks that both go on. |
 | `NotReadyWhenClosed` | A closed client isn't ready. `on_ready` and `on_shard_ready` don't come once `close()` was called. |
@@ -79,7 +79,7 @@ fixes all other bugs and fails with the property given here (for a liveness prop
 | `SendKillsReady` | The ready task dies. `on_ready` never comes, no guild event ever again, and the guild never gets its members. | `state.py:618`, `1912` | A member request fails to send, and the session is then resumed. | `ClientBecomesReady` | high |
 | `LateGuild` | The guild is dropped: no event, no members. | `state.py:613-641`, `1907-1935` | A guild arrives while the ready task waits for members. Since Python 3.12 also in the instant when the 2 s run out. | `GuildsAreAnnounced` | high |
 | `ShardClear` | Callers of `chunk()` wait forever, and the new session never asks for the members. | `state.py:1951-1953` | A shard gets a new session after `on_ready`, while a request is open. | `NoRequestFromOldSession` | high |
-| `WrongEvent` | `on_guild_join` for a guild that went down, `on_guild_available` for one the bot just joined or was removed from, or for one of the old session. | `state.py:621-637`, `1301`, `1915-1931`, `1955` | A guild changes while its members load, or the bot joins one before `on_ready`. | `GuildEventsAreTrue` | medium |
+| `WrongEvent` | `on_guild_join` for a guild that went down, `on_guild_available` for one the bot just joined or was removed from. An event can have the `Guild` object of an old session, or `on_guild_join` is lost with that session. | `state.py:621-637`, `1301`, `1915-1931`, `1955` | A guild changes while its members load, or a new session starts meanwhile, or the bot joins one before `on_ready`. | `GuildEventsAreTrue` | medium |
 | `OwnedSend` | Everybody who joined the request waits forever, and so do later callers. It was never sent. | `state.py:1279-1283` | The first caller's send fails, or that caller is cancelled while the send limit holds it back. | `CallsEnd` | medium |
 | `LostWakeup` | `chunk()` waits forever and `query_members()` for 30 s, for an answer that already came. | `state.py:145-161`, `598-601`, `1283-1287` | The request ends before its send returns: by a READY during the send limit, or because the answer is faster than a full send buffer. | `CallsEnd` | medium |
 | `Evicted` | `chunk()` waits forever. | `state.py:1345-1365`, `1431` | The bot is removed from the guild meanwhile. | `CallsEnd` | medium |
@@ -99,12 +99,12 @@ This is what each name in `Fixed` stands for.
 
 | Bug | Fix |
 | --- | --- |
-| `NoAnswer` | Send the request again when Discord gives a reason to. RATE_LIMITED: after its `retry_after`. RESUMED, or the end of a guild's outage: 30 s after the last send, which is Discord's limit for such requests. An answer that comes before that still counts. There is no other timer. |
+| `NoAnswer` | Send the request again when Discord gives a reason to. RATE_LIMITED: after its `retry_after`. RESUMED, or the end of a guild's outage: 30 s after the last send, which is Discord's limit for such requests. An answer that comes before that still counts. Neither of them shortens the wait after a RATE_LIMITED. There is no other timer. |
 | `GatherCancel` | `asyncio.wait` instead of `asyncio.gather`. It doesn't cancel the tasks it waits for. |
 | `SendKillsReady`, `SendKillsEvent` | If the library itself needs the members, a request that failed to send stays registered, and the RESUMED sends it again. A later `chunk()` sends it at once. Only callers of `chunk()` get the error. |
 | `LateGuild` | When the 2 s run out, take a guild that is in the queue anyway. If there is none, delete the queue right there, so that later guilds are handled as usual. |
 | `ShardClear` | Always end the shard's old requests on READY. |
-| `WrongEvent` | Remember for each guild whether the bot joined it. Check the cache before the event. Start each READY with a new queue. |
+| `WrongEvent` | Remember each guild that the bot joined until `on_guild_join`, also if a new session starts. Dispatch an event only for the `Guild` object that is in the cache. Start each READY with a new queue. |
 | `OwnedSend` | The send runs in a task of the request, not of the first caller. If it fails, every caller gets the error. |
 | `LostWakeup` | A request remembers that it has ended. |
 | `Evicted` | End the guild's requests when the bot is removed, and start none after that. |
@@ -113,13 +113,15 @@ This is what each name in `Fixed` stands for.
 | `Phantom` | On READY, remove the shard's guilds before adding the listed ones. |
 | `Closing` | Dispatch no guild event, `on_ready` or `on_shard_ready` once `close()` was called. After the sockets are closed: cancel and forget the ready tasks, end all requests, clear `_ready`. `clear()` ends requests too. |
 | `QueryLeak` | `finally: self._chunk_requests.pop(...)`. |
-| `CacheIgnored` | Turn on caching for the shared request, and cache what already arrived. |
+| `CacheIgnored` | Turn on caching for the shared request, and cache what already arrived. Until then, keep that up to date when a member leaves or changes. |
 
 It isn't enough to log a failed send and go on. The bot becomes ready, but the guild never gets its members. TLC then
 finds an error in `Faults.cfg`: `RestMembers` fails.
 
 A guild counts as joined if GUILD_CREATE doesn't say `unavailable: false` and the guild isn't cached. READY lists every
-guild the bot is in, so a guild from READY is never mistaken for a new one, whatever Discord puts in that field.
+guild the bot is in, so a guild from READY is never mistaken for a new one, whatever Discord puts in that field. If the bot
+joins a guild and a new session starts before `on_guild_join`, READY lists the guild too. The event then comes with the
+GUILD_CREATE of the new session. Dropping it would be wrong: the bot would never hear that it joined the guild.
 
 ## Looked like bugs, but aren't
 
@@ -139,20 +141,21 @@ ran with 4 workers.
 
 | Config | Limits | States generated | Distinct | Time |
 | --- | --- | --- | --- | --- |
-| `ReadyChunking` | 2 callers, 2 READYs, 1 guild task, 1 change, close | 7,236,225 | 894,830 | 1 min 15 s |
-| `Faults` | 2 callers, 1 READY, 1 change, 2 faults | 274,647 | 41,672 | 6 s |
-| `Queries` | 1 caller, 1 query, 2 READYs, 1 change, 1 fault | 1,312,238 | 164,595 | 17 s |
-| `Restarts` | 3 READYs, 1 guild task, 2 changes | 304,270 | 59,240 | 10 s |
-| `Reopened` | 1 caller, 2 READYs, 1 guild task, 1 change, close and reopen | 1,489,398 | 240,232 | 22 s |
-| `OldPython` | as `Reopened`, on Python 3.11 and older | 1,489,398 | 240,232 | 19 s |
-| `TwoGuilds` | 2 guilds, 2 READYs, 1 guild task, 1 change | 510,619 | 111,893 | 12 s |
-| `Larger` | 1 caller, 2 READYs, 2 guild tasks, 2 changes, 2 faults | 32,446,131 | 4,439,318 | 5 min 36 s |
-| `OneShard` | sharded: 1 caller, 3 READYs, 1 guild task, close and reopen | 6,737,743 | 838,103 | 1 min 11 s |
-| `TwoShards` | 2 shards with 1 guild each, 3 READYs, close | 442,839 | 90,443 | 10 s |
-| `TwoShardsReopened` | 2 shards, 1 guild, 4 READYs, close and reopen | 954,982 | 190,461 | 14 s |
-| `LargerShards` | 2 shards with 1 guild each, 3 READYs, 1 change, 1 fault | 6,597,569 | 1,080,889 | 2 min 17 s |
-| `Liveness` | temporal formulas: 1 caller, 1 READY, 1 guild task, 1 change, 1 fault | 52,629 | 10,626 | 7 s |
-| `LivenessShards` | temporal formulas: 2 shards, 1 guild, 2 READYs, 1 fault | 7,238 | 2,063 | 4 s |
+| `ReadyChunking` | 2 callers, 2 READYs, 1 guild task, 1 change, close | 6,979,199 | 863,039 | 1 min 19 s |
+| `Faults` | 2 callers, 1 READY, 1 change, 2 faults | 274,647 | 41,672 | 7 s |
+| `Queries` | 1 caller, 1 query, 2 READYs, 1 change, 1 fault | 1,347,770 | 169,271 | 23 s |
+| `Caching` | 2 callers, one with `cache=True`, 2 READYs, 1 change, 1 fault | 1,568,650 | 222,856 | 22 s |
+| `Restarts` | 3 READYs, 1 guild task, 2 changes | 264,440 | 51,158 | 8 s |
+| `Reopened` | 1 caller, 2 READYs, 1 guild task, 1 change, close and reopen | 1,429,952 | 230,385 | 22 s |
+| `OldPython` | as `Reopened`, on Python 3.11 and older | 1,429,952 | 230,385 | 20 s |
+| `TwoGuilds` | 2 guilds, 2 READYs, 1 guild task, 1 change | 501,183 | 109,457 | 14 s |
+| `Larger` | 1 caller, 2 READYs, 2 guild tasks, 2 changes, 2 faults | 27,079,555 | 3,697,741 | 5 min 20 s |
+| `OneShard` | sharded: 1 caller, 3 READYs, 1 guild task, close and reopen | 6,737,743 | 838,103 | 1 min 26 s |
+| `TwoShards` | 2 shards with 1 guild each, 3 READYs, close | 442,839 | 90,443 | 13 s |
+| `TwoShardsReopened` | 2 shards, 1 guild, 4 READYs, close and reopen | 954,982 | 190,461 | 20 s |
+| `LargerShards` | 2 shards with 1 guild each, 3 READYs, 1 change, 1 fault | 6,691,553 | 1,098,713 | 2 min 12 s |
+| `Liveness` | temporal formulas: 1 caller, 1 READY, 1 guild task, 1 change, 1 fault | 52,629 | 10,626 | 8 s |
+| `LivenessShards` | temporal formulas: 2 shards, 1 guild, 2 READYs, 1 fault | 7,238 | 2,063 | 5 s |
 
 `OldPython` with all fixes is the same search as `Reopened`, because the model has no ignored cancellations once
 `SwallowedCancel` is fixed. In the library, an old ready task still ignores its cancellation there, takes one guild from its
@@ -190,9 +193,9 @@ python run_all.py "java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC -workers 4
 
 ## Left out
 
-- The contents of guilds and members, and members that join or leave while a guild loads.
+- The contents of guilds and members, and members that join, leave or change while a guild loads.
 - The length of timers. A timeout can fire at any time, so the model allows more orders than the real clock does. So TLC
-  doesn't check that a guild is asked at most once in 30 s.
+  doesn't check that a guild is asked at most once in 30 s, or that the wait after a RATE_LIMITED is kept.
 - The send limit itself and the order of sends. A send takes any time, then succeeds or raises.
 - A request sent on the new connection before its RESUMED. The fix for `NoAnswer` doesn't send it again.
 - The socket, the reconnect loop and the shard supervisor. Other models cover them.
