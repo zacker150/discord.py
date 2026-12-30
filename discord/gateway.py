@@ -1136,6 +1136,9 @@ class DiscordVoiceWebSocket:
         state = self._connection
 
         try:
+            if op == self.MLS_EXTERNAL_SENDER:
+                with state.dave_lock:
+                    state.dave_external_sender = payload
             if state.dave_session is not None:
                 await self._handle_dave_binary(op, msg)
         except Exception:  # noqa: BLE001 - contain handler failures at the polling boundary

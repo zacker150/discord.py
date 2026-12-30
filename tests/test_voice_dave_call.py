@@ -212,3 +212,36 @@ async def test_bot_and_server_stop_missing_each_other(commit_time):
         running.cancel()
         assert joined, f'{server.welcomes} welcomes, {len(voice.transitions(INVALID))} refused'
         assert server.welcomes == 2
+
+
+# --- The external sender ---------------------------------------------------
+
+
+async def test_sender_that_comes_before_the_call_is_encrypted():
+    async with FakeDiscord(version=0) as discord:
+        voice, group = await join(discord)
+        assert await group.heard() == 'plaintext'
+        voice.send(PREPARE_EPOCH, {'epoch': 1, 'protocol_version': 1})
+        await voice.settle()
+        assert await group.admit(1)
+        assert discord.bot.dave_epoch == group.epoch
+
+
+async def test_sender_that_changes_while_the_bot_is_in_a_group():
+    # davey refuses it until the group is gone.
+    async with FakeDiscord() as discord:
+        voice, group = await join(discord)
+        assert await group.admit(1)
+        other = Group(voice)
+        voice.send(EXTERNAL_SENDER, other.mls.sender)
+        voice.send(PREPARE_EPOCH, {'epoch': 1, 'protocol_version': 1})
+        await voice.settle()
+        assert await other.admit(2)
+        assert discord.bot.dave_epoch == other.epoch
+
+
+async def test_sender_of_the_last_server_is_forgotten():
+    async with FakeDiscord() as discord:
+        await join(discord)
+        await discord.move(200)
+        assert discord.state.dave_external_sender is None
