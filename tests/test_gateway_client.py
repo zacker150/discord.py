@@ -6,6 +6,7 @@ import contextlib
 import gc
 import json
 import threading
+import time
 import types
 
 import aiohttp
@@ -21,6 +22,7 @@ from fake_gateway_server import (
     HEARTBEAT,
     IDENTIFY,
     INVALID_SESSION,
+    LIMIT,
     RECONNECT,
     RESUME,
     RESUME_HOST,
@@ -103,10 +105,12 @@ async def clean_up_with(client, run):
 
 async def clear_at_once(client):
     """clear() in the very first turn of the event loop in which it works. The old connect() may still be waking up."""
+    end = time.monotonic() + LIMIT
     while True:
         try:
             return client.clear()
         except discord.ClientException:
+            assert time.monotonic() < end, f'clear() still raises after {LIMIT:.0f} s'
             await asyncio.sleep(0)
 
 
@@ -941,7 +945,7 @@ async def reopened_while_held(gateway, hook, *, cls=HeldClient, reconnect=True):
     async with client:
         old = gateway.start(client, reconnect=reconnect)
         await gate.reached()
-        await client.close()
+        await close(client)
     reopen(client)
     async with client:
         new = gateway.start(client, reconnect=reconnect)
