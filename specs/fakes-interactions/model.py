@@ -43,6 +43,38 @@ def compact(dot):
     Path('graph.txt').write_bytes(('\n'.join(lines) + '\n').encode())
 
 
+EDITS = [
+    ('Reject(i,400,40060)', r'Empty(i,201,0) /\ UNCHANGED store'),
+    ('Reject(i,404,10062)', r'Empty(i,200,0) /\ UNCHANGED store'),
+    ('Reject(i,404,10015)', r'Empty(i,202,0) /\ UNCHANGED store'),
+    ('Reject(i,404,10008)', r'Empty(i,200,0) /\ UNCHANGED store'),
+    ('<<i,200,0,1,original,flags>>', '<<i,200,0,1,2,0>>'),
+    ("flags' = Private(i)", "flags' = 0"),
+    ('<<i,200,0,2,3,Private(i)>>', '<<i,200,0,1,2,0>>'),
+    ('sent + 1', 'sent'),
+    ('Reject(i,400,40094)', r'Empty(i,200,0) /\ UNCHANGED store'),
+    ('Reject(i,400,50035)', r'Empty(i,200,0) /\ UNCHANGED store'),
+    ('THEN 5 ELSE 4', 'THEN 4 ELSE 4'),
+    ('THEN 200 ELSE 204', 'THEN 200 ELSE 201'),
+    ('Reject(i,400,40060)', 'Reject(i,404,10062)'),
+    ('Empty(i,204,0)', 'Empty(i,200,0)'),
+    ('age + 1', '2'),
+    ("<<i,200,0,3,0,flags'>>", '<<i,200,0,1,2,0>>'),
+    ("<<i,200,0,1,2,flags'>>", "<<i,200,0,1,3,flags'>>"),
+    ("<<i,200,0,1,3,flags'>>", '<<i,204,0,0,0,0>>'),
+    ('<<i,200,0,2,3,Private(i)>>', '<<i,200,0,2,3,0>>'),
+    ('Reject(i,404,10008)', 'Reject(i,400,10008)'),
+    ('Reject(i,400,40094)', 'Reject(i,400,50035)'),
+    ('Reject(i,400,50035)', 'Reject(i,404,10062)'),
+    ("flags' = 0", "flags' = flags"),
+    ("sent' = sent + 1", "sent' = 5"),
+    ("original' = 3", "original' = 2"),
+    ('Empty(12,0,0)', 'Empty(12,204,0)'),
+    ("phase' = 1 - phase", "phase' = phase"),
+    (r'UNCHANGED store /\ Empty(i,s,c)', r"UNCHANGED <<ack,original,sent>> /\ flags' = 0 /\ Empty(i,s,c)"),
+]
+
+
 def mutants(runner, tmp):
     config = Path('Interactions.cfg').read_text().splitlines()
     pairs = []
@@ -52,11 +84,23 @@ def mutants(runner, tmp):
         key = 'INVARIANT' if prop == 'Limit' else 'PROPERTY'
         cfg.write_text(f'{config[0]}\nCONSTANT Fault = "{fault.replace("Reply", "")}"\n{key} {prop}\n')
         pairs.append(f'{cfg}:Interactions.tla')
+    # Only mutate the transition relation. Keep the postconditions identical.
+    source, contracts = Path('Interactions.tla').read_text().split('\\* Independent postconditions')
+    for i, (before, after) in enumerate(EDITS):
+        assert source.count(before) == 1, before
+        name = f'Change{i}'
+        module = tmp / (name + '.tla')
+        cfg = tmp / (name + '.cfg')
+        cfg.write_text(f'{config[0]}\n{config[1]}\nPROPERTY Exact\n')
+        changed = source.replace(before, after).replace('MODULE Interactions', 'MODULE ' + name)
+        module.write_text(changed + '\\* Independent postconditions' + contracts)
+        pairs.append(f'{cfg}:{module}')
     subprocess.run([*runner, '--all', str(tmp), *pairs, '--', '-noGenerateSpecTE'])
     for pair in pairs:
-        log = Path(pair.split(':Interactions')[0]).with_suffix('.log')
+        log = Path(pair.split(':')[0]).with_suffix('.log')
         reasons = [line for line in log.read_text().splitlines() if 'violated' in line]
-        assert reasons, log.read_text()
+        expected = 'Exact' if log.stem.startswith('Change') else 'Once' if log.stem == 'Retry' else log.stem
+        assert reasons and expected in reasons[0], log.read_text()
         print(
             log.stem,
             reasons[0],

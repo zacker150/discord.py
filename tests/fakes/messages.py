@@ -6,6 +6,7 @@ import datetime
 import re
 from copy import deepcopy
 from dataclasses import dataclass
+from functools import wraps
 from urllib.parse import quote
 
 from fakes import payloads
@@ -234,20 +235,22 @@ def embeds(items):
     check(total <= 6000, 'Embeds too large')
 
 
-def mentions(message, allowed, defaults, refresh):
-    text = message['content']
+def mentions(message, allowed, defaults, refresh, reply_author):
+    texts = [message['content']]
 
     def collect(value):
         if isinstance(value, list):
-            return ''.join(map(collect, value))
-        if isinstance(value, dict):
+            for child in value:
+                collect(child)
+        elif isinstance(value, dict):
             if value.get('type') == 10:
-                return value['content']
-            return collect(list(value.values()))
-        return ''
+                texts.append(value['content'])
+            else:
+                for key in ('items', 'components'):
+                    collect(value.get(key))
 
     if message['flags'] & V2:
-        text = collect(message['components'])
+        collect(message['components'])
     if allowed is None:
         allowed = {'parse': defaults}
     check(type(allowed.get('replied_user', False)) is bool, 'Invalid replied_user')
@@ -260,19 +263,27 @@ def mentions(message, allowed, defaults, refresh):
         check(not (ids and key in parse), 'Conflicting mentions')
         if not refresh:
             continue
-        found = [i for i in dict.fromkeys(re.findall(pattern, text)) if snowflake(i) and (key in parse or i in ids)]
+        matches = (i for text in texts for i in re.findall(pattern, text))
+        found = [i for i in dict.fromkeys(matches) if snowflake(i) and (key in parse or i in ids)]
         if key == 'users':
-            message['mentions'] = [payloads.user(i) for i in found]
+            users = {i: payloads.user(i) for i in found}
+            if reply_author and allowed.get('replied_user'):
+                users[reply_author['id']] = deepcopy(reply_author)
+            message['mentions'] = list(users.values())
         else:
             message['mention_roles'] = found
     if refresh:
-        message['mention_everyone'] = 'everyone' in parse and bool(re.search(r'@(?:everyone|here)\b', text))
+        message['mention_everyone'] = 'everyone' in parse and any(re.search(r'@(?:everyone|here)\b', text) for text in texts)
 
 
-def attachments(data, previous, files, new_id, at, voice, limit):
+def attachments(data, previous, files, new_id, at, voice, limit, append):
     existing = {a['id']: deepcopy(a) for a in previous}
     pending = dict(files or {})
-    meta = data.get('attachments', [{'id': i} for i in pending])
+    if 'attachments' in data:
+        meta = data['attachments']
+    else:
+        meta = [{'id': i} for i in existing] if append else []
+        meta.extend({'id': i} for i in pending)
     check(isinstance(meta, list), 'Invalid attachments')
     check(max(len(meta), len(pending)) <= 10, 'Too many attachments', 30015)
     result = []
@@ -315,6 +326,59 @@ def attachments(data, previous, files, new_id, at, voice, limit):
     return result
 
 
+def timestamp(at):
+    return datetime.datetime.fromtimestamp(at if at >= 1420070400 else 1700000000 + at, datetime.timezone.utc)
+
+
+def create_poll(data, at):
+    """Project creation fields to a fresh poll with no votes."""
+    question = data['question']
+    check(set(question) == {'text'}, 'Poll questions support text only')
+    string(question['text'], 300)
+    duration = data.get('duration', 24)
+    # discord.py encodes even whole hours as JSON floating-point numbers.
+    if type(duration) is float and duration.is_integer():
+        duration = int(duration)
+    hours = integer(duration, 1, 32 * 24)
+    multiple = data.get('allow_multiselect', False)
+    check(type(multiple) is bool, 'Invalid poll multiselect')
+    layout = integer(data.get('layout_type', 1), 1, 1)
+    answers = []
+    for ident, entry in enumerate(array(data['answers'], 10, 1), 1):
+        media = entry['poll_media']
+        string(media['text'], 55)
+        if 'emoji' in media:
+            emoji = media['emoji']
+            check(
+                isinstance(emoji, dict) and (snowflake(emoji.get('id')) or isinstance(emoji.get('name'), str)),
+                'Invalid poll emoji',
+            )
+        answers.append(dict(answer_id=ident, poll_media=media))
+    return dict(
+        question=question,
+        answers=answers,
+        expiry=(timestamp(at) + datetime.timedelta(hours=hours)).isoformat(),
+        allow_multiselect=multiple,
+        layout_type=layout,
+        results=dict(is_finalized=False, answer_counts=[]),
+    )
+
+
+def validate_fields(method):
+    """Expose one error type to every transport, including for missing nested fields."""
+
+    @wraps(method)
+    def checked(*args, **kwargs):
+        try:
+            return method(*args, **kwargs)
+        except Invalid:
+            raise
+        except (KeyError, TypeError, AttributeError, IndexError, ValueError, OverflowError) as exc:
+            raise Invalid(f'Invalid field: {exc}') from exc
+
+    return checked
+
+
 @dataclass
 class Source:
     context: dict
@@ -325,17 +389,21 @@ class Source:
 class MessageStore:
     """Store serialized messages, with source defaults and suppressed embeds kept separately."""
 
-    def __init__(self):
+    def __init__(self, *, append_files=True):
+        self.append_files = append_files
         self.messages: dict[str, dict] = {}
         self.sources: dict[str, Source] = {}
         self.events = []
 
+    @validate_fields
     def delete(self, message):
+        message = self.messages[message['id']]
         del self.messages[message['id']]
         self.sources.pop(message['id'], None)
         if not message['flags'] & EPHEMERAL:
             self.events.append(('MESSAGE_DELETE', dict(id=message['id'], channel_id=message['channel_id'])))
 
+    @validate_fields
     def write(
         self,
         data,
@@ -352,7 +420,7 @@ class MessageStore:
         limit=DEFAULT_UPLOAD,
         mask=None,
         loading=False,
-        allow_null=False,
+        allow_null=True,
         allow_stickers=True,
         v2_files=True,
         incoming=False,
@@ -362,7 +430,13 @@ class MessageStore:
         # The caller supplies the effective author, channel and route-specific capabilities.
         check(isinstance(data, dict), 'Expected a message object')
         data = deepcopy(data)
-        if previous:
+        if previous is not None:
+            previous = self.messages[previous['id']]
+            check('poll' not in previous, 'Cannot edit a poll message', 520003)
+            if 'flags' in data and data['flags'] is None:
+                data['flags'] = 0
+            if 'attachments' in data and data['attachments'] is None:
+                data['attachments'] = []
             check(channel == previous['channel_id'], 'Unknown message', 10008, 404)
         flags = data.get('flags', 0)
         check(type(flags) is int, 'Invalid flags')
@@ -378,9 +452,7 @@ class MessageStore:
             if 'flags' in data:
                 msg['flags'] = (msg['flags'] & ~4) | (flags & (4 | V2))
             msg['flags'] &= ~LOADING
-            msg['edited_timestamp'] = datetime.datetime.fromtimestamp(
-                at if at >= 1420070400 else 1700000000 + at, datetime.timezone.utc
-            ).isoformat()
+            msg['edited_timestamp'] = timestamp(at).isoformat()
         else:
             msg = payloads.message(
                 new_id(at),
@@ -392,8 +464,10 @@ class MessageStore:
             msg.update(deepcopy(fields or {}))
             if 'message_reference' in data:
                 ref = data['message_reference']
+                check(ref.get('type', 0) == 0, 'Forwarding is not modelled')
                 target = self.messages.get(str(ref['message_id']))
                 if target and target['channel_id'] == channel and not target['flags'] & EPHEMERAL:
+                    check(target['type'] in (0, 19, 20, 21, 23, 46), 'Cannot reply to a system message')
                     msg.update(type=19, message_reference=dict(channel_id=channel, message_id=target['id']))
                 else:
                     check(not ref.get('fail_if_not_exists', True), 'Unknown message', 10008, 404)
@@ -418,15 +492,13 @@ class MessageStore:
                 msg.pop('poll', None)
             else:
                 check(isinstance(data['poll'], dict), 'Invalid poll')
-                msg['poll'] = data['poll']
+                msg['poll'] = create_poll(data['poll'], at)
         string(msg['content'], 2000)
         embeds(msg['embeds'])
-        if previous and files:
-            check('attachments' in data, 'List retained and new attachments on edit')
-        if incoming and previous and 'attachments' in data and data['attachments'] is None:
-            data['attachments'] = []
         if files or 'attachments' in data:
-            msg['attachments'] = attachments(data, msg['attachments'], files, new_id, at, msg['flags'] & VOICE, limit)
+            msg['attachments'] = attachments(
+                data, msg['attachments'], files, new_id, at, msg['flags'] & VOICE, limit, self.append_files
+            )
         other = ('content', 'embeds', 'poll', 'sticker_items')
         if msg['flags'] & VOICE:
             check(len(msg['attachments']) == 1, 'One audio attachment required', 50160)
@@ -447,14 +519,15 @@ class MessageStore:
         check(
             loading or any(msg.get(k) for k in (*other, 'components', 'attachments')), 'Cannot send an empty message', 50006
         )
-        mentions(msg, data.get('allowed_mentions'), defaults, 'content' in data or v2 and 'components' in data)
+        reply_author = None
+        if msg['type'] == 19:
+            reply_author = self.messages.get(msg['message_reference']['message_id'], {}).get('author')
+        refresh = not previous or 'content' in data or v2 and 'components' in data
+        mentions(msg, data.get('allowed_mentions'), defaults, refresh, reply_author)
         rich = msg['embeds']
         if msg['flags'] & 4:
             msg['embeds'] = []
-        try:
-            payloads.validate('message', msg)
-        except ValueError as exc:
-            raise Invalid(str(exc)) from exc
+        payloads.validate('message', msg)
         if not commit:
             return msg
         self.sources[msg['id']] = Source(deepcopy(context or {}), defaults, rich)

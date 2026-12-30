@@ -1169,6 +1169,7 @@
   },
   "sources": {
     "https://docs.discord.com/developers/events/gateway-events.md": "e9a2faeaec7e808751063b707a474c75aee9a1ae3192472f71f3dc7d7628ab3d",
+    "https://docs.discord.com/developers/interactions/application-commands.md": "0dd514577c06b4b7eb146aa08ad9b828589b0dc51a737ffe27a197ee4c532d64",
     "https://docs.discord.com/developers/interactions/receiving-and-responding.md": "362139cd3c105a37ff5d01b6fc5227f170e7bf39eab1dab315b58b4b86cb1d27",
     "https://docs.discord.com/developers/reference.md": "b23f32afb8845839d574390451820d5bdf185699fd2262c006ca40bff84e97ac",
     "https://docs.discord.com/developers/resources/application.md": "d82459bd061fd3a5c74132144dd516dfa53bf6c695a0414febfc21d5eb5d5ecf",

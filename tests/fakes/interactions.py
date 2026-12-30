@@ -88,6 +88,8 @@ def localized(data, field, maximum, slash=False):
                 ),
                 'Invalid slash name',
             )
+    if translations:
+        data[field + '_localizations'] = {k: v for k, v in translations.items() if v != data[field]}
     return max(map(len, values))
 
 
@@ -157,14 +159,12 @@ def command_request(entry, guild, *, bulk, ignore_guild_contexts, accept_null_co
     allowed = COMMAND_FIELDS | ({'id', 'application_id', 'version', 'guild_id'} if bulk else set())
     check(entry.keys() <= allowed, 'Unknown command field')
     data = {key: deepcopy(value) for key, value in entry.items() if key in COMMAND_FIELDS}
-    if guild:
-        check(ignore_guild_contexts or not GLOBAL_FIELDS.intersection(data), 'Global-only command field')
-        for key in GLOBAL_FIELDS:
-            data.pop(key, None)
     if accept_null_contexts:
         for key in ('contexts', 'integration_types'):
             if data.get(key) is None:
                 data.pop(key, None)
+    if guild:
+        check(ignore_guild_contexts or not GLOBAL_FIELDS.intersection(data), 'Global-only command field')
     if 'id' in entry:
         check(type(entry['id']) in (str, int) and re.fullmatch('[0-9]{1,20}', str(entry['id'])), 'Invalid command ID')
     return data
@@ -175,6 +175,8 @@ def command_response(data, ident, application, version, guild):
     result = dict(data, id=ident, application_id=application, version=version)
     if guild:
         result['guild_id'] = guild
+        for key in GLOBAL_FIELDS:
+            result.pop(key, None)
     if result.get('dm_permission') is None:
         result.pop('dm_permission', None)
     return result
@@ -250,23 +252,21 @@ class Interactions:
         legacy_modal=False,
         loading_get=True,
         count_completion=False,
-        modal_updates=True,
-        daily_window=0,
-        callback_types=None,
         accept_null_content=True,
         numeric_original=True,
         bulk_match_name=True,
         bulk_change_type=False,
         global_daily_limit=False,
-        accept_null_contexts=False,
-        ignore_guild_contexts=False,
+        accept_null_contexts=True,
+        ignore_guild_contexts=True,
+        append_files=True,
+        allow_blank_optional=True,
+        use_deleted_snapshot=False,
         locale=None,
-        error_policy=None,
         callback_details=True,
         pre_ack_code=10015,
         post_after_delete=True,
         channel_contexts=None,
-        upload_limit=DEFAULT_UPLOAD,
     ):
         check(late_code in (40060, 10062) and expired_code in (10015, 50027), 'Unknown error policy')
         self.app = str(application_id)
@@ -279,9 +279,6 @@ class Interactions:
         self.legacy_modal = legacy_modal
         self.loading_get = loading_get
         self.count_completion = count_completion
-        self.modal_updates = modal_updates
-        self.daily_window = daily_window
-        self.callback_types = callback_types or {}
         self.accept_null_content = accept_null_content
         self.numeric_original = numeric_original
         self.bulk_match_name = bulk_match_name
@@ -290,13 +287,13 @@ class Interactions:
         self.accept_null_contexts = accept_null_contexts
         self.ignore_guild_contexts = ignore_guild_contexts
         self.locale = locale
-        self.error_policy = error_policy
         self.callback_details = callback_details
         self.pre_ack_code = pre_ack_code
         self.post_after_delete = post_after_delete
         self.channel_contexts = channel_contexts or {}
-        self.upload_limit = upload_limit
-        self.store = MessageStore()
+        self.store = MessageStore(append_files=append_files)
+        self.allow_blank_optional = allow_blank_optional
+        self.use_deleted_snapshot = use_deleted_snapshot
         self.messages = self.store.messages
         self.responses: dict[str, Response] = {}
         self.commands: dict[str, dict] = {}
@@ -352,7 +349,7 @@ class Interactions:
             authorizing_integration_owners=owners if owners is not None else {'0': str(guild_id) if guild else '0'},
             app_permissions='0' if guild else str(0x4000 | 0x8000 | 0x20000 | 0x40000),
             context=0 if guild else 1,
-            attachment_size_limit=self.upload_limit,
+            attachment_size_limit=DEFAULT_UPLOAD,
         )
         if guild:
             member = payloads.member(user_id, permissions='0')
@@ -365,7 +362,11 @@ class Interactions:
             event.pop('data', None)
             event.pop('locale', None)
         if source is not None:
-            event['message'] = self.messages[str(source)]
+            if isinstance(source, dict):
+                event['message'] = source
+            else:
+                check(str(source) in self.messages, 'Unknown source message', 10008, 404)
+                event['message'] = self.messages[str(source)]
         check(
             (kind == 3 or kind == 5 and bool(trigger) and trigger['type'] == 3) == (source is not None),
             'Missing or unexpected source message',
@@ -430,7 +431,10 @@ class Interactions:
             required = node.get('required', True)
             child = dict(type=kind, id=node['id'], custom_id=name)
             if kind == 4:
-                child['value'] = string(answer, node.get('max_length', 4000), max(int(required), node.get('min_length', 0)))
+                minimum = max(int(required), node.get('min_length', 0))
+                if self.allow_blank_optional and not required and answer == '':
+                    minimum = 0
+                child['value'] = string(answer, node.get('max_length', 4000), minimum)
             elif kind == 23:
                 check(type(answer) is bool, 'Expected checkbox answer')
                 child['value'] = answer
@@ -458,11 +462,14 @@ class Interactions:
         if resolved is not None:
             data['resolved'] = resolved
         meta = response.metadata()
+        source = event.get('message', {}).get('id')
+        if source and source not in self.messages and self.use_deleted_snapshot:
+            source = event['message']
         return self.deliver(
             now,
             kind=5,
             data=data,
-            source=event.get('message', {}).get('id'),
+            source=source,
             trigger=meta,
             **self._context(event),
         )
@@ -493,8 +500,6 @@ class Interactions:
             status, result = self._route(method, path, query, deepcopy(body), at, files)
         except (Invalid, KeyError, AttributeError, TypeError, IndexError) as exc:
             error = exc if isinstance(exc, Invalid) else Invalid(f'Invalid field: {exc}')
-            if self.error_policy:
-                error = self.error_policy(method, path, error)
             status, result = error.status, {'code': error.code, 'message': str(error)}
             self.violations.append((error.code, method, path, str(error)))
         self.requests.append((method, path, dict(query), deepcopy(body), at, status))
@@ -553,14 +558,13 @@ class Interactions:
         event = response.event
         kind = event['type']
         allowed = {1: [1], 2: [4, 5, 9], 3: [4, 5, 6, 7, 9], 4: [8], 5: [4, 5]}[kind]
-        if kind == 5 and self.modal_updates and 'message' in event:
+        if kind == 5 and 'message' in event:
             allowed.extend((6, 7))
         if kind in (2, 3, 5):
             if self.activities:
                 allowed.append(12)
             if self.monetized:
                 allowed.append(10)
-        allowed = self.callback_types.get(kind, allowed)
         code = body['type']
         check(type(code) is int and code in allowed, 'Invalid callback for interaction')
         data = body.get('data', {})
@@ -689,7 +693,7 @@ class Interactions:
             defaults=('users',) if response else ALL_MENTIONS,
             files=files,
             mask=mask,
-            limit=context.get('attachment_size_limit', self.upload_limit),
+            limit=context.get('attachment_size_limit', DEFAULT_UPLOAD),
             loading=loading,
             allow_null=self.accept_null_content,
             allow_stickers=not response,
@@ -751,7 +755,7 @@ class Interactions:
         check(len(keys) == len(pending), 'Duplicate command', 40041)
         for kind, maximum in LIMITS.items():
             check(sum(k == kind for k, _ in keys) <= maximum, 'Too many commands', 30032)
-        day = (guild, (at - self.daily_window) // 86400)
+        day = (guild, at // 86400)
         total = self.creates.get(day, 0) + created
         if guild or self.global_daily_limit:
             check(total <= 200, 'Daily command create limit', 30034)

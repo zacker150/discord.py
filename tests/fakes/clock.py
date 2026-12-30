@@ -64,6 +64,7 @@ class FakeClockLoop(asyncio.SelectorEventLoop):
         self._settling = []
         self._external = 0
         self._workers = set()
+        self._finalizing = {}
         self.set_exception_handler(lambda _, context: self.errors.append(context))
         self._select_io = self._selector.select
         self._selector.select = self._poll
@@ -97,7 +98,16 @@ class FakeClockLoop(asyncio.SelectorEventLoop):
         if self._sockets() or self._pipe:
             if timeout != 0 and not self._pipe:
                 # Only a blocking wait on both sockets and a thread needs a pipe.
-                getattr(super(), '_make_self_pipe')()
+                count = getattr(self, '_internal_fds')
+                try:
+                    getattr(super(), '_make_self_pipe')()
+                except BaseException:
+                    # Registration or setblocking can fail after allocation.
+                    for sock in (getattr(self, '_ssock', None), getattr(self, '_csock', None)):
+                        if sock is not None:
+                            sock.close()
+                    self._internal_fds = count
+                    raise
                 self._pipe = True
                 if self._wake.is_set():
                     timeout = 0
@@ -178,8 +188,14 @@ class FakeClockLoop(asyncio.SelectorEventLoop):
         # Cancellation of wrap_future does not imply the worker stopped.
         job = executor.submit(func, *args)
         self._workers.add(job)
+        # A job can finish during wrap_future. Its later callback then runs
+        # here, even while the worker is still posting the result. Guard
+        # both lifetimes since either callback can reach the loop first.
+        wrapped = asyncio.wrap_future(job, loop=self)
         job.add_done_callback(lambda done: self.call_soon_threadsafe(self._workers.discard, done))
-        return asyncio.wrap_future(job, loop=self)
+        self._workers.add(wrapped)
+        wrapped.add_done_callback(self._workers.discard)
+        return wrapped
 
     def call_soon(self, callback: Any, *args, context=None):
         # Task.__init__ schedules its first step even for directly built tasks.
@@ -205,8 +221,23 @@ class FakeClockLoop(asyncio.SelectorEventLoop):
             errors, self.errors = self.errors, []
             raise AssertionError(errors) from errors[0].get('exception')
 
-    def _cancel_tasks(self):
+    def _asyncgen_finalizer_hook(self, agen):
+        # Track the interval before the task is created too. The last
+        # reference can disappear on the very last turn of the scenario.
+        self._asyncgens.discard(agen)
+        if not self.is_closed():
+            self._finalizing[agen] = None
+            self.call_soon_threadsafe(self._start_finalizer, agen)
+
+    def _start_finalizer(self, agen):
+        task = self._finalizing[agen] = self.create_task(agen.aclose())
+        task.add_done_callback(lambda _: self._finalizing.pop(agen))
+
+    def _cancel_tasks(self, *, drain=True):
         while True:
+            # An aclose task can await another task or drop another generator.
+            while drain and self._finalizing:
+                self.run_until_complete(until(lambda: not self._finalizing))
             tasks = asyncio.all_tasks(self)
             if not tasks:
                 break
@@ -230,6 +261,9 @@ class FakeClockLoop(asyncio.SelectorEventLoop):
                         self.run_until_complete(self.shutdown_default_executor())
                 else:  # Python 3.8
                     self._default_executor.shutdown(wait=True)
+        except Hang as exc:
+            self._cancel_tasks(drain=False)
+            raise Hang('cleanup stalled with no remaining wake-up') from exc
         finally:
             self.close()
         self.check_errors()
@@ -346,9 +380,10 @@ async def until(condition):
     """Wait for a predicate, advancing virtual time only to existing deadlines."""
     loop: Any = asyncio.get_running_loop()
     if isinstance(loop, FakeClockLoop):
-        if not condition():
+        check = functools.partial(contextvars.copy_context().run, condition)
+        if not check():
             future = loop.create_future()
-            loop._conditions[future] = functools.partial(contextvars.copy_context().run, condition)
+            loop._conditions[future] = check
             await future
     else:
         while not condition():

@@ -18,6 +18,8 @@ PAGES = ['resources/' + name for name in 'user guild channel message voice appli
     'reference',
 ]
 BASE = 'https://docs.discord.com/developers/'
+# The User Command Interaction example supplies the resolved-member exception.
+EXAMPLE = BASE + 'interactions/application-commands.md'
 PYTHON = 'https://docs.python.org/3.14/library/asyncio-'
 # Keep the mapping explicit so a renamed section fails regeneration.
 SECTIONS = """
@@ -192,7 +194,8 @@ def extract(pages):
 def refresh(cache, write):
     pages = []
     sources = {}
-    urls = [BASE + p + '.md' for p in PAGES] + [PYTHON + p + '.html' for p in ('eventloop', 'task', 'runner', 'dev')]
+    urls = [BASE + p + '.md' for p in PAGES] + [EXAMPLE]
+    urls.extend(PYTHON + p + '.html' for p in ('eventloop', 'task', 'runner', 'dev'))
     for url in urls:
         if cache:
             raw = (cache / url.split('/')[-1].replace('.html', '.md')).read_bytes()
@@ -200,7 +203,7 @@ def refresh(cache, write):
             with urllib.request.urlopen(urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})) as response:
                 raw = response.read()
         sources[url] = hashlib.sha256(raw).hexdigest()
-        if url.startswith(BASE):
+        if url.startswith(BASE) and url != EXAMPLE:
             pages.append(raw.decode())
     result = extract(pages)
     result['sources'] = sources
