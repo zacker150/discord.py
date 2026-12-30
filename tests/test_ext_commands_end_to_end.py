@@ -95,6 +95,7 @@ async def say(source, text):
 async def defer(source):
     """Whoever takes longer than 3 seconds has to do this first. It does nothing for a text command."""
     await (source.defer() if isinstance(source, commands.Context) else source.response.defer())
+from fake_discord import HIGH_ROLE, LOW_ROLE, NOW, FakeDiscord
 
 
 class Bot(commands.Bot):
@@ -346,6 +347,37 @@ async def test_update_keeps_the_limits(kind, limiter):
         app.invoke(kind, 'work', 2)
         await app.replied('MaxConcurrencyReached 2' if limiter == 'max_concurrency' else 'CommandOnCooldown 2')
         await app.finish(1)
+
+
+@pytest.mark.asyncio
+async def test_cooldown_ends_after_exactly_its_length(monkeypatch):
+    bot = Bot()
+
+    @bot.command()
+    @commands.cooldown(1, 60)
+    async def text(ctx):
+        await ctx.send('done')
+
+    @bot.hybrid_command()
+    @commands.cooldown(1, 60)
+    async def hybrid(ctx):
+        await ctx.send('done')
+
+    @bot.tree.command(description='...')
+    @app_commands.checks.cooldown(1, 60)
+    async def slash(interaction):
+        await interaction.response.send_message('done')
+
+    async with FakeDiscord.run(monkeypatch) as server, server.connected(bot) as discord_:
+        sends = (
+            lambda at: discord_.message('!text', 1, at=NOW + at),
+            lambda at: discord_.slash('hybrid', 1, at=NOW + at),
+            lambda at: discord_.slash('slash', 1, at=NOW + at),
+        )
+        for send in sends:
+            for at, reply in ((0, 'done'), (59, None), (60, 'done'), (60, None), (61, None), (120, 'done')):
+                await send(at)
+                await discord_.replied(reply or 'CommandOnCooldown 1')
 
 
 class Tools(commands.Cog):

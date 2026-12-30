@@ -3615,7 +3615,17 @@ async def test_cooldowns_that_are_long_over_are_not_kept(kind):
     assert [cooldown() is None for cooldown in made] == [True, False]
 
 
-@pytest.mark.parametrize(('earlier', 'other'), [((0, 30), 61)])
+@text_and_slash
+@pytest.mark.asyncio
+async def test_one_use_is_accepted_when_the_cooldown_ends(kind):
+    bot = await FakeBot.create()
+    accepted = add_limited(bot, kind)
+    for at in (0, 59, 60, 60, 60, 61, 119, 120):
+        await invoke(bot, kind, 'work', 1, at=NOW + at)
+    assert accepted == [0, 60, 120]
+
+
+@pytest.mark.parametrize(('earlier', 'other'), [((0,), 60), ((0, 30), 61)])
 @text_and_slash
 @pytest.mark.asyncio
 async def test_use_of_somebody_else_does_not_end_the_cooldown_for_a_use_that_waits(kind, earlier, other):
