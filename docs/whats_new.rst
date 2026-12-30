@@ -40,6 +40,27 @@ validated for DAVE and emits a warning at import.
   server rejects it five times. Survive being moved in the middle of one.
 - Retry the first gateway connection if it fails.
 
+Task loops:
+
+- |tasks| Don't run one more iteration when :meth:`Loop.stop <.ext.tasks.Loop.stop>` is
+  called while the loop waits for it. A failed iteration is still retried.
+- |tasks| Pass an exception in ``before_loop`` or ``after_loop`` to the error handler.
+  :meth:`Loop.failed <.ext.tasks.Loop.failed>` is ``True`` after it.
+- |tasks| Use the newest arguments when :meth:`Loop.restart <.ext.tasks.Loop.restart>` is
+  called twice. A :meth:`Loop.stop <.ext.tasks.Loop.stop>` or
+  :meth:`Loop.cancel <.ext.tasks.Loop.cancel>` after it drops the restart.
+- |tasks| Restart a loop that is still being cancelled, unless its own ``after_loop``
+  asks for it. The call was ignored.
+- |tasks| Adjust the wait for the first iteration too in
+  :meth:`Loop.change_interval <.ext.tasks.Loop.change_interval>`. A shorter interval no
+  longer adds iterations in the past, and an iteration that is due is not skipped.
+- |tasks| Retry a failed iteration of a loop with explicit times after its backoff. It
+  waited for the next time, and then ran twice.
+- |tasks| Call ``after_loop`` whenever ``before_loop`` has finished, also if the loop is
+  cancelled right then.
+- |tasks| Start each run of a loop fresh. After a cancel, or an error in ``after_loop``,
+  the next run could end at once or ignore its count.
+
 Subclass :class:`VoiceClient` to override ``on_dave_transition_prepared``,
 ``on_dave_transition_executed`` and ``on_dave_epoch_prepared``. The
 ``_dave_state_changed`` callback runs after binary processing and its hook,
