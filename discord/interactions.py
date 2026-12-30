@@ -33,7 +33,13 @@ import datetime
 
 from . import utils
 from .enums import try_enum, Locale, InteractionType, InteractionResponseType
-from .errors import InteractionResponded, ClientException, DiscordException
+from .errors import (
+    InteractionResponded,
+    HTTPException,
+    ClientException,
+    DiscordException,
+    _InteractionRespondedHTTPException,
+)
 from .flags import MessageFlags
 from .channel import ChannelType
 from ._types import ClientT
@@ -59,6 +65,7 @@ __all__ = (
 )
 
 if TYPE_CHECKING:
+    from .http import MultipartParameters
     from .types.interactions import (
         Interaction as InteractionPayload,
         InteractionData,
@@ -820,6 +827,34 @@ class InteractionResponse(Generic[ClientT]):
         """:class:`InteractionResponseType`: The type of response that was sent, ``None`` if response is not done."""
         return self._response_type
 
+    async def _respond(
+        self, type: InteractionResponseType, params: MultipartParameters, *, private_defer: bool = False
+    ) -> InteractionCallbackPayload:
+        parent = self._parent
+        http = parent._state.http
+        try:
+            data = await async_context.get().create_interaction_response(
+                parent.id,
+                parent.token,
+                session=parent._session,
+                proxy=http.proxy,
+                proxy_auth=http.proxy_auth,
+                params=params,
+            )
+        except HTTPException as e:
+            if e.code == 40060:  # Interaction has already been acknowledged
+                # Callers answer InteractionResponded with a followup. Only after a message does that have the
+                # visibility that it asks for.
+                if not private_defer and self._response_type not in (
+                    None,
+                    InteractionResponseType.deferred_channel_message,
+                    InteractionResponseType.deferred_message_update,
+                ):
+                    raise _InteractionRespondedHTTPException(parent, e) from e
+            raise
+        self._response_type = type
+        return data
+
     async def defer(
         self,
         *,
@@ -886,23 +921,14 @@ class InteractionResponse(Generic[ClientT]):
                 data = {'flags': 64}
 
         if defer_type:
-            adapter = async_context.get()
             params = interaction_response_params(type=defer_type, data=data)
-            http = parent._state.http
-            response = await adapter.create_interaction_response(
-                parent.id,
-                parent.token,
-                session=parent._session,
-                proxy=http.proxy,
-                proxy_auth=http.proxy_auth,
-                params=params,
-            )
-            self._response_type = InteractionResponseType(defer_type)
+            response_type = InteractionResponseType(defer_type)
+            response = await self._respond(response_type, params, private_defer=data is not None)
             return InteractionCallbackResponse(
                 data=response,
                 parent=self._parent,
                 state=self._parent._state,
-                type=self._response_type,
+                type=response_type,
             )
 
     async def pong(self) -> None:
@@ -924,18 +950,8 @@ class InteractionResponse(Generic[ClientT]):
 
         parent = self._parent
         if parent.type is InteractionType.ping:
-            adapter = async_context.get()
             params = interaction_response_params(InteractionResponseType.pong.value)
-            http = parent._state.http
-            await adapter.create_interaction_response(
-                parent.id,
-                parent.token,
-                session=parent._session,
-                proxy=http.proxy,
-                proxy_auth=http.proxy_auth,
-                params=params,
-            )
-            self._response_type = InteractionResponseType.pong
+            await self._respond(InteractionResponseType.pong, params)
 
     @overload
     async def send_message(
@@ -1065,7 +1081,6 @@ class InteractionResponse(Generic[ClientT]):
             flags = MISSING
 
         parent = self._parent
-        adapter = async_context.get()
         params = interaction_message_response_params(
             type=InteractionResponseType.channel_message.value,
             content=content,
@@ -1081,21 +1096,12 @@ class InteractionResponse(Generic[ClientT]):
             poll=poll,
         )
 
-        http = parent._state.http
-        data = await adapter.create_interaction_response(
-            parent.id,
-            parent.token,
-            session=parent._session,
-            proxy=http.proxy,
-            proxy_auth=http.proxy_auth,
-            params=params,
-        )
-        self._response_type = InteractionResponseType.channel_message
+        data = await self._respond(InteractionResponseType.channel_message, params)
         response = InteractionCallbackResponse(
             data=data,
             parent=self._parent,
             state=self._parent._state,
-            type=self._response_type,
+            type=InteractionResponseType.channel_message,
         )
 
         if view is not MISSING and not view.is_finished():
@@ -1217,7 +1223,6 @@ class InteractionResponse(Generic[ClientT]):
         else:
             flags = MISSING
 
-        adapter = async_context.get()
         params = interaction_message_response_params(
             type=InteractionResponseType.message_update.value,
             content=content,
@@ -1230,21 +1235,12 @@ class InteractionResponse(Generic[ClientT]):
             flags=flags,
         )
 
-        http = parent._state.http
-        data = await adapter.create_interaction_response(
-            parent.id,
-            parent.token,
-            session=parent._session,
-            proxy=http.proxy,
-            proxy_auth=http.proxy_auth,
-            params=params,
-        )
-        self._response_type = InteractionResponseType.message_update
+        data = await self._respond(InteractionResponseType.message_update, params)
         response = InteractionCallbackResponse(
             data=data,
             parent=self._parent,
             state=self._parent._state,
-            type=self._response_type,
+            type=InteractionResponseType.message_update,
         )
 
         if view and not view.is_finished() and view.is_dispatchable():
@@ -1291,29 +1287,16 @@ class InteractionResponse(Generic[ClientT]):
         if self._response_type:
             raise InteractionResponded(self._parent)
 
-        parent = self._parent
-
-        adapter = async_context.get()
-        http = parent._state.http
-
         params = interaction_response_params(InteractionResponseType.modal.value, modal.to_dict())
-        response = await adapter.create_interaction_response(
-            parent.id,
-            parent.token,
-            session=parent._session,
-            proxy=http.proxy,
-            proxy_auth=http.proxy_auth,
-            params=params,
-        )
+        response = await self._respond(InteractionResponseType.modal, params)
         if not modal.is_finished():
             self._parent._state.store_view(modal)
-        self._response_type = InteractionResponseType.modal
 
         return InteractionCallbackResponse(
             data=response,
             parent=self._parent,
             state=self._parent._state,
-            type=self._response_type,
+            type=InteractionResponseType.modal,
         )
 
     async def autocomplete(self, choices: Sequence[Choice[ChoiceT]]) -> None:
@@ -1353,19 +1336,8 @@ class InteractionResponse(Generic[ClientT]):
         if parent.type is not InteractionType.autocomplete:
             raise ValueError('cannot respond to this interaction with autocomplete.')
 
-        adapter = async_context.get()
-        http = parent._state.http
         params = interaction_response_params(type=InteractionResponseType.autocomplete_result.value, data=payload)
-        await adapter.create_interaction_response(
-            parent.id,
-            parent.token,
-            session=parent._session,
-            proxy=http.proxy,
-            proxy_auth=http.proxy_auth,
-            params=params,
-        )
-
-        self._response_type = InteractionResponseType.autocomplete_result
+        await self._respond(InteractionResponseType.autocomplete_result, params)
 
     async def launch_activity(self) -> InteractionCallbackResponse[ClientT]:
         """|coro|
@@ -1390,27 +1362,14 @@ class InteractionResponse(Generic[ClientT]):
         if self._response_type:
             raise InteractionResponded(self._parent)
 
-        parent = self._parent
-
-        adapter = async_context.get()
-        http = parent._state.http
-
         params = interaction_response_params(InteractionResponseType.launch_activity.value)
-        response = await adapter.create_interaction_response(
-            parent.id,
-            parent.token,
-            session=parent._session,
-            proxy=http.proxy,
-            proxy_auth=http.proxy_auth,
-            params=params,
-        )
-        self._response_type = InteractionResponseType.launch_activity
+        response = await self._respond(InteractionResponseType.launch_activity, params)
 
         return InteractionCallbackResponse(
             data=response,
             parent=self._parent,
             state=self._parent._state,
-            type=self._response_type,
+            type=InteractionResponseType.launch_activity,
         )
 
 

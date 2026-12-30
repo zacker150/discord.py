@@ -11,7 +11,7 @@ from discord import app_commands
 from discord.ext import commands
 import pytest
 
-from fake_discord import FakeDiscord, json_response, slash_data
+from fake_discord import CHANNEL, FakeDiscord, channel_data, json_response, member_data, message_data, slash_data
 from fake_interactions import no_errors_in_background
 
 
@@ -120,6 +120,41 @@ async def connect(monkeypatch, bot, raises=()):
 
 def slash(name, author=1, **kwargs):
     return slash_data(name, author, at=time.time(), **kwargs)  # older ones have expired
+
+
+def click(custom_id, author=1):
+    """A click on a button of a message."""
+    message = {**message_data('panel', 999), 'channel_id': str(CHANNEL)}
+    return {
+        **slash('', author),
+        'type': 3,
+        'data': {'custom_id': custom_id, 'component_type': 2},
+        'channel': {**channel_data(), 'permissions': '0'},
+        'member': {**member_data(author), 'permissions': '0'},
+        'message': message,
+    }
+
+
+@pytest.mark.asyncio
+async def test_two_answers_to_a_click(monkeypatch):
+    """The usual code for this: respond, or follow up after InteractionResponded."""
+    bot = Bot()
+
+    class Panel(discord.ui.View):
+        @discord.ui.button(custom_id='button')
+        async def button(self, interaction, button):
+            async def note(text):
+                try:
+                    await interaction.response.send_message(text)
+                except discord.InteractionResponded:
+                    await interaction.followup.send(text, ephemeral=True)
+
+            await asyncio.gather(interaction.response.edit_message(content='edited'), note('noted'))
+
+    async with connect(monkeypatch, bot) as user:
+        bot.add_view(Panel(timeout=None))
+        await user.server.interact(click('button'))
+        await user.replied('edited', '(private) noted')
 
 
 @pytest.mark.asyncio

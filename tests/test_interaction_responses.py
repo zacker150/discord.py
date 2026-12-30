@@ -6,7 +6,9 @@ Only the network and the clock are fake, see fake_interactions.py. "Guard" marks
 from __future__ import annotations
 
 import asyncio
+import copy
 import gc
+import pickle
 
 import discord
 from discord import app_commands
@@ -15,6 +17,7 @@ import pytest
 
 from fake_interactions import (
     FakeSession,
+    deliver_again,
     dispatch,
     fake_clock,
     make_bot,
@@ -22,6 +25,125 @@ from fake_interactions import (
     make_interaction,
     outcome,
 )
+
+
+def is_plain_refusal(result):
+    """The HTTPException for "already acknowledged", and not an InteractionResponded."""
+    return isinstance(result, discord.HTTPException) and result.code == 40060 and not is_responded(result)
+
+
+def is_responded(result):
+    return isinstance(result, discord.InteractionResponded)
+
+
+class Modal(discord.ui.Modal, title='modal'):
+    pass
+
+
+# ---- a response that loses to another one (InFlight) ----
+
+RESPONSES = {
+    'message': lambda response: response.send_message('hi'),
+    'private message': lambda response: response.send_message('hi', ephemeral=True),
+    'edit': lambda response: response.edit_message(content='hi'),
+    'modal': lambda response: response.send_modal(Modal()),
+    'activity': lambda response: response.launch_activity(),
+    'defer': lambda response: response.defer(),
+    'thinking defer': lambda response: response.defer(thinking=True),
+}
+
+
+@pytest.mark.parametrize('loser', RESPONSES)
+@pytest.mark.parametrize('winner', ['message', 'private message', 'edit', 'modal', 'activity'])
+@fake_clock
+async def test_response_that_loses_to_a_message_raises_interaction_responded(winner, loser):
+    interaction = make_interaction(make_bot(FakeSession()), kind='component')
+    won, error = await asyncio.gather(
+        outcome(RESPONSES[winner](interaction.response)), outcome(RESPONSES[loser](interaction.response))
+    )
+    assert won == 'returned'
+    assert is_responded(error)
+    assert error.interaction is interaction
+
+
+@fake_clock
+async def test_autocomplete_that_loses_raises_interaction_responded():
+    response = make_interaction(make_bot(FakeSession()), kind='autocomplete').response
+    won, error = await asyncio.gather(outcome(response.autocomplete([])), outcome(response.autocomplete([])))
+    assert won == 'returned'
+    assert is_responded(error)
+
+
+async def lost_race():
+    response = (await make_context(FakeSession())).interaction.response
+    _, error = await asyncio.gather(outcome(response.send_message('hi')), outcome(response.defer()))
+    return error
+
+
+@pytest.mark.parametrize('clause', [discord.InteractionResponded, discord.HTTPException, discord.ClientException])
+@fake_clock
+async def test_exception_of_a_lost_race_is_caught_by_either_clause(clause):
+    with pytest.raises(clause) as info:
+        raise await lost_race()
+    error = info.value
+    assert (error.status, error.code, error.text) == (400, 40060, 'Interaction has already been acknowledged.')
+    assert error.response.status == 400
+    assert str(error) == str(error.__cause__)
+    assert repr(error)
+
+
+@pytest.mark.parametrize('duplicate', [copy.copy, copy.deepcopy, lambda error: pickle.loads(pickle.dumps(error))])
+@fake_clock
+async def test_exception_of_a_lost_race_can_be_copied(duplicate):
+    error = await lost_race()
+    error.interaction = None  # an Interaction cannot be pickled
+    copied = duplicate(error)
+    assert type(copied) is type(error)
+    assert is_responded(copied)
+    assert (str(copied), copied.code, copied.response.status) == (str(error), 40060, 400)
+
+
+@pytest.mark.parametrize('private', [False, True])
+@pytest.mark.parametrize('winner', ['defer', 'thinking defer'])
+@fake_clock
+async def test_response_that_loses_to_a_defer_raises_http_exception(winner, private):
+    """Guard. A follow-up in an `except InteractionResponded` could have the wrong visibility after a defer."""
+    response = make_interaction(make_bot(FakeSession()), kind='component').response
+    _, error = await asyncio.gather(
+        outcome(RESPONSES[winner](response)), outcome(response.send_message('hi', ephemeral=private))
+    )
+    assert is_plain_refusal(error)
+
+
+@fake_clock
+async def test_private_defer_that_loses_raises_http_exception():
+    """Guard. The follow-ups would not be private."""
+    ctx = await make_context(FakeSession())
+    response = ctx.interaction.response
+    _, error = await asyncio.gather(outcome(response.send_message('hi')), outcome(response.defer(ephemeral=True)))
+    assert is_plain_refusal(error)
+
+
+@fake_clock
+async def test_refusal_after_the_response_time_stays_not_found():
+    """Guard."""
+    session = FakeSession(late_code=10062)
+    response = (await make_context(session)).interaction.response
+    await asyncio.sleep(4)
+    assert isinstance(await outcome(response.send_message('hi')), discord.NotFound)
+
+
+# ---- one event that is delivered twice ----
+
+
+@fake_clock
+async def test_second_delivery_does_not_raise_interaction_responded():
+    """Guard. User code answers that with a follow-up."""
+    session = FakeSession()
+    interaction = (await make_context(session)).interaction
+    twin = deliver_again(interaction)
+    await interaction.response.send_message('the answer')
+    assert is_plain_refusal(await outcome(twin.response.send_message('the answer')))
 
 
 # ---- commands that fail ----
@@ -328,3 +450,19 @@ async def test_cancelled_followup_does_not_block_the_deletion():
     await outcome(asyncio.wait_for(ctx.send('more'), 0.05))
     await asyncio.sleep(60)
     assert ('delete', 204) in session.log
+
+
+@fake_clock
+async def test_translator_that_answers_does_not_hang():
+    """Guard. A lock in InteractionResponse would wait for itself here."""
+    interaction = make_interaction(make_bot(FakeSession()), kind='autocomplete')
+
+    class Translator(app_commands.Translator):
+        async def translate(self, string, locale, context):
+            await interaction.response.autocomplete([])
+            return 'x'
+
+    await interaction.client.tree.set_translator(Translator())
+    choice = app_commands.Choice(name=app_commands.locale_str('x'), value='x')
+    error = await outcome(asyncio.wait_for(interaction.response.autocomplete([choice]), 60))
+    assert isinstance(error, discord.HTTPException) and error.code == 40060
