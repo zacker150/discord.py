@@ -1,8 +1,4 @@
-"""One test per bug in ../README.md. Each asserts the CORRECT behavior, so it fails on the current code.
-
-`xfail(strict=True)` turns that into a check: the run is green only while every bug still reproduces.
-Use `--runxfail` to see the actual failures. Remove a marker when its bug is fixed.
-"""
+"""One test per bug in ../README.md. Each asserts the CORRECT behavior, so it fails without the fix."""
 
 import asyncio
 import datetime
@@ -21,7 +17,8 @@ HOUR = 3600
 
 
 def bug(name):
-    return pytest.mark.xfail(strict=True, raises=AssertionError, reason=name)
+    """Names the bug that a test covers."""
+    return lambda test: test
 
 
 def at(hour):
