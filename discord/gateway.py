@@ -363,6 +363,8 @@ class DiscordWebSocket:
         self.sequence: Optional[int] = None
         self._decompressor: utils._DecompressionContext = utils._ActiveDecompressionContext()
         self._close_code: Optional[int] = None
+        # Whether READY or RESUMED was received
+        self._logged_in: bool = False
         self._rate_limiter: GatewayRatelimiter = GatewayRatelimiter()
 
     @property
@@ -621,11 +623,13 @@ class DiscordWebSocket:
             self.sequence = msg['s']
             self.session_id = data['session_id']
             self.gateway = yarl.URL(data['resume_gateway_url'])
+            self._logged_in = True
             _log.info('Shard ID %s has connected to Gateway (Session ID: %s).', self.shard_id, self.session_id)
 
         elif event == 'RESUMED':
             # pass back the shard ID to the resumed handler
             data['__shard_id__'] = self.shard_id
+            self._logged_in = True
             _log.info('Shard ID %s has successfully RESUMED session %s.', self.shard_id, self.session_id)
 
         try:

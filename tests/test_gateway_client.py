@@ -52,6 +52,12 @@ async def send(wire, op, data=None):
     await wire.flush()
 
 
+async def hang_up(wire, code):
+    """Discord closes the connection."""
+    wire.conn.close(code)
+    await wire.flush()
+
+
 def path(wire):
     return wire.conn.url.path
 
@@ -311,6 +317,19 @@ def held_client(world, hook, cls=HeldClient):
     return world.client(lambda **options: cls(hook, gate, **options)), gate
 
 
+class FlakyConnector(aiohttp.TCPConnector):
+    """Raises these errors, one each time the client tries to reach the gateway."""
+
+    def __init__(self):
+        super().__init__(limit=0)
+        self.failures = []
+
+    async def connect(self, req, *args, **kwargs):
+        if self.failures and req.url.path in (DEFAULT, RESUME_HOST):
+            raise self.failures.pop(0)
+        return await super().connect(req, *args, **kwargs)
+
+
 class Cleanup(app_commands.Translator):
     def __init__(self, run):
         self.run = run
@@ -431,6 +450,76 @@ async def test_close_while_waiting_for_the_first_hello(world):
 
     await closed(client, task)
     assert world.history == [DEFAULT]
+
+
+# NoBackoff: the client reconnects with no pause if Discord accepts connections but drops each one
+
+
+def steps(world):
+    """What the client did, without the addresses that it dialled."""
+    return [step if 'pause' in step else 'attempt' for step in world.history]
+
+
+@pytest.mark.parametrize(
+    'answer', [{'first': 4000}, {'login': 4000}, {'login': INVALID_SESSION}], ids=['drops', 'refuses', 'invalidates']
+)
+@pytest.mark.asyncio
+async def test_pause_after_each_attempt_that_did_not_log_in(world, answer):
+    client = world.client()
+    task, first = await world.connected(client)
+
+    world.server.plans.extend(Plan(**answer) for _ in range(3))
+    world.server.history.clear()
+    await send(first, RECONNECT)
+
+    await until(lambda: steps(world).count('attempt') >= 4, 'four attempts')
+    # If Discord refuses the RESUME, a new session can follow soon
+    first_pause = 'short pause' if answer == {'login': INVALID_SESSION} else 'pause'
+    assert steps(world) == ['attempt', first_pause, 'attempt', 'pause', 'attempt', 'pause', 'attempt']
+    await until(lambda: world.live)
+    await closed(client, task)
+
+
+async def refused_after_an_outage(world, plan):
+    """The client is back after a long outage, and Discord doesn't resume its session."""
+    client = world.client()
+    task, first = await world.connected(client)
+
+    world.server.hosts = {DEFAULT: Plan(refuse=503), RESUME_HOST: Plan(refuse=503)}
+    await first.abort()
+    # The outage ends between two attempts, not between the two addresses that one of them tries
+    await until(lambda: world.history.count('pause') >= 6 and world.history[-1] == 'pause', 'failed attempts')
+    world.gateway.sessions['1'].alive = False
+    world.server.plans.append(plan)
+    world.server.hosts.clear()
+
+    await until(lambda: len(world.gateway.sessions) == 2, 'a new session')
+    assert [login(wire) for wire in world.server.wires] == [IDENTIFY, RESUME, IDENTIFY]
+    assert steps(world)[-4:] == ['pause', 'attempt', 'short pause', 'attempt']
+    await until(lambda: world.live)
+    await closed(client, task)
+
+
+@pytest.mark.asyncio
+async def test_refused_session_does_not_add_to_the_pauses_of_an_outage(world):
+    await refused_after_an_outage(world, Plan())
+
+
+@pytest.mark.parametrize('errno', [54, 10054])
+@pytest.mark.asyncio
+async def test_pause_when_the_network_resets_each_attempt(world, errno):
+    connector = FlakyConnector()
+    client = world.client(connector=connector)
+    task, first = await world.connected(client)
+
+    world.server.history.clear()
+    connector.failures = [aiohttp.ClientOSError(errno, 'Connection reset by peer') for _ in range(3)]
+    await send(first, RECONNECT)
+
+    second = await world.connection(2, logged_in=True)
+    assert steps(world) == ['pause', 'pause', 'pause', 'attempt']
+    assert login(second) == RESUME
+    await closed(client, task)
 
 
 # ResumeWithoutSession: the client sends RESUME with a session ID of null
@@ -855,6 +944,22 @@ async def test_cleanup_calls_close(world):
 
 
 # What works and has to stay that way
+
+
+@pytest.mark.asyncio
+async def test_connection_that_worked_is_resumed_without_a_pause(world):
+    client = world.client()
+    task, connection = await world.connected(client)
+
+    # The first one worked because of READY, the second one because of RESUMED
+    for number in (2, 3):
+        await hang_up(connection, 4000)
+        connection = await world.connection(number, logged_in=True)
+        await until(lambda: world.gateway.sessions['1'].connection is not None, 'RESUMED')
+        await settle()
+        assert connection.conn.data(RESUME)[0]['session_id'] == '1'
+    assert world.history == [DEFAULT, RESUME_HOST, RESUME_HOST]
+    await closed(client, task)
 
 
 @pytest.mark.asyncio
