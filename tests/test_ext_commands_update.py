@@ -108,3 +108,120 @@ def test_update_can_replace_checks():
     assert test.checks == [other]
     test.update(help='new')
     assert test.checks == [other]
+
+
+@pytest.mark.parametrize('kind', [commands.command, commands.group])
+@pytest.mark.asyncio
+async def test_update_keeps_hooks(kind):
+    calls = []
+
+    @kind()
+    async def test(ctx):
+        calls.append('callback')
+
+    @test.before_invoke
+    async def before(ctx):
+        calls.append('before')
+
+    @test.after_invoke
+    async def after(ctx):
+        calls.append('after')
+
+    test.update(help='new')
+    await test.invoke(make_context())
+    assert calls == ['before', 'callback', 'after']
+
+
+@pytest.mark.parametrize('kind', [commands.group, commands.hybrid_group])
+@pytest.mark.asyncio
+async def test_update_keeps_subcommands(kind):
+    calls = []
+
+    @kind(invoke_without_command=True)
+    async def group(ctx):
+        calls.append('group')
+
+    @group.command(aliases=['other'])
+    async def child(ctx):
+        calls.append('child')
+
+    group.update(help='new')
+    assert group.help == 'new'
+    assert group.all_commands == {'child': child, 'other': child}
+    for text in ('child', 'other', ''):
+        await group.invoke(make_context(text))
+    assert calls == ['child', 'child', 'group']
+
+
+def test_update_can_make_a_group_case_insensitive():
+    @commands.group()
+    async def group(ctx):
+        ...
+
+    @group.command(name='Child')
+    async def child(ctx):
+        ...
+
+    group.update(case_insensitive=True)
+    assert group.get_command('CHILD') is child
+
+
+@pytest.mark.parametrize('aliases', [[], ['Other']])
+def test_update_to_case_insensitive_refuses_conflicts(aliases):
+    @commands.group()
+    async def group(ctx):
+        ...
+
+    @group.command(name='First' if aliases else 'Child', aliases=aliases)
+    async def first(ctx):
+        ...
+
+    @group.command(name='other' if aliases else 'child')
+    async def second(ctx):
+        ...
+
+    before = dict(group.all_commands)
+    with pytest.raises(commands.CommandRegistrationError):
+        group.update(case_insensitive=True, help='new')
+    assert group.all_commands == before
+    assert group.help != 'new'
+    assert not group.case_insensitive
+
+
+def test_update_can_make_a_group_case_sensitive():
+    @commands.group(case_insensitive=True)
+    async def group(ctx):
+        ...
+
+    @group.command(name='Child', aliases=['Other', 'Removed'])
+    async def child(ctx):
+        ...
+
+    group.remove_command('Removed')
+    group.update(case_insensitive=False)
+    assert group.all_commands == {'Child': child, 'Other': child}
+    assert group.remove_command('Child') is child
+    assert group.all_commands == {}
+
+
+@pytest.mark.asyncio
+async def test_update_in_a_cog():
+    class Cog(commands.Cog):
+        @commands.check(refuse)
+        @commands.group()
+        async def group(self, ctx):
+            ...
+
+        @group.command()
+        async def child(self, ctx):
+            ...
+
+    first, second = Cog(), Cog()
+    bot = commands.Bot('!', intents=discord.Intents.none(), help_command=None)
+    await bot.add_cog(first)
+    first.group.update(help='new')
+    assert first.group.cog is first
+    assert first.group.all_commands == {'child': first.child}
+    assert second.group.help != 'new'
+    with pytest.raises(commands.CheckFailure):
+        await first.group.invoke(make_context())

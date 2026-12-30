@@ -663,8 +663,8 @@ class Command(_BaseCommand, Generic[CogT, P, T]):
         of parameters in that they are passed to the :class:`Command` or
         subclass constructors, sans the name and callback.
         """
-        # Decorators above the command, add_check and remove_check can have changed these, which __init__ knows nothing about
-        checks = self.checks.copy()
+        # Decorators above the command and its methods can have changed these, which __init__ knows nothing about
+        checks, before_invoke, after_invoke = self.checks.copy(), self._before_invoke, self._after_invoke
         cog = self.cog
         buckets, max_concurrency = self._buckets, self._max_concurrency
         self.__init__(self.callback, **dict(self.__original_kwargs__, **kwargs))
@@ -674,6 +674,8 @@ class Command(_BaseCommand, Generic[CogT, P, T]):
         if 'max_concurrency' not in kwargs or hasattr(self.callback, '__commands_max_concurrency__'):
             self._max_concurrency = max_concurrency
         self.cog = cog
+        self._before_invoke = before_invoke
+        self._after_invoke = after_invoke
         # Checks of decorators below the command take precedence over kwargs
         if 'checks' not in kwargs or hasattr(self.callback, '__commands_checks__'):
             self.checks = checks
@@ -1684,6 +1686,23 @@ class Group(GroupMixin[CogT], Command[CogT, P, T]):
     def __init__(self, *args: Any, **attrs: Unpack[_GroupKwargs]) -> None:
         self.invoke_without_command: bool = attrs.pop('invoke_without_command', False)
         super().__init__(*args, **attrs)
+
+    def update(self, **kwargs: Unpack[_GroupKwargs]) -> None:
+        old, new = self.all_commands, {}
+        case_insensitive = dict(self.__original_kwargs__, **kwargs).get('case_insensitive', False)
+        for key, command in old.items():
+            names = [key]
+            if case_insensitive:
+                names = [key.casefold()]
+            elif isinstance(old, _CaseInsensitiveDict):
+                # The keys are casefolded, so look up how the command spells them
+                names = [name for name in (command.name, *command.aliases) if name.casefold() == key] or names
+            for name in names:
+                if new.setdefault(name, command) is not command:
+                    raise CommandRegistrationError(key, alias_conflict=key in command.aliases)
+
+        super().update(**kwargs)
+        self.all_commands.update(new)
 
     def copy(self) -> Self:
         """Creates a copy of this :class:`Group`.
