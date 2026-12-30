@@ -135,6 +135,32 @@ def click(custom_id, author=1):
     }
 
 
+@pytest.mark.parametrize('private', [False, True])
+@pytest.mark.asyncio
+async def test_helper_that_defers_while_the_command_answers(monkeypatch, private):
+    bot = Bot()
+
+    @bot.hybrid_command()
+    async def work(ctx):
+        helper = asyncio.create_task(ctx.defer(ephemeral=private))
+        await asyncio.sleep(0)
+        try:
+            await ctx.send('progress')
+        except discord.HTTPException as error:
+            assert private and error.code == 40060
+        await helper
+        await ctx.send('the answer')
+
+    async with connect(monkeypatch, bot) as user:
+        await user.server.interact(slash('work'))
+        if private:  # the private place of the defer is not used up
+            await user.replied('(private) the answer')
+        else:
+            await user.replied('progress', 'the answer')
+        await end()
+        assert bot.heard == []
+
+
 @pytest.mark.asyncio
 async def test_two_answers_to_a_click(monkeypatch):
     """The usual code for this: respond, or follow up after InteractionResponded."""

@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import gc
+import io
 import pickle
 
 import discord
@@ -133,7 +134,101 @@ async def test_refusal_after_the_response_time_stays_not_found():
     assert isinstance(await outcome(response.send_message('hi')), discord.NotFound)
 
 
+# ---- Context.send while another task answers (SendRoute) ----
+
+
+@pytest.mark.parametrize('winner', [name for name in RESPONSES if name != 'edit'])
+@fake_clock
+async def test_send_follows_up_if_another_response_wins(winner):
+    session = FakeSession()
+    ctx = await make_context(session)
+    results = await asyncio.gather(outcome(RESPONSES[winner](ctx.interaction.response)), outcome(ctx.send('the answer')))
+    assert results == ['returned', 'returned']
+    assert session.visible[-1] == 'the answer'
+
+
+@pytest.mark.parametrize('how', ['file', 'files'])
+@fake_clock
+async def test_send_that_follows_up_sends_the_whole_file(how):
+    session = FakeSession()
+    ctx = await make_context(session)
+    file = discord.File(io.BytesIO(b'data'), 'f.txt')
+    kwargs = {'file': file} if how == 'file' else {'files': [file]}
+    _, result = await asyncio.gather(ctx.defer(), outcome(ctx.send('the answer', **kwargs)))
+    assert result == 'returned'
+    assert session.uploads == [b'data', b'data']  # the refused request and the follow-up
+
+
+@pytest.mark.parametrize('winner', ['defer', 'message'])
+@fake_clock
+async def test_private_send_that_loses_is_not_published(winner):
+    """Guard. After a public defer the follow-up would be public."""
+    session = FakeSession()
+    ctx = await make_context(session)
+    _, error = await asyncio.gather(RESPONSES[winner](ctx.interaction.response), outcome(ctx.send('secret', ephemeral=True)))
+    assert isinstance(error, discord.HTTPException) and error.code == 40060
+    assert 'secret' not in session.visible
+
+
+async def typing_then_send(ctx):
+    async with ctx.typing():
+        await ctx.send('progress')
+
+
+async def defer_then_send(ctx):
+    await ctx.defer()
+    await ctx.send('progress')
+
+
+@pytest.mark.parametrize('call', [lambda ctx: ctx.send('progress'), typing_then_send, defer_then_send])
+@fake_clock
+async def test_private_defer_keeps_its_private_followup(call):
+    """Guard. The first follow-up after a private defer is private. A public call must not use it up."""
+    session = FakeSession()
+    ctx = await make_context(session)
+
+    async def command():
+        await ctx.defer(ephemeral=True)
+        await asyncio.sleep(1)
+        await ctx.send('secret')
+
+    result, error = await asyncio.gather(outcome(command()), outcome(call(ctx)))
+    assert result == 'returned'
+    assert is_plain_refusal(error)
+    assert (session.visible, session.public) == (['secret'], [])
+
+
 # ---- one event that is delivered twice ----
+
+
+@pytest.mark.parametrize('faults', [['ok'], ['ok', 'invalid']])
+@pytest.mark.parametrize('first', ['send', 'defer', 'typing'])
+@fake_clock
+async def test_second_delivery_shows_nothing(first, faults):
+    """Guard. 40060 means that a response was accepted, but not that it was this one's."""
+    session = FakeSession(faults)
+    bot = make_bot(session)
+
+    @bot.hybrid_command()
+    async def go(ctx):
+        if first != 'send':
+            await getattr(ctx, first)()
+        await ctx.send('the answer')
+
+    @go.error
+    async def go_error(ctx, error):
+        await ctx.send('sorry')
+
+    interaction = make_interaction(bot)
+    twin = deliver_again(interaction)
+    if faults[-1] == 'invalid':
+        await interaction.response.send_message('the answer')
+    else:
+        await dispatch(bot, interaction)
+    # the error handler can't answer either
+    await dispatch(bot, twin, raises=[commands.CommandInvokeError])
+    assert session.visible == ['the answer']
+    assert not twin.response.is_done()
 
 
 @fake_clock
