@@ -296,6 +296,8 @@ class FFmpegAudio(AudioSource):
                     audio = owner()
                     if audio is not None:
                         audio._current_error = exc
+                    # The traceback of the error keeps this frame, and the user may keep the error.
+                    del audio
                     return
                 if not data:
                     return
@@ -815,12 +817,14 @@ class AudioPlayer(threading.Thread):
         # Guards the source and the events. Never held while running the user's code, such as the source's.
         self._lock: threading.Condition = client._player_lock
         self._reading: Optional[AudioSource] = None
+        # When the pace was last to start again. Other threads set this, but only the player sets loops and _start.
+        self._pace_from: float = time.perf_counter()
 
         if after is not None and not callable(after):
             raise TypeError('Expected a callable for the "after" parameter.')
 
     def _do_run(self) -> None:
-        self._reset_pace()
+        self._reset_pace(time.perf_counter())
 
         # getattr lookup speed ups
         client = self.client
@@ -834,7 +838,6 @@ class AudioPlayer(threading.Thread):
                 self.send_silence()
                 # wait until we aren't
                 self._resumed.wait()
-                self._reset_pace()
                 continue
 
             with self._lock:
@@ -863,7 +866,7 @@ class AudioPlayer(threading.Thread):
                     self.stop()
                     break
                 _log.debug('Reconnected, resuming playback')
-                self._reset_pace()
+                self._reset_pace(time.perf_counter())
 
             if client.ws is not ws:
                 ws = client.ws
@@ -878,6 +881,8 @@ class AudioPlayer(threading.Thread):
                 if self._end.is_set():
                     break
                 play_audio(data, encode=encode)
+            if self._pace_from > self._start:
+                self._reset_pace(self._pace_from)
             self.loops += 1
             next_time = self._start + self.DELAY * self.loops
             delay = max(0, self.DELAY + (next_time - time.perf_counter()))
@@ -886,9 +891,9 @@ class AudioPlayer(threading.Thread):
         if client.is_connected():
             self.send_silence()
 
-    def _reset_pace(self) -> None:
+    def _reset_pace(self, start: float) -> None:
         self.loops: int = 0
-        self._start: float = time.perf_counter()
+        self._start: float = start
 
     def run(self) -> None:
         try:
@@ -949,6 +954,7 @@ class AudioPlayer(threading.Thread):
         with self._lock:
             if self._end.is_set():
                 return
+            self._pace_from = time.perf_counter()
             self._resumed.set()
             if update_speaking:
                 self._speak(SpeakingState.voice)
@@ -965,6 +971,8 @@ class AudioPlayer(threading.Thread):
                 raise ValueError('Not playing anything.')
             # dropping the old source may clean it up, so keep it until the lock is free
             _old, self.source = self.source, source
+            # the new source doesn't make up for the time that the old one lost
+            self._pace_from = time.perf_counter()
 
     def _speak(self, speaking: SpeakingState) -> None:
         try:
