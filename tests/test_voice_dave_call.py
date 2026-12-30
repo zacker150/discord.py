@@ -1,5 +1,6 @@
 """Encrypted calls from end to end: a real voice connection, real davey sessions, and a voice server on 127.0.0.1."""
 
+import asyncio
 import struct
 
 import pytest
@@ -9,14 +10,17 @@ pytest.importorskip('nacl')
 
 from fake_voice_server import (
     ALICE,
+    BOB,
     COMMIT,
     EXECUTE_TRANSITION,
     EXTERNAL_SENDER,
+    INVALID,
     NEW_DAVEY,
     PREPARE_EPOCH,
     PREPARE_TRANSITION,
     PROPOSALS,
     TRANSITION_READY,
+    WELCOME,
     FakeDiscord,
     Group,
     Peer,
@@ -110,3 +114,101 @@ async def test_bot_stays_heard_through_a_whole_call():
         voice.send(PREPARE_TRANSITION, {'transition_id': 0, 'protocol_version': 1})
         await voice.settle()
         assert await again.heard() == 'silence'
+
+
+# --- Proposals for a group that the bot isn't in ---------------------------
+
+
+async def test_proposals_for_the_group_it_left_keep_the_key_package():
+    async with FakeDiscord() as discord:
+        voice, group = await join(discord)
+        voice.send(WELCOME, numbered(1, group.add_bot()[:-1]))  # Damaged
+        proposals, _ = group.add_bob()
+        voice.send(PROPOSALS, proposals)
+        await voice.settle()
+        assert voice.transitions(INVALID) == [1]
+        assert len(voice.key_packages()) == 2  # The first, and one after the damaged welcome.
+
+
+async def test_proposals_it_can_use_still_count_after_some_it_cannot():
+    async with FakeDiscord() as discord:
+        voice, group = await join(discord)
+        voice.send(PROPOSALS, group.propose(group.mls.add(5, Peer(group.mls, BOB, 100).key_package)))
+        voice.send(PROPOSALS, group.propose(group.mls.add(0, group.alice.key_package)))
+        await voice.settle()
+        assert len(voice.commits()) == 1
+        assert len(voice.key_packages()) == 1
+
+
+class BusyServer:
+    """Adds the bot again and again until it's in, while frames take `LATENCY` seconds each way.
+
+    A key package that comes while an older one is being committed waits until that is done. The protocol text allows that.
+    """
+
+    LATENCY = 0.02
+
+    def __init__(self, group, commit_time):
+        self.voice, self.group, self.commit_time = group.voice, group, commit_time
+        self.read = len(self.voice.received)
+        self.newest, self.busy, self.welcomes = None, False, 0
+
+    def later(self, delay, call, *args):
+        asyncio.get_running_loop().call_later(delay, call, *args)
+
+    async def run(self):
+        while True:
+            for frame in self.voice.received[self.read :]:
+                self.read += 1
+                self.later(self.LATENCY, self.receive, frame)
+            await asyncio.sleep(0.001)
+
+    def receive(self, frame):
+        if isinstance(frame, tuple) and frame[0] == 26:
+            self.newest = frame[1]
+            self.start()
+
+    def start(self):
+        if self.newest and not self.busy:
+            package, self.newest, self.busy = self.newest, None, True
+            self.later(self.commit_time, self.add_bot, package)
+
+    def add_bot(self, package, damage=False):
+        group, mls = self.group, self.group.mls
+        remove = [mls.remove(group.epoch, 1)] if group.bot_is_in else []
+        result = group.alice.commit(group.propose(*remove, mls.add(group.epoch, package)))
+        group.alice.enter(commit=result.commit)
+        group.epoch, group.bot_is_in, self.busy = group.epoch + 1, True, False
+        self.welcomes += 1
+        welcome = numbered(self.welcomes, result.welcome[:-1] if damage else result.welcome)
+        self.later(self.LATENCY, self.voice.send, WELCOME, welcome)
+        self.start()
+
+    def bob_joins(self):
+        """His proposals and commit are on their way to the bot when it reports the damaged welcome."""
+        proposals, commit = self.group.add_bob()
+        self.busy = True
+        self.later(self.LATENCY, self.voice.send, PROPOSALS, proposals)
+        self.later(self.commit_time, self.bob_joined, commit)
+
+    def bob_joined(self, commit):
+        self.group.alice.enter(commit=commit)
+        self.group.epoch += 1
+        self.busy = False
+        self.start()
+
+
+@pytest.mark.parametrize('commit_time', [0.5, 1])
+async def test_bot_and_server_stop_missing_each_other(commit_time):
+    # One damaged welcome while Bob joins. If the bot answers his proposals with another key package, it makes the
+    # welcome for the one before useless, and so on.
+    async with FakeDiscord() as discord:
+        voice, group = await join(discord)
+        server = BusyServer(group, commit_time * BusyServer.LATENCY)
+        server.add_bot(voice.key_packages()[0], damage=True)
+        server.bob_joins()
+        running = asyncio.ensure_future(server.run())
+        joined = await until(lambda: discord.bot.dave_epoch == group.epoch)
+        running.cancel()
+        assert joined, f'{server.welcomes} welcomes, {len(voice.transitions(INVALID))} refused'
+        assert server.welcomes == 2
