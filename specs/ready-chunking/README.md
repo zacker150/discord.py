@@ -131,6 +131,7 @@ These tests in `tests/` run the real library:
 ### Behavior that differs from `6a4a72e4`
 
 - With shards, `on_ready` comes even if a shard's ready task failed.
+- A guild that arrives while others load their members is announced at once, so possibly before `on_ready`.
 
 ## Looked like bugs, but aren't
 

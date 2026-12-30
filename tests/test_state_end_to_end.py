@@ -122,3 +122,18 @@ async def test_shards_become_ready_when_one_starts_over(monkeypatch):
             assert ('shard_ready', 0) in client.events and ('shard_ready', 1) in client.events
             assert ('guild_available', FIRST_SHARD) in client.events
             assert ('guild_available', OTHER_SHARD) in client.events
+
+
+@pytest.mark.asyncio
+async def test_guild_that_arrives_late(monkeypatch):
+    async with GuildServer.run(monkeypatch) as server:
+        server.listed[0] = [1, 2]
+        client = discord.Client(**OPTIONS)
+        async with server.started(client):
+            await server.guild(1, members=300)
+            await server.until(lambda: server.requests)
+            await asyncio.sleep(1)
+            await server.guild(2)
+            await server.members(server.requests[0])
+            await server.until(client.is_ready)
+            assert ('guild_available', 1) in client.events and ('guild_available', 2) in client.events
