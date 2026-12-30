@@ -3,7 +3,8 @@
 import asyncio
 import io
 import json
-import math
+import struct
+import sys
 import os
 import time
 from contextlib import asynccontextmanager
@@ -38,7 +39,9 @@ def test_boundary(start, deadline, offset, inclusive):
         callback, hook, _ = paths(api.deliver(lambda: start))
         at = start + deadline
         if offset:
-            at = math.nextafter(at, math.inf if offset > 0 else -math.inf)
+            # Adjacent positive binary64 values, including on Python 3.8.
+            (bits,) = struct.unpack('>Q', struct.pack('>d', at))
+            (at,) = struct.unpack('>d', struct.pack('>Q', bits + offset))
         # Compare exact represented instants, including a sub-ULP fractional start.
         from fractions import Fraction
 
@@ -190,6 +193,7 @@ async def exercise(api, base, private, text, file, count):
             return sorted((m, p, status) for m, p, _, _, _, status in api.requests)
 
 
+@pytest.mark.skipif(sys.version_info < (3, 10), reason='discord.py requires Python 3.10')
 @wire
 @given(st.booleans(), st.text(min_size=1), st.binary(), st.integers(1, 16))
 def test_real_client_and_transport_parity(private, text, file, count):
@@ -232,6 +236,7 @@ async def test_held_and_lost_replies():
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(sys.version_info < (3, 10), reason='discord.py requires Python 3.10')
 @pytest.mark.xfail(
     strict=True, raises=AssertionError, reason='File-only callback sends null for the optional, non-nullable content field'
 )
@@ -255,3 +260,35 @@ async def test_file_only_callback_omits_content():
                 if 'content' not in data or data['content'] is not None:
                     raise
                 assert 'content' not in data
+
+
+@wire
+@given(st.lists(st.booleans(), min_size=2, max_size=20), st.integers(0, 1000))
+def test_competing_clients(flags, delay):
+    """Each request has a separate TCP connection and races for one acknowledgement."""
+
+    async def compete():
+        with Interactions() as api:
+            event = api.deliver(time.time)
+            callback, _, original = paths(event)
+            async with socket(api, time.time, []) as base:
+
+                async def submit(index, private):
+                    async with aiohttp.ClientSession() as client:
+                        await asyncio.sleep((index * delay % 1000) / 1000000)
+                        data = dict(type=4, data=dict(content=str(index), flags=64 * private))
+                        async with client.post(base + callback + '?with_response=true', json=data) as result:
+                            reply = await result.json()
+                            if result.status == 200:
+                                assert reply['resource']['message']['content'] == str(index)
+                                return index
+                            assert (result.status, reply['code']) == (400, 40060)
+                            return None
+
+                results = await asyncio.gather(*(submit(i, flag) for i, flag in enumerate(flags)))
+            (winner,) = (i for i in results if i is not None)
+            api.assert_clean(*([40060] * (len(flags) - 1)))
+            saved = send(api, 'GET', original, at=time.time())
+            assert (saved['content'], saved['flags']) == (str(winner), 64 * flags[winner])
+
+    asyncio.run(compete())

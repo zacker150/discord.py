@@ -1,0 +1,172 @@
+"""Run the deterministic tests on individual mutations without modifying the checkout."""
+
+import sys
+from pathlib import Path
+from types import ModuleType
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / 'tests'))
+import test_fakes_interactions as tests  # noqa: E402
+
+# One targeted source edit per line. A missing or ambiguous site fails the run.
+EDITS = r"""
+I1|if response.accepted and|if False and
+I2|self._expired(response, at, 3)|self._expired(response, at, 5)
+I3|self._expired(response, at, 900)|self._expired(response, at, 902)
+I4|if include else (204, None)|if True else (204, None)
+I4|response_message_loading=code == 5|response_message_loading=False
+I4|response_message_ephemeral=bool|response_message_ephemeral=not bool
+I5|2: [4, 5, 9]|2: [4, 5]
+I5|if kind == 5 and self.modal_updates|if False and self.modal_updates
+I5|if self.activities:|if True:
+I5|if self.monetized:|if True:
+I6|choices(data['choices'])|pass
+I7|data.get('flags', 0) in (0, 64)|True
+I8|response.event['id'] == callback[1]|True
+I9|return deepcopy(self.responses[token].event)|return {}
+I10|event['message'] = self.messages[str(source)]|event['message'] = {}
+I10|result['triggering_interaction_metadata'] = self.trigger|pass
+I11|check(not node.get('disabled')|check(True
+I12|return 200, self.user|return 200, {}
+F1|del self.messages[message['id']]|pass
+F1|if method == 'GET':\n            return 200, message|if False:\n            return 200, message
+F2|previous=previous if completing else None|previous=None
+F2|msg['flags'] &= ~LOADING|msg['flags'] &= ~(LOADING + EPHEMERAL)
+F3|len(response.followups) < 5|len(response.followups) < 6
+F3|if not completing or self.count_completion:|if True:
+F3|if set(event['authorizing_integration_owners']) == {'1'}:|if True:
+F4|original or ident in response.followups|True
+F4|and response and response.accepted|and response
+F4|return 200, message\n\n    def _existing|return 204, None\n\n    def _existing
+F5|'thread_id' not in query|True
+F5|{'username', 'avatar_url'}|{'username'}
+C1|key not in names|True
+C1|string(c['custom_id'], 100, 1)|string(c['custom_id'], 101, 1)
+C1|len(used) == sum(bool(i) for i in ids)|True
+C1|while next_id in used:|while False:
+C2|array(c['components'], 5, 1)|array(c['components'], 6, 1)
+C2|choices + SELECTS if len(children) == 1|choices + SELECTS if True
+C2|40 if v2 else 5|40 if v2 else 6
+C3|('url' in c) == link|True
+C3|80, 0 if button else 1|81, 0 if button else 1
+C3|not {'label', 'emoji'}.intersection(c)|True
+C4|25 if kind in SELECTS else 10|26 if kind in SELECTS else 10
+C4|string(c.get('placeholder', ''), 150)|string(c.get('placeholder', ''), 151)
+C4|array(c['default_values'], high, low)|array(c['default_values'], high, 0)
+C5|string(data['title'], 45)|string(data['title'], 46)
+C5|string(data['custom_id'], 100, 1)|string(data['custom_id'], 101, 1)
+C5|else 5, int(modal)|else 5, 0
+C5|not modal or 'disabled' not in c|True
+C5|string(c['label'], 45)|string(c['label'], 46)
+C6|integer(c['style'], 1, 2)|integer(c['style'], 1, 3)
+C6|integer(c.get('max_length', 4000), 1, 4000)|integer(c.get('max_length', 4000), 1, 4001)
+C6|string(c.get('value', ''), 4000)|string(c.get('value', ''), 4001)
+C6|string(c.get('placeholder', ''), 100)|string(c.get('placeholder', ''), 101)
+C7|len(nodes) <= 40|len(nodes) <= 41
+C7|total <= 4000|total <= 4002
+C7|array(c['components'], 3, 1)|array(c['components'], 4, 1)
+C7|array(c['items'], 10, 1)|array(c['items'], 10, 0)
+C7|c['file']['url'].startswith('attachment://')|True
+C7|integer(c.get('spacing', 1), 1, 2)|integer(c.get('spacing', 1), 1, 3)
+C7|integer(c['accent_color'], 0, 0xFFFFFF)|integer(c['accent_color'], -1, 0xFFFFFF)
+C7|    string(item['description'], 1024)|    string(item['description'], 1025)
+M7|= string(item['description'], 1024)|= string(item['description'], 1025)
+C8|not menu or count <= 8|True
+C8|8 if menu else 10, 1|8 if menu else 10, 0
+C9|2 if kind == 21 else 1|1
+C9|integer(c.get('default', 0), 0, 0xFFFFFF)|integer(c.get('default', 0), 0, 0x1000000)
+C9|int(modal and c.get('required', True))|0
+C9|data.get('file_types', []), 10|data.get('file_types', []), 11
+M1|string(msg['content'], 2000)|string(msg['content'], 2001)
+M1|loading or any(msg.get(k)|True or any(msg.get(k)
+M2|check(not flags & ~mask|check(True
+M2|if v2:\n            check(|if False:\n            check(
+M2|msg['flags'] & ~4|msg['flags'] & ~(4 + V2)
+M2|message.get('flags', 0) & 4|False
+M3|array(items, 10)|array(items, 11)
+M3|total <= 6000|total <= 6002
+M3|'title', 256|'title', 257
+M3|item.get('fields', []), 25|item.get('fields', []), 26
+M4|['users'] if webhook|[] if webhook
+M4|not (ids and key in parse)|True
+M4|allowed.get(key) or [], 100|allowed.get(key) or [], 101
+M5|not message['flags'] & EPHEMERAL,\n|True,\n
+M5|if not msg['flags'] & EPHEMERAL:|if True:
+M5|message['channel_id'] == channel[1]|True
+M6|len(str(data['nonce'])) <= 25|True
+M6|msg.update(type=19|msg.update(type=0
+M7|array(msg['attachments'], 10)|array(msg['attachments'], 11)
+M7|if key in existing:|if False:
+M8|not previous['flags'] & VOICE|True
+M8|len(msg['attachments']) == 1|True
+M8|type(item.get('duration_secs')) in (int, float) and isinstance(item.get('waveform'), str)|False
+M8|not any(msg.get(k) for k in ('content', 'embeds', 'components', 'poll'))|True
+M9|not previous or not data['poll']|True
+A1|value == value.lower()|True
+A1|localized(data, 'name', 32|localized(data, 'name', 33
+A1|localized(data, 'description', 100)|localized(data, 'description', 101)
+A1|data.setdefault('description', '') == ''|True
+A2|not guild or kind != 4|True
+A2|'handler' not in data or|True or
+A2|'options' not in data or|True or
+A3|array(items, 25):\n        kind|array(items, 26):\n        kind
+A3|item['name'] not in names|True
+A3|not (optional and required)|True
+A3|parent == 0 or|True or
+A4|not (item.get('autocomplete') and 'choices' in item)|True
+A4|len(string(value, 100))|len(string(value, 101))
+A4|integer(value, 1 - 2**53, 2**53 - 1)|pass
+A4|integer(item.get('max_length', 6000), 1, 6000)|integer(item.get('max_length', 6000), 1, 6001)
+A4|-bound <= low <= high <= bound|True
+A5|<= 8000|<= 18000
+A6|len(keys) == len(pending)|True
+A6|1: 100, 2: 15|1: 101, 2: 15
+A6|2: 15, 3: 15|2: 16, 3: 15
+A6|3: 15, 4: 1|3: 16, 4: 1
+A6|4: 1}|4: 2}
+A7|total <= 200|total <= 201
+A7|created += int(not old)|created += 1
+A8|{} if bulk else current.copy()|current.copy()
+A8|new_id = old or self._id(at)|new_id = self._id(at)
+A8|201 if created else 200|201
+A8|del current[ident]|pass
+A8|command[1] == self.app|True
+A9|if not boolean(query.get('with_localizations', False)):|if False:
+A9|permissions is None or|True or
+A9|('contexts', 2)|('contexts', 3)
+"""
+
+
+def run(source):
+    module = ModuleType('mutant')
+    with patch.dict(sys.modules, mutant=module):
+        exec(compile(source, 'interactions.py', 'exec'), vars(module))
+        with patch.multiple(tests, Interactions=getattr(module, 'Interactions'), Invalid=getattr(module, 'Invalid')):
+            for name, test in vars(tests).items():
+                if not name.startswith('test_') or name == 'test_tlc_graph':
+                    continue
+                if name == 'test_callback_matrix':
+                    for args in test.pytestmark[0].args[1]:
+                        test(*args)
+                else:
+                    test()
+            tests.test_tlc_graph()
+
+
+if __name__ == '__main__':
+    original = (ROOT / 'tests/fakes/interactions.py').read_text(encoding='utf-8')
+    run(original)
+    survivors = []
+    edits = EDITS.strip().splitlines()
+    for line in edits:
+        rule, old, new = line.replace('\\n', '\n').split('|')
+        assert original.count(old) == 1, line
+        try:
+            run(original.replace(old, new))
+        except (AssertionError, KeyError, ValueError, tests.pytest.fail.Exception):
+            continue
+        survivors.append(line)
+        print('Survived', line)
+    print(len(edits) - len(survivors), 'killed,', len(survivors), 'survived')
+    sys.exit(bool(survivors))

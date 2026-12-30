@@ -13,6 +13,7 @@ import unicodedata
 from copy import deepcopy
 from dataclasses import dataclass, field
 from fractions import Fraction
+from typing import Any
 
 from fakes import payloads
 
@@ -45,8 +46,8 @@ def integer(value, low, high):
 
 
 def array(value, maximum, minimum=0) -> list:
-    check(isinstance(value, list) and minimum <= len(value) <= maximum, f'Expected {minimum} to {maximum} entries')
-    assert isinstance(value, list)
+    if not isinstance(value, list) or not minimum <= len(value) <= maximum:
+        raise Invalid(f'Expected {minimum} to {maximum} entries')
     return value
 
 
@@ -165,8 +166,9 @@ def components(items, *, modal=False, v2=False, legacy_modal=False):
             names[key] = c
 
     allowed = (10, 18) + ((1,) if legacy_modal else ()) if modal else LAYOUT + (17, 24) if v2 else (1,)
-    for item in array(items, 40 if v2 else 5, int(modal)):
-        visit(item, allowed)
+    for index, item in enumerate(array(items, 40 if v2 else 5, int(modal))):
+        items[index] = deepcopy(item)
+        visit(items[index], allowed)
     check(len(nodes) <= 40 and total <= 4000, 'Component or text budget exceeded')
     ids = [integer(c.get('id', 0), 0, 2**32 - 1) for c in nodes]
     used = set(ids) - {0}
@@ -236,6 +238,12 @@ def options(items, parent=0):
             check(kind in (3, 4, 10) and type(item.get('autocomplete', False)) is bool, 'Invalid autocomplete type')
             check(not (item.get('autocomplete') and 'choices' in item), 'Choices with autocomplete')
             length += choices(item.get('choices', []), kind)
+        if 'min_value' in item or 'max_value' in item:
+            check(kind in (4, 10), 'Expected numeric option')
+            bound = 2**53 - int(kind == 4)
+            low, high = item.get('min_value', -bound), item.get('max_value', bound)
+            valid = (int,) if kind == 4 else (int, float)
+            check(type(low) in valid and type(high) in valid and -bound <= low <= high <= bound, 'Invalid number range')
         if 'min_length' in item or 'max_length' in item:
             check(kind == 3, 'Expected string option')
             integer(item.get('min_length', 0), 0, integer(item.get('max_length', 6000), 1, 6000))
@@ -257,6 +265,14 @@ def validate_command(data, guild, activities):
         length += localized(data, 'description', 100)
     else:
         check(data.setdefault('description', '') == '', 'Unexpected menu description')
+    for key in ('nsfw', 'dm_permission', 'default_permission'):
+        if key in data:
+            check(type(data[key]) is bool or key == 'default_permission' and data[key] is None, 'Invalid command boolean')
+    for key, maximum in (('integration_types', 1), ('contexts', 2)):
+        if key in data and data[key] is not None:
+            check(isinstance(data[key], list), 'Invalid command context')
+            for value in data[key]:
+                integer(value, 0, maximum)
     permissions = data.setdefault('default_member_permissions', None)
     check(permissions is None or isinstance(permissions, str) and permissions.isdigit(), 'Bad permissions')
     check(length + options(data.get('options', [])) <= 8000, 'Command too large')
@@ -355,6 +371,8 @@ class Interactions:
         count_completion=False,
         modal_updates=True,
         daily_window=0,
+        callback_types=None,
+        accept_null_content=False,
     ):
         check(late_code in (40060, 10062) and expired_code in (10015, 50027), 'Unknown error policy')
         self.app = str(application_id)
@@ -369,6 +387,8 @@ class Interactions:
         self.count_completion = count_completion
         self.modal_updates = modal_updates
         self.daily_window = daily_window
+        self.callback_types = callback_types or {}
+        self.accept_null_content = accept_null_content
         self.messages: dict[str, dict] = {}
         self.responses: dict[str, Response] = {}
         self.commands: dict[str, dict] = {}
@@ -535,7 +555,12 @@ class Interactions:
             status, result = error.status, {'code': error.code, 'message': str(error)}
             self.violations.append((error.code, method, path, str(error)))
         self.requests.append((method, path, dict(query), deepcopy(body), at, status))
-        return status, {} if status == 204 else {'Content-Type': 'application/json'}, deepcopy(result)
+        output: Any = deepcopy(result)
+        if status == 200 and isinstance(output, dict):
+            message = output.get('resource', {}).get('message') if path.endswith('/callback') else output
+            if message and 'embeds' in message and message.get('flags', 0) & 4:
+                message['embeds'] = []
+        return status, {} if status == 204 else {'Content-Type': 'application/json'}, output
 
     def _route(self, method, path, query, body, at):
         if method == 'GET':
@@ -594,6 +619,7 @@ class Interactions:
                 allowed.append(12)
             if self.monetized:
                 allowed.append(10)
+        allowed = self.callback_types.get(kind, allowed)
         code = body['type']
         check(type(code) is int and code in allowed, 'Invalid callback for interaction')
         data = body.get('data', {})
@@ -732,7 +758,9 @@ class Interactions:
             msg['tts'] = data.get('tts', False)
         for key, empty in (('content', ''), ('components', []), ('embeds', []), ('attachments', [])):
             if key in data:
-                msg[key] = empty if previous and data[key] is None else data[key]
+                msg[key] = (
+                    empty if data[key] is None and (previous or key == 'content' and self.accept_null_content) else data[key]
+                )
         if 'poll' in data:
             check(not previous or not data['poll'] or previous['flags'] & LOADING, 'Only deferred polls can be added')
             if data['poll'] is None:
@@ -821,7 +849,9 @@ class Interactions:
         pending = {} if bulk else current.copy()
         result = []
         created = 0
-        for cmd in batch:
+        for entry in batch:
+            # A Python fixture can reuse the same dict for multiple JSON objects.
+            cmd = deepcopy(entry)
             key = validate_command(cmd, guild, self.activities)
             old = cmd.get('id') if bulk or ident else None
             if old is None:

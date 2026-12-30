@@ -515,6 +515,8 @@ def test_command_transactions():
         send(api, 'PUT', COMMANDS, [COMMAND, COMMAND], 400, 40041)
         assert send(api, 'GET', COMMANDS) == result
         assert send(api, 'PUT', COMMANDS, []) == []
+        send(api, 'PUT', COMMANDS, [COMMAND, COMMAND], 400, 40041)
+        assert send(api, 'GET', COMMANDS) == []
         assert send(api, 'GET', GUILD) == guild
         cmd = send(api, 'POST', COMMANDS, COMMAND, 201)
         renamed = send(api, 'POST', COMMANDS, dict(COMMAND, description='new'))
@@ -564,3 +566,101 @@ def test_command_validation():
             send(api, 'PUT', COMMANDS, batch)
         send(api, 'POST', COMMANDS, dict(name='Menu', type=2), 400, 30034)
         send(api, 'POST', COMMANDS, dict(name='Menu', type=2), 201, at=86400)
+
+
+def test_extended_components():
+    with Interactions() as api:
+        text = dict(type=10, content='body')
+        action = dict(type=26, custom_id='act', label='Action')
+        menu = dict(type=25, groups=[dict(components=[action])])
+        section = dict(type=9, components=[text], accessory=menu)
+        collapse = dict(type=24, items=[dict(label='Details', components=[section])])
+        panel = send(api, 'POST', CHANNEL, dict(components=[collapse], flags=32768))
+        click = api.click(lambda: 0, panel['id'], 'act')
+        assert click['data']['component_type'] == 26
+        for bad in (
+            dict(type=14, spacing=3),
+            dict(type=17, components=[], accent_color=-1),
+            dict(section, accessory=dict(type=11, media={'url': 'x'}, description='x' * 1025)),
+            dict(
+                section,
+                accessory=dict(
+                    menu,
+                    groups=[
+                        dict(components=[dict(action, custom_id=str(i)) for i in range(5)]),
+                        dict(components=[dict(action, custom_id=str(i)) for i in range(5, 9)]),
+                    ],
+                ),
+            ),
+        ):
+            send(api, 'POST', CHANNEL, dict(components=[bad], flags=32768), 400, 50035)
+        option = dict(label='foo', value='yes')
+        items = [
+            dict(type=21, custom_id='radio', options=[option, dict(option, value='no')]),
+            dict(type=22, custom_id='group', options=[option]),
+            dict(type=23, custom_id='check'),
+            dict(type=28, custom_id='rgb'),
+        ]
+        cb = paths(click)[0]
+        for invalid in (
+            dict(items[0], options=[option]),
+            dict(items[1], options=[]),
+            dict(items[3], default=2**24),
+            dict(type=19, custom_id='u', max_values=11),
+            dict(type=19, custom_id='u', min_values=0),
+            dict(type=19, custom_id='u', file_types=['.py'] * 11),
+        ):
+            send(api, 'POST', cb, dict(type=9, data=dict(MODAL, components=[dict(LABEL, component=invalid)])), 400, 50035)
+        modal = dict(MODAL, components=[dict(LABEL, component=item) for item in items] + [text])
+        send(api, 'POST', cb, dict(type=9, data=modal), 204)
+        form = api.submit(lambda: 0, click['token'], dict(radio='no', group=['yes'], check=True, rgb=0x112233))
+        interaction(form)
+        assert form['data']['components'][3]['component']['value'] == 0x112233
+        answer = send(api, 'POST', paths(form)[0], dict(type=4, data=dict(content='done')), with_response='1')
+        assert answer['resource']['message']['interaction_metadata']['triggering_interaction_metadata']['id'] == click['id']
+
+
+def test_edits_and_policies():
+    with Interactions(accept_null_content=True, count_completion=True) as api:
+        event = api.deliver(lambda: 0, owners={'1': '1'})
+        cb, hook, original = paths(event)
+        send(api, 'POST', cb, dict(type=5), 400, 50035, with_response='yes')
+        send(api, 'POST', cb, dict(type=5), 204, with_response='false')
+        first = send(api, 'POST', hook, dict(content='a', embeds=[dict(title='title')]))
+        assert send(api, 'PATCH', original, dict(flags=4))['embeds'] == []
+        assert send(api, 'PATCH', original, dict(flags=0))['embeds'] == first['embeds']
+        send(api, 'PATCH', original, dict(poll={'question': {}}), 400, 50035)
+        for _ in range(4):
+            send(api, 'POST', hook, dict(content=None, embeds=[dict(title='title')]))
+        send(api, 'POST', hook, dict(content='no'), 400, 40094)
+        private = send(api, 'POST', CHANNEL, dict(content='a', components=[ROW]))
+        send(api, 'GET', '/channels/2/messages/' + private['id'], None, 404, 10008)
+        send(api, 'POST', CHANNEL, dict(message_reference=dict(message_id='1'), content='a'), 404, 10008)
+        send(api, 'POST', CHANNEL, dict(attachments=[dict(id=0, filename='f')] * 11), 400, 50035)
+        send(api, 'POST', CHANNEL, dict(attachments=[dict(id=0, filename='f', description='x' * 1025)]), 400, 50035)
+        file = send(api, 'POST', CHANNEL, dict(attachments=[dict(id=0, filename='f')]))
+        attachment = file['attachments'][0]
+        update = send(
+            api, 'PATCH', CHANNEL + '/' + file['id'], dict(attachments=[dict(id=attachment['id'], description='y')])
+        )
+        assert update['attachments'] == [dict(attachment, description='y')]
+
+
+def test_command_fields():
+    with Interactions() as api:
+        for extra in (
+            dict(nsfw=1),
+            dict(default_member_permissions=2),
+            dict(contexts=[3]),
+            dict(integration_types=[2]),
+            dict(options=[dict(COMMAND, type=4, min_value=-(2**53))]),
+            dict(options=[dict(COMMAND, type=10, max_value=2**53 + 1)]),
+            dict(options=[dict(COMMAND, type=4, choices=[dict(name='big', value=2**53)])]),
+        ):
+            send(api, 'POST', COMMANDS, {**COMMAND, **extra}, 400, 50035)
+        cmd = send(api, 'POST', COMMANDS, dict(COMMAND, name_localizations={'fr': 'aller'}), 201)
+        assert send(api, 'GET', COMMANDS, with_localizations='1') == [cmd]
+        assert 'name_localizations' not in send(api, 'GET', COMMANDS)[0]
+        send(api, 'GET', '/applications/2/commands', None, 404, 10002)
+        send(api, 'PUT', COMMANDS, [cmd, cmd], 400, 40041)
+        assert send(api, 'PUT', COMMANDS, [dict(cmd, name='new')])[0]['id'] == cmd['id']
