@@ -369,6 +369,12 @@ async def closed(client, task):
     await ended(task, 'start() to return')
 
 
+def reopen(world, client, **options):
+    """clear() a closed client and start it again."""
+    client.clear()
+    return world.start(client, **options)
+
+
 def forget_launch_errors(world):
     """The library logs each failed launch attempt as an error. Returns how many there were."""
     launches = [error for error in world.errors if error.startswith('Failed to connect for shard_id')]
@@ -1455,6 +1461,83 @@ async def test_cancelled_disconnect_closes_the_shard(world):
     await closed(client, task)
 
 
+# OldShardSurvives: a shard from before clear() connects in the reopened client
+
+
+@pytest.mark.asyncio
+async def test_clear_forgets_the_shards_of_a_closed_client(world):
+    client, task = await started(world)
+    await closed(client, task)
+    assert sorted(client.shards) == [0, 1]
+    client.clear()
+    assert client.shards == {}
+    await close(client)
+
+
+@pytest.mark.parametrize('call', ['connect', 'reconnect'])
+@pytest.mark.asyncio
+async def test_shard_from_before_clear_stays_closed(world, call):
+    client, task = await started(world)
+    old = client.get_shard(0)
+    await closed(client, task)
+    task = reopen(world, client)
+    await up(world, client, 0, 1, task=task)
+
+    await getattr(old, call)()
+    await settle()
+    assert old.is_closed()
+    assert len(world.connections) == 4
+    await closed(client, task)
+
+
+@pytest.mark.parametrize('held', ['before HELLO', 'in the hook'])
+@pytest.mark.asyncio
+async def test_attempt_of_a_shard_from_before_clear_ends(world, held):
+    class Hasty(aiohttp.TCPConnector):
+        async def close(self, **options):
+            # As in aiohttp 3.10, this doesn't wait until the connections are gone
+            asyncio.ensure_future(super().close(**options))
+
+    client, task = await started(world, connector=Hasty(limit=0))
+    shard, gate = client.get_shard(0), world.gate()
+    await shard.disconnect()
+    await until(lambda: client.seen, 'on_shard_disconnect')
+    client.seen.clear()
+
+    if held == 'before HELLO':
+        world.server.plans.append(Plan(first=None))
+        call = asyncio.create_task(shard.connect())
+        await (await world.connection(3)).seen()
+    else:
+        client.held[0] = gate
+        call = asyncio.create_task(shard.connect())
+        await gate.reached()
+    await client.close()
+    client.clear()  # at once, before the attempt has noticed that its connection is gone
+    gate.set()
+    await ended(call, 'connect()')
+    await ended(task, 'start() to return')
+    await settle()
+    assert client.seen == []
+    assert 'pause' not in world.history
+
+
+@pytest.mark.asyncio
+async def test_shard_is_read_until_it_is_closed(world):
+    client, task = await started(world, 1)
+    connection, gate = world.connections[0], world.gate()
+    await clean_up_with(client, gate.wait)
+    closing = asyncio.create_task(client.close())
+    await gate.reached()
+    for _ in range(2):
+        answers = len(connection.conn.data(HEARTBEAT))
+        await send(connection, HEARTBEAT)
+        await until(lambda: len(connection.conn.data(HEARTBEAT)) > answers, 'the answer to a heartbeat request')
+    gate.set()
+    await ended(closing, 'close()')
+    await ended(task, 'start() to return')
+
+
 # ClearDuringClose: the closing goes on in a client that was cleared meanwhile. The gateway client's fixes cover it
 
 
@@ -1571,4 +1654,81 @@ async def test_connector_of_the_user_is_kept(world):
     task = world.start(client)
     await up(world, client, 0, 1, task=task)
     assert client.http.connector is connectors[1]
+    await closed(client, task)
+
+
+# All of it together
+
+
+@pytest.mark.asyncio
+async def test_from_the_first_launch_to_the_last(world):
+    async def saw(*events):
+        """These events, in any order. Each shard goes its own way."""
+        await until(lambda: len(client.seen) >= len(events), f'{events}, there was {client.seen}')
+        await settle()
+        assert sorted(client.seen) == sorted(events)
+        client.seen.clear()
+
+    async def everyone_is_back(first):
+        await world.connection(first + 3, login=True)
+        await up(world, client, 0, 1, 2, task=task)
+
+    client = world.client(Bot, shard_count=3)
+    task = await world.connected(client)
+    await up(world, client, 0, 1, 2, task=task)
+    assert logins(world) == [(IDENTIFY, 0), (IDENTIFY, 1), (IDENTIFY, 2)]
+    await saw(('connect', 0), ('connect', 1), ('connect', 2))
+
+    # Discord drops one shard. It resumes, and the others don't notice
+    others = [world.connections[0], world.connections[2]]
+    await close_with(world.connections[1], 4000)
+    connection = await world.connection(4, login=True)
+    await up(world, client, 0, 1, 2, task=task)
+    assert (connection.conn.url.path, login_of(connection), shard_of(world, connection)) == (RESUME_URL, RESUME, 1)
+    assert not any(other.closed for other in others)
+    assert world.history == [DEFAULT] * 3 + [RESUME_URL]
+    await saw(('disconnect', 1), ('resumed', 1))
+
+    # An outage. Everyone is lost, and resumes when Discord is back
+    world.everywhere(refuse=0)
+    for connection in [live(world, shard)[0] for shard in range(3)]:
+        await connection.abort()
+    await until(lambda: world.history.count('pause') >= 9, 'failed attempts')
+    world.everywhere()
+    await everyone_is_back(4)
+    assert sorted(logins(world, 4)) == [(RESUME, 0), (RESUME, 1), (RESUME, 2)]
+    assert len(world.sessions) == 3
+    await until(lambda: [event for event, _ in client.seen].count('resumed') == 3, 'every shard to resume')
+    client.seen.clear()  # each failed attempt is a disconnect, too
+
+    # Discord has forgotten a session. That shard starts a new one after a short pause
+    world.server.history.clear()
+    world.sessions[2].alive = False
+    connection = live(world, 2)[0]
+    await send(connection, RECONNECT)
+    connection = await world.connection(9, login=True)
+    await up(world, client, 0, 1, 2, task=task)
+    assert logins(world, 7) == [(RESUME, 2), (IDENTIFY, 2)]
+    assert world.history == [RESUME_URL, 'short pause', DEFAULT]
+    assert connection.conn.session is world.sessions[3]
+    await until(lambda: ('connect', 2) in client.seen, 'on_shard_connect')
+    client.seen.clear()
+
+    last = [live(world, shard)[0] for shard in range(3)]
+    await closed(client, task)
+    await all_closed(world)
+    assert [c.conn.client_code for c in last] == [1000] * 3
+    assert client.is_closed()
+    assert not client.is_ready()
+
+    # The same client once more. It starts from nothing
+    client.clear()
+    assert not client.is_closed()
+    assert client.shards == {}
+    task = await world.connected(client)
+    await up(world, client, 0, 1, 2, task=task)
+    assert logins(world, 9) == [(IDENTIFY, 0), (IDENTIFY, 1), (IDENTIFY, 2)]
+    await saw(('connect', 0), ('connect', 1), ('connect', 2))
+    await reconnected(world, client, live(world, 1)[0], task)
+    await saw(('disconnect', 1), ('resumed', 1))
     await closed(client, task)
