@@ -664,8 +664,8 @@ def test_log_handler_sends_to_the_limited_webhook(new_api, clock, is_limited):
     webhook = sync_webhook(api, clock)
     with WebhookLogHandler(webhook):
         result = in_thread(webhook.fetch)
-    # It ends, and sends at most 5 warnings of 5 tries each.
-    assert result != 'HANG' and not isinstance(result, RecursionError), repr(result)
+    # It ends with the data, or with an error after 5 tries, and sends at most 5 warnings of 5 tries each.
+    assert isinstance(result, (discord.SyncWebhook, discord.HTTPException)), repr(result)
     assert len(api.requests) <= 30
 
 
@@ -701,3 +701,12 @@ def test_request_from_inside_a_request(new_api, clock):
     during_first_request(webhook, webhook.fetch)
     assert isinstance(in_thread(webhook.fetch), discord.SyncWebhook)
     assert api.statuses == [200, 200]
+
+
+# -- FalsyResponse
+
+
+@pytest.mark.parametrize('reply, expected', [(503, discord.DiscordServerError), (limited(1), discord.HTTPException)])
+def test_error_after_the_last_try(new_api, clock, reply, expected):
+    result = in_thread(sync_webhook(new_api(*[reply] * 5), clock).fetch)
+    assert type(result) is expected, repr(result)
