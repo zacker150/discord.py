@@ -14,6 +14,10 @@ in specific versions.
 Fork
 ----
 
+A webhook call returns as soon as it has its result. If no requests are left, the
+next call to that :class:`Webhook` or :class:`SyncWebhook` waits until the rate
+limit resets, not the call that used the last one.
+
 The fork requires Python 3.10 or newer and validates CI on Python 3.14.
 Install the ``voice`` extra for DAVE support. Free-threaded Python is not yet
 validated for DAVE and emits a warning at import.
@@ -46,10 +50,6 @@ Subclass :class:`VoiceClient` to override ``on_dave_transition_prepared``,
 including failure paths. These callbacks run synchronously on the event loop.
 Extensions accessing a native session from another thread must use the shared
 lock and release it before awaiting or invoking application callbacks.
-
-A webhook call returns as soon as it has its result. If no requests are left, the
-next call to that :class:`Webhook` or :class:`SyncWebhook` waits until the rate
-limit resets, not the call that used the last one.
 
 .. _vp2p7p1:
 
