@@ -125,20 +125,36 @@ _cancelled_before: contextvars.ContextVar[Tuple[Any, int]] = contextvars.Context
 )
 
 
-# The dictionaries that hold the subcommands of some groups, each with a copy
-_Subcommands = List[Tuple[Dict[str, Any], Dict[str, Any]]]
+@contextlib.contextmanager
+def _set_variable(variable: contextvars.ContextVar[Any], value: Any) -> Iterator[None]:
+    token = variable.set(value)
+    try:
+        yield
+    finally:
+        # Not possible when Python closes a task that never ended, since that happens in another context
+        with contextlib.suppress(ValueError):
+            variable.reset(token)
+
+
+# Some groups, each with a copy of its _get_tables
+_Subcommands = List[Tuple[GroupMixin[Any], List[Dict[str, Any]]]]
+
+
+def _get_tables(group: GroupMixin[Any]) -> List[Dict[str, Any]]:
+    # The dictionaries with the subcommands, also those of the slash half. Command.update can replace them.
+    tables: List[Dict[str, Any]] = [group.all_commands]
+    if isinstance(group, HybridGroup) and group.app_command:
+        tables.append(group.app_command._children)
+    return tables
 
 
 def _copy_subcommands(group: GroupMixin[Any]) -> _Subcommands:
-    # Includes the groups inside of the group, and the slash half of hybrid groups
-    tables: _Subcommands = [(group.all_commands, dict(group.all_commands))]
-    if isinstance(group, HybridGroup) and group.app_command:
-        children: Dict[str, Any] = group.app_command._children
-        tables.append((children, dict(children)))
+    # Includes the groups inside of the group
+    copies: _Subcommands = [(group, [dict(table) for table in _get_tables(group)])]
     for command in group.commands:
         if isinstance(command, GroupMixin):
-            tables.extend(_copy_subcommands(command))
-    return tables
+            copies.extend(_copy_subcommands(command))
+    return copies
 
 
 class _CleanUp:
@@ -171,9 +187,9 @@ class _CleanUp:
 
         # This runs as soon as the step waits, and never if it doesn't
         handle = asyncio.get_running_loop().call_soon(interrupt) if cancellations > 1 else None
-        token = _cancelled_before.set((task, self._cancellations))
         try:
-            await func(*args)
+            with _set_variable(_cancelled_before, (task, self._cancellations)):
+                await func(*args)
         except asyncio.CancelledError as e:
             self._cancellations += 1
             if not self.cancelled:
@@ -182,7 +198,6 @@ class _CleanUp:
             if self.error is None and not ignore_errors:
                 self.error = e
         finally:
-            _cancelled_before.reset(token)
             if handle is not None:
                 handle.cancel()
             if interrupted and hasattr(task, 'uncancel'):
@@ -367,18 +382,21 @@ class BotBase(GroupMixin[None]):
     @discord.utils.copy_doc(GroupMixin.remove_command)
     def remove_command(self, name: str, /) -> Optional[Command[Any, ..., Any]]:
         cmd: Optional[Command[Any, ..., Any]] = super().remove_command(name)
-        if isinstance(cmd, (HybridCommand, HybridGroup)) and cmd.app_command:
-            # Only an alias was removed, the command is still there
-            if name in cmd.aliases:
-                return cmd
-
-            # See above
-            if cmd.cog is not None and cmd.cog.__cog_is_app_commands_group__:
-                return cmd
-
-            self.__tree._remove_exact(cmd.app_command)
+        if isinstance(cmd, (HybridCommand, HybridGroup)):
+            # If only an alias was removed then the command is still there, and keeps its slash half
+            gone = all(other is not cmd for other in self.all_commands.values())
+            for key, guild in self.__tree._find_hybrid(cmd):
+                if gone or key == name:
+                    self.__tree.remove_command(key, guild=guild)
 
         return cmd
+
+    def _remove_exact(self, command: Command[Any, ..., Any]) -> None:
+        # Command.update can have changed the name and aliases, but not the keys. The first remove_command
+        # is enough otherwise. Other commands with these names stay.
+        for name in (command.name, *self.all_commands):
+            if self.all_commands.get(name) is command:
+                self.remove_command(name)
 
     def hybrid_command(
         self,
@@ -1048,7 +1066,7 @@ class BotBase(GroupMixin[None]):
         subcommands: _Subcommands = []
         for cmd in self.all_commands.copy().values():
             if self._owns_module(name, cmd.module):
-                self.remove_command(cmd.name)
+                self._remove_exact(cmd)
                 if isinstance(cmd, GroupMixin):
                     # a roll-back adds the same group again. It has to be empty then, since setup may fill it
                     subcommands.extend(_copy_subcommands(cmd))
@@ -1168,11 +1186,8 @@ class BotBase(GroupMixin[None]):
         name = self._resolve_name(name, package)
         if _reloading.get() == (self, name):
             # reload_extension has reserved the name for us, but not for what setup does
-            token = _reloading.set(None)
-            try:
+            with _set_variable(_reloading, None):
                 await self._find_and_load(name)
-            finally:
-                _reloading.reset(token)
         else:
             with self._reserve_extension(name, errors.ExtensionAlreadyLoaded):
                 await self._find_and_load(name)
@@ -1292,11 +1307,8 @@ class BotBase(GroupMixin[None]):
             clean_up = _CleanUp()
             subcommands = await self._unload_module(lib, name, clean_up)
             if clean_up.error is None:
-                token = _reloading.set((self, name))
-                try:
+                with _set_variable(_reloading, (self, name)):
                     await clean_up.run(self.load_extension, name)
-                finally:
-                    _reloading.reset(token)
                 if clean_up.error is None:
                     return
 
@@ -1326,10 +1338,11 @@ class BotBase(GroupMixin[None]):
         async def setup() -> None:
             await lib.setup(self)
             # put back the subcommands that decorators had added, unless setup used their name for another one
-            for current, before in subcommands:
-                for key, command in before.items():
-                    if key not in current and current.get(command.name, command) is command:
-                        current[key] = command
+            for group, copies in subcommands:
+                for current, before in zip(_get_tables(group), copies):
+                    for key, command in before.items():
+                        if key not in current and current.get(command.name, command) is command:
+                            current[key] = command
 
         clean_up = _CleanUp()
         await clean_up.run(setup)

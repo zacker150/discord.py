@@ -762,8 +762,8 @@ class Cog(metaclass=CogMeta):
         cls = self.__class__
 
         for command in self.__cog_commands__:
-            if command.parent is None and bot.all_commands.get(command.name) is command:
-                bot.remove_command(command.name)
+            if command.parent is None:
+                bot._remove_exact(command)
 
         if self.__cog_app_commands_group__:
             bot.tree._remove_exact(self.__cog_app_commands_group__, guild=guild, guilds=guilds)

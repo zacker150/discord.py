@@ -745,6 +745,8 @@ class HybridGroup(Group[CogT, P, T]):
             # This prevents the group from re-adding the command at __init__
             self.app_command.parent = parent
             self.app_command.module = self.module
+            # Like HybridAppCommand.wrapped, to find the group in the command tree
+            self.app_command.wrapped = self  # type: ignore
 
             if fallback is not None:
                 command = HybridAppCommand(self, name=fallback_locale or fallback)

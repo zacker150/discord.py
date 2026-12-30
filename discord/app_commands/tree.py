@@ -780,6 +780,20 @@ class CommandTree(Generic[ClientT]):
             if self.get_command(command.name, guild=target) is command:
                 self.remove_command(command.name, guild=target)
 
+    def _find_hybrid(self, command: Any) -> List[Tuple[str, Optional[Object]]]:
+        # Where the slash half of a hybrid command is registered. That can be an older one than command.app_command,
+        # since Command.update makes a new one, and its name can have changed.
+        found: List[Tuple[str, Optional[Object]]] = []
+        for guild_id, mapping in ((None, self._global_commands), *self._guild_commands.items()):
+            for name, app_command in mapping.items():
+                if app_command is command.app_command or getattr(app_command, 'wrapped', None) is command:
+                    guild_ids = app_command._guild_ids
+                    if guild_id is None and guild_ids is None:
+                        found.append((name, None))
+                    elif guild_id is not None and guild_id in (guild_ids or ()):
+                        found.append((name, Object(id=guild_id)))
+        return found
+
     def _remove_with_module(self, owns_module: Callable[[Optional[str]], bool]) -> None:
         remove: List[Any] = []
         for key, cmd in self._context_menus.items():
