@@ -36,6 +36,44 @@ async def test_remove_cog_needs_the_guild_that_add_cog_got(bot, gates):
     assert leftovers(bot) == {'guild app commands': ['slash']}
 
 
+@pytest.mark.parametrize(
+    'source',
+    [
+        pytest.param(
+            """
+            @commands.group()
+            async def admin(ctx): pass
+            @admin.command()
+            async def ban(ctx): pass
+            async def setup(bot):
+                admin.get_command('ban').hidden = True
+                bot.add_command(admin)
+            """,
+            id='setup looks up a subcommand',
+        ),
+        pytest.param(
+            """
+            import discord
+            admin = app_commands.Group(name='admin', description='...')
+            @app_commands.command()
+            async def ban(interaction: discord.Interaction): pass
+            async def setup(bot):
+                admin.add_command(ban)
+                bot.tree.add_command(admin)
+            """,
+            id='setup fills a slash group',
+        ),
+    ],
+)
+async def test_limit_setup_that_works_once(bot, ext, gates, source):
+    """The roll-back runs setup a second time, on a text group that is empty or a slash group that isn't."""
+    ext('lcx_a.py', source)
+    await bot.load_extension('lcx_a')
+    ext('lcx_a.py', 'raise RuntimeError')
+    assert await outcome(bot.reload_extension('lcx_a')) in ('AttributeError', 'CommandAlreadyRegistered')
+    assert leftovers(bot, 'lcx_a') == {}
+
+
 async def test_override_is_not_undone(bot, gates):
     class Same(commands.Cog):
         async def cog_load(self):

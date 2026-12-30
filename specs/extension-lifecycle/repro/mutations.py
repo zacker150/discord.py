@@ -32,12 +32,20 @@ MUTATIONS = {
     'errors of teardown are raised': (BOT, 'self, ignore_errors=True)', 'self)'),
     # reload
     'a cancelled reload rolls back': (BOT, 'if not clean_up.cancelled:\n                await', 'if True:\n                await'),
-    'no roll-back': (BOT, 'await self._roll_back(lib, name, modules, clean_up.error)', 'pass'),
+    'no roll-back': (BOT, 'await self._roll_back(lib, name, modules, subcommands, clean_up.error)', 'pass'),
     'a version loaded by an override stays': (BOT, 'if loaded is not None:', 'if False:'),
     'a failed roll-back leaves its remnants': (BOT, 'clean_up.error.__context__ = error\n        await self._unload_module(lib, name, clean_up)', 'clean_up.error.__context__ = error'),
     'a failed roll-back hides the first error': (BOT, 'clean_up.error.__context__ = error', 'pass'),
     'the roll-back uses the new modules': (BOT, 'self._restore_modules(lib.__name__, modules)', 'pass'),
-    'groups are emptied': (BOT, "                # a group keeps its subcommands, since a failed reload adds the same group again\n", '                if isinstance(cmd, GroupMixin):\n                    cmd.recursively_remove_all_commands()\n'),
+    # command groups
+    'groups keep their subcommands': (BOT, 'cmd.recursively_remove_all_commands()', 'pass'),
+    'subcommands are not put back': (BOT, 'subcommands.extend(_copy_subcommands(cmd))', 'pass'),
+    'nested groups are not put back': (BOT, 'tables.extend(_copy_subcommands(command))', 'pass'),
+    'the slash half is not put back': (BOT, 'tables.append((children, dict(children)))', 'pass'),
+    'a name that setup used is taken back': (BOT, 'if key not in current and ', 'if '),
+    'aliases of a replaced subcommand come back': (BOT, 'if key not in current and current.get(command.name, command) is command:', 'if key not in current:'),
+    'an error in the put-back escapes': (BOT, '            await lib.setup(self)\n            # put', '            await lib.setup(self)\n\n        def put_back() -> None:\n            # put', '        await clean_up.run(setup)\n        if clean_up.error is None:\n', '        await clean_up.run(setup)\n        if clean_up.error is None:\n            put_back()\n'),
+    'a group is emptied before it is removed': (BOT, '                self.remove_command(cmd.name)\n                if isinstance(cmd, GroupMixin):', '                if isinstance(cmd, GroupMixin):', '                    cmd.recursively_remove_all_commands()\n', '                    cmd.recursively_remove_all_commands()\n                self.remove_command(cmd.name)\n'),
     # modules
     'modules stay after a failed import': (BOT, 'self._restore_modules(key, modules)\n            raise errors.ExtensionFailed(key, e)', 'del sys.modules[key]\n            raise errors.ExtensionFailed(key, e)'),
     'modules stay without a setup': (BOT, 'self._restore_modules(key, modules)\n            raise errors.NoEntry', 'del sys.modules[key]\n            raise errors.NoEntry'),
@@ -46,7 +54,8 @@ MUTATIONS = {
     # names have an owner
     'extension names are never busy': (BOT, 'self.__busy_extensions.add(name)', 'pass'),
     'extension names stay busy': (BOT, 'self.__busy_extensions.discard(name)', 'pass'),
-    'a refusal gives no reason': (BOT, "exc.args = (f'Extension {name!r} is still being loaded, unloaded or reloaded.',)", 'pass'),
+    'a refusal gives no reason': (BOT, 'errors.ExtensionError.__init__(exc, message, name=name)', 'pass'),
+    'a refusal can mention everyone': (BOT, 'errors.ExtensionError.__init__(exc, message, name=name)', 'exc.args = (message,)'),
     'setup of a reload may load its own name': (BOT, 'token = _reloading.set(None)', 'token = _reloading.set(_reloading.get())'),
     'a reload does not hand its name over': (BOT, 'token = _reloading.set((self, name))', 'token = _reloading.set(None)'),
     'nested extensions are not owners': (BOT, 'return not any(', 'return True or not any('),
@@ -80,12 +89,14 @@ MUTATIONS = {name: mutation for name, mutation in MUTATIONS.items() if name not 
 
 
 def run(index, checkout, scratch):
-    name, (file, old, new) = list(MUTATIONS.items())[index]
+    name, (file, *changes) = list(MUTATIONS.items())[index]
     source = (checkout / file).read_bytes().decode().replace('\r\n', '\n')
-    assert source.count(old) == 1, f'{name}: found {source.count(old)} times'
+    for old, new in zip(changes[::2], changes[1::2]):
+        assert source.count(old) == 1, f'{name}: found {source.count(old)} times'
+        source = source.replace(old, new)
     copy = scratch / f'mutation{index}'
     shutil.copytree(checkout / 'discord', copy / 'discord', ignore=shutil.ignore_patterns('__pycache__'))
-    (copy / file).write_text(source.replace(old, new), encoding='utf-8', newline='\n')
+    (copy / file).write_text(source, encoding='utf-8', newline='\n')
     command = [sys.executable, '-W', 'ignore', '-m', 'pytest', '-q', '-x', '-p', 'no:cacheprovider', '--tb=no']
     command += ['--show-capture=no', '--rootdir=.', f'--basetemp={copy / "tmp"}', '-o', 'asyncio_mode=strict', *TESTS]
     result = subprocess.run(command, cwd=copy, capture_output=True, text=True)
