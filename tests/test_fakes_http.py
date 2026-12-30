@@ -39,16 +39,26 @@ def test_login():
         assert call(rest, '/gateway', headers={})[2]['code'] == 40333
         assert call(rest, '/gateway', headers=UA)[2] == {'url': 'wss://gateway.invalid/'}
         assert call(rest, '/gateway/bot')[2] == dict(
-            url=rest.gateway,
+            url='wss://gateway.invalid/',
             shards=1,
             session_start_limit=dict(total=1000, remaining=1000, reset_after=86400000, max_concurrency=1),
         )
+        rest.session_start.update(total=31, remaining=11, reset_after=1234, max_concurrency=4)
+        rest.shards = 7
+        metadata = call(rest, '/gateway/bot')[2]
+        assert metadata == dict(
+            url='wss://gateway.invalid/',
+            shards=7,
+            session_start_limit=dict(total=31, remaining=11, reset_after=1234, max_concurrency=4),
+        )
+        metadata['session_start_limit'].clear()
+        assert rest.session_start['max_concurrency'] == 4
         for path, kind in (
             ('/users/@me', 'user'),
             ('/applications/@me', 'application'),
             ('/oauth2/applications/@me', 'application'),
         ):
-            for prefix in ('/api', '/api/v9', '/api/v10'):
+            for prefix in ('/api', '/api/v6', '/api/v7', '/api/v8', '/api/v9', '/api/v10'):
                 data = call(rest, prefix + path)[2]
                 payloads.validate(kind, data)
                 assert data['id'] == '42'
@@ -286,7 +296,7 @@ async def test_gates_and_hangs():
 
         first = asyncio.create_task(get())
         await asyncio.sleep(0)
-        assert (await get())['url'] == rest.gateway and not first.done()
+        assert (await get())['url'] == 'wss://gateway.invalid/' and not first.done()
         gate.set()
         await first
         hung = asyncio.create_task(get())
@@ -559,6 +569,11 @@ def test_boundaries():
             rest.limits.bind(Bucket('h', 1, 5), ('GET', '/gateway'))
             assert call(rest, '/gateway')[0] == 200
             assert call(rest, '/gateway', at=Decimal(NOW) + Decimal('4.999'))[0] == expected
+        with Rest(limits=Limits(grace=grace), clock_epoch=0) as rest:
+            rest.limits.global_until = 5
+            assert call(rest, '/gateway', at=4.998)[0] == 429
+            assert call(rest, '/gateway', at=4.999)[0] == expected
+            assert call(rest, '/gateway', at=5)[0] == 200
     with Rest(limits=Limits(rounding=ROUND_FLOOR)) as rest:
         rest.limits.bind(Bucket('h', 1, 0.0004), ('GET', '/gateway'))
         assert call(rest, '/gateway')[1]['X-RateLimit-Reset-After'] == '0.001'
@@ -668,8 +683,8 @@ def form(raw, text, index):
 
 @pytest.mark.asyncio
 async def test_mount_files():
-    rest = Rest()
-    api = Interactions()
+    rest = Rest(file_size=2)
+    api = Interactions(upload_limit=3)
     rest.mount(api, ('*', '/interactions/.*'), ('*', '/webhooks/.*'), interaction=True)
     event = api.deliver(lambda: NOW)
     callback = f'/interactions/{event["id"]}/{event["token"]}/callback'
@@ -696,7 +711,11 @@ async def test_mount_files():
                 assert result.json()['attachments'][0]['size'] == 3
         rest.expect(400)
         assert call(rest, hook, 'POST', {'attachments': [{'id': 1}]}, files={'0': ('x', b'abc')})[2]['code'] == 50035
-        api.assert_clean(50035)
+        rest.expect(400)
+        assert call(rest, hook, 'POST', {'attachments': [{'id': 0}]}, files={'0': ('x', b'abcd')})[2]['code'] == 50045
+        api.assert_clean(50035, 50045)
+        rest.expect(400)
+        assert call(rest, CHANNEL, 'POST', {}, files={'0': ('x', b'abc')})[2]['code'] == 50045
 
 
 @pytest.mark.asyncio
@@ -724,6 +743,7 @@ async def test_async_timeouts():
     async with FakeSession(rest) as session:
         for plan, timeout in [
             (Fault('hang'), 0.02),
+            (Fault(body_delay=0.03), aiohttp.ClientTimeout(sock_read=0.02)),
             (Fault(gate=asyncio.Event()), aiohttp.ClientTimeout(sock_read=0.02)),
             (Fault(delay=0.01, body_delay=0.02), aiohttp.ClientTimeout(total=0.02)),
         ]:
@@ -758,6 +778,13 @@ async def test_sync_waits():
         with pytest.raises(ValueError, match='timed'):
             session.get(url)
         assert delays == [1]
+        gate = threading.Event()
+        gate.set()
+        rest.plans.append(Fault(gate=gate, delay=0.75))
+        with patch('fakes.http.time.monotonic', side_effect=[0.0, 0.5]):
+            with pytest.raises(requests.ReadTimeout):
+                session.get(url, timeout=(None, 1))
+        assert delays[-1] == 0.5
         for plan in (Fault('hang'), Fault(gate=threading.Event()), Fault(delay=1), Fault(body_delay=1)):
             rest.plans.append(plan)
             with pytest.raises(requests.ReadTimeout):
@@ -788,3 +815,165 @@ async def test_sync_waits():
                     future.result(timeout=5)
             finally:
                 gate.set()
+
+
+def test_bot_identity():
+    with Rest(bots={'bot': '1', 'alias': '1', 'other': '2'}, limits=Limits(global_limit=2)) as rest:
+        rest.limits.bind(Bucket('user', 1, 1), ('GET', '/users/@me'))
+        alias = {'Authorization': 'Bot alias'}
+        assert call(rest, '/users/@me')[2]['id'] == '1'
+        assert call(rest, '/users/@me', headers=alias)[1]['X-RateLimit-Scope'] == 'user'
+        assert call(rest, '/gateway', headers=alias)[1]['X-RateLimit-Scope'] == 'global'
+        assert call(rest, '/users/@me', headers={'Authorization': 'Bot other'})[2]['id'] == '2'
+
+    with Rest(bots={'bot': '1', 'other': '2'}) as rest:
+        body = {'content': 'first', 'nonce': 'same', 'enforce_nonce': True}
+        msg = call(rest, CHANNEL, 'POST', body)[2]
+        other = call(rest, CHANNEL, 'POST', body, headers={'Authorization': 'Bot other'})[2]
+        assert other['id'] != msg['id'] and other['author']['id'] == '2'
+        assert call(rest, CHANNEL, 'POST', body, at=NOW + 179)[2] == msg
+        assert call(rest, CHANNEL, 'POST', body, at=NOW + 180)[2]['id'] != msg['id']
+
+
+def test_ownership():
+    with Rest() as rest:
+        rest.webhook(application_id='7')
+        rest.webhook(2, 'two')
+        update = dict(name='renamed', avatar='face', channel_id='2')
+        edited = call(rest, '/webhooks/1', 'PATCH', update)[2]
+        assert {key: edited[key] for key in update} == update
+        rest.expect(400)
+        assert call(rest, HOOK, 'POST', {'content': 'x'}, query={'with_components': 'TRUE'})[2]['code'] == 50035
+        msg = call(rest, HOOK, 'POST', {'content': 'hello'}, query={'wait': '1'})[2]
+        assert msg['author'] == payloads.user('1', username='renamed', avatar='face', bot=True)
+        assert (msg['webhook_id'], msg['application_id'], msg['channel_id']) == ('1', '7', '2')
+        target = '/messages/' + msg['id']
+        for method in ('GET', 'PATCH', 'DELETE'):
+            rest.expect(404)
+            assert call(rest, '/webhooks/2/two' + target, method, {'content': 'other'})[2]['code'] == 10008
+        # A bot and a webhook can have the same fixture ID.
+        for method, code in [('PATCH', 50005), ('DELETE', 50013)]:
+            rest.expect(403)
+            assert call(rest, CHANNEL + '/' + msg['id'], method, {'content': 'bot'})[2]['code'] == code
+        assert call(rest, HOOK + target)[2] == msg
+
+
+def test_mount_snapshot():
+    class Mutating:
+        def handle(self, method, path, query, body, now, files=None):
+            query['key'].clear()
+            body['nested'].clear()
+            files.clear()
+            return 204, {}, None
+
+    with Rest(file_size=2) as rest:
+        rest.mount(Mutating(), ('POST', CHANNEL), auth=True)
+        rest.mount(Echo(), ('*', '/channels/.*'))
+        rest.expect(401)
+        assert call(rest, CHANNEL, 'POST', {}, headers=UA)[0] == 401
+        body, query, files = {'nested': [1]}, {'key': ['v']}, {'0': ('name', b'abc')}
+        assert call(rest, CHANNEL, 'POST', body, query=query, files=files, size=25 * MIB + 1)[0] == 204
+        req = rest.requests[-1]
+        assert req.query == {'key': ['v']} and req.body == {'nested': [1]} and req.files == {'0': ('name', b'abc')}
+        assert (query, body, files) == (req.query, req.body, req.files)
+
+
+def test_limit_pairs():
+    # Each row supplies a valid request at the limit and the same request one unit beyond it.
+    for maximum, make, code in (
+        (20 * MIB, lambda n: dict(files={'0': ('x', bytes(n))}), 50045),
+        (25 * MIB, lambda n: dict(size=n), 40005),
+        (10, lambda n: dict(files={str(i): (str(i), b'x') for i in range(n)}), 30015),
+        (2000, lambda n: dict(body={'content': 'x' * n}), 50035),
+        (25, lambda n: dict(body={'nonce': 'x' * n}), 50035),
+        (100, lambda n: dict(body={'allowed_mentions': {'users': [str(i + 1) for i in range(n)]}}), 50035),
+        (100, lambda n: dict(body={'allowed_mentions': {'roles': [str(i + 1) for i in range(n)]}}), 50035),
+        (10, lambda n: dict(body={'embeds': [{'title': 't'}] * n}), 50035),
+        (25, lambda n: dict(body={'embeds': [{'fields': [{'name': 'n', 'value': 'v'}] * n}]}), 50035),
+        (256, lambda n: dict(body={'embeds': [{'title': 'x' * n}]}), 50035),
+        (4096, lambda n: dict(body={'embeds': [{'description': 'x' * n}]}), 50035),
+        (256, lambda n: dict(body={'embeds': [{'fields': [{'name': 'x' * n, 'value': 'v'}]}]}), 50035),
+        (1024, lambda n: dict(body={'embeds': [{'fields': [{'name': 'n', 'value': 'x' * n}]}]}), 50035),
+        (256, lambda n: dict(body={'embeds': [{'author': {'name': 'x' * n}}]}), 50035),
+        (2048, lambda n: dict(body={'embeds': [{'footer': {'text': 'x' * n}}]}), 50035),
+        (6000, lambda n: dict(body={'embeds': [{'description': 'a' * 3000}, {'description': 'b' * (n - 3000)}]}), 50035),
+        (1024, lambda n: dict(body={'attachments': [{'id': 0, 'description': 'x' * n}]}, files={'0': ('x', b'x')}), 50035),
+    ):
+        with Rest() as rest:
+            for n in (maximum, maximum + 1):
+                kwargs = make(n)
+                body = {'content': 'x', **kwargs.pop('body', {})}
+                if n > maximum:
+                    rest.expect(400)
+                status, _, data = call(rest, CHANNEL, 'POST', body, **kwargs)
+                if n > maximum:
+                    assert (status, data.get('code')) == (400, code), (maximum, data)
+                else:
+                    assert status == 200, (maximum, data)
+                    for key in ('content', 'nonce'):
+                        if key in body:
+                            assert data[key] == body[key]
+                    if 'embeds' in body:
+                        assert data['embeds'] == [dict(item, type='rich') for item in body['embeds']]
+                    if 'files' in kwargs:
+                        assert [(a['filename'], a['size']) for a in data['attachments']] == [
+                            (name, len(raw)) for name, raw in kwargs['files'].values()
+                        ]
+                    if 'attachments' in body:
+                        assert data['attachments'][0]['description'] == body['attachments'][0]['description']
+    with Rest() as rest:
+        maximum_id = str(2**64 - 1)
+        assert call(rest, f'/channels/{maximum_id}/messages', 'POST', {'content': 'x'})[2]['channel_id'] == maximum_id
+        rest.expect(400)
+        assert call(rest, f'/channels/{2**64}/messages', 'POST', {'content': 'x'})[2]['code'] == 50035
+
+
+@clock.fake_clock
+async def test_close_pending():
+    rest = Rest()
+    gate = asyncio.Event()
+    rest.plans.extend([Fault('hang'), Fault(gate=gate), Fault(delay=10), Fault(body_delay=10), Fault(gate=gate)])
+    async with FakeSession(rest) as session:
+
+        async def fetch():
+            async with session.request('GET', '/gateway') as response:
+                await response.read()
+
+        tasks = [asyncio.create_task(fetch()) for _ in rest.plans]
+        await clock.settle()
+        assert all(not t.done() for t in tasks)
+        cancelled = tasks.pop()
+        cancelled.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await cancelled
+        await session.close()
+        await clock.settle()
+        assert not gate.is_set()
+        assert all(t.done() for t in tasks)
+        for task in tasks:
+            with pytest.raises(aiohttp.ServerDisconnectedError):
+                await task
+
+
+@pytest.mark.asyncio
+async def test_peer_timeout():
+    rest = Rest()
+    rest.plans.append(Fault(body_delay=0.15))
+    async with server(rest) as base, aiohttp.ClientSession() as session:
+        async with session.get(base + '/gateway', timeout=aiohttp.ClientTimeout(sock_read=0.04)) as response:
+            with pytest.raises(asyncio.TimeoutError):
+                await response.read()
+        # Let the server finish writing before teardown can cancel it.
+        await asyncio.sleep(0.2)
+        async with session.get(base + '/gateway') as response:
+            assert response.status == 200
+
+    class Broken:
+        def handle(self, *args, **kwargs):
+            raise ConnectionResetError('handler failure')
+
+    rest.mount(Broken(), ('GET', '/gateway'))
+    with pytest.raises(AssertionError, match='handler failure'):
+        async with server(rest) as base, aiohttp.ClientSession() as session:
+            async with session.get(base + '/gateway') as response:
+                assert response.status == 500

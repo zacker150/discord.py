@@ -36,6 +36,8 @@ JSON = 'application/json'
 AGENT = 'DiscordBot (https://example.invalid, 1.0)'
 BOOLEAN = {'true': True, 'True': True, '1': True, 'false': False, 'False': False, '0': False}
 MIB = 1024 * 1024
+GATEWAY = 'wss://gateway.invalid/'
+NONCE_SECONDS = 180
 
 
 @dataclass(frozen=True)
@@ -112,7 +114,6 @@ class Limits:
         headers=True,
         charge_shared=True,
         aligned=False,
-        restricted=_html,
         code=None,
     ):
         self.global_limit = global_limit
@@ -125,7 +126,6 @@ class Limits:
         self.headers = headers
         self.charge_shared = charge_shared
         self.aligned = aligned
-        self.restricted = restricted
         self.code = code
         self.routes = []
         self.windows = {}
@@ -161,20 +161,20 @@ class Limits:
             return 0, start + length
         return used, end
 
-    def check(self, req, interaction):
+    def check(self, req, interaction, bot):
         now = Decimal(str(req.at))
         invalid = self.invalid[req.ip]
         while invalid and invalid[0] <= now - Decimal(str(self.invalid_seconds)):
             invalid.popleft()
         if len(invalid) >= self.invalid_limit:
-            return self.restricted()
+            return _html()
 
-        user = ('auth', req.headers['Authorization']) if 'Authorization' in req.headers else ('ip', req.ip)
+        user = ('bot', str(bot)) if bot is not None else ('ip', req.ip)
         headers = {} if self.via is None else {'Via': self.via}
         if not interaction:
             key = ('global', user)
             used, end = self._window(key, 1, now)
-            if now < Decimal(str(self.global_until)):
+            if now < Decimal(str(self.global_until)) - self.grace:
                 return self._limited('global', Decimal(str(self.global_until)) - now, headers)
             if used >= self.global_limit:
                 return self._limited('global', end - now, headers)
@@ -231,13 +231,9 @@ class Rest:
         *,
         limits=None,
         agent='allow',
-        default_version=10,
-        gateway='wss://gateway.invalid/',
         bots=None,
-        nonce_seconds=180,
         file_size=20 * MIB,
         bad_token_status=401,
-        legacy_application=True,
         clock_epoch=1700000000,
         require_thread=True,
         save_quiet=True,
@@ -246,13 +242,9 @@ class Rest:
         if agent not in ('strict', 'allow'):
             raise ValueError(agent)
         self.agent = agent
-        self.default_version = default_version
-        self.gateway = gateway
         self.bots = {'bot': '1'} if bots is None else bots
-        self.nonce_seconds = nonce_seconds
         self.file_size = file_size
         self.bad_token_status = bad_token_status
-        self.legacy_application = legacy_application
         self.clock_epoch = clock_epoch
         self.require_thread = require_thread
         self.save_quiet = save_quiet
@@ -311,7 +303,7 @@ class Rest:
 
     def exchange(self, method, path, query, body, now, *, headers=None, files=None, ip='127.0.0.1', size=0, malformed=None):
         with self._lock:
-            version = str(self.default_version)
+            version = '10'
             prefix = re.match(r'^/api(?:/v([0-9]+))?(?=/|$)', path)
             if prefix:
                 version = prefix[1] or version
@@ -367,7 +359,9 @@ class Rest:
         m, path = req.method, req.path
         mount = next((r for r in self.mounts if r[0] in (m, '*') and r[1].fullmatch(path)), None)
         interaction = path.startswith('/interactions/') or bool(mount and mount[3])
-        status, headers, data = self.limits.check(req, interaction)
+        token = req.headers.get('Authorization', '')
+        bot = self.bots.get(token[4:]) if token.startswith('Bot ') else None
+        status, headers, data = self.limits.check(req, interaction, bot)
         if status:
             return status, headers, data
 
@@ -378,22 +372,18 @@ class Rest:
             result = _error(403, 40333, 'Expected DiscordBot (URL, version) User-Agent')
         elif malformed:
             result = _invalid('', malformed)
-        elif size > 25 * MIB and m == 'POST' and re.fullmatch(r'/channels/\d+/messages', path):
+        elif not mount and size > 25 * MIB and m == 'POST' and re.fullmatch(r'/channels/\d+/messages', path):
             result = _error(400, 40005, 'Request entity too large')
-        elif any(len(data) > self.file_size for _, data in req.files.values()):
-            result = _error(400, 50045, 'File too large')
         else:
-            result = self._dispatch(req, mount, now)
+            result = self._dispatch(req, mount, now, bot)
         status, extra, data = result
         headers.update(extra)
         return status, headers, data
 
-    def _dispatch(self, req, mount, now):
+    def _dispatch(self, req, mount, now, bot):
         m, path = req.method, req.path
         hook = re.fullmatch(r'/webhooks/([0-9]+)(?:/([^/]+)(?:/messages/([0-9]+))?)?', path)
         channel = re.fullmatch(r'/channels/([0-9]+)/messages(?:/([0-9]+))?', path)
-        token = req.headers.get('Authorization', '')
-        bot = self.bots.get(token[4:]) if token.startswith('Bot ') else None
         public = path == '/gateway' or (hook and hook[2])
         if (mount[4] if mount else not public) and bot is None:
             return _error(401, 40001, 'Unauthorized')
@@ -401,17 +391,17 @@ class Rest:
             return mount[2](m, path, deepcopy(req.query), deepcopy(req.body), now, files=deepcopy(req.files))
         if m == 'GET':
             if path == '/gateway':
-                return 200, {}, dict(url=self.gateway)
+                return 200, {}, dict(url=GATEWAY)
             if path == '/gateway/bot':
                 for field in ('total', 'remaining', 'reset_after', 'max_concurrency'):
                     if type(self.session_start[field]) is not int:
                         raise ValueError(f'Expected integer session_start_limit.{field}')
-                if type(self.shards) is not int or not isinstance(self.gateway, str):
+                if type(self.shards) is not int:
                     raise ValueError('Invalid gateway metadata')
-                return 200, {}, dict(url=self.gateway, shards=self.shards, session_start_limit=self.session_start)
+                return 200, {}, dict(url=GATEWAY, shards=self.shards, session_start_limit=self.session_start)
             if path == '/users/@me':
                 return 200, {}, payloads.user(bot, bot=True)
-            if path == '/applications/@me' or (path == '/oauth2/applications/@me' and self.legacy_application):
+            if path in ('/applications/@me', '/oauth2/applications/@me'):
                 return 200, {}, payloads.application(bot)
 
         if req.body is not None and not isinstance(req.body, dict):
@@ -530,7 +520,7 @@ class Rest:
             if 'nonce' in body:
                 key = bot, str(body['nonce'])
                 at, existing = self.nonces.get(key, (0, None))
-                if body.get('enforce_nonce') is True and req.at - at < self.nonce_seconds and existing in self.messages:
+                if body.get('enforce_nonce') is True and req.at - at < NONCE_SECONDS and existing in self.messages:
                     return 200, {}, self.messages[existing]
         try:
             message = self.store.write(
@@ -608,7 +598,7 @@ def _decode(headers, raw):
     return fields, files
 
 
-def _wire(rules, method, url, headers, raw, now, ip):
+def _wire(rules, method, url, headers, raw, now, ip='127.0.0.1'):
     malformed = None
     try:
         body, files = _decode(headers, raw)
@@ -671,7 +661,10 @@ def _remaining(deadline, read_timeout):
 
 
 class FakeResponse:
-    def __init__(self, status, headers, data, body_delay=0, *, deadline=None, read_timeout=None, info=None):
+    def __init__(
+        self, status, headers, data, body_delay=0, *, deadline=None, read_timeout=None, info=None, wait=asyncio.wait_for
+    ):
+        self.wait = wait
         self.deadline = deadline
         self.read_timeout = read_timeout
         self.info = info
@@ -683,7 +676,7 @@ class FakeResponse:
 
     async def read(self):
         if self.body_delay:
-            await asyncio.wait_for(asyncio.sleep(self.body_delay), _remaining(self.deadline, self.read_timeout))
+            await self.wait(asyncio.sleep(self.body_delay), _remaining(self.deadline, self.read_timeout))
             self.body_delay = 0
         return self.body
 
@@ -701,13 +694,33 @@ class FakeResponse:
 
 
 class FakeSession:
-    def __init__(self, rules, *, now=None, headers=None, ip='127.0.0.1', timeout=None):
-        self.timeout = timeout
+    def __init__(self, rules, *, now=None, headers=None):
         self.rules = rules
         self.now = now or time.time
         self.headers = CIMultiDict(headers or {})
-        self.ip = ip
         self.closed = False
+        self._pending = set()
+
+    async def _during(self, operation, timeout):
+        # Only cancel the simulated I/O. Cancellation of the calling task
+        # must still propagate to the caller as CancelledError.
+        if self.closed:
+            operation.close()
+            raise aiohttp.ServerDisconnectedError()
+        task = asyncio.create_task(operation)
+        self._pending.add(task)
+        try:
+            done, _ = await asyncio.wait({task}, timeout=timeout)
+            if not done:
+                raise asyncio.TimeoutError()
+            if task.cancelled() and self.closed:
+                raise aiohttp.ServerDisconnectedError()
+            return task.result()
+        finally:
+            self._pending.discard(task)
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
 
     @asynccontextmanager
     async def request(self, method, url, *, headers=None, params=None, data=None, **kwargs):
@@ -716,7 +729,7 @@ class FakeSession:
         h = self.headers.copy()
         h.update(headers or {})
         h.setdefault('User-Agent', aiohttp.http.SERVER_SOFTWARE)
-        timeout = kwargs.get('timeout', self.timeout)
+        timeout = kwargs.get('timeout')
         if timeout is not None and not isinstance(timeout, (int, float, aiohttp.ClientTimeout)):
             raise TypeError('Use seconds or aiohttp.ClientTimeout')
         if not isinstance(timeout, aiohttp.ClientTimeout):
@@ -728,12 +741,16 @@ class FakeSession:
             h.setdefault('Content-Type', JSON)
         elif isinstance(data, dict):
             h.setdefault('Content-Type', 'application/x-www-form-urlencoded')
-        raw = await asyncio.wait_for(_encode(h, data), _remaining(deadline, None))
+        if isinstance(data, aiohttp.FormData):
+            raw = await self._during(_encode(h, data), _remaining(deadline, None))
+        else:
+            raw = await _encode(h, data)
         url = URL(url)
         if params:
             url = url.with_query([*url.query.items(), *URL().with_query(params).query.items()])
-        req, status, response_headers, body = _wire(self.rules, method, url, h, raw, self.now, self.ip)
-        await asyncio.wait_for(_wait(req.fault), _remaining(deadline, read_timeout))
+        req, status, response_headers, body = _wire(self.rules, method, url, h, raw, self.now)
+        if req.fault.gate is not None or req.fault.kind == 'hang' or req.fault.delay:
+            await self._during(_wait(req.fault), _remaining(deadline, read_timeout))
         if isinstance(req.fault.kind, Exception):
             raise req.fault.kind
         if req.fault.kind == 'drop':
@@ -742,11 +759,23 @@ class FakeSession:
             raise ConnectionResetError(errno.ECONNRESET, 'Reset by fake')
         info = aiohttp.RequestInfo(url, method, cast(Any, h), url)
         yield FakeResponse(
-            status, response_headers, body, req.fault.body_delay, deadline=deadline, read_timeout=read_timeout, info=info
+            status,
+            response_headers,
+            body,
+            req.fault.body_delay,
+            deadline=deadline,
+            read_timeout=read_timeout,
+            info=info,
+            wait=self._during,
         )
 
     async def close(self):
         self.closed = True
+        pending = self._pending.copy()
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
 
     async def __aenter__(self):
         return self
@@ -757,7 +786,7 @@ class FakeSession:
             self.rules.assert_clean()
 
 
-def FakeSyncSession(rules, *, now=None, sleep=None, headers=None, ip='127.0.0.1'):
+def FakeSyncSession(rules, *, now=None, sleep=None, headers=None):
     """requests is an optional dependency. Prepare real requests but never send them."""
     import requests
 
@@ -812,7 +841,7 @@ def FakeSyncSession(rules, *, now=None, sleep=None, headers=None, ip='127.0.0.1'
             if isinstance(raw, str):
                 raw = raw.encode()
             req, status, h, data = _wire(
-                rules, request.method, URL(str(request.url)), CIMultiDict(request.headers), raw, now or time.time, ip
+                rules, request.method, URL(str(request.url)), CIMultiDict(request.headers), raw, now or time.time
             )
             plan = req.fault
             if plan.gate is not None:
@@ -872,7 +901,7 @@ def _reset(transport):
 
 
 @asynccontextmanager
-async def server(rules, *, now=None, patch_route=True):
+async def server(rules, *, now=None):
     """Bind only to loopback. Use sync clients in a worker thread when the server runs on this loop."""
     from discord.http import Route
 
@@ -882,18 +911,24 @@ async def server(rules, *, now=None, patch_route=True):
         task = asyncio.current_task()
         tasks.add(task)
         try:
+            try:
+                raw = await request.read()
+            except (ConnectionResetError, BrokenPipeError):
+                return web.Response()
             req, status, headers, data = _wire(
                 rules,
                 request.method,
                 request.rel_url,
                 CIMultiDict(request.headers),
-                await request.read(),
+                raw,
                 now or time.time,
                 request.remote,
             )
             await _wait(req.fault)
             if req.fault.kind in ('drop', 'reset') or isinstance(req.fault.kind, Exception):
                 transport = request.transport
+                if transport is None or transport.is_closing():
+                    return web.Response()
                 if req.fault.kind == 'reset' or isinstance(req.fault.kind, ConnectionResetError):
                     _reset(transport)
                 else:
@@ -902,9 +937,14 @@ async def server(rules, *, now=None, patch_route=True):
             if req.fault.body_delay and data:
                 response = web.StreamResponse(status=status, headers=headers)
                 response.content_length = len(data)
-                await response.prepare(request)
-                await asyncio.sleep(req.fault.body_delay)
-                await response.write_eof(data)
+                try:
+                    await response.prepare(request)
+                    await asyncio.sleep(req.fault.body_delay)
+                    await response.write_eof(data)
+                except (ConnectionResetError, BrokenPipeError):
+                    # The peer can time out after the headers arrive.
+                    if request.transport is not None and not request.transport.is_closing():
+                        raise
                 return response
             return web.Response(status=status, headers=headers, body=data if data else None)
         except Exception as exc:
@@ -920,10 +960,7 @@ async def server(rules, *, now=None, patch_route=True):
     try:
         await web.TCPSite(runner, '127.0.0.1', 0).start()
         base = f'http://127.0.0.1:{runner.addresses[0][1]}/api/v10'
-        if patch_route:
-            with patch.object(Route, 'BASE', base):
-                yield base
-        else:
+        with patch.object(Route, 'BASE', base):
             yield base
     finally:
         for task in tasks:
