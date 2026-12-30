@@ -1,6 +1,6 @@
 """Runs the real discord.http code against a fake Discord, on a clock that jumps instead of waiting.
 
-Only two things are fake: the aiohttp session (no network) and the event loop's clock.
+Only two things are fake: the aiohttp session (no network) and the clock of the event loop and `time.monotonic`.
 """
 
 from __future__ import annotations
@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 import selectors
+import time
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 from discord.http import HTTPClient, Route
@@ -21,15 +22,16 @@ class _JumpingSelector(selectors.DefaultSelector):
     def select(self, timeout: Optional[float] = None) -> List[Any]:
         if timeout is None:
             raise RuntimeError('every task is stuck: no timer is left that could wake one')
-        self.now += max(0.0, timeout)
+        self.now += max(1e-9, timeout)  # a real clock never stands still
         return super().select(0)
 
 
 class FakeClockLoop(asyncio.SelectorEventLoop):
-    def __init__(self) -> None:
+    def __init__(self, start: float) -> None:
         self._jumping = _JumpingSelector()
         super().__init__(self._jumping)
-        self._clock_resolution = 1e-9
+        self._clock_resolution = 1e-12
+        self._jumping.now = start
 
     def time(self) -> float:
         return self._jumping.now
@@ -49,13 +51,21 @@ class FakeResponse:
         return json.dumps(self._body)
 
 
+DISCORD_CLOCK = 1_700_000_000.0  # what Discord's clock shows when ours shows 0
+
+
 def bucket_headers(limit: int, remaining: int, reset_after: Any, bucket: str = 'H') -> Dict[str, str]:
-    return {
+    """The headers of a reply that Discord sends now. Discord rounds its times to milliseconds."""
+    headers = {
         'X-Ratelimit-Limit': str(limit),
         'X-Ratelimit-Remaining': str(remaining),
         'X-Ratelimit-Reset-After': str(reset_after),
         'X-Ratelimit-Bucket': bucket,
     }
+    if isinstance(reset_after, (int, float)):
+        headers['X-Ratelimit-Reset-After'] = f'{reset_after:.3f}'
+        headers['X-Ratelimit-Reset'] = f'{DISCORD_CLOCK + time.monotonic() + reset_after:.3f}'
+    return headers
 
 
 def ok(limit: int, remaining: int, reset_after: Any, bucket: str = 'H') -> FakeResponse:
@@ -64,6 +74,9 @@ def ok(limit: int, remaining: int, reset_after: Any, bucket: str = 'H') -> FakeR
 
 def too_many(retry_after: Any, headers: Optional[Dict[str, str]] = None, *, is_global: bool = False) -> FakeResponse:
     return FakeResponse(429, headers or {}, {'retry_after': retry_after, 'global': is_global})
+
+
+ROUNDING = 0.001  # the headers are that exact. A real request is on its way for longer than this.
 
 
 class FakeDiscord:
@@ -80,12 +93,12 @@ class FakeDiscord:
 
     def handle(self, url: str) -> FakeResponse:
         now = asyncio.get_running_loop().time()
-        if now < self.global_until:
+        if now < self.global_until - ROUNDING:
             self.log.append((now, url, 'global 429'))
             return too_many(self.global_until - now, is_global=True)
         name, key = self.bucket_of(url)
         used, end = self.buckets.get(key, (0, 0.0))
-        if now >= end:
+        if now >= end - ROUNDING:
             used, end = 0, now + self.window
         if used >= self.limit:
             self.log.append((now, url, '429'))
@@ -125,7 +138,7 @@ class FakeSession:
 def client(handler: Handler, *, max_ratelimit_timeout: Optional[float] = None) -> HTTPClient:
     http = HTTPClient(asyncio.get_running_loop(), max_ratelimit_timeout=max_ratelimit_timeout)
     http._HTTPClient__session = FakeSession(handler)  # type: ignore
-    http._global_over = asyncio.Event()
+    http._global_over = asyncio.Event()  # not used by the fixed code
     http._global_over.set()
     return http
 
@@ -134,14 +147,17 @@ def send(channel: int = 1) -> Route:
     return Route('POST', '/channels/{channel_id}/messages', channel_id=channel)
 
 
-def run(main: Callable[[], Awaitable[Any]]) -> Any:
-    loop = FakeClockLoop()
+def run(main: Callable[[], Awaitable[Any]], *, start: float = 0.0, cancel: bool = True) -> Any:
+    """Like asyncio.run. With ``cancel=False`` the loop is closed while tasks still wait."""
+    loop = FakeClockLoop(start)
     loop.set_exception_handler(lambda loop, context: None)
+    real, time.monotonic = time.monotonic, loop.time
     try:
         return loop.run_until_complete(main())
     finally:
-        for task in asyncio.all_tasks(loop):
+        for task in asyncio.all_tasks(loop) if cancel else ():
             task.cancel()
         loop.call_later(1000, lambda: None)
         loop.run_until_complete(asyncio.sleep(0))
         loop.close()
+        time.monotonic = real

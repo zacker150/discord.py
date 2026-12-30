@@ -35,10 +35,12 @@ def test_sub_ratelimit_blocks_nobody_else():
     """A 429 with tokens left is about a hidden limit of that request only."""
 
     async def main():
-        replies = [too_many(50, bucket_headers(5, 3, 5))]
+        sent: List[float] = []
+        replies = [too_many(50, bucket_headers(5, 3, 600))]
 
         async def handler(url):
-            return replies.pop() if replies else ok(5, 2, 5)
+            sent.append(now())
+            return replies.pop() if replies else ok(5, 0, 5)
 
         http = client(handler)
         http.get_ratelimit(f'{send().key}:1').limit = 5
@@ -46,9 +48,9 @@ def test_sub_ratelimit_blocks_nobody_else():
         limited = asyncio.create_task(http.request(send()))
         await asyncio.sleep(1)
         await http.request(send())
-        assert now() == 1
+        await http.request(send())
         await limited
-        assert now() == 50
+        assert sent == pytest.approx([0, 1, 6, 50], abs=0.1)
 
     run(main)
 
@@ -66,7 +68,7 @@ def test_global_limit_ends_on_time():
         first = asyncio.create_task(http.request(send(1)))
         await asyncio.sleep(1)
         await http.request(send(2))
-        assert now() == pytest.approx(2)
+        assert now() == pytest.approx(2, abs=0.01)
         first.cancel()
 
     run(main)
@@ -157,5 +159,72 @@ def test_woken_waiter_passes_its_token_on():
         first.cancel()
         await asyncio.sleep(0.1)
         assert second.done()
+
+    run(main)
+
+
+def slow_then_fast(server, slow, fast, until):
+    """A handler whose replies take ``slow`` seconds until the time ``until``, and ``fast`` seconds after it."""
+
+    async def handler(url):
+        reply = server.handle(url)
+        await asyncio.sleep(slow if now() < until else fast)
+        return reply
+
+    return handler
+
+
+def test_next_window_begins_before_our_timer():
+    """Slow replies make our timer late. A reply of Discord's next window arrives before it fires: 4 of 5 are left."""
+
+    async def main():
+        server = FakeDiscord(5, 5)
+        http = client(slow_then_fast(server, 0.2, 0.05, 5))
+        for _ in range(4):  # Discord's window: 0 to 5 s. Our timer: 5.2 s.
+            await http.request(send())
+        await asyncio.sleep(5.05 - now())
+        await http.request(send())  # opens Discord's next window: 5.05 to 10.05 s
+        await asyncio.sleep(5.4 - now())
+        await asyncio.gather(*(http.request(send()) for _ in range(4)))
+        assert server.log[-1][0] < 6
+        assert server.count('429') == 0, server.log
+
+    run(main)
+
+
+def test_late_reply_of_a_window_that_is_over():
+    """A reply says "0 left for 3 s", but it took 4 s to arrive. Our timer has ended that window already."""
+
+    async def main():
+        server = FakeDiscord(2, 5)
+        http = client(slow_then_fast(server, 0, 0, 0))
+        await http.request(send())
+        await asyncio.sleep(2)
+        http._HTTPClient__session.handler = slow_then_fast(server, 4, 0, 5)  # type: ignore
+        await http.request(send())
+        start = now()
+        await http.request(send())
+        assert now() - start < 0.1
+        assert server.count('429') == 0, server.log
+
+    run(main)
+
+
+def test_route_with_two_buckets():
+    """One route can have several buckets: deleting old messages is one. Its long window is not the other one's."""
+
+    async def main():
+        server = FakeDiscord(5, 1)
+        replies = [ok(30, 28, 120, 'other')]
+
+        async def handler(url):
+            await asyncio.sleep(0.1)
+            return replies.pop() if replies else server.handle(url)
+
+        http = client(handler)
+        for _ in range(20):
+            await http.request(send())
+        assert now() < 10
+        assert server.count('429') == 0, server.log
 
     run(main)
