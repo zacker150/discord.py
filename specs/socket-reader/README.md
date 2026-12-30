@@ -66,7 +66,12 @@ it, `select()` is used, with its limit.
 
 ## The library with the fixes
 
-The library has none of these fixes.
+The library has the fixes below. The tests use real UDP sockets on 127.0.0.1. Those in `tests/test_voice_receive.py` run
+a real `VoiceClient` against a fake voice server.
+
+| Bug | Tests |
+|---|---|
+| `SelectLimit` | `test_socket_reader.py`: `test_a_socket_that_select_cannot_watch`, `test_a_descriptor_over_1024` (not on Windows), `test_a_platform_without_poll_uses_select`, `test_waiting_gives_what_select_gives`. `test_voice_receive.py`: `test_a_bot_joins_hears_and_leaves` |
 
 ## Properties
 
