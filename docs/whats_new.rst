@@ -162,6 +162,8 @@ Shards:
   held up all others, and :meth:`Client.start` after the client was closed.
 - Open only one connection if :meth:`ShardInfo.connect` or :meth:`ShardInfo.reconnect`
   is called for a shard that is already connecting. A second one stopped the client.
+- Don't replace the connection of a shard that :meth:`ShardInfo.connect` connected again
+  because of an earlier loss, or connect it after :meth:`ShardInfo.disconnect`.
 
 .. _vp2p7p1:
 

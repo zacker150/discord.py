@@ -77,6 +77,11 @@ def live(gateway, shard):
     return [c for c in gateway.connections if c.open and c.session is not None and shard_of(gateway, c) == shard]
 
 
+def logins(gateway, first=0):
+    """What each connection from this one on sent to log in, and for which shard."""
+    return [(c.login, shard_of(gateway, c)) for c in gateway.connections[first:] if c.login is not None]
+
+
 def is_up(gateway, client, shard):
     info = client.get_shard(shard)
     return info is not None and not info.is_closed() and info._parent.ws._logged_in and len(live(gateway, shard)) == 1
@@ -201,6 +206,57 @@ async def test_call_during_an_automatic_reconnect_opens_no_connection(gateway):
     await ended(call, 'connect()')
     await up(gateway, client, 0, 1, task=task)
     assert len(gateway.connections) == 3
+    await closed(client, task)
+
+
+# StaleEvent: an old event replaces a healthy connection, or brings back a shard that the user disconnected
+
+
+async def with_a_stale_event(gateway):
+    """Shard 0 is lost while the client is busy with shard 1, and the user connects it first.
+
+    Returns the client, its start() and the gate that lets the client go on.
+    """
+    client, task = await started(gateway, 3)
+    gate = gateway.gate()
+    gateway.plans = [held_until(gate)]
+    gateway.connections[1].abort()
+    await gate.reached()
+    gateway.connections[0].abort()
+    await until(client.get_shard(0).is_closed, 'shard 0 to be lost')
+    await settle()
+    await client.get_shard(0).connect()
+    await up(gateway, client, 0, task=task)
+    return client, task, gate
+
+
+async def let_it_go_on(gateway, client, task, gate):
+    """The client has seen every event of shard 0 once it has connected shard 2, which asks for it last."""
+    await gateway.connections[2].send(RECONNECT)
+    await until(lambda: not gateway.connections[2].open, 'shard 2 to leave')
+    gate.open()
+    await up(gateway, client, 1, task=task)
+    await until(lambda: logins(gateway).count((RESUME, 2)) == 1, 'shard 2 to resume')
+    await up(gateway, client, 2, task=task)
+
+
+@pytest.mark.asyncio
+async def test_old_event_does_not_replace_a_healthy_connection(gateway):
+    client, task, gate = await with_a_stale_event(gateway)
+    before = live(gateway, 0)
+    await let_it_go_on(gateway, client, task, gate)
+    assert live(gateway, 0) == before
+    assert len(gateway.connections) == 6
+    await closed(client, task)
+
+
+@pytest.mark.asyncio
+async def test_old_event_does_not_undo_a_disconnect(gateway):
+    client, task, gate = await with_a_stale_event(gateway)
+    await client.get_shard(0).disconnect()
+    await let_it_go_on(gateway, client, task, gate)
+    assert client.get_shard(0).is_closed()
+    assert len(gateway.connections) == 6
     await closed(client, task)
 
 
