@@ -170,6 +170,7 @@ The tests also cover what the model leaves out:
 - a clock that stands still, two threads that store a time at the same moment, times that are too long for `time.sleep`,
   and webhooks that differ only in the id or the token
 - 8 threads that create and drop 200 event loops at the same time
+- ten kinds of odd error bodies, in a 404. The model has one kind, in a 429.
 
 ### Behavior that differs from `6a4a72e4`
 
@@ -181,6 +182,7 @@ The tests also cover what the model leaves out:
 - A logging handler, response hook or signal handler can send to the webhook whose request it runs in. The warnings about
   429s that such a handler gets itself are not logged.
 - After 5 failed tries, `SyncWebhook` raises `DiscordServerError` or `HTTPException`, like `Webhook`.
+- `HTTPException` accepts any JSON body. For bodies that Discord documents, its text and code are the same as before.
 
 ## Configs
 
