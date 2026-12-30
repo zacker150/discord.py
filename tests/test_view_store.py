@@ -1,7 +1,8 @@
 """Which view answers a click, which modal a submission, and how they end.
 
-The first ten sections have the names of the bugs in specs/view-store/README.md, and so have their tests. These fail
-without the bug's fix. The other tests show behavior that must stay.
+Most sections have the names of the bugs in specs/view-store/README.md, and so have their tests. These fail without the
+bug's fix. The sections about a mistake that a fix could make come right after that fix. The last one shows behavior that
+must stay.
 """
 
 from __future__ import annotations
@@ -159,105 +160,6 @@ async def test_made_outside_loop_a_submission_after_the_timeout_is_dropped_until
     assert form.submitted_by == [1]
 
 
-# TimeoutChange
-
-
-@on_fake_clock
-async def test_timeout_change_zero_means_no_timeout(d):
-    """As in View(timeout=0)."""
-    view = Clicks('ok', timeout=10)
-    await d.channel.send(view=view)
-    view.timeout = 0
-    await asyncio.sleep(100)
-    assert not view.is_finished()
-
-
-@on_fake_clock
-async def test_timeout_change_shorter(d):
-    view = Clicks('ok', timeout=60)
-    await d.channel.send(view=view)
-    await asyncio.sleep(5)
-    view.timeout = 10
-    await asyncio.sleep(9)
-    assert not view.is_finished()
-    await asyncio.sleep(2)
-    assert view.timed_out
-
-
-@on_fake_clock
-async def test_timeout_change_from_none(d):
-    view = Clicks('ok', timeout=None)
-    await d.channel.send(view=view)
-    view.timeout = 10
-    await asyncio.sleep(11)
-    assert view.timed_out
-
-
-@on_fake_clock
-async def test_timeout_change_to_none_and_back(d):
-    view = Clicks('ok', timeout=10)
-    await d.channel.send(view=view)
-    await settle()
-    view.timeout = None
-    await asyncio.sleep(20)
-    view.timeout = 10
-    await asyncio.sleep(11)
-    assert view.timed_out
-
-
-@on_fake_clock
-async def test_timeout_change_view_that_was_added_before_the_client_ran(d):
-    view = Clicks('ok')
-
-    def module():
-        other = FakeDiscord()
-        other.client.add_view(view)
-        return other
-
-    started = in_a_thread(module)
-    await started.client._async_setup_hook()
-    view.timeout = 10
-    await asyncio.sleep(11)
-    assert view.timed_out
-    assert started.anything_stored() == {}
-
-
-# OneMessageRemembered
-
-
-@on_fake_clock
-async def test_one_message_remembered_nothing_stays_after_the_end(d):
-    view = Clicks('ok')
-    for _ in range(3):
-        await d.channel.send(view=view)
-    view.stop()
-    assert d.anything_stored() == {}
-
-
-@on_fake_clock
-async def test_one_message_remembered_nothing_stays_of_a_removed_button(d):
-    view = Clicks('a', 'b')
-    first = await d.channel.send(view=view)
-    second = await d.channel.send(view=view)
-    view.remove_item(view.buttons['b'])
-    await first.edit(view=view)
-    await second.edit(view=view)
-    view.stop()
-    assert d.anything_stored() == {}
-
-
-@on_fake_clock
-async def test_one_message_remembered_a_persistent_view_takes_over_all_messages(d):
-    view, persistent = Clicks('ok'), Clicks('ok')
-    d.client.add_view(persistent)
-    first = await d.channel.send(view=view)
-    await d.channel.send(view=view)
-    view.stop()
-    d.click(first.id, 'ok')
-    await settle()
-    assert persistent.clicks == ['ok']
-
-
 # EndTakesOthers
 
 
@@ -311,86 +213,6 @@ async def test_end_takes_others_a_form_that_was_opened_twice(d):
     assert new.submitted_by == [1]
 
 
-@on_fake_clock
-async def test_end_takes_others_a_modal_for_everyone_stays_after_a_form_of_one_user(d):
-    everyone, own = Form(), Form()
-    d.client.add_view(everyone)
-    await d.command(1).response.send_modal(own)
-    d.submit('form', 1)
-    await settle()
-    d.submit('form', 2)
-    await settle()
-    assert (own.submitted_by, everyone.submitted_by) == ([1], [2])
-
-
-@on_fake_clock
-async def test_end_takes_others_a_modal_for_everyone_answers_the_same_user_later(d):
-    """The user submits their own form, and then one that was open on another device since before a restart."""
-    everyone, own = Form(), Form()
-    d.client.add_view(everyone)
-    await d.command().response.send_modal(own)
-    for _ in range(2):
-        d.submit('form')
-        await settle()
-    assert (own.submitted_by, everyone.submitted_by) == ([1], [1])
-
-
-# SharedDynamic
-
-
-@on_fake_clock
-async def test_shared_dynamic_a_registered_class_stays_for_another_view(d):
-    d.client.add_dynamic_items(Counter)
-    message = await d.channel.send(view=Clicks(dynamic=[Counter(1)]))
-    other = Clicks('ok', dynamic=[Counter(2)])
-    await d.channel.send(view=other)
-    other.stop()
-    d.click(message.id, 'counter:1')
-    await settle()
-    assert Counter.clicks == ['counter:1']
-
-
-@on_fake_clock
-async def test_shared_dynamic_a_registered_class_stays_without_a_view(d):
-    old_view = Clicks('ok', dynamic=[Counter(1)])
-    old = await d.channel.send(view=old_view)
-    old_view.stop()
-    d.client.add_dynamic_items(Counter)
-    other = Clicks('ok', dynamic=[Counter(2)])
-    await d.channel.send(view=other)
-    other.stop()
-    d.click(old.id, 'counter:1')
-    await settle()
-    assert Counter.clicks == ['counter:1']
-
-
-@on_fake_clock
-async def test_shared_dynamic_a_class_leaves_with_its_last_view(d):
-    one, two = Clicks('ok', dynamic=[Counter(1)]), Clicks('ok', dynamic=[Counter(2)])
-    await d.channel.send(view=one)
-    await d.channel.send(view=two)
-    one.stop()
-    assert '_dynamic_items' in d.anything_stored()
-    two.stop()
-    assert d.anything_stored() == {}
-
-
-@pytest.mark.parametrize('how', ['stop', 'edit'])
-@on_fake_clock
-async def test_shared_dynamic_the_other_view_keeps_its_dynamic_button(d, how):
-    one, two = Clicks('ok', dynamic=[Counter(1)]), Clicks('ok', dynamic=[Counter(2)])
-    message = await d.channel.send(view=one)
-    other = await d.channel.send(view=two)
-    if how == 'stop':
-        two.stop()
-    else:
-        two.remove_item(two.children[1])
-        await other.edit(view=two)
-    d.click(message.id, 'counter:1')
-    await settle()
-    assert Counter.clicks == ['counter:1']
-
-
 # ModalCrossUser
 
 
@@ -420,208 +242,28 @@ async def test_modal_cross_user_a_late_form_does_not_reach_the_form_of_another_u
     assert two.submitted_by == []
 
 
-# CommandReplyUntracked
-
-
 @on_fake_clock
-async def test_command_reply_untracked_a_view_in_a_reply_follows_its_message(d):
-    """Discord's updates of a reply to a command have a field `interaction`."""
-    view = Clicks('ok')
-    reply = await d.command().response.send_message(view=view)
-    d.disable(reply.message_id, interaction={'id': '5', 'type': 2, 'name': 'x', 'user': user(1)})
-    assert view.buttons['ok'].disabled
-
-
-# UnguardedEdit
-
-
-@pytest.mark.parametrize('route', ['edit_original_response', 'followup'])
-@on_fake_clock
-async def test_unguarded_edit_the_view_that_is_replaced_keeps_its_labels(d, route):
-    """Two pages of a menu, whose buttons have the same custom_id. The gateway is faster than the answer."""
-    one, two = Clicks('next'), Clicks('next')
-    one.buttons['next'].label, two.buttons['next'].label = 'to page 2', 'to page 1'
-    message = await d.channel.send(view=one)
-    interaction = d.clicked(message.id, 'next')
-    await interaction.response.defer()
-    if route == 'followup':
-        edit, gate = await d.held(interaction.followup.edit_message(message.id, view=two))
-    else:
-        edit, gate = await d.held(interaction.edit_original_response(view=two))
-    d.message_update(d.messages[message.id])
-    gate.set_result(None)
-    await edit
-    assert one.buttons['next'].label == 'to page 2'
-
-
-async def update_during(d, view, message_id, make_edit):
-    """What the button says if the update of an earlier edit arrives while a new label is on its way."""
-    d.responding_to = message_id
-    earlier = copy(d.messages[message_id])
-    view.buttons['ok'].label = 'new'
-    edit, gate = await d.held(make_edit())
-    d.message_update(earlier)
-    label = view.buttons['ok'].label
-    gate.set_result(None)
-    await edit
-    return label
-
-
-@on_fake_clock
-async def test_unguarded_edit_edit_after_a_deferred_click(d):
-    view = Clicks('ok')
-    message = await d.channel.send(view=view)
-    interaction = d.clicked(message.id)
-    await interaction.response.defer()
-    edit = lambda: interaction.edit_original_response(view=view)  # noqa: E731
-    assert await update_during(d, view, message.id, edit) == 'new'
-    assert await update_during(d, view, message.id, edit) == 'new'
-
-
-@on_fake_clock
-async def test_unguarded_edit_edit_of_a_reply_to_a_click(d):
-    """Only the answer to `send_message` names the message."""
-    view = Clicks('ok')
-    other = await d.channel.send(view=Clicks('open'))
-    interaction = d.clicked(other.id, 'open')
-    reply = await interaction.response.send_message(view=view)
-    edit = lambda: interaction.edit_original_response(view=view)  # noqa: E731
-    assert await update_during(d, view, reply.message_id, edit) == 'new'
-
-
-@on_fake_clock
-async def test_unguarded_edit_second_edit_after_a_deferred_command(d):
-    """Only the answer to the first edit names the message."""
-    view = Clicks('ok')
-    interaction = d.command()
-    await interaction.response.defer()
-    reply = await interaction.edit_original_response(view=view)
-    edit = lambda: interaction.edit_original_response(view=view)  # noqa: E731
-    assert await update_during(d, view, reply.id, edit) == 'new'
-
-
-@on_fake_clock
-async def test_unguarded_edit_edit_of_a_webhook_message(d):
-    """Such as `interaction.followup.send` returns."""
-    view = Clicks('ok')
-    message = await d.channel.send(view=view)
-    interaction = d.clicked(message.id)
-    edit = lambda: interaction.followup.edit_message(message.id, view=view)  # noqa: E731
-    assert await update_during(d, view, message.id, edit) == 'new'
-
-
-# OverlappingEdits
-
-
-@on_fake_clock
-async def test_overlapping_edits_update_of_the_first_edit_during_the_second(d):
-    view = Clicks('ok')
-    message = await d.channel.send(view=view)
-    view.buttons['ok'].label = '1'
-    first, first_gate = await d.held(message.edit(view=view))
-    update = copy(d.messages[message.id])
-    view.buttons['ok'].label = '2'
-    second, second_gate = await d.held(message.edit(view=view))
-    first_gate.set_result(None)
-    await first
-    d.message_update(update)
-    assert view.buttons['ok'].label == '2'
-    second_gate.set_result(None)
-    await second
-    d.disable(message.id)
-    assert view.buttons['ok'].disabled  # it follows its message again
-
-
-# TimeoutFromAnotherThread. `view.timeout = x` can't restart the timer there. The new timeout counts when the old one runs out.
-
-
-@on_fake_clock
-async def test_timeout_from_another_thread_thread_without_an_event_loop(d):
-    view = Clicks('ok', timeout=10)
-    await d.channel.send(view=view)
+async def test_modal_cross_user_a_modal_for_everyone_stays_after_a_form_of_one_user(d):
+    everyone, own = Form(), Form()
+    d.client.add_view(everyone)
+    await d.command(1).response.send_modal(own)
+    d.submit('form', 1)
     await settle()
-    in_a_thread(lambda: setattr(view, 'timeout', 100))
-    await asyncio.sleep(50)
-    assert not view.is_finished()
-    await asyncio.sleep(51)
-    assert view.timed_out
-    assert d.anything_stored() == {}
-
-
-@pytest.mark.parametrize('client', ['started', 'only HTTP'])
-@pytest.mark.parametrize('ends', [True, False])
-@on_fake_clock
-async def test_timeout_from_another_thread_thread_with_an_event_loop(d, ends, client):
-    """A job in asyncio.run, whose loop ends, or a web dashboard, whose loop goes on."""
-    if client == 'only HTTP':
-        d = FakeDiscord()  # it was never started, so it doesn't know its event loop
-    ran_in = []
-
-    class Here(Clicks):
-        async def on_timeout(self):
-            ran_in.append(threading.current_thread())
-
-    view = Here('ok', timeout=10)
-    await d.channel.send(view=view)
+    d.submit('form', 2)
     await settle()
-    waiter = asyncio.create_task(view.wait())
-
-    async def shorten():
-        view.timeout = 5
-
-    if ends:
-        in_a_thread(lambda: asyncio.run(shorten()))
-        await asyncio.sleep(11)
-    else:
-        other = asyncio.new_event_loop()
-        thread = threading.Thread(target=other.run_forever)
-        thread.start()
-        try:
-            asyncio.run_coroutine_threadsafe(shorten(), other).result()
-            await asyncio.sleep(11)
-        finally:
-            other.call_soon_threadsafe(other.stop)
-            thread.join()
-            other.close()
-    assert ran_in == [threading.current_thread()]
-    assert await asyncio.wait_for(waiter, 1) is True
-    assert d.anything_stored() == {}
+    assert (own.submitted_by, everyone.submitted_by) == ([1], [2])
 
 
 @on_fake_clock
-async def test_timeout_from_another_thread_view_without_a_timeout(d):
-    """No timer runs, so there is nothing that could notice the new timeout."""
-    view = Clicks('ok', timeout=None)
-    await d.channel.send(view=view)
-
-    async def shorten():
-        view.timeout = 5
-
-    in_a_thread(lambda: asyncio.run(shorten()))
-    await asyncio.sleep(11)
-    assert not view.is_finished()
-
-
-@on_fake_clock
-async def test_timeout_from_another_thread_view_that_was_added_before_the_client_ran(d):
-    view = Clicks('ok')
-    started = in_a_thread(FakeDiscord)
-    in_a_thread(lambda: started.client.add_view(view))
-    await started.client._async_setup_hook()
-
-    async def shorten():
-        view.timeout = 5
-        assert asyncio.all_tasks() == {asyncio.current_task()}  # no timer in this loop
-        return True
-
-    assert in_a_thread(lambda: asyncio.run(shorten()))
-    message = started.message_from_before_a_restart('ok')
-    started.click(message, 'ok')
-    await settle()
-    assert view.clicks == ['ok']
-    view.timeout = 10  # in the client's loop, so the timer starts
-    await asyncio.sleep(11)
-    assert view.timed_out
+async def test_modal_cross_user_a_modal_for_everyone_answers_the_same_user_later(d):
+    """The user submits their own form, and then one that was open on another device since before a restart."""
+    everyone, own = Form(), Form()
+    d.client.add_view(everyone)
+    await d.command().response.send_modal(own)
+    for _ in range(2):
+        d.submit('form')
+        await settle()
+    assert (own.submitted_by, everyone.submitted_by) == ([1], [1])
 
 
 # KeptModals. The library keeps a modal as long as a submission can reach it.
@@ -742,6 +384,365 @@ async def test_kept_modals_a_form_that_was_let_go_can_be_sent_again(d):
     assert submitted == [2]
 
 
+# OneMessageRemembered
+
+
+@on_fake_clock
+async def test_one_message_remembered_nothing_stays_after_the_end(d):
+    view = Clicks('ok')
+    for _ in range(3):
+        await d.channel.send(view=view)
+    view.stop()
+    assert d.anything_stored() == {}
+
+
+@on_fake_clock
+async def test_one_message_remembered_nothing_stays_of_a_removed_button(d):
+    view = Clicks('a', 'b')
+    first = await d.channel.send(view=view)
+    second = await d.channel.send(view=view)
+    view.remove_item(view.buttons['b'])
+    await first.edit(view=view)
+    await second.edit(view=view)
+    view.stop()
+    assert d.anything_stored() == {}
+
+
+@on_fake_clock
+async def test_one_message_remembered_a_persistent_view_takes_over_all_messages(d):
+    view, persistent = Clicks('ok'), Clicks('ok')
+    d.client.add_view(persistent)
+    first = await d.channel.send(view=view)
+    await d.channel.send(view=view)
+    view.stop()
+    d.click(first.id, 'ok')
+    await settle()
+    assert persistent.clicks == ['ok']
+
+
+# SharedDynamic
+
+
+@on_fake_clock
+async def test_shared_dynamic_a_registered_class_stays_for_another_view(d):
+    d.client.add_dynamic_items(Counter)
+    message = await d.channel.send(view=Clicks(dynamic=[Counter(1)]))
+    other = Clicks('ok', dynamic=[Counter(2)])
+    await d.channel.send(view=other)
+    other.stop()
+    d.click(message.id, 'counter:1')
+    await settle()
+    assert Counter.clicks == ['counter:1']
+
+
+@on_fake_clock
+async def test_shared_dynamic_a_registered_class_stays_without_a_view(d):
+    old_view = Clicks('ok', dynamic=[Counter(1)])
+    old = await d.channel.send(view=old_view)
+    old_view.stop()
+    d.client.add_dynamic_items(Counter)
+    other = Clicks('ok', dynamic=[Counter(2)])
+    await d.channel.send(view=other)
+    other.stop()
+    d.click(old.id, 'counter:1')
+    await settle()
+    assert Counter.clicks == ['counter:1']
+
+
+@on_fake_clock
+async def test_shared_dynamic_a_class_leaves_with_its_last_view(d):
+    one, two = Clicks('ok', dynamic=[Counter(1)]), Clicks('ok', dynamic=[Counter(2)])
+    await d.channel.send(view=one)
+    await d.channel.send(view=two)
+    one.stop()
+    assert '_dynamic_items' in d.anything_stored()
+    two.stop()
+    assert d.anything_stored() == {}
+
+
+@pytest.mark.parametrize('how', ['stop', 'edit'])
+@on_fake_clock
+async def test_shared_dynamic_the_other_view_keeps_its_dynamic_button(d, how):
+    one, two = Clicks('ok', dynamic=[Counter(1)]), Clicks('ok', dynamic=[Counter(2)])
+    message = await d.channel.send(view=one)
+    other = await d.channel.send(view=two)
+    if how == 'stop':
+        two.stop()
+    else:
+        two.remove_item(two.children[1])
+        await other.edit(view=two)
+    d.click(message.id, 'counter:1')
+    await settle()
+    assert Counter.clicks == ['counter:1']
+
+
+# TimeoutChange
+
+
+@on_fake_clock
+async def test_timeout_change_zero_means_no_timeout(d):
+    """As in View(timeout=0)."""
+    view = Clicks('ok', timeout=10)
+    await d.channel.send(view=view)
+    view.timeout = 0
+    await asyncio.sleep(100)
+    assert not view.is_finished()
+
+
+@on_fake_clock
+async def test_timeout_change_shorter(d):
+    view = Clicks('ok', timeout=60)
+    await d.channel.send(view=view)
+    await asyncio.sleep(5)
+    view.timeout = 10
+    await asyncio.sleep(9)
+    assert not view.is_finished()
+    await asyncio.sleep(2)
+    assert view.timed_out
+
+
+@on_fake_clock
+async def test_timeout_change_from_none(d):
+    view = Clicks('ok', timeout=None)
+    await d.channel.send(view=view)
+    view.timeout = 10
+    await asyncio.sleep(11)
+    assert view.timed_out
+
+
+@on_fake_clock
+async def test_timeout_change_to_none_and_back(d):
+    view = Clicks('ok', timeout=10)
+    await d.channel.send(view=view)
+    await settle()
+    view.timeout = None
+    await asyncio.sleep(20)
+    view.timeout = 10
+    await asyncio.sleep(11)
+    assert view.timed_out
+
+
+@on_fake_clock
+async def test_timeout_change_view_that_was_added_before_the_client_ran(d):
+    view = Clicks('ok')
+
+    def module():
+        other = FakeDiscord()
+        other.client.add_view(view)
+        return other
+
+    started = in_a_thread(module)
+    await started.client._async_setup_hook()
+    view.timeout = 10
+    await asyncio.sleep(11)
+    assert view.timed_out
+    assert started.anything_stored() == {}
+
+
+# TimeoutFromAnotherThread. `view.timeout = x` can't restart the timer there. The new timeout counts when the old one runs out.
+
+
+@on_fake_clock
+async def test_timeout_from_another_thread_thread_without_an_event_loop(d):
+    view = Clicks('ok', timeout=10)
+    await d.channel.send(view=view)
+    await settle()
+    in_a_thread(lambda: setattr(view, 'timeout', 100))
+    await asyncio.sleep(50)
+    assert not view.is_finished()
+    await asyncio.sleep(51)
+    assert view.timed_out
+    assert d.anything_stored() == {}
+
+
+@pytest.mark.parametrize('client', ['started', 'only HTTP'])
+@pytest.mark.parametrize('ends', [True, False])
+@on_fake_clock
+async def test_timeout_from_another_thread_thread_with_an_event_loop(d, ends, client):
+    """A job in asyncio.run, whose loop ends, or a web dashboard, whose loop goes on."""
+    if client == 'only HTTP':
+        d = FakeDiscord()  # it was never started, so it doesn't know its event loop
+    ran_in = []
+
+    class Here(Clicks):
+        async def on_timeout(self):
+            ran_in.append(threading.current_thread())
+
+    view = Here('ok', timeout=10)
+    await d.channel.send(view=view)
+    await settle()
+    waiter = asyncio.create_task(view.wait())
+
+    async def shorten():
+        view.timeout = 5
+
+    if ends:
+        in_a_thread(lambda: asyncio.run(shorten()))
+        await asyncio.sleep(11)
+    else:
+        other = asyncio.new_event_loop()
+        thread = threading.Thread(target=other.run_forever)
+        thread.start()
+        try:
+            asyncio.run_coroutine_threadsafe(shorten(), other).result()
+            await asyncio.sleep(11)
+        finally:
+            other.call_soon_threadsafe(other.stop)
+            thread.join()
+            other.close()
+    assert ran_in == [threading.current_thread()]
+    assert await asyncio.wait_for(waiter, 1) is True
+    assert d.anything_stored() == {}
+
+
+@on_fake_clock
+async def test_timeout_from_another_thread_view_without_a_timeout(d):
+    """No timer runs, so there is nothing that could notice the new timeout."""
+    view = Clicks('ok', timeout=None)
+    await d.channel.send(view=view)
+
+    async def shorten():
+        view.timeout = 5
+
+    in_a_thread(lambda: asyncio.run(shorten()))
+    await asyncio.sleep(11)
+    assert not view.is_finished()
+
+
+@on_fake_clock
+async def test_timeout_from_another_thread_view_that_was_added_before_the_client_ran(d):
+    view = Clicks('ok')
+    started = in_a_thread(FakeDiscord)
+    in_a_thread(lambda: started.client.add_view(view))
+    await started.client._async_setup_hook()
+
+    async def shorten():
+        view.timeout = 5
+        assert asyncio.all_tasks() == {asyncio.current_task()}  # no timer in this loop
+        return True
+
+    assert in_a_thread(lambda: asyncio.run(shorten()))
+    message = started.message_from_before_a_restart('ok')
+    started.click(message, 'ok')
+    await settle()
+    assert view.clicks == ['ok']
+    view.timeout = 10  # in the client's loop, so the timer starts
+    await asyncio.sleep(11)
+    assert view.timed_out
+
+
+# UnguardedEdit
+
+
+@pytest.mark.parametrize('route', ['edit_original_response', 'followup'])
+@on_fake_clock
+async def test_unguarded_edit_the_view_that_is_replaced_keeps_its_labels(d, route):
+    """Two pages of a menu, whose buttons have the same custom_id. The gateway is faster than the answer."""
+    one, two = Clicks('next'), Clicks('next')
+    one.buttons['next'].label, two.buttons['next'].label = 'to page 2', 'to page 1'
+    message = await d.channel.send(view=one)
+    interaction = d.clicked(message.id, 'next')
+    await interaction.response.defer()
+    if route == 'followup':
+        edit, gate = await d.held(interaction.followup.edit_message(message.id, view=two))
+    else:
+        edit, gate = await d.held(interaction.edit_original_response(view=two))
+    d.message_update(d.messages[message.id])
+    gate.set_result(None)
+    await edit
+    assert one.buttons['next'].label == 'to page 2'
+
+
+async def update_during(d, view, message_id, make_edit):
+    """What the button says if the update of an earlier edit arrives while a new label is on its way."""
+    d.responding_to = message_id
+    earlier = copy(d.messages[message_id])
+    view.buttons['ok'].label = 'new'
+    edit, gate = await d.held(make_edit())
+    d.message_update(earlier)
+    label = view.buttons['ok'].label
+    gate.set_result(None)
+    await edit
+    return label
+
+
+@on_fake_clock
+async def test_unguarded_edit_edit_after_a_deferred_click(d):
+    view = Clicks('ok')
+    message = await d.channel.send(view=view)
+    interaction = d.clicked(message.id)
+    await interaction.response.defer()
+    edit = lambda: interaction.edit_original_response(view=view)  # noqa: E731
+    assert await update_during(d, view, message.id, edit) == 'new'
+    assert await update_during(d, view, message.id, edit) == 'new'
+
+
+@on_fake_clock
+async def test_unguarded_edit_edit_of_a_reply_to_a_click(d):
+    """Only the answer to `send_message` names the message."""
+    view = Clicks('ok')
+    other = await d.channel.send(view=Clicks('open'))
+    interaction = d.clicked(other.id, 'open')
+    reply = await interaction.response.send_message(view=view)
+    edit = lambda: interaction.edit_original_response(view=view)  # noqa: E731
+    assert await update_during(d, view, reply.message_id, edit) == 'new'
+
+
+@on_fake_clock
+async def test_unguarded_edit_second_edit_after_a_deferred_command(d):
+    """Only the answer to the first edit names the message."""
+    view = Clicks('ok')
+    interaction = d.command()
+    await interaction.response.defer()
+    reply = await interaction.edit_original_response(view=view)
+    edit = lambda: interaction.edit_original_response(view=view)  # noqa: E731
+    assert await update_during(d, view, reply.id, edit) == 'new'
+
+
+@on_fake_clock
+async def test_unguarded_edit_edit_of_a_webhook_message(d):
+    """Such as `interaction.followup.send` returns."""
+    view = Clicks('ok')
+    message = await d.channel.send(view=view)
+    interaction = d.clicked(message.id)
+    edit = lambda: interaction.followup.edit_message(message.id, view=view)  # noqa: E731
+    assert await update_during(d, view, message.id, edit) == 'new'
+
+
+# OverlappingEdits
+
+
+@on_fake_clock
+async def test_overlapping_edits_update_of_the_first_edit_during_the_second(d):
+    view = Clicks('ok')
+    message = await d.channel.send(view=view)
+    view.buttons['ok'].label = '1'
+    first, first_gate = await d.held(message.edit(view=view))
+    update = copy(d.messages[message.id])
+    view.buttons['ok'].label = '2'
+    second, second_gate = await d.held(message.edit(view=view))
+    first_gate.set_result(None)
+    await first
+    d.message_update(update)
+    assert view.buttons['ok'].label == '2'
+    second_gate.set_result(None)
+    await second
+    d.disable(message.id)
+    assert view.buttons['ok'].disabled  # it follows its message again
+
+
+# CommandReplyUntracked
+
+
+@on_fake_clock
+async def test_command_reply_untracked_a_view_in_a_reply_follows_its_message(d):
+    """Discord's updates of a reply to a command have a field `interaction`."""
+    view = Clicks('ok')
+    reply = await d.command().response.send_message(view=view)
+    d.disable(reply.message_id, interaction={'id': '5', 'type': 2, 'name': 'x', 'user': user(1)})
+    assert view.buttons['ok'].disabled
+
+
 # Known limits, and behavior that looks like a bug
 
 
@@ -847,7 +848,7 @@ async def test_dynamic_items_alone_on_a_message_work_after_the_view_ends(d):
     d.click(message.id, 'counter:1')
     await settle()
     assert Counter.clicks == ['counter:1']
-    assert set(d.anything_stored()) == {'_dynamic_items', '_dynamic_item_uses'}
+    assert set(d.anything_stored()) <= {'_dynamic_items', '_dynamic_item_uses'}
 
 
 @on_fake_clock

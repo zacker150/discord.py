@@ -83,6 +83,18 @@ def is_cog(obj: Any) -> TypeGuard[Cog]:
     return hasattr(obj, '__cog_commands__')
 
 
+async def _defer(response: discord.InteractionResponse[Any], *, ephemeral: bool) -> None:
+    # Whether some response was accepted, maybe an earlier one whose reply got lost, is all that matters
+    # for a public defer: followups work then.
+    if response.type is None and not ephemeral and response._allows_public_followup():
+        return
+    try:
+        await response.defer(ephemeral=ephemeral)
+    except discord.HTTPException:
+        if ephemeral or not response._allows_public_followup():
+            raise
+
+
 class DeferTyping(Generic[BotT]):
     def __init__(self, ctx: Context[BotT], *, ephemeral: bool):
         self.ctx: Context[BotT] = ctx
@@ -90,7 +102,7 @@ class DeferTyping(Generic[BotT]):
 
     async def do_defer(self) -> None:
         if self.ctx.interaction and not self.ctx.interaction.response.is_done():
-            await self.ctx.interaction.response.defer(ephemeral=self.ephemeral)
+            await _defer(self.ctx.interaction.response, ephemeral=self.ephemeral)
 
     def __await__(self) -> Generator[Any, None, None]:
         return self.do_defer().__await__()
@@ -845,7 +857,7 @@ class Context(discord.abc.Messageable, Generic[BotT]):
         """
 
         if self.interaction:
-            await self.interaction.response.defer(ephemeral=ephemeral)
+            await _defer(self.interaction.response, ephemeral=ephemeral)
 
     @overload
     async def send(
@@ -1135,10 +1147,22 @@ class Context(discord.abc.Messageable, Generic[BotT]):
             'poll': MISSING if poll is None else poll,
         }
 
-        if self.interaction.response.is_done():
+        response = None
+        may_follow_up = self.interaction.response._allows_public_followup
+        if not self.interaction.response.is_done() and (ephemeral or not may_follow_up()):
+            try:
+                response = await self.interaction.response.send_message(**kwargs)
+            except discord.HTTPException:
+                # A followup may be public even if it asks to be ephemeral
+                if ephemeral or not may_follow_up():
+                    raise
+                # The refused request may have read the files already
+                for f in files or ([file] if file is not None else []):
+                    f.reset()
+
+        if response is None:
             msg = await self.interaction.followup.send(**kwargs, wait=True)
         else:
-            response = await self.interaction.response.send_message(**kwargs)
             if not isinstance(response.resource, discord.InteractionMessage):
                 msg = await self.interaction.original_response()
             else:

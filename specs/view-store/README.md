@@ -24,24 +24,25 @@ commit `6a4a72e4`. The library here has the fixes. "Today" and "as written", in 
 In `ViewStore.tla` and `ModalStore.tla` a view may end at any moment. `ViewLife.tla` shows how that happens. In the code
 an end is one step without an `await`, so it can be split like this.
 
-The constant `Fixed` lists the bugs treated as fixed. Empty means commit `6a4a72e4`. All ten mean the library here.
+The constant `Fixed` lists the bugs treated as fixed. Empty means commit `6a4a72e4`. All ten mean the library with all fixes.
 
 ## Bugs
 
 Commit `6a4a72e4` has these bugs, and line numbers are those of that commit. Those without a file are in
-`discord/ui/view.py`. Each bug has a section with its name in `tests/test_view_store.py`, whose tests fail without its fix.
+`discord/ui/view.py`. Each bug has a section with its name in `tests/test_view_store.py`, whose tests fail without its
+fix.
 
 | Name | What happens | Where | Trigger | Property violated | Config |
 | --- | --- | --- | --- | --- | --- |
 | `CancelledWait` | Cancelling one `view.wait()` kills the view. Clicks are thrown away, the timeout never fires, `on_timeout` never runs, the view stays in the store, and all other waiting tasks are cancelled too. | `:703` awaits a shared future directly | `asyncio.wait_for(view.wait(), 60)` runs out | `ClickHandled`, `WaitTellsTruth`, `TimesOut` | `CancelledWait*` |
-| `EndTakesOthers` | A view that ends removes the buttons of a newer view with the same `custom_id`. Clicks on the newer one fail. It also stops the newer view from following its message. The same happens to modals. | `:970`, `:977`, `:984`, `:957` | Replace a view by a new one of the same class with fixed `custom_id`s; the old one times out later | `ClickReachesView`, `ViewFollowsMessage`, `PersistentViewKept`, `SubmissionReachesModal`, `SubmissionHandled` | `EndTakesOthers*` |
-| `SharedDynamic` | When one view with a dynamic item ends or drops the item, the class is unregistered for all views, even if the app registered it with `add_dynamic_items`. | `:979`, `:959` | Any view with a dynamic item and an ordinary button times out | `DynamicClickAnswered` | `SharedDynamic` |
-| `ModalCrossUser` | Modals with the same `custom_id` share one entry. One user's text goes to the modal of another user. The second submission is lost. | `:941`, `:1085` | Two users have the same form open, and its `custom_id` is fixed | `OnlyOwnUser`, `OldFormReachesEveryone` | `ModalCrossUser*` |
 | `MadeOutsideLoop` | A view made while no event loop runs drops all clicks and never times out. `stop()` is forgotten, so a later `wait()` never returns. A modal made like that works, until the app calls `wait()` once: after the next submission it is never stored again, and later `wait()` calls return at once. | `:612`, `:623`, `:669` | Make a view or modal at import time. Allowed since 2.7 | `ClickHandled`, `OverMeansGone`, `WaitReturns`, `WaitForThisSend` | `MadeOutsideLoop*` |
+| `EndTakesOthers` | A view that ends removes the buttons of a newer view with the same `custom_id`. Clicks on the newer one fail. It also stops the newer view from following its message. The same happens to modals. | `:970`, `:977`, `:984`, `:957` | Replace a view by a new one of the same class with fixed `custom_id`s; the old one times out later | `ClickReachesView`, `ViewFollowsMessage`, `PersistentViewKept`, `SubmissionReachesModal`, `SubmissionHandled` | `EndTakesOthers*` |
+| `ModalCrossUser` | Modals with the same `custom_id` share one entry. One user's text goes to the modal of another user. The second submission is lost. | `:941`, `:1085` | Two users have the same form open, and its `custom_id` is fixed | `OnlyOwnUser`, `OldFormReachesEveryone` | `ModalCrossUser*` |
+| `OneMessageRemembered` | A view on several messages is removed only from the last one when it ends. The rest stays in memory, and hides a persistent view with the same `custom_id`. | `:961`, `:352` | Send one view twice, then stop it | `NothingLeft` | `OneMessageRemembered` |
+| `SharedDynamic` | When one view with a dynamic item ends or drops the item, the class is unregistered for all views, even if the app registered it with `add_dynamic_items`. | `:979`, `:959` | Any view with a dynamic item and an ordinary button times out | `DynamicClickAnswered` | `SharedDynamic` |
+| `TimeoutChange` | A new `view.timeout` on a view that is listening takes effect too late, or never. A new timeout of 0 doesn't switch off a running one. | `:334` | Shorten the timeout, or set one after `None` | `OnTime`, `TimesOut` | `TimeoutChange*` |
 | `UnguardedEdit` | An update from Discord that arrives during an edit is written to the wrong state. The view that is being replaced gets the labels of its replacement, for good. Or the view being sent gets its old labels back. | `interactions.py:603`, `webhook/async_.py:2126` | Flip between ready-made pages with `edit_original_response` or `followup.edit_message`; the event is faster than the reply | `UpdateHitsShownView`, `EditNotUndone` | `UnguardedEdit*` |
 | `OverlappingEdits` | While a second edit of a message is in flight, the update of the first one writes the old labels back into the view. | `:966`, reached from the answer to the first edit | Two users click at almost the same time, and both handlers edit the message | `EditNotUndone` | `OverlappingEdits` |
-| `OneMessageRemembered` | A view on several messages is removed only from the last one when it ends. The rest stays in memory, and hides a persistent view with the same `custom_id`. | `:961`, `:352` | Send one view twice, then stop it | `NothingLeft` | `OneMessageRemembered` |
-| `TimeoutChange` | A new `view.timeout` on a view that is listening takes effect too late, or never. A new timeout of 0 doesn't switch off a running one. | `:334` | Shorten the timeout, or set one after `None` | `OnTime`, `TimesOut` | `TimeoutChange*` |
 | `CommandReplyUntracked` | A view in the reply to a command or click never follows updates of its message. | `state.py:737` searches for the interaction's id, but views are stored by message id | Every reply through `interaction.response` | `LookSettles` | `CommandReplyUntracked` |
 
 `CommandReplyUntracked` hides `UnguardedEdit` and `OverlappingEdits` in such replies. Fixing only the first would spread
@@ -53,26 +54,26 @@ the other two.
 - `MadeOutsideLoop`: remember the result in a field. Only `wait()` makes a future. A modal made while no event loop runs
   can be used again: `send_modal` and `Client.add_view` start it again, with a new future. It then also answers other
   users who still have it open. Views, and modals made inside a loop, end for good.
-- `TimeoutChange`: setting `timeout` restarts the timer of a view that is listening. Only the thread of the event loop where
-  the view listens can do that. In another thread, also in one that runs an event loop of its own, the new timeout counts
-  when the old one runs out, as today. The view remembers its loop. If it was added before the client ran, it asks the
-  client.
 - `EndTakesOthers`: store the owner next to each button, and remove only what the view owns. A check of `item.view` is
   not enough: `remove_item` and `clear_items` set it to `None`, and those buttons would stay forever.
-- `OneMessageRemembered`: remember the stored buttons per message instead of for the last one.
-- `SharedDynamic`: count how many messages of views use a class. Remove it when the count drops to zero, unless the app
-  registered it. The count doesn't hold the views, so they can be freed.
-- `UnguardedEdit`: call `prevent_view_updates_for` in the two routes that don't. `edit_original_response` doesn't know
-  the message's id, so the interaction remembers it from Discord's replies.
-- `OverlappingEdits`: `prevent_view_updates_for` becomes a context manager around the request. It counts the edits in
-  flight, and the message is followed again only after the last one.
-- `CommandReplyUntracked`: look up the message's id.
 - `ModalCrossUser`: store a modal under its `custom_id` and the user it was sent to. A modal added with
   `Client.add_view` is stored for anyone. It answers only users who have no modal of their own with that `custom_id`.
   This table holds weak references, and the lookup skips modals that have finished. The library keeps a modal alive only
   while it is listening and still has an entry in the table. When the last entry goes to another modal, no submission can
   find it any more: the lookup knows only the table. `KeptWhileReachable` checks this. A timeout goes on, and keeps the
   modal alive until it runs out.
+- `OneMessageRemembered`: remember the stored buttons per message instead of for the last one.
+- `SharedDynamic`: count how many messages of views use a class. Remove it when the count drops to zero, unless the app
+  registered it. The count doesn't hold the views, so they can be freed.
+- `TimeoutChange`: setting `timeout` restarts the timer of a view that is listening. Only the thread of the event loop where
+  the view listens can do that. In another thread, also in one that runs an event loop of its own, the new timeout counts
+  when the old one runs out, as today. The view remembers its loop. If it was added before the client ran, it asks the
+  client.
+- `UnguardedEdit`: call `prevent_view_updates_for` in the two routes that don't. `edit_original_response` doesn't know
+  the message's id, so the interaction remembers it from Discord's replies.
+- `OverlappingEdits`: `prevent_view_updates_for` becomes a context manager around the request. It counts the edits in
+  flight, and the message is followed again only after the last one.
+- `CommandReplyUntracked`: look up the message's id.
 
 ### What users of the library notice
 
@@ -123,18 +124,6 @@ its own earlier submission.
 
 Never removing a class would avoid even this, with less code. But then the dynamic buttons of every stopped or timed out
 view would go on answering, which contradicts the documentation of `stop()`.
-
-### Overlap with `tla/interaction-response`
-
-The fixes there (on top of the webhook limiter's) and the ones here conflict in two places of `interactions.py`:
-
-- `InteractionResponse.edit_message`: keep `with state.prevent_view_updates_for(...)` from here, with
-  `data = await self._respond(...)` from there inside it.
-- `InteractionResponse.send_modal`: take `_respond` from there, and the condition with `_reusable` and
-  `store_modal(modal, self._parent.user.id)` from here.
-
-The other library code merges cleanly. `edit_original_response` reads `response.type`. If the fixes there leave it `None`
-because the accepted response isn't known, and no reply named the message, the edit is unguarded, as today.
 
 ## Properties
 
@@ -250,7 +239,7 @@ python -m pytest tests/test_view_store.py tests/test_view_callbacks.py tests/tes
 python specs/view-store/mutations.py
 ```
 
-- `tests/test_view_store.py` has a section for each bug, for each mistake that a fix could make, and for the known limits.
+- `tests/test_view_store.py` has a section for each bug, for two mistakes that a fix could make, and for the known limits.
   The network and the clock are fake (`tests/fake_views.py`), so a test decides in which order things happen.
 - `tests/test_view_callbacks.py` runs user code at awkward moments: `stop`, `edit`, `send`, `add_item`, `remove_item`,
   `clear_items` and a new `timeout`, each from the callback, `interaction_check`, `on_error` and `on_timeout`. It also
@@ -271,6 +260,7 @@ These stay as they are. The last section of `tests/test_view_store.py` shows mos
 | Dynamic buttons on a message without ordinary buttons go on answering after their view has ended. | Existing bots may rely on it. It costs one table entry per dynamic class, not per view or message. |
 | After a failed edit, the old view no longer follows updates of its message. Clicks still work. | Only changes made by other programs are missed. Following the message again would be wrong if Discord had applied the edit. |
 | A view with only links or text never times out, so `wait()` never returns. Only `interaction.response.send_message` starts its timeout. | The other routes leave out such views on purpose. With a fix, `on_timeout` would start to run for every text-only layout. |
+| `edit_original_response` is unguarded if no reply named the message and the library doesn't know that a deferred edit was accepted, for example after a lost connection. | As today. Nothing says which message it edits. |
 | A timeout of 0 never runs out. | The code treats 0 like `None`. |
 | A click before the reply to the send or edit has arrived is lost. | The message's id isn't known yet. The gap is one network round trip. |
 | A view on several messages has one set of buttons. Updates of any of the messages write to it. | That is what sharing a view means. |

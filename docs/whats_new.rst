@@ -14,31 +14,60 @@ in specific versions.
 Fork
 ----
 
+A webhook call returns as soon as it has its result. If no requests are left, the
+next call to that :class:`Webhook` or :class:`SyncWebhook` waits until the rate
+limit resets, not the call that used the last one.
+
+Answering interactions:
+
+- Ignore every error of a deletion with ``delete_after`` or ``delay``, as documented,
+  not only an :exc:`HTTPException`. A lost connection left an error in the log.
+- Set :attr:`Interaction.command_failed` for a failed context menu command, and for a
+  hybrid command whose error handler raises.
+- Run each error handler of an application command once, even if it raises the error
+  again. It ran twice.
+- Call :meth:`app_commands.CommandTree.on_error` and :func:`.on_command_error` even if
+  the command's own error handler raises.
+- Raise :exc:`InteractionResponded` if a message or modal of another task is accepted
+  while the request is under way. It is an :exc:`HTTPException` too, as before.
+- |commands| Send a public :meth:`Context.send <.ext.commands.Context.send>` as a
+  follow-up if another task responds to the interaction first. The message was lost.
+- |commands| Run the block of :meth:`Context.typing <.ext.commands.Context.typing>` even
+  if another task responds to the interaction first.
+- |commands| Send a public :meth:`Context.send <.ext.commands.Context.send>` even if a
+  timeout or a lost connection hid that Discord had accepted a response. The user saw
+  "thinking..." and never got a message.
+- |commands| Don't raise from a public :meth:`Context.defer <.ext.commands.Context.defer>`
+  if Discord accepted it but the reply was lost, or if another task responds first.
+
 Views and modals:
 
+- Keep a view alive if a task that awaits :meth:`~ui.View.wait` is cancelled, for example
+  by :func:`asyncio.wait_for`. Clicks were ignored and the timeout never came.
+- Answer clicks on a :class:`ui.View` that is made while no event loop runs, let it
+  time out, and return from :meth:`~ui.View.wait` after :meth:`~ui.View.stop`.
 - Behavior change: a :class:`ui.Modal` that is made while no event loop runs, for
   example at import time, now times out if it has a ``timeout``. Then
   :meth:`~ui.Modal.on_timeout` runs, and submissions are ignored until the modal is
   sent again. The timeout was ignored before. The default is still no timeout.
 - Behavior change: :meth:`~ui.Modal.is_finished` of such a modal returns ``True`` after a
   submission, until the modal is sent again. It can still be sent any number of times.
+- Keep the buttons and modals of other views when a view ends. A newer view with the
+  same ``custom_id`` stopped working.
+- Give each user their own modal if several have one with the same ``custom_id`` open. One
+  user's submission could go to the modal of another.
+- Forget all messages of a view when it ends, not only the last one.
+- Keep dynamic items when a view with them ends, if another view has them or they were
+  added with :meth:`Client.add_dynamic_items`. They stopped working.
 - Behavior change: setting :attr:`~ui.View.timeout` on a view that was sent counts from
   that moment, and 0 means no timeout. A new timeout could come too late, or never.
   In a thread other than the one of the view's event loop, it still counts when the old
   timeout runs out.
-- Keep a view alive if a task that awaits :meth:`~ui.View.wait` is cancelled, for example
-  by :func:`asyncio.wait_for`. Clicks were ignored and the timeout never came.
-- Answer clicks on a :class:`ui.View` that is made while no event loop runs, let it
-  time out, and return from :meth:`~ui.View.wait` after :meth:`~ui.View.stop`.
-- Keep the buttons, modals and dynamic items of other views when a view ends. A newer
-  view with the same ``custom_id`` stopped working, and so did dynamic items that were
-  added with :meth:`Client.add_dynamic_items`.
-- Give each user their own modal if several have one with the same ``custom_id`` open. One
-  user's submission could go to the modal of another.
-- Forget all messages of a view when it ends, not only the last one.
+- Don't undo changes of a view with an older update of its message while
+  :meth:`Interaction.edit_original_response` or :meth:`WebhookMessage.edit` is under way.
+- Don't undo changes of a view with an older update of its message while several edits of
+  the message are under way.
 - Update the view in a reply to an interaction when its message changes, as before 2.7.1.
-- Don't undo changes of a view with an older update of its message while an edit is under
-  way, also with :meth:`Interaction.edit_original_response` and webhook messages.
 
 The fork requires Python 3.10 or newer and validates CI on Python 3.14.
 Install the ``voice`` extra for DAVE support. Free-threaded Python is not yet

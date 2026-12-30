@@ -12,7 +12,7 @@
 (* sent any number of times: sending it again starts it again. Other       *)
 (* modals end for good.                                                    *)
 (*                                                                         *)
-(* In the library, `_sent_modals` is the table. It holds weak references.  *)
+(* In the fix, `_sent_modals` is the table. It holds weak references.      *)
 (* `_modals` keeps the modals alive that are going and that a submission   *)
 (* can still reach.                                                        *)
 (*                                                                         *)

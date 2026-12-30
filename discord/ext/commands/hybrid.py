@@ -531,6 +531,7 @@ class HybridAppCommand(discord.app_commands.Command[CogT, P, T]):
             if command._max_concurrency is not None:
                 await command._max_concurrency.release(ctx.message)
 
+            interaction.command_failed = ctx.command_failed
             if callback_completed:
                 await command.call_after_hooks(ctx)
 
