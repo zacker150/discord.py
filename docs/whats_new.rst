@@ -53,6 +53,7 @@ validated for DAVE and emits a warning at import.
   downgrade that was never executed, or by a transition that takes effect at once.
 - Don't report being ready for a commit that ``davey`` ignored, or ask for a new
   welcome because of it.
+- Call ``on_dave_transition_executed`` only for transitions that were executed.
 
 Subclass :class:`VoiceClient` to override ``on_dave_transition_prepared``,
 ``on_dave_transition_executed`` and ``on_dave_epoch_prepared``. The

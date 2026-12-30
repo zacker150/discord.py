@@ -648,3 +648,21 @@ async def test_commit_that_comes_before_the_external_sender():
         assert transitions(link, TRANSITION_READY) == []
         assert transitions(link, INVALID) == []
         assert len(key_packages(link)) == 1
+
+
+# --- The executed callback -------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_executed_callback_is_only_for_transitions_that_were_executed():
+    async with Call() as call:
+        executed = []
+        call.bot.on_dave_transition_executed = lambda *args: executed.append(args)
+        link, group = await join(call)
+        link.push(group.start() + group.admit(7, corrupt=True))
+        script(call, (EXECUTE, {'transition_id': 7}))  # For the rest of the call
+        await settled(link)
+        assert transitions(link, INVALID) == [7]
+        assert executed == []
+        await admit(link, group, 8)
+        assert executed == [(8, 1)]
