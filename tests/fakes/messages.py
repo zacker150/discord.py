@@ -22,7 +22,8 @@ def snowflake(value):
 
 
 class Invalid(ValueError):
-    def __init__(self, message, code=50035, status=400):
+    def __init__(self, message, code=50035, status=400, *, field=''):
+        self.field = field
         super().__init__(message)
         self.code = code
         self.status = status
@@ -275,14 +276,22 @@ def attachments(data, previous, files, new_id, at, voice, limit):
     check(isinstance(meta, list), 'Invalid attachments')
     check(max(len(meta), len(pending)) <= 10, 'Too many attachments', 30015)
     result = []
-    for item in meta:
+    for index, item in enumerate(meta):
+        field = f'attachments.{index}'
+        if not isinstance(item, dict) or not snowflake(item.get('id')):
+            raise Invalid('Invalid attachment ID', field=field + '.id')
         key = str(item['id'])
-        check(snowflake(key), 'Invalid attachment ID')
+        for name in ('filename', 'title', 'waveform'):
+            if name in item and not isinstance(item[name], str):
+                raise Invalid('Expected a string', field=field + '.' + name)
+        if 'duration_secs' in item and type(item['duration_secs']) not in (int, float):
+            raise Invalid('Expected a number', field=field + '.duration_secs')
         attachment: dict
         if key in existing:
             attachment = existing.pop(key)
         else:
-            check(key in pending, 'Missing file part')
+            if key not in pending:
+                raise Invalid('Missing file part', field=field + '.id')
             name, content = pending.pop(key)
             check(isinstance(name, str) and isinstance(content, bytes), 'Invalid file part')
             check(len(content) <= limit, 'File too large', 50045)
@@ -346,6 +355,9 @@ class MessageStore:
         allow_null=False,
         allow_stickers=True,
         v2_files=True,
+        incoming=False,
+        interactive=True,
+        commit=True,
     ):
         # The caller supplies the effective author, channel and route-specific capabilities.
         check(isinstance(data, dict), 'Expected a message object')
@@ -399,6 +411,8 @@ class MessageStore:
             if key in data:
                 msg[key] = empty if data[key] is None and (previous or key == 'content' and allow_null) else data[key]
         if 'poll' in data:
+            if incoming and previous and data['poll'] is not None:
+                raise Invalid('Cannot edit a poll', 520003)
             check(not previous or not data['poll'] or previous['flags'] & LOADING, 'Only deferred polls can be added')
             if data['poll'] is None:
                 msg.pop('poll', None)
@@ -407,6 +421,10 @@ class MessageStore:
                 msg['poll'] = data['poll']
         string(msg['content'], 2000)
         embeds(msg['embeds'])
+        if previous and files:
+            check('attachments' in data, 'List retained and new attachments on edit')
+        if incoming and previous and 'attachments' in data and data['attachments'] is None:
+            data['attachments'] = []
         if files or 'attachments' in data:
             msg['attachments'] = attachments(data, msg['attachments'], files, new_id, at, msg['flags'] & VOICE, limit)
         other = ('content', 'embeds', 'poll', 'sticker_items')
@@ -415,13 +433,17 @@ class MessageStore:
             check(not any(msg.get(k) for k in (*other, 'components')), 'Extra voice content', 50159)
         v2 = bool(msg['flags'] & V2)
         if v2:
+            if incoming:
+                for key in ('content', 'embeds', 'poll'):
+                    check(key not in data or previous and data[key] is None, 'Unexpected V2 field')
             check(
                 not any(msg.get(k) for k in other)
                 and 'shared_client_theme' not in data
                 and (v2_files or not msg['attachments']),
                 'V2 message cannot contain other content',
             )
-        components(msg['components'], v2=v2, filenames={a['filename'] for a in msg['attachments']})
+        controls = components(msg['components'], v2=v2, filenames={a['filename'] for a in msg['attachments']})
+        check(interactive or not controls, 'Interactive components require an application')
         check(
             loading or any(msg.get(k) for k in (*other, 'components', 'attachments')), 'Cannot send an empty message', 50006
         )
@@ -433,6 +455,8 @@ class MessageStore:
             payloads.validate('message', msg)
         except ValueError as exc:
             raise Invalid(str(exc)) from exc
+        if not commit:
+            return msg
         self.sources[msg['id']] = Source(deepcopy(context or {}), defaults, rich)
         self.messages[msg['id']] = msg
         if not msg['flags'] & EPHEMERAL:
