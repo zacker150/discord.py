@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import threading
 import time
 
@@ -12,7 +13,7 @@ import requests
 
 import discord
 from fakes.clock import until
-from fakes.http import Bucket, Limits, Rest, server
+from fakes.http import Bucket, Fault, Limits, Rest, server
 
 TOKEN = 'a' * 68
 # asyncio may fire a timer one tick of the clock early. The way to the real Discord takes longer than a tick, but here
@@ -126,3 +127,19 @@ async def test_timeout_of_a_delivered_message():
         await asyncio.wait_for(second, 30)
     assert api.texts == ['1', '2']
     assert api.statuses == [204, 204]
+
+
+@pytest.mark.asyncio
+async def test_threads_with_event_loops_share_a_webhook():
+    """The second program starts while the first one waits for its reply."""
+    gate = asyncio.Event()
+    api = WebhookAPI(Fault(gate=gate), limit=2, seconds=0.3)
+    async with running(api):
+        first = asyncio.create_task(send('async', api, *'123'))
+        await asyncio.wait_for(until(lambda: api.requests), 30)
+        second = asyncio.create_task(send('async', api, *'123'))
+        with contextlib.suppress(asyncio.TimeoutError):  # If it waits for the first one, it doesn't send
+            await asyncio.wait_for(until(lambda: len(api.requests) > 1), 2)
+        gate.set()
+        assert await asyncio.gather(first, second) == [None, None]
+    assert sorted(api.texts) == list('112233')
