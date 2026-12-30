@@ -25,6 +25,7 @@ from fake_gateway_server import (
     ended,
     refuse_login,
     settle,
+    silent,
     until,
 )
 
@@ -489,6 +490,25 @@ async def test_cleanup_calls_the_client(gateway, method):
     assert [c.close_code for c in gateway.connections] == [1000, 1000]
 
 
+# DeadResumeUrl: a shard dials a dead resume URL forever, and never the default gateway
+
+
+@pytest.mark.parametrize('answer', [drop(4000), refuse_login(4000)], ids=['before HELLO', 'after RESUME'])
+@pytest.mark.asyncio
+async def test_dead_resume_url_costs_one_attempt_per_reconnect(gateway, answer):
+    client, task = await started(gateway)
+    gateway.hosts[RESUME_HOST] = answer
+    connection = gateway.connections[1]
+    for number in (4, 6, 8):
+        gateway.history.clear()
+        await connection.send(RECONNECT)
+        connection = await gateway.connection(number, login=True)
+        await up(gateway, client, 0, 1, task=task)
+        assert (connection.login, shard_of(gateway, connection)) == (RESUME, 1)
+        assert [step for step in gateway.history if step != 'pause'] == [RESUME_HOST, DEFAULT]
+    await closed(client, task)
+
+
 # ResumeUrlForgotten: a session that was resumed at the default gateway never goes back to its resume URL
 
 
@@ -499,6 +519,21 @@ async def reconnected(gateway, client, connection, task):
     connection = await gateway.connection(number, login=True)
     await up(gateway, client, shard, task=task)
     return connection
+
+
+@pytest.mark.asyncio
+async def test_session_keeps_its_resume_url_after_a_failed_attempt(gateway):
+    client, task = await started(gateway)
+    gateway.plans = [drop(4000)]
+    await gateway.connections[1].send(RECONNECT)
+    connection = await gateway.connection(4, login=True)
+    await up(gateway, client, 0, 1, task=task)
+    assert (connection.path, connection.login) == (DEFAULT, RESUME)
+
+    for _ in range(3):
+        connection = await reconnected(gateway, client, connection, task)
+        assert (connection.path, connection.login) == (RESUME_HOST, RESUME)
+    await closed(client, task)
 
 
 @pytest.mark.asyncio
@@ -537,6 +572,21 @@ async def test_clear_while_closing_keeps_the_shards(gateway):
 
 
 # What has to stay as it is
+
+
+@pytest.mark.parametrize('answer', [None, 404, silent], ids=['refuses', '404', 'silent'])
+@pytest.mark.asyncio
+async def test_unreachable_resume_url_is_given_up(gateway, answer):
+    client, task = await started(gateway, 1)
+    gateway.hosts[RESUME_HOST] = answer
+    await gateway.connections[0].send(RECONNECT)
+    if answer is silent:
+        await (await gateway.connection(2)).client_reads()
+        gateway.skip(61)
+    await until(lambda: logins(gateway, 1), 'a login')
+    await up(gateway, client, 0, task=task)
+    assert gateway.connections[-1].path == DEFAULT
+    await closed(client, task)
 
 
 @pytest.mark.asyncio

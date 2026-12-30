@@ -207,11 +207,13 @@ class Shard:
         self._event = None
         params: Dict[str, Any] = {}
         if resume:
+            # After a failed attempt the next one goes around the resume URL, which may be dead
+            gateway = self.ws.gateway if self.ws._logged_in else DiscordWebSocket.DEFAULT_GATEWAY
             params.update(
                 sequence=self.ws.sequence,
                 session=self.ws.session_id,
                 resume=True,
-                gateway=self.ws.gateway,
+                gateway=gateway,
                 resume_url=self.ws.gateway,
             )
 
@@ -219,8 +221,10 @@ class Shard:
             coro = DiscordWebSocket.from_client(self._client, shard_id=self.id, **params)
             self.ws = await asyncio.wait_for(coro, timeout=60.0)
         except ReconnectWebSocket as e:
+            self.ws._logged_in = False
             retry = self._handle_reconnect(e)
         except self._handled_exceptions as e:
+            self.ws._logged_in = False
             retry = self._handle_disconnect(e)
         except Exception as e:
             self._queue_put(EventItem(EventType.terminate, self, e))
