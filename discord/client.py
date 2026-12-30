@@ -757,7 +757,9 @@ class Client:
                 next_attempt(e.resume)
                 if not logged_in:
                     # Discord is back if it refuses to resume, so this doesn't add to the pauses of an outage
-                    await asyncio.sleep(random.uniform(1.0, 5.0) if refused else backoff.delay())
+                    retry = random.uniform(1.0, 5.0) if refused else backoff.delay()
+                    _log.info('Attempting a reconnect in %.2fs', retry)
+                    await asyncio.sleep(retry)
                 continue
             except (
                 OSError,
@@ -767,9 +769,10 @@ class Client:
                 aiohttp.ClientError,
                 asyncio.TimeoutError,
             ) as exc:
+                # First, because closing waits for Discord and can be cancelled
+                self.dispatch('disconnect')
                 if ws is not None:
                     await ws.close()
-                self.dispatch('disconnect')
                 if self.is_closed():
                     return
                 logged_in = ws is not None and ws._logged_in
@@ -819,16 +822,19 @@ class Client:
             try:
                 await self._connection.close()
             finally:
-                if self.ws is not None and self.ws.open:
-                    await self.ws.close(code=1000)
+                # Each of these can be cancelled, for example when asyncio.run() ends
+                try:
+                    if self.ws is not None and self.ws.open:
+                        await self.ws.close(code=1000)
+                finally:
+                    try:
+                        await self.http.close()
+                    finally:
+                        self._connection.stop()
+                        if self._ready is not MISSING:
+                            self._ready.clear()
 
-                await self.http.close()
-
-                self._connection.stop()
-                if self._ready is not MISSING:
-                    self._ready.clear()
-
-                self.loop = MISSING
+                        self.loop = MISSING
 
         self._closing_task = asyncio.create_task(_close())
         await asyncio.shield(self._closing_task)
