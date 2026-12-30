@@ -736,6 +736,7 @@ class Client:
                 session=self.ws.session_id,
                 resume=resume,
                 gateway=self.ws.gateway if resume else None,
+                resume_url=self.ws.gateway,
             )
 
         while not self.is_closed():
