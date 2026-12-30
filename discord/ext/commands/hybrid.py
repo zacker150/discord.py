@@ -707,6 +707,7 @@ class HybridGroup(Group[CogT, P, T]):
     __commands_is_hybrid__: ClassVar[bool] = True
     _was_added: bool = False
     _new_name_waits: bool = False  # Then app_command still has the old name
+    _new_guild_ids: Any = MISSING  # What app_command gets when the group is added, unless MISSING
 
     def __init__(
         self,
@@ -834,6 +835,7 @@ class HybridGroup(Group[CogT, P, T]):
         updated, fallback = self.app_command, self._fallback_command
         self._new_name_waits = False
         if not updated:
+            self._new_guild_ids = MISSING
             return
 
         children: Dict[str, Union[app_commands.Command[Any, ..., Any], app_commands.Group]] = {}
@@ -864,41 +866,46 @@ class HybridGroup(Group[CogT, P, T]):
             _copy_texts(fallback, old_fallback)
             children[fallback.name] = old_fallback
         if group:
-            # The command tree, the parent and the cog have this group, so keep it. But they know it by its name. A new
-            # one has to wait until the group is added again, like the name by which the text command is invoked.
+            # The command tree, the parent and the cog have this group, so keep it. But they know it by its name and its
+            # guilds. New ones have to wait until the group is added again, like the name of the text command.
             old_name = group.name, group._locale_name
             _copy_texts(updated, group)
             if group.name != old_name[0]:
                 group.name, group._locale_name = old_name
                 self._new_name_waits = True
             if 'guild_ids' in kwargs:
-                group._guild_ids = updated._guild_ids
+                self._new_guild_ids = MISSING if updated._guild_ids == group._guild_ids else updated._guild_ids
             self.app_command = group
         else:
             updated.parent = (isinstance(self.parent, HybridGroup) and self.parent.app_command) or None
-        # In place, since _use_new_name shares it
+        # In place, since _use_new_place shares it
         self.app_command._children.clear()
         self.app_command._children.update(children)
         for child in children.values():
             child.parent = self.app_command
         if not self._was_added:
-            self._use_new_name()
+            self._use_new_place()
 
     def _on_added(self) -> None:
         self._was_added = True
-        self._use_new_name()
+        self._use_new_place()
 
-    def _use_new_name(self) -> None:
+    def _use_new_place(self) -> None:
         old = self.app_command
         # A GroupCog still has the group when the bot gets the text command
-        if not self._new_name_waits or (old.parent and old.parent.get_command(old.name) is old):
+        waits = self._new_name_waits or self._new_guild_ids is not MISSING
+        if not waits or (old.parent and old.parent.get_command(old.name) is old):
             return
         # The tree can still have the old one for some guild, so that has to keep its name
         self.app_command = new = shallow_copy(old)
-        new.name, new._locale_name = self.name, self._locale_name
+        if self._new_name_waits:
+            new.name, new._locale_name = self.name, self._locale_name
+        if self._new_guild_ids is not MISSING:
+            new._guild_ids = self._new_guild_ids
         for child in new._children.values():
             child.parent = new
         self._new_name_waits = False
+        self._new_guild_ids = MISSING
 
     def _update_copy(self, kwargs: Dict[str, Any]) -> Self:
         copy = super()._update_copy(kwargs)

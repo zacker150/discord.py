@@ -656,6 +656,58 @@ def test_new_name_can_be_taken_back_before_the_group_is_added_again():
     assert slash.description == 'changed'
 
 
+@pytest.mark.parametrize('before, after', [(None, [7]), ([7], [8, 9]), ([7, 8], [8, 9])])
+def test_new_guilds_wait_until_the_group_is_added_again(before, after):
+    """The command tree doesn't move the slash group, so the group has to know where it is."""
+    bot = commands.Bot('!', intents=discord.Intents.none(), help_command=None)
+    group = make_hybrid_group()
+    if before:
+        group.update(guild_ids=before)
+    bot.add_command(group)
+
+    def places():
+        return [guild for guild in (None, 7, 8, 9) if slash_paths(bot.tree, guild)]
+
+    assert places() == (before or [None])
+    group.update(guild_ids=after)
+    group.update(description='changed')
+    assert places() == (before or [None])
+    assert all(command.description == 'changed' for command in bot.tree.get_commands(guild=before and discord.Object(before[0])))
+    bot.remove_command('group')
+    assert places() == []
+    bot.add_command(group)
+    assert places() == after
+    group.update(guild_ids=before)
+    group.update(guild_ids=after)  # taken back
+    slash = group.app_command
+    bot.remove_command('group')
+    assert places() == []
+    bot.add_command(group)
+    assert places() == after and group.app_command is slash
+
+
+@pytest.mark.asyncio
+async def test_new_guilds_of_a_group_in_a_cog():
+    class Cog(commands.Cog):
+        @commands.hybrid_group(guild_ids=[7])
+        async def group(self, ctx):
+            ...
+
+        @group.command()
+        async def child(self, ctx):
+            ...
+
+    bot = commands.Bot('!', intents=discord.Intents.none(), help_command=None)
+    cog = Cog()
+    await bot.add_cog(cog)
+    cog.group.update(guild_ids=[8])
+    await bot.remove_cog('Cog')
+    assert not slash_paths(bot.tree, 7)
+    await bot.add_cog(cog)
+    assert not slash_paths(bot.tree, 7) and slash_paths(bot.tree, 8) == {'group child'}
+    assert find_slash_command(bot, 'group child', 8).binding is cog
+
+
 def test_group_that_is_added_again_leaves_the_copies_in_the_tree_alone():
     """remove_command() doesn't remove what copy_global_to() has copied."""
     bot = commands.Bot('!', intents=discord.Intents.none(), help_command=None)

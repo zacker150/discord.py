@@ -269,7 +269,8 @@ Changing commands:
 - |commands| Keep the slash subcommands when a
   :class:`HybridGroup <.ext.commands.HybridGroup>` is updated, and update the slash group
   that is in the command tree. If the group gets a new name, both its text and its slash
-  command keep the old one until the group is removed and added again.
+  command keep the old one until the group is removed and added again. The same goes for
+  the guilds of the slash command if it gets new ``guild_ids``.
 - |commands| Change nothing if :meth:`Command.update <.ext.commands.Command.update>`
   raises an error.
 - |commands| Run the checks of a command in the order of their decorators also in a cog.
