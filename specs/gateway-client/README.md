@@ -8,7 +8,7 @@ described [below](#fixes), TLC finds no error within the limits listed under [Re
 
 So far, the library here has the fixes for `CloseCodeLost`, `BareFallbackUrl`, `HeartbeatReplyQueued`,
 `ThreadOutlivesLoop`, `PrivilegedLeavesOpen`, `CloseCalledTwice`, `OrphanConnection`, `DispatchAfterClose`,
-`CancelledClose`, `CloseWaitsForItself`, `CloseStepRaises` and `NoSocketYet`.
+`CancelledClose`, `CloseWaitsForItself`, `CloseStepRaises`, `NoSocketYet` and `IdentifyAtResumeUrl`.
 
 ## How it works
 

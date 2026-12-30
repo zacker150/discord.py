@@ -25,6 +25,7 @@ from fake_gateway_server import (
     ShardedClient,
     drop,
     ended,
+    invalidate,
     refuse_login,
     settle,
     silent,
@@ -340,6 +341,23 @@ async def test_start_up_ends_if_a_cleanup_raises(gateway):
     await until(ready.done, 'the ready task to end')
     assert not client.is_ready()
     await ended(task, 'start() to return')
+
+
+# IdentifyAtResumeUrl: a new session starts at the resume URL of the old one
+
+
+@pytest.mark.asyncio
+async def test_new_session_starts_at_the_default_gateway(gateway):
+    client = gateway.client()
+    task, first = await gateway.connected(client)
+
+    gateway.plans = [invalidate]
+    await first.send(RECONNECT)
+
+    second, third = await gateway.connection(2, login=True), await gateway.connection(3, login=True)
+    assert (second.path, second.login) == (RESUME_HOST, RESUME)
+    assert (third.path, third.login) == (DEFAULT, IDENTIFY)
+    await closed(client, task)
 
 
 # ThreadOutlivesLoop: the heartbeat thread waits forever for an event loop that is closed
