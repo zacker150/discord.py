@@ -32,15 +32,16 @@ class Gates:
         self.reached = {}
         self.open = {}
         self.fail = set()
+        self.calls = 0
 
     def _event(self, table, name):
         return table.setdefault(name, asyncio.Event())
 
     async def wait(self, name):
-        """Suspend here until the test calls release(name)."""
+        """Suspend here until the test calls release(name). Gives up after 5 seconds, so a broken test ends."""
         self.log.append(name)
         self._event(self.reached, name).set()
-        await self._event(self.open, name).wait()
+        await asyncio.wait_for(self._event(self.open, name).wait(), 5)
 
     async def until(self, name):
         await asyncio.wait_for(self._event(self.reached, name).wait(), 5)
@@ -197,19 +198,26 @@ async def test_CancelUnload(bot, ext, gates):
     assert leftovers(bot, 'lcx_a') == {}
 
 
-@pytest.mark.parametrize('where', ['unload', 'teardown', 'load'])
-async def test_CancelReload(bot, ext, gates, where):
+@pytest.mark.parametrize(
+    'where',
+    [
+        pytest.param('one.load', id='CancelLoad'),
+        pytest.param('one.unload', id='CancelUnload'),
+        pytest.param('teardown', id='control'),
+    ],
+)
+async def test_cancelled_reload(bot, ext, gates, where):
+    """A cancelled reload unloads the extension. In teardown it does so today, elsewhere parts of it stay."""
     gates.hold = set()
     ext('lcx_a.py', TWO_COGS.format(version=1))
     await bot.load_extension('lcx_a')
-    before = leftovers(bot, 'lcx_a')
-    gates.hold = {where}
+    gates.hold = {where.rpartition('.')[2]}
     task = asyncio.create_task(bot.reload_extension('lcx_a'))
-    await gates.until('teardown' if where == 'teardown' else f'one.{where}')
+    await gates.until(where)
     gates.hold = set()
     await cancel(task)
     assert task.cancelled()
-    assert leftovers(bot, 'lcx_a') == before
+    assert leftovers(bot, 'lcx_a') == {}
 
 
 async def test_SwallowedCancel(bot, gates):
@@ -257,6 +265,37 @@ async def test_RollbackImportsNewCode(bot, ext, gates):
     result = await outcome(bot.reload_extension('lcx_p'))
     assert 'lcx_p' in bot.extensions, result
     assert bot.cogs['Core'].version == 1
+
+
+GROUPS = """
+@commands.group()
+async def admin(ctx): pass
+@admin.command()
+async def ban(ctx): pass
+@commands.hybrid_group()
+async def mixed(ctx): pass
+@mixed.command()
+async def sub(ctx): pass
+async def setup(bot):
+    bot.add_command(admin)
+    bot.add_command(mixed)
+"""
+
+
+async def test_GroupEmptied(bot, ext, gates):
+    """The unload empties the groups of the module, and the roll-back adds them again without subcommands."""
+
+    def names():
+        text = [command.qualified_name for command in bot.walk_commands()]
+        return sorted(text), sorted(command.qualified_name for command in bot.tree.walk_commands())
+
+    ext('lcx_a.py', GROUPS)
+    await bot.load_extension('lcx_a')
+    before = names()
+    assert before == (['admin', 'admin ban', 'mixed', 'mixed sub'], ['mixed', 'mixed sub'])
+    ext('lcx_a.py', GROUPS + 'raise RuntimeError\n')
+    assert await outcome(bot.reload_extension('lcx_a')) == 'ExtensionFailed'
+    assert names() == before
 
 
 async def test_FailedLoadKeepsSubmodules(bot, ext, gates):
@@ -547,3 +586,26 @@ async def test_StickyGuild(bot, gates):
     await bot.add_cog(Mixed())
     await bot.remove_cog('Mixed')
     assert leftovers(bot) == {}
+
+
+@pytest.mark.parametrize('method', ['add_cog', 'remove_cog'])
+async def test_GuildArguments(bot, gates, method):
+    """guild and guilds exclude each other. The call raises, but only after it changed something."""
+
+    class Both(commands.Cog):
+        async def bot_check(self, ctx):
+            return True
+
+        @commands.Cog.listener()
+        async def on_x(self): ...
+
+        @app_commands.command()
+        async def slash(self, interaction): ...
+
+    cog = Both()
+    if method == 'remove_cog':
+        await bot.add_cog(cog)
+    before = leftovers(bot)
+    argument = cog if method == 'add_cog' else 'Both'
+    assert await outcome(getattr(bot, method)(argument, guild=GUILD, guilds=[GUILD])) == 'TypeError'
+    assert leftovers(bot) == before

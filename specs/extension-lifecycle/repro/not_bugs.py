@@ -78,3 +78,21 @@ async def test_limit_a_hook_that_raises_cancelled_error_stops_close(bot, gates):
     assert not bot.is_closed()
     await bot.close()
     assert bot.is_closed()
+
+
+async def test_limit_a_loop_of_the_module_can_break_the_roll_back(bot, ext, gates):
+    """teardown cancels the loop, and the old setup starts it before it could end. The new file fails at once."""
+    source = """
+        from discord.ext import tasks
+        @tasks.loop(hours=1)
+        async def ticker(): pass
+        async def setup(bot): ticker.start()
+        async def teardown(bot): ticker.cancel()
+        """
+    ext('lcx_a.py', source)
+    await bot.load_extension('lcx_a')
+    await asyncio.sleep(0)
+    ext('lcx_a.py', 'raise RuntimeError')
+    with pytest.raises(RuntimeError, match='already launched'):
+        await bot.reload_extension('lcx_a')
+    assert not bot.extensions

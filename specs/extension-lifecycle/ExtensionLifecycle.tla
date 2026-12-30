@@ -20,7 +20,12 @@ CONSTANTS
   MaxCancels,  \* how many times Task.cancel() lands, in total
   Fixed,       \* names of the bugs treated as fixed
   Design,      \* with Overlap fixed, an operation on a busy name: "reject" or "wait"
-  Hang         \* a task whose hooks may never return, or 0
+  AfterCancel, \* what a cancelled operation still does, with CancelLoad and CancelUnload fixed:
+               \*   "interrupt": the clean-up. A second cancellation also ends the hooks that are left
+               \*   "finish":    the clean-up. Each cancellation ends one hook
+               \*   "rollback":  like "finish", and a cancelled reload still rolls back
+  Hang,        \* a task whose hooks may never return, or 0
+  HangIn       \* which hooks of it
 
 F(bug) == bug \in Fixed
 None   == <<>>
@@ -37,6 +42,9 @@ Worst(a, b) == IF "cancel" \in {a, b} THEN "cancel" ELSE IF "err" \in {a, b} THE
 OpsOn(e) == {<<"load", e>>, <<"unload", e>>, <<"reload", e>>}
 AllOps   == OpsOn("A") \cup OpsOn("B") \cup OpsOn("N") \cup {<<"close", "-">>}
 OpsOnA   == OpsOn("A") \cup {<<"close", "-">>}
+SetupHooks   == {"setup", "cog_load", "replace"}           \* replace: cog_unload of a cog that is replaced
+CleanUpHooks == {"cog_unload", "teardown", "close_cog"}
+AllHooks     == SetupHooks \cup CleanUpHooks
 
 VARIABLES s, faults, cancels
 vars == <<s, faults, cancels>>
@@ -52,7 +60,9 @@ vars == <<s, faults, cancels>>
 (* History, only read by the properties:                                    *)
 (*   want       what the last successful operation promised per extension   *)
 (*   gone       cogs that close or override=True took away on purpose       *)
-(*   cancelled  tasks that received a cancellation                          *)
+(*   emptied    module objects whose command groups lost their subcommands  *)
+(*   cancelled  how often each task was cancelled. The code reads this too, *)
+(*              as Task.cancelling()                                        *)
 (*   otherCode  a module or a setup used a submodule of another version     *)
 
 Task0(o) == [op |-> o[1], e |-> "-", next |-> o[2], at |-> "start", stage |-> "-", j |-> 0, run |-> None,
@@ -66,7 +76,7 @@ Init ==
                                      THEN << <<CHOOSE e \in loaded : c \in Range(CogsOf(e)), 0, 1>>, c >> ELSE None],
             lis |-> {<<e, 0, 1>> : e \in loaded},
             t |-> [p \in Tasks |-> Task0(ops[p])],
-            want |-> lib, gone |-> {}, cancelled |-> {}, otherCode |-> FALSE, imports |-> 0]
+            want |-> lib, gone |-> {}, emptied |-> {}, cancelled |-> [p \in Tasks |-> 0], otherCode |-> FALSE, imports |-> 0]
   /\ faults = MaxFaults /\ cancels = MaxCancels
 
 Active(S)  == {p \in Tasks : S.t[p].at \notin {"start", "done"}}
@@ -89,7 +99,9 @@ End(S, p, out) ==
 (* ---- _remove_module_references: remove the cogs one by one, then the rest*)
 SweepDone(S, p) ==
   LET e == S.t[p].e
-      T == [S EXCEPT !.lis = {r \in S.lis : ~Under(S, e, r[1])}]
+      libs == {S.t[p].lib} \cup {S.ext[x] : x \in {y \in Exts : Under(S, e, y)}}
+      T == [S EXCEPT !.lis = {r \in S.lis : ~Under(S, e, r[1])},
+                     !.emptied = IF F("GroupEmptied") THEN @ ELSE @ \cup (libs \ {None})]
   IN IF S.t[p].stage = "undo" /\ S.t[p].sweep = "cancel" /\ ~F("CancelLoad")
      THEN LoadEnds(T, p, "cancel")                         \* the finalizers are skipped
      ELSE Await(T, p, "teardown")
@@ -150,7 +162,7 @@ LoadEnds(S, p, out) ==
 (* ---- the except clause of reload_extension                               *)
 RollBack(S, p, out) ==
   LET r == S.t[p] IN
-  IF out = "cancel" /\ ~F("CancelReload") THEN End(S, p, out)
+  IF out = "cancel" /\ AfterCancel # "rollback" THEN End([S EXCEPT !.want[r.e] = None], p, out)
   ELSE SetupStart([S EXCEPT !.t[p].err = out,
                             !.mods[r.e] = IF F("RollbackNewCode") THEN r.old ELSE @,
                             !.sub[r.e] = IF F("RollbackNewCode") THEN r.oldSub ELSE @],
@@ -205,7 +217,7 @@ Calm(T(_))  == Step(T, 0) /\ UNCHANGED cancels
 Raise(T(_)) == Step(T, 1) /\ UNCHANGED cancels
 Cancel(p, T(_)) ==
   /\ cancels > 0 /\ cancels' = cancels - 1
-  /\ Step(LAMBDA S : T([S EXCEPT !.cancelled = @ \cup {p}]), 0)
+  /\ Step(LAMBDA S : T([S EXCEPT !.cancelled[p] = @ + 1]), 0)
 In(p, hook) == s.t[p].at = hook
 
 Start(p) ==
@@ -239,6 +251,10 @@ SweepCancelled(S, p) ==
 CogUnloadCancelled(p) == In(p, "cog_unload") /\ Cancel(p, LAMBDA S : SweepCancelled(S, p))
 TeardownReturns(p)   == In(p, "teardown") /\ Calm(LAMBDA S : TeardownEnds(S, p, "ok"))
 TeardownCancelled(p) == In(p, "teardown") /\ Cancel(p, LAMBDA S : TeardownEnds(S, p, "cancel"))
+Interrupted(p) ==                                          \* cancelled by _CleanUp.run where it waits
+  /\ F("CancelUnload") /\ AfterCancel = "interrupt" /\ s.cancelled[p] > 1
+  /\ \/ In(p, "cog_unload") /\ Calm(LAMBDA S : SweepCancelled(S, p))
+     \/ In(p, "teardown") /\ Calm(LAMBDA S : TeardownEnds(S, p, "cancel"))
 CloseCogReturns(p)   == In(p, "close_cog") /\ Calm(LAMBDA S : CloseNext(S, p))
 CloseCogCancelled(p) == In(p, "close_cog") /\ Cancel(p, LAMBDA S : End(S, p, "cancel"))
 
@@ -246,10 +262,13 @@ Resume(p) ==
   \/ CogLoadReturns(p) \/ CogLoadRaises(p) \/ CogLoadCancelled(p) \/ ReplaceReturns(p) \/ ReplaceCancelled(p)
   \/ SetupReturns(p) \/ SetupRaises(p) \/ SetupCancelled(p) \/ CogUnloadReturns(p) \/ CogUnloadCancelled(p)
   \/ TeardownReturns(p) \/ TeardownCancelled(p) \/ CloseCogReturns(p) \/ CloseCogCancelled(p)
-Next == \E p \in Tasks : Start(p) \/ StopWaiting(p) \/ Resume(p)
-(* A started task runs. Every hook ends, except those of the task Hang.     *)
+Next == \E p \in Tasks : Start(p) \/ StopWaiting(p) \/ Resume(p) \/ Interrupted(p)
+(* A started task runs. Every hook ends, except those in HangIn of the task *)
+(* Hang. Nobody has to cancel anything.                                     *)
+MustEnd(p) == p # Hang \/ s.t[p].at \notin HangIn
 Spec == /\ Init /\ [][Next]_vars
-        /\ \A p \in Tasks : WF_vars(Start(p) \/ StopWaiting(p)) /\ (p # Hang => WF_vars(Resume(p)))
+        /\ \A p \in Tasks : /\ WF_vars(Start(p) \/ StopWaiting(p) \/ Interrupted(p))
+                            /\ WF_vars(MustEnd(p) /\ Resume(p))
 
 -----------------------------------------------------------------------------
 Idle(e) == \A p \in Active(s) : s.t[p].e # e
@@ -264,12 +283,18 @@ AllOrNothing == \A e \in Exts : Idle(e) =>
           /\ \E r \in runs : /\ runs = {r} /\ \A i \in mine : i[1] = r
                              /\ \A c \in Range(CogsOf(e)) : <<r, c>> \in mine \cup s.gone
 (* It is what the last successful operation left. A failed load or reload   *)
-(* changes nothing, unless the old setup fails in the roll-back too.        *)
+(* changes nothing, unless the old setup fails in the roll-back too. A      *)
+(* cancelled reload leaves the extension unloaded.                          *)
 LastSuccessWins == \A e \in Exts : Idle(e) => s.ext[e] = s.want[e]
 (* A module and its setup always use the submodule of their own version.    *)
 OwnCode == ~s.otherCode
+(* The command groups of a loaded extension have their subcommands.         *)
+GroupsIntact == \A e \in Exts : Idle(e) => s.ext[e] \notin s.emptied
 (* A task that was cancelled ends as cancelled.                             *)
-CancelIsRaised == \A p \in s.cancelled : s.t[p].at = "done" => s.t[p].result = "cancel"
+CancelIsRaised == \A p \in Tasks : s.t[p].at = "done" /\ s.cancelled[p] > 0 => s.t[p].result = "cancel"
 (* Nobody waits forever, not even if a hook of another task never returns.  *)
 EveryoneFinishes == \A p \in Tasks \ {Hang} : <>(s.t[p].at = "done")
+(* A cancelled operation ends, no matter which hooks never return.          *)
+CancelEnds       == \A p \in Tasks : (s.cancelled[p] > 0) ~> (s.t[p].at = "done")
+SecondCancelEnds == \A p \in Tasks : (s.cancelled[p] > 1) ~> (s.t[p].at = "done")
 =============================================================================
