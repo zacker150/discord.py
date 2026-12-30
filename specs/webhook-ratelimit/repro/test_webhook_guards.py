@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import gc
 import threading
+import time
 import weakref
 
 import aiohttp
@@ -17,15 +18,18 @@ from test_webhook_ratelimit import (  # noqa: F401
     BODY,
     OK,
     TOKEN,
+    FakeResponse,
     FakeSession,
     FakeSyncSession,
     fake_time,
     fetch,
     in_thread,
+    interrupt_once,
     limited,
     quota,
     resetting_server,
     run,
+    sync_response,
     sync_webhook,
 )
 
@@ -91,6 +95,89 @@ def test_429_with_odd_header_is_retried(monkeypatch, headers):
     main()
     fake_time(monkeypatch)
     assert isinstance(in_thread(sync_webhook(FakeSyncSession(reply, OK)).fetch), discord.SyncWebhook)
+
+
+class Discord:
+    """One request per 0.3 s. Works as an async and as a sync session, and counts the 429s it had to send."""
+
+    def __init__(self):
+        self.reset, self.limited = 0.0, 0
+
+    def reply(self):
+        now = time.monotonic()
+        left = self.reset - now
+        if left > 0:
+            self.limited += 1
+            return limited(left, quota(0, left))
+        self.reset = now + 0.3
+        return 200, quota(0, 0.3), BODY
+
+    def request(self, *args, **kwargs):
+        return FakeResponse(*self.reply())
+
+
+class SyncDiscord(Discord, requests.Session):
+    def __init__(self):
+        requests.Session.__init__(self)
+        Discord.__init__(self)
+
+    def request(self, *args, **kwargs):
+        return sync_response(*self.reply())
+
+
+@pytest.mark.parametrize('threads', [False, True], ids=['one thread', 'a thread per message'])
+def test_one_loop_per_message(threads):
+    """asyncio.run() for each message. The end of a loop must not make the program forget the limit."""
+    session = Discord()
+    for _ in range(4):
+        if threads:
+            assert isinstance(in_thread(lambda: asyncio.run(fetch(session, 6))), dict)
+        else:
+            asyncio.run(fetch(session, 7))
+    assert session.limited == 0
+
+
+def test_one_thread_per_message():
+    session = SyncDiscord()
+    for _ in range(4):
+        assert isinstance(in_thread(sync_webhook(session).fetch), discord.SyncWebhook)
+    assert session.limited == 0
+
+
+@pytest.mark.parametrize('kind', [KeyboardInterrupt, SystemExit])
+def test_interrupt_after_429_is_prompt(monkeypatch, kind):
+    """Ctrl-C, or sys.exit() in a signal handler, during the wait after a 429."""
+    now = fake_time(monkeypatch, interrupt_once(kind))
+    assert isinstance(in_thread(sync_webhook(FakeSyncSession(limited(86400), OK)).fetch), kind)
+    assert now[0] == 100
+
+
+@pytest.mark.parametrize(
+    'body, text',
+    [
+        ('no json', 'no json'),
+        ('', ''),
+        ({'code': 10015, 'message': 'Unknown Webhook'}, 'Unknown Webhook'),
+        ({'code': 0}, ''),
+        (
+            {
+                'code': 50035,
+                'message': 'Invalid Form Body',
+                'errors': {
+                    'content': {'_errors': [{'code': 'A', 'message': 'Too long.'}, {'code': 'B', 'message': 'Bad.'}]},
+                    'embeds': {'0': {'title': {'_errors': [{'code': 'C', 'message': 'Required.'}]}}},
+                },
+            },
+            'Invalid Form Body\nIn content: Too long. Bad.\nIn embeds.0.title: Required.',
+        ),
+    ],
+    ids=['text', 'empty', 'message', 'only a code', 'errors'],
+)
+def test_text_of_normal_errors(body, text):
+    error = discord.HTTPException(FakeResponse(400, {}, ''), body)  # type: ignore
+    code = body.get('code', 0) if isinstance(body, dict) else 0
+    assert (error.text, error.code) == (text, code)
+    assert str(error) == f'400 fake (error code: {code})' + (f': {text}' if text else '')
 
 
 @pytest.mark.parametrize('close', [True, False])
