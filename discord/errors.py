@@ -92,6 +92,12 @@ class GatewayNotFound(DiscordException):
         super().__init__(message)
 
 
+def _join_errors(errors: Any) -> str:
+    if not isinstance(errors, list):
+        return str(errors)
+    return ' '.join(str(x.get('message') or '') if isinstance(x, dict) else str(x) for x in errors)
+
+
 def _flatten_error_dict(d: Dict[str, Any], key: str = '') -> Dict[str, str]:
     items: List[Tuple[str, str]] = []
     for k, v in d.items():
@@ -103,7 +109,7 @@ def _flatten_error_dict(d: Dict[str, Any], key: str = '') -> Dict[str, str]:
             except KeyError:
                 items.extend(_flatten_error_dict(v, new_key).items())
             else:
-                items.append((new_key, ' '.join(x.get('message', '') for x in _errors)))
+                items.append((new_key, _join_errors(_errors)))
         else:
             items.append((new_key, v))
 
@@ -131,22 +137,26 @@ class HTTPException(DiscordException):
     def __init__(self, response: _ResponseType, message: Optional[Union[str, Dict[str, Any]]]):
         self.response: _ResponseType = response
         self.status: int = response.status  # type: ignore # This attribute is filled by the library even if using requests
-        self.code: int
-        self.text: str
-        if isinstance(message, dict):
-            self.code = message.get('code', 0)
-            base = message.get('message', '')
-            errors = message.get('errors')
-            self._errors: Optional[Dict[str, Any]] = errors
-            if errors:
-                errors = _flatten_error_dict(errors)
-                helpful = '\n'.join('In %s: %s' % t for t in errors.items())
-                self.text = base + '\n' + helpful
+        self.code: int = 0
+        self.text: str = ''
+        # The body can be any JSON value, for example if it comes from a proxy
+        try:
+            if isinstance(message, dict):
+                code = message.get('code')
+                if isinstance(code, int):
+                    self.code = code
+                self.text = str(message.get('message') or '')
+                errors = message.get('errors')
+                self._errors: Optional[Dict[str, Any]] = errors if isinstance(errors, dict) else None
+                if self._errors:
+                    helpful = '\n'.join('In %s: %s' % t for t in _flatten_error_dict(self._errors).items())
+                    self.text += '\n' + helpful
+                elif errors:
+                    self.text += '\n' + str(errors)
             else:
-                self.text = base
-        else:
-            self.text = message or ''
-            self.code = 0
+                self.text = str(message or '')
+        except RecursionError:
+            pass  # nested too deeply to show
 
         fmt = '{0.status} {0.reason} (error code: {1})'
         if len(self.text):

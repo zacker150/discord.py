@@ -191,3 +191,12 @@ async def test_five_429s(kind):
         error = await send(kind, api, 'hi')
     assert type(error) is discord.HTTPException and error.status == 429, repr(error)
     assert api.statuses == [429] * 5
+
+
+@both
+@pytest.mark.parametrize('body', [b'true', b'{"message": null}', b'{"errors": ["a"]}'])
+@pytest.mark.asyncio
+async def test_error_with_an_odd_body(kind, body):
+    async with running(api := WebhookAPI(Fault((404, JSON, body)))):
+        error = await send(kind, api, 'hi')
+    assert type(error) is discord.NotFound, repr(error)

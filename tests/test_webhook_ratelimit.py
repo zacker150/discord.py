@@ -26,7 +26,7 @@ import discord
 from discord.webhook import async_ as async_module
 from discord.webhook.async_ import AsyncWebhookAdapter, async_context
 from fakes.clock import FakeClockLoop, ThreadClock, fake_clock, settle
-from fakes.http import Bucket, FakeSession, FakeSyncSession, Fault, Limits, Rest
+from fakes.http import Bucket, FakeResponse, FakeSession, FakeSyncSession, Fault, Limits, Rest
 
 TOKEN = 'a' * 68
 JSON = {'Content-Type': 'application/json'}
@@ -710,3 +710,65 @@ def test_request_from_inside_a_request(new_api, clock):
 def test_error_after_the_last_try(new_api, clock, reply, expected):
     result = in_thread(sync_webhook(new_api(*[reply] * 5), clock).fetch)
     assert type(result) is expected, repr(result)
+
+
+# -- OddErrorBody
+
+
+ODD_BODIES = [
+    '5',
+    'true',
+    '{"message": null}',
+    '{"message": 5}',
+    '{"message": null, "errors": {"a": "b"}}',
+    '{"errors": ["a"]}',
+    '{"errors": 5}',
+    '{"errors": {"a": {"_errors": [{"message": null}]}}}',
+    '{"errors": {"a": {"_errors": ["b", null]}}}',
+    '{"errors": {"a": {"_errors": null}}}',
+]
+
+
+@pytest.mark.parametrize('body', ODD_BODIES)
+@fake_clock
+async def test_odd_error_body(new_api, body):
+    with pytest.raises(discord.NotFound):
+        await fetch(new_api((404, JSON, body)))
+
+
+def test_deeply_nested_error_body():
+    """Deeper than the recursion limit. The JSON parser of new Python versions accepts this."""
+    nested = 1
+    for _ in range(5000):
+        nested = {'a': nested}
+    error = discord.HTTPException(FakeResponse(400, {}, b''), {'message': 'no', 'errors': nested})
+    assert error.text == 'no'
+    assert discord.HTTPException(FakeResponse(400, {}, b''), ['a']).text == "['a']"
+
+
+@pytest.mark.parametrize(
+    'body, text',
+    [
+        ('no json', 'no json'),
+        ('', ''),
+        ({'code': 10015, 'message': 'Unknown Webhook'}, 'Unknown Webhook'),
+        ({'code': 0}, ''),
+        (
+            {
+                'code': 50035,
+                'message': 'Invalid Form Body',
+                'errors': {
+                    'content': {'_errors': [{'code': 'A', 'message': 'Too long.'}, {'code': 'B', 'message': 'Bad.'}]},
+                    'embeds': {'0': {'title': {'_errors': [{'code': 'C', 'message': 'Required.'}]}}},
+                },
+            },
+            'Invalid Form Body\nIn content: Too long. Bad.\nIn embeds.0.title: Required.',
+        ),
+    ],
+    ids=['text', 'empty', 'message', 'only a code', 'errors'],
+)
+def test_text_of_normal_errors(body, text):
+    error = discord.HTTPException(FakeResponse(400, {}, b''), body)
+    code = body.get('code', 0) if isinstance(body, dict) else 0
+    assert (error.text, error.code) == (text, code)
+    assert str(error) == f'400 Bad Request (error code: {code})' + (f': {text}' if text else '')
