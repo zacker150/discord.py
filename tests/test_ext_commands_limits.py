@@ -3802,6 +3802,11 @@ async def test_message_that_waited_is_measured_by_the_time_it_was_sent():
 async def test_simultaneous_uses_share_a_dynamic_cooldown():
     bot = await FakeBot.create()
     ready = asyncio.Event()
+    errors = []
+
+    @bot.tree.error
+    async def on_error(interaction, error):
+        errors.append(type(error))
 
     async def factory(interaction):
         await ready.wait()
@@ -3817,6 +3822,7 @@ async def test_simultaneous_uses_share_a_dynamic_cooldown():
     ready.set()
     await settle()
     assert bot.order == ['work']
+    assert errors == [app_commands.CommandOnCooldown] * 4
 
 
 @pytest.mark.parametrize('slow', ['key', 'factory'])
