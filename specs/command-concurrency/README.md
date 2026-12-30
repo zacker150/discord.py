@@ -148,11 +148,16 @@ Three simpler fixes are wrong:
 `tests/test_ext_commands_end_to_end.py` logs a `Bot` in to a fake Discord on 127.0.0.1. Run them from the root of the
 repository with `python -m pytest tests`.
 
+The tests also cover what the models leave out: nested invocations, `Command.update` with a new limiter, and limiters that
+commands share on purpose.
+
 ### Behavior that differs from `6a4a72e4`
 
 - Waiting commands run in the order they came. A new one does not get a free slot before them.
 - `MaxConcurrency.release` gets the `Context` instead of its message, like `acquire`.
 - `Command.update` does not reset or remove a limiter that is not among its arguments.
+- Cog instances do not share limits and cooldowns. Two bots in one process each have their own. If a cog is removed and a
+  new instance of the same class is added, its cooldowns start from zero.
 
 ### Known limits
 
@@ -161,6 +166,11 @@ repository with `python -m pytest tests`.
 - Code that calls `Command.prepare` directly has to release the slot itself. An override of `Command.invoke` that calls
   `prepare` and then `hooked_wrapped_callback` without a record gets the slot released when the callback ends. If it fails
   between the two, the slot is lost.
+- If a subclass of `MaxConcurrency` or `CooldownMapping` has further constructor arguments with default values, copies get
+  the default values. If its constructor cannot be called like that of the base class, copies share its own mutable
+  attributes. Such a class can override `copy`.
+- `app_commands` groups that are not in a cog share a cooldown between their instances: the decorator does not belong to
+  any cog.
 
 ## Looked like bugs, but aren't
 

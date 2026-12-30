@@ -701,9 +701,9 @@ class Command(_BaseCommand, Generic[CogT, P, T]):
         other.extras = self.extras
         if self.checks != other.checks:
             other.checks = self.checks.copy()
-        if self._buckets.valid and not other._buckets.valid:
+        if self._buckets.valid:
             other._buckets = self._buckets.copy()
-        if self._max_concurrency and self._max_concurrency != other._max_concurrency:
+        if self._max_concurrency is not None:
             other._max_concurrency = self._max_concurrency.copy()
 
         try:

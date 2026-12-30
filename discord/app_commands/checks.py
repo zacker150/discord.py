@@ -380,6 +380,11 @@ def _create_cooldown_decorator(
         key: CooldownFunction[Hashable] = key,
         factory: CooldownFunction[Optional[Cooldown]] = factory,
     ) -> Optional[Cooldown]:
+        cooldowns: Optional[Dict[Any, Any]] = getattr(interaction.command, '_cooldowns', None)
+        if cooldowns is not None:
+            # The command belongs to a cog
+            mapping = cooldowns.setdefault(predicate, {})
+
         current = interaction.created_at.timestamp()
         dead_keys = [k for k, v in mapping.items() if current > v._last + v.per]
         for k in dead_keys:

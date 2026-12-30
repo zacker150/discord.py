@@ -28,6 +28,7 @@ from __future__ import annotations
 from typing import Any, Callable, Deque, Dict, Optional, Union, Generic, TypeVar, TYPE_CHECKING
 from discord.enums import Enum
 from discord.abc import PrivateChannel
+import copy
 import time
 import asyncio
 from collections import deque
@@ -96,9 +97,18 @@ class CooldownMapping(Generic[T_contra]):
         self._cooldown: Optional[Cooldown] = original
         self._type: Callable[[T_contra], Any] = type
 
-    def copy(self) -> CooldownMapping[T_contra]:
-        ret = CooldownMapping(self._cooldown, self._type)
-        ret._cache = self._cache.copy()
+    def _create_copy(self) -> Self:
+        return self.__class__(copy.copy(self._cooldown), self._type)
+
+    def copy(self) -> Self:
+        # The copy keeps the buckets, but shares no Cooldown with the original
+        try:
+            ret = self._create_copy()
+        except Exception:
+            # A subclass whose constructor takes something else
+            ret = copy.copy(self)
+            ret._cooldown = copy.copy(self._cooldown)
+        ret._cache = {k: copy.copy(v) for k, v in self._cache.items()}
         return ret
 
     @property
@@ -159,10 +169,8 @@ class DynamicCooldownMapping(CooldownMapping[T_contra]):
         super().__init__(None, type)
         self._factory: Callable[[T_contra], Optional[Cooldown]] = factory
 
-    def copy(self) -> DynamicCooldownMapping[T_contra]:
-        ret = DynamicCooldownMapping(self._factory, self._type)
-        ret._cache = self._cache.copy()
-        return ret
+    def _create_copy(self) -> Self:
+        return self.__class__(self._factory, self._type)
 
     @property
     def valid(self) -> bool:
@@ -246,7 +254,13 @@ class MaxConcurrency:
             raise TypeError(f"max_concurrency 'per' must be of type BucketType not {type(per)!r}")
 
     def copy(self) -> Self:
-        return self.__class__(self.number, per=self.per, wait=self.wait)
+        try:
+            return self.__class__(self.number, per=self.per, wait=self.wait)
+        except Exception:
+            # A subclass whose constructor takes something else
+            ret = copy.copy(self)
+            ret._mapping = {}
+            return ret
 
     def __repr__(self) -> str:
         return f'<MaxConcurrency per={self.per!r} number={self.number} wait={self.wait}>'
