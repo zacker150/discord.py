@@ -29,11 +29,15 @@ async def test_message():
 
 **Socket safety.** An empty poll cannot tell whether a packet is still travelling. The fake polls with zero timeout before every jump. If a descriptor other than the loop's self-pipe remains registered without ready events, it refuses to jump with `UnsafeJump`. A real server test needs its own real event loop. Wait for a protocol acknowledgement or a recorded receipt for every expected transmission before calling synchronous `skip(seconds)`. The offset lasts for that loop. No generic helper can infer completion from silence, including after `settle()`. Manual skips expire all intervening deadlines at once.
 
-Each loop owns a threading event. The selector opens a self-pipe only when it must block on both a real descriptor and a thread. This avoids creating a local TCP connection for every loop on Windows.
+Each loop owns a threading event. The selector opens a self-pipe only when it must block on both a real descriptor and a thread. This avoids creating a local TCP connection for every loop on Windows. If registration fails, the loop closes both socket ends and can retry.
 
 For a known cross-thread producer, enter `with loop.external():` on the loop thread before starting it and await its signal inside the block. The producer must post using `call_soon_threadsafe`. This explicit promise freezes time. An undeclared future thread cannot be distinguished from a deadlock. A promised producer which never posts can wait forever.
 
-Executor jobs register automatically. While a job runs, an otherwise idle loop waits up to the next deadline in real time and advances by elapsed time. This lets a worker await a coroutine that sleeps. Cancelling its asyncio future leaves the guard in place until the underlying job ends. Combining a worker with a frozen promise or a quiet socket still requires a real wake-up. Manual skips reject nonfinite or negative steps, positive steps lost to rounding, and real-loop offsets that would make the clock resolution ineffective.
+Executor jobs register automatically. While a job runs, an otherwise idle loop waits up to the next deadline in real time and advances by elapsed time. This lets a worker await a coroutine that sleeps. The guard covers both the job and delivery to its asyncio future. Either callback can arrive first, even during registration. Cancelling the wrapper leaves a running job guarded. Once both futures are done, the job no longer blocks `skip()`, even if bookkeeping callbacks are still queued. Combining a worker with a frozen promise or a quiet socket still requires a real wake-up. Manual skips reject nonfinite or negative steps, positive steps lost to rounding, and real-loop offsets that would make the clock resolution ineffective.
+
+When the main coroutine ends, the runner cancels ordinary tasks once, starts closing retained async generators and lets automatic finalizers continue on the same turn. Cleanup can await other tasks, release a peer or create more work. The runner checks for remaining work after each turn. If nothing can wake it, `Hang` names the pending tasks and generators. A task that ignores cancellation and keeps scheduling work can keep the runner active indefinitely.
+
+Generator cleanup failures, including `pytest.fail()`, fail the scenario. If the main coroutine already raised an exception, cancellation or interrupt, that remains the primary failure and the runner chains any shutdown failure to it.
 
 `payloads` supplies `user`, `member`, `role`, `channel`, `thread`, `guild`, `unavailable_guild`, `message`, `voice_state`, `application` and `interaction`. The first argument is an integer or decimal string. For members and voice states it identifies the user. Overrides use wire types. `snowflake(at)` takes Unix seconds or an aware datetime and returns a string. `validate(kind, body)` accepts object names and supported dispatch names case-insensitively, raising ValueError on a violation. Call it again after modifying a payload.
 
@@ -55,12 +59,12 @@ The table groups field-level rules by the check that enforces them. Every field 
 | C6 | An idle closed system with no live finite timer raises Hang. | Test policy for Event loop, Running and stopping the loop | TLC, replay, test |
 | C7 | With eventual absence of other work and weakly fair polling, each live timer fires unless cancelled or closed. | Fixture policy for Coroutines and tasks, Sleeping | TLC, replay |
 | C8 | Unhandled callbacks and task failures fail the scenario, including retained tasks. | Developing with asyncio, Detect never-retrieved exceptions, “Task exception was never retrieved” | TLC, replay, test |
-| C9 | Closing discards pending work. The runner drains cancellation, async generators and the default executor and restores time patches. | Runners, asyncio.run, “finalizing asynchronous generators” | TLC, replay, test |
+| C9 | Model close clears pending work. The runner tests cooperative cancellation, active and retained async-generator cleanup, the default executor, deadlock reporting and patch restoration. | Runners, asyncio.run, “finalizing asynchronous generators” | TLC, replay, test |
 | C10 | Manual advancement rejects negative and nonfinite steps and guards active producers on the fake loop. | Test policy for Event loop, loop.time | test |
 | C11 | Synchronous sleeps add their durations under a lock, unless interrupted. | Test policy for thread-based adapters | test |
-| C12 | Concurrent settle calls drain ready work and due timers. The virtual loop checks until predicates in a copy of the caller's context. | Fixture policy for Event loop, Scheduling callbacks | test |
+| C12 | Concurrent settle calls drain ready work and due timers. Virtual until uses one private context for the first and all later evaluations. | Fixture policy for Event loop, Scheduling callbacks | test |
 | C13 | Finished tasks and their results can be collected during a run. The runner also checks retained direct tasks. | Fixture policy for Developing with asyncio, Detect never-retrieved exceptions | test |
-| C14 | A worker can await a timer. Its producer guard follows the job through cancellation of the wrapper. | Fixture policy for Event loop, Executing code in thread or process pools | test |
+| C14 | A worker can await a timer. Its guard covers wrapper cancellation and result delivery in either callback order and permits a skip once both futures finish. | Fixture policy for Event loop, Executing code in thread or process pools | test |
 | P1 | Wire IDs are unsigned 64-bit decimal strings. | Reference, Snowflakes, “up to 64 bits” | schema, fuzz |
 | P2 | The upper 42 bits count milliseconds from 2015-01-01 UTC. Generated lower bits are zero. | Reference, Snowflakes, “Discord Epoch” | schema, fuzz |
 | P3 | The message send time is in the snowflake millisecond. Dates need a timezone. | Message Structure, “when this message was sent”. Reference, ISO8601 Date/Time. Exact agreement is a fixture invariant. | schema, fuzz |
@@ -74,17 +78,17 @@ The table groups field-level rules by the check that enforces them. Every field 
 | P11 | A thread is an announcement, public or private thread with valid archive duration. | Channel Types and Thread Metadata Structure, “60, 1440, 4320, 10080” | schema, test |
 | P12 | READY guilds start unavailable. GUILD_CREATE has an unavailable variant and GUILD_DELETE permits an absent flag. | Gateway Events, Ready, “start out as unavailable”, Guild Create and Guild Delete. Guild, Example Unavailable Guild | schema, test |
 | P13 | READY uses a two-integer shard pair when present and a partial application with id, flags and flags_new. | Gateway Events, Ready Event Fields, “Contains id, flags, and flags_new” | schema, test |
-| P14 | GUILD_CREATE includes its extra arrays. Embedded voice states omit the guild ID. Separate voice updates use their own tables and the server endpoint can be null. | Gateway Events, Guild Create Extra Fields, “lacks the guild_id key”, Voice State Update and Voice Server Update Event Fields | schema, test |
+| P14 | GUILD_CREATE includes active threads and excludes archived threads. Embedded voice states omit the guild ID. Separate voice updates use their own tables and the server endpoint can be null. | Gateway Events, Guild Create Extra Fields, “All active threads”, Voice State Update and Voice Server Update Event Fields | schema, test |
 | P15 | Member chunks have a zero-based index below the count, at most 1,000 members and at most 32 UTF-8 nonce bytes. | Gateway Events, Request Guild Members and Guild Members Chunk, “up to 1000 members per chunk” | schema, test |
-| P16 | Non-ping interactions carry data and locale. Guilds supply a member, direct messages a user. | Interactions, Interaction Structure, “when invoked in a DM” | schema, test |
-| P17 | Resolved IDs match keys. A member needs a corresponding user and omits user, deaf and mute. Channels need id and type, allow the listed fields, and require metadata for threads. | Interactions, Resolved Data Structure, “corresponding User” and “thread_metadata” | schema, test |
+| P16 | Non-ping interactions carry data and locale. A guild supplies a member with an invoking user. DMs supply the user directly. The context, if supplied, must agree. | Interactions, Interaction Structure and Interaction Context Types, “when invoked in a DM” | schema, test |
+| P17 | Resolved IDs match keys numerically. A member needs a corresponding user and omits user, deaf and mute. Channels need id and type, allow the listed fields, and require metadata for threads. | Interactions, Resolved Data Structure, “corresponding User” and “thread_metadata” | schema, test |
 | P18 | Extra top-level fields require allow_extra. | Undocumented policy for evolving tables | schema, test |
 | P19 | Guild event members include pending. A member attached to MESSAGE_CREATE omits user. | Guild, Guild Member Structure, “pending” and “won't be included” | schema, test |
 | P20 | A standalone emoji needs a name. A deleted reaction emoji may have null name. | Emoji Structure, “only in reaction emoji objects” | schema, test |
 | P21 | Callback response interaction types and resource types use distinct enums. Activity and message resources depend on callback type. | Interactions, Interaction Callback Object and Interaction Callback Resource Object, “Only present if type” | schema, test |
-| P22 | Incoming activities carry up to two button labels. Presence status is online, idle, dnd or offline. Active client platforms omit offline. | Gateway Events, Activity Buttons, “array of strings”, Presence Update and Client Status | schema, test |
+| P22 | Incoming activities carry up to two button labels. Presence status is online, idle, dnd or offline. Offline users have no active platforms. | Gateway Events, Activity Buttons, “array of strings”, Presence Update and Client Status | schema, test |
 | P23 | Mention members are partial. Ephemeral events omit guild and member. Webhook events omit member. Channel type uses the channel enum. | Gateway Events, Message Create Extra Fields, “Missing for ephemeral messages and messages from webhooks” | schema, test |
-| P24 | A received reference has a channel ID. Only types 19, 21 and 23 allow referenced_message, even when null. One snapshot at most, with the documented field subset. | Message Structure note 4, Message Reference Types and Message Snapshot Structure, “author is excluded” | schema, test |
+| P24 | References carry channel IDs. Replies identify the same channel and guild. Thread starters identify a parent message and have no content, embeds or attachments. Only types 19, 21 and 23 allow referenced_message. A forward pairs its source ID with one snapshot of the documented subset. | Message Structure note 4, Message Reference Content Attribution, Message Reference Types and Message Snapshot Structure, “author is excluded” | schema, test |
 | P25 | Select components supply values. Entity selects supply IDs. Command options carry a value or nested options. | Interactions, Message Component Data and Application Command Interaction Data Option, “mutually exclusive”. [Component reference](https://docs.discord.com/developers/components/reference.md#channel-select-interaction-response-structure) | schema, test |
 | P26 | PING omits data and locale. Guild installation owners identify the guild or use zero in a bot DM. Modal metadata refers to a command or component. | Interactions, Interaction Structure and Authorizing Integration Owners. Message, Modal Submit Interaction Metadata | schema, test |
 | P27 | Color matches primary_color. Additional role colors require the enhanced guild feature when the feature list is available. | Permissions, Role Colors Object, “primary_color” | schema, test |
@@ -100,29 +104,59 @@ Asyncio specifies monotonic time, cancellation, thread-safe posting and readines
 
 `Clock.tla` describes one polling decision at a time. A state records time, two live timer bits, the external source, the last observed output and a sticky error bit. The client can schedule either future deadline, cancel even absent handles, post work, supply a readable socket, leave it idle, promise or release an external wake, log an error or close. Cancellation labels record the input even if the handle is absent. Only terminal stuttering follows Close. Poll has mutually exclusive cases. Timers requires the expected delivery and Preserve protects other live handles. Failure checks persistence through intervening actions.
 
+`Contracts` independently specifies the guard and complete postcondition of every action. At each reachable state, `ENABLED` checks both that the input is possible exactly when predicted and that no possible successor differs from the expected state. Updating selected tuple entries with `EXCEPT` preserves the rest, including unrelated timers, sources and errors. This also checks actions whose output equals the current state. Poll consumes ready sources, retains a promise or idle socket, and changes time only on a timer delivery.
+
 Two ordered future instants are the smallest domain that distinguishes first from last and permits cancellation of either while retaining the other. Zero, one or two pending handles and a single source cover every branch of the decision. One pending error suffices to distinguish success from failure. These bounds do not establish a cutoff theorem. Simultaneous arrivals, tied deadlines, races, arbitrary queue lengths, task cancellation internals and floating-point arithmetic are outside the graph. Only Poll has weak fairness. A client that keeps posting work or withholds a promised wake need never reach a timer.
 
-TLC generated 2,159 states including repeated successors, found 280 distinct states, and completed in 2 s. The action-labelled dump contains 2,158 edges over 14 labels, including 274 polls, 274 closes and six terminal self-loops. Counts for negative runs vary with parallel search order.
+TLC generated 2,159 states including repeated successors, found 280 distinct states, and completed in 2 s. The action-labelled dump contains 2,158 edges over 14 labels, including 274 polls, 274 closes and six terminal self-loops. Counts for negative runs vary with parallel search order. An invariant violation at initialization counts as one generated and one distinct state. Times use TLC’s own elapsed time, excluding the scheduling queue.
 
 Replay walks a path from Init to every edge on a single loop per path. Each step compares live handles by identity and multiplicity, their callbacks and arguments, the ready queue and every dequeued handle, socket registration and readiness, time, errors and outputs. A three-poll path delivers both timers and observes Hang. The test uses a real socket pair, posts a thread-safe callback before releasing the promise, and calls finish on Close. It observes a blocking request by calling the event's wait with zero timeout. A separate real thread wakes a blocking loop.
 
-For each tested input sequence the deterministic projection checks the model's predicted effect and rejects extra effects. This does not enumerate every possible Python input or history leading to the same vertex. C4–C5 model one promised or ready source, C8 models a reported error bit, and C9 models terminal clearing. Task lifetimes, cleanup waves, threads, patched clocks and OS socket behavior have separate tests. The replay checks individual C7 transitions. TLC checks liveness.
+For each tested input sequence the deterministic projection checks the model's predicted effect and rejects extra effects. This does not enumerate every possible Python input or history leading to the same vertex. C4–C5 model one promised or ready source, C8 models a reported error bit, and C9 models terminal clearing. Task lifetimes, concurrent cleanup, threads, patched clocks and OS socket behavior have separate tests. The replay checks individual C7 transitions. TLC checks liveness.
 
 | Fault | Counterexample | Generated | Distinct | TLC time |
 |---|---|---:|---:|---:|
-| back | Monotonic | 137 | 66 | 1 s |
-| early | Timers | 168 | 72 | 1 s |
-| Drop | Timers | 154 | 66 | 1 s |
-| LostSecond | Preserve | 1,408 | 258 | 1 s |
-| cancel | Cancellation | 99 | 44 | 1 s |
-| wake | Wake | 188 | 74 | 1 s |
-| hang | Deadlock | 95 | 54 | 1 s |
-| starve | Progress | 2,159 | 280 | 1 s |
-| ignore | Failure | 237 | 108 | 1 s |
-| Forget | Failure | 257 | 103 | 1 s |
-| leak | Cleanup | 259 | 107 | 1 s |
+| AllowLateSecond | Contracts | 1,184 | 210 | 2 s |
+| back | Monotonic | 143 | 71 | 2 s |
+| cancel | Cancellation | 153 | 68 | 2 s |
+| CancelLosesSource | Contracts | 29 | 20 | 2 s |
+| CancelReportsError | Contracts | 1 | 1 | 2 s |
+| CancelWrongTime | Contracts | 1 | 1 | 2 s |
+| DisableFirst | Contracts | 1 | 1 | 2 s |
+| Drop | Timers | 103 | 66 | 2 s |
+| DropArrive | Contracts | 1 | 1 | 2 s |
+| DropReadyOnError | Contracts | 29 | 20 | 2 s |
+| early | Timers | 127 | 66 | 2 s |
+| ExtraTime | Contracts | 1 | 1 | 2 s |
+| FailCleanClose | Contracts | 1 | 1 | 2 s |
+| FakeError | Contracts | 1 | 1 | 1 s |
+| Forget | Failure | 356 | 155 | 2 s |
+| ForgetSecond | Contracts | 2 | 2 | 2 s |
+| GhostFirst | Contracts | 1 | 1 | 2 s |
+| hang | Deadlock | 95 | 54 | 2 s |
+| HideError | Contracts | 1 | 1 | 2 s |
+| ignore | Failure | 237 | 108 | 2 s |
+| InventReady | Contracts | 1 | 1 | 1 s |
+| JumpOnClose | Contracts | 1 | 1 | 2 s |
+| LateTwo | Contracts | 39 | 28 | 2 s |
+| leak | Cleanup | 259 | 107 | 2 s |
+| LieCancel | Contracts | 1 | 1 | 2 s |
+| LoopSoon | Contracts | 29 | 20 | 2 s |
+| LosePromise | Contracts | 41 | 32 | 2 s |
+| LoseSibling | Contracts | 9 | 6 | 2 s |
+| LostSecond | Preserve | 1,408 | 258 | 2 s |
+| MissFirst | Contracts | 1 | 1 | 2 s |
+| MissSecond | Contracts | 1 | 1 | 2 s |
+| NoTerminalStep | Contracts | 5 | 4 | 2 s |
+| OverwritePromise | Contracts | 41 | 32 | 2 s |
+| ReleaseAnywhere | Contracts | 1 | 1 | 2 s |
+| Reopen | Contracts | 5 | 4 | 2 s |
+| starve | Progress | 2,159 | 280 | 2 s |
+| StuckRelease | Contracts | 41 | 32 | 2 s |
+| SwapSource | Contracts | 1 | 1 | 2 s |
+| wake | Wake | 180 | 75 | 2 s |
 
-Each Python mutation runs in a temporary copy against a selected test. All 93 mutants failed a test, with no survivors. The set includes 34 clock and 59 payload faults. The four deterministic Hypothesis properties each run 40 examples in CI and passed 1,000 examples in the long profile.
+Each Python mutation runs in a temporary copy against a selected test. All 55 clock and 87 payload faults failed a test. The four deterministic Hypothesis properties each run 40 examples in CI and passed 1,000 examples in the long profile.
 
 | Property | Oracle |
 |---|---|
@@ -133,11 +167,24 @@ Each Python mutation runs in a temporary copy against a selected test. All 93 mu
 
 ## Windows verification
 
-Two concurrent suites on Python 3.10 and 3.14 ran twelve times each, alternating default and seeded test order. All 24 runs completed with 477 passes, one strict expected failure and no timeouts. Two more suites with verified two-CPU affinity and competing load produced the same results. A separate instrumented core run counted 2,269 closed loops, six socket pairs and no live unclosed loops. The graph used one pair for 2,159 paths. These checks cover test fixtures on Windows. They cannot guarantee that a real socket pair can always be allocated under system-wide port pressure.
+Python 3.14 runs 506 passing tests and one strict expected failure at the repository root. The core suite on Python 3.10 and 3.14 has 75 passes and the same expected failure. Python 3.8 passes 73 tests and skips three requiring discord.py. An instrumented core run counted 2,293 closed loops, ten socket pairs and no live unclosed loops. The graph used one pair for 2,159 paths. These checks cannot guarantee that a real socket pair can always be allocated under system-wide port pressure.
+
+On Python 3.10 and 3.14, 24 shutdown and executor cases each passed 200 repetitions per interpreter under competing CPU load, for 4,800 passes on each version. The test process and a CPU-bound process shared the same two logical CPUs.
 
 ## Caller compatibility
 
-Public builder names and defaults are stable. Validation requires the final wire shape at construction. For example, use `interaction(1, guild_id='9', member=member(2))` for a guild actor. A temporary DM with a nonzero guild installation owner fails validation. Use received button labels, select values, valid channel types, compatible message extras and the partial field sets described above. Supply timezone-aware timestamps. Use a real-loop receipt barrier before manual advancement. An unresolved worker still guards the clock after cancellation of its wrapper. Explicitly observe expected task exceptions.
+Each Windows run used Python 3.14 and a separate archive of the indicated revision with the shared core files from `8ea1deab` overlaid.
+
+| Suite | Revision | Passed | Expected failures | Failed |
+|---|---|---:|---:|---:|
+| Interactions | `18bd83fe` | 46 | 1 | 0 |
+| HTTP | `071b5698` | 43 | 4 | 0 |
+| Voice | `3f7714d5` | 54 | 3 | 0 |
+| Gateway | `182b2e40` | 109 | 5 | 1 |
+
+Gateway's `test_nested_messages` combines a reply and a forward snapshot without a reference. The fixture needs separate messages, each with its own reference. HTTP and interactions also have different versions of `tests/fakes/messages.py`. Running HTTP with the interactions copy fails `test_attachments` and `test_field_limits`.
+
+The shared public builder names, signatures and defaults are stable. Validation requires the final wire shape at construction. For example, use `interaction(1, guild_id='9', member=member(2))` for a guild actor. A temporary DM with a nonzero guild installation owner fails validation. Use received button labels, select values, valid channel types, compatible message extras and the partial field sets described above. Supply timezone-aware timestamps and references that identify the original message for replies, thread starters and forwards. Both message and MESSAGE_CREATE check mention members. Use a real-loop receipt barrier before manual advancement. An unresolved worker still guards the clock after cancellation of its wrapper. Explicitly observe expected task exceptions.
 
 ## Not proven
 
@@ -146,9 +193,12 @@ The field tables are a snapshot. No live Discord account, network endpoint or un
 **Undocumented choices and options**
 
 * Ties follow asyncio. Selector internals, task exception bookkeeping and clock resolution depend on CPython. The real-time oracle checks order only. Plain task construction is observed via scheduling of the first step. Direct eager tasks that never schedule a step are outside that check.
-* The virtual loop checks predicates immediately and after each turn in the caller's copied context. A real loop polls every millisecond. A zero-duration ThreadClock sleep skips the hook. Clock pacing during executor work depends on actual scheduling.
-* Snowflakes accept leading zeros. Numeric seconds use their decimal string representation, truncated to milliseconds. The accepted timestamp form is YYYY-MM-DDTHH:MM:SS with optional decimal fraction and either Z or a signed HH:MM offset. Precision beyond microseconds is truncated. This is a portable fixture grammar for Discord timestamps.
-* Where Discord gives no minimum set of partial fields, both omission and presence are accepted. The field-specific minima in `_PARTIAL` cover reaction emoji IDs and names, resolved channel IDs and types, and the remaining mandatory member fields after documented omissions. Snapshots only allow the listed keys. Other partial messages can include additional fields. The owner of a user installation need not match the actor. The default DM permission bits and owner are examples, overridable by the caller.
+* Virtual `until` checks immediately and after each turn in the same copied context. Predicate writes persist between checks and stay local to that copy. A real loop evaluates in the calling task and polls every millisecond. A zero-duration ThreadClock sleep skips the hook. Clock pacing during executor work depends on actual scheduling.
+* Caller-scheduled `aclose()` tasks are ordinary tasks and must be awaited by the caller if closure must finish before shutdown.
+* Pin sources, consistency between DM channel types and guild references, and agreement between context-command target IDs and message references are unchecked.
+* Snowflakes accept leading zeros and compare by numeric value. Numeric seconds use their decimal spelling and integer arithmetic to truncate to milliseconds independently of the caller's decimal context. The fixture accepts calendar dates in `YYYY-MM-DDTHH:MM:SS` form, an optional decimal fraction, and either `Z` or a signed `HH:MM` offset. Hours are 00–23, minutes and seconds 00–59. Fractional digits beyond microseconds are truncated. Tests cover Python 3.8, 3.10 and 3.14.
+* Where Discord gives no minimum set of partial fields, both omission and presence are accepted. The field-specific minima in `_PARTIAL` cover reaction emoji IDs and names, resolved channel IDs and types, and resolved member roles and join times. The Guild Member table requires `flags` and the Resolved Data omissions do not list it. Discord's [User Command Interaction example](https://docs.discord.com/developers/interactions/application-commands.md#user-commands) omits it. Resolved members accept either form and check the type when present. Full members still require flags.
+* A partial message may omit its reference. Only the listed keys are accepted in a snapshot. A user context command can have no target message. A reference can identify a guild even when the enclosing resource lacks a guild ID. The owner of a user installation need not match the actor. The default DM permission bits and owner are examples, overridable by the caller.
 * `run` starts at zero unless given `start`. By default it temporarily patches time.monotonic, time.perf_counter and time.time process-wide. `patch_time=False` leaves all three real. Use `wall_start` for the Unix epoch offset, `loop.wall_offset` for wall-clock changes, and `patch_datetime=True` with clock patching to replace datetime in discord.utils and discord.ext.tasks. Keep unrelated threaded work outside those patches.
 * No automatic jump is safe for bytes in transit. Choose a real loop with explicit `skip` at a barrier or an in-memory scenario with automatic jumps. A producer outside the loop needs the explicit `external()` promise. No progress guarantee covers infinite ready work, ignored cancellation or an unfulfilled promise.
 * Builder IDs, usernames, locale, example attachment size, permissions, default channel, voice session and UTC dates are fixture choices, overridable by keyword. A timestamp-derived ID has no uniqueness guarantee within a millisecond. The timestamp check is stronger than the field table alone. Objects are JSON dictionaries. Unknown top-level fields are rejected unless `allow_extra=True`. Unknown nested fields are tolerated except for explicit subsets such as snapshots and resolved channels. Extra data must still serialize to JSON. Partial tables check known fields when present. Resource references without a table here check only the object container. Presence users follow the documented ID-only exception. There is no inference of whether a server would choose to include an optional field.
@@ -177,7 +227,7 @@ python graph.py "$SCRATCH/Clock.dot"
 git diff -- clock.graph
 ```
 
-The runner provides TLC, memory scheduling and the `--all` batch option. For other TLC environments the model requires only the standard modules. The base options are `-config Clock.cfg -dump dot,actionlabels Clock.dot Clock.tla`. Each negative configuration replaces the Fault string and selects only the relevant property. The runner and scratch output are external to the repository.
+The runner provides TLC, memory scheduling and the `--all` batch option. For other TLC environments the model requires only the standard modules. The base options are `-config Clock.cfg -dump dot,actionlabels Clock.dot Clock.tla`. Negative configurations either select a Fault value and a property or change one action in scratch and check the independent Contracts invariant. The runner and scratch output are external to the repository.
 
 ## Source snapshots
 
@@ -186,6 +236,7 @@ Retrieved 2026-12-30. Digests cover raw bytes before parsing. The repository sto
 | Page | SHA-256 |
 |---|---|
 | [gateway-events.md](https://docs.discord.com/developers/events/gateway-events.md) | e9a2faeaec7e808751063b707a474c75aee9a1ae3192472f71f3dc7d7628ab3d |
+| [application-commands.md](https://docs.discord.com/developers/interactions/application-commands.md) | 0dd514577c06b4b7eb146aa08ad9b828589b0dc51a737ffe27a197ee4c532d64 |
 | [receiving-and-responding.md](https://docs.discord.com/developers/interactions/receiving-and-responding.md) | 362139cd3c105a37ff5d01b6fc5227f170e7bf39eab1dab315b58b4b86cb1d27 |
 | [reference.md](https://docs.discord.com/developers/reference.md) | b23f32afb8845839d574390451820d5bdf185699fd2262c006ca40bff84e97ac |
 | [application.md](https://docs.discord.com/developers/resources/application.md) | d82459bd061fd3a5c74132144dd516dfa53bf6c695a0414febfc21d5eb5d5ecf |

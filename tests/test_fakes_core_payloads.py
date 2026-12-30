@@ -1,6 +1,7 @@
 """Field-table checks, negative cases, wire round trips and the real Discord client."""
 
 import datetime
+from decimal import Inexact, localcontext
 import json
 import os
 import sys
@@ -40,7 +41,7 @@ def test_all_fields(kind):
                 p.validate(kind, {k: v for k, v in data.items() if k != key})
         changed = dict(data, **{key: None})
         if key == 'referenced_message':
-            changed['type'] = 19
+            changed.update(type=19, message_reference=dict(message_id='2', channel_id='1'))
         if spec.startswith('?'):
             p.validate(kind, changed)
         else:
@@ -121,7 +122,12 @@ def test_enums_and_nested_fields():
         ('interaction', p.interaction, 'context'),
     ]:
         for value in p.SCHEMA['enums'][kind + '.' + key]:
-            make(1, **{key: value})
+            fields = {key: value}
+            if kind == 'message' and value in (12, 18, 19, 21, 46):
+                fields['message_reference'] = dict(message_id='3', channel_id='2' if value == 21 else '1', guild_id='4')
+            if kind == 'interaction' and value == 0:
+                fields['guild_id'] = '9'
+            make(1, **fields)
         with pytest.raises(ValueError):
             make(1, **{key: 99})
     with pytest.raises(ValueError):
@@ -315,11 +321,13 @@ def test_wire_rules():
 
 def test_message_events():
     for t in (19, 21, 23):
-        p.message(1, type=t, referenced_message=None)
+        ref = dict(message_id='3', channel_id='2' if t == 21 else '1', guild_id='9')
+        p.message(1, type=t, message_reference=ref, referenced_message=None)
     p.validate('message', p.message(1, channel_type=0))
     p.message(1, mentions=[dict(p.user(2), member={'nick': 'ok'})])
     p.message(1, flags=64, webhook_id='1')
-    p.message(1, message_snapshots=[dict(message=dict(content='ok'))])
+    forward = dict(type=1, message_id='3', channel_id='2')
+    p.message(1, message_reference=forward, message_snapshots=[dict(message=dict(content='ok'))])
     p.message(1, thread=p.thread(2))
     for bad in (
         dict(channel_type=99),
@@ -329,9 +337,9 @@ def test_message_events():
         dict(guild_id='1', flags=64),
         dict(member={}, flags=64),
         dict(member={}, webhook_id='1'),
-        dict(referenced_message=None),
-        dict(message_snapshots=[dict(message=dict(author=p.user(1)))]),
-        dict(message_snapshots=[dict(message={})] * 2),
+        dict(referenced_message=None, message_reference=dict(message_id='3', channel_id='2')),
+        dict(message_reference=forward, message_snapshots=[dict(message=dict(author=p.user(1)))]),
+        dict(message_reference=forward, message_snapshots=[dict(message={})] * 2),
         dict(message_reference={'message_id': '1'}),
         dict(thread=p.channel(1)),
     ):
@@ -341,6 +349,89 @@ def test_message_events():
         p.validate('thread', p.channel(1))
     with pytest.raises(ValueError):
         p.guild(1, threads=[p.channel(2)])
+
+
+def test_time_grammar():
+    with localcontext() as ctx:
+        ctx.prec = 8
+        assert int(p.snowflake(1700000000.123456)) >> 22 == 279929600123
+        ctx.traps[Inexact] = True
+        assert p.snowflake(1420070400.001) == str(1 << 22)
+    p.member(1, joined_at='2015-01-01T23:59:59.9999999-23:59')
+    for time in ('24:00:00Z', '24:00:00.000+00:00', '23:60:00Z', '23:59:60Z', '00:00:00+24:00'):
+        with pytest.raises(ValueError):
+            p.member(1, joined_at='2015-01-01T' + time)
+
+
+def test_attribution():
+    reply = dict(message_id='3', channel_id='1', guild_id='9')
+    starter = dict(reply, channel_id='2')
+    forward = dict(type=1, channel_id='2', message_id='3')
+    snapshots = [dict(message=dict(type=19, content='copy'))]
+    p.message(1, type=19, guild_id='9', message_reference=reply, referenced_message=p.message(3))
+    p.message(1, type=21, message_reference=starter, referenced_message=p.message(3, channel_id='2'))
+    p.message(1, type=23)  # User command without a target message
+    p.message(1, message_reference=forward, message_snapshots=snapshots)
+    for bad in (
+        dict(type=19),
+        dict(type=19, message_reference=starter),
+        dict(type=19, guild_id='8', message_reference=reply),
+        dict(type=19, message_reference=reply, referenced_message=p.message(4)),
+        dict(type=19, message_reference={'channel_id': '1'}),
+        dict(type=21),
+        dict(type=21, message_reference=reply),
+        dict(type=21, message_reference=starter, content='bad'),
+        dict(type=21, message_reference=starter, embeds=[{}]),
+        dict(type=21, message_reference=dict(channel_id='2', message_id='3')),
+        dict(message_reference=forward),
+        dict(message_reference=dict(type=1, channel_id='2'), message_snapshots=snapshots),
+        dict(message_snapshots=snapshots),
+        dict(message_reference=reply, message_snapshots=snapshots),
+        dict(message_reference=forward, message_snapshots=[dict(message=dict(type=21))]),
+    ):
+        with pytest.raises(ValueError):
+            p.message(1, **bad)
+
+
+def test_incoming_context():
+    for kind in ('message', 'MESSAGE_CREATE'):
+        p.validate(kind, dict(p.message(1), mentions=[dict(p.user(2), member={'nick': 'x'})]))
+        with pytest.raises(ValueError):
+            p.validate(kind, dict(p.message(1), mentions=[dict(p.user(2), member=False)]))
+    without_user = p.member(1, permissions='0')
+    del without_user['user'], without_user['pending']
+    for bad in (dict(guild_id='9', context=1), dict(context=0), dict(guild_id='9', member=without_user)):
+        with pytest.raises(ValueError):
+            p.interaction(1, **bad)
+    partial = dict(roles=[], joined_at='2021-02-12T18:25:07.972000+00:00', permissions='246997699136')
+    p.validate('resolved', dict(users={'1': p.user(1)}, members={'1': partial}))
+    with pytest.raises(ValueError):
+        p.validate('resolved', dict(users={'1': p.user(1)}, members={'1': dict(partial, flags=False)}))
+    offline = dict(user={'id': '1'}, guild_id='1', status='offline', client_status={}, activities=[])
+    p.validate('presence_update', offline)
+    with pytest.raises(ValueError):
+        p.validate('presence_update', dict(offline, client_status={'web': 'online'}))
+    archived = p.thread(2, thread_metadata=dict(p.thread(2)['thread_metadata'], archived=True))
+    with pytest.raises(ValueError):
+        p.guild(1, threads=[archived])
+
+
+def test_nested_wire_types():
+    p.validate('activity', dict(type=0, created_at=0, name='Game', buttons=['Play']))
+    with pytest.raises(ValueError):
+        p.message(1, sticker_items=[dict(id='2', name='a', format_type=999)])
+    with pytest.raises(ValueError):
+        p.validate('VOICE_SERVER_UPDATE', dict(guild_id='1', token='x', endpoint=42))
+    with pytest.raises(ValueError):
+        p.application(1, flags_new='')
+    with pytest.raises(ValueError):
+        p.interaction(1, authorizing_integration_owners={'1': 'bad'})
+    with pytest.raises(ValueError):
+        p.message(1, embeds=[dict(fields=[0])])
+    with pytest.raises(ValueError):
+        p.thread(1, thread_metadata=dict(p.thread(1)['thread_metadata'], auto_archive_duration=2))
+    with pytest.raises(ValueError):
+        p.application(1, integration_types_config={'0': 0})
 
 
 def test_incoming_activity_and_colors():
@@ -406,3 +497,16 @@ def test_interaction_details():
     p.message(1, interaction_metadata=inner)
     with pytest.raises(ValueError):
         p.message(1, interaction_metadata=dict(meta, triggering_interaction_metadata=inner))
+
+
+def test_numeric_ids():
+    p.message(
+        5,
+        type=19,
+        guild_id='9',
+        message_reference=dict(message_id='03', channel_id='01', guild_id='09'),
+        referenced_message=p.message(3),
+    )
+    p.guild(9, roles=[p.role('09')])
+    p.interaction(1, guild_id='09', authorizing_integration_owners={'0': '9'})
+    p.validate('resolved', dict(users={'01': p.user(1)}, members={'001': dict(roles=[], joined_at=None)}))
