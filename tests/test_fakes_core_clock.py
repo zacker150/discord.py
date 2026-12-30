@@ -530,7 +530,7 @@ def test_stalled_finalizer(keep):
         await gen.__anext__()
         return gen if keep else None
 
-    with pytest.raises(Hang, match='cleanup'):
+    with pytest.raises(Hang, match='cleanup.*stream'):
         run(main())
 
 
@@ -636,3 +636,119 @@ def test_real_drain_and_offset():
         assert before + 10 <= now <= time.monotonic() + 10
 
     asyncio.run(main())
+
+
+@pytest.mark.parametrize('keep', [False, True])
+def test_generator_failures(keep):
+    async def stream(label):
+        try:
+            yield
+        finally:
+            await asyncio.sleep(0.01)
+            pytest.fail(label)
+
+    async def main():
+        generators = [stream('first'), stream('second')]
+        for gen in generators:
+            await gen.__anext__()
+        return generators if keep else None
+
+    with pytest.raises(AssertionError) as caught:
+        run(main())
+    assert isinstance(caught.value.__cause__, pytest.fail.Exception)
+    assert sorted(str(error['exception']) for error in caught.value.args[0]) == ['first', 'second']
+
+
+@pytest.mark.parametrize('owner', ['retained', 'idle', 'finite', 'heartbeat'])
+def test_interdependent_cleanup(owner):
+    seen = []
+
+    async def main():
+        released = asyncio.Event()
+
+        async def reader():
+            try:
+                yield
+            finally:
+                await released.wait()
+                seen.append('finished')
+
+        async def writer():
+            try:
+                yield
+            finally:
+                released.set()
+
+        async def background():
+            try:
+                if owner != 'idle':
+                    while owner == 'heartbeat' or len(seen) < 1000:
+                        await asyncio.sleep(20)
+                        seen.append('tick')
+                await asyncio.Event().wait()
+            finally:
+                await asyncio.sleep(0)
+                released.set()
+
+        gen = reader()
+        await gen.__anext__()
+        if owner == 'retained':
+            resource = writer()
+            await resource.__anext__()
+        else:
+            resource = asyncio.create_task(background())
+            await asyncio.sleep(0)
+        del gen
+        return resource
+
+    run(main())
+    assert seen == ['finished']
+
+
+@pytest.mark.parametrize('error', [ValueError, KeyboardInterrupt, asyncio.CancelledError])
+def test_primary_failure(error):
+    async def child():
+        try:
+            await asyncio.Event().wait()
+        finally:
+            raise RuntimeError('cleanup')
+
+    async def main():
+        task = asyncio.create_task(child())
+        await asyncio.sleep(0)
+        assert not task.done()
+        raise error('primary')
+
+    with pytest.raises(error) as caught:
+        run(main())
+    if error is not asyncio.CancelledError:
+        assert caught.value.args == ('primary',)
+    assert isinstance(caught.value.__cause__, AssertionError)
+    assert isinstance(caught.value.__cause__.__cause__, RuntimeError)
+
+
+@fake_clock
+async def test_completed_executor():
+    class Immediate(concurrent.futures.Executor):
+        def submit(self, fn, /, *args, **kwargs):
+            job = concurrent.futures.Future()
+            if fn is pytest.fail:
+                job.cancel()
+            else:
+                try:
+                    job.set_result(fn(*args, **kwargs))
+                except Exception as exc:
+                    job.set_exception(exc)
+            return job
+
+    loop = asyncio.get_running_loop()
+    with Immediate() as pool:
+        assert await loop.run_in_executor(pool, int, '3') == 3
+        skip(1)
+        with pytest.raises(ValueError):
+            await loop.run_in_executor(pool, int, 'bad')
+        skip(1)
+        with pytest.raises(asyncio.CancelledError):
+            await loop.run_in_executor(pool, pytest.fail)
+        skip(1)
+    assert loop.time() == 3
