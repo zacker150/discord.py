@@ -45,7 +45,7 @@ class FakeDiscord:
     async def webhook_request(self, route, session, *, payload=None, multipart=None, params=None, **_):
         if route.path.endswith('/callback'):
             interaction = {'id': '1', 'type': 3}
-            if payload['type'] in (6, 9):  # A deferred edit and a modal have no new message.
+            if payload['type'] in (5, 6, 9):  # A deferred reply or edit and a modal have no new message yet.
                 await self.answer_gate()
                 return {'interaction': interaction}
             target = self.responding_to if payload['type'] == 7 else None
@@ -147,6 +147,7 @@ class FakeDiscord:
                 'synced': self.store._synced_message_views,
                 'modals': self.store._modals,
                 'dynamic': self.store._dynamic_items,
+                'edits': getattr(self.store, '_message_edits', None),  # Only with the patch.
             }.items()
             if value
         }
@@ -166,6 +167,14 @@ async def fake_discord():
 async def settle():
     for _ in range(10):
         await asyncio.sleep(0)
+
+
+async def until(condition):
+    """Waits until something has happened that takes a short time, however slow the PC is."""
+    for _ in range(300):
+        if condition():
+            break
+        await asyncio.sleep(0.01)
 
 
 class Clicks(discord.ui.View):

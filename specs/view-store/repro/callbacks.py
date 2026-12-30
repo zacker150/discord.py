@@ -5,6 +5,7 @@ Run from the repository root: python -m pytest -q specs/view-store/repro/callbac
 
 import asyncio
 import gc
+import json
 import os
 import sys
 import weakref
@@ -13,8 +14,8 @@ import discord
 import pytest
 
 sys.path.insert(0, os.path.dirname(__file__))
-from bugs import Counter, Form, command  # noqa: E402
-from fake import Clicks, fake_discord, settle  # noqa: E402
+from bugs import Counter, Form, command, outside_a_loop  # noqa: E402
+from fake import Clicks, fake_discord, settle, until  # noqa: E402
 
 pytestmark = pytest.mark.asyncio
 
@@ -98,7 +99,7 @@ async def test_a_view_that_acts_on_itself_leaves_nothing_behind(place, act):
         view = Reacts(place, act, timeout=0.05 if place == 'on_timeout' else 60)
         view.message = await d.channel.send(view=view)
         if place == 'on_timeout':
-            await asyncio.sleep(0.15)
+            await until(lambda: view.done)
         else:
             d.click(view.message.id, 'ok')
             await settle()
@@ -108,7 +109,7 @@ async def test_a_view_that_acts_on_itself_leaves_nothing_behind(place, act):
             assert not view.is_finished()
         view.stop()
         assert view.is_finished()
-        assert await view.wait() is (place == 'on_timeout')
+        assert await asyncio.wait_for(view.wait(), 5) is (place == 'on_timeout')
         if act is not send:  # On two messages: see OneMessageRemembered.
             assert d.anything_stored() == {}
 
@@ -127,7 +128,7 @@ async def test_an_overridden_stop_runs_once_and_ends_the_view():
         waiter = asyncio.create_task(view.wait())
         await settle()
         view.stop()
-        assert await waiter is False
+        assert await asyncio.wait_for(waiter, 5) is False
         assert view.stops == 1
         assert d.anything_stored() == {}
 
@@ -141,8 +142,9 @@ async def test_an_ended_view_can_be_collected(end):
         await message.edit(view=Clicks('ok', timeout=None))
         waiter = asyncio.create_task(view.wait())
         await settle()
-        view.stop() if end == 'stop' else await asyncio.sleep(0.15)
-        await waiter
+        if end == 'stop':
+            view.stop()
+        await asyncio.wait_for(waiter, 5)
         gone = weakref.ref(view)
         del view, waiter, message
         await settle()
@@ -150,9 +152,10 @@ async def test_an_ended_view_can_be_collected(end):
         assert gone() is None
 
 
-async def test_an_ended_modal_can_be_collected():
+@pytest.mark.parametrize('made', ['in the loop', 'in a thread'])
+async def test_an_ended_modal_can_be_collected(made):
     async with fake_discord() as d:
-        form = Form()
+        form = Form() if made == 'in the loop' else await outside_a_loop(Form)
         await command(d, 1).response.send_modal(form)
         d.submit('form', user_id=1)
         await settle()
@@ -221,11 +224,158 @@ async def test_removed_dynamic_items_stay_removed():
         assert d.anything_stored() == {}
 
 
-async def test_timeout_zero_on_a_listening_view_ends_it():
+async def test_a_button_that_moved_to_an_ended_view_is_not_run():
     async with fake_discord() as d:
-        view = Clicks('ok', timeout=0.1)
-        await d.channel.send(view=view)
+        first, second = Clicks('ok'), Clicks()
+        message = await d.channel.send(view=first)
+        button = first.buttons['ok']
+        first.remove_item(button)
+        second.add_item(button)
+        second.stop()
+        d.click(message.id, 'ok')
         await settle()
-        view.timeout = 0
-        await asyncio.sleep(0.25)
-        assert view.timed_out
+        assert first.clicks == []
+
+
+@pytest.mark.parametrize('error', [None, 'refused', 'cancelled'])
+async def test_nothing_of_an_edit_stays_behind(error):
+    async with fake_discord() as d:
+        view = Clicks('ok')
+        message = await d.channel.send(view=view)
+        if error == 'refused':
+            d.fail = RuntimeError('refused')
+            with pytest.raises(RuntimeError):
+                await message.edit(view=view)
+        elif error == 'cancelled':
+            d.gate = asyncio.get_running_loop().create_future()
+            task = asyncio.create_task(message.edit(view=view))
+            await settle()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        await message.edit(view=view)
+        payload = d.messages[message.id]
+        payload['components'][0]['components'][0]['disabled'] = True
+        d.message_update(payload)
+        assert view.buttons['ok'].disabled
+        view.stop()
+        assert d.anything_stored() == {}
+
+
+async def test_a_class_can_be_used_again_after_it_was_removed():
+    async with fake_discord() as d:
+        d.client.add_dynamic_items(Counter)
+        d.client.remove_dynamic_items(Counter)
+        view = Clicks('ok', dynamic=[Counter(1)])
+        await d.channel.send(view=view)
+        assert 'dynamic' in d.anything_stored()
+        view.stop()
+        assert d.anything_stored() == {}
+
+
+@pytest.mark.parametrize('drop', [False, True])
+async def test_a_class_leaves_after_edits_of_its_message(drop):
+    async with fake_discord() as d:
+        view = Clicks('ok', dynamic=[Counter(1)])
+        message = await d.channel.send(view=view)
+        await message.edit(view=view)
+        if drop:
+            view.remove_item(view.children[1])
+            await message.edit(view=view)
+            assert 'dynamic' not in d.anything_stored()
+        view.stop()
+        assert d.anything_stored() == {}
+
+
+async def test_the_timeout_does_not_start_before_the_view_is_sent():
+    async with fake_discord():
+        view = Clicks('ok')
+        view.timeout = 0.05
+        await asyncio.sleep(0.2)
+        assert not view.is_finished()
+
+
+async def test_the_library_keeps_a_modal_that_only_a_user_has_open():
+    submitted = []
+
+    class Kept(Form):
+        async def on_submit(self, interaction):
+            submitted.append(interaction.user.id)
+
+    async with fake_discord() as d:
+        await command(d, 1).response.send_modal(Kept())
+        gc.collect()
+        d.submit('form', user_id=1)
+        await settle()
+        assert submitted == [1]
+
+
+async def test_a_modal_made_in_the_loop_ends_for_good():
+    async with fake_discord() as d:
+        form = Form()
+        for _ in range(2):
+            await command(d, 1).response.send_modal(form)
+            d.submit('form', user_id=1)
+            await settle()
+        assert form.submitted_by == [1]
+        assert form.is_finished()
+        with pytest.raises(ValueError):
+            d.client.add_view(form)
+
+
+@pytest.mark.parametrize('made', ['in the loop', 'at import time'])
+async def test_a_modal_added_for_everyone_ends_with_its_first_submission(made):
+    async with fake_discord() as d:
+        form = Form() if made == 'in the loop' else await outside_a_loop(Form)
+        d.client.add_view(form)
+        for user_id in (7, 8):
+            d.submit('form', user_id=user_id)
+            await settle()
+        assert form.submitted_by == [7]
+
+
+def edit_by(route, d, message, **changes):
+    """Edits a message that was sent before, as a handler of a click on it could do."""
+    if route == 'Message.edit':
+        return message.edit(**changes)
+    if route == 'PartialMessage.edit':
+        return d.channel.get_partial_message(message.id).edit(**changes)
+    interaction = d.as_object(d.interaction(3, {'custom_id': 'ok', 'component_type': 2}, message.id))
+    if route == 'response.edit_message':
+        return interaction.response.edit_message(**changes)
+    if route == 'followup.edit_message':
+        return interaction.followup.edit_message(message.id, **changes)
+    interaction.response._response_type = discord.InteractionResponseType.deferred_message_update
+    return interaction.edit_original_response(**changes)
+
+
+ROUTES = ['Message.edit', 'PartialMessage.edit', 'response.edit_message']
+UNGUARDED_ROUTES = ['followup.edit_message', 'edit_original_response']  # See test_UnguardedEdit.
+
+
+@pytest.mark.parametrize('route', ROUTES)
+async def test_an_earlier_update_during_an_edit_is_ignored(route):
+    async with fake_discord() as d:
+        view = Clicks('ok')
+        message = await d.channel.send(view=view)
+        earlier = json.loads(json.dumps(d.messages[message.id]))
+        view.buttons['ok'].label = 'new'
+        d.gate = gate = asyncio.get_running_loop().create_future()
+        edit = asyncio.create_task(edit_by(route, d, message, view=view))
+        await settle()
+        d.message_update(earlier)
+        assert view.buttons['ok'].label == 'new'
+        gate.set_result(None)
+        await edit
+
+
+@pytest.mark.parametrize('route', ROUTES + UNGUARDED_ROUTES)
+async def test_an_edit_without_a_view_keeps_the_view_tracked(route):
+    async with fake_discord() as d:
+        view = Clicks('ok')
+        message = await d.channel.send(view=view)
+        await edit_by(route, d, message, content='text')
+        payload = d.messages[message.id]
+        payload['components'][0]['components'][0]['disabled'] = True
+        d.message_update(payload)
+        assert view.buttons['ok'].disabled
