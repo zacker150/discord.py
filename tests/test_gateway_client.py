@@ -5,6 +5,7 @@ import concurrent.futures
 import threading
 import types
 
+import aiohttp
 import pytest
 import pytest_asyncio
 
@@ -15,6 +16,7 @@ from fake_gateway_server import (
     DEFAULT,
     HEARTBEAT,
     RECONNECT,
+    RESUME,
     RESUME_HOST,
     Client,
     FakeGateway,
@@ -29,6 +31,32 @@ from fake_gateway_server import (
 async def gateway(monkeypatch):
     async with FakeGateway.run(monkeypatch) as gateway:
         yield gateway
+
+
+class HeldClient(Client):
+    """Stays in the hook with this name when it gets there for the first time."""
+
+    def __init__(self, hook, gate, **options):
+        super().__init__(**options)
+        self.hold = hook
+        self.gate = gate
+
+    async def _pause(self, hook):
+        if self.hold == hook:
+            self.hold = None
+            await self.gate()
+
+    async def setup_hook(self):
+        await self._pause('setup_hook')
+
+    async def before_identify_hook(self, shard_id, *, initial=False):
+        await self._pause('before_identify_hook')
+
+
+def held_client(gateway, hook, cls=HeldClient):
+    """A client that is held in a hook, and the gate that holds it."""
+    gate = gateway.gate()
+    return gateway.client(lambda **options: cls(hook, gate, **options)), gate
 
 
 async def closed(client, task):
@@ -82,6 +110,74 @@ async def test_heartbeat_request_is_answered_while_ratelimited(gateway):
     before = connection.heartbeats
     await connection.send(HEARTBEAT)
     await until(lambda: connection.heartbeats > before, 'the heartbeat')
+    await closed(client, task)
+
+
+# OrphanConnection: a connection that the client gave up stays open, and its thread keeps sending heartbeats
+
+
+@pytest.mark.asyncio
+async def test_attempt_that_is_cancelled_is_closed(gateway):
+    client, gate = held_client(gateway, 'before_identify_hook')
+    task = gateway.start(client)
+    await gate.reached()
+    connection = await gateway.connection(1)
+
+    task.cancel()
+    await until(task.done, 'start() to end')
+    assert task.cancelled()
+    await until(lambda: not connection.open, 'the connection to close')
+    await until(lambda: not gateway.threads, 'the heartbeat thread to end')
+
+
+@pytest.mark.asyncio
+async def test_cancelled_attempt_does_not_wait_for_discord(gateway):
+    client, gate = held_client(gateway, 'before_identify_hook')
+    task = gateway.start(client)
+    await gate.reached()
+    connection = await gateway.connection(1)
+    connection.stop_reading()
+
+    task.cancel()
+    await until(task.done, 'start() to end')
+    assert task.cancelled()
+    connection.abort()
+
+
+@pytest.mark.asyncio
+async def test_attempt_is_closed_if_its_hook_closes_the_client(gateway):
+    class Closing(Client):
+        async def before_identify_hook(self, shard_id, *, initial=False):
+            await self.close()
+
+    client = gateway.client(Closing)
+    await ended(gateway.start(client), 'start() to return')
+    assert client.is_closed()
+    await until(lambda: not gateway.threads, 'the heartbeat thread to end')
+
+
+@pytest.mark.parametrize('errno', [32, 10054])
+@pytest.mark.asyncio
+async def test_connection_is_closed_if_a_reply_fails(gateway, monkeypatch, errno):
+    client = gateway.client()
+    task, first = await gateway.connected(client)
+    send = aiohttp.ClientWebSocketResponse.send_str
+    failures = [ConnectionResetError(errno, 'the network is gone')]
+
+    async def fail_once(self, *args, **kwargs):
+        if failures:
+            raise failures.pop()
+        return await send(self, *args, **kwargs)
+
+    monkeypatch.setattr(aiohttp.ClientWebSocketResponse, 'send_str', fail_once)
+    await first.send(HEARTBEAT)
+
+    second = await gateway.connection(2, login=True)
+    await until(lambda: not first.open, 'the first connection to close')
+    await until(lambda: len(gateway.threads) == 1, 'the first heartbeat thread to end')
+    # The connection had worked, so the session goes on at the resume URL. After a reset that happens at once
+    assert (second.path, second.login) == (RESUME_HOST, RESUME)
+    assert gateway.history.count('pause') == (0 if errno == 10054 else 1)
     await closed(client, task)
 
 

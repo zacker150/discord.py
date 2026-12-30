@@ -443,14 +443,22 @@ class DiscordWebSocket:
 
         _log.debug('Created websocket connected to %s', gateway)
 
-        # poll event for OP Hello
-        await ws.poll_event()
+        try:
+            # poll event for OP Hello
+            await ws.poll_event()
 
-        if not resume:
-            await ws.identify()
-            return ws
-
-        await ws.resume()
+            if not resume:
+                await ws.identify()
+            else:
+                await ws.resume()
+        except BaseException:
+            # Say goodbye, but don't wait for the answer: this may be a cancellation
+            closing = asyncio.create_task(ws.close())
+            try:
+                await asyncio.sleep(0)
+            finally:
+                closing.cancel()
+            raise
         return ws
 
     def wait_for(
