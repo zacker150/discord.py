@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import copy
+import datetime
 import gc
 import sys
 import weakref
 from typing import List
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import discord
 from discord import app_commands
@@ -3656,6 +3658,62 @@ async def test_late_old_message_does_not_end_the_cooldown(kind):
     await settle()
     await invoke(bot, kind, 'work', 1, at=61)
     assert accepted == [50]
+
+
+@pytest.mark.parametrize('query', ['is_on_cooldown', 'get_cooldown_retry_after', 'reset_cooldown'])
+@pytest.mark.asyncio
+async def test_asking_for_the_cooldown_does_not_depend_on_the_local_clock(query):
+    bot = await FakeBot.create()
+    accepted = add_limited(bot, 'text')
+    answers = []
+
+    @bot.command()
+    async def ask(ctx):
+        with patch('discord.ext.commands.cooldowns.time.time', return_value=ctx.message.created_at.timestamp() + 2):
+            answers.append(getattr(bot.get_command('work'), query)(ctx))
+
+    await invoke(bot, 'text', 'work', 1, at=NOW)
+    # Resetting the cooldown of user 2 does not reset the one of user 1
+    await invoke(bot, 'text', 'ask', 2 if query == 'reset_cooldown' else 1, at=NOW + 59)
+    await invoke(bot, 'text', 'work', 1, at=NOW + 59)
+    assert accepted == [0]
+    assert answers == [{'is_on_cooldown': True, 'get_cooldown_retry_after': 1.0, 'reset_cooldown': None}[query]]
+
+
+@pytest.mark.parametrize('query', ['is_on_cooldown', 'get_cooldown_retry_after'])
+@pytest.mark.asyncio
+async def test_asking_for_the_cooldown_changes_nothing(query):
+    bot = await FakeBot.create()
+    accepted = add_limited(bot, 'text')
+    work = bot.get_command('work')
+    answers = []
+
+    @bot.command()
+    async def ask(ctx):
+        answers.append(getattr(work, query)(ctx))
+
+    await invoke(bot, 'text', 'ask', 1, at=NOW - 1)
+    assert work._buckets._cache == {}
+    await invoke(bot, 'text', 'work', 1, at=NOW)
+    await invoke(bot, 'text', 'work', 1, at=NOW + 30)
+    await invoke(bot, 'text', 'ask', 1, at=NOW + 61)
+    # A message that was sent earlier and is handled late
+    await invoke(bot, 'text', 'work', 1, at=NOW + 59)
+    assert accepted == [0]
+    assert answers == [0, 0]
+
+
+@pytest.mark.asyncio
+async def test_edited_message_is_measured_by_the_time_of_its_edit():
+    bot = await FakeBot.create()
+    accepted = add_limited(bot, 'text')
+    for sent, edited in ((0, None), (10, 59), (10, 61), (62, 119), (62, 122)):
+        data = message_data('!work', 1, at=NOW + sent)
+        if edited is not None:
+            data['edited_timestamp'] = datetime.datetime.fromtimestamp(NOW + edited, datetime.timezone.utc).isoformat()
+        bot._connection.parse_message_create(data)
+        await settle()
+    assert accepted == [0, 10, 62]
 
 
 @pytest.mark.asyncio

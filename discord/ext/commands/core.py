@@ -1063,10 +1063,13 @@ class Command(_BaseCommand, Generic[CogT, P, T]):
         if hook is not None:
             await hook(ctx)
 
+    def _get_cooldown_time(self, ctx: Context[BotT]) -> float:
+        dt = ctx.message.edited_at or ctx.message.created_at
+        return dt.replace(tzinfo=datetime.timezone.utc).timestamp()
+
     def _prepare_cooldowns(self, ctx: Context[BotT]) -> None:
         if self._buckets.valid:
-            dt = ctx.message.edited_at or ctx.message.created_at
-            current = dt.replace(tzinfo=datetime.timezone.utc).timestamp()
+            current = self._get_cooldown_time(ctx)
             bucket = self._buckets.get_bucket(ctx, current)
             if bucket is not None:
                 retry_after = bucket.update_rate_limit(current)
@@ -1131,11 +1134,10 @@ class Command(_BaseCommand, Generic[CogT, P, T]):
         if not self._buckets.valid:
             return False
 
-        bucket = self._buckets.get_bucket(ctx)
+        current = self._get_cooldown_time(ctx)
+        bucket = self._buckets._look_at_bucket(ctx, current)
         if bucket is None:
             return False
-        dt = ctx.message.edited_at or ctx.message.created_at
-        current = dt.replace(tzinfo=datetime.timezone.utc).timestamp()
         return bucket.get_tokens(current) == 0
 
     def reset_cooldown(self, ctx: Context[BotT], /) -> None:
@@ -1151,7 +1153,7 @@ class Command(_BaseCommand, Generic[CogT, P, T]):
             The invocation context to reset the cooldown under.
         """
         if self._buckets.valid:
-            bucket = self._buckets.get_bucket(ctx)
+            bucket = self._buckets.get_bucket(ctx, self._get_cooldown_time(ctx))
             if bucket is not None:
                 bucket.reset()
 
@@ -1176,11 +1178,10 @@ class Command(_BaseCommand, Generic[CogT, P, T]):
             If this is ``0.0`` then the command isn't on cooldown.
         """
         if self._buckets.valid:
-            bucket = self._buckets.get_bucket(ctx)
+            current = self._get_cooldown_time(ctx)
+            bucket = self._buckets._look_at_bucket(ctx, current)
             if bucket is None:
                 return 0.0
-            dt = ctx.message.edited_at or ctx.message.created_at
-            current = dt.replace(tzinfo=datetime.timezone.utc).timestamp()
             return bucket.get_retry_after(current)
 
         return 0.0
