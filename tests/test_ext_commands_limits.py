@@ -49,6 +49,17 @@ async def end(bot, user):
 text_and_slash = pytest.mark.parametrize('kind', ['text', 'slash'])
 
 
+class OldInvoke(commands.Command):
+    """Overrides invoke in the way the library itself used to do it."""
+
+    async def invoke(self, ctx):
+        await self.prepare(ctx)
+        ctx.invoked_subcommand = None
+        ctx.subcommand_passed = None
+        injected = hooked_wrapped_callback(self, ctx, self.callback)
+        await injected(*ctx.args, **ctx.kwargs)
+
+
 # max_concurrency
 
 
@@ -121,12 +132,13 @@ async def test_failed_invocation_does_not_free_a_slot(kind, reason):
     assert slots(work) == {}
 
 
+@pytest.mark.parametrize('cls', [commands.Command, OldInvoke])
 @pytest.mark.parametrize('wait', [False, True])
 @pytest.mark.asyncio
-async def test_slot_is_given_back_after_the_top_role_changed(wait):
+async def test_slot_is_given_back_after_the_top_role_changed(wait, cls):
     bot = await FakeBot.create({1: [LOW_ROLE], 2: [LOW_ROLE], 3: [HIGH_ROLE], 4: [HIGH_ROLE]})
 
-    @bot.command()
+    @bot.command(cls=cls)
     @commands.max_concurrency(1, BucketType.role, wait=wait)
     async def work(ctx):
         await bot.body(ctx)
@@ -273,12 +285,13 @@ async def test_hooks_and_callbacks_may_invoke_other_commands():
 
 
 @pytest.mark.parametrize('same_context', [False, True])
+@text_and_slash
 @pytest.mark.asyncio
-async def test_failed_prepare_inside_prepare_keeps_the_outer_slot(same_context):
+async def test_failed_prepare_inside_prepare_keeps_the_outer_slot(kind, same_context):
     bot = await FakeBot.create()
     dry_run = False
 
-    @bot.command()
+    @bot.hybrid_command()
     @commands.max_concurrency(2)
     async def work(ctx):
         await bot.body(ctx)
@@ -289,14 +302,14 @@ async def test_failed_prepare_inside_prepare_keeps_the_outer_slot(same_context):
         if dry_run:
             raise commands.CommandError
         if ctx.author.id == 1:
-            other = ctx if same_context else await bot.get_context(ctx.message)
+            other = ctx if same_context else await bot.get_context(ctx.interaction or ctx.message)
             dry_run = True
             with pytest.raises(commands.CommandError):
                 await work.prepare(other)
             dry_run = False
 
     for user in (1, 2, 3):
-        await invoke(bot, 'text', 'work', user)
+        await invoke(bot, kind, 'work', user)
     assert bot.running == {1, 2}
     assert bot.error_types == [commands.MaxConcurrencyReached]
     for user in (1, 2):
@@ -306,18 +319,10 @@ async def test_failed_prepare_inside_prepare_keeps_the_outer_slot(same_context):
 
 @pytest.mark.asyncio
 async def test_invoke_override_that_does_not_know_about_invocations():
-    class Old(commands.Command):
-        async def invoke(self, ctx):
-            await self.prepare(ctx)
-            ctx.invoked_subcommand = None
-            ctx.subcommand_passed = None
-            injected = hooked_wrapped_callback(self, ctx, self.callback)
-            await injected(*ctx.args, **ctx.kwargs)
+    bot = await FakeBot.create()
 
-    bot = await FakeBot.create({1: [LOW_ROLE], 2: [LOW_ROLE], 3: [LOW_ROLE]})
-
-    @bot.command(cls=Old)
-    @commands.max_concurrency(1, BucketType.role)
+    @bot.command(cls=OldInvoke)
+    @commands.max_concurrency(1)
     async def work(ctx):
         await bot.body(ctx)
 
@@ -325,7 +330,6 @@ async def test_invoke_override_that_does_not_know_about_invocations():
         await invoke(bot, 'text', 'work', user)
     assert bot.running == {1}
     assert bot.error_types == [commands.MaxConcurrencyReached]
-    bot.change_roles(1, [LOW_ROLE, HIGH_ROLE])
     await end(bot, 1)
     assert slots(work) == {}
     await invoke(bot, 'text', 'work', 3)

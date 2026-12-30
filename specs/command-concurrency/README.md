@@ -12,9 +12,8 @@ They are separate because they share no state. The cooldown code only runs while
 The first model has that failure.
 
 TLC, the model checker, tries every order in which the steps can happen and checks the properties below in every state.
-`Fixed` in a config is the set of bugs that are treated as fixed. With all of them, a model describes the library as it is
-now. With `Fixed = {}` it describes the library at commit `6a4a72e4`, which had them all. "As written" in the models and in
-config names means that commit.
+`Fixed` in a config is the set of bugs that are treated as fixed. With `Fixed = {}` a model describes the library at commit
+`6a4a72e4`, which has them all. "As written" in the models and in config names means that commit.
 `Wrong` is a set of mistakes in a fix. Two configs use it to show that the properties notice them.
 
 ## What is modeled
@@ -67,8 +66,7 @@ close together. That is not counted as a bug.
 
 ## Bugs
 
-Commit `6a4a72e4` had these bugs. They are fixed now. Places and line numbers are those of that commit.
-`tests/test_ext_commands_limits.py` has a test for each one, which fails without its fix.
+Commit `6a4a72e4` has these bugs. Places and line numbers are those of that commit.
 
 | Name | What happens | Where (in `discord/`) | Trigger | Property | Config |
 | --- | --- | --- | --- | --- | --- |
@@ -99,6 +97,8 @@ Nothing says so, and the history points the other way.
 - The docs call `BucketType.default` "global", but do not say what happens with several bots. No test covered it.
 
 ### Fixes
+
+This is what each name in `Fixed` stands for.
 
 - `DeletedWhileWoken`: keep the entry while anybody is inside `_Semaphore.acquire`, woken waiters included. The
   `WaiterStarves` fix does this as well, so it is enough to do that one.
@@ -142,16 +142,25 @@ Three simpler fixes are wrong:
 - `mapping.setdefault` after the factory. It can keep an entry that expired while the factory was awaited. `mutations.py`
   shows it.
 
-## Behavior that differs from before the fixes
+## The library with the fixes
 
+`tests/test_ext_commands_limits.py` tests each fix with a real `Bot` and fake events.
+`tests/test_ext_commands_end_to_end.py` logs a `Bot` in to a fake Discord on 127.0.0.1. Run them from the root of the
+repository with `python -m pytest tests`.
+
+The tests also cover what the models leave out: nested invocations, `Command.update` with a new limiter, and limiters that
+commands share on purpose.
+
+### Behavior that differs from `6a4a72e4`
+
+- Waiting commands run in the order they came. A new one does not get a free slot before them.
+- `MaxConcurrency.release` gets the `Context` instead of its message, like `acquire`.
+- `Command.update` does not reset or remove a limiter that is not among its arguments.
 - Cog instances do not share limits and cooldowns. Two bots in one process each have their own. If a cog is removed and a
   new instance of the same class is added, its cooldowns start from zero.
-- Waiting commands run in the order they came. A new one does not get a free slot before them.
 - A message sent exactly at the end of a cooldown is accepted, once per `rate`.
-- `Command.update` does not reset or remove a limiter that is not among its arguments.
-- `MaxConcurrency.release` gets the `Context` instead of its message, like `acquire`.
 
-## Known limits
+### Known limits
 
 - A subclass of `MaxConcurrency` whose `acquire` fails after `super().acquire()` succeeded has to release that slot
   itself. The library cannot know that there is one.
@@ -165,9 +174,6 @@ Three simpler fixes are wrong:
   any cog.
 
 ## Looked like bugs, but aren't
-
-`tests/test_ext_commands_limits.py` has tests for the first three. It also tests other things that a fix can break: nested
-invocations, overrides of `prepare`, `invoke` and `MaxConcurrency`, cooldowns shared on purpose, and removed cogs.
 
 - **Cancelling a woken waiter** does not lose the wake-up. The `except` block in `_Semaphore.acquire` wakes the next one.
 - **Text and slash use of a hybrid command** in a cog, also in groups, share one limit. The copies are linked correctly.
@@ -237,13 +243,6 @@ python run_all.py "java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC"      # al
 python mutations.py "java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC"    # can the properties fail?
 ```
 
-The tests of the library, from the root of the repository:
-
-```
-python -m pytest tests/test_ext_commands_limits.py          # one or more tests for each bug, with a real Bot and fake events
-python -m pytest tests/test_ext_commands_end_to_end.py      # a Bot that is logged in to a fake Discord on 127.0.0.1
-```
-
 ### Is the model empty or too small?
 
 - `-coverage 1` shows that every action is taken, in both models, except two. `Update` does nothing once
@@ -272,20 +271,20 @@ python -m pytest tests/test_ext_commands_end_to_end.py      # a Bot that is logg
 - Everything runs on one event loop thread. An action is the code between two awaits that really suspend.
   `MaxConcurrency.release` is a coroutine, but never suspends.
 - The model allows any number of steps between waking a waiter and running it. In asyncio it is at most about one loop
-  iteration. So the model has more orders than reality. That is why each bug also has a test with the real library.
+  iteration. So the model has more orders than reality. That is why each bug was also reproduced with the real library.
 - Discord's clock never goes back.
 
 ## Left out
 
 - `after_invoke` hooks and error handlers do nothing in the model except take time.
 - Nested invocations as invocations of their own. The model has one per task, and `NestedInvoke` is only what a nested one
-  can do to the outer one. `tests/test_ext_commands_limits.py` has real ones, also of the same command.
+  can do to the outer one.
 - Cooldown keys that change: each use computes its key once, so nothing has to match later.
 - A local clock that is behind. The cleanup then only keeps buckets longer.
-- One limiter object or decorator object that the user gives to several commands. They share it on purpose, which
-  the tests check. For the models, they are one command.
-- `Command.update` with a new limiter while the command runs. A test checks it. For a moment, holders of the
-  old and the new limiter run together.
+- One limiter object or decorator object that the user gives to several commands. They share it on purpose. For
+  the models, they are one command.
+- `Command.update` with a new limiter while the command runs. For a moment, holders of the old and the new limiter run
+  together.
 - Rounding. With a `per` that a float cannot hold exactly, such as 0.1, a window can end a fraction of a microsecond early
   or late.
 - A callback that invokes its own command with `Command.invoke` while it holds the slot. With `wait=True` and `number=1`
