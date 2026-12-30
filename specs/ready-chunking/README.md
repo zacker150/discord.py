@@ -136,6 +136,7 @@ The first two use the real client, state, `DiscordWebSocket` and send limit. Onl
 
 - With shards, `on_ready` comes even if a shard's ready task failed.
 - A guild that arrives while others load their members is announced at once, so possibly before `on_ready`.
+- `chunk()` raises the error of a failed send for every caller, not only the first. The others used to wait forever.
 
 ## Looked like bugs, but aren't
 

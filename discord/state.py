@@ -130,6 +130,7 @@ class ChunkRequest:
         self.buffer: List[Member] = []
         self.waiters: List[asyncio.Future[List[Member]]] = []
         self.ended: bool = False
+        self.sending: Optional[asyncio.Task[None]] = None  # Only used by chunk_guild
 
     def add_members(self, members: List[Member]) -> None:
         self.buffer.extend(members)
@@ -163,8 +164,16 @@ class ChunkRequest:
 
     def done(self) -> None:
         self.ended = True
+        if self.sending is not None:
+            self.sending.cancel()
         for future in self.waiters:
             self._resolve(future)
+
+    def fail(self, error: Exception) -> None:
+        self.sending = None
+        for future in self.waiters:
+            if not future.done():
+                future.set_exception(error)
 
 
 _log = logging.getLogger(__name__)
@@ -341,6 +350,17 @@ class ConnectionState(Generic[ClientT]):
 
         for key in removed:
             del self._chunk_requests[key]
+
+    def _send_chunk_request(self, request: ChunkRequest) -> None:
+        # The send belongs to the request and not to one of its callers, who may be cancelled.
+        async def send() -> None:
+            try:
+                await self.chunker(request.guild_id, nonce=request.nonce)
+            except Exception as exc:
+                request.fail(exc)
+                self._chunk_requests.pop(request.guild_id, None)
+
+        request.sending = asyncio.create_task(send())
 
     def call_handlers(self, key: str, *args: Any, **kwargs: Any) -> None:
         try:
@@ -1281,15 +1301,19 @@ class ConnectionState(Generic[ClientT]):
     ) -> Union[List[Member], asyncio.Future[List[Member]]]:
         cache = cache or self.member_cache_flags.joined
         request = self._chunk_requests.get(guild.id)
+        starts = request is None
         if request is None:
-            self._chunk_requests[guild.id] = request = ChunkRequest(
-                guild.id, guild.shard_id, self.loop, self._get_guild, cache=cache
-            )
-            await self.chunker(guild.id, nonce=request.nonce)
+            request = ChunkRequest(guild.id, guild.shard_id, self.loop, self._get_guild, cache=cache)
+            self._chunk_requests[guild.id] = request
+            self._send_chunk_request(request)
 
         if wait:
             return await request.wait()
-        return request.get_future()
+        future = request.get_future()
+        if starts and request.sending is not None:
+            # The ready task goes no faster than the rate limit of the gateway allows
+            await asyncio.wait([request.sending, future], return_when=asyncio.FIRST_COMPLETED)
+        return future
 
     def _chunk_timeout(self, guild: Guild) -> float:
         return max(5.0, (guild.member_count or 0) / 10000)
