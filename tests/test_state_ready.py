@@ -188,7 +188,7 @@ async def test_joined_guild_is_left_while_it_loads():
         await settle()
         await w.guild_gone(7)
         await asyncio.sleep(60)
-        assert w.count('guild_join', 7) == 0
+        assert w.count('guild_join', 7) == 0 and w.state._joined_guilds == set()
 
 
 @either_client
@@ -227,20 +227,68 @@ async def test_guild_event_is_from_the_new_session():
         assert w.count('guild_available', 1) == 0
 
 
+@pytest.mark.parametrize(('when', 'members'), [('start-up', 1), ('start-up', BIG), ('later', BIG)])
 @either_client
 @scenario
-async def test_guild_event_has_the_cached_guild(shards):
-    """The bot joins a guild right before a second READY, which lists it. The old Guild object isn't used any more."""
+async def test_new_session_before_the_join_is_announced(shards, when, members):
+    """READY lists the guild. The bot still joined it, and the event has the Guild object of the new session."""
     async with World(shards=shards) as w:
-        await w.ready()
+        joined = []
+
+        async def on_guild_join(guild):
+            joined.append(guild)
+
+        w.client.on_guild_join = on_guild_join
+        await (w.ready() if when == 'start-up' else w.log_in())
         await settle()
-        await w.guild_create(7, members=1, available=False)
+        await w.guild_create(7, members=members, available=False)
         await w.ready(7)
-        await settle()
-        assert w.count('guild_join', 7) == 0
+        await asyncio.sleep(1)
+        assert joined == []
         await w.guild_create(7, members=1)
         await asyncio.sleep(10)
-        assert w.count('guild_available', 7) == 1 and w.count('guild_join', 7) == 0
+        assert len(joined) == 1 and joined[0] is w.client.get_guild(7)
+        assert w.count('guild_available', 7) == 0
+        await w.guild_down(7)
+        await w.guild_create(7, members=1)
+        assert w.count('guild_join', 7) == 1 and w.count('guild_available', 7) == 1
+
+
+@either_client
+@scenario
+async def test_new_session_forgets_queued_guilds(shards):
+    """The members of a guild that is queued as a second READY comes aren't requested before it's available again."""
+    async with World(shards=shards) as w:
+        await w.ready(1)
+        await settle()
+        await w.guild_create(1, members=BIG)
+        await w.ready(1)
+        await asyncio.sleep(1)
+        assert w.requests() == []
+        await w.guild_create(1, members=BIG)
+        await settle()
+        assert len(w.requests()) == 1
+
+
+@scenario
+async def test_joined_guild_goes_down_while_it_loads():
+    async with World() as w:
+        await w.log_in()
+        await w.guild_create(7, members=BIG, available=False)
+        await settle()
+        await w.guild_down(7)
+        await asyncio.sleep(60)
+        assert w.count('guild_join', 7) == 1 and w.count('guild_available', 7) == 0
+
+
+@scenario
+async def test_clear_forgets_a_join_that_was_not_announced():
+    async with World() as w:
+        await w.log_in()
+        await w.guild_create(7, members=BIG, available=False)
+        await w.reopen()
+        await w.log_in(7)
+        assert w.count('guild_join', 7) == 0 and w.count('guild_available', 7) == 1
 
 
 @scenario
