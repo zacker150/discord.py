@@ -360,6 +360,65 @@ async def test_reopened_client_works(shards):
         assert w.client.is_ready() and w.count('ready') == 1 and w.count('guild_available', 1) == 1
 
 
+@pytest.mark.parametrize('event', ['ready', 'guild_available', 'guild_join', 'guild_remove', 'connect'])
+@pytest.mark.parametrize('action', ['chunk', 'query', 'close', 'leave'])
+def test_handlers_that_call_the_library(event, action):
+    """The client becomes ready or closes, and every call ends."""
+
+    async def main():
+        async with World() as w:
+            calls = []
+
+            async def act(guild):
+                if action == 'close':
+                    await w.client.close()
+                elif action == 'leave':
+                    if w.client.get_guild(guild.id):
+                        await w.guild_gone(guild.id)
+                elif action == 'chunk':
+                    await guild.chunk()
+                else:
+                    try:
+                        await guild.query_members('a')
+                    except asyncio.TimeoutError:
+                        pass
+
+            async def handler(*args):
+                calls.append(asyncio.current_task())
+                await act(args[0] if args else w.client.get_guild(1))
+
+            setattr(w.client, f'on_{event}', handler)
+
+            async def discord():
+                answered = 0
+                while True:
+                    await asyncio.sleep(0.5)
+                    for request in w.requests()[answered:]:
+                        answered += 1
+                        await w.answer(request)
+
+            answers = asyncio.create_task(discord())
+            await w.ready(1, 2)
+            await settle()
+            await w.guild_create(1, members=BIG)
+            if not w.client.is_closed():
+                await w.guild_create(7, members=BIG, available=False)
+            await asyncio.sleep(4)
+            if not w.client.is_closed():
+                await w.guild_create(2, members=BIG)
+                await w.guild_create(8, members=BIG, available=False)
+                await w.guild_gone(1)
+            await asyncio.sleep(60)
+            answers.cancel()
+            assert calls and all(task.done() and task.exception() is None for task in calls)
+            assert w.client.is_closed() == (action == 'close')
+            assert w.client.is_ready() != w.client.is_closed()
+            assert w.state._chunk_requests == {}
+
+    # A handler can't be started once close() has removed the client's loop
+    assert [message for message in run(main()) if 'create_task' not in message] == []
+
+
 @scenario
 async def test_three_readies_in_a_row():
     """The second ready task is cancelled as well, although the first one ends after it was created."""

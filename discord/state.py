@@ -675,6 +675,8 @@ class ConnectionState(Generic[ClientT]):
         except asyncio.TimeoutError:
             _log.warning('Timed out waiting for chunks with query %r and limit %d for guild_id %d', query, limit, guild_id)
             raise
+        finally:
+            self._chunk_requests.pop(request.nonce, None)
 
     async def _delay_ready(self) -> None:
         try:
