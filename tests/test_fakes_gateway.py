@@ -186,7 +186,7 @@ def test_buckets():
 
 def test_guild_changes():
     t = 0
-    gw = Gateway(lambda: t, [p.guild(1), p.guild(1 << 22, unavailable=True)], max_concurrency=2)
+    gw = Gateway(lambda: t, [p.guild(1), p.unavailable_guild(1 << 22)], max_concurrency=2)
     a = login(gw, intents=1, shard=[0, 2])
     b = login(gw, intents=1, shard=[1, 2])
     assert [m['t'] for m in a.out] == [None, 'READY', 'GUILD_CREATE']
@@ -214,7 +214,9 @@ def test_intents():
     gw.dispatch('MESSAGE_CREATE', p.message(1, content='dm'))
     gw.dispatch('GUILD_MEMBER_UPDATE', dict(user=p.user(2), guild_id='1'))
     assert len(c.out) == 2
-    gw.dispatch('GUILD_MEMBER_UPDATE', dict(user=p.user(1), guild_id='1'))
+    gw.dispatch(
+        'GUILD_MEMBER_UPDATE', dict(user=p.user(1), guild_id='1', avatar=None, banner=None, roles=[], joined_at=None)
+    )
     assert c.out[-1]['t'] == 'GUILD_MEMBER_UPDATE'
     msg = p.message(
         2,
@@ -343,3 +345,52 @@ def test_wire_size():
     c.receive(raw + ' ')
     assert c.out[-1] == 4002
     gw.check('decode')
+
+
+def test_protocol_errors():
+    gw = Gateway(lambda: 0)
+    assert send(gw.connect(), 99, {}) == 4001
+    assert send(gw.connect(), 3, {}) == 4003
+    c = login(gw)
+    assert send(c, 2, {}) == 4005
+    assert resume(gw, seq=2).out[-1] == 4007
+    assert resume(gw).out[-1]['d'] is False
+    gw.check('opcode', 'unauthenticated', 'duplicate login', 'resume sequence')
+
+
+def test_replay():
+    gw = Gateway(lambda: 0)
+    c = login(gw)
+    c.signal(7)
+    assert c.out[-1] == dict(op=7, d=None, t=None, s=None)
+    c.signal(9, True)
+    assert c.out[-1] == dict(op=9, d=True, t=None, s=None)
+    c.close()
+    for i in range(2, 6):
+        gw.dispatch('USER_UPDATE', p.user(i))
+    r = resume(gw, seq=2)
+    assert [e['s'] for e in r.out[1:]] == [3, 4, 5, 6]
+    assert [e['d']['id'] for e in r.out[1:-1]] == ['3', '4', '5']
+    assert r.out[-1]['t'] == 'RESUMED'
+    r.signal(9, False)
+    r.close()
+    assert resume(gw).out[-1] == dict(op=9, d=False, t=None, s=None)
+    gw.check()
+
+
+def test_schema():
+    gw = Gateway(lambda: 0)
+    login(gw)
+    with pytest.raises(ValueError, match='username'):
+        gw.dispatch('USER_UPDATE', dict(id='1', username=None, avatar=None, global_name=None, discriminator='0'))
+    with pytest.raises(ValueError, match='required'):
+        gw.dispatch('USER_UPDATE', {})
+
+
+def test_thread_intent():
+    gw = Gateway(lambda: 0)
+    c = login(gw, intents=1)
+    for uid in ('2', '1'):
+        gw.dispatch('THREAD_MEMBERS_UPDATE', dict(id='4', guild_id='1', member_count=1, removed_member_ids=[uid]))
+    assert len(c.out) == 3 and c.out[-1]['d']['removed_member_ids'] == ['1']
+    gw.check()

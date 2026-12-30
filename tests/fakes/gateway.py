@@ -7,10 +7,12 @@ import json
 import sys
 import zlib
 from collections import deque
+from contextlib import asynccontextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field
 from importlib import import_module
 from typing import Any, Callable, Optional
+from unittest.mock import patch
 
 import aiohttp
 from aiohttp import web
@@ -83,12 +85,15 @@ class Policy:
     rate_invalid: bool = False
     invalid_resume: bool = False
     resumed: dict = field(default_factory=dict)
+    event_schemas: dict = field(default_factory=dict)
+    latest_heartbeat: bool = True
+    concurrent_resume: bool = False
 
 
-def packet(op, data=None, name=None, seq=None):
+def packet(op, data=None, name=None, seq=None, schemas=None):
     if op == 0:
         assert isinstance(name, str) and type(seq) is int and seq > 0
-        validate_event(name, data)
+        validate_event(name, data, schemas)
     else:
         assert op in (1, 7, 9, 10, 11) and name is None and seq is None
         if op == 10:
@@ -100,9 +105,12 @@ def packet(op, data=None, name=None, seq=None):
     return dict(op=op, d=data, t=name, s=seq)
 
 
-def validate_event(name, data):
+def validate_event(name, data, schemas):
     # Core covers the common events. Check the remaining gateway replies here.
     assert isinstance(data, dict)
+    if schemas and name in schemas:
+        schemas[name](data)
+        return
     if name == 'RESUMED':
         return
     if name == 'RATE_LIMITED':
@@ -110,6 +118,24 @@ def validate_event(name, data):
         assert type(data['retry_after']) is float and data['retry_after'] > 0
         assert isinstance(data['meta'], dict) and isinstance(data['meta'].get('nonce', ''), str)
         data = data['meta']
+    elif name in ('GUILD_MEMBER_ADD', 'GUILD_MEMBER_UPDATE', 'GUILD_MEMBER_REMOVE'):
+        payloads.validate('user', data['user'])
+        if name != 'GUILD_MEMBER_REMOVE':
+            member = {k: v for k, v in data.items() if k != 'guild_id'}
+            if name == 'GUILD_MEMBER_UPDATE':
+                assert {'avatar', 'banner', 'roles', 'joined_at'} <= member.keys()
+                member = dict(dict(flags=0, deaf=False, mute=False), **member)
+            payloads.validate('member', member)
+    elif name == 'THREAD_MEMBERS_UPDATE':
+        assert isinstance(data['id'], str) and snow(data['id']) and type(data['member_count']) is int
+        assert isinstance(data.get('removed_member_ids', []), list) and isinstance(data.get('added_members', []), list)
+        for uid in data.get('removed_member_ids', []):
+            assert isinstance(uid, str) and snow(uid)
+        for m in data.get('added_members', []):
+            payloads.validate('thread_member', m, allow_extra=True)
+            payloads.validate('member', m['member'])
+            if m['presence'] is not None:
+                payloads.validate('presence_update', m['presence'])
     elif name == 'CHANNEL_INFO':
         assert isinstance(data['channels'], list)
         for c in data['channels']:
@@ -126,12 +152,10 @@ def validate_event(name, data):
             'CHANNEL_UPDATE': 'channel',
             'CHANNEL_CREATE': 'channel',
             'CHANNEL_DELETE': 'channel',
-            'GUILD_MEMBER_ADD': 'member',
             'VOICE_STATE_UPDATE': 'voice_state',
             'INTERACTION_CREATE': 'interaction',
         }.get(name, name.lower())
-        if kind in payloads.SCHEMA['objects'] or kind == 'member':
-            payloads.validate(kind, data)
+        payloads.validate(kind, data)
         return
     assert isinstance(data['guild_id'], str) and snow(data['guild_id'])
 
@@ -289,7 +313,7 @@ class Session:
         return (int(gid) >> 22) % self.count == self.shard if gid is not None else self.shard == 0
 
     def emit(self, name, data):
-        event = packet(0, deepcopy(data), name, len(self.events) + 1)
+        event = packet(0, deepcopy(data), name, len(self.events) + 1, self.gateway.policy.event_schemas)
         self.events.append(event)
         if self.connection is not None:
             self.connection.out.append(event)
@@ -423,7 +447,7 @@ class Connection:
         if op == 1:
             if d is not None and (type(d) is not int or d < 0):
                 return self.invalid('heartbeat sequence')
-            if self.session and d != len(self.session.events):
+            if self.session and self.policy.latest_heartbeat and d != len(self.session.events):
                 self.gateway.violations.append('heartbeat sequence')
             self.restart_timer()
             self.owed = False
@@ -565,7 +589,7 @@ class Connection:
         session = self.gateway.sessions.get(sid)
         if session:
             session.expire(self.gateway.now())
-        if not session or not session.alive or session.connection:
+        if not session or not session.alive or (session.connection and not self.policy.concurrent_resume):
             return self.signal(9, self.policy.invalid_resume)
         if self.url != URL(self.gateway.resume_url):
             self.gateway.violations.append('resume URL')
@@ -576,6 +600,8 @@ class Connection:
         if not 1 <= seq <= len(session.events):
             session.alive = False
             return self.reject(4007, 'resume sequence')
+        if session.connection:
+            session.connection.close(4000)
         self.session = session
         session.connection = self
         session.expires = None
@@ -766,6 +792,46 @@ class Server:
         self.errors: list[Exception] = []
         self.tasks: set[asyncio.Task] = set()
         self.runner: Optional[web.AppRunner] = None
+
+    @asynccontextmanager
+    async def running(self, client, *, memory=False, shards=1, **options):
+        """Start a real client using local login responses. Other HTTP calls are errors."""
+        from discord.gateway import DiscordWebSocket
+
+        gw = self.gateway
+
+        async def request(route, **kwargs):
+            if route.path == '/users/@me':
+                return gw.user
+            if route.path in ('/oauth2/applications/@me', '/applications/@me'):
+                return payloads.application(gw.user['id'])
+            if route.path == '/gateway/bot':
+                return dict(url=gw.url, shards=shards, session_start_limit=gw.limit())
+            raise AssertionError(route.path)
+
+        connect = client.http.ws_connect
+
+        async def local(url, **kwargs):
+            target = URL(url)
+            if target.with_query(None) == DiscordWebSocket.DEFAULT_GATEWAY.with_query(None):
+                target = URL(gw.url).with_query(target.query)
+            assert target.host == '127.0.0.1', target
+            return await (self.memory if memory else connect)(str(target), **kwargs)
+
+        http = patch.object(client.http, 'request', request)
+        with http, patch.object(client.http, 'ws_connect', local):
+            task = asyncio.create_task(client.start(gw.token, **options))
+            try:
+                yield task
+            finally:
+                await client.close()
+                if not task.done():
+                    task.cancel()
+                (result,) = await asyncio.gather(task, return_exceptions=True)
+                if isinstance(result, Exception):
+                    raise result
+                session = getattr(client.http, '_HTTPClient__session', None)
+                assert not session or session.closed
 
     def attempt(self, url):
         self.history.append(str(url))

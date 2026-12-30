@@ -8,12 +8,10 @@ import os
 import sys
 import zlib
 from typing import Any
-from unittest.mock import patch
 
 import aiohttp
 import pytest
 from hypothesis import given, settings, strategies as st
-from yarl import URL
 
 import discord
 from discord.gateway import DiscordWebSocket
@@ -129,7 +127,10 @@ def test_same_wire(method, names, uid):
                     assert raw == await message(b)
                     if method == 'zlib-stream':
                         assert raw.endswith(b'\x00\x00\xff\xff')
-                    return json.loads(decoder.decompress(raw) if method else raw)
+                    result = json.loads(decoder.decompress(raw) if method else raw)
+                    if method:
+                        assert not decoder.eof
+                    return result
 
                 assert (await compare())['op'] == 10
                 for ws in (a, b):
@@ -155,37 +156,20 @@ async def client_case(sharded, memory, uid, name):
     cls = discord.AutoShardedClient if sharded else discord.Client
     client = cls(intents=discord.Intents.none(), guild_ready_timeout=0, **kwargs)
 
-    async def request(route, **kw):
-        if route.path == '/users/@me':
-            return gw.user
-        assert route.path in ('/oauth2/applications/@me', '/applications/@me')
-        return p.application(uid)
-
-    with patch.object(client.http, 'request', request):
-        async with Server(gw) as server:
-            connect = server.memory if memory else client.http.ws_connect
-            with (
-                patch.object(DiscordWebSocket, 'DEFAULT_GATEWAY', URL(gw.url)),
-                patch.object(client.http, 'ws_connect', connect),
-            ):
-                task = asyncio.create_task(client.start('test', reconnect=False))
-                try:
-                    await asyncio.wait_for(until(lambda: client.is_ready() or task.done()), 10)
-                    if task.done():
-                        task.result()
-                    assert client.user and client.user.id == uid
-                    assert gw.connections[0].session
-                    assert [m['op'] for m in gw.connections[0].received[:2]] == [1, 2]
-                    gw.connections[0].signal(1)
-                    await server.flush()
-                    await asyncio.wait_for(until(lambda: len(gw.connections[0].data(1)) == 2), 5)
-                    gw.dispatch('USER_UPDATE', p.user(uid, username=name, bot=True))
-                    await server.flush()
-                    await asyncio.wait_for(until(lambda: client.user and client.user.name == name), 5)
-                    await asyncio.wait_for(until(lambda: len(gw.connections[0].data(1)) == 2), 5)
-                finally:
-                    await client.close()
-                    await asyncio.wait_for(task, 10)
+    async with Server(gw) as server:
+        async with server.running(client, memory=memory, reconnect=False) as task:
+            await asyncio.wait_for(until(lambda: client.is_ready() or task.done()), 10)
+            if task.done():
+                task.result()
+            assert client.user and client.user.id == uid
+            assert gw.connections[0].session
+            assert [m['op'] for m in gw.connections[0].received[:2]] == [1, 2]
+            gw.connections[0].signal(1)
+            await server.flush()
+            await asyncio.wait_for(until(lambda: len(gw.connections[0].data(1)) == 2), 5)
+            gw.dispatch('USER_UPDATE', p.user(uid, username=name, bot=True))
+            await server.flush()
+            await asyncio.wait_for(until(lambda: client.user and client.user.name == name), 5)
 
 
 @pytest.mark.parametrize('sharded', [False, True])
@@ -216,3 +200,28 @@ async def test_identify_activity():
         await ws.identify()
         initial = wire.conn.data(2)[0]['presence']
         assert isinstance(initial.get('activities'), list), initial
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('code', [4007, 4009])
+@pytest.mark.xfail(
+    strict=True, raises=AssertionError, reason='DiscordWebSocket.poll_event requests RESUME after a new session is required'
+)
+async def test_new_session(code):
+    from discord.gateway import ReconnectWebSocket
+
+    gw = Gateway(asyncio.get_running_loop().time)
+    server = Server(gw)
+    wire: Any = await server.memory()
+    await message(wire)
+    await wire.send_str(identify())
+    await message(wire)
+    ws = DiscordWebSocket(wire, loop=asyncio.get_running_loop())
+    ws.shard_id = None
+    ws._max_heartbeat_timeout = 5
+    wire.conn.close(code)
+    await server.flush()
+    with pytest.raises(ReconnectWebSocket) as exc:
+        await ws.poll_event()
+    await server.cleanup()
+    assert not exc.value.resume
