@@ -624,3 +624,91 @@ def test_a_client_subclass_may_stop_while_sending(rig):
     rig.vc.__class__ = Client
     rig.play(Source())
     assert until(lambda: rig.ended == [('audio', None)], HANG)
+
+
+# LostSwap: the source is replaced just as the old one ends, or later.
+
+
+def test_a_source_set_as_the_old_one_ends_is_played(rig):
+    first, second = Source(frames=5), Source()
+    rig.play(first)
+    first.hold_read()
+    first.frames = 0
+    rig.vc.source = second
+    first.let_go()
+    given(until(lambda: second.reads or rig.ended))
+    assert second.reads, 'the new source was accepted, and cleaned up without being played'
+
+
+def test_a_source_set_while_the_player_ends_is_played_or_refused(rig):
+    """The setter has seen that the player isn't stopped, and is about to store the new source."""
+    rig.vc._player_lock = lock = WatchedLock()
+    first, second = Source(frames=5), Source()
+    player = rig.play(first)
+    first.hold_read()
+    first.frames = 0
+    ended, refused = GatedEvent(), []
+    player._end, (at_check, check) = ended, ended.arm('is_set', lambda thread: thread is setter)
+
+    def replace():
+        try:
+            rig.vc.source = second
+        except ValueError as exc:
+            refused.append(exc)
+
+    setter = threading.Thread(target=replace)
+    setter.start()
+    given(until(lambda: at_check.is_set() or not setter.is_alive()))
+    waits = lock.from_now(player)
+    first.let_go()
+    # Without a lock, the player ends now. With one, it waits for the setter, and then sees the new source.
+    given(until(lambda: rig.ended or second.reads or waits()))
+    check.set()
+    setter.join()
+    given(until(lambda: rig.ended or second.reads))
+    assert second.reads or refused, 'the new source was accepted, and is not played'
+
+
+def test_setting_a_source_after_the_end_is_refused(rig):
+    rig.play(Source(frames=1))
+    given(until(lambda: rig.ended))
+    given(rig.vc.source is not None)
+    with pytest.raises(ValueError, match='Not playing anything'):
+        rig.vc.source = Source()
+
+
+@pytest.mark.parametrize('where', ['player thread', 'loop'])
+@pytest.mark.parametrize('what', ['play', 'stop', 'pause', 'resume', 'source', 'disconnect'])
+def test_after_may_call_anything(rig, what, where):
+    done = []
+
+    async def on_loop():
+        if what == 'disconnect':
+            await rig.vc.disconnect()
+        else:
+            call()
+
+    def call():
+        if what == 'play':
+            rig.vc.play(Source())
+        elif what == 'source':
+            with pytest.raises(ValueError):
+                rig.vc.source = Source()
+        else:
+            getattr(rig.vc, what)()
+
+    def after(error):
+        if where == 'loop' or what == 'disconnect':
+            rig.run(on_loop())
+        else:
+            call()
+        done.append(error)
+
+    first = Source(frames=3)
+    rig.vc.play(first, after=after)
+    old = rig.vc._player
+    assert until(lambda: done, HANG) and until(lambda: not old.is_alive(), HANG)
+    assert done == [None] and first.cleanups
+    assert rig.vc.is_playing() == (what == 'play')
+    if what == 'play':
+        assert rig.is_sending(rig.vc._player)
