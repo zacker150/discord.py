@@ -161,6 +161,24 @@ The lock and the table are both needed. Without the lock, tasks that wait for th
 when the loop ends (`CarelessPerLoopDeadline.cfg`). Waiting at the end of the call as well delays Ctrl-C until the limit
 resets (`CarelessSleepOnExit.cfg`).
 
+## The library with the fixes
+
+`tests/test_webhook_ratelimit.py` tests each fix with a fake network and a fake clock. `tests/test_webhook_end_to_end.py`
+sends messages with real `aiohttp` and `requests` sessions to a webhook API on 127.0.0.1. Run them from the root of the
+repository with `python -m pytest tests`. They need `requests`, which is in the `test` extra.
+
+The tests also cover what the model leaves out:
+
+- a clock that stands still, two threads that store a time at the same moment, times that are too long for `time.sleep`,
+  and webhooks that differ only in the id or the token
+
+### Behavior that differs from `6a4a72e4`
+
+- A call returns as soon as it has its result. In `6a4a72e4` it returns after the delay. The next call waits instead.
+- The last request of a **process** does not wait for the reset, so a new process does not know the limit. If a script
+  sends one message and is started again at once, the first try can get a 429. It is retried after `retry_after`.
+- After the fifth 429 the error comes at once, not after another wait.
+
 ## Configs
 
 | Config | `Fixed` | Expected result | Distinct states |
@@ -184,7 +202,7 @@ resets (`CarelessSleepOnExit.cfg`).
 | `LimitHeaderLost.cfg` | all but this one, async | fails: `NoEarlySend` | about 1,100 |
 | `LimitHeaderLostSync.cfg` | all but this one, sync | fails: `NoEarlySend` | about 1,400 |
 | `EndlessDelay.cfg` | all but this one, async | fails: `EveryCallFinishes` | about 8,400 |
-| `EndlessDelaySync.cfg` | all but this one, sync | fails: `HonestResult` | about 190 |
+| `EndlessDelaySync.cfg` | all but `EndlessDelay` and `KeepDeadline`, sync | fails: `HonestResult` | about 100 |
 | `CarelessRetryAnyReset.cfg` | all, and every reset is retried | fails: `NoAddedDuplicates` | about 100 |
 | `CarelessLastDeadline.cfg` | all, but the table keeps the last deadline, not the latest one | fails: `NoEarlySend` | about 9,100 |
 | `CarelessLastHeader.cfg` | the same, with no 429, so that all times are from headers | fails: `NoEarlySend` | about 16,000 |
@@ -196,6 +214,8 @@ resets (`CarelessSleepOnExit.cfg`).
 
 A failing run stops at the first error, so its count depends on the number of workers and changes from run to run.
 `LeakedLockSync.cfg` also leaves out the `SelfDeadlock` fix, because the `RLock` hides the sync leak.
+`EndlessDelaySync.cfg` also leaves out `KeepDeadline`. With that fix, sync code sleeps in parts that `time.sleep` accepts. So it
+raises no `OverflowError` for infinity, but waits forever, like async code.
 
 Run from this directory, with `tla2tools.jar` from the TLA+ project:
 
