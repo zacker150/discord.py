@@ -56,6 +56,10 @@ def login(wire):
     return next((message['op'] for message in wire.conn.received if message['op'] in (IDENTIFY, RESUME)), None)
 
 
+def heartbeats(wire):
+    return len(wire.conn.data(HEARTBEAT))
+
+
 class Gate:
     """Something that takes until open() is called."""
 
@@ -312,3 +316,26 @@ async def test_close_ends_the_session_at_discord(world):
     await until(lambda: connection.closed, 'the connection to close')
     assert connection.conn.client_code == 1000
     assert not world.gateway.sessions['1'].alive
+
+
+# HeartbeatReplyQueued: the client waits for the limit on sending before it answers a heartbeat request, and reads nothing
+
+
+async def reach_the_limit(client):
+    for _ in range(200):
+        if client.is_ws_ratelimited():
+            return
+        await client.change_presence()
+    raise AssertionError('200 messages, and the client is not rate limited')
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_request_is_answered_while_ratelimited(world):
+    client = world.client()
+    task, connection = await world.connected(client)
+    await reach_the_limit(client)
+
+    before = heartbeats(connection)
+    await send(connection, HEARTBEAT)
+    await until(lambda: heartbeats(connection) > before, 'the heartbeat')
+    await closed(client, task)
