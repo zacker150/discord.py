@@ -129,6 +129,7 @@ class ChunkRequest:
         self.nonce: str = os.urandom(16).hex()
         self.buffer: List[Member] = []
         self.waiters: List[asyncio.Future[List[Member]]] = []
+        self.ended: bool = False
 
     def add_members(self, members: List[Member]) -> None:
         self.buffer.extend(members)
@@ -143,8 +144,7 @@ class ChunkRequest:
                     guild._add_member(member)
 
     async def wait(self) -> List[Member]:
-        future = self.loop.create_future()
-        self.waiters.append(future)
+        future = self.get_future()
         try:
             return await future
         finally:
@@ -153,12 +153,18 @@ class ChunkRequest:
     def get_future(self) -> asyncio.Future[List[Member]]:
         future = self.loop.create_future()
         self.waiters.append(future)
+        if self.ended:
+            self._resolve(future)
         return future
 
+    def _resolve(self, future: asyncio.Future[List[Member]]) -> None:
+        if not future.done():
+            future.set_result(self.buffer)
+
     def done(self) -> None:
+        self.ended = True
         for future in self.waiters:
-            if not future.done():
-                future.set_result(self.buffer)
+            self._resolve(future)
 
 
 _log = logging.getLogger(__name__)

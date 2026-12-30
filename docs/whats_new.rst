@@ -55,6 +55,8 @@ Starting up and loading members:
   load its members. The guild was ignored.
 - End :meth:`Guild.chunk` when a shard gets a new session after :func:`on_ready`,
   and request the members in the new session.
+- Return from :meth:`Guild.chunk` and :meth:`Guild.query_members` if the request
+  ends before its send returns.
 
 .. _vp2p7p1:
 
