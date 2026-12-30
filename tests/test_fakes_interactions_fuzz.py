@@ -343,6 +343,41 @@ async def test_large_upload():
 
 
 @pytest.mark.asyncio
+async def test_opaque_file_parts():
+    files = [
+        ('message/rfc822', b'From: a@example.org\r\n\r\nmail\r\n'),
+        ('message/global', b'\xff\r\n--outer-other\r\n'),
+        ('multipart/mixed; boundary=inner', b'--inner\r\n\r\nnested\r\n--inner--\r\n'),
+        ('text/plain', b'\r\nline\r\n--outerX\r\n--outer--extra\r\n\r\n'),
+        ('application/octet-stream', bytes(range(256))),
+        ('application/octet-stream', b''),
+    ]
+    headers = {'Content-Type': 'multipart/form-data; boundary="outer"'}
+    raw = (
+        b''.join(
+            (
+                f'--outer\r\nContent-Disposition: form-data; name="files[{i}]"; filename="file{i}"\r\n'
+                f'Content-Type: {mime}\r\n\r\n'
+            ).encode()
+            + value
+            + b'\r\n'
+            for i, (mime, value) in enumerate(files)
+        )
+        + b'--outer--\r\n'
+    )
+    with Interactions() as api:
+        uploads = []
+        memory = Memory(api, lambda: 0)
+        async with socket(api, lambda: 0, uploads) as base, aiohttp.ClientSession() as client:
+            for session, received in ((memory, memory.uploads), (client, uploads)):
+                async with session.request('POST', base + CHANNEL, headers=headers, data=raw) as reply:
+                    result = json.loads(await reply.text())
+                    assert reply.status == 200, result
+                    assert received == [value for _, value in files]
+                    assert [a['size'] for a in result['attachments']] == [len(value) for _, value in files]
+
+
+@pytest.mark.asyncio
 async def test_channel_forms():
     assert not forms.oversized('POST', CHANNEL, 25 << 20)
     assert forms.oversized('POST', CHANNEL, (25 << 20) + 1)
