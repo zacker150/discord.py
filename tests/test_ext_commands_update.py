@@ -166,6 +166,44 @@ def test_update_can_make_a_group_case_insensitive():
     assert group.get_command('CHILD') is child
 
 
+@pytest.mark.parametrize('aliases', [[], ['Other']])
+def test_update_to_case_insensitive_refuses_conflicts(aliases):
+    @commands.group()
+    async def group(ctx):
+        ...
+
+    @group.command(name='First' if aliases else 'Child', aliases=aliases)
+    async def first(ctx):
+        ...
+
+    @group.command(name='other' if aliases else 'child')
+    async def second(ctx):
+        ...
+
+    before = dict(group.all_commands)
+    with pytest.raises(commands.CommandRegistrationError):
+        group.update(case_insensitive=True, help='new')
+    assert group.all_commands == before
+    assert group.help != 'new'
+    assert not group.case_insensitive
+
+
+def test_update_can_make_a_group_case_sensitive():
+    @commands.group(case_insensitive=True)
+    async def group(ctx):
+        ...
+
+    @group.command(name='Child', aliases=['Other', 'Removed'])
+    async def child(ctx):
+        ...
+
+    group.remove_command('Removed')
+    group.update(case_insensitive=False)
+    assert group.all_commands == {'Child': child, 'Other': child}
+    assert group.remove_command('Child') is child
+    assert group.all_commands == {}
+
+
 @pytest.mark.asyncio
 async def test_update_in_a_cog():
     class Cog(commands.Cog):
