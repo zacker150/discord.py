@@ -31,6 +31,7 @@ import re
 from urllib.parse import quote as urlquote
 from typing import Any, Dict, List, Literal, Optional, TYPE_CHECKING, Sequence, Tuple, Union, TypeVar, Type, overload
 from contextvars import ContextVar
+from contextlib import AbstractContextManager, nullcontext
 import weakref
 
 import aiohttp
@@ -777,6 +778,10 @@ class _WebhookState:
             return data['name']  # type: ignore
 
         return PartialEmoji(animated=data.get('animated', False), id=emoji_id, name=data['name'])  # type: ignore
+
+    def prevent_view_updates_for(self, message_id: Optional[int]) -> AbstractContextManager[None]:
+        # Webhook uses this state only without a client, and then no view follows a message
+        return nullcontext()
 
     @property
     def http(self) -> Union[HTTPClient, _FriendlyHttpAttributeErrorHelper]:
@@ -2108,9 +2113,6 @@ class Webhook(BaseWebhook):
             if isinstance(self._state, _WebhookState) and view.is_dispatchable():
                 raise ValueError('Webhook views with interactable components require an associated state with the webhook')
 
-        if view is not MISSING and not isinstance(self._state, _WebhookState):
-            self._state.prevent_view_updates_for(message_id)
-
         previous_mentions: Optional[AllowedMentions] = getattr(self._state, 'allowed_mentions', None)
         with handle_message_parameters(
             content=content,
@@ -2126,19 +2128,20 @@ class Webhook(BaseWebhook):
                 thread_id = thread.id
 
             adapter = async_context.get()
-            data = await adapter.edit_webhook_message(
-                self.id,
-                self.token,
-                message_id,
-                session=self.session,
-                proxy=self.proxy,
-                proxy_auth=self.proxy_auth,
-                payload=params.payload,
-                multipart=params.multipart,
-                files=params.files,
-                thread_id=thread_id,
-                with_components=bool(view),
-            )
+            with self._state.prevent_view_updates_for(None if view is MISSING else message_id):
+                data = await adapter.edit_webhook_message(
+                    self.id,
+                    self.token,
+                    message_id,
+                    session=self.session,
+                    proxy=self.proxy,
+                    proxy_auth=self.proxy_auth,
+                    payload=params.payload,
+                    multipart=params.multipart,
+                    files=params.files,
+                    thread_id=thread_id,
+                    with_components=bool(view),
+                )
 
         message = self._create_message(data, thread=thread)
         if view and not view.is_finished() and view.is_dispatchable():

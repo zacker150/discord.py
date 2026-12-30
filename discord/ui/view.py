@@ -41,6 +41,7 @@ from typing import (
     Union,
 )
 from collections import Counter
+from contextlib import contextmanager
 from functools import partial
 from itertools import groupby
 
@@ -49,6 +50,7 @@ import logging
 import sys
 import time
 import os
+import weakref
 
 from .item import Item, ItemCallbackType, _ItemCallback
 from .select import Select
@@ -244,6 +246,8 @@ class BaseView:
         self.__result: Optional[bool] = None
         # Only created by wait(), because the view may be made without a running event loop
         self.__stopped: Optional[asyncio.Future[bool]] = None
+        # Whether the view may be sent again after it has finished, see Modal
+        self._reusable: bool = False
         self._total_children: int = len(tuple(self.walk_children()))
 
     def _is_layout(self) -> bool:
@@ -330,7 +334,15 @@ class BaseView:
     @timeout.setter
     def timeout(self, value: Optional[float]) -> None:
         self.__timeout = value
-        if self.__cancel_callback is not None:
+        if self.__cancel_callback is None:
+            return
+
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            # Another thread can't restart the timeout task, so this takes effect when the task wakes up
+            self.__timeout_expiry = None if value is None else time.monotonic() + value
+        else:
             self.__restart_timeout()
 
     def _add_count(self, value: int) -> None:
@@ -576,18 +588,19 @@ class BaseView:
             return await self.on_error(interaction, e, item)
 
     def _start_listening_from_store(self, store: ViewStore) -> None:
+        if self.__result is not None:
+            # A reusable modal is sent again. Those who waited for the last time keep the old future.
+            self.__result = None
+            self.__stopped = None
+
         self.__cancel_callback = partial(store.remove_view)  # type: ignore
-        if self.timeout:
-            self.__restart_timeout()
+        self.__restart_timeout()
 
     def __restart_timeout(self) -> None:
         if self.__timeout_task is not None:
             self.__timeout_task.cancel()
-            self.__timeout_task = None
 
-        if self.timeout is None:
-            self.__timeout_expiry = None
-        else:
+        if self.timeout:
             self.__timeout_expiry = time.monotonic() + self.timeout
             self.__timeout_task = asyncio.create_task(self.__timeout_task_impl())
 
@@ -598,9 +611,6 @@ class BaseView:
                 self.__stopped.set_result(result)
 
     def _dispatch_timeout(self):
-        if self.__result is not None:
-            return
-
         if self.__cancel_callback:
             self.__cancel_callback(self)
             self.__cancel_callback = None
@@ -891,8 +901,14 @@ class ViewStore:
         self._views: Dict[Optional[int], Dict[Tuple[int, str], Tuple[BaseView, Item[BaseView]]]] = {}
         # message_id: View
         self._synced_message_views: Dict[int, BaseView] = {}
-        # (custom_id, user_id): Modal, where a user_id of None is for submissions from anyone
-        self._modals: Dict[Tuple[str, Optional[int]], Modal] = {}
+        # message_id: how many edits with a view are in flight
+        self._message_edits: Counter[Optional[int]] = Counter()
+        # view_id: Modal, for the modals that are listening
+        self._modals: Dict[str, Modal] = {}
+        # (custom_id, user_id): the last Modal sent to that user, where a user_id of None is for anyone.
+        # Finished modals stay here as long as the app keeps them, since a reusable one may be sent again
+        # while other users still have it open.
+        self._sent_modals: weakref.WeakValueDictionary[Tuple[str, Optional[int]], Modal] = weakref.WeakValueDictionary()
         # component_type is the key
         self._dynamic_items: Dict[re.Pattern[str], Type[DynamicItem[Item[Any]]]] = {}
         # The keys of the above that were added with add_dynamic_items
@@ -954,9 +970,8 @@ class ViewStore:
 
     def add_modal(self, modal: Modal, user_id: Optional[int] = None) -> None:
         modal._start_listening_from_store(self)
-        key = (modal.custom_id, user_id)
-        modal._stored_keys.add(key)
-        self._modals[key] = modal
+        self._modals[modal.id] = modal
+        self._sent_modals[(modal.custom_id, user_id)] = modal
 
     def add_view(self, view: BaseView, message_id: Optional[int] = None) -> None:
         if view.__discord_ui_modal__:
@@ -984,15 +999,12 @@ class ViewStore:
         self._dynamic_item_uses.update(newer.dynamic_items - older.dynamic_items)
         self._release_dynamic_items(removed.dynamic_items)
 
-        if message_id is not None and not is_fully_dynamic:
+        if message_id is not None and not is_fully_dynamic and message_id not in self._message_edits:
             self._synced_message_views[message_id] = view
 
     def remove_view(self, view: BaseView) -> None:
         if view.__discord_ui_modal__:
-            for key in view._stored_keys:  # type: ignore
-                if self._modals.get(key) is view:
-                    del self._modals[key]
-            view._stored_keys.clear()  # type: ignore
+            self._modals.pop(view.id, None)
             return
 
         for message_id, snapshot in view._snapshots.items():
@@ -1003,8 +1015,6 @@ class ViewStore:
             self._remove_items(view, message_id, snapshot.items)
             if message_id is not None and self._synced_message_views.get(message_id) is view:
                 del self._synced_message_views[message_id]
-
-        view._snapshots.clear()
 
     async def schedule_dynamic_item_call(
         self,
@@ -1113,12 +1123,12 @@ class ViewStore:
         components: List[ModalSubmitComponentInteractionDataPayload],
         resolved: ResolvedDataPayload,
     ) -> None:
-        modal = self._modals.get((custom_id, interaction.user.id))
-        if modal is None:
+        modal = self._sent_modals.get((custom_id, interaction.user.id))
+        if modal is None or modal.is_finished():
             # Fallback to a modal that was added without being sent to a user
-            modal = self._modals.get((custom_id, None))
+            modal = self._sent_modals.get((custom_id, None))
 
-        if modal is None:
+        if modal is None or modal.is_finished():
             _log.debug('Modal interaction referencing unknown custom_id %s. Discarding', custom_id)
             return
 
@@ -1127,8 +1137,18 @@ class ViewStore:
     def is_message_tracked(self, message_id: int) -> bool:
         return message_id in self._synced_message_views
 
-    def remove_message_tracking(self, message_id: int) -> Optional[BaseView]:
-        return self._synced_message_views.pop(message_id, None)
+    @contextmanager
+    def prevent_updates_for(self, message_id: Optional[int]) -> Iterator[None]:
+        # Edits of the same message may overlap, so it's only tracked again after the last one.
+        # An edit without a view passes None, which is never tracked.
+        self._synced_message_views.pop(message_id, None)  # type: ignore
+        self._message_edits[message_id] += 1
+        try:
+            yield
+        finally:
+            self._message_edits[message_id] -= 1
+            if not self._message_edits[message_id]:
+                del self._message_edits[message_id]
 
     def update_from_message(self, message_id: int, data: List[ComponentBasePayload]) -> None:
         components: List[Component] = []

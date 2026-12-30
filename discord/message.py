@@ -1399,9 +1399,6 @@ class PartialMessage(Hashable):
         else:
             previous_allowed_mentions = None
 
-        if view is not MISSING:
-            self._state.prevent_view_updates_for(self.id)
-
         with handle_message_parameters(
             content=content,
             embed=embed,
@@ -1411,7 +1408,8 @@ class PartialMessage(Hashable):
             allowed_mentions=allowed_mentions,
             previous_allowed_mentions=previous_allowed_mentions,
         ) as params:
-            data = await self._state.http.edit_message(self.channel.id, self.id, params=params)
+            with self._state.prevent_view_updates_for(None if view is MISSING else self.id):
+                data = await self._state.http.edit_message(self.channel.id, self.id, params=params)
             message = Message(state=self._state, channel=self.channel, data=data)
 
         if view and not view.is_finished() and view.is_dispatchable():
@@ -2972,9 +2970,6 @@ class Message(PartialMessage, Hashable):
         else:
             flags = MISSING
 
-        if view is not MISSING:
-            self._state.prevent_view_updates_for(self.id)
-
         with handle_message_parameters(
             content=content,
             flags=flags,
@@ -2985,7 +2980,8 @@ class Message(PartialMessage, Hashable):
             allowed_mentions=allowed_mentions,
             previous_allowed_mentions=previous_allowed_mentions,
         ) as params:
-            data = await self._state.http.edit_message(self.channel.id, self.id, params=params)
+            with self._state.prevent_view_updates_for(None if view is MISSING else self.id):
+                data = await self._state.http.edit_message(self.channel.id, self.id, params=params)
             message = Message(state=self._state, channel=self.channel, data=data)
 
         if view and not view.is_finished() and view.is_dispatchable():

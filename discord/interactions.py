@@ -509,7 +509,6 @@ class Interaction(Generic[ClientT]):
         # The state and channel parameters are mocked here
         message = InteractionMessage(state=state, channel=channel, data=data)  # type: ignore
         self._original_response = message
-        self._original_message_id = message.id
         return message
 
     async def edit_original_response(
@@ -590,17 +589,12 @@ class Interaction(Generic[ClientT]):
             The newly edited message.
         """
 
+        message_id: Optional[int] = None
         if view is not MISSING:
             message_id = self._original_message_id
             if message_id is None and self.message is not None:
-                if self.response.type in (
-                    InteractionResponseType.message_update,
-                    InteractionResponseType.deferred_message_update,
-                ):
+                if self.response.type is InteractionResponseType.deferred_message_update:
                     message_id = self.message.id
-
-            if message_id is not None:
-                self._state.prevent_view_updates_for(message_id)
 
         previous_mentions: Optional[AllowedMentions] = self._state.allowed_mentions
         with handle_message_parameters(
@@ -615,16 +609,17 @@ class Interaction(Generic[ClientT]):
         ) as params:
             adapter = async_context.get()
             http = self._state.http
-            data = await adapter.edit_original_interaction_response(
-                self.application_id,
-                self.token,
-                session=self._session,
-                proxy=http.proxy,
-                proxy_auth=http.proxy_auth,
-                payload=params.payload,
-                multipart=params.multipart,
-                files=params.files,
-            )
+            with self._state.prevent_view_updates_for(message_id):
+                data = await adapter.edit_original_interaction_response(
+                    self.application_id,
+                    self.token,
+                    session=self._session,
+                    proxy=http.proxy,
+                    proxy_auth=http.proxy_auth,
+                    payload=params.payload,
+                    multipart=params.multipart,
+                    files=params.files,
+                )
 
         # The message channel types should always match
         state = _InteractionMessageState(self, self._state)
@@ -779,9 +774,8 @@ class InteractionCallbackResponse(Generic[ClientT]):
         self._ephemeral: bool = interaction.get('response_message_ephemeral', False)
 
         self.message_id: Optional[int] = utils._get_as_snowflake(interaction, 'response_message_id')
-        if self.message_id is not None:
-            # Lets Interaction.edit_original_response know which message it edits
-            self._parent._original_message_id = self.message_id
+        # Lets Interaction.edit_original_response know which message it edits
+        self._parent._original_message_id = self.message_id
 
         self.activity_id: Optional[str] = interaction.get('activity_instance_id')
 
@@ -1228,9 +1222,6 @@ class InteractionResponse(Generic[ClientT]):
         if parent.type not in (InteractionType.component, InteractionType.modal_submit):
             return
 
-        if view is not MISSING and message_id is not None:
-            state.prevent_view_updates_for(message_id)
-
         if suppress_embeds is not MISSING:
             flags = MessageFlags._from_value(0)
             flags.suppress_embeds = suppress_embeds
@@ -1251,14 +1242,15 @@ class InteractionResponse(Generic[ClientT]):
         )
 
         http = parent._state.http
-        data = await adapter.create_interaction_response(
-            parent.id,
-            parent.token,
-            session=parent._session,
-            proxy=http.proxy,
-            proxy_auth=http.proxy_auth,
-            params=params,
-        )
+        with state.prevent_view_updates_for(None if view is MISSING else message_id):
+            data = await adapter.create_interaction_response(
+                parent.id,
+                parent.token,
+                session=parent._session,
+                proxy=http.proxy,
+                proxy_auth=http.proxy_auth,
+                params=params,
+            )
         self._response_type = InteractionResponseType.message_update
         response = InteractionCallbackResponse(
             data=data,
@@ -1325,7 +1317,7 @@ class InteractionResponse(Generic[ClientT]):
             proxy_auth=http.proxy_auth,
             params=params,
         )
-        if not modal.is_finished():
+        if modal._reusable or not modal.is_finished():
             self._parent._state.store_modal(modal, self._parent.user.id)
         self._response_type = InteractionResponseType.modal
 

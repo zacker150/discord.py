@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque, OrderedDict
+from contextlib import AbstractContextManager
 import copy
 import logging
 from typing import (
@@ -419,8 +420,8 @@ class ConnectionState(Generic[ClientT]):
     def store_modal(self, modal: Modal, user_id: int) -> None:
         self._view_store.add_modal(modal, user_id)
 
-    def prevent_view_updates_for(self, message_id: int) -> Optional[BaseView]:
-        return self._view_store.remove_message_tracking(message_id)
+    def prevent_view_updates_for(self, message_id: Optional[int]) -> AbstractContextManager[None]:
+        return self._view_store.prevent_updates_for(message_id)
 
     def store_dynamic_items(self, *items: Type[DynamicItem[Item[Any]]]) -> None:
         self._view_store.add_dynamic_items(*items)

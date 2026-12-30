@@ -28,7 +28,7 @@ import asyncio
 import logging
 import os
 from copy import deepcopy
-from typing import TYPE_CHECKING, Any, Dict, Optional, Sequence, ClassVar, List, Set, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Optional, Sequence, ClassVar, List
 
 from ..utils import MISSING, find
 from .._types import ClientT
@@ -141,10 +141,14 @@ class Modal(BaseView):
         elif title is not MISSING:
             self.title = title
         self.custom_id: str = os.urandom(16).hex() if custom_id is MISSING else custom_id
-        # The keys of this modal in the view store
-        self._stored_keys: Set[Tuple[str, Optional[int]]] = set()
 
         super().__init__(timeout=timeout)
+
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            # Likely made at import time, to be sent any number of times
+            self._reusable = True
 
     async def on_submit(self, interaction: Interaction[ClientT], /) -> None:
         """|coro|
