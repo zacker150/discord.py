@@ -11,12 +11,15 @@ import discord
 from discord import app_commands
 
 from fake_gateway_server import (
+    DEFAULT,
     IDENTIFY,
     INVALID_SESSION,
     RECONNECT,
     RESUME,
+    RESUME_HOST,
     FakeGateway,
     ShardedClient,
+    accept,
     drop,
     ended,
     settle,
@@ -108,6 +111,16 @@ async def closed(client, task):
     await ended(task, 'start() to return')
 
 
+def held_until(gate, then=accept):
+    """Say nothing until the gate opens."""
+
+    async def plan(connection):
+        await gate()
+        await then(connection)
+
+    return plan
+
+
 class Cleanup(app_commands.Translator):
     def __init__(self, run):
         self.run = run
@@ -150,6 +163,44 @@ async def test_user_call_that_is_dropped_before_hello_is_repeated(gateway, call)
     await getattr(shard, call)()
     await gateway.connection(4, login=True)
     await up(gateway, client, 0, 1, task=task)
+    await closed(client, task)
+
+
+# ConcurrentConnects: a shard gets two connections
+
+
+@pytest.mark.asyncio
+async def test_two_calls_open_one_connection(gateway):
+    client, task = await started(gateway)
+    shard, gate = client.get_shard(0), gateway.gate()
+    await shard.disconnect()
+    gateway.hosts[DEFAULT] = held_until(gate)
+
+    calls = [asyncio.create_task(shard.connect()) for _ in range(2)]
+    await gate.reached()
+    await settle()
+    gate.open()
+    for call in calls:
+        await ended(call, 'connect()')
+    await up(gateway, client, 0, 1, task=task)
+    assert len(gateway.connections) == 3
+    await closed(client, task)
+
+
+@pytest.mark.asyncio
+async def test_call_during_an_automatic_reconnect_opens_no_connection(gateway):
+    client, task = await started(gateway)
+    gate = gateway.gate()
+    gateway.hosts[RESUME_HOST] = held_until(gate)
+    gateway.connections[0].abort()
+    await gate.reached()
+
+    call = asyncio.create_task(client.get_shard(0).connect())
+    await settle()
+    gate.open()
+    await ended(call, 'connect()')
+    await up(gateway, client, 0, 1, task=task)
+    assert len(gateway.connections) == 3
     await closed(client, task)
 
 

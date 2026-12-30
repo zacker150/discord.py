@@ -111,6 +111,8 @@ class Shard:
         self._backoff: ExponentialBackoff = ExponentialBackoff()
         # Reads the connection, or waits before the next attempt
         self._task: Optional[asyncio.Task] = None
+        # Held while connecting, so that a shard never gets two connections
+        self._lock: asyncio.Lock = asyncio.Lock()
         self._handled_exceptions: Tuple[Type[Exception], ...] = (
             OSError,
             HTTPException,
@@ -229,6 +231,14 @@ class Shard:
         _log.debug('Got a request to %s the websocket at Shard ID %s.', exc.op, self.id)
         await self.reconnect(resume=exc.resume)
 
+    async def connect(self, *, restart: bool) -> None:
+        async with self._lock:
+            if self.ws.open and not restart:
+                return
+            if self.ws.open:
+                await self.disconnect()
+            await self.reconnect()
+
 
 class ShardInfo:
     """A class that gives information and control over a specific shard.
@@ -275,19 +285,14 @@ class ShardInfo:
 
         Disconnects and then connects the shard again.
         """
-        if not self.is_closed():
-            await self._parent.disconnect()
-        await self._parent.reconnect()
+        await self._parent.connect(restart=True)
 
     async def connect(self) -> None:
         """|coro|
 
         Connects a shard. If the shard is already connected this does nothing.
         """
-        if not self.is_closed():
-            return
-
-        await self._parent.reconnect()
+        await self._parent.connect(restart=False)
 
     @property
     def latency(self) -> float:
@@ -532,15 +537,17 @@ class AutoShardedClient(Client):
                     if item.error.code != 1000:
                         raise item.error
                 return
-            elif item.type in (EventType.identify, EventType.resume):
-                await item.shard.reidentify(item.error)
-            elif item.type == EventType.reconnect:
-                await item.shard.reconnect()
             elif item.type == EventType.terminate:
                 await self.close()
                 raise item.error
             elif item.type == EventType.clean_close:
                 return
+
+            async with item.shard._lock:
+                if item.type == EventType.reconnect:
+                    await item.shard.reconnect()
+                else:
+                    await item.shard.reidentify(item.error)
 
     async def close(self) -> None:
         """|coro|
