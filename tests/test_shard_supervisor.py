@@ -920,6 +920,22 @@ async def test_pause_after_each_attempt_that_did_not_log_in(world, answer, first
     await closed(client, task)
 
 
+@pytest.mark.parametrize('answer', [dict(login=9), dict(first=4009)], ids=['after RESUME', 'before HELLO'])
+@pytest.mark.asyncio
+async def test_refused_session_does_not_add_to_the_pauses_of_an_outage(world, answer):
+    client, task = await started(world, 1)
+    world.everywhere(refuse=0)
+    await world.connections[0].abort()
+    await until(lambda: world.history.count('pause') >= 6, 'failed attempts')
+    world.server.plans.extend([Plan(**answer)])
+    world.everywhere()
+
+    await until(lambda: len(world.sessions) == 2, 'a new session')
+    await up(world, client, 0, task=task)
+    assert steps(world)[-4:] == ['pause', 'attempt', 'short pause', 'attempt']
+    await closed(client, task)
+
+
 @pytest.mark.asyncio
 async def test_pause_when_the_network_resets_each_attempt(world, monkeypatch):
     client, task = await started(world, 1)
@@ -1010,6 +1026,46 @@ async def test_lost_shards_are_connected_in_order(world):
     await closed(client, task)
 
 
+# SessionGivenUp: a shard starts a new session though Discord still has the old one
+
+
+@pytest.mark.asyncio
+async def test_outage_costs_no_session(world):
+    client, task = await started(world, 4)
+    world.everywhere(refuse=0)
+    for connection in world.connections[:4]:
+        await connection.abort()
+    await until(lambda: world.history.count('pause') >= 12, 'failed attempts')
+    world.everywhere()
+
+    await world.connection(8, login=True)
+    await up(world, client, *range(4), task=task)
+    assert sorted(logins(world, 4)) == [(RESUME, shard) for shard in range(4)]
+    await closed(client, task)
+
+
+@pytest.mark.asyncio
+async def test_connect_on_a_lost_shard_costs_no_session(world):
+    client, task, gate = await with_a_stale_event(world)
+    assert logins(world, 3) == [(RESUME, 0)]
+    gate.set()
+    await up(world, client, 0, 1, 2, task=task)
+    await closed(client, task)
+
+
+@pytest.mark.parametrize('call', ['reconnect', 'disconnect'])
+@pytest.mark.asyncio
+async def test_leaving_a_connected_shard_ends_its_session(world, call):
+    client, task = await started(world)
+    shard = client.get_shard(0)
+    await getattr(shard, call)()
+    await until(lambda: world.connections[0].conn.client_code == 1000, 'the old connection to close')
+    await shard.connect()
+    await up(world, client, 0, 1, task=task)
+    assert logins(world, 2) == [(IDENTIFY, 0)]
+    await closed(client, task)
+
+
 # ResumeWithoutSession: a shard sends RESUME without a session ID
 
 
@@ -1046,6 +1102,21 @@ async def test_clear_while_closing_keeps_the_shards(world):
 
 
 # What has to stay as it is
+
+
+@pytest.mark.parametrize(
+    'answer', [dict(login=9), dict(first=4007), dict(first=4009)], ids=['INVALID_SESSION', '4007', '4009']
+)
+@pytest.mark.asyncio
+async def test_refused_session_is_given_up(world, answer):
+    client, task = await started(world)
+    world.server.plans.extend([Plan(**answer)])
+    await send(world.connections[0], RECONNECT)
+    connection = await world.connection(4, login=True)
+    await up(world, client, 0, 1, task=task)
+    assert (connection.conn.url.path, login_of(connection)) == (DEFAULT, IDENTIFY)
+    assert len(world.sessions) == 3
+    await closed(client, task)
 
 
 @pytest.mark.parametrize('answer', [dict(refuse=0), dict(refuse=404), dict(first=None)], ids=['refuses', '404', 'silent'])
