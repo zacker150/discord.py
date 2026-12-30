@@ -355,6 +355,32 @@ async def closed(client, task):
     await ended(task, 'start() to return')
 
 
+# ResumeUrlForgotten: a session that was resumed at the default gateway never goes back to its resume URL
+
+
+async def reconnected(connection, world):
+    """Discord asks the client to reconnect once its login has been answered. Returns the next connection."""
+    await until(lambda: connection.conn.session is not None, 'the answer to the login')
+    number = len(world.server.wires) + 1
+    await send(connection, RECONNECT)
+    return await world.connection(number, logged_in=True)
+
+
+@pytest.mark.asyncio
+async def test_session_keeps_its_resume_url_after_a_fallback_was_dropped(world):
+    client = world.client()
+    task, first = await world.connected(client)
+    # The resume URL answers 503, and the new session that the client then asks for doesn't start
+    world.server.plans.extend([Plan(refuse=503), Plan(login=4000)])
+    await send(first, RECONNECT)
+    third = await world.connection(3, logged_in=True)
+    assert login(third) == RESUME
+
+    fourth = await reconnected(third, world)
+    assert (path(fourth), login(fourth)) == (RESUME_HOST, RESUME)
+    await closed(client, task)
+
+
 # BareFallbackUrl: the fallback after a 5xx doesn't ask for the version, encoding and compression that the client decodes
 
 

@@ -123,6 +123,8 @@ Connecting, reconnecting and closing:
 - Pause between attempts if Discord accepts the connection but ends it before the
   client is logged in. The client reconnected as fast as it could. If Discord refuses
   to resume a session, the pause is 1 to 5 seconds.
+- Keep the address for resuming a session after an outage. Until the next new session,
+  the client resumed at the default gateway, which can disconnect it more often.
 
 .. _vp2p7p1:
 

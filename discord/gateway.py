@@ -313,7 +313,7 @@ class DiscordWebSocket:
     GUILD_SYNC
         Send only. Requests a guild sync.
     gateway
-        The gateway we are currently connected to.
+        The gateway to resume the session at. Without a session, the gateway we are currently connected to.
     token
         The authentication token for discord.
     """
@@ -393,6 +393,7 @@ class DiscordWebSocket:
         *,
         initial: bool = False,
         gateway: Optional[yarl.URL] = None,
+        resume_url: Optional[yarl.URL] = None,
         shard_id: Optional[int] = None,
         session: Optional[str] = None,
         sequence: Optional[int] = None,
@@ -433,7 +434,8 @@ class DiscordWebSocket:
         ws._connection = client._connection
         ws._discord_parsers = client._connection.parsers
         ws._dispatch = client.dispatch
-        ws.gateway = gateway
+        # Only READY names the resume URL of a session. A RESUME that goes elsewhere must not lose it
+        ws.gateway = resume_url or gateway
         ws.call_hooks = client._connection.call_hooks
         ws._initial_identify = initial
         ws.shard_id = shard_id
