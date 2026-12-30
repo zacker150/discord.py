@@ -39,6 +39,9 @@ validated for DAVE and emits a warning at import.
 - Fail a join at once when the client is kicked meanwhile, or after the voice
   server rejects it five times. Survive being moved in the middle of one.
 - Retry the first gateway connection if it fails.
+- Connect to voice on Linux and macOS when the process has more than a thousand
+  open files and connections. The thread that reads voice packets could not watch
+  such a socket, and kept a CPU core busy.
 
 Subclass :class:`VoiceClient` to override ``on_dave_transition_prepared``,
 ``on_dave_transition_executed`` and ``on_dave_epoch_prepared``. The

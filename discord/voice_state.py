@@ -43,6 +43,7 @@ import select
 import socket
 import asyncio
 import logging
+import sys
 import threading
 
 from typing import TYPE_CHECKING, Optional, Dict, List, Callable, Coroutine, Any, Set, Tuple
@@ -82,6 +83,17 @@ except ImportError:
 __all__ = ('VoiceConnectionState',)
 
 _log = logging.getLogger(__name__)
+
+
+def _wait_readable(sock: socket.socket, timeout: float) -> bool:
+    # select() can't watch a descriptor of 1024 or more. Windows has no such limit, and no poll().
+    # Elsewhere, a library that patches the select module can have removed poll().
+    if sys.platform != 'win32' and hasattr(select, 'poll'):
+        poller = select.poll()
+        poller.register(sock, select.POLLIN)
+        return bool(poller.poll(timeout * 1000))
+    readable, _, _ = select.select([sock], [], [], timeout)
+    return bool(readable)
 
 
 class SocketReader(threading.Thread):
@@ -152,11 +164,11 @@ class SocketReader(threading.Thread):
                 self._running.wait()
                 continue
 
-            # Since this socket is a non blocking socket, select has to be used to wait on it for reading.
+            # Since this socket is a non blocking socket, we have to wait until it can be read.
             # On Linux, it doesn't notice another thread closing the socket, so the timeout is how long
             # a reconnect can wait for this thread to start reading the new one.
             try:
-                readable, _, _ = select.select([self.state.socket], [], [], 0.25)
+                readable = _wait_readable(self.state.socket, 0.25)
             except (ValueError, TypeError, OSError) as e:
                 _log.debug(
                     'Select error handling socket in reader, this should be safe to ignore: %s: %s', e.__class__.__name__, e
