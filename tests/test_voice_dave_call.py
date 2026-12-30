@@ -3,6 +3,7 @@
 import asyncio
 import struct
 import threading
+import types
 
 import pytest
 
@@ -365,8 +366,9 @@ async def test_bot_recovers_from_a_damaged_welcome_after_an_overtaken_downgrade(
 
 
 @pytest.fixture
-def no_grace_period(monkeypatch):
-    """The end of passthrough takes effect at once, not after ten seconds."""
+def grace(monkeypatch):
+    """The grace periods with which passthrough was closed. Set `grace.seconds` to use another one."""
+    grace = types.SimpleNamespace(seconds=None, asked=[])
 
     class Session:
         def __init__(self, *args):
@@ -376,11 +378,14 @@ def no_grace_period(monkeypatch):
             return getattr(self.dave, name)
 
         def set_passthrough_mode(self, enabled, expiry):
-            self.dave.set_passthrough_mode(enabled, expiry if enabled else 0)
+            if not enabled:
+                grace.asked.append(expiry)
+                expiry = expiry if grace.seconds is None else grace.seconds
+            self.dave.set_passthrough_mode(enabled, expiry)
 
     original = voice_state.davey.DaveSession
     monkeypatch.setattr(voice_state.davey, 'DaveSession', Session)
-    yield
+    yield grace
     # Before the fake server's own sessions are used again.
     monkeypatch.undo()
 
@@ -389,7 +394,8 @@ def no_grace_period(monkeypatch):
     'executed, transition_id',
     [(True, 0), (True, 4), (False, 0), (False, 4)],
 )
-async def test_encrypted_call_stops_accepting_plaintext(no_grace_period, executed, transition_id):
+async def test_encrypted_call_stops_accepting_plaintext(grace, executed, transition_id):
+    grace.seconds = 0
     async with FakeDiscord() as discord:
         voice, group = await join(discord)
         voice.send(PREPARE_TRANSITION, {'transition_id': 3, 'protocol_version': 0})
@@ -400,3 +406,27 @@ async def test_encrypted_call_stops_accepting_plaintext(no_grace_period, execute
         assert await group.admit(transition_id)
         assert await group.heard() == 'heard'
         assert not discord.state.dave_session.can_passthrough(ALICE)
+
+
+async def test_late_plaintext_is_accepted_for_ten_seconds(grace):
+    async with FakeDiscord() as discord:
+        voice, group = await join(discord)
+        session = discord.state.dave_session
+        voice.send(PREPARE_TRANSITION, {'transition_id': 3, 'protocol_version': 0})
+        voice.send(EXECUTE_TRANSITION, {'transition_id': 3})
+        voice.send(PREPARE_EPOCH, {'epoch': 1, 'protocol_version': 1})
+        await voice.settle()
+        assert await group.admit(4)
+        assert grace.asked == [10]
+        # davey before 0.2.0 forgets it in a new group.
+        assert session.can_passthrough(ALICE) is NEW_DAVEY
+
+        # The ten seconds are over. Later transitions don't start them again.
+        session.dave.set_passthrough_mode(False, 0)
+        proposals, commit = group.add_bob()
+        voice.send(PROPOSALS, proposals)
+        voice.send(COMMIT, numbered(5, commit))
+        voice.send(EXECUTE_TRANSITION, {'transition_id': 5})
+        await voice.settle()
+        assert discord.bot.dave_epoch == group.epoch + 1
+        assert not session.can_passthrough(ALICE)
