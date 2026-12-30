@@ -1,5 +1,7 @@
 """FFmpeg sources, with a Python program in place of ffmpeg. The names are those of specs/audio-player."""
 
+import contextlib
+import gc
 import shlex
 import sys
 import threading
@@ -86,3 +88,15 @@ def test_stop_survives_a_half_built_source(rig):
     rig.vc.stop()
     player.join(PATIENCE)
     assert rig.ended == [('audio', None)]
+
+
+# CleanupBeforeSpawn: the arguments are refused before there is a child process.
+
+
+def test_a_refused_source_is_collected_quietly(monkeypatch):
+    unraisable = []
+    monkeypatch.setattr(sys, 'unraisablehook', lambda args: unraisable.append(repr(args.exc_value)))
+    with contextlib.suppress(TypeError):
+        discord.FFmpegPCMAudio('audio.mp3', pipe=True)
+    gc.collect()
+    assert not unraisable, unraisable
