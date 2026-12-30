@@ -12,8 +12,8 @@ leaves when it ends. Most of what goes wrong here is one view's end or edit touc
 
 Three models in TLA+ describe this. TLC, their checker, tries every possible order of events. They found ten bugs in
 commit `6a4a72e4`. So far, the library here has the fixes for `CancelledWait`, `MadeOutsideLoop`, `EndTakesOthers`,
-`ModalCrossUser`, `OneMessageRemembered`, `SharedDynamic`, `TimeoutChange` and `UnguardedEdit`. "Today" and "as
-written", in this folder, mean that commit.
+`ModalCrossUser`, `OneMessageRemembered`, `SharedDynamic`, `TimeoutChange`, `UnguardedEdit` and `OverlappingEdits`.
+"Today" and "as written", in this folder, mean that commit.
 
 ## What is modeled
 
@@ -240,7 +240,7 @@ The bounds: every bug needs at most two views or modals, two messages, three req
 From the repository root:
 
 ```
-python -m pytest tests/test_view_store.py tests/test_view_callbacks.py
+python -m pytest tests/test_view_store.py tests/test_view_callbacks.py tests/test_view_end_to_end.py
 ```
 
 - `tests/test_view_store.py` has a section for each bug that is fixed here, for two mistakes that a fix could make, and
@@ -249,6 +249,8 @@ python -m pytest tests/test_view_store.py tests/test_view_callbacks.py
 - `tests/test_view_callbacks.py` runs user code at awkward moments: `stop`, `edit`, `send`, `add_item`, `remove_item`,
   `clear_items` and a new `timeout`, each from the callback, `interaction_check`, `on_error` and `on_timeout`. It also
   checks that ended views and modals can be garbage collected.
+- `tests/test_view_end_to_end.py` logs a `Bot` in to a fake Discord on 127.0.0.1. Buttons are clicked while an edit is on
+  its way, a menu is replaced and times out, and a form is opened again and again.
 
 ## Known limits
 

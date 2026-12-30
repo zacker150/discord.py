@@ -80,6 +80,8 @@ Views and modals:
   timeout runs out.
 - Don't undo changes of a view with an older update of its message while
   :meth:`Interaction.edit_original_response` or :meth:`WebhookMessage.edit` is under way.
+- Don't undo changes of a view with an older update of its message while several edits of
+  the message are under way.
 
 The fork requires Python 3.10 or newer and validates CI on Python 3.14.
 Install the ``voice`` extra for DAVE support. Free-threaded Python is not yet
