@@ -236,6 +236,8 @@ class VoiceConnectionState:
         self.dave_pending_transitions: Dict[int, int] = {}
         self.dave_downgraded: bool = False
         self.dave_known_user_ids: Set[int] = set()
+        # The server may send it before there is a session, or while the session can't take it.
+        self.dave_external_sender: Optional[bytes] = None
 
         self._state: ConnectionFlowState = ConnectionFlowState.disconnected
         self._expecting_disconnect: bool = False
@@ -288,7 +290,22 @@ class VoiceConnectionState:
     @property
     def can_encrypt(self) -> bool:
         with self.dave_lock:
-            return self.dave_protocol_version != 0 and self.dave_session is not None and self.dave_session.ready
+            return (
+                self.dave_protocol_version != 0 and self.dave_session is not None and self._dave_has_key(self.dave_session)
+            )
+
+    @staticmethod
+    def _dave_has_key(session: davey.DaveSession) -> bool:
+        # Since davey 0.2.0 a ready session can be without a key.
+        return getattr(session, 'can_encrypt', session.ready)
+
+    def _prepare_transition(self, transition_id: int, protocol_version: int) -> None:
+        """Get ready for a transition. Must be called with ``dave_lock`` held."""
+        if transition_id != 0:
+            self.dave_pending_transitions[transition_id] = protocol_version
+        # davey before 0.2.0 installs the keys as soon as it processes a commit or welcome.
+        if self.dave_session is not None and hasattr(self.dave_session, 'prepare_transition'):
+            self.dave_session.prepare_transition(transition_id, protocol_version)
 
     def _reset_dave_state(self) -> None:
         with self.dave_lock:
@@ -304,6 +321,7 @@ class VoiceConnectionState:
                 self.dave_pending_transitions.clear()
                 self.dave_downgraded = False
                 self.dave_known_user_ids.clear()
+                self.dave_external_sender = None
 
     def _log_dave_ready(self) -> None:
         with self.dave_lock:
@@ -330,6 +348,9 @@ class VoiceConnectionState:
                 else:
                     self.dave_session = davey.DaveSession(self.dave_protocol_version, self.user.id, channel.id)
                 assert self.dave_session is not None
+                if self.dave_external_sender is not None:
+                    # davey refuses a new one while it's in a group, and then keeps the old one.
+                    self.dave_session.set_external_sender(self.dave_external_sender)
                 key_package = self.dave_session.get_serialized_key_package()
             else:
                 if self.dave_session is not None:
@@ -351,27 +372,38 @@ class VoiceConnectionState:
         await self.ws.send_as_json(payload)
         await self.reinit_dave_session()
 
-    async def _execute_transition(self, transition_id: int) -> None:
+    async def _execute_transition(self, transition_id: int) -> bool:
         with self.dave_lock:
             _log.debug('Executing transition id %d', transition_id)
             if transition_id not in self.dave_pending_transitions:
                 _log.warning("Received execute transition, but we don't have a pending transition for id %d", transition_id)
-                return
+                return False
 
+            protocol_version = self.dave_pending_transitions.pop(transition_id)
+            if self.dave_session is not None and hasattr(self.dave_session, 'execute_transition'):
+                self.dave_session.execute_transition(transition_id)
+            self._transition_executed(protocol_version)
+            _log.debug('Transition id %d executed', transition_id)
+            self._log_dave_ready()
+            return True
+
+    def _transition_executed(self, protocol_version: int) -> None:
+        with self.dave_lock:
             old_version = self.dave_protocol_version
-            self.dave_protocol_version = self.dave_pending_transitions.pop(transition_id)
+            self.dave_protocol_version = protocol_version
+            if protocol_version == 0 and hasattr(self.dave_session, 'execute_transition'):
+                self.dave_session_generation += 1  # davey dropped the group.
 
             if old_version != self.dave_protocol_version and self.dave_protocol_version == 0:
                 self.dave_downgraded = True
                 _log.info('DAVE Session downgraded')
-            elif self.dave_protocol_version > 0 and self.dave_downgraded:
-                self.dave_downgraded = False
+            elif self.dave_protocol_version > 0:
+                # Always: a downgrade that was announced and never executed opened it too. This never extends it.
                 if self.dave_session:
                     self.dave_session.set_passthrough_mode(False, 10)
-                _log.info('DAVE Session upgraded')
-
-            # In the future, the session should be signaled too, but for now theres just v1
-            _log.debug('Transition id %d executed', transition_id)
+                if self.dave_downgraded:
+                    self.dave_downgraded = False
+                    _log.info('DAVE Session upgraded')
 
     async def voice_state_update(self, data: GuildVoiceStatePayload) -> None:
         channel_id = data['channel_id']
@@ -403,6 +435,10 @@ class VoiceConnectionState:
 
             else:
                 self.state = ConnectionFlowState.got_both_voice_updates
+
+                # we were moved
+                if channel_id != self.voice_client.channel.id:
+                    self._update_voice_channel(channel_id)
             return
 
         if self.state is ConnectionFlowState.connected:
@@ -585,9 +621,10 @@ class VoiceConnectionState:
             # Discord can't confirm a leave it never got.
             wait = False
         finally:
+            # Before the reset: a reset state looks like an unencrypted call to the player.
+            self.state = ConnectionFlowState.disconnected
             if cleanup:
                 self._reset_dave_state()
-            self.state = ConnectionFlowState.disconnected
             self._socket_reader.pause()
 
             # Stop threads before we unlock waiters so they end properly
