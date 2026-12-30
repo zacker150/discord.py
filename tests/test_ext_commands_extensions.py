@@ -713,6 +713,36 @@ async def test_older_cancellations_do_not_interrupt_hooks(bot, ext, gates):
     assert registered(bot, 'ext_a') == {}
 
 
+@pytest.mark.parametrize('earlier', [0, 1, 2])
+async def test_only_cancellations_during_the_unload_count(bot, ext, gates, earlier):
+    """The caller ignored some cancellations before. The next one ends one hook, and only the one after that ends the others.
+
+    The second half happens in another unload inside of teardown, which has to know about the first one."""
+    ext('ext_a.py', "NAMES = ['A', 'B']\n" + WAITING_COGS + "async def teardown(bot): await bot.unload_extension('ext_b')\n")
+    ext('ext_b.py', "NAMES = ['C', 'D', 'E', 'F']\n" + WAITING_COGS)
+    await bot.load_extension('ext_a')
+    await bot.load_extension('ext_b')
+
+    async def caller():
+        for _ in range(earlier):
+            asyncio.current_task().cancel()
+            try:
+                await asyncio.sleep(0)
+            except asyncio.CancelledError:
+                pass
+        await bot.unload_extension('ext_a')
+
+    task = await gates.start(caller())
+    task.cancel()
+    for name in 'BC':
+        await gates.until(name)
+        gates.release(name)
+    await gates.until('D')
+    await cancel(task)
+    assert gates.log == ['A', 'B', 'B ends', 'C', 'C ends', 'D', 'E', 'F']
+    assert registered(bot, 'ext_a') == registered(bot, 'ext_b') == {}
+
+
 async def test_overrides_of_add_cog_and_remove_cog_are_called_and_may_fail(ext, gates):
     class Bot(commands.Bot):
         async def add_cog(self, cog, /, **kwargs):
@@ -920,6 +950,35 @@ async def test_roll_back_restores_groups_that_setup_updates(bot, ext, gates):
     assert names(bot) == before == (['admin', 'admin ban', 'mixed', 'mixed sub'], ['mixed', 'mixed sub'])
 
 
+@pytest.mark.parametrize('first', [1, 2], ids=['always', 'in the roll-back'])
+@pytest.mark.parametrize('update', ["nested.update(help='new')", "nested.update(name='other')", 'one.update()'])
+async def test_roll_back_restores_nested_groups_that_setup_updates(bot, ext, gates, update, first):
+    """An update makes a new slash half, but the group around it keeps the old one. A first load does the same."""
+    source = f"""
+@commands.hybrid_group()
+async def mixed(ctx): pass
+@mixed.group()
+async def nested(ctx): pass
+@nested.command()
+async def one(ctx): pass
+async def setup(bot):
+    gates.calls += 1
+    if gates.calls >= {first}: {update}
+    bot.add_command(mixed)
+"""
+    ext('ext_a.py', source)
+    await bot.load_extension('ext_a')
+    before = bot.tree.get_command('mixed').get_command('nested').get_command('one')
+    text, slash = names(bot)
+    ext('ext_a.py', 'raise RuntimeError')
+    assert await outcome(bot.reload_extension('ext_a')) == 'ExtensionFailed'
+    if update != "nested.update(name='other')":
+        assert names(bot)[0] == text
+    # what an interaction with "/mixed nested one" looks for
+    assert bot.tree.get_command('mixed').get_command('nested').get_command('one') is before
+    assert names(bot)[1] == slash
+
+
 async def test_roll_back_restores_the_subcommand_of_another_extension(bot, ext):
     ext('ext_a.py', GROUPS)
     ext(
@@ -962,24 +1021,107 @@ async def setup(bot): bot.add_command(admin)
     assert registered(bot, 'ext_a') == {}
 
 
-async def test_group_survives_an_unload_that_fails_halfway(ext, gates):
-    """An overridden remove_command refuses the group. The extension stays loaded, so the group has to stay whole."""
+@pytest.mark.parametrize('once', [True, False])
+@pytest.mark.parametrize('when', ['before', 'after'])
+@pytest.mark.parametrize('what', ['remove_cog', 'remove_command'])
+@pytest.mark.parametrize('operation', ['unload', 'reload', 'load'])
+async def test_overrides_that_fail_do_not_stop_an_unload(ext, gates, operation, what, when, once):
+    """The error comes before or after the override has called the original. Nothing may stay, or everything has to come back."""
+
+    def fail(place):
+        if place in gates.fail:
+            if once:
+                gates.fail.clear()
+            raise RuntimeError(place)
 
     class Bot(commands.Bot):
+        async def remove_cog(self, name, /, **kwargs):
+            fail('remove_cog before')
+            await super().remove_cog(name, **kwargs)
+            fail('remove_cog after')
+
         def remove_command(self, name, /):
-            if gates.fail:
-                raise RuntimeError(name)
-            return super().remove_command(name)
+            fail('remove_command before')
+            super().remove_command(name)
+            fail('remove_command after')
 
     bot = make_bot(Bot)
-    ext('ext_a.py', GROUPS)
+    source = (
+        GROUPS
+        + """
+class One(commands.Cog):
+    def bot_check(self, ctx): return True
+    @commands.Cog.listener()
+    async def on_one(self): pass
+    @commands.command()
+    async def one(self, ctx): pass
+    @commands.hybrid_command()
+    async def both(self, ctx): pass
+class Two(commands.Cog): pass
+_setup = setup
+async def setup(bot):
+    await _setup(bot)
+    await bot.add_cog(One())
+    await bot.add_cog(Two())
+    if 'setup' in gates.fail: raise ValueError
+async def teardown(bot): gates.log.append('teardown')
+"""
+    )
+    ext('ext_a.py', source)
+    if operation == 'load':
+        gates.fail.update({'setup', f'{what} {when}'})
+        assert await outcome(bot.load_extension('ext_a')) == 'ExtensionFailed'
+    else:
+        await bot.load_extension('ext_a')
+        before = registered(bot, 'ext_a')
+        groups = group_tree(bot)[0]
+        gates.fail.add(f'{what} {when}')
+        with pytest.raises(RuntimeError, match=f'{what} {when}'):
+            await getattr(bot, f'{operation}_extension')('ext_a')
+    assert registered(bot, 'ext_a') == (before if operation == 'reload' else {})
+    if operation == 'reload':
+        after = group_tree(bot)[0]
+        assert (sorted(after), after['mixed sub']) == (sorted(groups), groups['mixed sub'])
+    assert gates.log == ['teardown']
+
+
+async def test_group_that_can_not_be_emptied_does_not_stop_an_unload(bot, ext, gates):
+    source = """
+class Refuses(commands.Group):
+    def remove_command(self, name, /): raise RuntimeError(name)
+@commands.group(cls=Refuses)
+async def admin(ctx): pass
+@admin.command()
+async def ban(ctx): pass
+async def on_x(): pass
+async def setup(bot):
+    bot.add_command(admin)
+    bot.add_listener(on_x)
+async def teardown(bot): gates.log.append('teardown')
+"""
+    ext('ext_a.py', source)
     await bot.load_extension('ext_a')
-    before = group_tree(bot)
-    for operation in (bot.unload_extension, bot.reload_extension):
-        gates.fail.add('remove')
-        assert await outcome(operation('ext_a')) == 'RuntimeError'
-        gates.fail.clear()
-        assert (list(bot.extensions), group_tree(bot)) == (['ext_a'], before)
+    with pytest.raises(RuntimeError, match='ban'):
+        await bot.unload_extension('ext_a')
+    assert (registered(bot, 'ext_a'), gates.log) == ({}, ['teardown'])
+
+
+async def test_override_of_remove_cog_that_is_cancelled(ext, gates):
+    class Bot(commands.Bot):
+        async def remove_cog(self, name, /, **kwargs):
+            await gates.wait(name)
+            await super().remove_cog(name, **kwargs)
+
+    bot = make_bot(Bot)
+    ext('ext_a.py', TWO_COGS.format(version=1))
+    await bot.load_extension('ext_a')
+    task = await gates.start(bot.unload_extension('ext_a'))
+    task.cancel()
+    await gates.until('Two')
+    gates.release('Two')
+    await asyncio.wait([task], timeout=5)
+    assert task.cancelled()
+    assert registered(bot, 'ext_a') == {}
 
 
 @pytest.mark.parametrize('how', ['cancelled', 'fails'])
@@ -1070,6 +1212,41 @@ async def test_failed_load_keeps_what_was_imported_before(bot, ext, failure):
     assert (sys.modules.get('ext_p'), sys.modules.get('ext_p.tool')) == (package, tool)
 
 
+@pytest.mark.parametrize('failure', ['import', 'no setup', 'setup', 'teardown', 'cancelled'])
+async def test_failed_load_leaves_no_submodules_in_packages_that_stay(bot, ext, gates, failure):
+    """The import system makes a submodule an attribute of its package, where the next import would find it."""
+    ext('ext_p/__init__.py', '')
+    ext('ext_p/parts/__init__.py', 'def remember(x):\n    global value\n    value = x\n')
+    ext('ext_p/parts/tool.py', '')
+    ext('ext_p/parts/good.py', 'VALUE = 1\nfrom . import remember\nremember(commands)\n')
+    ext('ext_p/parts/bad.py', 'raise RuntimeError\n')
+    tool = importlib.import_module('ext_p.parts.tool')
+    parts = sys.modules['ext_p.parts']
+    sys.modules['ext_p.parts.blocked'] = None  # Python allows this, to make an import fail
+    source = {
+        'import': 'from .parts import good, bad\n',
+        'no setup': 'from .parts import good\n',
+        'setup': 'from .parts import good\nasync def setup(bot): raise RuntimeError\n',
+        'teardown': """
+            async def setup(bot): raise RuntimeError
+            async def teardown(bot): from .parts import good
+            """,
+        'cancelled': 'from .parts import good\nasync def setup(bot): await gates.wait("setup")\n',
+    }[failure]
+    ext('ext_p/__init__.py', source)
+    task = await gates.start(bot.load_extension('ext_p'))
+    if failure == 'cancelled':
+        await cancel(task)
+    else:
+        assert await outcome(task) in ('ExtensionFailed', 'NoEntryPointError')
+    assert sys.modules['ext_p.parts'] is parts
+    assert (sys.modules['ext_p.parts.tool'], parts.tool, parts.value) == (tool, tool, commands)
+    ext('ext_p/parts/good.py', 'VALUE = 2\n')
+    ext('ext_p/__init__.py', 'from .parts import good\nasync def setup(bot): pass\n')
+    await bot.load_extension('ext_p')
+    assert bot.extensions['ext_p'].good.VALUE == 2
+
+
 async def test_reload_reads_submodules_again(bot, ext):
     ext('ext_p/__init__.py', 'async def setup(bot):\n    from .cog import C\n    await bot.add_cog(C())\n')
     ext('ext_p/cog.py', 'class C(commands.Cog):\n    version = 1\n')
@@ -1114,6 +1291,53 @@ async def test_extension_in_an_extension_stays_complete(bot, ext):
     assert (sys.modules['ext_p.child'], sys.modules['ext_p.child.part']) == (child, part)
     await bot.unload_extension('ext_p.child')
     assert registered(bot, 'ext_p') == {}
+
+
+@pytest.mark.parametrize('broken', [False, True])
+async def test_roll_back_reads_an_extension_in_the_extension_again(bot, ext, broken):
+    """The old setup of ext_p loads ext_p.child from its present files. None of them may come from the old version."""
+    ext(
+        'ext_p/__init__.py',
+        """
+        async def setup(bot): await bot.load_extension('ext_p.child')
+        async def teardown(bot): await bot.unload_extension('ext_p.child')
+        """,
+    )
+    ext('ext_p/child/__init__.py', 'from .part import OLD as VALUE\nasync def setup(bot): pass\n')
+    ext('ext_p/child/part.py', 'OLD = 1\n')
+    await bot.load_extension('ext_p')
+    parent = bot.extensions['ext_p']
+    ext('ext_p/__init__.py', 'raise RuntimeError')
+    ext('ext_p/child/__init__.py', 'from .part import NEW as VALUE\nasync def setup(bot): pass\n')
+    ext('ext_p/child/part.py', 'raise RuntimeError' if broken else 'NEW = 2\n')
+    with pytest.raises(commands.ExtensionFailed) as info:
+        await bot.reload_extension('ext_p')
+    if broken:
+        assert info.value.name == 'ext_p.child'
+        assert registered(bot, 'ext_p') == {}
+    else:
+        assert info.value.name == 'ext_p'
+        assert (bot.extensions['ext_p'], bot.extensions['ext_p.child'].VALUE) == (parent, 2)
+
+
+async def test_failed_load_keeps_an_extension_that_setup_has_loaded(bot, ext):
+    """ext_p.parts was imported before, so it stays. Its attribute "child" is not the module that became the extension."""
+    ext('ext_p/__init__.py', '')
+    ext('ext_p/parts/__init__.py', '')
+    ext('ext_p/parts/child.py', EMPTY)
+    parts = importlib.import_module('ext_p.parts')
+    source = """
+        from .parts import child
+        async def setup(bot):
+            await bot.load_extension('ext_p.parts.child')
+            raise RuntimeError
+        """
+    ext('ext_p/__init__.py', source)
+    assert await outcome(bot.load_extension('ext_p')) == 'ExtensionFailed'
+    assert sys.modules['ext_p.parts'] is parts
+    from ext_p.parts import child  # type: ignore
+
+    assert child is bot.extensions['ext_p.parts.child'] is sys.modules['ext_p.parts.child']
 
 
 async def test_extension_in_an_extension_that_is_being_loaded(bot, ext, gates):

@@ -139,8 +139,8 @@ def _set_variable(variable: contextvars.ContextVar[Any], value: Any) -> Iterator
             variable.reset(token)
 
 
-# Some groups, each with a copy of its _get_tables
-_Subcommands = List[Tuple[GroupMixin[Any], List[Dict[str, Any]]]]
+# Some groups, each with its _get_tables and a copy of each
+_Subcommands = List[Tuple[GroupMixin[Any], List[Tuple[Dict[str, Any], Dict[str, Any]]]]]
 
 
 def _get_tables(group: GroupMixin[Any]) -> List[Dict[str, Any]]:
@@ -153,7 +153,7 @@ def _get_tables(group: GroupMixin[Any]) -> List[Dict[str, Any]]:
 
 def _copy_subcommands(group: GroupMixin[Any]) -> _Subcommands:
     # Includes the groups inside of the group
-    copies: _Subcommands = [(group, [dict(table) for table in _get_tables(group)])]
+    copies: _Subcommands = [(group, [(table, dict(table)) for table in _get_tables(group)])]
     for command in group.commands:
         if isinstance(command, GroupMixin):
             copies.extend(_copy_subcommands(command))
@@ -167,20 +167,24 @@ class _CleanUp:
     nobody wants to wait any more: each step that is left is cancelled where it first has to wait.
     """
 
-    __slots__ = ('error', '_cancellations')
+    __slots__ = ('error', '_cancellations', '_before')
 
     def __init__(self) -> None:
         # What to raise in the end: a cancellation, or else the first error
         self.error: Optional[BaseException] = None
+        current: Any = asyncio.current_task()
         task, cancellations = _cancelled_before.get()
-        self._cancellations: int = cancellations if task is asyncio.current_task() else 0
+        self._cancellations: int = cancellations if task is current else 0
+        # The cancellations that asyncio counts too, but that the caller has caught before
+        self._before: int = current.cancelling() - self._cancellations if hasattr(current, 'cancelling') else 0
 
-    async def run(self, func: Callable[..., Any], *args: Any, ignore_errors: bool = False) -> None:
+    async def run(self, func: Callable[..., Any], *args: Any, ignore_errors: bool = False) -> bool:
+        """Returns whether the step has ended without an error."""
         task: Any = asyncio.current_task()
         cancellations = self._cancellations
         if cancellations and hasattr(task, 'cancelling'):
             # More exact (Python 3.11+), since a step can also raise CancelledError without being cancelled
-            cancellations = task.cancelling()
+            cancellations = task.cancelling() - self._before
         interrupted = False
 
         def interrupt() -> None:
@@ -191,8 +195,9 @@ class _CleanUp:
         # This runs as soon as the step waits, and never if it doesn't
         handle = asyncio.get_running_loop().call_soon(interrupt) if cancellations > 1 else None
         try:
-            with _set_variable(_cancelled_before, (task, self._cancellations)):
+            with _set_variable(_cancelled_before, (task, cancellations)):
                 await func(*args)
+            return True
         except asyncio.CancelledError as e:
             self._cancellations += 1
             if not self.cancelled:
@@ -205,6 +210,16 @@ class _CleanUp:
                 handle.cancel()
             if interrupted and hasattr(task, 'uncancel'):
                 task.uncancel()
+        return False
+
+    @contextlib.contextmanager
+    def step(self) -> Iterator[None]:
+        """For a step that never waits."""
+        try:
+            yield
+        except Exception as e:
+            if self.error is None:
+                self.error = e
 
     @property
     def cancelled(self) -> bool:
@@ -408,15 +423,26 @@ class BotBase(GroupMixin[None]):
         # Removes these commands, but no others with the same names. Command.update can have changed the name and
         # aliases of a command, but not the names that the bot knows it by.
         # A bot can have thousands of commands, so remove_command uses what was found here instead of looking again.
+        # They are all removed, also if an override of remove_command fails. Its first error is raised after that.
+        error: Optional[Exception] = None
         self.__places = self._find_places(commands)
         try:
             for command in commands:
                 # The first remove_command is enough, unless the names have changed
                 for name in (command.name, *self.__places[command][0]):
                     if self.all_commands.get(name) is command:
-                        self.remove_command(name)
+                        try:
+                            self.remove_command(name)
+                        except Exception as e:
+                            if error is None:
+                                error = e
+                            if self.all_commands.get(name) is command:
+                                # it has failed before it called this
+                                BotBase.remove_command(self, name)
         finally:
             self.__places = {}
+        if error is not None:
+            raise error
 
     def hybrid_command(
         self,
@@ -1069,10 +1095,21 @@ class BotBase(GroupMixin[None]):
     def _get_modules(self, name: str) -> Dict[str, types.ModuleType]:
         return {key: module for key, module in list(sys.modules.items()) if self._owns_module(name, key)}
 
-    def _restore_modules(self, name: str, modules: Dict[str, types.ModuleType]) -> None:
+    def _restore_modules(
+        self, name: str, modules: Dict[str, types.ModuleType], attributes: Mapping[str, Set[str]] = {}
+    ) -> None:
         for key in self._get_modules(name):
             del sys.modules[key]
         sys.modules.update({key: module for key, module in modules.items() if self._owns_module(name, key)})
+
+        # An import also makes a module an attribute of its package, and "from package import module" looks there first.
+        # So packages that stay may not keep the modules that have just been removed.
+        for key, before in attributes.items():
+            package = vars(modules[key])
+            for attribute in package.keys() - before:
+                module, submodule = package[attribute], f'{key}.{attribute}'
+                if getattr(module, '__name__', None) == submodule and sys.modules.get(submodule) is not module:
+                    del package[attribute]
 
     async def _remove_module_references(self, name: str, clean_up: _CleanUp) -> _Subcommands:
         # find all references to the module
@@ -1080,17 +1117,21 @@ class BotBase(GroupMixin[None]):
         for cogname, cog in self.__cogs.copy().items():
             # the name can belong to another cog by now
             if self._owns_module(name, cog.__module__) and self.__cogs.get(cogname) is cog:
-                await clean_up.run(self.remove_cog, cogname)
+                if not await clean_up.run(self.remove_cog, cogname) and self.__cogs.get(cogname) is cog:
+                    # an override has failed before it called this
+                    await clean_up.run(BotBase.remove_cog, self, cogname)
 
         # remove all the commands from the module
         subcommands: _Subcommands = []
         owned = {cmd: None for cmd in self.all_commands.values() if self._owns_module(name, cmd.module)}
-        self._remove_commands(owned)
+        with clean_up.step():
+            self._remove_commands(owned)
         for cmd in owned:
             if isinstance(cmd, GroupMixin):
                 # a roll-back adds the same group again. It has to be empty then, since setup may fill it
-                subcommands.extend(_copy_subcommands(cmd))
-                cmd.recursively_remove_all_commands()
+                with clean_up.step():
+                    subcommands.extend(_copy_subcommands(cmd))
+                    cmd.recursively_remove_all_commands()
 
         # remove all the listeners from the module
         for event_list in self.extra_events.copy().values():
@@ -1128,18 +1169,19 @@ class BotBase(GroupMixin[None]):
     async def _load_from_module_spec(self, spec: importlib.machinery.ModuleSpec, key: str) -> None:
         # precondition: key not in self.__extensions
         modules = self._get_modules(key)
+        attributes = {name: set(vars(module)) for name, module in modules.items() if isinstance(module, types.ModuleType)}
         lib = importlib.util.module_from_spec(spec)
         sys.modules[key] = lib
         try:
             spec.loader.exec_module(lib)  # type: ignore
         except Exception as e:
-            self._restore_modules(key, modules)
+            self._restore_modules(key, modules, attributes)
             raise errors.ExtensionFailed(key, e) from e
 
         try:
             setup = getattr(lib, 'setup')
         except AttributeError:
-            self._restore_modules(key, modules)
+            self._restore_modules(key, modules, attributes)
             raise errors.NoEntryPointError(key)
 
         clean_up = _CleanUp()
@@ -1149,7 +1191,7 @@ class BotBase(GroupMixin[None]):
             return
 
         await self._unload_module(lib, key, clean_up)
-        self._restore_modules(key, modules)
+        self._restore_modules(key, modules, attributes)
         if isinstance(clean_up.error, Exception):
             raise errors.ExtensionFailed(key, clean_up.error) from clean_up.error
         clean_up.finish()
@@ -1359,10 +1401,12 @@ class BotBase(GroupMixin[None]):
             await lib.setup(self)
             # put back the subcommands that decorators had added, unless setup used their name for another one
             for group, copies in subcommands:
-                for current, before in zip(_get_tables(group), copies):
+                # if setup has updated the group, then the group around it still has the old slash half
+                now = [(table, copy) for table, (_, copy) in zip(_get_tables(group), copies)]
+                for table, before in now + copies:
                     for key, command in before.items():
-                        if key not in current and current.get(command.name, command) is command:
-                            current[key] = command
+                        if key not in table and table.get(command.name, command) is command:
+                            table[key] = command
 
         clean_up = _CleanUp()
         await clean_up.run(setup)
