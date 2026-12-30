@@ -1214,6 +1214,30 @@ async def test_wait_until_ready_from_before_close(world):
         await closed(client, task)
 
 
+# ClearDuringClose: clear() while the client is closing lets the old closing end the reopened client
+
+
+@pytest.mark.asyncio
+async def test_clear_raises_while_closing(world):
+    client, gate = world.client(), world.gate()
+    await clean_up_with(client, gate)
+    task, _ = await world.connected(client)
+    impatient = asyncio.create_task(client.close())
+    await gate.reached()
+
+    with pytest.raises(discord.ClientException, match='closing'):
+        client.clear()
+    assert client.is_closed()
+    assert client.is_ready()
+    assert client.user is not None
+
+    gate.open()
+    await ended(impatient, 'close()')
+    await ended(task, 'start() to return')
+    client.clear()
+    assert not client.is_closed()
+
+
 # ReturnsWhileClosing: start() returns while the client is still closing, so a clear() after it breaks the client
 
 
@@ -1509,6 +1533,22 @@ async def test_dispatch_from_another_thread(world, own_loop):
 
 
 @pytest.mark.asyncio
+async def test_clear_while_connected_keeps_the_connection(world):
+    client = world.client()
+    task, first = await world.connected(client)
+
+    client.clear()
+    assert client.user is None
+    await settle()
+    assert not first.closed
+    await send(first, RECONNECT)
+
+    second = await world.connection(2, logged_in=True)
+    assert second.conn.data(RESUME)[0]['session_id'] == '1'
+    await closed(client, task)
+
+
+@pytest.mark.asyncio
 async def test_sharded_client_between_clear_and_start(world):
     class Listening(ShardedClient):
         songs = 0
@@ -1525,6 +1565,32 @@ async def test_sharded_client_between_clear_and_start(world):
     await until(lambda: client.songs == 1, 'on_song_end')
     await close(client)
     await close(client)
+
+
+@pytest.mark.asyncio
+async def test_sharded_close_before_clear(world):
+    # A sharded start() doesn't always wait for the closing. close() does, also if start() has returned
+    client, gate = world.client(ShardedClient, shard_count=1), world.gate()
+    await clean_up_with(client, gate)
+    task, connection = await world.connected(client)
+    closing = asyncio.create_task(client.close())
+    await gate.reached()
+    await send(connection, RECONNECT)
+    await until(lambda: connection.closed, 'the shard to leave')
+    await settle()
+    with pytest.raises(discord.ClientException):
+        client.clear()
+
+    async def close_and_reopen():
+        await client.close()
+        reopen(client)  # at once, without another await
+
+    gate.open()
+    await ended(asyncio.create_task(close_and_reopen()), 'close() and clear()')
+    await ended(closing, 'the first close()')
+    await ended(task, 'start() to return')
+    task, _ = await world.connected(client)
+    await closed(client, task)
 
 
 @pytest.mark.parametrize(
