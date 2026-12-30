@@ -143,7 +143,10 @@ The first two use the real client, state, `DiscordWebSocket` and send limit. Onl
 - If the connection is lost as the library requests the members of a guild, they come after the RESUMED. If that takes
   too long (5 s or more, as for any answer), the guild is announced before that.
 - `on_guild_join` also comes for a guild that is joined before `on_ready`. That used to be `on_guild_available`.
-- If a guild goes down or is left while its members load, `on_guild_available` doesn't come.
+- If a new session starts before `on_guild_join`, the event comes in the new session, with the new `Guild` object. It used
+  to come with the old one, or `on_guild_available` came instead.
+- If a guild goes down or is left while its members load, `on_guild_available` doesn't come. `on_guild_join` still comes
+  for a guild that goes down, if the bot has just joined it.
 
 ### Known limits
 
