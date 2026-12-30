@@ -53,9 +53,10 @@ Line numbers without a file are in `discord/interactions.py`; the other response
 
 ## Proposed fixes
 
-The model describes these. `proposed/fixes.patch` is a prototype. With it, `repro.py --fixed` shows none of the bugs and
-all 416 existing tests pass. Pyright 1.1.394, the version CI pins, reports no errors. The patch is not applied to the
-library.
+The model describes these. `proposed/fixes.patch` is a prototype. It goes on top of the webhook limiter's fix:
+`specs/webhook-ratelimit/fix.patch` of branch `tla/webhook-ratelimit`, commit `b6275b8a`. Neither is applied to the library.
+With both, `repro.py --fixed` shows none of the bugs, all 416 existing tests pass, and so do the 118 tests of the limiter's
+fix. Pyright 1.1.394, the version CI pins, reports no errors.
 
 **Existing code comes first.** An `except` clause that catches an error today still catches it, and the patch makes no
 private message public. There is one known exception, a second delivery combined with a lost reply (see below).
@@ -152,7 +153,7 @@ change at all. "Message" stands for `response.send_message`, "loses" for a 40060
   (`LimitShownTwice`).
 - **A second delivery can still answer** if one of its own requests ended without a clear answer. It may then believe
   that the accepted response is its own (`LimitDuplicateAfterFault`). A timeout while the request still waited for the
-  adapter's lock counts as unclear too, although nothing was sent.
+  adapter's lock or for the rate limit counts as unclear too, although nothing was sent.
 - **A second delivery can use up a private follow-up.** This is the same case with a private defer: the first delivery
   defers privately, and the second one's public `ctx.send()` gets no clear answer at first. Its follow-up takes the private
   place, and the first delivery's next message is public unless it asks to be private itself
@@ -204,15 +205,18 @@ cancel in that sleep has two effects:
   of the webhook rate limit model (branch `tla/webhook-ratelimit`, `specs/webhook-ratelimit`).
 - The reply was read, but `_respond` never sees it. The acknowledgment is lost.
 
-**`DeleteEnds`, `EveryCallReturns`, `CommandEnds` and `KnownIsRecorded` hold only with the fix of that model**, which
-releases the lock later with `call_later` instead of sleeping. The constant `Limiter` selects one of them: `asis` or
-`fixed`. `LimiterDelete`, `LimiterCall`, `LimiterCommand` and `LimiterForgets` show the four failures.
+**`DeleteEnds`, `EveryCallReturns`, `CommandEnds` and `KnownIsRecorded` hold only with the fix of that model.** It returns
+the reply at once, and remembers when the limit resets. The next request to the same webhook waits for that time before it
+is sent. The constant `Limiter` selects one of them: `asis` or `fixed`. `LimiterDelete`, `LimiterCall`, `LimiterCommand` and
+`LimiterForgets` show the four failures.
+
+The wait of the fixed limiter is not a step of its own here. Discord has not seen the waiting request, so it is in the state
+`post`, or `follow` for a follow-up. A cancel there is covered: in `post` it may leave a request that never arrives.
 
 With that fix, nothing suspends between reading the reply and recording it. `repro/suspensions.py` counts suspensions with
 a real aiohttp client and server on this machine (aiohttp 3.14.5), for both statuses, with and without an upload, and
 with a server that answers before the upload ends. With today's adapter there is one if the limit is used up. With both
-patches there is none. Both patches change `AsyncWebhookAdapter.request`: they conflict in two places, where the retry
-must keep both the new sleep and `unclear = True`.
+patches there is none.
 
 ## Properties
 
@@ -307,9 +311,16 @@ cd specs/interaction-response
 python run_all.py <path to tlc.py>                        # every config, compared with the expected result; `-j 8` runs 8 at once
 python <path to tlc.py> -config MissingLostAck.cfg InteractionResponse.tla      # one config
 ../../.venv/Scripts/python repro/repro.py                 # the bugs, in this checkout
-DISCORD_PY=<checkout with the patch> ../../.venv/Scripts/python repro/repro.py --fixed
-../../.venv/Scripts/python repro/patterns.py ../.. <checkout with the patch>     # user code, before and after
+DISCORD_PY=<checkout with both patches> ../../.venv/Scripts/python repro/repro.py --fixed
+../../.venv/Scripts/python repro/patterns.py ../.. <checkout with both patches>     # user code, before and after
 DISCORD_PY=<checkout> ../../.venv/Scripts/python repro/suspensions.py
+```
+
+A checkout with both patches:
+
+```
+git show b6275b8a:specs/webhook-ratelimit/fix.patch | git apply
+git apply specs/interaction-response/proposed/fixes.patch
 ```
 
 `tlc.py` only wraps `java -cp tla2tools.jar tlc2.TLC`.

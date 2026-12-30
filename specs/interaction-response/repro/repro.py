@@ -29,8 +29,6 @@ from fake_discord import (
     run,
 )
 
-from discord.webhook.async_ import AsyncDeferredLock
-
 logging.disable(logging.CRITICAL)
 
 
@@ -448,49 +446,22 @@ async def private_defer():
 
 async def limiter_leak():
     """Bug LeakedLock of the webhook limiter: a follow-up cancelled in the limiter's sleep blocks the deletion."""
-
-    async def deletion_ran():
-        server = FakeDiscord(['ok', 'limited'])
-        ctx = await make_context(server)
-        await ctx.interaction.response.send_message('hi', delete_after=0.3)
-        before = asyncio.all_tasks()
-        await outcome(asyncio.wait_for(ctx.send('more'), 0.6))
-        await asyncio.sleep(3600)
-        for task in before - {asyncio.current_task()}:
-            task.cancel()
-        return ('delete', 204) in server.log
-
-    return await with_both_limiters(deletion_ran)
+    server = FakeDiscord(['ok', 'limited'])
+    ctx = await make_context(server)
+    await ctx.interaction.response.send_message('hi', delete_after=0.3)
+    before = asyncio.all_tasks()
+    await outcome(asyncio.wait_for(ctx.send('more'), 0.6))
+    await asyncio.sleep(3600)
+    for task in before - {asyncio.current_task()}:
+        task.cancel()
+    return ('delete', 204) in server.log
 
 
 async def limiter_forgets():
     """A timeout in the limiter's sleep, after the reply to an accepted defer was read. Is that known?"""
-
-    async def known():
-        ctx = await make_context(FakeDiscord(['limited']))
-        result = await outcome(asyncio.wait_for(ctx.defer(), 0.6))
-        return said(result), ctx.interaction.response.is_done()
-
-    return await with_both_limiters(known)
-
-
-async def with_both_limiters(scenario):
-    """With the limiter as it is, and with one that never waits while it holds a reply."""
-
-    async def release_later(self, *args):
-        if self.delta:
-            asyncio.get_running_loop().call_later(self.delta, self.lock.release)
-        else:
-            self.lock.release()
-
-    as_is = await scenario()
-    if not hasattr(AsyncDeferredLock(asyncio.Lock()), 'delta'):
-        return as_is  # the checkout has the limiter's own fix
-    original, AsyncDeferredLock.__aexit__ = AsyncDeferredLock.__aexit__, release_later
-    try:
-        return as_is, await scenario()
-    finally:
-        AsyncDeferredLock.__aexit__ = original
+    ctx = await make_context(FakeDiscord(['limited']))
+    result = await outcome(asyncio.wait_for(ctx.defer(), 0.6))
+    return said(result), ctx.interaction.response.is_done()
 
 
 async def delete_task_survives_gc():
@@ -669,8 +640,8 @@ SCENARIOS = [
     (refused_then_sent, *[(50035, 'deferred_channel_message', 5)] * 2),
     (translator_answers, True, True),
     (private_defer, *[('returned', True)] * 2),
-    (limiter_leak, *[(False, True)] * 2),
-    (limiter_forgets, *[(('TimeoutError', False), ('returned', True))] * 2),
+    (limiter_leak, False, True),
+    (limiter_forgets, ('TimeoutError', False), ('returned', True)),
     (delete_task_survives_gc, [], []),
     (defer_twice, RESPONDED, RESPONDED),
     (unanswered_for_three_seconds, 10062, 10062),
