@@ -1,8 +1,8 @@
 ----------------------------- MODULE Gateway -----------------------------
 EXTENDS Integers, Sequences
 CONSTANT Bound, Fault
-VARIABLES turn, x
-vars == <<turn,x>>
+VARIABLES turn, x, sent
+vars == <<turn,x,sent>>
 \* The environment records each attempt even when the server ignores it.
 \* Phase 0 closed, 1 fresh, 2 authenticated, 3 must reconnect.
 \* Log entries 1 READY, 2 update, 3 RESUMED. Position is sequence.
@@ -10,10 +10,10 @@ p == x[1]
 h == x[2]
 b == x[3]
 n == Len(h)
-Init == turn = <<0,FALSE>> /\ x = <<0,<<>>,FALSE,<<>>>>
+Init == sent = 0 /\ turn = <<0,FALSE>> /\ x = <<0,<<>>,FALSE,<<>>>>
 Inputs == (IF p=0 THEN {1} ELSE {2,3,4,5,7,8,9,10,13}
            \cup (IF p=2 THEN {11,12} ELSE {14})
-           \cup {20+k : k \in {j \in 0..(Bound+1): p#1 \/ n<Bound \/ j=0 \/ j>n}})
+           \cup {20+k : k \in {j \in 0..(Bound+1): p#1 \/ n<Bound \/ j=0 \/ j>sent}})
           \cup IF n \in 1..(Bound-1) THEN {6} ELSE {}
 Put(q,l,r,o) == x' = <<q,l,r,o>>
 Stop(clear,o) == Put(0,IF clear THEN <<>> ELSE h,FALSE,o)
@@ -23,7 +23,7 @@ Restore(k) ==
     IF p=2 THEN Stop(FALSE,<<4005>>)
     ELSE IF p=3 THEN Stop(FALSE,<<4003>>)
     ELSE IF n=0 THEN Put(3,h,b,<<-9>>)
-    ELSE IF k=0 \/ k>n THEN Stop(TRUE,<<4007>>)
+    ELSE IF k=0 \/ k>sent THEN Stop(TRUE,<<4007>>)
     ELSE LET suffix == [j \in 1..(n-k) |-> 100*h[k+j]+k+j]
              success == Put(2,Append(h,3),b,Append(IF Fault=13 THEN <<>> ELSE suffix,300+n+1))
          IN IF Fault=2 THEN Put(1,h,b,<<>>)
@@ -45,7 +45,10 @@ Serve(i) ==
       [] i=13 -> Stop(FALSE,<<4001>>)
       [] i=14 -> Stop(FALSE,<<4003>>)
       [] OTHER -> Restore(i-20)
-Attempt(i) == turn' = <<i,~turn[2]>> /\ Serve(i)
+\* S2. Synchronous delivery exposes a prefix. Offline updates extend only h.
+Attempt(i) == /\ turn' = <<i,~turn[2]>>
+              /\ Serve(i)
+              /\ sent' = IF x'[1]=2 THEN Len(x'[2]) ELSE IF x'[2]= <<>> THEN 0 ELSE sent
 Next == \E i \in Inputs: Attempt(i)
 Timer == p#0 /\ (Attempt(2) \/ Attempt(4))
 Spec == Init /\ [][Next]_vars /\ (Fault=14 \/ WF_vars(Timer))
@@ -62,7 +65,7 @@ Delivery == i=6 => x' = <<p,h \o <<2>>,b,IF p=2 THEN <<201+n>> ELSE <<>>>>
 Reconnect == i=10 => x' = <<p,h,b,<<7>>>>
 Valid == i=11 => x' = <<2,h,b,<<9>>>>
 Invalid == (i=12 \/ (i>=20 /\ p=1 /\ n=0)) => x' = <<3,<<>>,b,<<-9>>>>
-Replay == (i>=20 /\ p=1 /\ i-20 \in 1..n) =>
+Replay == (i>=20 /\ p=1 /\ i-20 \in 1..sent) =>
     LET k == i-20
         out == x'[4]
     IN /\ x'[1]=2 /\ x'[2] = h \o <<3>> /\ x'[3]=b
@@ -76,8 +79,29 @@ Errors ==
     /\ (i=13 => x' = <<0,h,FALSE,<<4001>>>>)
     /\ ((i=14 \/ (p=3 /\ (i=5 \/ i>=20))) => x' = <<0,h,FALSE,<<4003>>>>)
     /\ (p=2 /\ (i=5 \/ i>=20) => x' = <<0,h,FALSE,<<4005>>>>)
-    /\ (i>=20 /\ p=1 /\ n>0 /\ i-20 \notin 1..n => x' = <<0,<<>>,FALSE,<<4007>>>>)
-Exact == [][Hello /\ Heartbeat /\ Timeout /\ Ready /\ Delivery /\ Reconnect
+    /\ (i>=20 /\ p=1 /\ n>0 /\ i-20 \notin 1..sent => x' = <<0,<<>>,FALSE,<<4007>>>>)
+\* Independent environment contract, including input availability (H1-S3).
+Initial == /\ turn= <<0,FALSE>> /\ sent=0
+           /\ x= <<0,<<>>,FALSE,<<>>>>
+Shape == /\ DOMAIN x = 1..4 /\ DOMAIN turn = 1..2
+         /\ p \in 0..3 /\ b \in BOOLEAN /\ turn[2] \in BOOLEAN
+         /\ n \in 0..Bound /\ sent \in 0..n
+         /\ \A j \in 1..n: h[j] \in 1..3
+         /\ (p=2 => sent=n)
+Alphabet == (1..14) \cup (20..(21+Bound))
+Allowed(k) ==
+    CASE k=1 -> p=0
+      [] k=6 -> 0<n /\ n<Bound
+      [] k \in {11,12} -> p=2
+      [] k=14 -> p \in {1,3}
+      [] k>=20 -> p#0 /\ ~(p=1 /\ n=Bound /\ k-20 \in 1..sent)
+      [] OTHER -> p#0
+Available == \A k \in Alphabet:
+    Allowed(k) = ENABLED (k \in Inputs /\ Attempt(k) /\ turn' = <<k,~turn[2]>>)
+Reported == /\ i \in Alphabet /\ Allowed(i) /\ turn'[2] # turn[2]
+            /\ sent' = IF x'[2]= <<>> THEN 0 ELSE
+                           IF x'[1]=2 THEN Len(x'[2]) ELSE sent
+Exact == [][Reported /\ Hello /\ Heartbeat /\ Timeout /\ Ready /\ Delivery /\ Reconnect
             /\ Valid /\ Invalid /\ Replay /\ Logout /\ Errors]_vars
 \* H3. Healthy connections may remain open indefinitely.
 Progress == b ~> (~b)

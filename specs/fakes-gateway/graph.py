@@ -21,7 +21,8 @@ def convert(path):
 
             phase, log, owed, output = decode('x')
             action, toggle = decode('turn')
-            states[key] = [phase, log, owed, action, output, toggle]
+            sent = int(value.split('sent = ')[1].split('\\n')[0])
+            states[key] = [phase, log, owed, action, output, toggle, sent]
         elif edge:
             edges.append(edge.groups())
         elif ' -> ' in line or 'label="x =' in line:

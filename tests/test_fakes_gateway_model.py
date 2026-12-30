@@ -4,9 +4,12 @@ from __future__ import annotations
 
 from collections import deque
 import json
+import os
+import pickle
+import random
 from pathlib import Path
 
-from fakes.gateway import Gateway
+from fakes.gateway import Gateway, Policy
 
 GRAPH = Path(__file__).resolve().parents[1] / 'specs/fakes-gateway/gateway.graph'
 BOUND = 4
@@ -28,14 +31,17 @@ def inputs(gw, sid):
     yield from (2, 3, 4, 5, 7, 8, 9, 10, 13)
     yield from ((11, 12) if c.session else (14,))
     for k in range(BOUND + 2):
-        if c.session or size < BOUND or not 1 <= k <= size:
+        if c.session or size < BOUND or not session or k not in session.delivered:
             yield 20 + k
 
 
 class Observer:
+    def clock(self):
+        return self.now
+
     def __init__(self):
         self.now = 0
-        self.gw = Gateway(lambda: self.now)
+        self.gw = Gateway(self.clock, policy=Policy(lifetime=float('inf')))
         self.sid = 'unknown'
         self.logs: dict[str, list] = {}
         self.live = set()
@@ -85,7 +91,7 @@ class Observer:
         log.append(dict(op=0, t=NAMES[kind], s=len(log) + 1, d=data))
 
     def step(self, state):
-        phase, history, owed, i, codes, toggle = state
+        phase, history, owed, i, codes, toggle, sent = state
         c, output = self.drive(i)
         if i == 5 and self.phase == 1:
             expected = str(len(self.logs) + 1)
@@ -142,12 +148,18 @@ class Observer:
             assert session.connection is (c if attached else None)
             if attached:
                 assert c.session is session and session.alive
+        if history:
+            current = self.gw.sessions[self.sid]
+            possible = current.delivered | (c.sent if phase == 2 else set())
+            assert possible == set(range(1, sent + 1))
+        else:
+            assert sent == 0
         assert history == ([NAMES.index(e['t']) for e in self.logs[self.sid]] if self.sid in self.live else [])
 
 
 def test_all_transitions():
     rows = [json.loads(line) for line in GRAPH.read_text().splitlines()]
-    assert rows[0][0] == [0, [], False, 0, [], False]
+    assert rows[0][0] == [0, [], False, 0, [], False, 0]
     links = [{rows[t][0][3]: t for t in edges} for _, edges in rows]
     assert all(len(link) == len(edges) for link, (_, edges) in zip(links, rows))
     paths: dict[int, tuple] = {0: ()}
@@ -161,21 +173,42 @@ def test_all_transitions():
     assert len(paths) == len(rows)
     assert set().union(*links) == set(range(1, 15)) | set(range(20, 22 + BOUND))
 
-    # A second prefix visits the same state with an earlier login and
-    # repeated/interleaved heartbeats. The initial stimulus has no predecessor.
-    for source, path in paths.items():
-        for target in links[source].values():
-            for alternate in range(2 if path else 1):
-                observer = Observer()
-                if alternate:
-                    cursor = 0
-                    for i in (1, 5, 2, 2, 3, 2, 7, 1, 2, 8):
-                        cursor = links[cursor][i]
-                        observer.step(rows[cursor][0])
-                for prior in path:
-                    observer.step(rows[prior][0])
-                assert set(inputs(observer.gw, observer.sid)) == links[source].keys()
-                observer.step(rows[target][0])
+    # Clone only in-process snapshots from the checked breadth-first traversal.
+    for alternate in (False, True):
+        obs = Observer()
+        cursor = 0
+        if alternate:
+            for i in (1, 5, 2, 2, 3, 2, 7, 1, 2, 8):
+                cursor = links[cursor][i]
+                obs.step(rows[cursor][0])
+        snapshots = {0: pickle.dumps(obs)}
+        for source, path in paths.items():
+            prefix = snapshots.pop(source)
+            for target in links[source].values():
+                peer = pickle.loads(prefix)
+                assert peer.gw.now.__self__ is peer
+                if path or not alternate:
+                    assert set(inputs(peer.gw, peer.sid)) == links[source].keys()
+                peer.step(rows[target][0])
+                if paths[target] == path + (target,):
+                    snapshots[target] = pickle.dumps(peer)
+        assert not snapshots
+
+
+def test_walks():
+    rows = [json.loads(line) for line in GRAPH.read_text().splitlines()]
+    seen = set()
+    for seed in range(500 if os.getenv('GATEWAY_LONG') == '1' else 50):
+        rng = random.Random(seed)
+        peer = Observer()
+        cursor = 0
+        for _ in range(80):
+            edges = rows[cursor][1]
+            assert set(inputs(peer.gw, peer.sid)) == {rows[t][0][3] for t in edges}
+            cursor = rng.choice(edges)
+            seen.add(rows[cursor][0][3])
+            peer.step(rows[cursor][0])
+    assert seen == set(range(1, 15)) | set(range(20, 22 + BOUND))
 
 
 def test_repeated():
