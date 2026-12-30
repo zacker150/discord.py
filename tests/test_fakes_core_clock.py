@@ -54,6 +54,17 @@ def test_exact_deadlines(start, delays):
     assert run(trace(), start=start) == sorted(start + d for d in delays)
 
 
+@fake_clock
+async def test_adjacent_deadlines():
+    loop = asyncio.get_running_loop()
+    deadlines = [0.25, 0.25 + 2**-54, 1.0, 1.0 + 2**-52]
+    seen = []
+    for t in deadlines:
+        loop.call_at(t, lambda: seen.append(loop.time()))
+    await until(lambda: len(seen) == len(deadlines))
+    assert seen == deadlines
+
+
 def test_hang():
     async def stuck():
         loop = asyncio.get_running_loop()
@@ -63,6 +74,8 @@ def test_hang():
         finally:
             assert loop.time() == 0
 
+    with pytest.raises(Hang):
+        run(asyncio.sleep(math.inf))
     with pytest.raises(Hang):
         run(stuck())
     with pytest.raises(Hang):
@@ -76,8 +89,10 @@ async def test_turns():
 
     def one():
         events.append('a')
-        loop.call_soon(events.append, 'b')
+        loop.call_soon(loop.call_soon, events.append, 'b')
 
+    with pytest.raises(ValueError):
+        loop.call_at(math.nan, one)
     loop.call_soon(one)
     loop.call_later(300, events.append, 'c')
     await settle()
@@ -97,6 +112,7 @@ def test_cleanup_and_patches():
     async def wait():
         try:
             await asyncio.sleep(30)
+            closed.append('finished without cancellation')
         finally:
             closed.append('task')
 
