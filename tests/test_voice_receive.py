@@ -4,12 +4,15 @@ The server doesn't encrypt what it says: these tests are about which packets arr
 """
 
 import asyncio
+import threading
 
 import pytest
 
 from fakes.clock import until
 from fakes.voice import Call, VoiceServer
 from test_socket_reader import limit_select
+
+from discord.voice_state import SocketReader
 
 PLAIN = dict(legacy=True, peer_version=0)  # No end-to-end encryption
 
@@ -65,3 +68,38 @@ async def test_a_moved_bot_tells_the_new_server_its_own_answer():  # StaleAnswer
         assert new.rules.chosen['port'] == 2222
         await asyncio.wait_for(until(old.bot.is_connected), 5)
         await old.bot.disconnect()
+
+
+@pytest.fixture
+def late_thread(monkeypatch):
+    """The reader's thread starts, but the OS lets it run only once this event is set."""
+    go = threading.Event()
+    run = SocketReader.run
+
+    def late(self):
+        go.wait(10)
+        run(self)
+
+    monkeypatch.setattr(SocketReader, 'run', late)
+    yield go
+    go.set()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_join_leaves_no_thread_behind(late_thread):  # StartupReset
+    async with Call(wait_reader=False, **PLAIN) as call:
+        call.open = False
+        with pytest.raises(ConnectionResetError):
+            await call.join(reconnect=False)
+        late_thread.set()
+        await asyncio.wait_for(until(lambda: not call.reader.is_alive()), 2)
+
+
+@pytest.mark.asyncio
+async def test_a_bot_joins_although_the_thread_is_late(late_thread):  # StartupReset
+    async with Call(wait_reader=False, **PLAIN) as call:
+        joining = asyncio.ensure_future(call.join(reconnect=False, timeout=3))
+        await call.asked.wait()
+        late_thread.set()
+        await joining
+        assert call.bot.is_connected()
