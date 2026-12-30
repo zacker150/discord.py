@@ -1,4 +1,4 @@
-"""The real client, state and gateway classes, with only the network and the clock replaced.
+"""The real client, state and gateway classes for tests, with only the network and the clock replaced.
 
 * `run(coro)` runs on an event loop whose clock jumps to the next timer when nothing else is ready,
   so a 30 second timeout takes no real time and every run is the same.
@@ -6,7 +6,10 @@
   writes to a `FakeSocket`. Events from Discord go through the real `received_message`.
 """
 
+from __future__ import annotations
+
 import asyncio
+import functools
 import gc
 import json
 import selectors
@@ -71,6 +74,7 @@ class FakeSocket:
         self.broken = False  # The transport is closing: writes raise.
         self.blackhole = False  # The peer is gone but the transport doesn't know yet: writes vanish.
         self.close_code = None
+        self.close_takes = 0  # seconds
         self.on_send = None
 
     async def send_str(self, data):
@@ -83,6 +87,7 @@ class FakeSocket:
             await self.on_send(self.sent[-1])
 
     async def close(self, code=1000):
+        await asyncio.sleep(self.close_takes)
         self.closed = True
         self.close_code = code
 
@@ -194,10 +199,23 @@ class World:
         }
         await self.event('GUILD_MEMBERS_CHUNK', data, shard)
 
+    async def resumed(self, shard=0):
+        await self.event('RESUMED', {}, shard)
+
     async def rate_limited(self, request, retry_after, shard=0):
         """Discord refuses a member request."""
         meta = {'guild_id': str(request['guild_id']), 'nonce': request['nonce']}
         await self.event('RATE_LIMITED', {'opcode': 8, 'retry_after': retry_after, 'meta': meta}, shard)
+
+    async def log_in(self, *guilds, shard=0):
+        """READY and small guilds that need no member request, until on_ready."""
+        await self.ready(*guilds, shard=shard)
+        for guild in guilds:
+            await self.guild_create(guild, members=1, shard=shard)
+        await asyncio.sleep(10)
+
+    def chunk(self, guild=1, **kwargs):
+        return asyncio.create_task(self.client.get_guild(guild).chunk(**kwargs))
 
     async def reopen(self):
         """close(), clear() and new connections that have had no READY yet."""
@@ -224,3 +242,13 @@ async def finishes(task, within=3600.0):
     """Whether a task ends by itself within an hour of virtual time."""
     done, _ = await asyncio.wait([task], timeout=within)
     return bool(done)
+
+
+def scenario(function):
+    """Runs a coroutine function as a test. It also fails if a task ended with an exception that nobody handled."""
+
+    @functools.wraps(function)
+    def test(*args, **kwargs):
+        assert run(function(*args, **kwargs)) == []
+
+    return test

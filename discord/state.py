@@ -130,17 +130,17 @@ class ChunkRequest:
         self.buffer: List[Member] = []
         self.waiters: List[asyncio.Future[List[Member]]] = []
         self.ended: bool = False
-        self.error: Optional[Exception] = None
         # The rest is only used by chunk_guild, whose requests are sent again if the answer may be lost.
         self.sending: Optional[asyncio.Task[None]] = None
-        self.ws: Optional[DiscordWebSocket] = None  # What it was sent on. None while a send is only planned.
+        self.ws: Optional[DiscordWebSocket] = None  # What it was last sent on
         self.sent_at: Optional[float] = None
+        self.needed: bool = False  # by the library itself, and not only by the callers of Guild.chunk
+        self.callers: List[asyncio.Future[List[Member]]] = []
 
     def start_over(self, ws: DiscordWebSocket) -> None:
         self.nonce = os.urandom(16).hex()
         self.buffer = []
         self.ws = ws
-        self.sent_at = None
 
     def enable_cache(self) -> None:
         if not self.cache:
@@ -164,10 +164,12 @@ class ChunkRequest:
 
     async def wait(self) -> List[Member]:
         future = self.get_future()
+        self.callers.append(future)
         try:
             return await future
         finally:
             self.waiters.remove(future)
+            self.callers.remove(future)
 
     def get_future(self) -> asyncio.Future[List[Member]]:
         future = self.loop.create_future()
@@ -177,21 +179,22 @@ class ChunkRequest:
         return future
 
     def _resolve(self, future: asyncio.Future[List[Member]]) -> None:
-        if future.done():
-            return
-        if self.error is None:
+        if not future.done():
             future.set_result(self.buffer)
-        else:
-            future.set_exception(self.error)
-            future.exception()  # Nobody may be left to retrieve it
 
-    def done(self, error: Optional[Exception] = None) -> None:
+    def done(self) -> None:
         self.ended = True
-        self.error = error
         if self.sending is not None:
             self.sending.cancel()
         for future in self.waiters:
             self._resolve(future)
+
+    def fail(self, error: Exception) -> None:
+        # Only for those who called Guild.chunk. The library itself waits until the request is sent again.
+        self.sending = None
+        for future in self.callers:
+            if not future.done():
+                future.set_exception(error)
 
 
 _log = logging.getLogger(__name__)
@@ -380,13 +383,18 @@ class ConnectionState(Generic[ClientT]):
                 await self.chunker(request.guild_id, nonce=request.nonce)
                 request.sent_at = self.loop.time()
             except Exception as exc:
-                request.sending = None
-                self._chunk_requests.pop(request.guild_id, None)
-                request.done(exc)
+                request.fail(exc)
+                if request.needed and not self._get_client().is_closed():
+                    _log.warning(
+                        'Failed to request the members of guild ID %s. Trying again when the session is resumed.',
+                        request.guild_id,
+                        exc_info=exc,
+                    )
+                else:
+                    self._chunk_requests.pop(request.guild_id, None)
 
         if request.sending is not None:
             request.sending.cancel()
-        request.ws = None
         request.sending = asyncio.create_task(send())
 
     def _resend_chunk_request(self, request: ChunkRequest) -> None:
@@ -395,12 +403,12 @@ class ConnectionState(Generic[ClientT]):
         delay = 0.0 if request.sent_at is None else max(0.0, request.sent_at + 30.0 - self.loop.time())
         self._send_chunk_request(request, delay)
 
-    def _resend_lost_chunk_requests(self, shard_id: Optional[int]) -> None:
+    def _resend_lost_chunk_requests(self) -> None:
         # All that Discord sent before the RESUMED has been replayed, so an unfinished request may never have arrived.
         for request in self._chunk_requests.values():
-            if (shard_id is None or request.shard_id == shard_id) and request.ws is not None:
-                if request.ws is not self._get_websocket(request.guild_id):
-                    self._resend_chunk_request(request)
+            # It's None for query_members, which has a timeout instead
+            if request.ws is not None and request.ws is not self._get_websocket(request.guild_id):
+                self._resend_chunk_request(request)
 
     def stop(self) -> None:
         """Ends everything that waits for the gateway, once it's closed."""
@@ -710,13 +718,6 @@ class ConnectionState(Generic[ClientT]):
                 await asyncio.wait([future], timeout=timeout)
                 if not future.done():
                     _log.warning('Shard ID %s timed out waiting for chunks for guild_id %s.', guild.shard_id, guild.id)
-                elif future.exception() is not None:
-                    _log.error(
-                        'Shard ID %s failed to request members for guild_id %s.',
-                        guild.shard_id,
-                        guild.id,
-                        exc_info=future.exception(),
-                    )
 
                 self._announce_guild(guild, joined)
 
@@ -724,8 +725,9 @@ class ConnectionState(Generic[ClientT]):
             pass
         else:
             # dispatch the event
-            self.call_handlers('ready')
-            self.dispatch('ready')
+            if not self._get_client().is_closed():
+                self.call_handlers('ready')
+                self.dispatch('ready')
         finally:
             if self._ready_task is asyncio.current_task():
                 self._ready_task = None
@@ -755,7 +757,7 @@ class ConnectionState(Generic[ClientT]):
         self._ready_task = asyncio.create_task(self._delay_ready())
 
     def parse_resumed(self, data: gw.ResumedEvent) -> None:
-        self._resend_lost_chunk_requests(None)
+        self._resend_lost_chunk_requests()
         self.dispatch('resumed')
 
     def parse_message_create(self, data: gw.MessageCreateEvent) -> None:
@@ -1355,23 +1357,27 @@ class ConnectionState(Generic[ClientT]):
     ) -> Union[List[Member], asyncio.Future[List[Member]]]:
         cache = cache or self.member_cache_flags.joined
         request = self._chunk_requests.get(guild.id)
-        sending = None
         if request is None:
             request = ChunkRequest(guild.id, guild.shard_id, self.loop, self._get_guild, cache=cache)
             if self.is_guild_evicted(guild):
                 request.done()
             else:
                 self._chunk_requests[guild.id] = request
-                self._send_chunk_request(request)
-                sending = request.sending
         elif cache:
             request.enable_cache()
 
+        starts = request.sending is None and not request.ended
+        if starts:
+            # It's new, or it failed to send and waits for a RESUMED
+            self._send_chunk_request(request)
+
         if wait:
             return await request.wait()
+        request.needed = True
         future = request.get_future()
-        if sending is not None:
-            await asyncio.wait([sending, future], return_when=asyncio.FIRST_COMPLETED)
+        if starts and request.sending is not None:
+            # The ready task goes no faster than the rate limit of the gateway allows
+            await asyncio.wait([request.sending, future], return_when=asyncio.FIRST_COMPLETED)
         return future
 
     def _chunk_timeout(self, guild: Guild) -> float:
@@ -1390,12 +1396,13 @@ class ConnectionState(Generic[ClientT]):
     async def _chunk_and_dispatch(self, guild: Guild, joined: bool) -> None:
         timeout = self._chunk_timeout(guild)
 
+        async def load() -> None:
+            await (await self.chunk_guild(guild, wait=False))
+
         try:
-            await asyncio.wait_for(self.chunk_guild(guild), timeout=timeout)
+            await asyncio.wait_for(load(), timeout=timeout)
         except asyncio.TimeoutError:
             _log.warning('Somehow timed out waiting for chunks for guild ID %s.', guild.id)
-        except Exception:
-            _log.exception('Failed to request the members of guild ID %s.', guild.id)
 
         self._announce_guild(guild, joined)
 
@@ -1416,12 +1423,11 @@ class ConnectionState(Generic[ClientT]):
 
         cached = self._get_guild(int(data['id']))
         joined = unavailable is not False and cached is None
-        returned = cached is not None and cached.unavailable
         guild = self._get_create_guild(data)
 
         request = self._chunk_requests.get(guild.id)
-        if returned and request is not None and request.ws is not None:
-            # The outage may have swallowed the request.
+        if request is not None:
+            # The guild was unavailable, and that may have swallowed the request
             self._resend_chunk_request(request)
 
         if self._add_ready_state(guild, joined):
@@ -2008,8 +2014,9 @@ class AutoShardedConnectionState(ConnectionState[ClientT]):
         self._ready_tasks = {}
 
         # dispatch the event
-        self.call_handlers('ready')
-        self.dispatch('ready')
+        if not self._get_client().is_closed():
+            self.call_handlers('ready')
+            self.dispatch('ready')
 
     async def _delay_shard_ready(self, shard_id: int) -> None:
         try:
@@ -2045,13 +2052,6 @@ class AutoShardedConnectionState(ConnectionState[ClientT]):
                 await asyncio.wait([future], timeout=timeout)
                 if not future.done():
                     _log.warning('Shard ID %s timed out waiting for chunks for guild_id %s.', guild.shard_id, guild.id)
-                elif future.exception() is not None:
-                    _log.error(
-                        'Shard ID %s failed to request members for guild_id %s.',
-                        guild.shard_id,
-                        guild.id,
-                        exc_info=future.exception(),
-                    )
 
                 self._announce_guild(guild, joined)
 
@@ -2059,7 +2059,8 @@ class AutoShardedConnectionState(ConnectionState[ClientT]):
             pass
         else:
             # dispatch the event
-            self.dispatch('shard_ready', shard_id)
+            if not self._get_client().is_closed():
+                self.dispatch('shard_ready', shard_id)
 
     def parse_ready(self, data: gw.ReadyEvent) -> None:
         if self._ready_task is not None:
@@ -2087,9 +2088,10 @@ class AutoShardedConnectionState(ConnectionState[ClientT]):
                 self.application_id: Optional[int] = utils._get_as_snowflake(application, 'id')
                 self.application_flags: ApplicationFlags = ApplicationFlags._from_value(application['flags'])
 
-        for guild in list(self._guilds.values()):
-            if guild.shard_id == shard_id:
-                self._remove_guild(guild)
+        # The same as Guild.shard_id, which would be slow for this many guilds
+        count = self.shard_count or 1
+        for guild in [guild for guild_id, guild in self._guilds.items() if (guild_id >> 22) % count == shard_id]:
+            self._remove_guild(guild)
 
         for guild_data in data['guilds']:
             self._add_guild_from_data(guild_data)  # type: ignore # _add_guild_from_data requires a complete Guild payload
@@ -2111,9 +2113,8 @@ class AutoShardedConnectionState(ConnectionState[ClientT]):
         for task in self._ready_tasks.values():
             task.cancel()
         self._ready_tasks = {}
-        self._ready_states = {}
 
     def parse_resumed(self, data: gw.ResumedEvent) -> None:
-        self._resend_lost_chunk_requests(data['__shard_id__'])  # type: ignore # This is an internal discord.py key
+        self._resend_lost_chunk_requests()
         self.dispatch('resumed')
         self.dispatch('shard_resumed', data['__shard_id__'])  # type: ignore # This is an internal discord.py key
