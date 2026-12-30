@@ -435,7 +435,10 @@ class VoiceConnectionState:
 
             else:
                 self.state = ConnectionFlowState.got_both_voice_updates
-                self._update_voice_channel(channel_id)
+
+                # we were moved
+                if channel_id != self.voice_client.channel.id:
+                    self._update_voice_channel(channel_id)
             return
 
         if self.state is ConnectionFlowState.connected:

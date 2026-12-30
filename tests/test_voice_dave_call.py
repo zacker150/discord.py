@@ -507,3 +507,15 @@ async def test_bot_is_heard_after_a_move(state_first):
         voice.send(EXTERNAL_SENDER, group.mls.sender)
         assert await group.admit(1)
         assert await group.heard() == 'heard'
+
+
+@pytest.mark.parametrize('state_first', [True, False])
+async def test_joining_keeps_a_channel_that_is_not_cached(state_first):
+    # fetch_guild and fetch_channel give such a channel.
+    async with FakeDiscord() as discord:
+        channel = discord.bot.channel
+        discord.guild.get_channel = lambda id: None
+        discord.state_first = state_first
+        await discord.join()
+        now, discord.bot.channel = discord.bot.channel, channel  # disconnect() needs one.
+        assert now is channel
