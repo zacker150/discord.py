@@ -77,6 +77,8 @@ Starting up and loading members:
 - Don't become ready or announce guilds once :meth:`Client.close` was called, and end
   :meth:`Guild.chunk`. :meth:`AutoShardedClient.is_ready` is ``False`` after it.
 - Don't call :func:`on_ready` early if the client gets three sessions in a row.
+- Don't call :func:`on_ready` early and twice on Python 3.11 and older if the client
+  gets a new session while guilds or members arrive.
 
 .. _vp2p7p1:
 

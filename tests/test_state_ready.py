@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 
 import pytest
 
@@ -397,3 +398,70 @@ async def test_three_readies_in_a_row():
         assert w.count('ready') == 0
         await asyncio.sleep(10)
         assert w.count('ready') == 1
+
+
+async def old_wait_for(awaitable, timeout):
+    """asyncio.wait_for as in Python 3.10 and 3.11. It ignores a cancellation if the result is there already."""
+    loop = asyncio.get_running_loop()
+    waiter = loop.create_future()
+
+    def release(*_):
+        if not waiter.done():
+            waiter.set_result(None)
+
+    timer = loop.call_later(timeout, release)
+    future = asyncio.ensure_future(awaitable)
+    future.add_done_callback(release)
+    try:
+        try:
+            await waiter
+        except asyncio.CancelledError:
+            if future.done():
+                return future.result()
+            future.cancel()
+            raise
+        if not future.done():
+            future.cancel()
+            await asyncio.wait([future])
+        if future.cancelled():
+            raise asyncio.TimeoutError
+        return future.result()
+    finally:
+        timer.cancel()
+
+
+@either_client
+@pytest.mark.parametrize('phase', ['guilds', 'members'])
+@fake_clock
+async def test_old_ready_task_stops(shards, phase, monkeypatch):
+    """A second READY comes in the same moment as the first one's guild or members."""
+    if sys.version_info >= (3, 12):
+        monkeypatch.setattr(asyncio, 'wait_for', old_wait_for)
+    async with World(1, shards=shards, guild_ready_timeout=8) as w:
+        ready = ('ready',) if shards is None else ('shard_ready', 0)
+        await settle()
+        if phase == 'members':
+            await w.up(1, members=HUGE)
+            await asyncio.sleep(9)  # The ready task waits for the members, and the READY ends the request
+            await w.new_session()
+        else:
+            # Only the test can bring them that close together. In between, the client logs in
+            w.behave(hold={'GUILD_CREATE'})
+            await w.up(1)
+            (late,) = w.wire().held
+            parse_ready = w.state.parsers['READY']
+
+            def parse_both(data):
+                w.state.parsers['READY'] = parse_ready
+                w.state.parsers['GUILD_CREATE'](late['d'])
+                parse_ready(data)
+
+            w.state.parsers['READY'] = parse_both
+            await w.new_session()
+            assert w.state.parsers['READY'] is parse_ready
+        await asyncio.sleep(6)
+        await w.up(1)
+        await asyncio.sleep(4)
+        assert w.count(*ready) == 0  # It comes 8 s after the last guild
+        await asyncio.sleep(10)
+        assert w.count(*ready) == 1
