@@ -70,7 +70,7 @@ Lines are those of the original library. Each bug has a config of the same name.
 | RestartOutlivesCancel | The loop runs on | `cancel()` or `stop()` after `restart()`, for example a cog that is unloaded | 417-468 | high | both drop the pending restart | NoRunAfterCancel | yes |
 | RestartLost | `restart()` does nothing and the loop stays dead | `restart()` while `after_loop` cleans up after a cancel | 470 | high | register the restart, only skip the second cancel | RestartHappens | yes |
 | StaleStop | The next run ends without running the body | `start()`, `stop()`, `cancel()` in a row, or `after_loop` raises after `stop()` | 281-286, 386 | medium | `start()` clears the flag | StopOnlyWhenAsked | yes |
-| StopExtraRun | The body runs once more, up to a day later | `stop()` while the loop sleeps | 222-251 | medium | check the flag right before the body, except for a retry | StopIsFinal | no |
+| StopExtraRun | The body runs once more, up to a day later | `stop()` while the loop sleeps | 222-251 | medium | check the flag right before the body, except for a retry | StopIsFinal | yes |
 | ChangeSkipsIteration | An iteration that is due does not run. A `time=` loop also logs a false "Clock drift detected" | `change_interval()` when the time has come but the loop has not woken up yet, for example from another loop with the same `time` | 791-794 | medium | leave an iteration that is due alone | ChangeTakesEffect | no |
 | ChangeIgnored | The loop keeps waiting for the old time | `change_interval()` before the first iteration of a `time=` loop | 790 | medium | recompute then too | ChangeTakesEffect | no |
 | ChangeBurst | Many iterations at once: 720 for a change from 24 h to 60 s after 12 h | `change_interval()` to an interval that is already over | 791 | medium | next iteration = the later of "last + interval" and now | NoInventedBacklog | no |
@@ -92,6 +92,7 @@ counts as a bug here because the new interval never had those iterations, and th
   cancelled cannot restart it. An `after_loop` that keeps its loop alive with `restart()` would otherwise make `cancel()`
   useless. `CheckSelfRestart.cfg` shows this.
 - `stop()` never affects a later run.
+- `stop()` during a sleep: the loop ends when that sleep ends, without another iteration.
 
 ## Known limits, also with every fix
 

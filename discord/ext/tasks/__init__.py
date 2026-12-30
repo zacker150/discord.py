@@ -246,6 +246,10 @@ class Loop(Generic[LF]):
                         await self._try_sleep_until(self._next_iteration)
                         self._next_iteration = self._get_next_sleep_time()
 
+                # stop() was called during the sleep. A failed iteration is still retried.
+                if self._stop_next_iteration and not self._last_iteration_failed:
+                    return
+
                 try:
                     await self.coro(*args, **kwargs)
                     self._last_iteration_failed = False
@@ -425,7 +429,8 @@ class Loop(Generic[LF]):
         r"""Gracefully stops the task from running.
 
         Unlike :meth:`cancel`\, this allows the task to finish its
-        current iteration before gracefully exiting.
+        current iteration before gracefully exiting. If the task is waiting
+        for its next iteration, it exits after that wait without running it.
 
         .. note::
 
@@ -439,6 +444,9 @@ class Loop(Generic[LF]):
 
         .. versionchanged:: 2.0
             Calling this method in :meth:`before_loop` will stop the loop before the initial iteration is run.
+
+        .. versionchanged:: 2.8
+            Calling this method while the task waits for its next iteration no longer runs that iteration.
 
         .. versionchanged:: 2.8
             This now also drops a :meth:`restart` that has not happened yet.
