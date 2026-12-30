@@ -154,6 +154,19 @@ async def clean_up_with(client, run):
     await app_commands.CommandTree(client).set_translator(Cleanup(run))
 
 
+class SlowConnector(aiohttp.TCPConnector):
+    """Stays at a gate while the HTTP session closes. The shards are closed by then, and the session can't be used."""
+
+    def __init__(self, gate):
+        super().__init__(limit=0)
+        self.gate = gate
+
+    async def close(self, **options):
+        closing = super().close(**options)
+        await self.gate()
+        await closing
+
+
 def fail_sends_of(monkeypatch, client, shard, error):
     """Raise this error when the shard sends something on the connection that it has now."""
 
@@ -931,6 +944,41 @@ async def test_start_returns_if_discord_closes_normally_without_reconnect(gatewa
     await gateway.connections[0].close(1000)
     await ended(task, 'start() to return')
     assert client.is_closed()
+
+
+# ErrorAfterClose: start() raises an error, or calls close() again, though the client is already being closed
+
+
+@pytest.mark.asyncio
+async def test_call_for_a_shard_while_closing_does_not_make_start_raise(gateway):
+    gate = gateway.gate()
+    client, task = await started(gateway, connector=SlowConnector(gate))
+    closing = asyncio.create_task(client.close())
+    await gate.reached()
+
+    await client.get_shard(1).connect()
+    await settle()
+    gate.open()
+    await ended(closing, 'close()')
+    await ended(task, 'start() to return')
+    assert client.closes == 1
+
+
+@pytest.mark.asyncio
+async def test_fatal_code_while_closing_does_not_close_again(gateway):
+    client, task = await started(gateway, reconnect=False)
+    gate = gateway.gate()
+    await clean_up_with(client, gate)
+    closing = asyncio.create_task(client.close())
+    await gate.reached()
+
+    await gateway.connections[0].close(4014)
+    await until(client.get_shard(0).is_closed, 'the shard to be lost')
+    await settle()
+    gate.open()
+    await ended(closing, 'close()')
+    await ended(task, 'start() to return')
+    assert client.closes == 1
 
 
 # ClearDuringClose: the closing goes on in a client that was cleared meanwhile. The gateway client's fixes cover it

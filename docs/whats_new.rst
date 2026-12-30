@@ -194,6 +194,8 @@ Shards:
   and kept sending heartbeats, next to the new one.
 - Raise every error that ends a sharded client with ``reconnect=False``.
   :meth:`Client.start` returned as if the client had been closed on purpose.
+- Don't raise from :meth:`Client.start`, or call an overridden :meth:`Client.close`
+  again, because of what happens to a shard while the client closes.
 
 .. _vp2p7p1:
 
