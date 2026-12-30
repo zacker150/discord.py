@@ -709,6 +709,8 @@ class VoiceClient(VoiceProtocol):
         if player is None:
             raise ValueError('Not playing anything.')
 
+        if not value.is_opus() and self.encoder is MISSING:
+            self.encoder = opus.Encoder()
         player.set_source(value)
 
     def _connection_ready(self) -> None:

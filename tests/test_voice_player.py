@@ -740,3 +740,16 @@ def test_a_frame_is_sent_in_its_own_format(rig, opus):
     else:
         size = max(len(packet) for _, packet in list(rig.sent))
         assert size < 1000, f'a raw PCM frame was sent as if it were Opus, {size} bytes'
+
+
+# NoEncoder: the first PCM audio of a voice client comes in through the source setter.
+
+
+def test_an_opus_source_can_be_replaced_by_pcm(rig):
+    player = rig.play(Source())
+    given(until(lambda: rig.sent))
+    second = Source(opus=False)
+    rig.vc.source = second
+    given(until(lambda: rig.ended or second.reads > 1))
+    assert not rig.ended, f'playback died: {rig.ended[0][1]!r}'
+    assert rig.is_sending(player)
