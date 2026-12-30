@@ -24,6 +24,10 @@ Answering interactions:
   not only an :exc:`HTTPException`. A lost connection left an error in the log.
 - Set :attr:`Interaction.command_failed` for a failed context menu command, and for a
   hybrid command whose error handler raises.
+- Run each error handler of an application command once, even if it raises the error
+  again. It ran twice.
+- Call :meth:`app_commands.CommandTree.on_error` and :func:`.on_command_error` even if
+  the command's own error handler raises.
 
 The fork requires Python 3.10 or newer and validates CI on Python 3.14.
 Install the ``voice`` extra for DAVE support. Free-threaded Python is not yet

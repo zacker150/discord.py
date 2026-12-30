@@ -7,6 +7,7 @@ import contextlib
 import time
 
 import discord
+from discord import app_commands
 from discord.ext import commands
 import pytest
 
@@ -119,6 +120,94 @@ async def connect(monkeypatch, bot, raises=()):
 
 def slash(name, author=1, **kwargs):
     return slash_data(name, author, at=time.time(), **kwargs)  # older ones have expired
+
+
+@pytest.mark.asyncio
+async def test_event_that_is_delivered_twice_is_answered_once(monkeypatch):
+    bot = Bot()
+
+    @bot.hybrid_command()
+    async def work(ctx):
+        await ctx.send('the answer')
+
+    @work.error
+    async def work_error(ctx, error):
+        await ctx.send('sorry')
+
+    # the error handler can't answer either
+    async with connect(monkeypatch, bot, raises=[commands.CommandInvokeError]) as user:
+        data = slash('work')
+        await user.server.interact(data)
+        await user.replied('the answer')
+        await user.server.interact(data)
+        await user.server._until(lambda: len(bot.heard) == 1)
+        await end()
+        assert user.replies == []
+
+
+@pytest.mark.parametrize('kind', ['command', 'menu'])
+@pytest.mark.asyncio
+async def test_error_handler_that_raises_again_answers_once(monkeypatch, kind):
+    bot = Bot()
+
+    if kind == 'menu':
+
+        @bot.tree.context_menu(name='work')
+        async def work(interaction, user: discord.User):
+            raise ValueError
+
+    else:
+
+        @bot.tree.command()
+        async def work(interaction):
+            raise ValueError
+
+    @work.error
+    async def work_error(interaction, error):
+        send = interaction.followup.send if interaction.response.is_done() else interaction.response.send_message
+        await send('sorry')
+        raise error
+
+    raises = [app_commands.CommandInvokeError] if kind == 'command' else []
+    async with connect(monkeypatch, bot, raises) as user:
+        await user.server.interact(slash('work', target=2 if kind == 'menu' else None))
+        await user.replied('sorry')
+        await end()
+        assert user.replies == []
+        assert bot.heard == [app_commands.CommandInvokeError]
+
+
+@pytest.mark.parametrize('kind', ['command', 'hybrid', 'text'])
+@pytest.mark.asyncio
+async def test_global_error_handler_runs_if_the_commands_own_cannot_answer(monkeypatch, kind):
+    bot = Bot()
+
+    async def work(ctx):
+        raise ValueError
+
+    async def work_error(ctx, error):
+        raise RuntimeError('could not answer')
+
+    raises = [RuntimeError if kind == 'command' else commands.CommandInvokeError]
+    async with connect(monkeypatch, bot, raises) as user:
+        if kind == 'command':
+
+            @bot.tree.command(name='work')
+            async def callback(interaction):
+                raise ValueError
+
+            callback.error(work_error)
+            expected = app_commands.CommandInvokeError
+        else:
+            bot.hybrid_command(name='work')(work).error(work_error)
+            expected = commands.HybridCommandError if kind == 'hybrid' else commands.CommandInvokeError
+
+        if kind == 'text':
+            await user.message('!work', 1)
+        else:
+            await user.server.interact(slash('work'))
+        await user.server._until(lambda: bot.heard)
+        assert bot.heard == [expected]
 
 
 @pytest.mark.parametrize('fault', ['ok', 'disconnect'])

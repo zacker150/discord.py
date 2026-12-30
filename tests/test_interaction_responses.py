@@ -9,6 +9,7 @@ import asyncio
 import gc
 
 import discord
+from discord import app_commands
 from discord.ext import commands
 import pytest
 
@@ -60,6 +61,10 @@ class Failing:
     async def run(self, raises=()):
         self.interaction = make_interaction(self.bot, kind=self.kind)
         return await dispatch(self.bot, self.interaction, raises)
+
+
+async def reraise(error):
+    raise error
 
 
 async def ignore(error):
@@ -129,6 +134,128 @@ async def test_command_failed_is_not_set_for_a_command_that_works():
         interaction = make_interaction(bot, name, kind)
         await dispatch(bot, interaction)
         assert not interaction.command_failed
+
+
+# ---- error handlers that run twice (HandlerTwice) ----
+
+
+@fake_clock
+async def test_error_handler_that_raises_the_error_again_runs_once():
+    failing = Failing('command', reraise)
+    await failing.run(raises=[app_commands.CommandInvokeError])
+    assert [type(error) for error in failing.heard] == [app_commands.CommandInvokeError]
+    assert failing.tree_heard == failing.heard
+
+
+@pytest.mark.parametrize('kind', ['command', 'menu'])
+@fake_clock
+async def test_tree_error_handler_that_raises_the_error_again_runs_once(kind):
+    failing = Failing(kind, ignore, reraise)
+    unhandled = await failing.run(raises=[app_commands.CommandInvokeError])
+    assert len(failing.heard) == 1
+    assert failing.tree_heard == failing.heard
+    assert unhandled == failing.heard  # guard: asyncio reports it
+
+
+@pytest.mark.parametrize('other', [False, True])
+@fake_clock
+async def test_context_menu_error_handler_that_raises_again_ends_quietly(other):
+    """Guard. The tree's handler gets what the menu's handler raised, and nothing is left for asyncio to report."""
+    replacement = app_commands.AppCommandError('other')
+    raised = []
+
+    async def raise_again(error):
+        raised.append(replacement if other else error)
+        raise raised[0]
+
+    failing = Failing('menu', raise_again)
+    await failing.run()
+    assert len(failing.heard) == 1
+    assert failing.tree_heard == raised
+
+
+@fake_clock
+async def test_context_menu_error_handler_does_not_hear_failed_checks():
+    """Guard. Only the tree's handler answers if CommandTree.interaction_check raises."""
+    failing = Failing('menu', ignore)
+
+    async def check(interaction):
+        raise app_commands.CheckFailure
+
+    failing.bot.tree.interaction_check = check
+    await failing.run()
+    assert failing.heard == []
+    assert [type(error) for error in failing.tree_heard] == [app_commands.CheckFailure]
+
+
+# ---- error handlers that are skipped (OnErrorSkipped) ----
+
+
+@pytest.mark.parametrize('kind', ['command', 'menu'])
+@fake_clock
+async def test_tree_error_handler_runs_if_the_commands_own_fails(kind):
+    failing = Failing(kind, break_down)
+    await failing.run(raises=[RuntimeError])
+    assert [type(error) for error in failing.tree_heard] == [app_commands.CommandInvokeError]
+    assert failing.tree_heard == failing.heard
+
+
+@pytest.mark.parametrize('kind', ['command', 'menu'])
+@fake_clock
+async def test_cancelled_error_handler_does_not_start_the_next_one(kind):
+    """Guard. A handler that starts in a cancelled task would delay the bot's shutdown."""
+    started = asyncio.Event()
+
+    async def wait(error):
+        started.set()
+        await asyncio.sleep(1000)
+
+    failing = Failing(kind, wait)
+    task = asyncio.create_task(failing.run(raises=[asyncio.CancelledError]))
+    await started.wait()
+    (invoker,) = [task for task in asyncio.all_tasks() if task.get_name() == 'CommandTree-invoker']
+    invoker.cancel()
+    await task
+    assert failing.tree_heard == []
+
+
+@fake_clock
+async def test_on_command_error_runs_if_the_hybrid_commands_own_handler_fails():
+    hybrid = Hybrid(break_down)
+    await dispatch(hybrid.bot, make_interaction(hybrid.bot), raises=[commands.CommandInvokeError])
+    assert hybrid.heard == [commands.HybridCommandError]
+
+
+@fake_clock
+async def test_on_command_error_runs_if_the_prefix_commands_own_handler_fails():
+    hybrid = Hybrid(break_down)
+    ctx = await make_context(hybrid.session)
+    ctx.interaction, ctx.bot = None, hybrid.bot
+    error = commands.CommandInvokeError(ValueError())
+    assert isinstance(await outcome(hybrid.command.dispatch_error(ctx, error)), commands.CommandInvokeError)
+    await asyncio.sleep(0)
+    assert hybrid.heard == [commands.CommandInvokeError]
+
+
+@fake_clock
+async def test_cancelled_handler_of_a_hybrid_command_ends_at_once():
+    """Guard. The library takes a cancelled handler for one that returned, and on_command_error is a task of its own."""
+    started = asyncio.Event()
+
+    async def wait(error):
+        started.set()
+        await asyncio.sleep(1000)
+
+    hybrid = Hybrid(wait)
+    hybrid.bot.tree._from_interaction(make_interaction(hybrid.bot))
+    await started.wait()
+    (invoker,) = [task for task in asyncio.all_tasks() if task.get_name() == 'CommandTree-invoker']
+    now = asyncio.get_running_loop().time()
+    invoker.cancel()
+    await asyncio.wait([invoker])
+    assert asyncio.get_running_loop().time() - now < 1
+    await asyncio.sleep(0)
+    assert hybrid.heard == [commands.HybridCommandError]
 
 
 # ---- delete_after (DeleteNoise) ----
