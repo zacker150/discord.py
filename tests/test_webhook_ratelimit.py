@@ -667,3 +667,77 @@ def test_429_without_a_time_sync(monkeypatch, reply):
     fake_time(monkeypatch)
     result = in_thread(sync_webhook(FakeSyncSession(reply)).fetch)
     assert isinstance(result, discord.HTTPException), repr(result)
+
+
+# -- EndlessDelay: a time that is not a finite number
+
+
+ODD_TIMES = {
+    'infinity': '1e999',
+    'nan': 'NaN',
+    'too large for a float': '1' + '0' * 400,
+    'boolean': 'true',
+}
+
+
+def odd_429(value):
+    return 429, HTML_429[1] | JSON, '{"retry_after": %s}' % value
+
+
+def no_endless_sleep(delay):
+    assert delay < 1e6
+
+
+@pytest.mark.parametrize('value', ODD_TIMES.values(), ids=ODD_TIMES)
+def test_odd_retry_after_async(value):
+    """The caller gets an HTTPException, and the next request is not held up."""
+
+    @run
+    async def main():
+        session = FakeSession(odd_429(value), OK, OK)
+        with pytest.raises(discord.HTTPException):
+            await asyncio.wait_for(fetch(session), 60)
+        await asyncio.wait_for(fetch(session), 60)
+
+    main()
+
+
+@pytest.mark.parametrize('value', ODD_TIMES.values(), ids=ODD_TIMES)
+def test_odd_retry_after_sync(monkeypatch, value):
+    fake_time(monkeypatch, no_endless_sleep)
+    webhook = sync_webhook(FakeSyncSession(odd_429(value), OK))
+    result = in_thread(webhook.fetch)
+    assert isinstance(result, discord.HTTPException), repr(result)
+    assert isinstance(in_thread(webhook.fetch), discord.SyncWebhook)
+
+
+ODD_HEADERS = {
+    'infinity': {'X-Ratelimit-Reset-After': 'inf'},
+    'nan': {'X-Ratelimit-Reset-After': 'nan'},
+    'text': {'X-Ratelimit-Reset-After': 'soon'},
+    'missing': {},
+    'infinite reset time': {'X-Ratelimit-Reset': 'inf'},
+    'reset time out of range': {'X-Ratelimit-Reset': '1e18'},
+}
+
+
+@pytest.mark.parametrize('headers', ODD_HEADERS.values(), ids=ODD_HEADERS)
+def test_odd_header_async(headers):
+    """Discord handled the request. An odd header must not turn that into an error or a hang."""
+
+    @run
+    async def main():
+        session = FakeSession((200, {**JSON, 'X-Ratelimit-Remaining': '0', **headers}, BODY), OK)
+        await asyncio.wait_for(fetch(session), 60)
+        await asyncio.wait_for(fetch(session), 60)
+
+    main()
+
+
+@pytest.mark.parametrize('headers', ODD_HEADERS.values(), ids=ODD_HEADERS)
+def test_odd_header_sync(monkeypatch, headers):
+    fake_time(monkeypatch, no_endless_sleep)
+    webhook = sync_webhook(FakeSyncSession((200, {**JSON, 'X-Ratelimit-Remaining': '0', **headers}, BODY), OK))
+    for _ in range(2):
+        result = in_thread(webhook.fetch)
+        assert isinstance(result, discord.SyncWebhook), repr(result)

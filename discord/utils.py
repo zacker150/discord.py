@@ -67,6 +67,7 @@ from inspect import isawaitable as _isawaitable, signature as _signature
 from operator import attrgetter
 from urllib.parse import urlencode
 import json
+import math
 import re
 import os
 import sys
@@ -675,19 +676,30 @@ else:
 
 def _parse_ratelimit_header(request: Any, *, use_clock: bool = False) -> float:
     reset_after: Optional[str] = request.headers.get('X-Ratelimit-Reset-After')
-    if use_clock or not reset_after:
-        utc = datetime.timezone.utc
-        now = datetime.datetime.now(utc)
-        reset = datetime.datetime.fromtimestamp(float(request.headers['X-Ratelimit-Reset']), utc)
-        return (reset - now).total_seconds()
-    else:
-        return float(reset_after)
+    try:
+        if use_clock or not reset_after:
+            utc = datetime.timezone.utc
+            now = datetime.datetime.now(utc)
+            reset = datetime.datetime.fromtimestamp(float(request.headers['X-Ratelimit-Reset']), utc)
+            delta = (reset - now).total_seconds()
+        else:
+            delta = float(reset_after)
+    except (KeyError, ValueError, OverflowError, OSError):
+        return 0.0
+    # The request itself may have worked, so a header without a usable time is no reason to fail or to wait
+    return delta if math.isfinite(delta) else 0.0
 
 
 def _parse_retry_after(data: Any) -> Optional[float]:
-    """The ``retry_after`` in the body of a 429, or ``None`` if there is no number."""
-    retry_after = data.get('retry_after') if isinstance(data, dict) else None
-    return retry_after if isinstance(retry_after, (int, float)) else None
+    """The ``retry_after`` in the body of a 429, or ``None`` if there is no finite number."""
+    try:
+        retry_after = data['retry_after']
+        # JSON has no bool numbers, and an int can be too large for a float
+        if not isinstance(retry_after, bool) and math.isfinite(retry_after):
+            return float(retry_after)
+    except (KeyError, TypeError, OverflowError):
+        pass
+    return None
 
 
 async def maybe_coroutine(f: MaybeAwaitableFunc[P, T], *args: P.args, **kwargs: P.kwargs) -> T:

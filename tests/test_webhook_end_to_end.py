@@ -12,7 +12,7 @@ import pytest
 import requests
 
 import discord
-from fake_webhooks import HTML_429, JSON, TOKEN, WebhookServer, in_thread, limited, sync_webhook
+from fake_webhooks import BODY, HTML_429, JSON, TOKEN, WebhookServer, in_thread, limited, quota, sync_webhook
 
 both = pytest.mark.parametrize('kind', ['async', 'sync'])
 
@@ -143,3 +143,14 @@ def test_429_from_a_proxy(kind):
     with WebhookServer(HTML_429) as server:
         error = send(kind, server, 'hi')
     assert type(error) is discord.HTTPException and error.text == HTML_429[2], repr(error)
+
+
+@both
+def test_infinite_times(kind):
+    """The first message is delivered, the second one is refused, and neither holds up the next one."""
+    endless_429 = 429, {**JSON, 'Via': '1.1 google'}, '{"retry_after": 1e999}'
+    with WebhookServer((200, quota(0, 'inf'), BODY), endless_429) as server:
+        assert send(kind, server, '1') is None
+        assert type(send(kind, server, '2')) is discord.HTTPException
+        assert send(kind, server, '3') is None
+    assert server.messages == ['1', '3']
