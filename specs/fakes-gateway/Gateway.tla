@@ -52,7 +52,10 @@ Next == \/ Open \/ Event
         \/ /\ phase # 0
            /\ (Beat \/ Ask \/ Timeout \/ Identify \/ Close \/ Signal \/ Bad
                \/ \E k \in 0..(Bound+1): Resume(k))
-Spec == Init /\ [][Next]_x /\ WF_x(Timeout)
+\* H3. A heartbeat resets the timer. Require time to advance only if
+\* no heartbeat arrives. Healthy connections may remain open forever.
+Timer == phase # 0 /\ (Beat \/ Timeout)
+Spec == Init /\ [][Next]_x /\ WF_x(Timer)
 \* H1, H2, I1
 Greeting == input=1 => output= <<10>>
 Acknowledged == input=2 => output= <<11>> /\ ~owed
