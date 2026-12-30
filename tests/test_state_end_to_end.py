@@ -13,6 +13,7 @@ import discord
 from fake_discord import FakeDiscord
 
 FIRST_SHARD, OTHER_SHARD = 1, 1 << 22  # Guilds of the shards 0 and 1
+GUILD_GAP = 0.5  # After this long without another guild, the client is ready
 
 
 class GuildServer(FakeDiscord):
@@ -64,6 +65,7 @@ class GuildServer(FakeDiscord):
 
     async def guild(self, id, members=1, shard=0):
         """GUILD_CREATE, with only the bot itself as a member."""
+        self.client._connection.guild_ready_timeout = GUILD_GAP  # From the next guild on
         bot = {'user': self._user('bot'), 'roles': [], 'joined_at': None, 'deaf': False, 'mute': False, 'flags': 0}
         guild = {'id': str(id), 'name': 'guild', 'member_count': members, 'members': [bot], 'large': members >= 250}
         await self.event('GUILD_CREATE', {**guild, 'unavailable': False}, shard)
@@ -81,6 +83,7 @@ class GuildServer(FakeDiscord):
     @contextlib.asynccontextmanager
     async def started(self, client):
         """Records the events of the client in client.events."""
+        self.client = client
         client.events = []
         dispatch = client.dispatch
 
@@ -104,7 +107,8 @@ class ShardedClient(discord.AutoShardedClient):
         pass  # The library's own waits for 5 seconds
 
 
-OPTIONS = {'intents': discord.Intents.all(), 'guild_ready_timeout': 0.5}
+# The wait for the first guild is long, because a busy machine may take a while from the READY to the guild
+OPTIONS = {'intents': discord.Intents.all(), 'guild_ready_timeout': 60}
 
 
 @pytest.mark.asyncio
@@ -115,7 +119,8 @@ async def test_shards_become_ready_when_one_starts_over(monkeypatch):
         async with server.started(client):
             await server.until(lambda: ('shard_connect', 1) in client.events)
             await server.send(server.sockets[0], 9, False)  # The session of shard 0 is invalid
-            await server.until(lambda: server.identified == [0, 1, 0])
+            await server.until(lambda: client.events.count(('shard_connect', 0)) == 2)
+            assert server.identified == [0, 1, 0]
             await server.guild(FIRST_SHARD, shard=0)
             await server.guild(OTHER_SHARD, shard=1)
             await server.until(client.is_ready)
@@ -195,7 +200,8 @@ async def test_guild_that_a_new_session_does_not_list(monkeypatch):
 async def test_close_during_the_start_up(sharded, monkeypatch):
     async with GuildServer.run(monkeypatch) as server:
         server.listed[0] = [1]
-        client = ShardedClient(shard_count=1, **OPTIONS) if sharded else discord.Client(**OPTIONS)
+        options = {**OPTIONS, 'guild_ready_timeout': GUILD_GAP}
+        client = ShardedClient(shard_count=1, **options) if sharded else discord.Client(**options)
         async with server.started(client) as running:
             await server.until(lambda: ('connect',) in client.events)
             await client.close()
