@@ -3,6 +3,7 @@
 The name after each test is the bug in specs/socket-reader that it covers.
 """
 
+import gc
 import os
 import select
 import socket
@@ -10,6 +11,7 @@ import sys
 import threading
 import time
 import types
+import weakref
 
 import pytest
 
@@ -274,3 +276,69 @@ def test_a_listener_can_call_the_reader_and_holds_up_nobody(server, client, star
     assert not others.is_alive()
     go.set()
     assert done.wait(5)
+
+
+def test_a_listener_that_leaves_does_not_hide_the_packet_from_the_next(server, client, start_reader):  # SkippedListener
+    got = []
+
+    def once(_):
+        reader.unregister(once)
+
+    reader = start_reader(client, once, got.append)
+    server.sendto(b'first', client.getsockname())
+    server.sendto(b'second', client.getsockname())
+    assert wait_for(lambda: b'second' in got)
+    assert got == [b'first', b'second']
+
+
+@pytest.mark.parametrize('on_another_thread', [False, True])
+def test_a_listener_is_not_called_after_it_was_removed(server, client, start_reader, on_another_thread):
+    calls = []
+
+    def remove_the_next(data):
+        if on_another_thread:
+            thread = threading.Thread(target=reader.unregister, args=(removed,))
+            thread.start()
+            thread.join(5)
+        else:
+            reader.unregister(removed)
+        calls.append(data)
+
+    def removed(_):
+        calls.append('called after its removal')
+
+    reader = start_reader(client, remove_the_next, removed)
+    server.sendto(b'first', client.getsockname())
+    server.sendto(b'second', client.getsockname())
+    assert wait_for(lambda: b'second' in calls)
+    assert calls == [b'first', b'second']
+
+
+def test_a_listener_added_during_a_packet_gets_the_next_one(server, client, start_reader):
+    got = []
+
+    def adds(data):
+        if data == b'first':
+            reader.register(got.append)
+
+    reader = start_reader(client, adds)
+    server.sendto(b'first', client.getsockname())
+    server.sendto(b'second', client.getsockname())
+    assert wait_for(lambda: got) == [b'second']
+
+
+def test_a_removed_listener_is_freed(server, client, start_reader):
+    class Listener:
+        called = False
+
+        def __call__(self, _):
+            Listener.called = True
+
+    listener = Listener()
+    reader = start_reader(client, listener)
+    server.sendto(b'audio', client.getsockname())
+    assert wait_for(lambda: Listener.called)
+    reader.unregister(listener)
+    gone = weakref.ref(listener)
+    del listener
+    assert wait_for(lambda: gc.collect() is not None and gone() is None)

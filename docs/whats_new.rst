@@ -45,6 +45,8 @@ validated for DAVE and emits a warning at import.
 - Allow receive extensions to add and remove socket listeners on any thread while
   the client moves or disconnects. A listener could stay without packets, or the
   thread that reads them could take a full CPU core or never end.
+- Give a voice packet to every socket listener, also when another one removes
+  itself while it handles that packet.
 
 Subclass :class:`VoiceClient` to override ``on_dave_transition_prepared``,
 ``on_dave_transition_executed`` and ``on_dave_epoch_prepared``. The

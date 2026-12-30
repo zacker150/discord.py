@@ -190,11 +190,19 @@ class SocketReader(threading.Thread):
             except OSError:
                 _log.debug('Error reading from socket in %s, this should be safe to ignore', self, exc_info=True)
             else:
-                for cb in self._callbacks:
-                    try:
-                        cb(data)
-                    except Exception:
-                        _log.exception('Error calling %s in %s', cb, self)
+                self._deliver(data)
+
+    def _deliver(self, data: bytes) -> None:
+        # A copy, because callbacks come and go while we call them.
+        callbacks = list(self._callbacks)
+        for cb in callbacks:
+            # Another callback or another thread may have removed it meanwhile.
+            if cb not in self._callbacks:
+                continue
+            try:
+                cb(data)
+            except Exception:
+                _log.exception('Error calling %s in %s', cb, self)
 
 
 class ConnectionFlowState(Enum):
