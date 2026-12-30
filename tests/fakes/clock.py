@@ -33,7 +33,7 @@ def _poll(now, deadline, ready, external, sockets):
         return None
     if sockets:
         raise UnsafeJump('Use a real loop and skip() after acknowledging expected I/O')
-    if deadline is None:
+    if deadline is None or deadline == math.inf:
         raise Hang('nothing left to wake the loop')
     return max(now, deadline)
 
@@ -54,6 +54,7 @@ class FakeClockLoop(asyncio.SelectorEventLoop):
         self.errors = []
         self._tasks = set()
         self._conditions = {}
+        self._settling = []
         self._external = 0
         self.set_exception_handler(lambda _, context: self.errors.append(context))
         self._select = self._selector.select
@@ -96,6 +97,11 @@ class FakeClockLoop(asyncio.SelectorEventLoop):
                 else:
                     future.set_result(None)
             del self._conditions[future]
+        if self._settling and not self._ready:
+            for future in self._settling:
+                if not future.done():
+                    future.set_result(None)
+            self._settling.clear()
 
     @contextlib.contextmanager
     def external(self):
@@ -105,6 +111,11 @@ class FakeClockLoop(asyncio.SelectorEventLoop):
             yield
         finally:
             self._external -= 1
+
+    def call_at(self, when, callback: Any, *args, context=None):
+        if math.isnan(when):
+            raise ValueError('NaN deadline')
+        return super().call_at(when, callback, *args, context=context)
 
     def run_in_executor(self, executor, func, *args):
         future = super().run_in_executor(executor, func, *args)
@@ -143,8 +154,11 @@ class FakeClockLoop(asyncio.SelectorEventLoop):
                 self.run_until_complete(asyncio.wait(tasks))
             self.run_until_complete(self.shutdown_asyncgens())
             if self._default_executor is not None:
-                with self.external():
-                    self.run_until_complete(self.shutdown_default_executor())
+                if hasattr(self, 'shutdown_default_executor'):
+                    with self.external():
+                        self.run_until_complete(self.shutdown_default_executor())
+                else:  # Python 3.8
+                    self._default_executor.shutdown(wait=True)
         finally:
             self.close()
         self.check_errors()
@@ -232,6 +246,11 @@ def skip(seconds):
 async def settle():
     """Drain the ready queue without waiting for future timers or for bytes in transit."""
     loop: Any = asyncio.get_running_loop()
+    if isinstance(loop, FakeClockLoop):
+        future = loop.create_future()
+        loop._settling.append(future)
+        await future
+        return
     while True:
         await asyncio.sleep(0)
         if not loop._ready:
