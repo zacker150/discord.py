@@ -174,7 +174,8 @@ class AsyncWebhookAdapter:
 
         async with lock:
             for attempt in range(5):
-                while delay := self._resets.remaining(bucket, time.monotonic()):
+                now = None  # one sleep is enough if it does not move the clock, as in tests that freeze time
+                while now != (now := time.monotonic()) and (delay := self._resets.remaining(bucket, now)):
                     await asyncio.sleep(delay)
 
                 for file in files:

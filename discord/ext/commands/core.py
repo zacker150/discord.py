@@ -598,9 +598,14 @@ class Command(_BaseCommand, Generic[CogT, P, T]):
         of parameters in that they are passed to the :class:`Command` or
         subclass constructors, sans the name and callback.
         """
+        # Decorators above the command, add_check and remove_check can have changed these, which __init__ knows nothing about
+        checks = self.checks.copy()
         cog = self.cog
         self.__init__(self.callback, **dict(self.__original_kwargs__, **kwargs))
         self.cog = cog
+        # Checks of decorators below the command take precedence over kwargs
+        if 'checks' not in kwargs or hasattr(self.callback, '__commands_checks__'):
+            self.checks = checks
 
     async def __call__(self, context: Context[BotT], /, *args: P.args, **kwargs: P.kwargs) -> T:
         """|coro|

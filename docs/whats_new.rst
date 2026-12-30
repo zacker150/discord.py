@@ -47,6 +47,10 @@ including failure paths. These callbacks run synchronously on the event loop.
 Extensions accessing a native session from another thread must use the shared
 lock and release it before awaiting or invoking application callbacks.
 
+A webhook call returns as soon as it has its result. If no requests are left, the
+next call to that :class:`Webhook` or :class:`SyncWebhook` waits until the rate
+limit resets, not the call that used the last one.
+
 .. _vp2p7p1:
 
 v2.7.1
