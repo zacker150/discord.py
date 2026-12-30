@@ -184,6 +184,17 @@ def _object(kind, data, path, partial=False):
     if kind == 'default_reaction' or kind == 'forum_tag':
         count = sum(data[k] is not None for k in ('emoji_id', 'emoji_name'))
         _require(count == 1 if kind == 'default_reaction' else count <= 1, path, 'valid emoji selection')
+    if kind == 'emoji' and not partial:
+        _require(data['name'] is not None, path + '.name', 'non-reaction emoji name')
+    if kind in ('guild_create', 'guild_members_chunk'):
+        _require(all('pending' in m for m in data['members']), path + '.members', 'pending on guild event members')
+    if kind == 'message_create' and 'member' in data:
+        _require('user' not in data['member'], path + '.member', 'message member without user')
+    if kind == 'interaction_callback_resource':
+        if 'activity_instance' in data:
+            _require(data['type'] == 12, path + '.activity_instance', 'launch activity callback')
+        if 'message' in data:
+            _require(data['type'] in (4, 7), path + '.message', 'message callback')
     if kind == 'guild_members_chunk':
         _require(len(data['members']) <= 1000, path + '.members', 'up to 1000 members')
         _require(len(data.get('nonce', '').encode()) <= 32, path + '.nonce', 'up to 32 bytes')
@@ -211,40 +222,36 @@ def _object(kind, data, path, partial=False):
         _require(data['unavailable'], path, 'unavailable guild')
 
 
-def validate(kind, data):
+def validate(kind, data, *, allow_extra=False):
     """Validate a Discord object or dispatch body. Raise ValueError with its field path.
 
-    Accept additional keys for forward compatibility. Known keys are checked recursively.
+    Set allow_extra for additional top-level keys. Known fields are checked recursively.
     """
     kind = kind.lower()
     kind = _ALIASES.get(kind, kind)
+    if kind == 'guild' and isinstance(data, dict) and 'members' in data:
+        kind = 'guild_create'
+    if kind == 'message' and isinstance(data, dict) and ('guild_id' in data or 'member' in data):
+        kind = 'message_create'
     if kind == 'guild_create' and isinstance(data, dict) and data.get('unavailable') is True:
         kind = 'unavailable_guild'
     if kind not in _FIELDS:
         raise ValueError(f'Unknown payload kind {kind!r}')
+    if not allow_extra and isinstance(data, dict):
+        unknown = data.keys() - {key.rstrip('?') for key in _FIELDS[kind]}
+        if unknown:
+            raise ValueError(f'{kind}: unknown fields {unknown}')
     _object(kind, data, kind)
 
 
 def _builder(make) -> Callable[..., dict]:
     @functools.wraps(make)
-    def build(id, **overrides) -> dict:
+    def build(id, *, allow_extra=False, **overrides) -> dict:
         _id(str(id), 'id')
-        data = make(id)
-        if make.__name__ == 'interaction' and 'guild_id' in overrides:
-            del data['user']
-            data.update(
-                context=0,
-                member=member(1, permissions='0'),
-                guild_locale='en-US',
-                channel=channel(1),
-                authorizing_integration_owners={'0': overrides['guild_id']},
-            )
-        if make.__name__ == 'interaction' and overrides.get('type') == 1:
-            for field in ('data', 'user', 'locale', 'channel_id', 'channel', 'context'):
-                data.pop(field, None)
+        data = make(id, **overrides)
         data.update(overrides)
         name = make.__name__
-        validate({'guild': 'guild_create', 'message': 'message_create'}.get(name, name), data)
+        validate({'guild': 'guild_create', 'message': 'message_create'}.get(name, name), data, allow_extra=allow_extra)
         if name == 'thread':
             _require(data['type'] in (10, 11, 12), 'thread.type', 'thread channel')
         return data
@@ -275,7 +282,7 @@ def user(id, **overrides):
 
 @_builder
 def member(id, **overrides):
-    return dict(user=user(id), roles=[], joined_at=_timestamp(id), deaf=False, mute=False, flags=0)
+    return dict(user=user(id), roles=[], joined_at=_timestamp(id), deaf=False, mute=False, flags=0, pending=False)
 
 
 @_builder
@@ -303,14 +310,12 @@ def channel(id, **overrides):
 def thread(id, **overrides):
     return channel(
         id,
-        **dict(
-            type=11,
-            parent_id='1',
-            owner_id='1',
-            message_count=0,
-            member_count=1,
-            thread_metadata=dict(archived=False, auto_archive_duration=1440, archive_timestamp=_timestamp(id), locked=False),
-        ),
+        type=11,
+        parent_id='1',
+        owner_id='1',
+        message_count=0,
+        member_count=1,
+        thread_metadata=dict(archived=False, auto_archive_duration=1440, archive_timestamp=_timestamp(id), locked=False),
     )
 
 
@@ -422,7 +427,7 @@ def application(id, **overrides):
 
 @_builder
 def interaction(id, **overrides):
-    return dict(
+    data = dict(
         id=str(id),
         application_id='1',
         type=2,
@@ -439,3 +444,18 @@ def interaction(id, **overrides):
         context=1,
         attachment_size_limit=10485760,
     )
+    if 'guild_id' in overrides:
+        del data['user']
+        actor = member(1, permissions='0')
+        del actor['pending']
+        data.update(
+            context=0,
+            member=actor,
+            guild_locale='en-US',
+            channel=channel(1),
+            authorizing_integration_owners={'0': overrides['guild_id']},
+        )
+    if overrides.get('type') == 1:
+        for field in ('data', 'user', 'locale', 'channel_id', 'channel', 'context'):
+            data.pop(field, None)
+    return data
