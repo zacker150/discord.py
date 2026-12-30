@@ -74,6 +74,10 @@ Starting up and loading members:
 - Forget guilds that aren't part of a shard's new session. They stayed in
   :attr:`AutoShardedClient.guilds`.
 - End :meth:`Guild.chunk` when the client is removed from the guild.
+- Return the members that have arrived, which can be none, from a :meth:`Guild.chunk`
+  that ends early because of a new session, a removal or :meth:`Client.close`. It
+  doesn't raise.
+- Leave out members who left the guild while :meth:`Guild.chunk` ran.
 - Don't become ready or announce guilds once :meth:`Client.close` was called, and end
   :meth:`Guild.chunk`. :meth:`AutoShardedClient.is_ready` is ``False`` after it.
 - Don't call :func:`on_ready` early if the client gets three sessions in a row.
