@@ -713,6 +713,60 @@ async def test_identify_if_the_first_attempt_after_invalid_session_fails(world, 
     await closed(client, task)
 
 
+# RefusedSessionLoop: the client repeats the RESUME that Discord rejects with 4007 or 4009
+
+
+@pytest.mark.parametrize('cls', [Client, ShardedClient])
+@pytest.mark.parametrize('code', [4007, 4009])
+@pytest.mark.asyncio
+async def test_new_session_after_discord_rejects_the_old_one(world, code, cls):
+    client = world.client(cls, shard_count=1)
+    task, first = await world.connected(client)
+
+    world.server.hosts[RESUME_HOST] = Plan(login=code)
+    await hang_up(first, 4000)
+
+    second, third = await world.connection(2, logged_in=True), await world.connection(3, logged_in=True)
+    assert (path(second), login(second)) == (RESUME_HOST, RESUME)
+    assert (path(third), login(third)) == (DEFAULT, IDENTIFY)
+    await until(lambda: len(world.gateway.sessions) == 2, 'a new session')
+    await closed(client, task)
+
+
+@pytest.mark.parametrize('code', [4007, 4009])
+@pytest.mark.asyncio
+async def test_rejected_session_is_not_tried_again_later(world, code):
+    client = world.client()
+    task, first = await world.connected(client)
+
+    world.server.plans.append(Plan(login=4000))
+    await hang_up(first, code)
+
+    await world.connection(3, logged_in=True)
+    assert [login(wire) for wire in world.server.wires] == [IDENTIFY] * 3
+    assert world.history == [DEFAULT, DEFAULT, 'pause', DEFAULT]
+    await closed(client, task)
+
+
+@pytest.mark.asyncio
+async def test_rejected_session_does_not_add_to_the_pauses_of_an_outage(world):
+    await refused_after_an_outage(world, Plan(login=4009))
+
+
+@pytest.mark.asyncio
+async def test_rejected_session_of_a_shard_leaves_its_resume_url(world):
+    client = world.client(ShardedClient, shard_count=1)
+    task, first = await world.connected(client)
+
+    world.server.plans.append(Plan(first=4000))
+    await hang_up(first, 4009)
+
+    await world.connection(3, logged_in=True)
+    assert world.history == [DEFAULT] * 3
+    await until(lambda: len(world.gateway.sessions) == 2, 'a new session')
+    await closed(client, task)
+
+
 # DispatchAfterClose: connect() dies of an AttributeError if it dispatches an event after close()
 
 

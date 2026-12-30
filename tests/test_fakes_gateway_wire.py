@@ -223,9 +223,6 @@ async def test_short_interval(cls, memory, interval):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('code', [4007, 4009])
-@pytest.mark.xfail(
-    strict=True, raises=AssertionError, reason='DiscordWebSocket.poll_event requests RESUME after a new session is required'
-)
 async def test_new_session(code):
     from discord.gateway import ReconnectWebSocket
 
