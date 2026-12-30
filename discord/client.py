@@ -177,6 +177,8 @@ _loop: Any = _LoopSentinel()
 class _Closing:
     def __init__(self) -> None:
         self.started = False
+        # Whether the asyncio objects of this opening exist
+        self.set_up = False
         self._waiters: List[asyncio.Future[None]] = []
 
     def start(self) -> None:
@@ -637,11 +639,14 @@ class Client:
     async def _async_setup_hook(self) -> None:
         # Called whenever the client needs to initialise asyncio objects with a running loop
         loop = asyncio.get_running_loop()
+        if self._ready is MISSING or self._connection.loop is not loop:
+            # Otherwise the client was reopened, and somebody may be waiting for this already
+            self._ready = asyncio.Event()
+
         self.loop = loop
         self.http.loop = loop
         self._connection.loop = loop
-
-        self._ready = asyncio.Event()
+        self._closing.set_up = True
 
     async def setup_hook(self) -> None:
         """|coro|
@@ -691,8 +696,10 @@ class Client:
         """
 
         _log.info('logging in using static token')
+        closing = self._closing
 
-        if self.loop is _loop:
+        # Only once per opening: another login() while a sharded client is connected must not replace the shards' queue
+        if not closing.set_up:
             await self._async_setup_hook()
 
         if not isinstance(token, str):

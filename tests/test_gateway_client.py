@@ -26,12 +26,14 @@ from fake_gateway_server import (
     FakeGateway,
     ShardedClient,
     accept,
+    beating,
     drop,
     ended,
     invalidate,
     refuse_login,
     settle,
     silent,
+    silent_after_hello,
     until,
 )
 
@@ -95,6 +97,12 @@ class Cleanup(app_commands.Translator):
 async def clean_up_with(client, run):
     """Await run() while the client closes, before its connection is closed."""
     await app_commands.CommandTree(client).set_translator(Cleanup(run))
+
+
+def reopen(client):
+    """clear() a closed client. A new connector lets it log in whether or not clear() takes care of that."""
+    client.clear()
+    client.http.connector = aiohttp.TCPConnector(limit=0)
 
 
 async def closed(client, task):
@@ -719,6 +727,59 @@ def test_heartbeat_thread_ends_with_the_loop(monkeypatch, heartbeat_timeout):
         thread.join(10)
 
 
+# ReopenWithoutLoop: the heartbeat thread of a client that was reopened without `async with` dies at once
+
+
+@pytest.mark.asyncio
+async def test_reopened_client_sends_heartbeats(gateway):
+    client = gateway.client()
+    task, _ = await gateway.connected(client)
+    await closed(client, task)
+    reopen(client)
+
+    gateway.hosts[DEFAULT] = beating(0.02)
+    task, second = await gateway.connected(client)
+    await until(lambda: second.heartbeats >= 3, 'heartbeats')
+    await closed(client, task)
+
+
+@pytest.mark.asyncio
+async def test_sharded_client_restarts_after_a_cancelled_start(gateway):
+    # Closing leaves a message for connect() in the shard queue, which a cancelled connect() never takes
+    client = gateway.client(ShardedClient, shard_count=1)
+    for _ in range(2):
+        task, _ = await gateway.connected(client)
+        task.cancel()
+        await asyncio.wait([task])
+        await client.close()
+        reopen(client)
+
+    task, connection = await gateway.connected(client)
+    await settle()
+    assert not task.done()
+    assert connection.open
+    await closed(client, task)
+
+
+@pytest.mark.asyncio
+async def test_wait_until_ready_from_before_close(gateway):
+    client = gateway.client()
+    gateway.plans = [silent_after_hello]
+    async with client:
+        task = gateway.start(client)
+        waiting = asyncio.create_task(client.wait_until_ready())
+        await gateway.connection(1, login=True)
+        await closed(client, task)
+    reopen(client)
+    async with client:
+        task, _ = await gateway.connected(client)
+        try:
+            await ended(waiting, 'wait_until_ready()')
+        finally:
+            waiting.cancel()
+        await closed(client, task)
+
+
 # CloseCodeOverwritten: the close code is lost if the connection is already going down when the client reads it
 
 
@@ -958,6 +1019,25 @@ async def test_dispatch_from_another_thread(gateway, own_loop):
     await closed(client, task)
 
 
+@pytest.mark.asyncio
+async def test_sharded_client_between_clear_and_start(gateway):
+    class Listening(ShardedClient):
+        songs = 0
+
+        async def on_song_end(self):
+            self.songs += 1
+
+    client = gateway.client(Listening, shard_count=1)
+    task, _ = await gateway.connected(client)
+    await closed(client, task)
+    client.clear()
+
+    client.dispatch('song_end')
+    await until(lambda: client.songs == 1, 'on_song_end')
+    await client.close()
+    await client.close()
+
+
 @pytest.mark.parametrize(
     ('hook', 'wait'),
     # before_identify_hook that waits for close() is under OrphanConnection
@@ -994,6 +1074,21 @@ async def test_pauses_leave_nothing_behind(gateway, caplog):
 
     before = await futures_after(5)
     assert await futures_after(55) < before + 25
+    await closed(client, task)
+
+
+@pytest.mark.asyncio
+async def test_login_again_while_a_sharded_client_is_connected(gateway):
+    client = gateway.client(ShardedClient, shard_count=1)
+    task, first = await gateway.connected(client)
+    await client.login('token')
+
+    # connect() already waits for the shards' queue, so a new queue would only show the second time
+    await first.send(RECONNECT)
+    second = await gateway.connection(2, login=True)
+    await second.client_reads()
+    await second.send(RECONNECT)
+    await gateway.connection(3, login=True)
     await closed(client, task)
 
 
