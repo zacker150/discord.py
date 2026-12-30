@@ -208,7 +208,7 @@ class Shard:
         self._cancel_task()
         self._event = None
         params: Dict[str, Any] = {}
-        if resume:
+        if resume and self.ws.session_id is not None:
             # After a failed attempt the next one goes around the resume URL, which may be dead
             gateway = self.ws.gateway if self.ws._logged_in else DiscordWebSocket.DEFAULT_GATEWAY
             params.update(

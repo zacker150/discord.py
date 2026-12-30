@@ -181,6 +181,8 @@ Shards:
   to 5 seconds.
 - Connect lost shards in the order in which they were lost. One that kept failing could
   keep others from getting a turn.
+- Log a shard in again if its connection is lost before it has a session. It tried to
+  resume a session without an ID.
 
 .. _vp2p7p1:
 
