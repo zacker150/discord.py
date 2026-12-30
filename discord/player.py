@@ -820,7 +820,8 @@ class AudioPlayer(threading.Thread):
                     connected = self._lock.wait_for(lambda: self._end.is_set() or client.is_connected(), client.timeout)
                 if self._end.is_set() or not connected:
                     _log.debug('Aborting playback')
-                    return
+                    self.stop()
+                    break
                 _log.debug('Reconnected, resuming playback')
                 with self._lock:
                     if self.is_playing():

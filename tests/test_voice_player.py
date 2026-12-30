@@ -421,3 +421,27 @@ def test_playback_survives_a_connection_that_is_lost_again_at_once(rig):
     given(until(lambda: rig.ended or rig.waits_for_connection()))
     rig.connect()
     assert rig.is_sending(player), f'playback ended although the bot is still reconnecting: {rig.ended}'
+
+
+# AbortedStillPlaying: the connection doesn't come back.
+
+
+def test_after_can_play_the_next_source_when_the_reconnect_timed_out(rig):
+    rig.state.timeout = 0.1
+    errors = []
+
+    def after(_):
+        rig.state.timeout = PATIENCE  # The library reconnects with this timeout too.
+        rig.connect()
+        try:
+            rig.vc.play(Source())
+        except discord.ClientException as exc:
+            errors.append(str(exc))
+
+    rig.vc.play(Source(), after=after)
+    old = rig.vc._player
+    given(until(lambda: rig.sent))
+    rig.lose_connection()
+    given(until(lambda: not old.is_alive()))
+    assert not errors, f'the player is gone, but play() says: {errors[0]}'
+    assert rig.is_sending(rig.vc._player)
