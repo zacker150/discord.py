@@ -17,7 +17,7 @@
 (* is for sync mode only, so EveryCallFinishes does not speak about this.  *)
 (*                                                                         *)
 (* `Fixed` is the set of fixes that are in place. {} is the code as        *)
-(* written. AllFixes is the proposed design.                               *)
+(* written: commit 6a4a72e4. AllFixes is the fixed design.                 *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets, TLC
 
@@ -83,12 +83,17 @@ Sync == mode = "sync"
 
 Has(bug) == bug \notin Fixed
 
-\* A reply can name two deadlines. They can pass in any order.
+\* A reply can name two deadlines:
 \*   "quota"  the header X-Ratelimit-Reset-After, with "0 requests left"
 \*   "retry"  retry_after in the body of a 429
-\* "never" is a time that is not a finite number, such as 1e999, which Python
-\* reads as infinity. It never passes.
-Deadlines == {"quota", "retry"}
+\* Those of different calls are different times. All can pass in any order. Two
+\* replies to one call name the same ones: a fixed call sends again only when
+\* all that it knows have passed.
+Deadlines == Calls \X {"quota", "retry"}
+
+\* A time that is not a finite number, such as 1e999, which Python reads as
+\* infinity. It never passes.
+Never == <<0, "never">>
 
 (***************************************************************************)
 (* Replies. "0" at the end means X-Ratelimit-Remaining is 0.               *)
@@ -100,6 +105,7 @@ Headers == {"final", "final0",      \* handled without a retry: 2xx, 4xx, and 42
             "429bad", "429bad0",    \* the same status, but no retry_after in the body,
                                     \* or a body that HTTPException can't handle
             "finalInf", "429inf"}   \* the reset time or retry_after is not finite
+HeadersWithout429 == {"final", "final0", "err5xx", "err5xx0"}
 Exhausted(r) == r \in {"final0", "err5xx0", "429json0", "429bad0"}
 Is429(r) == r \in {"429json", "429json0", "429bad", "429bad0"}
 
@@ -297,7 +303,8 @@ Leave(c, r) ==
        /\ pc' = [pc EXCEPT ![c] = IF wait THEN "exitDelay" ELSE "done"]
        /\ lockOf' = [lockOf EXCEPT ![c] = IF wait THEN l ELSE 0]
        /\ waits' = [waits EXCEPT ![c] =
-                       IF wait THEN (delta[c] \cup stored) \cap limited[host[c]] ELSE {}]
+                       IF ~wait THEN {}
+                       ELSE IF Has("KeepDeadline") THEN delta[c] \cap limited[host[c]] ELSE stored]
        /\ IF wait
           THEN UNCHANGED <<relBy, locked>>
           ELSE /\ locked' = FreedBy(c, l)
@@ -335,8 +342,9 @@ Keep(c, deadlines) ==
          /\ UNCHANGED delta
 
 \* Fixed (EndlessDelay): a reset time that is not finite is ignored
-HeaderLimit(r) == IF Exhausted(r) THEN {"quota"}
-                  ELSE IF r = "finalInf" /\ Async /\ Has("EndlessDelay") THEN {"never"} ELSE {}
+HeaderLimit(c, r) ==
+    IF Exhausted(r) THEN {<<c, "quota">>}
+    ELSE IF r = "finalInf" /\ Async /\ Has("EndlessDelay") THEN {Never} ELSE {}
 
 \* The status line and headers arrive. async: the body is a second await
 \* (`await json_or_text(response)`). sync: requests has read the body already.
@@ -346,15 +354,15 @@ Reply(c, r) ==
     /\ pc[c] = "inflight"
     /\ resp' = [resp EXCEPT ![c] = r]
     /\ pc' = [pc EXCEPT ![c] = IF Async THEN "body" ELSE "handle"]
-    /\ Tell(c, HeaderLimit(r))
-    /\ Keep(c, IF ~Has("LimitHeaderLost") \/ (Sync /\ ~Is429(r)) THEN HeaderLimit(r) ELSE {})
+    /\ Tell(c, HeaderLimit(c, r))
+    /\ Keep(c, IF ~Has("LimitHeaderLost") \/ (Sync /\ ~Is429(r)) THEN HeaderLimit(c, r) ELSE {})
     /\ UNCHANGED <<constVars, result, attempt, waits, parent, pinned, lockOf, locks, lockVars,
                    early, added, cancels>>
 
 BodyArrives(c) ==
     /\ pc[c] = "body"
     /\ pc' = [pc EXCEPT ![c] = "handle"]
-    /\ Keep(c, IF Has("LimitHeaderLost") /\ ~Is429(resp[c]) THEN HeaderLimit(resp[c]) ELSE {})
+    /\ Keep(c, IF Has("LimitHeaderLost") /\ ~Is429(resp[c]) THEN HeaderLimit(c, resp[c]) ELSE {})
     /\ UNCHANGED <<constVars, result, attempt, resp, waits, parent, pinned, lockOf, locks,
                    lockVars, limited, early, added, cancels>>
 
@@ -404,7 +412,7 @@ AlreadyLogging(c) == \E d \in Calls : pc[d] = "logging" /\ host[d] = host[c]
 \* Fixed: go on at once. The next try waits for the stored deadline.
 RetryWait(c, lim) ==
     IF ~Has("KeepDeadline") THEN {}
-    ELSE lim \cap ({"retry", "never"} \cup IF Has("LimitHeaderLost") THEN {} ELSE delta[c])
+    ELSE lim \cap ({<<c, "retry">>, Never} \cup IF Has("LimitHeaderLost") THEN {} ELSE delta[c])
 
 \* The end of a sleep between two attempts: `continue`
 NextAttempt(c) ==
@@ -419,7 +427,7 @@ NextAttempt(c) ==
 \* logging one.
 Handle429(c) ==
     LET logs == Sync /\ (Has("SelfDeadlock") \/ "UnguardedLog" \in Fixed \/ ~AlreadyLogging(c))
-        until == IF WaitsForever(resp[c]) THEN {"never"} ELSE {"retry"}
+        until == IF WaitsForever(resp[c]) THEN {Never} ELSE {<<c, "retry">>}
     IN /\ pc[c] = "handle" /\ (resp[c] \in {"429json", "429json0"} \/ WaitsForever(resp[c]))
        /\ Tell(c, until)
        /\ resp' = [resp EXCEPT ![c] = "none"]
@@ -436,7 +444,7 @@ LogDone(c) ==
     /\ pc[c] = "logging"
     /\ pc' = [pc EXCEPT ![c] = "sleep"]
     /\ waits' = [waits EXCEPT ![c] = RetryWait(c, limited[host[c]])]
-    /\ IF "LateDeadline" \in Fixed THEN Keep(c, {"retry"}) ELSE UNCHANGED <<delta, stored>>
+    /\ IF "LateDeadline" \in Fixed THEN Keep(c, {<<c, "retry">>}) ELSE UNCHANGED <<delta, stored>>
     /\ UNCHANGED <<constVars, result, attempt, resp, parent, pinned, lockOf, locks, lockVars,
                    limited, early, added, cancels>>
 
@@ -584,10 +592,10 @@ TypeOK ==
     /\ result \in [Calls -> Results \cup {"none"}]
     /\ attempt \in [Calls -> 0..MaxAttempts]
     /\ resp \in [Calls -> Headers \cup {"none"}]
-    /\ stored \in SUBSET (Deadlines \cup {"never"})
-    /\ limited \in [Hosts -> SUBSET (Deadlines \cup {"never"})]
-    /\ delta \in [Calls -> SUBSET (Deadlines \cup {"never"})]
-    /\ waits \in [Calls -> SUBSET (Deadlines \cup {"never"})]
+    /\ stored \in SUBSET (Deadlines \cup {Never})
+    /\ limited \in [Hosts -> SUBSET (Deadlines \cup {Never})]
+    /\ delta \in [Calls -> SUBSET (Deadlines \cup {Never})]
+    /\ waits \in [Calls -> SUBSET (Deadlines \cup {Never})]
     /\ parent \in [Calls -> Calls \cup {0}] /\ lockOf \in [Calls -> Locks \cup {0}]
 
 \* Two tasks on one event loop never send at the same time
@@ -602,13 +610,15 @@ LockHasOwner ==
 \* No request is sent while its thread knows that a limit is in force
 NoEarlySend == ~early
 
-\* A wait for a limit starts only while a limit is in force. As written these are
-\* the deferred delay, and the wait after logging a 429.
+\* A wait starts only for limits that are still in force. As written the waits
+\* are the deferred delay, and the one after logging a 429. Fixed: the one before
+\* a try, for all stored deadlines.
+InForce == UNION {limited[h] : h \in Hosts}
 NoStaleDelay == [][\A c \in Calls :
-    \/ pc[c] # "exitDelay" /\ pc'[c] = "exitDelay"
-    \/ pc[c] = "logging" /\ pc'[c] = "sleep" /\ Has("KeepDeadline")
-    \/ pc[c] # "send" /\ WaitsForReset(c)'
-    => \E h \in Hosts : limited'[h] # {}]_vars
+    /\ \/ pc[c] # "exitDelay" /\ pc'[c] = "exitDelay"
+       \/ pc[c] = "logging" /\ pc'[c] = "sleep" /\ Has("KeepDeadline")
+       => waits'[c] # {}
+    /\ pc[c] # "send" /\ WaitsForReset(c)' => stored' \subseteq InForce']_vars
 
 \* An interrupted call ends in the same step. The exception does not wait for a
 \* limit before it reaches the caller.

@@ -14,6 +14,10 @@ in specific versions.
 Fork
 ----
 
+A webhook call returns as soon as it has its result. If no requests are left, the
+next call to that :class:`Webhook` or :class:`SyncWebhook` waits until the rate
+limit resets, not the call that used the last one.
+
 The fork requires Python 3.10 or newer and validates CI on Python 3.14.
 Install the ``voice`` extra for DAVE support. Free-threaded Python is not yet
 validated for DAVE and emits a warning at import.

@@ -25,8 +25,11 @@ DEALINGS IN THE SOFTWARE.
 from __future__ import annotations
 
 import asyncio
+import copy
 import logging
+import math
 import sys
+import time
 from typing import (
     Any,
     ClassVar,
@@ -35,6 +38,7 @@ from typing import (
     Iterable,
     List,
     Literal,
+    Mapping,
     NamedTuple,
     Optional,
     overload,
@@ -361,6 +365,7 @@ class Ratelimit:
         'remaining',
         'outgoing',
         'expires',
+        '_window',
         '_last_request',
         '_max_ratelimit_timeout',
         '_loop',
@@ -372,50 +377,93 @@ class Ratelimit:
         self.limit: int = 1
         self.remaining: int = self.limit
         self.outgoing: int = 0
+        # When the window ends, on the clock of time.monotonic(). That clock is the same in every event loop.
         self.expires: Optional[float] = None
+        # The last known window: the bucket hash, when Discord answered a request in it, and its end.
+        # Both times are on Discord's own clock.
+        self._window: Optional[Tuple[Optional[str], float, float]] = None
         self._max_ratelimit_timeout: Optional[float] = max_ratelimit_timeout
         self._loop: asyncio.AbstractEventLoop = asyncio.get_running_loop()
         self._pending_requests: deque[asyncio.Future[Any]] = deque()
         # Ends the current window. It belongs to no request, so no cancellation can stop it.
         self._timer: Optional[asyncio.TimerHandle] = None
-        self._last_request: float = self._loop.time()
+        self._last_request: float = time.monotonic()
 
     def __repr__(self) -> str:
         return (
             f'<RateLimitBucket limit={self.limit} remaining={self.remaining} pending_requests={len(self._pending_requests)}>'
         )
 
-    def reset(self) -> None:
-        """Ends the current window. Called by the timer, or by a request that notices first."""
-        if self._timer is not None:
-            self._timer.cancel()
-            self._timer = None
+    def reopen(self) -> Ratelimit:
+        """Returns a copy for the running event loop. It keeps what Discord said, but no request of the old loop."""
+        new = copy.copy(self)
+        new._loop = asyncio.get_running_loop()
+        new._pending_requests = deque()
+        new.outgoing = 0
+        if new.expires is None:
+            new.remaining = new.limit
+        else:
+            new._start_timer()
+        return new
 
+    def reset(self) -> None:
+        """Ends the current window."""
         self.expires = None
         self.remaining = self.limit - self.outgoing
         self._wake()
 
+    def _start_timer(self) -> None:
+        if self._timer is not None:
+            self._timer.cancel()
+        self._timer = self._loop.call_later(self.time_left(), self.reset)
+
     def update(self, response: aiohttp.ClientResponse, *, use_clock: bool = False) -> None:
         headers = response.headers
         limit = int(headers.get('X-Ratelimit-Limit', 1))
-        # The header doesn't count requests that are still on their way, but our own number does
-        self.remaining = min(int(headers.get('X-Ratelimit-Remaining', 0)), self.remaining + limit - self.limit)
+        remaining = self.remaining + limit - self.limit
+        # Discord named this time when it answered. A slow reply makes it later than the real one, never earlier.
+        expires = time.monotonic() + utils._parse_ratelimit_header(response, use_clock=use_clock)
+
+        # Discord's own clock tells which window the reply is about
+        window, new = self._window, self._parse_window(headers)
+        if new is None or window is None:
+            # There is nothing to compare, so wait for the later end
+            if self.expires is not None:
+                expires = max(expires, self.expires)
+        elif new[2] <= (window[1] if self.expires is not None else window[2]):
+            # A late reply. The last known window began after this one was over, or our timer has ended them both.
+            return
+        elif new[0] != window[0] or new[1] >= window[2] or self.expires is None:
+            # Another bucket, or the next window of this one. That can begin before our timer ends the last window.
+            # Discord rounds its times, so a window that begins just when the last one ends can seem to begin earlier.
+            remaining = limit - self.outgoing
+        else:
+            # The same window. The fastest reply knows its end best.
+            end = max(new[2], window[2])
+            expires += end - new[2]
+            expires = min(expires, self.expires + end - window[2])
+            new = (new[0], window[1], end)
+        self._window = new
+
         self.limit = limit
-
-        expires = self._loop.time() + utils._parse_ratelimit_header(response, use_clock=use_clock)
-        # A late reply from the previous window must not end this one early
-        self.expires = expires if self.expires is None else max(self.expires, expires)
-
-        if self._timer is not None:
-            self._timer.cancel()
-        self._timer = self._loop.call_at(self.expires, self.reset)
+        # The header doesn't count requests that are still on their way, but our own number does
+        self.remaining = min(remaining, int(headers.get('X-Ratelimit-Remaining', 0)))
+        self.expires = expires
+        self._start_timer()
         self._wake()
 
-    def delay(self) -> float:
-        """The number of seconds until there is a token, as far as we know."""
-        if self.remaining > 0 or self.expires is None:
-            return 0.0
-        return max(0.0, self.expires - self._loop.time())
+    @staticmethod
+    def _parse_window(headers: Mapping[str, str]) -> Optional[Tuple[Optional[str], float, float]]:
+        try:
+            end = float(headers['X-Ratelimit-Reset'])
+            answered = end - float(headers['X-Ratelimit-Reset-After'])
+        except (KeyError, ValueError):
+            return None
+        return (headers.get('X-Ratelimit-Bucket'), answered, end) if math.isfinite(answered) else None
+
+    def time_left(self) -> float:
+        """The number of seconds until the current window ends, as far as we know."""
+        return 0.0 if self.expires is None else max(0.0, self.expires - time.monotonic())
 
     def is_too_long(self, delay: float) -> bool:
         return self._max_ratelimit_timeout is not None and delay > self._max_ratelimit_timeout
@@ -429,27 +477,21 @@ class Ratelimit:
 
     def _wake(self) -> None:
         # If the wait is too long then everyone has to know: whoever finds no token raises RateLimited
-        count = len(self._pending_requests) if self.is_too_long(self.delay()) else self.remaining
+        count = len(self._pending_requests) if self.is_too_long(self.time_left()) else self.remaining
         while count > 0 and self._pending_requests:
             future = self._pending_requests.popleft()
             if not future.done():
                 future.set_result(None)
                 count -= 1
 
-    def is_expired(self) -> bool:
-        return self.expires is not None and self._loop.time() > self.expires
-
     def is_inactive(self) -> bool:
-        delta = self._loop.time() - self._last_request
+        delta = time.monotonic() - self._last_request
         return delta >= 300 and self.expires is None and self.outgoing == 0 and len(self._pending_requests) == 0
 
     async def acquire(self) -> None:
-        self._last_request = self._loop.time()
-        if self.is_expired():
-            self.reset()
-
+        self._last_request = time.monotonic()
         while self.remaining <= 0:
-            delay = self.delay()
+            delay = self.time_left()
             if self.is_too_long(delay):
                 raise RateLimited(delay)
 
@@ -458,8 +500,7 @@ class Ratelimit:
             try:
                 await future
             except:
-                if future in self._pending_requests:
-                    self._pending_requests.remove(future)
+                future.cancel()
                 if self.remaining > 0 and not future.cancelled():
                     self._wake_next()
                 raise
@@ -509,9 +550,10 @@ class HTTPClient:
         # one shot requests that don't have a bucket hash
         # When this reaches 256 elements, it will try to evict based off of expiry
         self._buckets: Dict[str, Ratelimit] = {}
-        self._global_over: asyncio.Event = MISSING
+        # The event loop that the rate limits belong to
+        self._buckets_loop: Optional[asyncio.AbstractEventLoop] = None
+        # When the global rate limit ends, on the clock of time.monotonic()
         self._global_until: float = 0.0
-        self._global_timer: Optional[asyncio.TimerHandle] = None
         self.token: Optional[str] = None
         self.proxy: Optional[str] = proxy
         self.proxy_auth: Optional[aiohttp.BasicAuth] = proxy_auth
@@ -554,24 +596,14 @@ class HTTPClient:
         for key in keys:
             del self._buckets[key]
 
-    def _start_global_ratelimit(self, retry_after: float) -> None:
-        until = self.loop.time() + retry_after
-        if until <= self._global_until:
-            return
-
-        # The timer ends it, not the request that found it, since that one can be cancelled
-        self._global_until = until
-        self._global_over.clear()
-        if self._global_timer is not None:
-            self._global_timer.cancel()
-        self._global_timer = self.loop.call_at(until, self._end_global_ratelimit)
-
-    def _end_global_ratelimit(self) -> None:
-        self._global_timer = None
-        self._global_over.set()
-        _log.debug('Global rate limit is now over.')
-
     def get_ratelimit(self, key: str) -> Ratelimit:
+        loop = asyncio.get_running_loop()
+        if self._buckets_loop is not loop:
+            # The client was reopened. One rate limit can have several keys.
+            self._buckets_loop = loop
+            reopened = {bucket: bucket.reopen() for bucket in self._buckets.values()}
+            self._buckets = {key: reopened[bucket] for key, bucket in self._buckets.items()}
+
         try:
             value = self._buckets[key]
         except KeyError:
@@ -638,9 +670,9 @@ class HTTPClient:
         data: Optional[Union[Dict[str, Any], str]] = None
         async with ratelimit:
             for tries in range(5):
-                while not self._global_over.is_set():
-                    # wait until the global lock is complete
-                    await self._global_over.wait()
+                # The global rate limit can be extended while we wait for it
+                while self._global_until > time.monotonic():
+                    await asyncio.sleep(self._global_until - time.monotonic())
 
                 if files:
                     for f in files:
@@ -705,7 +737,8 @@ class HTTPClient:
                         data = await json_or_text(response)
 
                         # How long a retry has to wait for this bucket. After the last try there is no retry.
-                        reset_after = ratelimit.delay() if is_exhausted and tries < 4 else 0.0
+                        is_exhausted = is_exhausted and ratelimit.remaining <= 0
+                        reset_after = ratelimit.time_left() if is_exhausted and tries < 4 else 0.0
 
                         # the request was successful so just return the text/json
                         if 300 > response.status >= 200:
@@ -755,7 +788,7 @@ class HTTPClient:
                             # check if it's a global rate limit
                             if is_global:
                                 _log.warning('Global rate limit has been hit. Retrying in %.2f seconds.', retry_after)
-                                self._start_global_ratelimit(retry_after)
+                                self._global_until = max(self._global_until, time.monotonic() + retry_after)
 
                             await asyncio.sleep(delay)
                             _log.debug('Done sleeping for the rate limit. Retrying...')
@@ -839,8 +872,6 @@ class HTTPClient:
             trace_configs=None if self.http_trace is None else [self.http_trace],
             cookie_jar=aiohttp.DummyCookieJar(),
         )
-        self._global_over = asyncio.Event()
-        self._global_over.set()
 
         old_token = self.token
         self.token = token
