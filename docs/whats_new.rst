@@ -118,6 +118,8 @@ Connecting, reconnecting and closing:
   :meth:`Client.start` raised :exc:`AttributeError`.
 - Start a new session at the default gateway, not at the address for resuming the old
   one.
+- Log in again if the connection is lost before the client has a session. It tried to
+  resume a session without an ID.
 
 .. _vp2p7p1:
 
