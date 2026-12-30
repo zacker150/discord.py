@@ -137,6 +137,8 @@ class Shard:
         await self.ws.close(code=1000)
 
     async def disconnect(self) -> None:
+        # Discord ends the session when we close the connection with 1000
+        self.ws.session_id = None
         await self.close()
         self._dispatch('shard_disconnect', self.id)
 
@@ -146,6 +148,9 @@ class Shard:
 
         if self._client.is_closed():
             return
+
+        if not e.resume:
+            self.ws.session_id = None
 
         if not self.ws._logged_in:
             if resuming and not e.resume:
@@ -204,12 +209,13 @@ class Shard:
                 self._queue_put(EventItem(EventType.terminate, self, e))
                 break
 
-    async def reconnect(self, *, resume: bool = False) -> None:
+    async def reconnect(self) -> None:
         self._cancel_task()
         self._event = None
         params: Dict[str, Any] = {}
-        if resume and self.ws.session_id is not None:
-            # After a failed attempt the next one goes around the resume URL, which may be dead
+        if self.ws.session_id is not None:
+            # Only Discord, or closing the connection ourselves, ends a session. A failed attempt doesn't,
+            # but the next one goes around the resume URL, which may be dead
             gateway = self.ws.gateway if self.ws._logged_in else DiscordWebSocket.DEFAULT_GATEWAY
             params.update(
                 sequence=self.ws.sequence,
@@ -241,7 +247,7 @@ class Shard:
         self._dispatch('disconnect')
         self._dispatch('shard_disconnect', self.id)
         _log.debug('Got a request to %s the websocket at Shard ID %s.', exc.op, self.id)
-        await self.reconnect(resume=exc.resume)
+        await self.reconnect()
 
     async def connect(self, *, restart: bool) -> None:
         async with self._lock:

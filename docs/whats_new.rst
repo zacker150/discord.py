@@ -183,6 +183,9 @@ Shards:
   keep others from getting a turn.
 - Log a shard in again if its connection is lost before it has a session. It tried to
   resume a session without an ID.
+- Resume the session of a shard after a network error, a failed attempt, or
+  :meth:`ShardInfo.connect` on a shard that was lost. It started a new session, and
+  missed the events in between.
 
 .. _vp2p7p1:
 

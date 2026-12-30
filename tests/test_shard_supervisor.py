@@ -587,6 +587,22 @@ async def test_pause_after_each_attempt_that_did_not_log_in(gateway, answer, fir
     await closed(client, task)
 
 
+@pytest.mark.parametrize('answer', [invalidate, drop(4009)], ids=['after RESUME', 'before HELLO'])
+@pytest.mark.asyncio
+async def test_refused_session_does_not_add_to_the_pauses_of_an_outage(gateway, answer):
+    client, task = await started(gateway, 1)
+    gateway.hosts[DEFAULT] = gateway.hosts[RESUME_HOST] = None
+    gateway.connections[0].abort()
+    await until(lambda: gateway.history.count('pause') >= 6, 'failed attempts')
+    gateway.plans = [answer]
+    gateway.hosts[DEFAULT] = gateway.hosts[RESUME_HOST] = accept
+
+    await until(lambda: len(gateway.sessions) == 2, 'a new session')
+    await up(gateway, client, 0, task=task)
+    assert steps(gateway)[-4:] == ['pause', 'attempt', 'short pause', 'attempt']
+    await closed(client, task)
+
+
 @pytest.mark.asyncio
 async def test_pause_when_the_network_resets_each_attempt(gateway, monkeypatch):
     client, task = await started(gateway, 1)
@@ -687,6 +703,46 @@ async def test_lost_shards_are_connected_in_order(gateway):
     await closed(client, task)
 
 
+# SessionGivenUp: a shard starts a new session though Discord still has the old one
+
+
+@pytest.mark.asyncio
+async def test_outage_costs_no_session(gateway):
+    client, task = await started(gateway, 4)
+    gateway.hosts[DEFAULT] = gateway.hosts[RESUME_HOST] = None
+    for connection in gateway.connections[:4]:
+        connection.abort()
+    await until(lambda: gateway.history.count('pause') >= 12, 'failed attempts')
+    gateway.hosts[DEFAULT] = gateway.hosts[RESUME_HOST] = accept
+
+    await gateway.connection(8, login=True)
+    await up(gateway, client, *range(4), task=task)
+    assert sorted(logins(gateway, 4)) == [(RESUME, shard) for shard in range(4)]
+    await closed(client, task)
+
+
+@pytest.mark.asyncio
+async def test_connect_on_a_lost_shard_costs_no_session(gateway):
+    client, task, gate = await with_a_stale_event(gateway)
+    assert logins(gateway, 3) == [(RESUME, 0)]
+    gate.open()
+    await up(gateway, client, 0, 1, 2, task=task)
+    await closed(client, task)
+
+
+@pytest.mark.parametrize('call', ['reconnect', 'disconnect'])
+@pytest.mark.asyncio
+async def test_leaving_a_connected_shard_ends_its_session(gateway, call):
+    client, task = await started(gateway)
+    shard = client.get_shard(0)
+    await getattr(shard, call)()
+    await until(lambda: gateway.connections[0].close_code == 1000, 'the old connection to close')
+    await shard.connect()
+    await up(gateway, client, 0, 1, task=task)
+    assert logins(gateway, 2) == [(IDENTIFY, 0)]
+    await closed(client, task)
+
+
 # ResumeWithoutSession: a shard sends RESUME without a session ID
 
 
@@ -723,6 +779,19 @@ async def test_clear_while_closing_keeps_the_shards(gateway):
 
 
 # What has to stay as it is
+
+
+@pytest.mark.parametrize('answer', [invalidate, drop(4007), drop(4009)], ids=['INVALID_SESSION', '4007', '4009'])
+@pytest.mark.asyncio
+async def test_refused_session_is_given_up(gateway, answer):
+    client, task = await started(gateway)
+    gateway.plans = [answer]
+    await gateway.connections[0].send(RECONNECT)
+    connection = await gateway.connection(4, login=True)
+    await up(gateway, client, 0, 1, task=task)
+    assert (connection.path, connection.login) == (DEFAULT, IDENTIFY)
+    assert len(gateway.sessions) == 3
+    await closed(client, task)
 
 
 @pytest.mark.parametrize('answer', [None, 404, silent], ids=['refuses', '404', 'silent'])
