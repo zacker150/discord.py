@@ -727,3 +727,73 @@ def test_change_interval_in_the_body_applies_to_the_next_iteration(kind):
         assert ran == expected, f'the body ran {ran} hours after the start'
 
     run(scenario)
+
+
+# ChangeIgnored
+
+
+def test_change_interval_before_the_first_explicit_iteration():
+    async def scenario(loop):
+        ran = []
+
+        @tasks.loop(time=at(20))
+        async def job():
+            ran.append(round(loop.time() / HOUR, 2))
+
+        job.start()
+        await settle()
+        job.change_interval(time=at(9))
+        await asyncio.sleep(3 * HOUR)
+        assert ran, f'09:00 has passed, but the loop still waits for the old time: {job.next_iteration}'
+        assert ran == [2.0], f'the body ran {ran} hours after the start'
+
+    run(scenario)
+
+
+@pytest.mark.parametrize('ran_before', [False, True], ids=['first run', 'second run'])
+def test_switching_to_an_interval_before_the_first_iteration_runs_the_body_at_once(ran_before):
+    # A new loop with an interval does that, too.
+    async def scenario(loop):
+        ran = []
+
+        @tasks.loop(time=at(8))
+        async def job():
+            ran.append(round(loop.time() / HOUR, 2))
+
+        job.start()
+        if ran_before:
+            await asyncio.sleep(2 * HOUR)
+            job.cancel()
+            await settle()
+            job.start()
+            ran.clear()
+        await settle()
+        now = round(loop.time() / HOUR, 2)
+        job.change_interval(hours=5)
+        await asyncio.sleep(6 * HOUR)
+        assert ran == [now, now + 5], f'the body ran at {ran}, the interval changed at {now}'
+
+    run(scenario)
+
+
+def test_the_last_iteration_of_an_old_run_does_not_cause_a_burst():
+    async def scenario(loop):
+        ran = []
+
+        @tasks.loop(seconds=60)
+        async def job():
+            ran.append(loop.time())
+
+        job.start()
+        await settle()
+        job.cancel()
+        await asyncio.sleep(12 * HOUR)
+        job.change_interval(time=at(8))
+        ran.clear()
+        job.start()
+        await settle()
+        job.change_interval(seconds=60)
+        await asyncio.sleep(30)
+        assert len(ran) <= 1, f'{len(ran)} iterations in 30 s with a 60 s interval'
+
+    run(scenario)

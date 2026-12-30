@@ -215,6 +215,7 @@ class Loop(Generic[LF]):
         backoff = ExponentialBackoff()
         await self._call_loop_function('before_loop')
         self._last_iteration_failed = False
+        self._last_iteration = MISSING
         if self._is_explicit_time():
             self._next_iteration = self._get_next_sleep_time()
         else:
@@ -786,6 +787,9 @@ class Loop(Generic[LF]):
         If the loop is waiting for its next iteration, the wait is adjusted right away.
         An iteration that is already due still runs.
 
+        .. versionchanged:: 2.8
+            This now also adjusts the wait for the first iteration.
+
         .. versionadded:: 1.2
 
         Parameters
@@ -843,11 +847,11 @@ class Loop(Generic[LF]):
         now = datetime.datetime.now(datetime.timezone.utc)
         if self._handle and self._next_iteration is not None and self._next_iteration <= now:
             pass  # the same, but the timer is late
-        elif self._last_iteration is not MISSING:
+        elif self._is_explicit_time() or self._last_iteration is not MISSING:
             self._next_iteration = self._get_next_sleep_time()
         else:
-            # Only update the interval if we've ran the body at least once
-            return
+            # The first iteration of an interval is due at once
+            self._next_iteration = now
 
         if self._handle:
             # the loop is sleeping, recalculate based on new interval
