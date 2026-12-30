@@ -474,8 +474,16 @@ class Loop(Generic[LF]):
             Due to the way this function works, the task is not
             returned like :meth:`start`.
 
+        .. note::
+
+            If the task is already being cancelled, it is started again once :meth:`after_loop`
+            has finished. :meth:`after_loop` itself cannot undo a cancellation this way.
+
         .. versionchanged:: 2.8
             If this is called again before the task has restarted, the newest arguments are used.
+
+        .. versionchanged:: 2.8
+            Calling this method while the task is being cancelled is no longer ignored.
 
         Parameters
         ------------
@@ -485,10 +493,17 @@ class Loop(Generic[LF]):
             The keyword arguments to use.
         """
 
-        if self._can_be_cancelled() and self._task:
-            self._pending_restart = (args, kwargs)
-            self._task.remove_done_callback(self._restart_when_over)
-            self._task.add_done_callback(self._restart_when_over)
+        if not self._task or self._task.done():
+            return
+
+        # An after_loop that keeps its loop alive with restart() must not undo a cancel()
+        if self._is_being_cancelled and asyncio.current_task(self._task.get_loop()) is self._task:
+            return
+
+        self._pending_restart = (args, kwargs)
+        self._task.remove_done_callback(self._restart_when_over)
+        self._task.add_done_callback(self._restart_when_over)
+        if not self._is_being_cancelled:
             self._task.cancel()
 
     def add_exception_type(self, *exceptions: Type[BaseException]) -> None:
