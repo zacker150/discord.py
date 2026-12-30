@@ -41,8 +41,8 @@ time before it sends. The lock is released as soon as the call ends.
 - The weak dictionary: which locks are still alive, and who can find them.
 - Every kind of reply. The headers and the body arrive in separate steps (async). Any status, 429 included, can say
   "0 requests left". A time in it can be infinity.
-- The two deadlines that a 429 can name: the reset time in the headers, and `retry_after` in the body. Either can be the
-  later one.
+- The two deadlines that a 429 can name: the reset time in the headers, and `retry_after` in the body. The
+  deadlines of different calls are different times. All of them can pass in any order.
 - Connection resets: which error number the platform reports, whether the server handled the request before the reset, and
   whether the request is safe to repeat.
 - Cancellation or a timeout at every `await` that can suspend (async). `KeyboardInterrupt` in the main thread, while it
@@ -64,7 +64,7 @@ means that commit.
 | `LockHasOwner` | If a lock is taken and can still be found, somebody will release it. | safety |
 | `OneSenderPerLoop` | Two tasks on one event loop never send to the webhook at the same time. | safety |
 | `NoEarlySend` | No request goes out while its thread knows that the limit has not reset. | safety |
-| `NoStaleDelay` | A wait for the limit starts only if the limit has not reset yet. | safety |
+| `NoStaleDelay` | A wait starts only for limits that have not reset yet. | safety |
 | `PromptInterrupt` | When a call is cancelled or interrupted, it ends at once. It does not wait for the limit first. | safety |
 | `HonestResult` | The caller gets data or a documented error, never an internal `TypeError`, `RuntimeError` or `OverflowError`. | safety |
 | `HarmlessResetsAreRetried` | If a connection is reset during a GET or DELETE, the async code retries while it has tries left. | safety |
@@ -139,7 +139,9 @@ The table of reset times:
   `asyncio.run()` for each message sends nothing too early, also with a new thread each time.
 - There is one table for all async webhooks and one for all sync webhooks. The two don't know each other.
 - A lock protects each update, because reading the old time and storing the later one are two steps.
-- Each update drops the times that have passed. There is no size limit and no longest wait.
+- Each update looks at all times, and drops those that have passed. This takes 50 µs if 1,000 webhooks are limited at the
+  same moment, and 0.9 ms for 10,000. For comparison, one request takes about 400 µs of processor time.
+- There is no size limit and no longest wait.
 - Sync threads still have their own locks, but they share the table. Threads that wait for the same reset send together
   (see [Known limits](#known-limits)).
 - A wait looks at the clock again after each sleep, and goes on if the limit has moved. If the clock did not move during a
@@ -181,33 +183,34 @@ The tests also cover what the model leaves out:
 
 | Config | `Fixed` | Expected result | Distinct states |
 |---|---|---|---|
-| `WebhookRatelimit.cfg` | all fixes | no error | 304,824 |
-| `Reentry.cfg` | all fixes, sync, 1 thread, 4 calls, 3 tries | no error | 26,514 |
-| `AsWritten.cfg` | nothing | fails: `HarmlessResetsAreRetried` (the first one found) | about 100 |
-| `LeakedLock.cfg` | all but `KeepDeadline`, async | fails: `EveryCallFinishes` | about 114,000 |
-| `LeakedLockSync.cfg` | all but `KeepDeadline` and `SelfDeadlock`, sync | fails: `EveryCallFinishes` | about 6,500 |
-| `LeakedLockState.cfg` | all but `KeepDeadline` | fails: `LockHasOwner` | about 760 |
+| `WebhookRatelimit.cfg` | all fixes | no error | 336,934 |
+| `Reentry.cfg` | all fixes, sync, 1 thread, 4 calls, 3 tries | no error | 32,022 |
+| `AsWritten.cfg` | nothing | fails: `HarmlessResetsAreRetried` (the first one found) | about 76 |
+| `LeakedLock.cfg` | all but `KeepDeadline`, async | fails: `EveryCallFinishes` | about 190,000 |
+| `LeakedLockSync.cfg` | all but `KeepDeadline` and `SelfDeadlock`, sync | fails: `EveryCallFinishes` | about 7,900 |
+| `LeakedLockState.cfg` | all but `KeepDeadline` | fails: `LockHasOwner` | about 790 |
 | `ForgottenDelay.cfg` | all but `KeepDeadline`, async, 1 try | fails: `NoEarlySend` | about 2,500 |
-| `RetryBeforeReset.cfg` | all but `KeepDeadline`, async, no cancellation | fails: `NoEarlySend` | about 2,100 |
-| `StaleDelay.cfg` | all but `KeepDeadline`, no cancellation | fails: `NoStaleDelay` | about 670 |
-| `LateInterrupt.cfg` | all but `KeepDeadline` | fails: `PromptInterrupt` | about 230 |
-| `CrossLoopLock.cfg` | all but this one, async | fails: `EveryCallFinishes` | about 4,500 |
-| `SelfDeadlock.cfg` | all but this one, sync | fails: `EveryCallFinishes` | about 4,000 |
-| `FalsyResponse.cfg` | all but this one, sync | fails: `HonestResult` | about 7,400 |
-| `Bad429Body.cfg` | all but this one | fails: `HonestResult` | about 550 |
-| `OddErrorBody.cfg` | all but this one | fails: `HonestResult` | about 490 |
-| `ResetErrno.cfg` | all but this one, async | fails: `HarmlessResetsAreRetried` | about 50 |
+| `RetryBeforeReset.cfg` | all but `KeepDeadline`, async, no cancellation | fails: `NoEarlySend` | about 2,400 |
+| `StaleDelay.cfg` | all but `KeepDeadline`, no cancellation | fails: `NoStaleDelay` | about 600 |
+| `LateInterrupt.cfg` | all but `KeepDeadline` | fails: `PromptInterrupt` | about 220 |
+| `CrossLoopLock.cfg` | all but this one, async | fails: `EveryCallFinishes` | about 3,300 |
+| `SelfDeadlock.cfg` | all but this one, sync | fails: `EveryCallFinishes` | about 6,600 |
+| `FalsyResponse.cfg` | all but this one, sync | fails: `HonestResult` | about 7,600 |
+| `Bad429Body.cfg` | all but this one | fails: `HonestResult` | about 460 |
+| `OddErrorBody.cfg` | all but this one | fails: `HonestResult` | about 540 |
+| `ResetErrno.cfg` | all but this one, async | fails: `HarmlessResetsAreRetried` | about 75 |
 | `LimitHeaderLost.cfg` | all but this one, async | fails: `NoEarlySend` | about 1,100 |
-| `LimitHeaderLostSync.cfg` | all but this one, sync | fails: `NoEarlySend` | about 760 |
-| `EndlessDelay.cfg` | all but this one, async | fails: `EveryCallFinishes` | about 5,100 |
-| `EndlessDelaySync.cfg` | all but this one, sync | fails: `HonestResult` | about 130 |
-| `CarelessRetryAnyReset.cfg` | all, and every reset is retried | fails: `NoAddedDuplicates` | about 70 |
-| `CarelessLastDeadline.cfg` | all, but the table keeps the last deadline, not the latest one | fails: `NoEarlySend` | about 8,700 |
-| `CarelessPerLoopDeadline.cfg` | all, but the deadlines end with the event loop, async | fails: `NoEarlySend` | about 2,600 |
+| `LimitHeaderLostSync.cfg` | all but this one, sync | fails: `NoEarlySend` | about 1,400 |
+| `EndlessDelay.cfg` | all but this one, async | fails: `EveryCallFinishes` | about 8,400 |
+| `EndlessDelaySync.cfg` | all but this one, sync | fails: `HonestResult` | about 190 |
+| `CarelessRetryAnyReset.cfg` | all, and every reset is retried | fails: `NoAddedDuplicates` | about 100 |
+| `CarelessLastDeadline.cfg` | all, but the table keeps the last deadline, not the latest one | fails: `NoEarlySend` | about 9,100 |
+| `CarelessLastHeader.cfg` | the same, with no 429, so that all times are from headers | fails: `NoEarlySend` | about 16,000 |
+| `CarelessPerLoopDeadline.cfg` | all, but the deadlines end with the event loop, async | fails: `NoEarlySend` | about 2,200 |
 | `CarelessSleepOnExit.cfg` | all, and a call also waits for the limit when it ends | fails: `PromptInterrupt` | about 210 |
-| `CarelessNoLock.cfg` | all, but without the lock, async | fails: `OneSenderPerLoop` | 14 |
-| `CarelessLateDeadline.cfg` | all, but `retry_after` is stored after logging, sync | fails: `NoStaleDelay` | about 2,200 |
-| `CarelessUnguardedLog.cfg` | all, without the logging flag, sync | fails: `NoLogRecursion` | about 7,800 |
+| `CarelessNoLock.cfg` | all, but without the lock, async | fails: `OneSenderPerLoop` | 21 |
+| `CarelessLateDeadline.cfg` | all, but `retry_after` is stored after logging, sync | fails: `NoStaleDelay` | about 1,900 |
+| `CarelessUnguardedLog.cfg` | all, without the logging flag, sync | fails: `NoLogRecursion` | about 8,000 |
 
 A failing run stops at the first error, so its count depends on the number of workers and changes from run to run.
 `LeakedLockSync.cfg` also leaves out the `SelfDeadlock` fix, because the `RLock` hides the sync leak.
@@ -235,8 +238,8 @@ The configs use 3 calls, 2 tries and 1 cancellation, and 2 threads.
 - 2 threads give one that learns a limit and one that doesn't know it. The table of reset times is all that they share.
 - Calls on one thread start in number order, and threads are sorted. This drops only mirror images of the same run.
 
-The fixed design also passes with larger sizes: 3 calls, 3 tries and 2 cancellations (778,982 distinct states), and
-`Reentry.cfg` with 5 calls (82,726 distinct states).
+The fixed design also passes with larger sizes: 3 calls, 3 tries and 2 cancellations (848,192 distinct states), and
+`Reentry.cfg` with 5 calls (100,576 distinct states).
 
 ## Assumptions that TLC does not check
 
@@ -322,8 +325,9 @@ These remain with all fixes. Removing them would cost more than it gives.
 - Two threads with event loops that create the lock for a webhook at the same instant. The `CrossLoopLock` fix covers it.
 - A 429 whose headers don't say "0 requests left" and whose body is lost, such as a global limit. The limit is then
   not stored.
-- A body that is labeled JSON but is not valid JSON. It raises `JSONDecodeError` for any status. The async code shares this
-  with `discord/http.py`.
+- A body that is labeled JSON but is not valid JSON. It raises `JSONDecodeError` for any status. For `orjson`, which
+  the `speed` extra installs and the async code uses, a number that is too large is not valid either. The async code shares
+  this with `discord/http.py`.
 - Two processes that send to one webhook. They share nothing, with or without the fixes.
 - Discord's global rate limit across webhooks, and the bot's REST limiter in `discord/http.py`.
 - `ServerDisconnectedError` from aiohttp (a clean close). The code does not treat it as a reset.
