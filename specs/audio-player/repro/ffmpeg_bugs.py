@@ -9,6 +9,7 @@ import time
 import pytest
 
 import discord
+from discord.oggparse import OggStream
 
 from harness import HANG, PATIENCE, Rig, child, thread_crashes, until
 from player_bugs import bug, setup
@@ -55,10 +56,55 @@ def test_an_input_stream_error_ends_the_song():
         process = source._process
         reader = in_thread(drain, source)
         until(lambda: not source._pipe_writer_thread.is_alive())
-        # A child that saw the end of its input would exit now.
-        ended = until(lambda: not reader.is_alive(), 5)
+        # The writer is gone. Unless it closed the child's input, nobody will.
+        until(lambda: not reader.is_alive() or not process.stdin.closed)
+        ended = not reader.is_alive()
         process.kill()
     assert ended, 'the input stream failed, and playback waits forever for a child that waits forever for input'
+
+
+@bug('StreamError')
+def test_an_input_stream_error_reaches_after():
+    rig = Rig()
+    try:
+        with thread_crashes():
+            code = 'd=sys.stdin.buffer.read();sys.stdout.buffer.write(d);sys.stdout.flush()'
+            source = child(code, Stream([bytes(3840 * 3)], ConnectionResetError('stream lost')), pipe=True)
+            process, writer = source._process, source._pipe_writer_thread
+            rig.play(source)
+            until(lambda: rig.ended or (not writer.is_alive() and not process.stdin.closed))
+            process.kill()
+        assert rig.ended, 'the song never ends'
+        assert isinstance(rig.ended[0][1], ConnectionResetError), f'after got {rig.ended[0][1]!r}'
+    finally:
+        rig.close()
+
+
+@bug('StuckRead')
+def test_stop_in_the_middle_of_an_ogg_page_is_not_an_error():
+    """The end of the child cuts the page short, which OggStream reports by raising."""
+    rig = Rig()
+    try:
+        code = "sys.stdout.buffer.write(b'OggS'+bytes(10));sys.stdout.flush();time.sleep(60)"
+        source = child(code, 'song.mp3', cls=discord.FFmpegOpusAudio)
+        process, stdout, in_page = source._process, source._stdout, threading.Event()
+
+        class Output:
+            def read(self, size):
+                if size != 4:  # OggStream has read the 4 bytes 'OggS', and wants the rest of the header.
+                    in_page.set()
+                return stdout.read(size)
+
+        source._packet_iter = OggStream(Output()).iter_packets()
+        rig.play(source)
+        setup(in_page.wait(PATIENCE))
+        rig.vc.stop()
+        ended = until(lambda: rig.ended, HANG)
+        process.kill()
+        assert ended, 'the player is stuck in read()'
+        assert rig.ended == [('song', None)], f'an intentional stop gave after an error: {rig.ended[0][1]!r}'
+    finally:
+        rig.close()
 
 
 @bug('HelperOwnsSource')

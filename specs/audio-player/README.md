@@ -54,7 +54,7 @@ shows it again. [proposed.patch](proposed.patch) contains the fixes. "File:line"
 
 | Bug | What goes wrong | When | File:line | Severity | Fix | Property |
 |---|---|---|---|---|---|---|
-| `UnlockedSlot` | `stop()` forgets the song that `after` just started: it plays on, `is_playing()` says no, and nothing can stop it. Or two `play()` calls both start a song. Or a method fails with AttributeError. | `after` calls `play()` while `stop()` runs. Without any forced timing, 37 of 50 runs on Windows and 38 of 50 on Linux, for a paused player | voice_client.py:628, 644, 657-659 | high | One lock around the check and start in `play()`; `stop()` clears `_player` only if it is still the player it stopped | `NoOrphan`, `NoCrash` |
+| `UnlockedSlot` | `stop()` forgets the song that `after` just started: it plays on, `is_playing()` says no, and nothing can stop it. Or two `play()` calls both start a song. Or a method fails with AttributeError. | `after` calls `play()` while `stop()` runs. Without any forced timing, 19 to 38 of 50 runs for a paused player, depending on the machine and its load | voice_client.py:628, 644, 657-659 | high | One lock around the check and start in `play()`; `stop()` clears `_player` only if it is still the player it stopped | `NoOrphan`, `NoCrash` |
 | `PlayWhilePaused` | The paused player waits forever. Its `after` and `cleanup()` never run, and its ffmpeg stays. | `play()` while paused | voice_client.py:628 | high | Raise "Already playing audio" when paused too | `NoOrphan` |
 | `ReconnectWait` | Playback ends although the bot is still reconnecting; or `stop()` has no effect until the reconnect timeout, 30 s. | A second attempt to reconnect; `stop()` during an outage | player.py:816, voice_state.py:599 | high | Wait on the condition "stopped or connected". Once connected, go on, even if the connection is lost again before the player wakes | `SurvivesReconnect`, `StopEnds` |
 | `AbortedStillPlaying` | `is_playing()` stays true after the thread has ended, so every `play()` raises, also in `after`. | The reconnect timeout passes | player.py:819 | high | Stop the player on that path too | `FinishedIsNotPlaying` |
@@ -77,28 +77,50 @@ shows it again. [proposed.patch](proposed.patch) contains the fixes. "File:line"
 
 ### The patch
 
-- `VoiceClient._player_lock` guards `_player` and the state of the player. No `read()`, `is_opus()`, `cleanup()` or `after` runs
-  under it, and the player gives it up while it waits for a connection. `LockedRead.cfg` shows what holding it during
-  `read()` would do. A log handler can run under it, if telling Discord "speaking" fails.
+- `VoiceClient._player_lock` guards `_player` and the state of the player. The player gives it up while it waits for a
+  connection.
 - `VoiceClient._send_lock` is held while a player sends. It is separate because sending takes `dave_lock`. No code takes
-  `_send_lock` while it holds `_player_lock` or `dave_lock`.
-- On a checkout of 6a4a72e4: all 416 tests pass, the bug tests pass except `LostStderr`, and so do the 26 checks in
-  [fix_checks.py](repro/fix_checks.py), on Windows (Python 3.14) and Linux (Python 3.10). The 416 tests ran on Windows only. Pyright 1.1.394
-  reports the same as before, and `ruff format --check` nothing.
-- The patch in `specs/dave-session` applies cleanly before or after this one, without a shared line. Both change
-  `voice_client.py` and `voice_state.py`. The nearest places: that patch adds a check in `_get_voice_packet`, which runs under
-  `_send_lock` here; and both change the first lines of `VoiceConnectionState`, that one `__init__` and this one the `state` setter. With
-  both applied, the bug tests and checks give the same result, and the only failures in the voice tests are the same 18
-  that the DAVE patch has alone.
+  `_send_lock` while it holds `_player_lock` or `dave_lock`, and the event loop never takes it.
+- `read()`, `is_opus()`, `cleanup()` and `after` never run under either lock. `LockedRead.cfg` shows what holding one during
+  `read()` would do. Other user code can run under them:
+
+  | Lock | Code |
+  |---|---|
+  | `_send_lock` | Everything in `send_audio_packet`, so also what a subclass of `VoiceClient` overrides there |
+  | `_send_lock` | Log handlers, for the warning "Dropping voice frames while waiting for the DAVE group to become ready" and the debug message "A packet has been dropped" |
+  | `_player_lock` | `is_connected()`, `is_playing()` and `is_paused()` of a subclass |
+  | `_player_lock` | Log handlers, for the error "Speaking call in player failed". That needs a closed event loop or a missing websocket |
+
+  Such code must not wait for another thread that uses the voice client.
+- `examples/basic_voice.py` checked only `is_playing()` before it stops the current song. It now checks `is_paused()` too.
+- It applies to `stack/dave-session/09-stale-channel` (80b78f21) without conflicts. Both change `voice_client.py` and
+  `voice_state.py`. The check that branch adds in `_get_voice_packet` runs under `_send_lock` here.
+
+What passes with the patch:
+
+| Checkout | Existing tests | Bug tests and [fix_checks.py](repro/fix_checks.py) |
+|---|---|---|
+| 6a4a72e4, Windows, Python 3.14 | all 416 | all 73 except `LostStderr` |
+| 6a4a72e4, Linux, Python 3.10 | not run | the same, without the two that need a real ffmpeg |
+| `stack/dave-session/09-stale-channel`, Windows, Python 3.14 | all 467 | all 73 except `LostStderr` |
+
+Pyright 1.1.394 reports the same as before, and `ruff format --check` nothing.
+
+[mutate.py](repro/mutate.py) takes one piece out of the patch at a time, 35 in all. The tests catch 34. The last one,
+`equivalent_speak_after_end`, changes nothing that can be observed. No piece depends on the model alone. Four of them are pure
+races that the tests force: `send_without_lock` (`OneSender` fails in the model too), `wait_once_for_connection` (`SurvivesReconnect`),
+`stop_loads_player_without_lock` (`CloseEnds`), and `load_source_without_lock`, which the model can't show (see "Left out").
 
 ### What users would notice
 
-- `play()` raises "Already playing audio" while paused. Call `stop()` first.
+- **`play()` raises ClientException, "Already playing audio", while a song is paused.** It used to start the new song and
+  leave the paused one behind forever. A bot that guards with `if vc.is_playing(): vc.stop()`, as `examples/basic_voice.py`
+  did, needs `if vc.is_playing() or vc.is_paused(): vc.stop()`. Calling `stop()` without a check works too.
 - `after` gets errors that were hidden before: failures of ffmpeg, also behind a volume transformer, and of a piped stream.
 - Playback goes on after a reconnect that takes several attempts.
 - Setting `source` keeps a pause, and raises ValueError once the song has ended.
 - `stop()` ends ffmpeg at once, also when it stalls.
-- `after` waits for ffmpeg to exit once its output has ended. That is normally a moment. `stop()` ends the wait.
+- `after` waits for ffmpeg to exit once its output has ended. See the known limits.
 - The bot shows as speaking from the first frame, not from before the first `read()`.
 - `play()` checks the type of the source before the connection, so with two mistakes the other error is raised.
 
@@ -107,6 +129,10 @@ shows it again. [proposed.patch](proposed.patch) contains the fixes. "File:line"
 - `LostStderr`: with a `stderr` object, `FFmpegProcessError` says `<no stderr>`, because the reader thread took the text. The text is
   in the user's object. A fix would have to keep a copy and wait for the reader, which can block in the user's `write()`.
   `FFmpeg-LostStderr.cfg` shows it.
+- `after` waits without a limit for the ffmpeg process to exit once its output has ended, because only the exit code tells
+  a failure from a normal end. Until then `is_playing()` is true. `stop()` ends the wait. In 30 measured
+  runs, ffmpeg exited within 15 ms: 10 each for a normal end, a missing file and `-t` with input left. A program in its place that closes its output
+  and lives on delays `after` for as long as it lives.
 - A custom source whose `read()` never returns keeps its player after `stop()`. The same goes for a custom source that wraps an
   FFmpeg source, because `stop()` can't see the inner one. `PCMVolumeTransformer` is handled.
 - If the user's stream blocks in `read()`, the writer thread stays until that returns. The ffmpeg process does end.
@@ -182,7 +208,12 @@ python -m pytest specs/audio-player/repro/player_bugs.py specs/audio-player/repr
 python specs/audio-player/repro/frequency.py
 ```
 
-"xfailed" means reproduced. With the patch applied, add `--runxfail`, and `specs/audio-player/repro/fix_checks.py`.
+"xfailed" means reproduced. With the patch applied, add `--runxfail`, and `specs/audio-player/repro/fix_checks.py`. To take
+the pieces of the patch out one at a time:
+
+```
+python specs/audio-player/repro/mutate.py <patched checkout> <empty folder>
+```
 
 ### Bounds
 
@@ -207,6 +238,10 @@ configuration.
 
 ## Left out
 
+- An error in `after` after an intentional `stop()`. No property covers it: the model takes for granted that a killed
+  process isn't reported as failed, and has no Ogg page that is cut short. `test_stop_in_the_middle_of_an_ogg_page_is_not_an_error` and `test_real_ffmpeg` do.
+- The moment between loading the source and noting it for `stop()`. The model makes that one step, and assumes that `stop()`
+  reaches the source being read. `test_stop_reaches_a_source_that_is_replaced_as_its_read_begins` covers it.
 - Encryption, packet contents and timing. How the connection itself recovers.
 - The user's `stderr` object failing. Child processes that ffmpeg itself starts.
 - Exceptions that aren't `Exception`, such as SystemExit, raised in a source or in `after`.

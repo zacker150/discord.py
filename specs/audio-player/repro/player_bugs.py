@@ -14,7 +14,7 @@ import pytest
 import discord
 from discord.voice_state import ConnectionFlowState
 
-from harness import HANG, PATIENCE, PCM_FRAME, Rig, Source, child, until
+from harness import HANG, PATIENCE, PCM_FRAME, Rig, Source, WatchedLock, child, until
 
 
 def bug(name):
@@ -50,27 +50,23 @@ def test_play_while_paused_does_not_strand_the_paused_player(rig):
 
 @bug('UnlockedSlot')
 def test_stop_does_not_forget_the_song_that_after_started(rig):
-    old, following = None, Source()
-
-    def after(_):
-        rig.vc.play(following)
-
-    rig.vc.play(Source(), after=after)
+    following = Source()
+    rig.vc.play(Source(), after=lambda _: rig.vc.play(following))
     old = rig.vc._player
     setup(until(lambda: rig.sent))
-    rig.vc.pause()
-    main = threading.current_thread()
+    real = old.stop
 
-    def hold_stop(state):  # stop() has woken the player and is posting its speaking state.
-        if threading.current_thread() is main:
-            until(lambda: rig.vc._player is not old)
+    def stop():  # VoiceClient.stop() calls this, and clears _player when it returns.
+        real()
+        setup(until(lambda: rig.vc._player is not old), 'after never played the next song')
 
-    rig.on_speak = hold_stop
+    old.stop = stop
     rig.vc.stop()
-    rig.on_speak = lambda state: None
-    until(lambda: not old.is_alive())
+    setup(until(lambda: not old.is_alive()))
     running = [t for t in threading.enumerate() if isinstance(t, discord.player.AudioPlayer) and t.source is following]
-    assert not running or rig.vc._player is running[0], 'a song is playing that is_playing() denies and stop() cannot stop'
+    setup(running)
+    assert rig.vc._player is running[0], 'a song is playing that is_playing() denies and stop() cannot stop'
+    assert rig.vc.is_playing()
 
 
 @bug('UnlockedSlot')
@@ -127,6 +123,7 @@ class GatedEvent(threading.Event().__class__):
 
 @bug('UnlockedPlayer')
 def test_pause_during_stop_does_not_hang_the_player(rig):
+    rig.vc._player_lock = lock = WatchedLock()
     player = rig.play(Source())
     setup(until(lambda: rig.sent))
     gated = GatedEvent()
@@ -139,9 +136,29 @@ def test_pause_during_stop_does_not_hang_the_player(rig):
     pauser = threading.Thread(target=rig.vc.pause)
     pauser.start()
     setup(at_clear.wait(PATIENCE))
-    rig.vc.stop()
+    stopper = threading.Thread(target=rig.vc.stop)
+    stopper.start()
+    # Without a lock, stop() runs in the middle of pause(). With one, it is now waiting for pause() to finish.
+    setup(until(lambda: not stopper.is_alive() or stopper in lock.waited))
     clear.set()
     pauser.join()
+    stopper.join()
+    check.set()
+    assert until(lambda: rig.ended, HANG), 'stop() returned, but the player waits to be resumed, and nobody can'
+
+
+@bug('UnlockedPlayer')
+def test_pause_after_stop_does_not_hang_the_player(rig):
+    """VoiceClient.pause() has loaded the player when stop() runs, and calls AudioPlayer.pause() after that."""
+    player = rig.play(Source())
+    setup(until(lambda: rig.sent))
+    gated = GatedEvent()
+    gated.set()
+    player._resumed = gated
+    at_check, check = gated.arm(('is_set', True))
+    setup(at_check.wait(PATIENCE))
+    rig.vc.stop()
+    player.pause()
     check.set()
     assert until(lambda: rig.ended, HANG), 'stop() returned, but the player waits to be resumed, and nobody can'
 
@@ -194,6 +211,31 @@ def test_a_stopped_player_does_not_send_into_the_next_song(rig):
     setup(until(lambda: rig.ended))
     late = rig.senders()[mark:].count(old)
     assert not late, f'{late} packets of the stopped song were sent in the middle of the next song'
+
+
+@bug('OverlappingSends')
+def test_the_next_song_waits_for_a_frame_that_is_being_sent(rig):
+    rig.vc._send_lock = lock = WatchedLock()
+    old = rig.play(Source(), 'first')
+    setup(until(lambda: rig.sent))
+    inside, go, entered = threading.Event(), threading.Event(), []
+
+    def on_send(packet):
+        if threading.current_thread() is not old:
+            entered.append(packet)
+        elif not inside.is_set():
+            inside.set()
+            go.wait(PATIENCE)
+
+    rig.on_send = on_send
+    setup(inside.wait(PATIENCE))
+    rig.vc.stop()
+    new = rig.play(Source(), 'second')
+    setup(until(lambda: entered or new in lock.waited))
+    overlapped = bool(entered)
+    go.set()
+    setup(rig.is_sending(new))
+    assert not overlapped, 'two threads were inside send_audio_packet at once'
 
 
 @bug('OverlappingSends')
@@ -344,9 +386,13 @@ def test_after_can_play_the_next_song_when_waiting_for_a_reconnect_timed_out():
 
 
 @bug('MissedReconnect')
-def test_speaking_is_on_after_a_reconnect_during_a_slow_read(rig):
+@pytest.mark.parametrize('read', ['first', 'later'])
+def test_speaking_is_on_after_a_reconnect_during_a_slow_read(rig, read):
     source = Source()
+    source.hold = read == 'first'
     player = rig.play(source)
+    if read == 'later':
+        setup(until(lambda: len(rig.sent) >= 3) and rig.speaking == 'voice')
     source.hold_read()
     rig.lose_connection()
     rig.connect()
