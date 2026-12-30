@@ -6,9 +6,8 @@ checker, tries every order in which the tasks, the user, Discord and the network
 The library at commit `6a4a72e4` has 27 bugs. The model finds 26 of them, and all 27 were reproduced with the real library.
 With the fixes described [below](#fixes), TLC finds no error within the limits listed under [Results](#results).
 
-So far, the library here has only the fix for `ClearDuringClose`, and the part of `ReconnectFalseIgnored` that is about lost
-connections. Both came with the fixes of the gateway client model. It doesn't have `tests/test_shard_supervisor.py` yet,
-which comes with the other fixes.
+So far, the library here has the fixes for `ClearDuringClose` and `ReconnectErrorKillsBot`. Of the one for
+`ReconnectFalseIgnored`, it has the part about lost connections.
 
 The fixes build on those of the [gateway client model](#the-gateway-fixes).
 

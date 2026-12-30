@@ -1,0 +1,252 @@
+"""How AutoShardedClient keeps its shards connected, against a fake Discord. Grouped by the bug that a test is for."""
+
+import asyncio
+import threading
+
+import aiohttp
+import pytest
+import pytest_asyncio
+
+import discord
+from discord import app_commands
+
+from fake_gateway_server import (
+    IDENTIFY,
+    RECONNECT,
+    RESUME,
+    FakeGateway,
+    ShardedClient,
+    drop,
+    ended,
+    until,
+)
+
+
+@pytest_asyncio.fixture
+async def gateway(monkeypatch):
+    async with FakeGateway.run(monkeypatch) as gateway:
+        yield gateway
+
+
+class Bot(ShardedClient):
+    """Counts its close() calls and remembers its events. A shard in `held` stays in before_identify_hook at its gate."""
+
+    def __init__(self, **options):
+        super().__init__(**options)
+        self.closes = 0
+        self.held = {}
+        self.seen = []
+
+    async def close(self):
+        self.closes += 1
+        await super().close()
+
+    async def before_identify_hook(self, shard_id, *, initial=False):
+        if shard_id in self.held:
+            await self.held[shard_id]()
+
+    async def on_shard_connect(self, shard_id):
+        self.seen.append(('connect', shard_id))
+
+    async def on_shard_resumed(self, shard_id):
+        self.seen.append(('resumed', shard_id))
+
+    async def on_shard_disconnect(self, shard_id):
+        self.seen.append(('disconnect', shard_id))
+
+
+def shard_of(gateway, connection):
+    """The shard that logged in on this connection."""
+    if connection.login == IDENTIFY:
+        return connection.data(IDENTIFY)[0]['shard'][0]
+    session = connection.data(RESUME)[0]['session_id']
+    return next(
+        shard_of(gateway, first)
+        for first in gateway.connections
+        if first.login == IDENTIFY and first.session is not None and first.session.id == session
+    )
+
+
+def live(gateway, shard):
+    """The open connections on which this shard is logged in."""
+    return [c for c in gateway.connections if c.open and c.session is not None and shard_of(gateway, c) == shard]
+
+
+def is_up(gateway, client, shard):
+    info = client.get_shard(shard)
+    return info is not None and not info.is_closed() and info._parent.ws._logged_in and len(live(gateway, shard)) == 1
+
+
+async def up(gateway, client, *shards, task=None):
+    """Wait until these shards are connected. If the client stops instead, raise what stopped it."""
+    await until(
+        lambda: all(is_up(gateway, client, shard) for shard in shards) or (task is not None and task.done()),
+        f'shards {shards} to be up, there was {gateway.history}',
+    )
+    if task is not None and task.done():
+        task.result()
+        pytest.fail('start() returned')
+
+
+async def started(gateway, shards=2, cls=Bot, reconnect=True, **options):
+    """A client whose shards are all up. gateway.connections has the first connection of each shard, in order."""
+    client = gateway.client(cls, shard_count=shards, **options)
+    task, _ = await gateway.connected(client, reconnect=reconnect)
+    await up(gateway, client, *range(shards))
+    client.seen.clear()
+    return client, task
+
+
+async def close(client):
+    await ended(asyncio.create_task(client.close()), 'close()')
+
+
+async def closed(client, task):
+    await close(client)
+    await ended(task, 'start() to return')
+
+
+class Cleanup(app_commands.Translator):
+    def __init__(self, run):
+        self.run = run
+
+    async def translate(self, string, locale, context):
+        return None
+
+    async def unload(self):
+        await self.run()
+
+
+async def clean_up_with(client, run):
+    """Await run() while the client closes, before its shards are closed."""
+    await app_commands.CommandTree(client).set_translator(Cleanup(run))
+
+
+# ReconnectErrorKillsBot: the client stops if Discord drops a connection before HELLO
+
+
+@pytest.mark.asyncio
+async def test_attempt_that_is_dropped_before_hello_is_repeated(gateway):
+    client, task = await started(gateway)
+    gateway.plans = [None, drop(4000)]
+    gateway.connections[1].abort()
+
+    await gateway.connection(4, login=True)
+    await up(gateway, client, 0, 1, task=task)
+    assert len(live(gateway, 0)) == 1
+    await closed(client, task)
+
+
+@pytest.mark.parametrize('call', ['connect', 'reconnect'])
+@pytest.mark.asyncio
+async def test_user_call_that_is_dropped_before_hello_is_repeated(gateway, call):
+    client, task = await started(gateway)
+    shard = client.get_shard(1)
+    await shard.disconnect()
+    gateway.plans = [drop(4000)]
+
+    await getattr(shard, call)()
+    await gateway.connection(4, login=True)
+    await up(gateway, client, 0, 1, task=task)
+    await closed(client, task)
+
+
+# ResumeUrlForgotten: a session that was resumed at the default gateway never goes back to its resume URL
+
+
+async def reconnected(gateway, client, connection, task):
+    """Discord asks the shard to reconnect. Returns its next connection."""
+    number, shard = len(gateway.connections) + 1, shard_of(gateway, connection)
+    await connection.send(RECONNECT)
+    connection = await gateway.connection(number, login=True)
+    await up(gateway, client, shard, task=task)
+    return connection
+
+
+# ClearDuringClose: the closing goes on in a client that was cleared meanwhile. The gateway client's fixes cover it
+
+
+@pytest.mark.asyncio
+async def test_clear_while_closing_keeps_the_shards(gateway):
+    client, task = await started(gateway)
+    gate = gateway.gate()
+    await clean_up_with(client, gate)
+    closing = asyncio.create_task(client.close())
+    await gate.reached()
+    with pytest.raises(discord.ClientException):
+        client.clear()
+    assert sorted(client.shards) == [0, 1]
+    gate.open()
+    await ended(closing, 'close()')
+    await ended(task, 'start() to return')
+    await until(lambda: not any(c.open for c in gateway.connections), 'the shards to close')
+    assert [c.close_code for c in gateway.connections] == [1000, 1000]
+
+
+# What has to stay as it is
+
+
+@pytest.mark.asyncio
+async def test_clear_while_connected_keeps_the_shards(gateway):
+    client, task = await started(gateway)
+    client.clear()
+    assert sorted(client.shards) == [0, 1]
+    await reconnected(gateway, client, gateway.connections[0], task)
+    await up(gateway, client, 0, 1, task=task)
+    await closed(client, task)
+    await until(lambda: not any(c.open for c in gateway.connections), 'the shards to close')
+    assert [c.close_code for c in gateway.connections[1:]] == [1000, 1000]
+
+
+@pytest.mark.parametrize('own_loop', [False, True])
+@pytest.mark.asyncio
+async def test_dispatch_from_another_thread(gateway, own_loop):
+    class Listening(Bot):
+        async def on_song_end(self):
+            self.seen.append((asyncio.get_running_loop(), threading.get_ident()))
+
+    async def in_own_loop():
+        client.dispatch('song_end')
+
+    client, task = await started(gateway, cls=Listening)
+    target = (lambda: asyncio.run(in_own_loop())) if own_loop else (lambda: client.dispatch('song_end'))
+    thread = threading.Thread(target=target)
+    thread.start()
+    await until(lambda: client.seen, 'on_song_end')
+    await until(lambda: not thread.is_alive(), 'the thread')
+    assert client.seen == [(asyncio.get_running_loop(), threading.get_ident())]
+    await closed(client, task)
+
+
+@pytest.mark.asyncio
+async def test_dispatch_after_close_and_clear(gateway):
+    class Listening(Bot):
+        async def on_song_end(self, when):
+            self.seen.append(when)
+
+    client, task = await started(gateway, cls=Listening)
+    await closed(client, task)
+    client.seen.clear()
+    client.dispatch('song_end', 'closed')
+    client.clear()
+    client.dispatch('song_end', 'cleared')
+    await until(lambda: len(client.seen) == 2, 'on_song_end')
+    assert client.seen == ['closed', 'cleared']
+    await close(client)
+
+
+@pytest.mark.asyncio
+async def test_connector_of_the_user_is_kept(gateway):
+    connectors = [aiohttp.TCPConnector(limit=0) for _ in range(2)]
+    client, task = await started(gateway, connector=connectors[0])
+    await closed(client, task)
+    client.clear()
+    with pytest.raises(RuntimeError):
+        await client.login('token')
+    assert client.http.connector is connectors[0]
+
+    client.http.connector = connectors[1]
+    task = gateway.start(client)
+    await up(gateway, client, 0, 1, task=task)
+    assert client.http.connector is connectors[1]
+    await closed(client, task)
