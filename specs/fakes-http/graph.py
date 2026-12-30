@@ -40,16 +40,39 @@ def pack(path):
 def mutations(runner, folder):
     folder = folder.resolve()
     folder.mkdir(exist_ok=True, parents=True)
+    source = Path('Rest.tla').read_text()
+    config = Path('Rest.cfg').read_text()
+    cases = [
+        ('Accounting', 's[6]+Count(i)', 's[6]+(IF Scope(i)=2 THEN 1 ELSE Count(i))'),
+        ('Capacity', '2-Spend(i,Used(i))', '2'),
+        ('Retry', 'IF k = 3 THEN 1', 'IF k = 3 THEN 999'),
+        ('After', r'i \in {8,9,17}', r'i \in {8,9}'),
+        ('Reopen', 'IF s[3] <= 1 THEN 0 ELSE s[2], Dec(s[3])', 's[2], s[3]'),
+        ('Separate', 'IF i = 4 THEN 4 ELSE 2', '2'),
+        ('Served', 'Global(i) == i # 5', 'Global(i) == TRUE'),
+        ('Deleted', 'i = 14 -> <<0,s[2]>>', 'i = 14 -> s'),
+    ]
+    names = ['Limited', 'Exempt', 'Invalid', 'Quiet', 'Refill', 'Before']
     configs = []
-    for fault in range(1, 7):
-        config = folder / f'Fault{fault}.cfg'
-        config.write_text(Path('Rest.cfg').read_text().replace('Fault = 0', f'Fault = {fault}'))
-        configs.append(config.name + ':Rest.tla')
-    (folder / 'Rest.tla').write_bytes(Path('Rest.tla').read_bytes())
+    for n, prop in enumerate(names + [case[0] for case in cases], 1):
+        model = source
+        # Isolate a property so a different failure cannot mask a survivor.
+        directive = 'INVARIANT' if prop in ('Limited', 'Quiet', 'Capacity', 'Retry') else 'PROPERTY'
+        cfg = config.split('INVARIANTS')[0] + f'{directive} {prop}\n'
+        if n <= len(names):
+            cfg = cfg.replace('Fault = 0', f'Fault = {n}')
+        else:
+            _, old, new = cases[n - len(names) - 1]
+            assert source.count(old) == 1
+            model = source.replace(old, new)
+        name = f'Fault{n}'
+        (folder / f'{name}.tla').write_text(model.replace('MODULE Rest', 'MODULE ' + name))
+        (folder / f'{name}.cfg').write_text(cfg)
+        configs.append(f'{name}.cfg:{name}.tla')
     subprocess.run([sys.executable, runner, '--heap', '512m', '--all', '.', *configs, '--', '-noGenerateSpecTE'], cwd=folder)
-    for fault in range(1, 7):
-        log = (folder / f'Fault{fault}.log').read_text()
-        assert 'violated' in log, log
+    for n, prop in enumerate(names + [case[0] for case in cases], 1):
+        log = (folder / f'Fault{n}.log').read_text()
+        assert re.search(rf'\b{prop} (is|was) violated', log), log
 
 
 if __name__ == '__main__':

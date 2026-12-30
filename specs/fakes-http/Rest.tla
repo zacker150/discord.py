@@ -73,6 +73,28 @@ Limited == Quota /\ op \in 2..7 => (out[2] # 0 <=> out[1] = 429)
 Exempt == [][Quota /\ op' = 5 => s'[1] = g]_vars
 \* R5: unauthorised requests count towards the IP limit until blocked.
 Invalid == [][Quota /\ op' = 6 /\ ~Blocked => s'[6] = s[6]+1]_vars
+\* R6: shared limits and the restriction itself do not extend the log.
+Accounting == [][Quota /\ op' \in {2,3,4,5,7} =>
+    s'[6] = s[6] + (IF out'[1] \in {401,403} \/ out'[2] \in {1,3} THEN 1 ELSE 0)]_vars
+\* R2: the balance in a reply is the balance left on the addressed channel.
+Capacity == Quota /\ op \in 2..4 /\ out[2] < 3 =>
+    out[3] = 2 - (IF op = 4 THEN s[4] ELSE s[2])
+\* R3: wait until the limiting counter reopens. The global window is one tick.
+Retry == Quota /\ op \in 2..7 =>
+    out[5] = CASE out[2] = 3 -> 1
+               [] out[2] \in {1,2} -> IF op = 4 THEN s[5] ELSE s[3]
+               [] OTHER -> 0
+\* R2: each expired window opens at the next tick.
+Reopen == [][Quota /\ op' = 1 =>
+    \A j \in {2,4} : s[j+1] = 1 => s'[j] = 0 /\ s'[j+1] = 0]_vars
+\* R1: requests on one channel leave the other's balance unchanged.
+Separate == [][Quota /\ op' \in 2..4 =>
+    IF op' = 4 THEN s'[2] = s[2] ELSE s'[4] = s[4]]_vars
+\* R4: a callback must actually get through unless the IP is restricted.
+Served == [][Quota /\ op' = 5 /\ s[6]+s[7] < 2 => out'[1] = 200]_vars
+\* D1, W1: loss after delivery preserves the write. Deletion revokes the hook.
+After == [][~Quota /\ op' = 17 /\ s[1] = 1 => s'[2] = 1 /\ out'[1] = 502]_vars
+Deleted == [][~Quota /\ op' = 14 => s'[1] = 0]_vars
 \* W2, W4: quiet sends return no content. Failure before delivery has no effect.
 Quiet == ~Quota /\ op = 9 /\ s[1] = 1 => out = <<204,0>>
 Before == [][~Quota /\ op' = 16 => s' = s]_vars
