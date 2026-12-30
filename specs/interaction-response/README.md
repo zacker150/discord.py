@@ -12,7 +12,7 @@ can go wrong here happens between those two moments. The rest is in the error ha
 `InteractionResponse.tla` is a model of this in TLA+. TLC, its checker, tries every possible order of events.
 
 The model found nine bugs in commit `6a4a72e4`. "As written" in this file, in the model and in config names means that commit.
-So far, the library has the fix for `DeleteNoise`.
+So far, the library has the fixes for `DeleteNoise` and `FailedFlag`.
 
 ## What is modeled
 

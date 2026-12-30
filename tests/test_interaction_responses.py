@@ -9,15 +9,126 @@ import asyncio
 import gc
 
 import discord
+from discord.ext import commands
 import pytest
 
 from fake_interactions import (
     FakeSession,
+    dispatch,
     fake_clock,
+    make_bot,
     make_context,
     make_interaction,
     outcome,
 )
+
+
+# ---- commands that fail ----
+
+
+async def fail(interaction):
+    raise ValueError
+
+
+async def fail_menu(interaction, user: discord.User):
+    raise ValueError
+
+
+class Failing:
+    """A bot with a command that fails, and a record of the errors that its handlers get."""
+
+    def __init__(self, kind, handler, tree_handler=None):
+        self.bot = make_bot(FakeSession())
+        self.heard, self.tree_heard = [], []
+        self.kind = kind
+        if kind == 'menu':
+            command = self.bot.tree.context_menu(name='go')(fail_menu)
+        else:
+            command = self.bot.tree.command(name='go', description='go')(fail)
+
+        @command.error
+        async def on_error(interaction, error):
+            self.heard.append(error)
+            await handler(error)
+
+        @self.bot.tree.error
+        async def on_tree_error(interaction, error):
+            self.tree_heard.append(error)
+            if tree_handler is not None:
+                await tree_handler(error)
+
+    async def run(self, raises=()):
+        self.interaction = make_interaction(self.bot, kind=self.kind)
+        return await dispatch(self.bot, self.interaction, raises)
+
+
+async def ignore(error):
+    pass
+
+
+async def break_down(error):
+    raise RuntimeError('could not answer')
+
+
+class Hybrid:
+    """The same for a hybrid command, which reports to on_command_error."""
+
+    def __init__(self, handler):
+        self.session = FakeSession()
+        self.bot = make_bot(self.session)
+        self.heard = []
+
+        @self.bot.hybrid_command()
+        async def go(ctx):
+            raise ValueError
+
+        @go.error
+        async def go_error(ctx, error):
+            await handler(error)
+
+        @self.bot.event
+        async def on_command_error(ctx, error):
+            self.heard.append(type(error))
+
+        self.command = go
+
+
+# ---- Interaction.command_failed (FailedFlag) ----
+
+
+@fake_clock
+async def test_command_failed_is_set_for_context_menus():
+    failing = Failing('menu', ignore)
+    await failing.run()
+    assert failing.interaction.command_failed
+
+
+@pytest.mark.parametrize('handler', [ignore, break_down])
+@fake_clock
+async def test_command_failed_is_set_for_hybrid_commands(handler):
+    hybrid = Hybrid(handler)
+    interaction = make_interaction(hybrid.bot)
+    await dispatch(hybrid.bot, interaction, raises=[commands.CommandInvokeError] * (handler is break_down))
+    assert interaction.command_failed
+
+
+@fake_clock
+async def test_command_failed_is_not_set_for_a_command_that_works():
+    """Guard."""
+    bot = make_bot(FakeSession())
+
+    @bot.tree.context_menu(name='menu')
+    async def menu(interaction, user: discord.User):
+        pass
+
+    @bot.hybrid_command()
+    async def go(ctx):
+        pass
+
+    for name, kind in (('menu', 'menu'), ('go', 'command')):
+        interaction = make_interaction(bot, name, kind)
+        await dispatch(bot, interaction)
+        assert not interaction.command_failed
 
 
 # ---- delete_after (DeleteNoise) ----
