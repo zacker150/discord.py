@@ -322,11 +322,20 @@ def test_invalid_members(request_data):
 
 def test_other_requests():
     voice = []
-    gw = Gateway(lambda: 0, [p.guild(1, channels=[p.channel(2)])], voice=lambda c, d: voice.append((c, d)))
-    c = login(gw)
-    d = dict(guild_id=1, channel_id=None, self_mute=False, self_deaf=True)
+
+    def update(data):
+        voice.append(data)
+        return [
+            ('VOICE_STATE_UPDATE', p.voice_state(1, guild_id='1', channel_id='2', self_deaf=True)),
+            ('VOICE_SERVER_UPDATE', dict(guild_id='1', token='test', endpoint=None)),
+        ]
+
+    gw = Gateway(lambda: 0, [p.guild(1, channels=[p.channel(2)])], voice=update)
+    c = login(gw, intents=128)
+    d = dict(guild_id=1, channel_id=2, self_mute=False, self_deaf=True)
     send(c, 4, d)
-    assert voice == [(c, d)]
+    assert voice == [d]
+    assert [m['t'] for m in c.out[2:]] == ['VOICE_STATE_UPDATE', 'VOICE_SERVER_UPDATE']
     assert send(c, 31, dict(guild_ids=['1']))['d'] == dict(guild_id='1', soundboard_sounds=[])
     assert send(c, 43, dict(guild_id='1', fields=['status']))['d'] == dict(
         guild_id='1', channels=[dict(id='2', status=None)]

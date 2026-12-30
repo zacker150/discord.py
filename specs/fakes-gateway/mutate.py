@@ -95,7 +95,7 @@ CASES = [
     ('M3', 'members', 'now + 30', 'now + 31'),
     ('M3', 'members', 'until > now', 'until >= now and gid in self.gateway.requests'),
     ('M3', 'members', 'retry_after=float(until - now)', 'retry_after=0.0'),
-    ('V1', 'other_requests', 'self.gateway.voice(self, d)', 'pass'),
+    ('V1', 'other_requests', 'self.gateway.voice(d)', '[]'),
     ('V1', 'other_requests', "return self.invalid('voice')", 'return None'),
     ('A1', 'other_requests', "soundboard_sounds=g['soundboard_sounds']", 'soundboard_sounds=[{}]'),
     ('A1', 'other_requests', 'f: c.get(f)', 'f: 2'),

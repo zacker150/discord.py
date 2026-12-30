@@ -485,7 +485,8 @@ class Connection:
             ):
                 return self.invalid('voice')
             if self.gateway.voice:
-                self.gateway.voice(self, d)
+                for name, body in self.gateway.voice(d):
+                    self.gateway.dispatch(name, body)
         if op == 31:
             ids = d.get('guild_ids')
             if not isinstance(ids, list) or not all(snow(i) for i in ids):
