@@ -291,6 +291,8 @@ def test_wire_rules():
         with pytest.raises(ValueError):
             p.message(0, timestamp=timestamp)
     with pytest.raises(ValueError):
+        p.message(0, edited_timestamp='2015-01-01T00:00:00')
+    with pytest.raises(ValueError):
         p.interaction(1, version=2)
     with pytest.raises(ValueError):
         p.interaction(1, app_permissions='x')
@@ -362,6 +364,11 @@ def test_incoming_activity_and_colors():
         p.guild(1, roles=[gradient])
     assert p.application(1, flags_new=str(2**35 + 7))['flags'] == 7
     assert p.application(1, flags=8)['flags_new'] == '8'
+    legacy = p.application(1, flags=2**31 - 1)
+    del legacy['flags_new']
+    p.validate('application', legacy)
+    with pytest.raises(ValueError):
+        p.validate('application', dict(legacy, flags=2**31))
     for bad in (dict(flags=2**31), dict(flags=1, flags_new='2')):
         with pytest.raises(ValueError):
             p.application(1, **bad)
