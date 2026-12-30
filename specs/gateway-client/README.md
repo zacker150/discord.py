@@ -130,7 +130,7 @@ The model's `Fix(...)` branches describe exactly these.
 | `RefusedSessionLoop` | On 4007 and 4009, forget the session and raise `ReconnectWebSocket(resume=False)`. `poll_event` is shared, so `shard.py` needs no change for this. |
 | `DispatchAfterClose` | Schedule the handler through `ConnectionState.loop`, which `close()` leaves alone. `asyncio.create_task` would be wrong: `dispatch()` may be called from another thread. |
 | `CloseCodeLost` | `DiscordClientWebSocketResponse.close` remembers the first code and always sends that. A change in `poll_event` alone isn't enough: aiohttp's `receive()` can also be the one that closes. |
-| `HeartbeatReplyQueued` | Answer with `send_heartbeat`, which skips the limit, as the thread does. |
+| `HeartbeatReplyQueued` | Answer with `send_heartbeat`, which skips the limit, as the thread does. With `enable_debug_events`, `socket_raw_send` is still dispatched for the answer. |
 | `OrphanConnection` | Close the socket if `from_client` fails after opening it, and in `connect()`'s error branch. `from_client` sends the close frame and doesn't wait for the answer, because the failure may be a cancellation. |
 | `CloseStepRaises` | Put the rest of `_close` in a `finally`. |
 | `IdentifyAtResumeUrl` | Forget the resume URL together with the session, and use it only after an attempt that logged in. |
