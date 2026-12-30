@@ -622,20 +622,24 @@ class AutoShardedClient(Client):
             return await asyncio.shield(self._closing_task)
 
         async def _close():
-            await self._connection.close()
+            try:
+                await self._connection.close()
+            finally:
+                # Each of these can be cancelled, for example when asyncio.run() ends
+                try:
+                    to_close = [asyncio.create_task(shard.close()) for shard in self.__shards.values()]
+                    if to_close:
+                        await asyncio.wait(to_close)
+                finally:
+                    try:
+                        await self.http.close()
+                    finally:
+                        self._connection.stop()
+                        if self._ready is not MISSING:
+                            self._ready.clear()
 
-            to_close = [asyncio.ensure_future(shard.close(), loop=self.loop) for shard in self.__shards.values()]
-            if to_close:
-                await asyncio.wait(to_close)
-
-            await self.http.close()
-
-            self._connection.stop()
-            if self._ready is not MISSING:
-                self._ready.clear()
-
-            if self.__queue is not MISSING:
-                self.__queue.put_nowait(EventItem(EventType.clean_close, None, None))
+                        if self.__queue is not MISSING:
+                            self.__queue.put_nowait(EventItem(EventType.clean_close, None, None))
 
         self._closing.start()
         self._closing_task = asyncio.create_task(_close())

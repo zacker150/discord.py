@@ -194,6 +194,8 @@ Shards:
   :meth:`Client.start` returned as if the client had been closed on purpose.
 - Don't raise from :meth:`Client.start`, or call an overridden :meth:`Client.close`
   again, because of what happens to a shard while the client closes.
+- Finish closing an :class:`AutoShardedClient` if a cleanup raises.
+  :meth:`Client.close` still raises the error.
 
 .. _vp2p7p1:
 
