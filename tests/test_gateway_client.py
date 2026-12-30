@@ -355,6 +355,43 @@ async def closed(client, task):
     await ended(task, 'start() to return')
 
 
+# DeadResumeUrl: the client dials a dead resume URL forever, and never the default gateway
+
+
+@pytest.mark.parametrize(
+    'answer', [{'refuse': 0}, {'refuse': 404}, {'first': 4000}, {'login': 4000}], ids=['hangs-up', '404', 'drops', 'refuses']
+)
+@pytest.mark.asyncio
+async def test_dead_resume_url_falls_back_to_the_default_gateway(world, answer):
+    client = world.client()
+    task, first = await world.connected(client)
+
+    world.server.hosts[RESUME_HOST] = Plan(**answer)
+    await send(first, RECONNECT)
+
+    await until(lambda: len(world.history) >= 4)
+    assert world.history[:4] == [DEFAULT, RESUME_HOST, 'pause', DEFAULT]
+    await until(lambda: world.live)
+    # Still the old session, because only the host is gone
+    assert world.live[0].conn.data(RESUME)[0]['session_id'] == '1'
+    await closed(client, task)
+
+
+@pytest.mark.asyncio
+async def test_silent_resume_url_falls_back_to_the_default_gateway(world):
+    client = world.client()
+    task, first = await world.connected(client)
+
+    world.server.hosts[RESUME_HOST] = Plan(first=None)
+    await send(first, RECONNECT)
+    await (await world.connection(2)).seen()
+    clock.skip(61)
+
+    await until(lambda: world.live or len(world.history) > 4)
+    assert world.history == [DEFAULT, RESUME_HOST, 'pause', DEFAULT]
+    await closed(client, task)
+
+
 # ResumeUrlForgotten: a session that was resumed at the default gateway never goes back to its resume URL
 
 
@@ -364,6 +401,25 @@ async def reconnected(connection, world):
     number = len(world.server.wires) + 1
     await send(connection, RECONNECT)
     return await world.connection(number, logged_in=True)
+
+
+@pytest.mark.asyncio
+async def test_session_keeps_its_resume_url_after_an_outage(world):
+    client = world.client()
+    task, first = await world.connected(client)
+
+    world.server.hosts = {DEFAULT: Plan(refuse=503), RESUME_HOST: Plan(refuse=503)}
+    await first.abort()
+    await until(lambda: world.history.count('pause') >= 3, 'three failed attempts')
+    world.server.hosts.clear()
+    connection = await world.connection(2, logged_in=True)
+    assert (path(connection), login(connection)) == (DEFAULT, RESUME)
+
+    for _ in range(3):
+        connection = await reconnected(connection, world)
+        assert (path(connection), login(connection)) == (RESUME_HOST, RESUME)
+    assert len(world.gateway.sessions) == 1
+    await closed(client, task)
 
 
 @pytest.mark.asyncio
@@ -378,6 +434,19 @@ async def test_session_keeps_its_resume_url_after_a_fallback_was_dropped(world):
 
     fourth = await reconnected(third, world)
     assert (path(fourth), login(fourth)) == (RESUME_HOST, RESUME)
+    await closed(client, task)
+
+
+@pytest.mark.asyncio
+async def test_dead_resume_url_costs_one_attempt_per_reconnect(world):
+    client = world.client()
+    task, connection = await world.connected(client)
+    world.server.hosts[RESUME_HOST] = Plan(refuse=0)
+    world.server.history.clear()
+    for _ in range(3):
+        connection = await reconnected(connection, world)
+        assert login(connection) == RESUME
+    assert world.history == [RESUME_HOST, 'pause', DEFAULT] * 3
     await closed(client, task)
 
 
@@ -987,6 +1056,21 @@ async def test_connection_that_worked_is_resumed_without_a_pause(world):
         await settle()
         assert connection.conn.data(RESUME)[0]['session_id'] == '1'
     assert world.history == [DEFAULT, RESUME_HOST, RESUME_HOST]
+    await closed(client, task)
+
+
+@pytest.mark.asyncio
+async def test_session_is_resumed_after_a_fallback_was_dropped(world):
+    # The client always tries the session that it has first, and Discord invalidates it if it is gone
+    client = world.client()
+    task, first = await world.connected(client)
+    world.server.hosts[RESUME_HOST] = Plan(refuse=503)
+    world.server.plans.extend([Plan(refuse=503), Plan(login=4000)])
+    await send(first, RECONNECT)
+
+    second, third = await world.connection(2, logged_in=True), await world.connection(3, logged_in=True)
+    assert login(second) == IDENTIFY
+    assert third.conn.data(RESUME)[0]['session_id'] == '1'
     await closed(client, task)
 
 

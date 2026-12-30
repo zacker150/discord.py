@@ -726,16 +726,17 @@ class Client:
             'shard_id': self.shard_id,
         }
 
-        def next_attempt(resume: bool) -> None:
+        def next_attempt(logged_in: bool, resume: bool) -> None:
             if self.ws is None:
                 return
-            # Without a session there is nothing to resume, and a new session starts at the default gateway.
+            # Without a session there is nothing to resume.
+            # After an attempt that didn't log us in we go around the resume URL, but the session keeps it.
             resume = resume and self.ws.session_id is not None
             ws_params.update(
                 sequence=self.ws.sequence,
                 session=self.ws.session_id,
                 resume=resume,
-                gateway=self.ws.gateway if resume else None,
+                gateway=self.ws.gateway if logged_in else None,
                 resume_url=self.ws.gateway,
             )
 
@@ -754,7 +755,7 @@ class Client:
                     return
                 logged_in = ws is not None and ws._logged_in
                 refused = ws_params.get('resume', False) and not e.resume
-                next_attempt(e.resume)
+                next_attempt(logged_in, e.resume)
                 if not logged_in:
                     # Discord is back if it refuses to resume, so this doesn't add to the pauses of an outage
                     retry = random.uniform(1.0, 5.0) if refused else backoff.delay()
@@ -785,7 +786,7 @@ class Client:
 
                 # If we get connection reset by peer then try to RESUME
                 if logged_in and isinstance(exc, OSError) and exc.errno in (54, 10054):
-                    next_attempt(True)
+                    next_attempt(logged_in, True)
                     continue
 
                 # We should only get this when an unhandled close code happens,
@@ -805,7 +806,7 @@ class Client:
                 # Always try to RESUME the connection
                 # If the connection is not RESUME-able then the gateway will invalidate the session.
                 # This is apparently what the official Discord client does.
-                next_attempt(True)
+                next_attempt(logged_in, True)
 
     async def close(self) -> None:
         """|coro|
