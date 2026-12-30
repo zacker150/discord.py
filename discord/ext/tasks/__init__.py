@@ -213,7 +213,12 @@ class Loop(Generic[LF]):
 
     async def _loop(self, *args: Any, **kwargs: Any) -> None:
         backoff = ExponentialBackoff()
-        await self._call_loop_function('before_loop')
+        try:
+            await self._call_loop_function('before_loop')
+        except Exception as exc:
+            self._has_failed = True
+            await self._call_loop_function('error', exc)
+            raise
         self._last_iteration_failed = False
         self._last_iteration = MISSING
         if self._is_explicit_time():
@@ -609,6 +614,9 @@ class Loop(Generic[LF]):
 
         .. versionchanged:: 2.0
             Calling :meth:`stop` in this coroutine will stop the loop before the initial iteration is run.
+
+        .. versionchanged:: 2.8
+            An exception raised in this coroutine is now passed to the :meth:`error` handler.
 
         Parameters
         ------------

@@ -8,6 +8,7 @@ import time
 
 import discord
 from discord.ext import commands, tasks
+import pytest
 
 from fakes import payloads
 from fakes.clock import fake_clock, until
@@ -113,3 +114,33 @@ async def test_a_loop_ends_with_its_cog():
         await discord_.replied('end')
         await asyncio.sleep(5)
         assert discord_.replies == [] and not feed.is_running(), 'the loop outlived its cog'
+
+
+class Broken(commands.Cog):
+    def __init__(self, bot):
+        self.bot = bot
+        self.job.start()
+
+    @tasks.loop(seconds=0.01)
+    async def job(self):
+        await self.bot.say('body')
+
+    @job.before_loop
+    async def before_job(self):
+        await self.bot.wait_until_ready()
+        raise ValueError('no database')
+
+    @job.error
+    async def job_error(self, error):
+        await self.bot.say(f'{type(error).__name__}: {error}')
+
+
+@fake_clock
+async def test_a_setup_error_reaches_the_error_handler_of_the_cog():
+    bot = Bot(Broken)
+    async with Discord().connected(bot) as discord_:
+        await discord_.replied('ValueError: no database')
+        job = bot.get_cog('Broken').job
+        with pytest.raises(ValueError, match='no database'):
+            await asyncio.wait_for(job.get_task(), 10)
+        assert job.failed() and discord_.replies == []

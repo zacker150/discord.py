@@ -75,7 +75,7 @@ Lines are those of the original library. Each bug has a config of the same name.
 | ChangeSkipsIteration | An iteration that is due does not run. A `time=` loop also logs a false "Clock drift detected" | `change_interval()` when the time has come but the loop has not woken up yet, for example from another loop with the same `time` | 791-794 | medium | leave an iteration that is due alone | ChangeTakesEffect | yes |
 | ChangeIgnored | The loop keeps waiting for the old time | `change_interval()` before the first iteration of a `time=` loop | 790 | medium | recompute then too | ChangeTakesEffect | yes |
 | ChangeBurst | Many iterations at once: 720 for a change from 24 h to 60 s after 12 h | `change_interval()` to an interval that is already over | 791 | medium | next iteration = the later of "last + interval" and now | NoInventedBacklog | yes |
-| BeforeErrorHidden | No error handler call, no log, `failed()` is False | `before_loop` raises | 210 | medium | report it like an error in the body | ErrorsReported | no |
+| BeforeErrorHidden | No error handler call, no log, `failed()` is False | `before_loop` raises | 210 | medium | report it like an error in the body | ErrorsReported | yes |
 | AfterErrorHidden | No error handler call, no log, `failed()` is False | `after_loop` raises | 281 | medium | report it like an error in the body | ErrorsReported | no |
 | CancelInError | `after_loop` is told that nothing was cancelled. If it calls `restart()`, the cancel is lost | `cancel()` while the error handler waits | 278 | medium | set the flag there too | AfterLoopSeesCancel | no |
 | YieldOutsideTry | `after_loop` is skipped, though it runs for a `time=` loop | `before_loop` cancels its own `seconds=` loop, or a cancel arrives right after it | 216 | low | move that `sleep(0)` into the `try` (it was there in 1.x) | AfterLoopRuns | no |
@@ -100,6 +100,8 @@ counts as a bug here because the new interval never had those iterations, and th
 - `change_interval()` with an interval that is already over runs the body once, not many times. The catch-up after a slow
   body stays as it was, also if the body sets the interval each time. With a shorter interval, the time that is still to
   catch up on is filled with the new interval.
+- Errors in `before_loop` reach the error handler, which logs them by default. A handler that calls `restart()` can spin
+  if `before_loop` keeps failing, because nothing waits between the attempts. A body that keeps failing does the same.
 
 ## Known limits, also with every fix
 
