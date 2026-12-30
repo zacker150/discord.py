@@ -1887,7 +1887,8 @@ class AutoShardedConnectionState(ConnectionState[ClientT]):
             return True
 
     async def _delay_ready(self) -> None:
-        await asyncio.gather(*self._ready_tasks.values())
+        # Unlike gather, this doesn't cancel the other shards if one of them starts over
+        await asyncio.wait(list(self._ready_tasks.values()))
 
         # clear the current tasks
         self._ready_task = None

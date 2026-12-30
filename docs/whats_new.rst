@@ -47,6 +47,11 @@ including failure paths. These callbacks run synchronously on the event loop.
 Extensions accessing a native session from another thread must use the shared
 lock and release it before awaiting or invoking application callbacks.
 
+Starting up and loading members:
+
+- Keep starting the other shards when one of them gets a new session before
+  :func:`on_ready`.
+
 .. _vp2p7p1:
 
 v2.7.1

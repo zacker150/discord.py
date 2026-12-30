@@ -121,6 +121,17 @@ finds an error in `Faults.cfg`: `RestMembers` fails.
 A guild counts as joined if GUILD_CREATE doesn't say `unavailable: false` and the guild isn't cached. READY lists every
 guild the bot is in, so a guild from READY is never mistaken for a new one, whatever Discord puts in that field.
 
+## The library with the fixes
+
+These tests in `tests/` run the real library:
+
+- `test_state_ready.py` tests the ready tasks, guild events and `close()`.
+- `test_state_end_to_end.py` logs clients in to a fake Discord on 127.0.0.1.
+
+### Behavior that differs from `6a4a72e4`
+
+- With shards, `on_ready` comes even if a shard's ready task failed.
+
 ## Looked like bugs, but aren't
 
 - A READY ends `chunk()` with the members that arrived so far, maybe none. That is a deliberate change (issue 9571).
