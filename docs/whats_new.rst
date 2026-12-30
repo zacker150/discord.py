@@ -41,6 +41,8 @@ validated for DAVE and emits a warning at import.
 - Retry the first gateway connection if it fails.
 - Support ``davey`` 0.2. Joining an encrypted call with it left the client silent,
   because it takes new keys into use only when it's told to.
+- Rejoin an encrypted call after a damaged welcome while somebody else joins,
+  instead of asking for another welcome every time one is on its way.
 
 Subclass :class:`VoiceClient` to override ``on_dave_transition_prepared``,
 ``on_dave_transition_executed`` and ``on_dave_epoch_prepared``. The

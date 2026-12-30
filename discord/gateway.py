@@ -1174,6 +1174,13 @@ class DiscordVoiceWebSocket:
                         expected_user_ids=expected_user_ids,
                     )
             except ValueError:
+                with state.dave_lock:
+                    in_group = bool(state.dave_session.epoch)
+                if not in_group:
+                    # We aren't in the group, so these are for the one we just left. A new key package now would
+                    # make the one on its way useless.
+                    _log.debug('Ignoring MLS proposals while waiting to join the group', exc_info=True)
+                    return
                 _log.warning('Invalid MLS proposals, re-keying', exc_info=True)
                 await state.reinit_dave_session()
                 return
