@@ -152,6 +152,7 @@ repository with `python -m pytest tests`.
 
 - Waiting commands run in the order they came. A new one does not get a free slot before them.
 - `MaxConcurrency.release` gets the `Context` instead of its message, like `acquire`.
+- `Command.update` does not reset or remove a limiter that is not among its arguments.
 
 ### Known limits
 

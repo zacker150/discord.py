@@ -403,3 +403,60 @@ async def test_limiter_subclass_can_override_acquire_and_release():
         await invoke(bot, 'text', 'work', user)
     assert calls == ['acquire', 'body', 'release', 'acquire']
     assert slots(work) == {}
+
+
+# Command.update
+
+
+@pytest.mark.parametrize('above', [False, True])
+@pytest.mark.asyncio
+async def test_update_keeps_the_limits(above):
+    bot = await FakeBot.create()
+
+    async def callback(ctx):
+        await bot.body(ctx)
+
+    def limit(x):
+        return commands.cooldown(1, 60, BucketType.user)(commands.max_concurrency(1, wait=True)(x))
+
+    work = limit(bot.command(name='work')(callback)) if above else bot.command(name='work')(limit(callback))
+    for user in (1, 2):
+        await invoke(bot, 'text', 'work', user)
+    work.update(help='new')
+    assert work.help == 'new'
+    await invoke(bot, 'text', 'work', 3)
+    assert bot.running == {1}
+    for user in (1, 2, 3):
+        await end(bot, user)
+    assert bot.order == [1, 2, 3]
+    assert slots(work) == {}
+    await invoke(bot, 'text', 'work', 1)
+    assert bot.error_types == [commands.CommandOnCooldown]
+
+
+@pytest.mark.asyncio
+async def test_update_can_replace_the_limits():
+    bot = await FakeBot.create()
+
+    @commands.max_concurrency(1, wait=True)
+    @commands.cooldown(1, 60, BucketType.user)
+    @bot.command()
+    async def work(ctx):
+        await bot.body(ctx)
+
+    old = work._max_concurrency
+    for user in (1, 2):
+        await invoke(bot, 'text', 'work', user)
+    work.update(max_concurrency=commands.MaxConcurrency(1, per=BucketType.default, wait=False), cooldown=None)
+    await invoke(bot, 'text', 'work', 3)
+    # 1 has the old slot, and 2 gets it
+    assert bot.running == {1, 3}
+    await end(bot, 1)
+    assert bot.running == {2, 3}
+    await invoke(bot, 'text', 'work', 4)
+    assert bot.error_types == [commands.MaxConcurrencyReached]
+    for user in (2, 3):
+        await end(bot, user)
+    assert old._mapping == slots(work) == {}
+    await invoke(bot, 'text', 'work', 1)
+    assert bot.running == {1}
