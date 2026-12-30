@@ -7,6 +7,7 @@ import os
 import select
 import socket
 import sys
+import threading
 import time
 import types
 
@@ -184,3 +185,108 @@ def test_waiting_gives_what_select_gives(server, make):
 
     expected = result(lambda sock: select.select([sock], [], [], 0.05)[0])
     assert result(lambda sock: voice_state._wait_readable(sock, 0.05)) == expected
+
+
+class HeldEvent(threading.Event):
+    """An event that holds up the first thread that calls `held` on it, as the OS could."""
+
+    def __init__(self, held, value):
+        super().__init__()
+        self.held = held
+        self.reached = threading.Event()
+        self.release = threading.Event()
+        if value:
+            super().set()
+
+    def _hold(self, name):
+        if name == self.held and not self.reached.is_set():
+            self.reached.set()
+            self.release.wait(5)
+
+    def is_set(self):
+        self._hold('is_set')
+        return super().is_set()
+
+    def set(self):
+        self._hold('set')
+        super().set()
+
+    def clear(self):
+        self._hold('clear')
+        super().clear()
+
+
+def overtake(reader, held, first, second):
+    """One thread runs `first` up to where it calls `held` on `_running`. Meanwhile another one runs `second`."""
+    event = reader._running = HeldEvent(held, reader._running.is_set())
+    threads = [threading.Thread(target=call) for call in (first, second)]
+    threads[0].start()
+    assert event.reached.wait(5)
+    threads[1].start()
+    threads[1].join(0.2)  # It can't end while `first` keeps it waiting.
+    event.release.set()
+    for thread in threads:
+        thread.join(5)
+        assert not thread.is_alive()
+
+
+def listener(_):
+    pass
+
+
+def other_listener(_):
+    pass
+
+
+def test_a_listener_that_joins_while_the_last_one_leaves_is_served(make_reader):  # NoLock
+    reader = make_reader()
+    reader.register(listener)
+    reader.resume()
+    overtake(reader, 'clear', lambda: reader.unregister(listener), lambda: reader.register(other_listener))
+    assert reader._running.is_set()
+
+
+def test_a_listener_that_joins_during_a_disconnect_does_not_wake_the_reader(make_reader):  # NoLock
+    reader = make_reader()
+    reader.resume()
+    overtake(reader, 'set', lambda: reader.register(listener), reader.pause)
+    assert not reader._running.is_set()  # It would ask for the closed socket again and again.
+
+
+def test_a_listener_that_leaves_during_a_disconnect_does_not_undo_the_stop(make_reader):  # NoLock
+    reader = make_reader()
+    reader.register(listener)
+    reader.resume()
+    overtake(reader, 'clear', lambda: reader.unregister(listener), reader.stop)
+    assert reader._running.is_set()
+
+
+def test_a_reader_whose_last_listener_leaves_while_it_resumes_sleeps(make_reader):  # NoLock
+    reader = make_reader()
+    reader.pause()
+    reader.register(listener)
+    overtake(reader, 'set', reader.resume, lambda: reader.unregister(listener))
+    assert not reader._running.is_set()
+
+
+@pytest.mark.parametrize('method', ['register', 'unregister', 'pause', 'resume', 'stop'])
+def test_a_listener_can_call_the_reader_and_holds_up_nobody(server, client, start_reader, method):
+    inside, go, done = threading.Event(), threading.Event(), threading.Event()
+    arguments = [other_listener] if 'register' in method else []
+
+    def blocked(_):
+        inside.set()
+        go.wait(5)
+        getattr(reader, method)(*arguments)
+        done.set()
+
+    reader = start_reader(client)
+    reader.register(blocked)
+    server.sendto(b'audio', client.getsockname())
+    assert inside.wait(5)
+    others = threading.Thread(target=lambda: getattr(reader, method)(*arguments))
+    others.start()
+    others.join(2)
+    assert not others.is_alive()
+    go.set()
+    assert done.wait(5)
