@@ -211,7 +211,8 @@ def steps(gateway):
 
 @pytest.mark.parametrize('answer', [drop(4000), refuse_login(4000), invalidate], ids=['drops', 'refuses', 'invalidates'])
 @pytest.mark.asyncio
-async def test_pause_after_each_attempt_that_did_not_log_in(gateway, answer):
+async def test_pause_after_each_attempt_that_did_not_log_in(gateway, answer, caplog):
+    caplog.set_level('INFO', logger='discord.client')
     client = gateway.client()
     task, first = await gateway.connected(client)
 
@@ -223,6 +224,7 @@ async def test_pause_after_each_attempt_that_did_not_log_in(gateway, answer):
     # If Discord refuses the RESUME, a new session can follow soon
     first_pause = 'short pause' if answer is invalidate else 'pause'
     assert steps(gateway) == ['attempt', first_pause, 'attempt', 'pause', 'attempt', 'pause', 'attempt']
+    assert sum(message.startswith('Attempting a reconnect in') for message in caplog.messages) == 3
     await until(lambda: gateway.live)
     await closed(client, task)
 
