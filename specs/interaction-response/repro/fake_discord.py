@@ -4,13 +4,15 @@ FakeDiscord plays the aiohttp session and applies Discord's rules for one intera
   * exactly one initial response is accepted, within 3 seconds; a second one gets 400 / code 40060
   * follow-ups need an accepted initial response and work for 15 minutes
   * the first follow-up after a defer is private exactly if the defer was; every other message has its own flag
-FakeClockLoop never sleeps: when nothing is ready to run, it jumps to the next timer.
+FakeClockLoop never sleeps: when nothing is ready to run, it jumps to the next timer. time.monotonic() follows it.
 """
 
 import asyncio
 import json
 import os
 import sys
+import time
+from unittest import mock
 
 import aiohttp
 
@@ -25,11 +27,14 @@ APP_ID, CHANNEL_ID, GUILD_ID, USER_ID = 11, 22, 33, 44
 USER = {'id': str(USER_ID), 'username': 'u', 'discriminator': '0', 'avatar': None, 'global_name': None}
 
 
+real_monotonic = time.monotonic
+
+
 class FakeClockLoop(asyncio.SelectorEventLoop):
     skipped = 0.0
 
     def time(self):
-        return super().time() + self.skipped
+        return real_monotonic() + self.skipped
 
     def _run_once(self):
         if not self._ready and not self._stopping:
@@ -259,6 +264,7 @@ def run(main):
     loop = FakeClockLoop()
     asyncio.set_event_loop(loop)
     try:
-        return loop.run_until_complete(main)
+        with mock.patch('time.monotonic', loop.time):
+            return loop.run_until_complete(main)
     finally:
         loop.close()

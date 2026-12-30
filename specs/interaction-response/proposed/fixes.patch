@@ -1,5 +1,5 @@
 diff --git a/discord/app_commands/tree.py b/discord/app_commands/tree.py
-index 9350af4..b527d4e 100644
+index 9350af4d..b527d4e0 100644
 --- a/discord/app_commands/tree.py
 +++ b/discord/app_commands/tree.py
 @@ -1137,6 +1137,8 @@ class CommandTree(Generic[ClientT]):
@@ -41,10 +41,19 @@ index 9350af4..b527d4e 100644
              if not interaction.command_failed:
                  self.client.dispatch('app_command_completion', interaction, command)
 diff --git a/discord/errors.py b/discord/errors.py
-index 11f5cfa..8eb6f64 100644
+index 4fab60cd..bc0ebd8a 100644
 --- a/discord/errors.py
 +++ b/discord/errors.py
-@@ -128,6 +128,9 @@ class HTTPException(DiscordException):
+@@ -23,6 +23,8 @@ DEALINGS IN THE SOFTWARE.
+ """
+ 
+ from __future__ import annotations
++
++import copyreg
+ from typing import Dict, List, Optional, TYPE_CHECKING, Any, Tuple, Union
+ 
+ if TYPE_CHECKING:
+@@ -134,6 +136,9 @@ class HTTPException(DiscordException):
          The Discord specific error code for the failure.
      """
  
@@ -54,58 +63,90 @@ index 11f5cfa..8eb6f64 100644
      def __init__(self, response: _ResponseType, message: Optional[Union[str, Dict[str, Any]]]):
          self.response: _ResponseType = response
          self.status: int = response.status  # type: ignore # This attribute is filled by the library even if using requests
+@@ -293,6 +298,9 @@ class InteractionResponded(ClientException):
+ 
+     An interaction can only respond once.
+ 
++    If Discord refused the response because another one was accepted while the request was under way,
++    the exception is also an :exc:`HTTPException` with the details of the refusal.
++
+     .. versionadded:: 2.0
+ 
+     Attributes
+@@ -306,6 +314,19 @@ class InteractionResponded(ClientException):
+         super().__init__('This interaction has already been responded to before')
+ 
+ 
++class _InteractionRespondedHTTPException(InteractionResponded, HTTPException):
++    # Private: users catch either base class.
++
++    def __init__(self, interaction: Interaction, error: HTTPException):
++        self.__dict__.update(error.__dict__)
++        self.interaction = interaction
++        Exception.__init__(self, *error.args)
++
++    def __reduce__(self) -> Tuple[Any, ...]:
++        # The arguments of __init__ are not in args, so the default would call it with the wrong ones
++        return copyreg.__newobj__, (type(self), *self.args), self.__dict__  # type: ignore
++
++
+ class MissingApplicationID(ClientException):
+     """An exception raised when the client does not have an application ID set.
+ 
 diff --git a/discord/ext/commands/context.py b/discord/ext/commands/context.py
-index 54b3dd9..8ddc077 100644
+index 54b3dd97..9eed6e8d 100644
 --- a/discord/ext/commands/context.py
 +++ b/discord/ext/commands/context.py
-@@ -89,8 +89,15 @@ class DeferTyping(Generic[BotT]):
-         self.ephemeral: bool = ephemeral
+@@ -83,6 +83,18 @@ def is_cog(obj: Any) -> TypeGuard[Cog]:
+     return hasattr(obj, '__cog_commands__')
+ 
+ 
++async def _defer(response: discord.InteractionResponse[Any], *, ephemeral: bool) -> None:
++    # Whether some response was accepted, maybe an earlier one whose reply got lost, is all that matters
++    # for a public defer: followups work then.
++    if response.type is None and not ephemeral and response._allows_public_followup():
++        return
++    try:
++        await response.defer(ephemeral=ephemeral)
++    except discord.HTTPException:
++        if ephemeral or not response._allows_public_followup():
++            raise
++
++
+ class DeferTyping(Generic[BotT]):
+     def __init__(self, ctx: Context[BotT], *, ephemeral: bool):
+         self.ctx: Context[BotT] = ctx
+@@ -90,7 +102,7 @@ class DeferTyping(Generic[BotT]):
  
      async def do_defer(self) -> None:
--        if self.ctx.interaction and not self.ctx.interaction.response.is_done():
+         if self.ctx.interaction and not self.ctx.interaction.response.is_done():
 -            await self.ctx.interaction.response.defer(ephemeral=self.ephemeral)
-+        if self.ctx.interaction is None:
-+            return
-+        response = self.ctx.interaction.response
-+        if response.type is None:
-+            try:
-+                await response.defer(ephemeral=self.ephemeral)
-+            except discord.InteractionResponded:
-+                if self.ephemeral or not response._allows_public_followup():
-+                    raise
++            await _defer(self.ctx.interaction.response, ephemeral=self.ephemeral)
  
      def __await__(self) -> Generator[Any, None, None]:
          return self.do_defer().__await__()
-@@ -845,7 +852,16 @@ class Context(discord.abc.Messageable, Generic[BotT]):
+@@ -845,7 +857,7 @@ class Context(discord.abc.Messageable, Generic[BotT]):
          """
  
          if self.interaction:
 -            await self.interaction.response.defer(ephemeral=ephemeral)
-+            response = self.interaction.response
-+            if response.is_done():
-+                raise discord.InteractionResponded(self.interaction)
-+            try:
-+                await response.defer(ephemeral=ephemeral)
-+            except discord.InteractionResponded:
-+                # Learned during the call, maybe about this very request. Followups work, which is all that
-+                # a public defer is for.
-+                if ephemeral or not response._allows_public_followup():
-+                    raise
++            await _defer(self.interaction.response, ephemeral=ephemeral)
  
      @overload
      async def send(
-@@ -1135,10 +1151,21 @@ class Context(discord.abc.Messageable, Generic[BotT]):
+@@ -1135,10 +1147,22 @@ class Context(discord.abc.Messageable, Generic[BotT]):
              'poll': MISSING if poll is None else poll,
          }
  
 -        if self.interaction.response.is_done():
 +        response = None
-+        if self.interaction.response.type is None:
++        may_follow_up = self.interaction.response._allows_public_followup
++        if not self.interaction.response.is_done() and (ephemeral or not may_follow_up()):
 +            try:
 +                response = await self.interaction.response.send_message(**kwargs)
-+            except discord.InteractionResponded:
++            except discord.HTTPException:
 +                # A followup may be public even if it asks to be ephemeral
-+                if ephemeral or not self.interaction.response._allows_public_followup():
++                if ephemeral or not may_follow_up():
 +                    raise
 +                # The refused request may have read the files already
 +                for f in files or ([file] if file is not None else []):
@@ -119,7 +160,7 @@ index 54b3dd9..8ddc077 100644
                  msg = await self.interaction.original_response()
              else:
 diff --git a/discord/ext/commands/core.py b/discord/ext/commands/core.py
-index bbccb64..91813d0 100644
+index bbccb640..91813d03 100644
 --- a/discord/ext/commands/core.py
 +++ b/discord/ext/commands/core.py
 @@ -665,17 +665,17 @@ class Command(_BaseCommand, Generic[CogT, P, T]):
@@ -150,7 +191,7 @@ index bbccb64..91813d0 100644
                  local = Cog._get_overridden_method(cog.cog_command_error)
                  if local is not None:
 diff --git a/discord/ext/commands/hybrid.py b/discord/ext/commands/hybrid.py
-index 6655efb..bcfdebe 100644
+index 6655efbb..bcfdebea 100644
 --- a/discord/ext/commands/hybrid.py
 +++ b/discord/ext/commands/hybrid.py
 @@ -528,6 +528,7 @@ class HybridAppCommand(discord.app_commands.Command[CogT, P, T]):
@@ -162,10 +203,25 @@ index 6655efb..bcfdebe 100644
                  await command._max_concurrency.release(ctx.message)
  
 diff --git a/discord/interactions.py b/discord/interactions.py
-index ebcec1a..6a1a213 100644
+index ebcec1a6..2e644174 100644
 --- a/discord/interactions.py
 +++ b/discord/interactions.py
-@@ -59,6 +59,7 @@ __all__ = (
+@@ -33,7 +33,13 @@ import datetime
+ 
+ from . import utils
+ from .enums import try_enum, Locale, InteractionType, InteractionResponseType
+-from .errors import InteractionResponded, HTTPException, ClientException, DiscordException
++from .errors import (
++    InteractionResponded,
++    HTTPException,
++    ClientException,
++    DiscordException,
++    _InteractionRespondedHTTPException,
++)
+ from .flags import MessageFlags
+ from .channel import ChannelType
+ from ._types import ClientT
+@@ -59,6 +65,7 @@ __all__ = (
  )
  
  if TYPE_CHECKING:
@@ -173,7 +229,7 @@ index ebcec1a..6a1a213 100644
      from .types.interactions import (
          Interaction as InteractionPayload,
          InteractionData,
-@@ -801,25 +802,75 @@ class InteractionResponse(Generic[ClientT]):
+@@ -801,12 +808,21 @@ class InteractionResponse(Generic[ClientT]):
  
      __slots__: Tuple[str, ...] = (
          '_response_type',
@@ -188,34 +244,21 @@ index ebcec1a..6a1a213 100644
          self._response_type: Optional[InteractionResponseType] = None
 +        # A request ended without an answer from Discord, which may have accepted it.
 +        self._unclear: bool = False
-+        # Discord refused a later request, so the unclear one was accepted.
++        # Discord refused a later request, so the unclear one was accepted. Only Context asks for this.
 +        self._acknowledged: bool = False
++        # The accepted response is a private defer, or may be one if that is what was unclear.
 +        self._private_defer: bool = False
  
      def is_done(self) -> bool:
          """:class:`bool`: Indicates whether an interaction response has been done before.
- 
-         An interaction can only be responded to once.
-+
-+        This is about responses sent through this object. If Discord delivers the same interaction twice,
-+        the other delivery may have been responded to although this is ``False``.
-         """
--        return self._response_type is not None
-+        return self._acknowledged or self._response_type is not None
- 
-     @property
-     def type(self) -> Optional[InteractionResponseType]:
--        """:class:`InteractionResponseType`: The type of response that was sent, ``None`` if response is not done."""
-+        """:class:`InteractionResponseType`: The type of response that was sent, ``None`` if response is not done.
-+
-+        This is also ``None`` if it is not known which response was accepted, because its reply got lost.
-+        """
+@@ -820,6 +836,51 @@ class InteractionResponse(Generic[ClientT]):
+         """:class:`InteractionResponseType`: The type of response that was sent, ``None`` if response is not done."""
          return self._response_type
  
 +    def _allows_public_followup(self) -> bool:
-+        # Whether a public answer that lost against another response can be sent as a followup instead.
++        # Whether Context can send a public answer as a followup, because some response was accepted.
 +        # The first followup after a private defer is always private, and belongs to whoever deferred.
-+        return self.is_done() and not self._private_defer
++        return (self._acknowledged or self._response_type is not None) and not self._private_defer
 +
 +    async def _respond(
 +        self, type: InteractionResponseType, params: MultipartParameters, *, private_defer: bool = False
@@ -234,15 +277,24 @@ index ebcec1a..6a1a213 100644
 +        except HTTPException as e:
 +            if e._unclear or e.status >= 500:
 +                self._unclear = True
-+            refused = e.code == 40060  # Interaction has already been acknowledged
-+            if refused and self._unclear:
-+                self._acknowledged = True
-+            # Otherwise the response came from somewhere else, such as a second delivery of this interaction
-+            if refused or self.is_done():
-+                raise InteractionResponded(parent) from e
++                self._private_defer = self._private_defer or private_defer
++            if e.code == 40060:  # Interaction has already been acknowledged
++                # Without an unclear request, the response came from somewhere else, such as a second
++                # delivery of this interaction.
++                if self._unclear:
++                    self._acknowledged = True
++                # Callers answer InteractionResponded with a followup. Only after a message does that have the
++                # visibility that it asks for.
++                if not private_defer and self._response_type not in (
++                    None,
++                    InteractionResponseType.deferred_channel_message,
++                    InteractionResponseType.deferred_message_update,
++                ):
++                    raise _InteractionRespondedHTTPException(parent, e) from e
 +            raise
 +        except BaseException:
 +            self._unclear = True
++            self._private_defer = self._private_defer or private_defer
 +            raise
 +        self._response_type = type
 +        self._private_defer = private_defer
@@ -251,16 +303,7 @@ index ebcec1a..6a1a213 100644
      async def defer(
          self,
          *,
-@@ -866,7 +917,7 @@ class InteractionResponse(Generic[ClientT]):
-         Optional[:class:`InteractionCallbackResponse`]
-             The interaction callback resource, or ``None``.
-         """
--        if self._response_type:
-+        if self.is_done():
-             raise InteractionResponded(self._parent)
- 
-         defer_type: int = 0
-@@ -886,23 +937,14 @@ class InteractionResponse(Generic[ClientT]):
+@@ -886,23 +947,14 @@ class InteractionResponse(Generic[ClientT]):
                  data = {'flags': 64}
  
          if defer_type:
@@ -287,13 +330,7 @@ index ebcec1a..6a1a213 100644
              )
  
      async def pong(self) -> None:
-@@ -919,23 +961,13 @@ class InteractionResponse(Generic[ClientT]):
-         InteractionResponded
-             This interaction has already been responded to before.
-         """
--        if self._response_type:
-+        if self.is_done():
-             raise InteractionResponded(self._parent)
+@@ -924,18 +976,8 @@ class InteractionResponse(Generic[ClientT]):
  
          parent = self._parent
          if parent.type is InteractionType.ping:
@@ -313,16 +350,7 @@ index ebcec1a..6a1a213 100644
  
      @overload
      async def send_message(
-@@ -1053,7 +1085,7 @@ class InteractionResponse(Generic[ClientT]):
-         :class:`InteractionCallbackResponse`
-             The interaction callback data.
-         """
--        if self._response_type:
-+        if self.is_done():
-             raise InteractionResponded(self._parent)
- 
-         if ephemeral or suppress_embeds or silent:
-@@ -1065,7 +1097,6 @@ class InteractionResponse(Generic[ClientT]):
+@@ -1065,7 +1107,6 @@ class InteractionResponse(Generic[ClientT]):
              flags = MISSING
  
          parent = self._parent
@@ -330,7 +358,7 @@ index ebcec1a..6a1a213 100644
          params = interaction_message_response_params(
              type=InteractionResponseType.channel_message.value,
              content=content,
-@@ -1081,21 +1112,12 @@ class InteractionResponse(Generic[ClientT]):
+@@ -1081,21 +1122,12 @@ class InteractionResponse(Generic[ClientT]):
              poll=poll,
          )
  
@@ -354,7 +382,7 @@ index ebcec1a..6a1a213 100644
          )
  
          if view is not MISSING and not view.is_finished():
-@@ -1110,7 +1132,7 @@ class InteractionResponse(Generic[ClientT]):
+@@ -1110,7 +1142,7 @@ class InteractionResponse(Generic[ClientT]):
                  await asyncio.sleep(delay)
                  try:
                      await self._parent.delete_original_response()
@@ -363,16 +391,7 @@ index ebcec1a..6a1a213 100644
                      pass
  
              asyncio.create_task(inner_call())
-@@ -1194,7 +1216,7 @@ class InteractionResponse(Generic[ClientT]):
-         Optional[:class:`InteractionCallbackResponse`]
-             The interaction callback data, or ``None`` if editing the message was not possible.
-         """
--        if self._response_type:
-+        if self.is_done():
-             raise InteractionResponded(self._parent)
- 
-         parent = self._parent
-@@ -1217,7 +1239,6 @@ class InteractionResponse(Generic[ClientT]):
+@@ -1217,7 +1249,6 @@ class InteractionResponse(Generic[ClientT]):
          else:
              flags = MISSING
  
@@ -380,7 +399,7 @@ index ebcec1a..6a1a213 100644
          params = interaction_message_response_params(
              type=InteractionResponseType.message_update.value,
              content=content,
-@@ -1230,21 +1251,12 @@ class InteractionResponse(Generic[ClientT]):
+@@ -1230,21 +1261,12 @@ class InteractionResponse(Generic[ClientT]):
              flags=flags,
          )
  
@@ -404,7 +423,7 @@ index ebcec1a..6a1a213 100644
          )
  
          if view and not view.is_finished() and view.is_dispatchable():
-@@ -1256,7 +1268,7 @@ class InteractionResponse(Generic[ClientT]):
+@@ -1256,7 +1278,7 @@ class InteractionResponse(Generic[ClientT]):
                  await asyncio.sleep(delay)
                  try:
                      await self._parent.delete_original_response()
@@ -413,12 +432,8 @@ index ebcec1a..6a1a213 100644
                      pass
  
              asyncio.create_task(inner_call())
-@@ -1288,32 +1300,19 @@ class InteractionResponse(Generic[ClientT]):
-         :class:`InteractionCallbackResponse`
-             The interaction callback data.
-         """
--        if self._response_type:
-+        if self.is_done():
+@@ -1291,29 +1313,16 @@ class InteractionResponse(Generic[ClientT]):
+         if self._response_type:
              raise InteractionResponded(self._parent)
  
 -        parent = self._parent
@@ -449,16 +464,7 @@ index ebcec1a..6a1a213 100644
          )
  
      async def autocomplete(self, choices: Sequence[Choice[ChoiceT]]) -> None:
-@@ -1335,7 +1334,7 @@ class InteractionResponse(Generic[ClientT]):
-         InteractionResponded
-             This interaction has already been responded to before.
-         """
--        if self._response_type:
-+        if self.is_done():
-             raise InteractionResponded(self._parent)
- 
-         translator = self._parent._state._translator
-@@ -1353,19 +1352,8 @@ class InteractionResponse(Generic[ClientT]):
+@@ -1353,19 +1362,8 @@ class InteractionResponse(Generic[ClientT]):
          if parent.type is not InteractionType.autocomplete:
              raise ValueError('cannot respond to this interaction with autocomplete.')
  
@@ -479,12 +485,8 @@ index ebcec1a..6a1a213 100644
  
      async def launch_activity(self) -> InteractionCallbackResponse[ClientT]:
          """|coro|
-@@ -1387,30 +1375,17 @@ class InteractionResponse(Generic[ClientT]):
-         :class:`InteractionCallbackResponse`
-             The interaction callback data.
-         """
--        if self._response_type:
-+        if self.is_done():
+@@ -1390,27 +1388,14 @@ class InteractionResponse(Generic[ClientT]):
+         if self._response_type:
              raise InteractionResponded(self._parent)
  
 -        parent = self._parent
@@ -513,7 +515,7 @@ index ebcec1a..6a1a213 100644
          )
  
  
-@@ -1646,7 +1621,7 @@ class InteractionMessage(Message):
+@@ -1646,7 +1631,7 @@ class InteractionMessage(Message):
                  await asyncio.sleep(delay)
                  try:
                      await self._state._interaction.delete_original_response()
@@ -523,7 +525,7 @@ index ebcec1a..6a1a213 100644
  
              asyncio.create_task(inner_call())
 diff --git a/discord/message.py b/discord/message.py
-index 31940b8..d0a8136 100644
+index 31940b81..d0a81362 100644
 --- a/discord/message.py
 +++ b/discord/message.py
 @@ -51,7 +51,6 @@ from .reaction import Reaction
@@ -544,19 +546,19 @@ index 31940b8..d0a8136 100644
  
              asyncio.create_task(delete(delay))
 diff --git a/discord/webhook/async_.py b/discord/webhook/async_.py
-index c30d286..36339f6 100644
+index c627352e..e5d447fe 100644
 --- a/discord/webhook/async_.py
 +++ b/discord/webhook/async_.py
-@@ -167,6 +167,8 @@ class AsyncWebhookAdapter:
+@@ -170,6 +170,8 @@ class AsyncWebhookAdapter:
          url = route.url
          webhook_id = route.webhook_id
  
 +        unclear = False  # whether Discord may have accepted an earlier attempt
 +
-         async with AsyncDeferredLock(lock) as lock:
+         async with lock:
              for attempt in range(5):
-                 for file in files:
-@@ -215,6 +217,7 @@ class AsyncWebhookAdapter:
+                 while delay := self._resets.remaining(bucket, time.monotonic()):
+@@ -222,6 +224,7 @@ class AsyncWebhookAdapter:
                              continue
  
                          if response.status >= 500:
@@ -564,7 +566,7 @@ index c30d286..36339f6 100644
                              await asyncio.sleep(1 + attempt * 2)
                              continue
  
-@@ -225,8 +228,12 @@ class AsyncWebhookAdapter:
+@@ -232,11 +235,15 @@ class AsyncWebhookAdapter:
                          else:
                              raise HTTPException(response, data)
  
@@ -572,12 +574,15 @@ index c30d286..36339f6 100644
 +                    e._unclear = unclear
 +                    raise
                  except OSError as e:
-                     if attempt < 4 and e.errno in (54, 10054):
+                     # The number differs by platform. Only repeat what is safe to repeat: the server
+                     # may have handled the request before the connection was reset.
+                     reset = isinstance(e, ConnectionResetError) or isinstance(e.__cause__, ConnectionResetError)
+                     if attempt < 4 and (e.errno in (54, 10054) or (reset and method in ('GET', 'DELETE'))):
 +                        unclear = True
                          await asyncio.sleep(1 + attempt * 2)
                          continue
                      raise
-@@ -234,7 +241,9 @@ class AsyncWebhookAdapter:
+@@ -244,7 +251,9 @@ class AsyncWebhookAdapter:
              if response:
                  if response.status >= 500:
                      raise DiscordServerError(response, data)
@@ -588,7 +593,7 @@ index c30d286..36339f6 100644
  
              raise RuntimeError('Unreachable code in HTTP handling.')
  
-@@ -973,7 +982,7 @@ class WebhookMessage(Message):
+@@ -983,7 +992,7 @@ class WebhookMessage(Message):
                  await asyncio.sleep(delay)
                  try:
                      await self._state._webhook.delete_message(self.id, thread=self._state._thread)
