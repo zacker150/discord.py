@@ -873,7 +873,11 @@ class AudioPlayer(threading.Thread):
                 self.loops = 0
                 self._start = time.perf_counter()
 
-            play_audio(data, encode=not self.source.is_opus())
+            encode = not self.source.is_opus()
+            with client._send_lock:
+                if self._end.is_set():
+                    break
+                play_audio(data, encode=encode)
             self.loops += 1
             next_time = self._start + self.DELAY * self.loops
             delay = max(0, self.DELAY + (next_time - time.perf_counter()))
@@ -963,8 +967,11 @@ class AudioPlayer(threading.Thread):
 
     def send_silence(self, count: int = 5) -> None:
         try:
-            for n in range(count):
-                self.client.send_audio_packet(OPUS_SILENCE, encode=False)
+            with self.client._send_lock:
+                if self.client._player not in (None, self):
+                    return  # the next player has taken over
+                for n in range(count):
+                    self.client.send_audio_packet(OPUS_SILENCE, encode=False)
         except Exception:
             # Any possible error (probably a socket error) is so inconsequential it's not even worth logging
             pass
