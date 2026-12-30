@@ -79,7 +79,9 @@ def _id(value, path):
 def _date(value, path):
     # Normalize fractions before fromisoformat, whose grammar differs across Python versions.
     match = isinstance(value, str) and re.fullmatch(
-        r'([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.([0-9]+))?(Z|[+-][0-9]{2}:[0-5][0-9])?', value
+        r'([0-9]{4}-[0-9]{2}-[0-9]{2}T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9])'
+        r'(?:\.([0-9]+))?(Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])?',
+        value,
     )
     if not match:
         raise ValueError(f'{path}: expected ISO8601 timestamp')
@@ -109,7 +111,8 @@ _PARTIAL = {
     'message_snapshot.message': (),
     'reaction.emoji': ('id', 'name'),
     'resolved_data.channels': ('id', 'type'),
-    'resolved_data.members': ('roles', 'joined_at', 'flags'),
+    # The User Command Interaction example omits flags on the resolved member.
+    'resolved_data.members': ('roles', 'joined_at'),
     'resolved_data.messages': (),
     'webhook.source_channel': (),
     'webhook.source_guild': (),
@@ -219,6 +222,48 @@ def _object(kind, data, path, partial=False):
     _rules(kind, base, data, path, partial)
 
 
+def _attribution(data, path, partial):
+    kind = data.get('type')
+    reference = data.get('message_reference', {})
+    forward = reference.get('type') == 1
+    snapshots = data.get('message_snapshots', [])
+    if not partial or 'message_reference' in data and 'message_snapshots' in data:
+        _require(bool(snapshots) == forward, path, 'snapshot paired with forward reference')
+    _require(len(snapshots) <= 1, path, 'at most one snapshot')
+
+    if 'referenced_message' in data:
+        if kind is not None:
+            _require(kind in (19, 21, 23), path + '.referenced_message', 'reply, thread starter or context menu')
+        _require(not forward, path, 'default reference for referenced_message')
+    if kind == 21:
+        _require(not any(data.get(k) for k in ('content', 'embeds', 'attachments')), path, 'empty thread starter')
+
+    # A snapshot or resolved partial message need not include the reference.
+    if partial and not reference:
+        return
+    field = path + '.message_reference'
+    if kind in (12, 18, 21) or data.get('flags', 0) & 2:
+        _require('guild_id' in reference, field, 'originating guild')
+    if kind in (19, 21, 46) or 'referenced_message' in data or data.get('flags', 0) & 2:
+        _require('message_id' in reference, field, 'originating message')
+    if kind in (19, 21, 46) or (kind == 23 and reference):
+        _require(not forward, field, 'default reference')
+        if kind == 23:
+            _require('message_id' in reference, field, 'target message')
+        if 'channel_id' in data:
+            same = _number(reference['channel_id']) == _number(data['channel_id'])
+            _require(same == (kind != 21), field, 'parent channel for starters, same channel otherwise')
+        if 'guild_id' in data:
+            _require(reference.get('guild_id') == data['guild_id'], field, 'matching guild')
+    target = data.get('referenced_message')
+    if target is not None:
+        _require(
+            reference['message_id'] == target['id'] and reference['channel_id'] == target['channel_id'],
+            field,
+            'matching target',
+        )
+
+
 def _rules(kind, base, data, path, partial):
     """Cross-field constraints on incoming objects, after checking their wire types."""
     if base == 'message' and 'id' in data and 'timestamp' in data:
@@ -241,17 +286,21 @@ def _rules(kind, base, data, path, partial):
             _require(data['flags'] == _low_flags(data['flags_new']), path + '.flags', 'low bits of flags_new')
     if kind == 'activity':
         _require(len(data.get('buttons', [])) <= 2, path + '.buttons', 'at most two labels')
+    if kind == 'presence_update' and data.get('status') == 'offline':
+        _require(not data.get('client_status'), path + '.client_status', 'no active platforms while offline')
     if kind == 'message_reference':
         _require('channel_id' in data, path, 'channel_id on received references')
+        if data.get('type') == 1:
+            _require('message_id' in data, path, 'forwarded message ID')
     if base == 'message':
         if 'thread' in data:
             _thread(data['thread'], path + '.thread')
-        if 'referenced_message' in data and 'type' in data:
-            _require(data['type'] in (19, 21, 23), path + '.referenced_message', 'reply, thread starter or context menu')
-        _require(len(data.get('message_snapshots', [])) <= 1, path, 'at most one snapshot')
+        _attribution(data, path, partial)
     if kind == 'message_snapshot':
         allowed = 'type content embeds attachments timestamp edited_timestamp flags mentions mention_roles stickers sticker_items components'
         _require(data['message'].keys() <= set(allowed.split()), path, 'snapshot fields')
+        if 'type' in data['message']:
+            _require(data['message']['type'] in (0, 19, 20, 23), path, 'forwardable message type')
     if kind == 'message_create':
         if 'member' in data:
             _require('user' not in data['member'], path + '.member', 'message member without user')
@@ -290,6 +339,8 @@ def _rules(kind, base, data, path, partial):
     if kind == 'interaction' and data['type'] == 1:
         _require(not {'data', 'locale'}.intersection(data), path, 'ping without data or locale')
     if kind == 'interaction' and data['type'] != 1:
+        if 'context' in data:
+            _require((data['context'] == 0) == ('guild_id' in data), path + '.context', 'matching interaction context')
         owners = data['authorizing_integration_owners']
         if '0' in owners:
             _require(owners['0'] == data.get('guild_id', '0'), path, 'guild installation owner or bot DM sentinel')
@@ -300,6 +351,8 @@ def _rules(kind, base, data, path, partial):
             _require('member' not in data, path + '.member', 'DM user instead of member')
         for key in ('data', 'locale', 'member' if 'guild_id' in data else 'user'):
             _require(key in data, path + '.' + key, 'interaction field')
+        if 'guild_id' in data:
+            _require('user' in data['member'], path + '.member.user', 'invoking user')
     if kind == 'resolved_data':
         for key, member_data in data.get('members', {}).items():
             _require(key in data.get('users', {}), path + '.members', 'corresponding user')
@@ -313,6 +366,7 @@ def _rules(kind, base, data, path, partial):
     if kind == 'guild_create':
         for entry in data['threads']:
             _thread(entry, path + '.threads')
+            _require(not entry.get('thread_metadata', {}).get('archived'), path + '.threads', 'active threads')
         _require(all('guild_id' not in v for v in data['voice_states']), path + '.voice_states', 'states without guild_id')
     if kind == 'unavailable_guild':
         _require(data['unavailable'], path, 'unavailable guild')
@@ -340,7 +394,7 @@ def validate(kind, data, *, allow_extra=False):
     kind = _ALIASES.get(kind, kind)
     if kind == 'guild' and isinstance(data, dict) and 'members' in data:
         kind = 'guild_create'
-    if kind == 'message' and isinstance(data, dict) and {'guild_id', 'member', 'channel_type'}.intersection(data):
+    if kind == 'message':
         kind = 'message_create'
     if kind == 'guild_create' and isinstance(data, dict) and data.get('unavailable') is True:
         kind = 'unavailable_guild'
@@ -382,7 +436,10 @@ def snowflake(at):
         millis = (at - EPOCH) // datetime.timedelta(milliseconds=1)
     else:
         _require(type(at) in (int, float) and 1420070400 <= at < 1420070400 + 2**42 / 1000, 'at', 'snowflake time')
-        millis = int((Decimal(str(at)) - 1420070400) * 1000)
+        # Preserve the decimal spelling of float seconds. Integer arithmetic
+        # avoids the caller's decimal precision, rounding mode and traps.
+        numerator, denominator = Decimal(str(at)).as_integer_ratio()
+        millis = numerator * 1000 // denominator - 1420070400000
     result = str(millis << 22)
     _id(result, 'at')
     return result
