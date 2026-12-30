@@ -260,6 +260,25 @@ async def test_old_event_does_not_undo_a_disconnect(gateway):
     await closed(client, task)
 
 
+# SwallowedCancel: cancelling start() does nothing while a shard is connected again
+
+
+@pytest.mark.parametrize('first', [[], [None]], ids=['at once', 'after a failed attempt'])
+@pytest.mark.asyncio
+async def test_start_can_be_cancelled_while_a_shard_reconnects(gateway, first):
+    client, task = await started(gateway)
+    gate = gateway.gate()
+    gateway.plans = [*first, held_until(gate)]
+    gateway.connections[0].abort()
+    await gate.reached()
+
+    task.cancel()
+    await until(task.done, 'start() to end')
+    assert task.cancelled()
+    gate.open()
+    await close(client)
+
+
 # BackoffInSupervisor: the pause of one shard holds up all others, and the end of start()
 
 
