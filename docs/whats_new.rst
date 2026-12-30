@@ -204,6 +204,8 @@ Shards:
   open, and nothing read it.
 - Forget the shards when :meth:`Client.clear` reopens a closed client. A
   :class:`ShardInfo` from before could open a connection that nothing closed.
+- End a :meth:`Client.start` of an :class:`AutoShardedClient` from before
+  :meth:`Client.clear`. It went on in the reopened client.
 
 .. _vp2p7p1:
 
