@@ -2,6 +2,7 @@
 
 import asyncio
 import concurrent.futures
+import gc
 import threading
 import types
 
@@ -209,6 +210,37 @@ async def test_fallback_after_a_5xx_asks_for_the_same_format(gateway):
     assert first.query.keys() == {'v', 'encoding', 'compress'}
     assert second.query == first.query
     await closed(client, task)
+
+
+# BackoffIgnoresClose: connect() keeps sleeping after close(), for up to 1024 s
+
+
+@pytest.mark.parametrize('answer', [None, drop(4000)], ids=['refused', 'dropped'])
+@pytest.mark.asyncio
+async def test_close_ends_the_pause_between_attempts(gateway, answer):
+    gateway.delay = 1000.0
+    gateway.hosts[DEFAULT] = answer
+    client = gateway.client()
+    task = gateway.start(client)
+    await until(lambda: 'pause' in gateway.history, 'a pause')
+    await settle()
+
+    await closed(client, task)
+    assert gateway.history == [DEFAULT, 'pause']
+
+
+@pytest.mark.asyncio
+async def test_close_ends_the_pause_after_a_refused_session(gateway):
+    gateway.delay = 1000.0
+    client = gateway.client()
+    task, first = await gateway.connected(client)
+    gateway.sessions[0].alive = False
+    await first.send(RECONNECT)
+    await until(lambda: 'short pause' in gateway.history, 'a pause')
+    await settle()
+
+    await closed(client, task)
+    assert gateway.history == [DEFAULT, RESUME_HOST, 'short pause']
 
 
 # CancelledClose: cancelling one caller of close() cancels the closing itself
@@ -435,6 +467,22 @@ async def test_heartbeat_request_is_answered_while_ratelimited(gateway):
 
 
 # OrphanConnection: a connection that the client gave up stays open, and its thread keeps sending heartbeats
+
+
+@pytest.mark.asyncio
+async def test_attempt_that_times_out_is_closed(gateway):
+    gateway.delay = 1000.0
+    client, gate = held_client(gateway, 'before_identify_hook')
+    gateway.start(client)
+    await gate.reached()
+    connection = await gateway.connection(1)
+    assert len(gateway.threads) == 1
+
+    gateway.skip(61)  # connect() gives an attempt 60 s
+
+    await until(lambda: 'pause' in gateway.history, 'the attempt to time out')
+    await until(lambda: not connection.open, 'the connection to close')
+    await until(lambda: not gateway.threads, 'the heartbeat thread to end')
 
 
 @pytest.mark.asyncio
@@ -757,6 +805,24 @@ async def test_close_from_a_hook(gateway, hook, wait):
     client = gateway.client(type('Closing', (Client,), {hook: run}))
     await ended(gateway.start(client), 'start() to return')
     assert client.is_closed()
+
+
+@pytest.mark.asyncio
+async def test_pauses_leave_nothing_behind(gateway, caplog):
+    # pytest would keep the logged exceptions with all that their tracebacks refer to
+    caplog.set_level('CRITICAL', logger='discord')
+    gateway.hosts[DEFAULT] = None
+    client = gateway.client()
+    task = gateway.start(client)
+
+    async def futures_after(pauses):
+        await until(lambda: gateway.history.count('pause') >= pauses, f'{pauses} pauses')
+        gc.collect()
+        return sum(type(thing) is asyncio.Future for thing in gc.get_objects())
+
+    before = await futures_after(5)
+    assert await futures_after(55) < before + 25
+    await closed(client, task)
 
 
 @pytest.mark.filterwarnings('ignore:coroutine .* was never awaited:RuntimeWarning')
