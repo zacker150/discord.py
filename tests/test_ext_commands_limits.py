@@ -11,6 +11,7 @@ from discord import app_commands
 from discord.ext import commands
 from discord.ext.commands.core import hooked_wrapped_callback
 import pytest
+import pytest_asyncio
 
 from fake_discord import CATEGORY_B, HIGH_ROLE, LOW_ROLE, THREAD, FakeBot, settle
 
@@ -33,6 +34,35 @@ async def invoke(bot, kind, name, user, **kwargs):
 async def end(bot, user):
     bot.finish(user)
     await settle()
+
+
+@pytest_asyncio.fixture(autouse=True)
+async def finish_commands(monkeypatch):
+    """End the commands that a test left running or waiting, also if it failed. Then no slot may be taken."""
+    bots = []
+    create = FakeBot.create
+
+    async def create_and_remember(*args):
+        bots.append(await create(*args))
+        return bots[-1]
+
+    monkeypatch.setattr(FakeBot, 'create', create_and_remember)
+    others = asyncio.all_tasks()
+    yield
+    for bot in bots:
+        bot.finish_all()
+    tasks = asyncio.all_tasks() - others - {asyncio.current_task()}
+    stuck = []
+    if tasks:
+        _, stuck = await asyncio.wait(tasks, timeout=1)
+        for task in stuck:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+    assert not stuck
+    for bot in bots:
+        for command in bot.walk_commands():
+            if command._max_concurrency is not None:
+                assert slots(command) == {}, command
 
 
 text_and_slash = pytest.mark.parametrize('kind', ['text', 'slash'])
@@ -419,6 +449,8 @@ async def test_limiter_accepts_messages():
         await limiter.acquire(message)
     await limiter.release(message)
     await limiter.acquire(message)
+    await limiter.release(message)
+    assert limiter._mapping == {}
 
 
 @pytest.mark.asyncio
