@@ -966,10 +966,10 @@ class ViewStore:
         key = (modal.custom_id, user_id)
         older = self._sent_modals.get(key)
         self._sent_modals[key] = modal
-        modal._sent_count += 1
+        modal._sent_counts[self] = modal._sent_counts.get(self, 0) + 1
         if older is not None:
-            older._sent_count -= 1
-            if not older._sent_count:
+            older._sent_counts[self] -= 1
+            if not older._sent_counts[self]:
                 # No submission can reach it any more, so only the app or its timeout keeps it alive
                 self._modals.pop(id(older), None)
 

@@ -15,7 +15,7 @@ import aiohttp
 import discord
 import pytest
 
-from fake_views import APP, CHANNEL, Clicks, Counter, Form, in_a_thread, on_fake_clock
+from fake_views import APP, CHANNEL, Clicks, Counter, Form, World, in_a_thread, on_fake_clock
 from fakes.clock import settle, until
 from fakes.http import Fault
 
@@ -324,6 +324,23 @@ async def test_kept_modals_a_closed_form_still_times_out(d):
     await asyncio.sleep(21)
     assert ended == [10, 20]
     assert d.anything_stored() == {}
+
+
+@pytest.mark.parametrize('before', ['Client.clear', 'another client'])
+@on_fake_clock
+async def test_kept_modals_a_form_that_another_view_store_had_goes(d, before):
+    form = Form()
+    other = World() if before == 'another client' else d
+    other.client.add_view(form)
+    older_store = weakref.ref(other.store)
+    if other is d:
+        await d.restart()
+    await d.send_modal(form)
+    newer = Form()
+    await d.send_modal(newer)
+    assert list(d.store._modals.values()) == [newer]
+    gc.collect()
+    assert (older_store() is None) == (other is d)
 
 
 @pytest.mark.parametrize('other_way', ['sent to another user', 'added for everyone'])
