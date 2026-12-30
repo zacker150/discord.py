@@ -27,9 +27,11 @@ from __future__ import annotations
 import logging
 import asyncio
 import re
+import threading
+import time
 
 from urllib.parse import quote as urlquote
-from typing import Any, Dict, List, Literal, Optional, TYPE_CHECKING, Sequence, Tuple, Union, TypeVar, Type, overload
+from typing import Any, Dict, List, Literal, Optional, TYPE_CHECKING, Sequence, Tuple, Union, overload
 from contextvars import ContextVar
 import weakref
 
@@ -59,7 +61,6 @@ _log = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from typing_extensions import Self
-    from types import TracebackType
 
     from ..embeds import Embed
     from ..client import Client
@@ -94,38 +95,30 @@ if TYPE_CHECKING:
         InteractionCallback as InteractionCallbackResponsePayload,
     )
 
-    BE = TypeVar('BE', bound=BaseException)
     _State = Union[ConnectionState, '_WebhookState']
 
 MISSING: Any = utils.MISSING
 
 
-class AsyncDeferredLock:
-    def __init__(self, lock: asyncio.Lock):
-        self.lock = lock
-        self.until: float = 0.0
+class _ResetTimes:
+    """When each rate limited webhook may be used again, as a time.monotonic() value.
 
-    async def __aenter__(self) -> Self:
-        await self.lock.acquire()
-        return self
+    This is shared by all threads, and outlives the request and the event loop that learned it.
+    """
 
-    def delay_by(self, delta: float) -> None:
-        self.until = max(self.until, asyncio.get_running_loop().time() + delta)
+    def __init__(self) -> None:
+        self._lock = threading.RLock()  # a signal handler may send to a webhook in the middle of delay_by
+        self._times: Dict[Any, float] = {}
 
-    def remaining(self) -> float:
-        return max(0.0, self.until - asyncio.get_running_loop().time())
+    def delay_by(self, bucket: Any, delta: float, now: float) -> None:
+        with self._lock:
+            for key, until in list(self._times.items()):
+                if until <= now:
+                    self._times.pop(key, None)
+            self._times[bucket] = max(self._times.get(bucket, now), now + delta)
 
-    async def __aexit__(
-        self,
-        exc_type: Optional[Type[BE]],
-        exc: Optional[BE],
-        traceback: Optional[TracebackType],
-    ) -> None:
-        remaining = self.remaining()
-        if remaining:
-            asyncio.get_running_loop().call_later(remaining, self.lock.release)
-        else:
-            self.lock.release()
+    def remaining(self, bucket: Any, now: float) -> float:
+        return max(0.0, self._times.get(bucket, now) - now)
 
 
 class AsyncWebhookAdapter:
@@ -134,6 +127,7 @@ class AsyncWebhookAdapter:
         self._locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, weakref.WeakValueDictionary[Any, asyncio.Lock]] = (
             weakref.WeakKeyDictionary()
         )
+        self._resets = _ResetTimes()
 
     async def request(
         self,
@@ -176,8 +170,11 @@ class AsyncWebhookAdapter:
         url = route.url
         webhook_id = route.webhook_id
 
-        async with AsyncDeferredLock(lock) as lock:
+        async with lock:
             for attempt in range(5):
+                while delay := self._resets.remaining(bucket, time.monotonic()):
+                    await asyncio.sleep(delay)
+
                 for file in files:
                     file.reset(seek=attempt)
 
@@ -207,7 +204,7 @@ class AsyncWebhookAdapter:
                                 webhook_id,
                                 delta,
                             )
-                            lock.delay_by(delta)
+                            self._resets.delay_by(bucket, delta, time.monotonic())
 
                         data = await json_or_text(response)
 
@@ -217,16 +214,15 @@ class AsyncWebhookAdapter:
                         if response.status == 429:
                             retry_after = utils._parse_retry_after(data)
                             if not response.headers.get('Via') or retry_after is None:
-                                raise HTTPException(response, data if isinstance(data, dict) else str(data or ''))
+                                raise HTTPException(response, data)
                             fmt = 'Webhook ID %s is rate limited. Retrying in %.2f seconds.'
 
-                            lock.delay_by(retry_after)
+                            self._resets.delay_by(bucket, retry_after, time.monotonic())
                             _log.warning(fmt, webhook_id, retry_after)
-                            await asyncio.sleep(lock.remaining())
                             continue
 
                         if response.status >= 500:
-                            await asyncio.sleep(max(1 + attempt * 2, lock.remaining()))
+                            await asyncio.sleep(1 + attempt * 2)
                             continue
 
                         if response.status == 403:
@@ -241,7 +237,7 @@ class AsyncWebhookAdapter:
                     # may have handled the request before the connection was reset.
                     reset = isinstance(e, ConnectionResetError) or isinstance(e.__cause__, ConnectionResetError)
                     if attempt < 4 and (e.errno in (54, 10054) or (reset and method in ('GET', 'DELETE'))):
-                        await asyncio.sleep(max(1 + attempt * 2, lock.remaining()))
+                        await asyncio.sleep(1 + attempt * 2)
                         continue
                     raise
 

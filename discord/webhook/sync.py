@@ -37,7 +37,7 @@ import time
 import re
 
 from urllib.parse import quote as urlquote
-from typing import Any, Dict, List, Literal, Optional, TYPE_CHECKING, Sequence, Tuple, Union, TypeVar, Type, overload
+from typing import Any, Dict, List, Literal, Optional, TYPE_CHECKING, Sequence, Tuple, Union, overload
 import weakref
 
 from .. import utils
@@ -46,7 +46,7 @@ from ..message import Message, MessageFlags
 from ..http import Route, handle_message_parameters
 from ..channel import PartialMessageable, ForumTag
 
-from .async_ import BaseWebhook, _WebhookState
+from .async_ import BaseWebhook, _ResetTimes, _WebhookState
 
 __all__ = (
     'SyncWebhook',
@@ -56,9 +56,6 @@ __all__ = (
 _log = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
-    from typing_extensions import Self
-    from types import TracebackType
-
     from ..file import File
     from ..embeds import Embed
     from ..poll import Poll
@@ -75,8 +72,6 @@ if TYPE_CHECKING:
     )
     from ..types.snowflake import SnowflakeList
 
-    BE = TypeVar('BE', bound=BaseException)
-
     try:
         from requests import Session, Response
     except ModuleNotFoundError:
@@ -85,34 +80,10 @@ if TYPE_CHECKING:
 MISSING: Any = utils.MISSING
 
 
-class DeferredLock:
-    def __init__(self, lock: threading.RLock) -> None:
-        self.lock: threading.RLock = lock
-        self.until: float = 0.0
-
-    def __enter__(self) -> Self:
-        self.lock.acquire()
-        return self
-
-    def delay_by(self, delta: float) -> None:
-        self.until = max(self.until, time.monotonic() + delta)
-
-    def remaining(self) -> float:
-        return max(0.0, self.until - time.monotonic())
-
-    def __exit__(
-        self,
-        exc_type: Optional[Type[BE]],
-        exc: Optional[BE],
-        traceback: Optional[TracebackType],
-    ) -> None:
-        try:
-            time.sleep(self.remaining())
-        finally:
-            self.lock.release()
-
-
 class WebhookAdapter:
+    # Each thread has its own adapter and locks, but a limit holds for all of them
+    _resets = _ResetTimes()
+
     def __init__(self):
         self._logging = False
         self._locks: weakref.WeakValueDictionary[Any, threading.RLock] = weakref.WeakValueDictionary()
@@ -156,8 +127,11 @@ class WebhookAdapter:
         url = route.url
         webhook_id = route.webhook_id
 
-        with DeferredLock(lock) as lock:
+        with lock:
             for attempt in range(5):
+                while delay := self._resets.remaining(bucket, time.monotonic()):
+                    time.sleep(min(delay, threading.TIMEOUT_MAX))
+
                 for file in files:
                     file.reset(seek=attempt)
 
@@ -200,7 +174,7 @@ class WebhookAdapter:
                                 webhook_id,
                                 delta,
                             )
-                            lock.delay_by(delta)
+                            self._resets.delay_by(bucket, delta, time.monotonic())
 
                         if 300 > response.status_code >= 200:
                             return data
@@ -208,10 +182,10 @@ class WebhookAdapter:
                         if response.status_code == 429:
                             retry_after = utils._parse_retry_after(data)
                             if not response.headers.get('Via') or retry_after is None:
-                                raise HTTPException(response, data if isinstance(data, dict) else str(data or ''))
+                                raise HTTPException(response, data)
                             fmt = 'Webhook ID %s is rate limited. Retrying in %.2f seconds.'
 
-                            lock.delay_by(retry_after)
+                            self._resets.delay_by(bucket, retry_after, time.monotonic())
                             # A logging handler may send to this webhook from here, and be limited too.
                             if not self._logging:
                                 self._logging = True
@@ -219,11 +193,10 @@ class WebhookAdapter:
                                     _log.warning(fmt, webhook_id, retry_after)
                                 finally:
                                     self._logging = False
-                            time.sleep(lock.remaining())
                             continue
 
                         if response.status_code >= 500:
-                            time.sleep(max(1 + attempt * 2, lock.remaining()))
+                            time.sleep(1 + attempt * 2)
                             continue
 
                         if response.status_code == 403:
