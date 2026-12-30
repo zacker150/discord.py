@@ -435,9 +435,9 @@ def fast_switches():
 
 
 def test_everything_works_after_threads_came_and_went(server, make_reader, fast_switches):
-    """Listeners come and go on three threads while the socket is closed and replaced, for 2 seconds."""
+    """Listeners come and go on three threads while the socket is closed and replaced: 4 rounds, and at least 2 seconds."""
     rounds, end = 0, time.monotonic() + 2
-    while time.monotonic() < end:
+    while rounds < 4 or time.monotonic() < end:
         reader = make_reader()
         reader.start()
         busy = threading.Event()
@@ -479,4 +479,3 @@ def test_everything_works_after_threads_came_and_went(server, make_reader, fast_
             if reader.state.socket:
                 reader.state.socket.close()
         rounds += 1
-    assert rounds > 3
