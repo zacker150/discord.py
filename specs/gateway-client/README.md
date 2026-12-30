@@ -6,12 +6,7 @@ checker, tries every order in which the tasks, the heartbeat thread, Discord and
 The model finds 27 bugs in the library at commit `6a4a72e4`. Each was reproduced with the real library. With the fixes
 described [below](#fixes), TLC finds no error within the limits listed under [Results](#results).
 
-So far, the library here has the fixes for `CloseCodeLost`, `BareFallbackUrl`, `HeartbeatReplyQueued`,
-`ThreadOutlivesLoop`, `PrivilegedLeavesOpen`, `CloseCalledTwice`, `OrphanConnection`, `DispatchAfterClose`,
-`CancelledClose`, `CloseWaitsForItself`, `CloseStepRaises`, `NoSocketYet`, `IdentifyAtResumeUrl`,
-`ResumeWithoutSession`, `NoBackoff`, `ResumeUrlForgotten`, `DeadResumeUrl`, `BackoffIgnoresClose`, `RefusedSessionLoop`,
-`CloseCodeOverwritten`, `ReconnectFalseIgnored`, `ReopenWithoutLoop`, `ReturnsWhileClosing`, `ClearDuringClose`,
-`ReopenResumesOldSession`, `OldLoopSurvivesClear` and `OldLoopDisturbsNew`.
+The library here has all of these fixes.
 
 ## How it works
 
@@ -77,8 +72,7 @@ Discord answers. It assumes nothing about when faults, `close()` or `clear()` ha
 
 This is the library at commit `6a4a72e4`, and the line numbers are the ones there. "Severity" is about a bot in
 production. Every bug has a config with its own name, which fixes all the others and fails with the property given here.
-`repro` names the case in `repro/cases.py`. The tests of a fixed bug are under its name in
-`tests/test_gateway_client.py`.
+`repro` names the case in `repro/cases.py`. The tests of a bug are under its name in `tests/test_gateway_client.py`.
 
 | Bug | What happens | Where | Trigger | Property | Severity | repro |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -160,10 +154,9 @@ hits its new translator.
 
 ## The library with the fixes
 
-This section is about the library with all of the fixes.
-
 `tests/test_gateway_client.py` runs real clients against a fake Discord on 127.0.0.1 (`tests/fakes`).
-Each bug that is fixed here has at least one test that fails without the fix.
+Each bug has at least one test that fails without its fix. One more test takes a client through its whole life: connect,
+resume, start a new session, close, `clear()` and start again.
 
 ### Behavior that differs from `6a4a72e4`
 
@@ -298,9 +291,9 @@ one. With everything fixed, `SeesDead` and `LimiterOpens` can't happen: they are
   about to end. If another were needed, the model waits for that thread first. Four are allowed in `MoreFaults.cfg`, and find
   nothing new. With reopening, only three were tried.
 
-**Python versions.** With all fixes, `repro/run.py` finds none of the bugs in any of its 55 cases on Python 3.10, 3.11,
-3.12, 3.13 and 3.14 with aiohttp 3.14.5, on Windows. Against the library at commit `6a4a72e4` it finds them and exits
-with 1. A case that doesn't end within 90 s is reported as an error.
+**Python versions.** All tests in `tests/` pass on Python 3.10, 3.11, 3.12, 3.13 and 3.14 with aiohttp 3.14.5, on Windows.
+There `repro/run.py` also finds none of the bugs in any of its 55 cases. Against the library at commit `6a4a72e4` it finds
+them and exits with 1. A case that doesn't end within 90 s is reported as an error.
 
 ## Assumptions that TLC doesn't check
 
