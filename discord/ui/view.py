@@ -41,6 +41,7 @@ from typing import (
     Union,
 )
 from collections import Counter
+from contextlib import contextmanager
 from functools import partial
 from itertools import groupby
 
@@ -919,6 +920,8 @@ class ViewStore:
         self._views: Dict[Optional[int], Dict[Tuple[int, str], Tuple[BaseView, Item[BaseView]]]] = {}
         # message_id: View
         self._synced_message_views: Dict[int, BaseView] = {}
+        # message_id: how many edits with a view are in flight
+        self._message_edits: Counter[Optional[int]] = Counter()
         # id(modal): Modal, for the modals that are listening and that a submission can still reach
         self._modals: Dict[int, Modal] = {}
         # (custom_id, user_id): the last Modal sent to that user, where a user_id of None is for anyone.
@@ -1024,7 +1027,7 @@ class ViewStore:
         self._dynamic_item_uses.update(newer.dynamic_items - older.dynamic_items)
         self._release_dynamic_items(removed.dynamic_items)
 
-        if message_id is not None and not is_fully_dynamic:
+        if message_id is not None and not is_fully_dynamic and message_id not in self._message_edits:
             self._synced_message_views[message_id] = view
 
     def remove_view(self, view: BaseView) -> None:
@@ -1162,8 +1165,18 @@ class ViewStore:
     def is_message_tracked(self, message_id: int) -> bool:
         return message_id in self._synced_message_views
 
-    def remove_message_tracking(self, message_id: int) -> Optional[BaseView]:
-        return self._synced_message_views.pop(message_id, None)
+    @contextmanager
+    def prevent_updates_for(self, message_id: Optional[int]) -> Iterator[None]:
+        # Edits of the same message may overlap, so it's only tracked again after the last one.
+        # An edit without a view passes None, which is never tracked.
+        self._synced_message_views.pop(message_id, None)  # type: ignore
+        self._message_edits[message_id] += 1
+        try:
+            yield
+        finally:
+            self._message_edits[message_id] -= 1
+            if not self._message_edits[message_id]:
+                del self._message_edits[message_id]
 
     def update_from_message(self, message_id: int, data: List[ComponentBasePayload]) -> None:
         components: List[Component] = []

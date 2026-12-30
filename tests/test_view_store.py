@@ -709,6 +709,28 @@ async def test_unguarded_edit_edit_of_a_webhook_message(d):
     assert await update_during(d, view, message.id, edit) == 'new'
 
 
+# OverlappingEdits
+
+
+@on_fake_clock
+async def test_overlapping_edits_update_of_the_first_edit_during_the_second(d):
+    view = Clicks('ok')
+    message = await d.channel.send(view=view)
+    view.buttons['ok'].label = '1'
+    first, first_gate = await d.held(message.edit(view=view))
+    update = copy(d.messages[message.id])
+    view.buttons['ok'].label = '2'
+    second, second_gate = await d.held(message.edit(view=view))
+    first_gate.set_result(None)
+    await first
+    d.message_update(update)
+    assert view.buttons['ok'].label == '2'
+    second_gate.set_result(None)
+    await second
+    d.disable(message.id)
+    assert view.buttons['ok'].disabled  # it follows its message again
+
+
 # Known limits, and behavior that looks like a bug
 
 
