@@ -292,7 +292,11 @@ class Loop(Generic[LF]):
             raise
         except Exception as exc:
             self._has_failed = True
-            await self._call_loop_function('error', exc)
+            try:
+                await self._call_loop_function('error', exc)
+            except asyncio.CancelledError:
+                self._is_being_cancelled = True
+                raise
             raise exc
         finally:
             try:

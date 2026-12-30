@@ -781,3 +781,59 @@ def test_an_error_in_after_loop_is_reported():
         assert seen and job.failed(), f'error handler calls: {seen}, failed(): {job.failed()}'
 
     run(scenario)
+
+
+# CancelInError
+
+
+def test_after_loop_knows_about_a_cancel_during_the_error_handler():
+    async def scenario(loop):
+        seen = []
+
+        @tasks.loop(seconds=5)
+        async def job():
+            raise ValueError
+
+        @job.error
+        async def error(exc):
+            await asyncio.sleep(100)
+
+        @job.after_loop
+        async def after():
+            seen.append(job.is_being_cancelled())
+
+        job.start()
+        await settle()
+        job.cancel()
+        await settle()
+        assert job.get_task().cancelled()
+        assert seen == [True], f'is_being_cancelled() in after_loop: {seen}'
+
+    run(scenario)
+
+
+def test_cancel_during_the_error_handler_beats_a_restart_in_after_loop():
+    async def scenario(loop):
+        ran = []
+
+        @tasks.loop(seconds=5)
+        async def job():
+            ran.append(loop.time())
+            if len(ran) == 1:
+                raise ValueError
+
+        @job.error
+        async def error(exc):
+            await asyncio.sleep(100)
+
+        @job.after_loop
+        async def after():
+            job.restart()
+
+        job.start()
+        await settle()
+        job.cancel()
+        await settle()
+        assert not job.is_running(), 'the loop restarted itself, though it was cancelled'
+
+    run(scenario)
