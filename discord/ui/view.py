@@ -239,6 +239,10 @@ class BaseView:
         # What the view store holds for this view, by message ID
         self._snapshots: Dict[Optional[int], _ViewCacheSnapshot] = {}
         self.__cancel_callback: Optional[Callable[[BaseView], None]] = None
+        # Where the view listens. Before the client runs there is no loop yet, and a client that only
+        # uses the HTTP API may not know its own.
+        self.__state: Optional[ConnectionState] = None
+        self.__loop: Optional[asyncio.AbstractEventLoop] = None
         self.__timeout_expiry: Optional[float] = None
         self.__timeout_task: Optional[asyncio.Task[None]] = None
         # What wait() returns, once the view has finished
@@ -332,15 +336,25 @@ class BaseView:
 
     @timeout.setter
     def timeout(self, value: Optional[float]) -> None:
-        # If the timeout task is already running this allows it to update
-        # the expiry while it's running
-        if self.__timeout_task is not None:
-            if value is not None:
-                self.__timeout_expiry = time.monotonic() + value
-            else:
-                self.__timeout_expiry = None
-
         self.__timeout = value
+        if self.__cancel_callback is None:
+            return
+
+        if self.__is_in_own_loop():
+            self.__restart_timeout()
+        else:
+            # Another thread can't restart the timeout task, so this takes effect when the task wakes up
+            self.__timeout_expiry = None if value is None else time.monotonic() + value
+
+    def __is_in_own_loop(self) -> bool:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+
+        # Another thread may run a loop of its own
+        client_loop = self.__state.loop if self.__state is not None else None
+        return loop is (self.__loop or client_loop or loop)
 
     def _add_count(self, value: int) -> None:
         self._total_children = max(0, self._total_children + value)
@@ -591,10 +605,20 @@ class BaseView:
             self.__stopped = None
 
         self.__cancel_callback = partial(store.remove_view)  # type: ignore
-        if self.timeout:
-            if self.__timeout_task is not None:
-                self.__timeout_task.cancel()
+        self.__state = store._state
+        try:
+            self.__loop = asyncio.get_running_loop()
+        except RuntimeError:
+            # Client.add_view may be used before the client runs
+            self.__loop = None
 
+        self.__restart_timeout()
+
+    def __restart_timeout(self) -> None:
+        if self.__timeout_task is not None:
+            self.__timeout_task.cancel()
+
+        if self.timeout:
             self.__timeout_expiry = time.monotonic() + self.timeout
             self.__timeout_task = asyncio.create_task(self.__timeout_task_impl())
 

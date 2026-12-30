@@ -59,6 +59,10 @@ Views and modals:
 - Forget all messages of a view when it ends, not only the last one.
 - Keep dynamic items when a view with them ends, if another view has them or they were
   added with :meth:`Client.add_dynamic_items`. They stopped working.
+- Behavior change: setting :attr:`~ui.View.timeout` on a view that was sent counts from
+  that moment, and 0 means no timeout. A new timeout could come too late, or never.
+  In a thread other than the one of the view's event loop, it still counts when the old
+  timeout runs out.
 
 The fork requires Python 3.10 or newer and validates CI on Python 3.14.
 Install the ``voice`` extra for DAVE support. Free-threaded Python is not yet

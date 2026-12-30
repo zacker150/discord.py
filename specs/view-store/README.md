@@ -12,8 +12,8 @@ leaves when it ends. Most of what goes wrong here is one view's end or edit touc
 
 Three models in TLA+ describe this. TLC, their checker, tries every possible order of events. They found ten bugs in
 commit `6a4a72e4`. So far, the library here has the fixes for `CancelledWait`, `MadeOutsideLoop`, `EndTakesOthers`,
-`ModalCrossUser`, `OneMessageRemembered` and `SharedDynamic`. "Today" and "as written", in this folder, mean that
-commit.
+`ModalCrossUser`, `OneMessageRemembered`, `SharedDynamic` and `TimeoutChange`. "Today" and "as written", in this folder,
+mean that commit.
 
 ## What is modeled
 
@@ -242,9 +242,9 @@ From the repository root:
 python -m pytest tests/test_view_store.py tests/test_view_callbacks.py
 ```
 
-- `tests/test_view_store.py` has a section for each bug that is fixed here, for a mistake that a fix could make, and for
-  the known limits. The network and the clock are fake (`tests/fake_views.py`), so a test decides in which order things
-  happen.
+- `tests/test_view_store.py` has a section for each bug that is fixed here, for two mistakes that a fix could make, and
+  for the known limits. The network and the clock are fake (`tests/fake_views.py`), so a test decides in which order
+  things happen.
 - `tests/test_view_callbacks.py` runs user code at awkward moments: `stop`, `edit`, `send`, `add_item`, `remove_item`,
   `clear_items` and a new `timeout`, each from the callback, `interaction_check`, `on_error` and `on_timeout`. It also
   checks that ended views and modals can be garbage collected.
