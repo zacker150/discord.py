@@ -41,8 +41,26 @@ MUTATIONS = [  # name, file, code, replacement
     (
         'setter_makes_no_encoder',
         C,
-        '        if not value.is_opus() and self.encoder is MISSING:\n            self.encoder = opus.Encoder()\n',
+        '            if not is_opus and self.encoder is MISSING:\n                self.encoder = opus.Encoder()\n',
         '',
+    ),
+    (
+        'setter_without_lock',
+        C,
+        '        with self._player_lock:\n            player = self._player\n            if player is None or',
+        '        if True:\n            player = self._player\n            if player is None or',
+    ),
+    (
+        'setter_makes_encoder_after_end',
+        C,
+        'if player is None or player._end.is_set():',
+        'if player is None:',
+    ),
+    (
+        'setter_drops_source_under_lock',
+        C,
+        '            _old = player.source\n            player.set_source(value)',
+        '            player.set_source(value)',
     ),
     (
         'stop_clears_without_lock',
@@ -138,8 +156,8 @@ MUTATIONS = [  # name, file, code, replacement
     (
         'resume_without_lock',
         P,
-        '        with self._lock:\n            if self._end.is_set():\n                return\n            self._resumed.set()',
-        '        if True:\n            if self._end.is_set():\n                return\n            self._resumed.set()',
+        '        with self._lock:\n            if self._end.is_set():\n                return\n            self._pace_from',
+        '        if True:\n            if self._end.is_set():\n                return\n            self._pace_from',
     ),
     (
         'pause_after_end',
@@ -150,19 +168,25 @@ MUTATIONS = [  # name, file, code, replacement
     (
         'resume_after_end',
         P,
-        '            if self._end.is_set():\n                return\n            self._resumed.set()',
-        '            self._resumed.set()',
+        '            if self._end.is_set():\n                return\n            self._pace_from',
+        '            self._pace_from',
     ),
     (
         'pace_kept_after_pause',
         P,
-        '                self._resumed.wait()\n                self._reset_pace()\n',
-        '                self._resumed.wait()\n',
+        '            self._pace_from = time.perf_counter()\n            self._resumed.set()\n',
+        '            self._resumed.set()\n',
+    ),
+    (
+        'pace_kept_after_new_source',
+        P,
+        '            self._pace_from = time.perf_counter()\n\n    def _speak',
+        '\n    def _speak',
     ),
     (
         'pace_kept_after_reconnect',
         P,
-        "                _log.debug('Reconnected, resuming playback')\n                self._reset_pace()\n",
+        "                _log.debug('Reconnected, resuming playback')\n                self._reset_pace(time.perf_counter())\n",
         "                _log.debug('Reconnected, resuming playback')\n",
     ),
     ('poll_instead_of_wait', P, 'ret = self._process.wait()', 'ret = self._process.poll() or 0'),
@@ -180,6 +204,7 @@ MUTATIONS = [  # name, file, code, replacement
     ),
     ('transformer_does_not_interrupt', P, '        self.original._interrupt()', '        pass'),
     ('stream_error_not_kept', P, '                        audio._current_error = exc', '                        pass'),
+    ('stream_error_keeps_source', P, '                    del audio\n', ''),
     ('writer_leaves_stdin_open', P, '                stdin.close()', '                pass'),
     (
         'writer_holds_source',
