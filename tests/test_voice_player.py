@@ -2,11 +2,15 @@
 
 import contextlib
 import gc
+import random
 import threading
+import time
+import types
 
 import pytest
 
 import discord
+from discord import player as player_module
 from discord.player import AudioPlayer
 from discord.voice_client import VoiceClient
 from discord.voice_state import ConnectionFlowState
@@ -798,3 +802,138 @@ def test_a_player_paused_or_stopped_during_its_first_read_does_not_announce_spea
     source.let_go()
     given(until(lambda: rig.ended if call == 'stop' else player._resumed._cond._waiters))
     assert rig.speaking == 'none', f'nothing plays after {call}(), but the bot shows as speaking'
+
+
+# PaceRace: the pace of the player after a pause or an outage.
+
+
+class Clock:
+    """Stands in for the time module in discord/player.py. sleep() moves it on, and notes for how long."""
+
+    def __init__(self):
+        self.now = 0.0
+        self.sleeps = []
+
+    def perf_counter(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.now += seconds
+        time.sleep(0.0005)
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    clock = Clock()
+    monkeypatch.setattr(player_module, 'time', types.SimpleNamespace(perf_counter=clock.perf_counter, sleep=clock.sleep))
+    return clock
+
+
+def test_resuming_does_not_freeze_playback(rig, clock):
+    """The switch is forced between the bytecodes of `self.loops += 1`, as Python 3.8, 3.9 and free-threaded builds allow.
+
+    Python 3.10 and later with the GIL don't switch threads there.
+    """
+    at_store, go = threading.Event(), threading.Event()
+
+    # The attribute write is the store half of `+=`: hold it, then let it finish with its stale value.
+    class Player(AudioPlayer):
+        def __setattr__(self, name, value):
+            if name == 'loops' and value > 500 and not at_store.is_set():
+                at_store.set()
+                go.wait(PATIENCE)
+            super().__setattr__(name, value)
+
+    player = Player(Source(), rig.vc, after=lambda error: rig.ended.append(error))
+    rig.vc._player = player
+    player.start()
+    given(at_store.wait(PATIENCE))
+    rig.vc.pause()
+    rig.vc.resume()
+    mark = len(clock.sleeps)
+    go.set()
+    given(until(lambda: len(clock.sleeps) >= mark + 5))
+    longest = max(clock.sleeps[mark:])
+    assert longest < 1, f'the player sleeps for {longest:.0f} s, as long as it had already played'
+
+
+@pytest.mark.parametrize('what', ['pause', 'outage'])
+def test_lost_time_is_not_caught_up_by_a_burst(rig, clock, what):
+    rig.play(Source())
+    given(until(lambda: len(clock.sleeps) > 10))
+    if what == 'pause':
+        rig.pause()
+    else:
+        rig.lose_connection()
+        given(until(rig.waits_for_connection))
+    clock.now += 60
+    mark = len(clock.sleeps)
+    rig.vc.resume() if what == 'pause' else rig.connect()
+    given(until(lambda: len(clock.sleeps) >= mark + 40))
+    burst = sum(seconds == 0 for seconds in clock.sleeps[mark : mark + 40])
+    assert not burst, f'{burst} of 40 packets were sent without a gap after the {what}'
+
+
+# All of it together.
+
+
+def test_random_calls_from_three_threads_during_outages(rig):
+    everything, failures = [], []
+    deadline = time.monotonic() + 3
+    allowed = (discord.ClientException, ValueError)  # already playing, not connected, not playing anything
+
+    def make():
+        return Source(frames=random.choice([0, 1, 3, 10, 1000]), opus=random.random() < 0.5)
+
+    def play(depth=0):
+        source, afters = make(), []
+
+        def after(error):
+            afters.append(error)
+            if error is not None:
+                failures.append(error)
+            if depth < 3 and random.random() < 0.5:
+                attempt(lambda: play(depth + 1))
+
+        rig.vc.play(source, after=after)
+        everything.append(afters)
+
+    def swap():
+        rig.vc.source = make()
+
+    def attempt(call):
+        try:
+            call()
+        except allowed:
+            pass
+        except Exception as exc:
+            failures.append(exc)
+
+    def user():
+        while time.monotonic() < deadline:
+            attempt(random.choice([play, play, swap, rig.vc.stop, rig.vc.pause, rig.vc.resume]))
+            time.sleep(random.random() / 100)
+
+    threads = [threading.Thread(target=user) for _ in range(3)]
+    for thread in threads:
+        thread.start()
+    while time.monotonic() < deadline:
+        rig.lose_connection()
+        time.sleep(random.random() / 20)
+        rig.connect()
+        time.sleep(random.random() / 5)
+    for thread in threads:
+        thread.join()
+
+    def players():
+        rig.vc.stop()  # Again and again, because `after` may have played one more source. It must reach them all.
+        return [t for t in threading.enumerate() if isinstance(t, AudioPlayer)]
+
+    assert until(lambda: not players(), HANG), f'{len(players())} players are left behind'
+    assert not failures, failures[:3]
+    assert everything and all(len(afters) == 1 for afters in everything)
+    nonces = [bytes(packet[-4:]) for _, packet in rig.sent]
+    assert len(set(nonces)) == len(nonces)
+    rig.connect()
+    assert rig.speaking == 'none'
