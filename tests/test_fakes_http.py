@@ -854,8 +854,18 @@ def test_ownership():
         edited = call(rest, '/webhooks/1', 'PATCH', update)[2]
         assert {key: edited[key] for key in update} == update
         rest.expect(400)
-        assert call(rest, HOOK, 'POST', {'content': 'x'}, query={'with_components': 'TRUE'})[2]['code'] == 50035
-        msg = call(rest, HOOK, 'POST', {'content': 'hello'}, query={'wait': '1'})[2]
+        status, _, error = call(rest, HOOK, 'POST', {'content': 'x'}, query={'with_components': 'TRUE'})
+        assert status == 400 and error['code'] == 50035
+        fields = dict(
+            content='hello',
+            tts=True,
+            flags=4096,
+            components=[
+                {'type': 1, 'id': 7, 'components': [{'type': 2, 'id': 8, 'style': 1, 'label': 'ok', 'custom_id': 'one'}]}
+            ],
+        )
+        msg = call(rest, HOOK, 'POST', fields, query={'wait': '1'})[2]
+        assert {key: msg[key] for key in fields} == fields
         assert msg['author'] == payloads.user('1', username='renamed', avatar='face', bot=True)
         assert (msg['webhook_id'], msg['application_id'], msg['channel_id']) == ('1', '7', '2')
         target = '/messages/' + msg['id']
@@ -874,6 +884,7 @@ def test_mount_snapshot():
         def handle(self, method, path, query, body, now, files=None):
             query['key'].clear()
             body['nested'].clear()
+            assert files is not None
             files.clear()
             return 204, {}, None
 

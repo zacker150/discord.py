@@ -145,7 +145,7 @@ def sent(at) -> dict:
     )
 
 
-def hook_step(rest, at, target, expected, op, output):
+def hook_step(rest, at, target, expected, op, output, live):
     method = {10: 'GET', 11: 'PATCH', 12: 'DELETE', 13: 'GET', 14: 'DELETE'}.get(op, 'POST')
     path = '/webhooks/1/' + ('bad' if op == 13 else 'hook')
     if op in (10, 11, 12):
@@ -154,7 +154,7 @@ def hook_step(rest, at, target, expected, op, output):
         rest.plans.append(Fault(502, after=op == 17))
     status, value = output
     before = deepcopy(rest.messages)
-    if op in (8, 9, 17) and '1' in rest.hooks:
+    if op in (8, 9, 17) and live:
         expected = sent(at)
         target = expected['id']
         before[target] = expected
@@ -215,10 +215,116 @@ def replay(graph, history):
             if rest.mounts:
                 after = quota_step(clone, at, op, output, successor)
             else:
-                after = hook_step(clone, at, target, message, op, output)
+                after = hook_step(clone, at, target, message, op, output, state[0])
             assert snapshot(*after) == successor, (state, op, graph[index][:3])
             if index not in reached:
                 reached[index] = after
                 queue.append(index)
     assert len(reached) == len(graph)
     assert actions == set(range(1, 18))
+
+
+def quota_history(operations):
+    """Reference log of admitted traffic. A tick expires old entries."""
+    rest, at, _, _ = initial(True, 0)
+    spent = 0
+    errors = []
+    channels = {1: [], 2: []}
+    for op in operations:
+        if op == 1:
+            spent = 0
+            errors = [t for t in errors if t == at]
+            for uses in channels.values():
+                if uses and uses[0] < at:
+                    uses.clear()
+            output = []
+        elif len(errors) == 2:
+            output = [429, 4, -1, 0, 0]
+        elif op == 5:
+            output = [200, 0, -1, 0, 0]
+        elif spent == 3:
+            errors.append(at)
+            output = [429, 3, -1, 0, 1]
+        else:
+            spent += 1
+            if op in (6, 7):
+                errors.append(at)
+                output = [401 if op == 6 else 403, 0, -1, 0, 0]
+            else:
+                uses = channels[2 if op == 4 else 1]
+                if len(uses) == 2:
+                    scope = 1
+                    errors.append(at)
+                else:
+                    scope = 2 if op == 4 and uses else 0
+                    uses.append(at)
+                remaining = uses[0] + 2 - at
+                output = [429 if scope else 200, scope, 2 - len(uses), remaining, remaining if scope else 0]
+        now = at + (op == 1)
+        state = [spent]
+        for uses in channels.values():
+            state.extend((len(uses), uses[0] + 2 - now if uses else 0))
+        state.extend((errors.count(now), errors.count(now - 1)))
+        if output and output[0] in (401, 403):
+            rest.expect(output[0])
+        after = quota_step(rest, at, op, output, state)
+        assert snapshot(*after) == state
+        at = now
+    rest.assert_clean()
+
+
+def webhook_history(operations):
+    """Keep all issued IDs, including deleted messages and unconfirmed writes."""
+    rest, at, _, _ = initial(False, 0)
+    issued = []
+    messages = {}
+    live = True
+    for op, index in operations:
+        target = issued[index % len(issued)] if issued else '0'
+        old = messages.get(target)
+        if op in (16, 17):
+            output = (502, 0)
+            if op == 17 and not live:
+                rest.expect(404)
+        elif not live:
+            output = (404, 10015)
+        elif op in (10, 11, 12) and old is None:
+            output = (404, 10008)
+        elif op == 10:
+            assert old is not None
+            output = (200, 1 if old['content'] == 'sent' else 2)
+        else:
+            output = {
+                8: (200, 1),
+                9: (204, 0),
+                11: (200, 2),
+                12: (204, 0),
+                13: (401, 50027),
+                14: (204, 0),
+                15: (400, 50006),
+            }[op]
+        if 400 <= output[0] < 500:
+            rest.expect(output[0])
+        hook_step(rest, at, target, old, op, output, live)
+        if live and op in (8, 9, 17):
+            msg = sent(at)
+            issued.append(msg['id'])
+            messages[msg['id']] = msg
+        elif output == (200, 2) and op == 11:
+            assert old is not None
+            messages[target] = dict(old, content='edited', edited_timestamp=timestamp(at))
+        elif op == 12 and output[0] == 204:
+            del messages[target]
+        elif op == 14:
+            live = False
+        assert rest.messages == messages
+        assert set(rest.hooks) == ({'1'} if live else set())
+        at += 1
+    rest.assert_clean()
+
+
+def test_request_histories():
+    quota_history([2, 3, 7, 4])
+    quota_history([5, 5, 5, 2, 3, 2, 1, 4, 4, 4, 1, 6, 1, 1])
+    webhook_history([(17, 0), (8, 0), (10, 1), (11, 1), (11, 1), (10, 1), (10, 0), (12, 1), (10, 1), (10, 0)])
+    webhook_history([(16, 0), (9, 0), (13, 0), (15, 0), (14, 0), (17, 0), (8, 0)])

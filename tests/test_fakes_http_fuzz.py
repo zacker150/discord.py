@@ -19,6 +19,7 @@ from hypothesis import given, settings, strategies as st
 from fakes import clock, payloads
 from fakes.http import JSON, Bucket, FakeSession, FakeSyncSession, Fault, Limits, Rest, server
 from test_fakes_http import AUTH, CHANNEL, HOOK, NOW, UA, Echo, call, client, form
+from test_fakes_http_graph import quota_history, webhook_history
 
 profile = settings(max_examples=200 if os.getenv('FAKES_HTTP_LONG') else 12, deadline=None, derandomize=True, database=None)
 content = st.text(min_size=1)
@@ -298,3 +299,28 @@ def test_real_clock(run_async, micros, delay):
                     await asyncio.sleep(delay / 1e6)
 
     run_async(run())
+
+
+@profile
+@given(st.lists(st.integers(1, 7), min_size=1))
+def test_quota_history(operations):
+    quota_history(operations)
+
+
+@st.composite
+def webhook_traces(draw):
+    # Also sample retries with a live hook, so an early deletion cannot
+    # turn every remaining step into an unknown-webhook response.
+    action = st.tuples(st.integers(8, 17), st.integers())
+    if draw(st.booleans()):
+        return draw(st.lists(action, min_size=1))
+    prefix = draw(st.lists(st.tuples(st.integers(8, 13), st.integers())))
+    retry = [(17, 0), (8, 0), (10, -1)]
+    edits = draw(st.lists(st.tuples(st.just(11), st.sampled_from([-1, -2])), min_size=2))
+    return prefix + retry + edits + [(10, -1), (10, -2)] + draw(st.lists(action))
+
+
+@profile
+@given(webhook_traces())
+def test_webhook_history(operations):
+    webhook_history(operations)

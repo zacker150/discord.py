@@ -10,7 +10,7 @@ from types import ModuleType
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'tests'), str(ROOT)]
-SOURCES = {name: (ROOT / f'tests/fakes/{name}.py').read_text() for name in ('messages', 'http')}
+SOURCES = {name: (ROOT / f'tests/fakes/{name}.py').read_text() for name in ('forms', 'messages', 'http')}
 
 # Rule, test, old text, replacement. Each edit must identify exactly one site.
 CASES = [
@@ -19,7 +19,7 @@ CASES = [
     ('W2', 'policies', 'not quiet or self.save_quiet', 'True'),
     ('W3', 'policies', 'and not self.require_thread', 'and False'),
     ('M6', 'policies', "if msg['flags'] & 4:", 'if False:'),
-    ('M6', 'policies', '520003', '520004'),
+    ('M6', 'policies', "'Cannot edit a poll', 520003", "'Cannot edit a poll', 520004"),
     ('R1', 'webhook_major', 'and with_token:', 'and False:'),
     ('R1', 'shared', "('channels', 'guilds', 'webhooks')", "('channels', 'webhooks')"),
     ('R1', 'concurrent_sessions', 'identity, _major(req.path, self.with_token)', 'identity, req.path'),
@@ -58,7 +58,7 @@ CASES = [
     ),
     ('L1', 'login', 'payloads.user(bot, bot=True)\n            if path', 'payloads.user(1, bot=True)\n            if path'),
     ('L2', 'login', 'payloads.application(bot)', 'payloads.application(1)'),
-    ('L3', 'login', 'return 200, {}, dict(url=self.gateway)', 'return 200, {}, dict(url="")'),
+    ('L3', 'login', 'return 200, {}, dict(url=GATEWAY)', 'return 200, {}, dict(url="")'),
     ('L4', 'login', 'reset_after=86400000', 'reset_after=86400'),
     ('W1', 'webhook_thread', "result.pop('user', None)", 'pass'),
     ('W1', 'webhook_thread', "if token or not _id(body['channel_id']):", 'if False:'),
@@ -74,10 +74,10 @@ CASES = [
     ('W5', 'webhook_thread', "old['channel_id'] != channel", 'False'),
     ('M1', 'every_rest_transition', '50006', '50007'),
     ('M1', 'validation', "string(msg['content'], 2000)", "string(msg['content'], 2001)"),
-    ('M1', 'validation', '> 25 * MIB', '> 26 * MIB'),
+    ('M1', 'validation', '> (25 << 20)', '> (26 << 20)'),
     ('M2', 'channel_lifecycle', "old['author']['id'] != bot", 'False'),
     ('M2', 'channel_lifecycle', "msg['edited_timestamp'] =", "msg['other'] ="),
-    ('M3', 'channel_lifecycle', 'req.at - at < self.nonce_seconds', 'False'),
+    ('M3', 'channel_lifecycle', 'req.at - at < NONCE_SECONDS', 'False'),
     ('M3', 'validation', "len(str(data['nonce'])) <= 25", "len(str(data['nonce'])) <= 26"),
     ('M4', 'channel_lifecycle', "'everyone' in parse", 'False'),
     ('M4', 'validation', 'array(allowed.get(key, []), 100)', 'array(allowed.get(key, []), 101)'),
@@ -101,7 +101,7 @@ CASES = [
         "attachment['description'] = string(item['description'], 1024)",
         "attachment['description'] = 'wrong'",
     ),
-    ('F3', 'attachments', "check('attachments' in data, 'List retained and new attachments on edit')", 'pass'),
+    ('F3', 'attachments', 'if append else []', 'if False else []'),
     ('F3', 'attachments', "8 if item['is_spoiler']", "4 if item['is_spoiler']"),
     ('D1', 'faults', 'or plan.after:', 'or False:'),
     ('D2', 'delays_and_retry', 'asyncio.sleep(self.body_delay)', 'asyncio.sleep(0)'),
@@ -141,7 +141,12 @@ CASES = [
     ('R1', 'rebind', 'tuple(parts[1:4])', 'tuple(parts[2:4])'),
     ('W1', 'webhook_constraints', "if 'channel_id' in body:", "if 'channel_id' in body and token:"),
     ('W1', 'webhook_constraints', "for field in ('channel_id', 'name', 'avatar'):", "for field in ('name', 'avatar'):"),
-    ('D2', 'session_contract', 'if self.closed:', 'if False:'),
+    (
+        'D2',
+        'session_contract',
+        'if self.closed:\n            raise RuntimeError',
+        'if False:\n            raise RuntimeError',
+    ),
     ('D2', 'sync_waits', 'self.delay(plan.delay, timeout)', 'pass'),
     ('D4', 'session_contract', 'deepcopy(query),', 'dict(query),'),
     (
@@ -170,6 +175,76 @@ CASES = [
     ('R2', 'rebind', 'max(0, bucket.limit - used)', 'bucket.limit - used'),
     ('R1', 'rebind', 'bucket.name if bucket.identity is None else bucket.identity', 'bucket.name'),
     ('D3', 'mutable_inputs', 'deepcopy(body),\n                CIMultiDict', 'body,\n                CIMultiDict'),
+    # Boundary, identity, mount and shutdown checks.
+    ('M1', 'limit_pairs', 'size > (25 << 20)', 'size >= (25 << 20)'),
+    ('F2', 'limit_pairs', 'len(content) <= limit', 'len(content) < limit'),
+    ('W1', 'ownership', "('channel_id', 'name', 'avatar')", "('channel_id', 'name')"),
+    ('M1', 'ownership', "avatar=hook['avatar']", 'avatar=None'),
+    ('M1', 'ownership', "fields['application_id'] = hook['application_id']", 'pass'),
+    ('M3', 'bot_identity', "key = bot, str(body['nonce'])", "key = '1', str(body['nonce'])"),
+    ('M2', 'ownership', "or 'webhook_id' in old", ''),
+    ('A1', 'login', "'6', '7', '8', '9', '10'", "'8', '9', '10'"),
+    (
+        'L4',
+        'login',
+        'session_start_limit=self.session_start',
+        'session_start_limit=dict(self.session_start, max_concurrency=1)',
+    ),
+    ('D4', 'mount_snapshot', 'next((r for r in self.mounts', 'next((r for r in reversed(self.mounts)'),
+    ('D4', 'mount_snapshot', 'deepcopy(req.query)', 'req.query'),
+    ('D4', 'mount_snapshot', 'deepcopy(req.body)', 'req.body'),
+    ('D4', 'mount_snapshot', 'files=deepcopy(req.files)', 'files=req.files'),
+    ('W5', 'ownership', "hook and old.get('webhook_id') != hook['id']", "hook and not old.get('webhook_id')"),
+    ('D2', 'async_timeouts', '_remaining(self.deadline, self.read_timeout)', '_remaining(self.deadline, None)'),
+    ('D2', 'sync_waits', 'timeout -= time.monotonic() - start', 'pass'),
+    (
+        'A5',
+        'ownership',
+        'if field in req.query and req.query[field] not in BOOLEAN',
+        "if field=='wait' and field in req.query and req.query[field] not in BOOLEAN",
+    ),
+    ('R4', 'bot_identity', "('bot', str(bot))", "('bot', req.headers['Authorization'])"),
+    ('R4', 'boundaries', 'Decimal(str(self.global_until)) - self.grace:', 'Decimal(str(self.global_until)):'),
+    ('D4', 'mount_snapshot', 'not mount and oversized', 'oversized'),
+    (
+        'D4',
+        'mount_files',
+        'if mount:\n            return mount[2]',
+        "if mount:\n            if any(len(data)>self.file_size for _,data in req.files.values()): return _error(400,50045,'File too large')\n            return mount[2]",
+    ),
+    ('D2', 'close_pending', 'pending = self._pending.copy()', 'pending = set()'),
+    ('D2', 'peer_timeout', 'if request.transport is not None and not request.transport.is_closing():', 'if True:'),
+    ('D3', 'peer_timeout', "rules.violations.append(f'Server error {exc!r}')", 'pass'),
+    ('M4', 'field_limits', 'incoming=bool(hook),', "incoming=bool(hook), defaults=('users',),"),
+    # Replaying just one path per node can miss errors in concrete histories.
+    (
+        'R4',
+        'request_histories',
+        'status, extra, data = result',
+        """status, extra, data = result
+        if status == 403 and not interaction:
+            key = ('global', ('ip', req.ip))
+            used, end = self.limits.windows[key]
+            self.limits.windows[key] = used - 1, end""",
+    ),
+    (
+        'W5',
+        'request_histories',
+        "if m == 'GET':\n                return 200, {}, old",
+        """if m == 'GET':
+                if hook and len(self.requests)>=3 and self.requests[-3].fault.after and self.requests[-2].method=='POST':
+                    return 200, {}, next(iter(self.messages.values()))
+                return 200, {}, old""",
+    ),
+    (
+        'W5',
+        'request_histories',
+        "if m == 'GET':\n                return 200, {}, old",
+        """if m == 'GET':
+                if sum(event=='MESSAGE_UPDATE' and msg['id']==message_id for event,msg in self.store.events)>1:
+                    return _error(404,10008,'Unknown Message')
+                return 200, {}, old""",
+    ),
 ]
 
 
