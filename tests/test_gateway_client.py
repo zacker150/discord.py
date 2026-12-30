@@ -192,13 +192,10 @@ async def test_attempt_is_closed_if_its_hook_closes_the_client(gateway):
     await until(lambda: not gateway.threads, 'the heartbeat thread to end')
 
 
-@pytest.mark.parametrize('errno', [32, 10054])
-@pytest.mark.asyncio
-async def test_connection_is_closed_if_a_reply_fails(gateway, monkeypatch, errno):
-    client = gateway.client()
-    task, first = await gateway.connected(client)
+def fail_next_send(monkeypatch, error):
+    """Raise this error when a client sends its next message."""
     send = aiohttp.ClientWebSocketResponse.send_str
-    failures = [ConnectionResetError(errno, 'the network is gone')]
+    failures = [error]
 
     async def fail_once(self, *args, **kwargs):
         if failures:
@@ -206,6 +203,38 @@ async def test_connection_is_closed_if_a_reply_fails(gateway, monkeypatch, errno
         return await send(self, *args, **kwargs)
 
     monkeypatch.setattr(aiohttp.ClientWebSocketResponse, 'send_str', fail_once)
+
+
+@pytest.mark.asyncio
+async def test_disconnect_event_does_not_wait_for_discord(gateway, monkeypatch):
+    class Listening(Client):
+        disconnects = 0
+
+        async def on_disconnect(self):
+            self.disconnects += 1
+
+    client = gateway.client(Listening)
+    task, connection = await gateway.connected(client)
+    connection.stop_reading()
+    fail_next_send(monkeypatch, ConnectionResetError('the network is gone'))
+    await connection.send(HEARTBEAT)
+
+    await until(lambda: client.disconnects == 1, 'on_disconnect')
+    # The client waits for the answer to its close frame now, and can be cancelled there
+    assert not task.done()
+    task.cancel()
+    await until(task.done, 'start() to end')
+    await settle()
+    assert client.disconnects == 1
+    connection.abort()
+
+
+@pytest.mark.parametrize('errno', [32, 10054])
+@pytest.mark.asyncio
+async def test_connection_is_closed_if_a_reply_fails(gateway, monkeypatch, errno):
+    client = gateway.client()
+    task, first = await gateway.connected(client)
+    fail_next_send(monkeypatch, ConnectionResetError(errno, 'the network is gone'))
     await first.send(HEARTBEAT)
 
     second = await gateway.connection(2, login=True)
