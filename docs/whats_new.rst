@@ -33,12 +33,6 @@ validated for DAVE and emits a warning at import.
   DAVE is negotiated but not ready, counting them in ``_dave_frames_dropped``
   and logging once per readiness gap. Frames are not buffered; consumers should
   wait for readiness before starting playback. Version 0 retains plaintext audio.
-- Keep reconnecting to voice until it works or someone else disconnects the
-  client, instead of giving up on the first error that isn't a timeout. A voice
-  server crash (4015) reconnects from scratch, because the resume never finished.
-- Fail a join at once when the client is kicked meanwhile, or after the voice
-  server rejects it five times. Survive being moved in the middle of one.
-- Retry the first gateway connection if it fails.
 - Connect to voice on Linux and macOS when the process has more than a thousand
   open files and connections. The thread that reads voice packets could not watch
   such a socket, and kept a CPU core busy.
@@ -53,6 +47,12 @@ validated for DAVE and emits a warning at import.
   started, and don't miss a socket that is opened before that.
 - End the thread that reads voice packets when a socket listener is removed right
   after a disconnect.
+- Keep reconnecting to voice until it works or someone else disconnects the
+  client, instead of giving up on the first error that isn't a timeout. A voice
+  server crash (4015) reconnects from scratch, because the resume never finished.
+- Fail a join at once when the client is kicked meanwhile, or after the voice
+  server rejects it five times. Survive being moved in the middle of one.
+- Retry the first gateway connection if it fails.
 
 Subclass :class:`VoiceClient` to override ``on_dave_transition_prepared``,
 ``on_dave_transition_executed`` and ``on_dave_epoch_prepared``. The
