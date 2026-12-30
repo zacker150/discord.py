@@ -18,6 +18,7 @@ from yarl import URL
 import discord
 from discord import app_commands
 from discord.backoff import ExponentialBackoff
+from discord.shard import EventItem, EventType
 
 from fakes import clock, http
 from fakes.clock import settle
@@ -389,6 +390,18 @@ class Cleanup(app_commands.Translator):
 async def clean_up_with(client, run):
     """Await run() while the client closes, before its shards are closed."""
     await app_commands.CommandTree(client).set_translator(Cleanup(run))
+
+
+class SlowConnector(aiohttp.TCPConnector):
+    """Stays at a gate while the HTTP session closes. The shards are closed by then, and the session can't be used."""
+
+    def __init__(self, gate):
+        super().__init__(limit=0)
+        self.gate = gate
+
+    async def close(self, **options):
+        await super().close(**options)
+        await self.gate.wait()
 
 
 def fail_sends_of(monkeypatch, client, shard, error):
@@ -1264,6 +1277,69 @@ async def test_start_returns_if_discord_closes_normally_without_reconnect(world)
     await close_with(world.connections[0], 1000)
     await ended(task, 'start() to return')
     assert client.is_closed()
+
+
+# ErrorAfterClose: start() raises an error, or calls close() again, though the client is already being closed
+
+
+@pytest.mark.asyncio
+async def test_call_for_a_shard_while_closing_does_not_make_start_raise(world):
+    gate = world.gate()
+    client, task = await started(world, connector=SlowConnector(gate))
+    closing = asyncio.create_task(client.close())
+    await gate.reached()
+
+    await client.get_shard(1).connect()
+    await settle()
+    gate.set()
+    await ended(closing, 'close()')
+    await ended(task, 'start() to return')
+    assert client.closes == 1
+
+
+@pytest.mark.asyncio
+async def test_call_for_a_shard_while_closing_opens_no_connection(world):
+    client, task = await started(world)
+    shard, gate = client.get_shard(1), world.gate()
+    await shard.disconnect()
+    await clean_up_with(client, gate.wait)
+    closing = asyncio.create_task(client.close())
+    await gate.reached()
+
+    await shard.connect()
+    assert len(world.connections) == 2
+    gate.set()
+    await ended(closing, 'close()')
+    await ended(task, 'start() to return')
+
+
+@pytest.mark.asyncio
+async def test_fatal_code_while_closing_does_not_close_again(world):
+    client, task = await started(world, reconnect=False)
+    gate = world.gate()
+    await clean_up_with(client, gate.wait)
+    closing = asyncio.create_task(client.close())
+    await gate.reached()
+
+    await close_with(world.connections[0], 4014)
+    await until(client.get_shard(0).is_closed, 'the shard to be lost')
+    await settle()
+    gate.set()
+    await ended(closing, 'close()')
+    await ended(task, 'start() to return')
+    assert client.closes == 1
+
+
+@pytest.mark.asyncio
+async def test_error_from_just_before_close_does_not_make_start_raise(world):
+    client, task = await started(world)
+    shard = client.get_shard(0)._parent
+    closing = asyncio.create_task(client.close())
+    # This wakes start(), but close() has its turn first
+    shard._queue_put(EventItem(EventType.terminate, shard, RuntimeError('an error of the shard')))
+    await ended(closing, 'close()')
+    await ended(task, 'start() to return')
+    assert client.closes == 1
 
 
 # ClearDuringClose: the closing goes on in a client that was cleared meanwhile. The gateway client's fixes cover it
