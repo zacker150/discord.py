@@ -94,8 +94,7 @@ async def one(loop, kind, hook, late, first, second, delay):
     if hook == 'after':
         await steps(3)
         job.stop()
-    if kind == 'explicit':
-        await asyncio.wait_for(reached.wait(), 25 * HOUR)
+    await asyncio.wait_for(reached.wait(), 25 * HOUR)
     await steps(delay)
     if second:
         used = True  # the second call is the newest request
