@@ -477,6 +477,11 @@ class MessageStore:
             check(type(data.get('enforce_nonce', False)) is bool, 'Invalid enforce_nonce')
             check(type(data.get('tts', False)) is bool, 'Invalid tts')
             msg['tts'] = data.get('tts', False)
+        if not previous and flags & V2:
+            # Channel creation treats null legacy lists as empty, just like null content.
+            for key in ('embeds', 'sticker_ids'):
+                if key in data and data[key] is None:
+                    data[key] = []
         if 'sticker_ids' in data:
             ids = array(data['sticker_ids'], 3)
             check(allow_stickers and all(map(snowflake, ids)) and (not previous or not ids), 'Invalid stickers')
@@ -505,9 +510,9 @@ class MessageStore:
             check(not any(msg.get(k) for k in (*other, 'components')), 'Extra voice content', 50159)
         v2 = bool(msg['flags'] & V2)
         if v2:
-            if incoming:
+            if incoming and previous:
                 for key in ('content', 'embeds', 'poll'):
-                    check(key not in data or previous and data[key] is None, 'Unexpected V2 field')
+                    check(data.get(key) is None, 'Unexpected V2 field')
             check(
                 not any(msg.get(k) for k in other)
                 and 'shared_client_theme' not in data

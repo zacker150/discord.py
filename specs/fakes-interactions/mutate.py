@@ -82,7 +82,8 @@ C9|data.get('file_types', []), 10|data.get('file_types', []), 11
 M1|string(msg['content'], 2000)|string(msg['content'], 2001)
 M1|loading or any(msg.get(k)|True or any(msg.get(k)
 M2|check(not flags & ~mask|check(True
-M2|if v2:\n            if incoming:|if False:\n            if incoming:
+M2|if v2:\n            if incoming and previous:|if False:\n            if incoming and previous:
+M2|not any(msg.get(k) for k in other)|not any(k in data for k in other)
 M2|msg['flags'] & ~4|msg['flags'] & ~(4 + V2)
 M2|msg['flags'] & 4:|False:
 M3|array(items, 10)|array(items, 11)

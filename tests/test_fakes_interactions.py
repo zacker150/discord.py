@@ -568,6 +568,45 @@ def test_component_limits():
         send(api, 'GET', route, None, 404, 10008)
 
 
+def test_v2_legacy_fields_on_create():
+    base = dict(flags=32768, components=[dict(type=10, content='display')])
+    empty = [
+        dict(content=''),
+        dict(content=None),
+        dict(embeds=[]),
+        dict(embeds=None),
+        dict(poll=None),
+        dict(sticker_ids=[]),
+        dict(sticker_ids=None),
+        dict(content='', embeds=[], sticker_ids=[]),
+    ]
+    nonempty = [dict(content='x'), dict(embeds=[dict(title='x')]), dict(sticker_ids=['1']), dict(poll=poll_data())]
+    with Interactions() as api:
+        callback, hook, _ = paths(api.deliver(lambda: 0, guild_id='2'))
+        send(api, 'POST', callback, dict(type=4, data=dict(content='initial')), 204)
+
+        def incoming(body):
+            return api.store.write(body, 0, '1', api._id, author=api.user, incoming=True, allow_stickers=False)
+
+        for legacy in empty + nonempty:
+            data = dict(base, **legacy)
+            if legacy in nonempty:
+                send(api, 'POST', CHANNEL, data, 400, 50035)
+            else:
+                created = send(api, 'POST', CHANNEL, data)
+                assert created['flags'] == 32768 and created['components'][0]['content'] == 'display'
+                assert not any(created.get(k) for k in ('content', 'embeds', 'poll', 'sticker_items'))
+            if legacy in nonempty or 'sticker_ids' in legacy:
+                send(api, 'POST', hook, data, 400, 50035)
+                with pytest.raises(Invalid) as exc:
+                    incoming(data)
+                assert (exc.value.status, exc.value.code) == (400, 50035)
+            else:
+                for msg in (send(api, 'POST', hook, data), incoming(data)):
+                    assert msg['flags'] == 32768 and msg['components'][0]['content'] == 'display'
+                    assert msg['content'] == '' and msg['embeds'] == [] and 'poll' not in msg
+
+
 def test_message_rules():
     with Interactions() as api:
         send(api, 'POST', CHANNEL, {}, 400, 50006)
