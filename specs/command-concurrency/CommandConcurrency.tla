@@ -29,13 +29,13 @@ CONSTANTS
     Routes,      \* "text" = Command.invoke, "slash" = HybridAppCommand
     KeyChanges,  \* TRUE: the key may be different (or raise) at release
     Fixed,
-    Wrong        \* mistakes that a fix can make; {} except in two configs
+    Wrong        \* mistakes that a fix can make; {} except in three configs
 
 BugNames == {"DeletedWhileWoken", "WaiterStarves", "CancelledWaiterLeaks",
              "KeyRecomputed", "ExtraRelease", "SharedLimiter",
              "OverrideLeaks", "UpdateDropsLimiter"}
 ASSUME Fixed \subseteq BugNames
-ASSUME Wrong \subseteq {"PendingCancelReleases", "SharedRecord"}
+ASSUME Wrong \subseteq {"PendingCancelReleases", "SharedRecord", "ClaimAfterChecks"}
 ASSUME Limits \subseteq (Nat \ {0})
 
 VARIABLES
@@ -49,7 +49,8 @@ VARIABLES
     waiters,     \* _Semaphore._waiters: task = the future it waits for, 0 =
                  \* one or more futures of waiters that are gone
     dropped,     \* instances whose command lost its limiter
-    lost         \* tasks whose record of the slot they hold was taken away
+    lost         \* tasks whose record was taken away: at the end of the
+                 \* invocation nobody knows which slot it holds
 
 vars == <<limit, wait, pc, key, sem, mapping, value, waiters, dropped, lost>>
 
@@ -156,14 +157,18 @@ Unused(M, s) ==
             THEN ~ \E t \in Tasks : M.sem[t] = s /\ M.pc[t] \in {"waiting", "woken", "cancelled"}
             ELSE M.wtr[s] = <<>>
 
-(* The invocation of t releases, and the key is k.  Without a limiter or   *)
-(* without its record it does nothing.                                     *)
+(* The invocation of t releases, and the key is k.  Without a limiter it   *)
+(* does nothing.                                                           *)
 McRelease(M, t, k) ==
-    IF key[t][1] \in dropped \/ t \in lost THEN M
+    IF key[t][1] \in dropped THEN M
     ELSE IF k = Gone \/ (k # Gone /\ M.map[Slot(k)] = 0) THEN M    \* raises, or "...? peculiar"
     ELSE LET s == M.map[Slot(k)]
              R == SemRelease(M, s)
          IN  IF Unused(R, s) THEN [R EXCEPT !.map[Slot(k)] = 0] ELSE R
+
+(* The same after prepare.  Then it needs the record.  A prepare that       *)
+(* fails knows itself what it acquired.                                    *)
+RecordRelease(M, t, k) == IF t \in lost THEN M ELSE McRelease(M, t, k)
 
 (* The keys a release may compute.  Fixed: acquire remembers the key in    *)
 (* the context, and release uses it.                                       *)
@@ -275,15 +280,19 @@ PrepDone(t) ==
 OverrideFails(t) ==
     /\ pc[t] = "body" /\ "text" \in Routes
     /\ IF "OverrideLeaks" \in Fixed
-       THEN \E k \in ReleaseKeys(t) : Commit(McRelease(Leave(Now, t, "idle"), t, k))
+       THEN \E k \in ReleaseKeys(t) : Commit(RecordRelease(Leave(Now, t, "idle"), t, k))
        ELSE Commit(Leave(Now, t, "idle"))
 
-(* An override of prepare, a hook or the callback invokes another command  *)
-(* with the same context.  That changes nothing here: each invocation has  *)
-(* its own record of what it holds.  Wrong (SharedRecord): the record is   *)
-(* in the context, and the other invocation takes it.                      *)
+(* User code inside of an invocation invokes or prepares a command.  That  *)
+(* changes nothing here: each invocation has its own record of what it     *)
+(* holds.  Wrong (SharedRecord): the record is in the context, and an      *)
+(* invocation with the same context takes it, from an override of prepare, *)
+(* a hook or the callback.  Wrong (ClaimAfterChecks): Command.prepare      *)
+(* claims the record after the checks, so a check, or a task that it       *)
+(* started, can call prepare and claim it first.                           *)
 NestedInvoke(t) ==
-    /\ pc[t] = "body" /\ "SharedRecord" \in Wrong
+    /\ \/ pc[t] = "body" /\ "SharedRecord" \in Wrong
+       \/ pc[t] = "checks" /\ "ClaimAfterChecks" \in Wrong
     /\ lost' = lost \cup {t}
     /\ UNCHANGED <<limit, wait, pc, key, sem, mapping, value, waiters, dropped>>
 
@@ -300,7 +309,7 @@ Update(i) ==
 (* and calls the after hooks.                                              *)
 BodyEnds(t) ==
     /\ pc[t] = "body"
-    /\ \E k \in ReleaseKeys(t) : Commit(McRelease(Leave(Now, t, "after"), t, k))
+    /\ \E k \in ReleaseKeys(t) : Commit(RecordRelease(Leave(Now, t, "after"), t, k))
 
 (* Slash only: the callback raises, or an override of prepare after        *)
 (* super().prepare.  dispatch_error is awaited before the `finally` block  *)
@@ -318,7 +327,7 @@ ErrorHandled(t) ==
     /\ pc[t] \in {"errHold", "errFree"}
     /\ IF pc[t] = "errFree" /\ "ExtraRelease" \in Fixed
        THEN Commit(Leave(Now, t, "idle"))
-       ELSE \E k \in ReleaseKeys(t) : Commit(McRelease(Leave(Now, t, "idle"), t, k))
+       ELSE \E k \in ReleaseKeys(t) : Commit(RecordRelease(Leave(Now, t, "idle"), t, k))
 
 (* after_invoke hooks return, raise or are cancelled. *)
 AfterDone(t) ==
