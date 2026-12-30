@@ -33,7 +33,7 @@ import datetime
 
 from . import utils
 from .enums import try_enum, Locale, InteractionType, InteractionResponseType
-from .errors import InteractionResponded, HTTPException, ClientException, DiscordException
+from .errors import InteractionResponded, ClientException, DiscordException
 from .flags import MessageFlags
 from .channel import ChannelType
 from ._types import ClientT
@@ -1110,7 +1110,7 @@ class InteractionResponse(Generic[ClientT]):
                 await asyncio.sleep(delay)
                 try:
                     await self._parent.delete_original_response()
-                except HTTPException:
+                except Exception:
                     pass
 
             asyncio.create_task(inner_call())
@@ -1256,7 +1256,7 @@ class InteractionResponse(Generic[ClientT]):
                 await asyncio.sleep(delay)
                 try:
                     await self._parent.delete_original_response()
-                except HTTPException:
+                except Exception:
                     pass
 
             asyncio.create_task(inner_call())
@@ -1646,7 +1646,7 @@ class InteractionMessage(Message):
                 await asyncio.sleep(delay)
                 try:
                     await self._state._interaction.delete_original_response()
-                except HTTPException:
+                except Exception:
                     pass
 
             asyncio.create_task(inner_call())

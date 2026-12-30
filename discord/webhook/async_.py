@@ -984,7 +984,7 @@ class WebhookMessage(Message):
                 await asyncio.sleep(delay)
                 try:
                     await self._state._webhook.delete_message(self.id, thread=self._state._thread)
-                except HTTPException:
+                except Exception:
                     pass
 
             asyncio.create_task(inner_call())

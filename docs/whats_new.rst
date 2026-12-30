@@ -18,6 +18,11 @@ A webhook call returns as soon as it has its result. If no requests are left, th
 next call to that :class:`Webhook` or :class:`SyncWebhook` waits until the rate
 limit resets, not the call that used the last one.
 
+Answering interactions:
+
+- Ignore every error of a deletion with ``delete_after`` or ``delay``, as documented,
+  not only an :exc:`HTTPException`. A lost connection left an error in the log.
+
 The fork requires Python 3.10 or newer and validates CI on Python 3.14.
 Install the ``voice`` extra for DAVE support. Free-threaded Python is not yet
 validated for DAVE and emits a warning at import.
