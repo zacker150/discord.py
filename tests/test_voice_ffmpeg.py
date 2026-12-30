@@ -135,6 +135,27 @@ def test_a_failure_is_reported_even_if_the_child_exits_after_its_output_ends(rig
     assert isinstance(error, discord.FFmpegProcessError), f'the child failed, but after got {error!r}'
 
 
+def test_stop_ends_the_wait_for_a_child_that_outlives_its_output(rig):
+    source = child('os.close(1);time.sleep(60)', 'audio.mp3')
+    process, waiting = source._process, threading.Event()
+    wait = process.wait
+
+    def wait_for_exit(timeout=None):
+        waiting.set()
+        return wait(timeout)
+
+    process.wait = wait_for_exit
+    rig.play(source)
+    given(waiting.wait(PATIENCE))
+    assert not rig.ended
+    rig.vc.stop()
+    ended = until(lambda: rig.ended, HANG)
+    alive = process.poll() is None
+    process.kill()
+    assert ended and not alive, 'the player waits for a child that nobody ends'
+    assert rig.ended == [('audio', None)]
+
+
 def test_a_failure_is_reported_if_the_child_is_already_gone(rig):
     source = child('os._exit(1)', 'audio.mp3')
     source._process.wait()
@@ -259,6 +280,22 @@ def test_an_input_stream_error_ends_the_audio_and_reaches_after(rig, crashes):
     assert ended, 'the input stream failed, and playback waits forever for a child that waits forever for input'
     assert rig.senders().count(player) >= 3
     assert isinstance(rig.ended[0][1], ConnectionResetError), f'after got {rig.ended[0][1]!r}'
+    assert not crashes
+
+
+def test_a_stream_that_keeps_its_error_does_not_keep_the_source(crashes):
+    """The traceback of the error leads to the frame of the writer thread."""
+    stream = Stream(error=ConnectionResetError('stream lost'))
+    # The child writes more than the pipe holds, so it can't end by itself.
+    source = child('sys.stdin.buffer.read();sys.stdout.buffer.write(bytes(10_000_000))', stream, pipe=True)
+    process, writer = source._process, source._pipe_writer_thread
+    writer.join(PATIENCE)
+    given(stream.error.__traceback__ is not None and source._current_error is stream.error)
+    del source
+    gc.collect()
+    gone = until(lambda: process.poll() is not None, HANG)
+    process.kill()
+    assert gone, 'nobody can reach the source any more, but its child process goes on'
     assert not crashes
 
 
