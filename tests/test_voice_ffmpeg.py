@@ -100,3 +100,40 @@ def test_a_refused_source_is_collected_quietly(monkeypatch):
         discord.FFmpegPCMAudio('audio.mp3', pipe=True)
     gc.collect()
     assert not unraisable, unraisable
+
+
+# ExitRace: the output of ffmpeg ends a moment before the process does.
+
+
+def after_playing(rig, source):
+    """The error that the after callback gets."""
+    rig.play(source)
+    given(until(lambda: rig.ended))
+    return rig.ended[0][1]
+
+
+def test_a_failure_is_reported_even_if_the_child_exits_after_its_output_ends(rig, tmp_path):
+    gate = tmp_path / 'gate'
+    code = f'os.close(1)\nwhile not os.path.exists({str(gate)!r}): time.sleep(0.01)\nos._exit(1)'
+    source = child(code, 'audio.mp3')
+    process = source._process
+    poll, wait = process.poll, process.wait
+
+    def look():  # The child exits right after the library has looked.
+        result = poll()
+        gate.touch()
+        return result
+
+    def wait_for_exit(timeout=None):
+        gate.touch()
+        return wait(timeout)
+
+    process.poll, process.wait = look, wait_for_exit
+    error = after_playing(rig, source)
+    assert isinstance(error, discord.FFmpegProcessError), f'the child failed, but after got {error!r}'
+
+
+def test_a_failure_is_reported_if_the_child_is_already_gone(rig):
+    source = child('os._exit(1)', 'audio.mp3')
+    source._process.wait()
+    assert isinstance(after_playing(rig, source), discord.FFmpegProcessError)
