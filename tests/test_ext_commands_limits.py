@@ -12,6 +12,7 @@ from typing import List
 from types import SimpleNamespace
 
 import discord
+from discord import app_commands
 from discord.ext import commands
 from discord.ext.commands.core import hooked_wrapped_callback
 import pytest
@@ -2777,6 +2778,105 @@ async def test_limiter_subclass_can_override_acquire_and_release():
         await invoke(bot, 'text', 'work', user)
     assert calls == ['acquire', 'body', 'release', 'acquire']
     assert slots(work) == {}
+
+
+# Command.update
+
+
+@pytest.mark.parametrize('above', [False, True])
+@pytest.mark.asyncio
+async def test_update_keeps_the_limits(above):
+    bot = await FakeBot.create()
+
+    async def callback(ctx):
+        await bot.body(ctx)
+
+    def limit(x):
+        return commands.cooldown(1, 60, BucketType.user)(commands.max_concurrency(1, wait=True)(x))
+
+    work = limit(bot.command(name='work')(callback)) if above else bot.command(name='work')(limit(callback))
+    for user in (1, 2):
+        await invoke(bot, 'text', 'work', user)
+    work.update(help='new')
+    assert work.help == 'new'
+    await invoke(bot, 'text', 'work', 3)
+    assert bot.running == {1}
+    for user in (1, 2, 3):
+        await end(bot, user)
+    assert bot.order == [1, 2, 3]
+    assert slots(work) == {}
+    await invoke(bot, 'text', 'work', 1)
+    assert bot.error_types == [commands.CommandOnCooldown]
+
+
+@pytest.mark.parametrize('place', ['above', 'below', 'add_check'])
+@pytest.mark.asyncio
+async def test_update_keeps_the_cooldown_of_the_app_command(place):
+    bot = await FakeBot.create()
+    cooldown = app_commands.checks.cooldown(1, 60)
+
+    async def work(ctx):
+        bot.order.append(ctx.author.id)
+
+    if place == 'below':
+        cooldown(work)
+    command = bot.hybrid_command()(work)
+    if place == 'above':
+        cooldown(command)
+    elif place == 'add_check':
+        command.app_command.add_check(lambda interaction: bot.order != [1])
+    await invoke(bot, 'slash', 'work', 1)
+    command.update(help='new')
+    await invoke(bot, 'slash', 'work', 1)
+    assert bot.order == [1]
+    assert len(bot.errors) == 1
+
+
+@pytest.mark.asyncio
+async def test_update_keeps_the_checks_of_the_fallback_of_a_group():
+    bot = await FakeBot.create()
+
+    @bot.hybrid_group(fallback='run')
+    async def work(ctx):
+        bot.order.append(ctx.author.id)
+
+    work.app_command.get_command('run').add_check(lambda interaction: bot.order != [1])
+    await invoke(bot, 'slash', 'work run', 1)
+    work.update(help='new')
+    bot.remove_command('work')
+    bot.add_command(work)
+    await invoke(bot, 'slash', 'work run', 1)
+    assert bot.order == [1]
+    assert len(bot.errors) == 1
+
+
+@pytest.mark.parametrize('cls', [commands.Command, WrittenOut])
+@pytest.mark.asyncio
+async def test_update_can_replace_the_limits(cls):
+    bot = await FakeBot.create()
+
+    @commands.max_concurrency(1, wait=True)
+    @commands.cooldown(1, 60, BucketType.user)
+    @bot.command(cls=cls)
+    async def work(ctx):
+        await bot.body(ctx)
+
+    old = work._max_concurrency
+    for user in (1, 2):
+        await invoke(bot, 'text', 'work', user)
+    work.update(max_concurrency=commands.MaxConcurrency(1, per=BucketType.default, wait=False), cooldown=None)
+    await invoke(bot, 'text', 'work', 3)
+    # 1 has the old slot, and 2 gets it
+    assert bot.running == {1, 3}
+    await end(bot, 1)
+    assert bot.running == {2, 3}
+    await invoke(bot, 'text', 'work', 4)
+    assert bot.error_types == [commands.MaxConcurrencyReached]
+    for user in (2, 3):
+        await end(bot, user)
+    assert old._mapping == slots(work) == {}
+    await invoke(bot, 'text', 'work', 1)
+    assert bot.running == {1}
 
 
 @pytest.mark.asyncio

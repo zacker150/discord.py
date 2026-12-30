@@ -699,7 +699,13 @@ class Command(_BaseCommand, Generic[CogT, P, T]):
         # Decorators above the command, add_check and remove_check can have changed these, which __init__ knows nothing about
         checks = self.checks.copy()
         cog = self.cog
+        buckets, max_concurrency = self._buckets, self._max_concurrency
         self.__init__(self.callback, **dict(self.__original_kwargs__, **kwargs))
+        # Keep the state of the limiters. A decorator below the command takes precedence over kwargs.
+        if 'cooldown' not in kwargs or hasattr(self.callback, '__commands_cooldown__'):
+            self._buckets = buckets
+        if 'max_concurrency' not in kwargs or hasattr(self.callback, '__commands_max_concurrency__'):
+            self._max_concurrency = max_concurrency
         self.cog = cog
         # Checks of decorators below the command take precedence over kwargs
         if 'checks' not in kwargs or hasattr(self.callback, '__commands_checks__'):
