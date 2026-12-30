@@ -15,7 +15,7 @@ import weakref
 import discord
 import pytest
 
-from fake_views import Clicks, Counter, FakeDiscord, Form, copy, in_a_thread, on_fake_clock, settle
+from fake_views import Clicks, Counter, FakeDiscord, Form, copy, in_a_thread, on_fake_clock, settle, user
 
 
 # CancelledWait
@@ -729,6 +729,18 @@ async def test_overlapping_edits_update_of_the_first_edit_during_the_second(d):
     await second
     d.disable(message.id)
     assert view.buttons['ok'].disabled  # it follows its message again
+
+
+# CommandReplyUntracked
+
+
+@on_fake_clock
+async def test_command_reply_untracked_a_view_in_a_reply_follows_its_message(d):
+    """Discord's updates of a reply to a command have a field `interaction`."""
+    view = Clicks('ok')
+    reply = await d.command().response.send_message(view=view)
+    d.disable(reply.message_id, interaction={'id': '5', 'type': 2, 'name': 'x', 'user': user(1)})
+    assert view.buttons['ok'].disabled
 
 
 # Known limits, and behavior that looks like a bug

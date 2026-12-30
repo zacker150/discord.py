@@ -67,6 +67,7 @@ Views and modals:
   :meth:`Interaction.edit_original_response` or :meth:`WebhookMessage.edit` is under way.
 - Don't undo changes of a view with an older update of its message while several edits of
   the message are under way.
+- Update the view in a reply to an interaction when its message changes, as before 2.7.1.
 
 The fork requires Python 3.10 or newer and validates CI on Python 3.14.
 Install the ``voice`` extra for DAVE support. Free-threaded Python is not yet
