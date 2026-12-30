@@ -258,7 +258,7 @@ def test_cancel_works_after_after_loop_raised_during_a_cancel():
         await settle()
         assert not job.is_running() and not flag_when_idle, 'cancel() is ignored for ever'
 
-    run(scenario)
+    run(scenario, expected='cleanup failed')
 
 
 def test_count_is_exact_after_after_loop_raised():
@@ -285,7 +285,7 @@ def test_count_is_exact_after_after_loop_raised():
         await asyncio.sleep(1000)
         assert len(ran) == 2, f'count=2, but the second run did {len(ran)} iterations and is_running={job.is_running()}'
 
-    run(scenario)
+    run(scenario, expected='cleanup failed')
 
 
 def test_stop_does_not_leak_when_after_loop_raises():
@@ -310,7 +310,7 @@ def test_stop_does_not_leak_when_after_loop_raises():
         await settle()
         assert len(ran) == 2, 'the second run ended without running the body'
 
-    run(scenario)
+    run(scenario, expected='cleanup failed')
 
 
 # RetryWaits
