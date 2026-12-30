@@ -8,6 +8,9 @@ import sys
 import time
 import warnings
 
+# The slowest case takes about 15 s. One that a bug keeps from ending is reported instead of waited for.
+TIME_LIMIT = 90
+
 if __name__ == '__main__':
     warnings.simplefilter('ignore')
     if sys.argv[1:2] == ['--one']:
@@ -25,7 +28,11 @@ if __name__ == '__main__':
         return result, time.perf_counter() - start
 
     def attempt(name):
-        return subprocess.run([sys.executable, '-W', 'ignore', __file__, '--one', name], capture_output=True, text=True)
+        command = [sys.executable, '-W', 'ignore', __file__, '--one', name]
+        try:
+            return subprocess.run(command, capture_output=True, text=True, timeout=TIME_LIMIT)
+        except subprocess.TimeoutExpired:
+            return subprocess.CompletedProcess(command, None, '', f'still running after {TIME_LIMIT} s')
 
     # The slowest case first, so that it doesn't run alone at the end
     names = sys.argv[1:] or sorted(CASES, key=lambda name: name != 'heartbeat_thread_outlives_loop')

@@ -98,7 +98,7 @@ Fault == faults > 0 /\ faults' = faults - 1
 
 (* Client.is_closed(), as loop l sees it. As written, clear() resets it    *)
 (* for a loop of the opening before, too. The fix is a token per opening   *)
-(* that start() takes before it logs in.                                   *)
+(* that login() and connect() compare with the client's current one.       *)
 IsClosed(l) == IF Fix("OldLoopSurvivesClear") THEN closing[l] ELSE closing[opening]
 
 (* What a loop's reader is suspended in: aiohttp's receive().              *)
@@ -239,10 +239,11 @@ Login(l) ==
     /\ UNCHANGED <<ws, cws, cur, par, exc, failed, bad, closing, closer, opening, ready, loopAlive,
                    host, badSeq, sessLive, faults>>
 
-(* The user's setup_hook returns, and start() goes on to connect().        *)
+(* The user's setup_hook returns, and start() goes on to connect(). With   *)
+(* the fix, login() raises instead if clear() has reopened the client.     *)
 SetupEnds(l) ==
     /\ pc[l] = "setup"
-    /\ pc' = [pc EXCEPT ![l] = "top"]
+    /\ pc' = [pc EXCEPT ![l] = IF Fix("OldLoopSurvivesClear") /\ opening # l THEN "done" ELSE "top"]
     /\ UNCHANGED <<ws, cws, cur, par, failed, bad, faults>> /\ UNCHANGED Others
 
 (* `while not self.is_closed()`, then from_client up to ws_connect.        *)
@@ -613,12 +614,18 @@ ConnectCancelled(l) ==
               ELSE ws, [cur EXCEPT ![l] = 0], cws)
     /\ UNCHANGED <<par, failed, bad>> /\ UNCHANGED Others
 
-(* Client.clear(), once close() has returned.                              *)
+(* Client.clear(), at any moment after close() was called: its caller may  *)
+(* have been cancelled (CloseCallerCancelled), or be another task. As      *)
+(* written the closing then goes on in the reopened client. With the fix   *)
+(* clear() raises while the closing runs, and changes nothing.             *)
+Closed(o) == closer[o] \in {"done", "failed", "cancelled"}
+
 Clear ==
-    /\ Reopen /\ loopAlive /\ opening = 1 /\ closer[1] = "done"
+    /\ Reopen /\ loopAlive /\ opening = 1 /\ closing[1]
+    /\ Fix("ClearDuringClose") => Closed(1)
     /\ opening' = 2
     /\ ready' = FALSE
-    /\ http' = "none"
+    /\ http' = IF http = "closed" THEN "none" ELSE http  \* HTTPClient.clear only forgets a closed session
     /\ loopAttr' = IF Fix("ReopenWithoutLoop") THEN "unset" ELSE loopAttr
     /\ Update(ws, cur, IF Fix("ReopenResumesOldSession") THEN 0 ELSE cws)
     /\ UNCHANGED <<pc, par, exc, failed, bad, closing, closer, loopAlive, host, badSeq, sessLive, faults>>
@@ -628,7 +635,7 @@ Finished(l) == pc[l] \in {"done", "crashed", "loginFailed"}
 
 LoopEnds ==
     /\ loopAlive /\ Finished(opening) /\ (opening = 2 => Finished(1))
-    /\ closer[opening] \in {"done", "failed", "cancelled"}
+    /\ Closed(opening) /\ (opening = 2 => Closed(1))
     /\ loopAlive' = FALSE
     /\ UNCHANGED <<ws, cws, pc, cur, par, exc, failed, bad, closing, closer, opening, ready, loopAttr, http, host, badSeq, sessLive, faults>>
 
@@ -794,6 +801,11 @@ OldLoopStops == \A w \in Sockets : ws[w].owner # 0 => ws[w].born = ws[w].owner
 
 (* Nor does it dispatch events or call close() there.                      *)
 OldLoopIsQuiet == "late" \notin bad
+
+(* A client that nobody closed keeps its HTTP session and event loop: the  *)
+(* closing of the opening before doesn't reach it.                         *)
+OpenClientWorks ==
+    (~closing[opening] /\ pc[opening] \notin {"idle", "loginFailed"}) => (http = "open" /\ loopAttr = "ok")
 
 (* With reconnect=False, a lost connection isn't dialled again.            *)
 ReconnectFalseHolds == "redial" \notin bad

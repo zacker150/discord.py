@@ -546,8 +546,10 @@ class Client:
         **kwargs: Any,
     ) -> asyncio.Task:
         wrapped = self._run_event(coro, event_name, *args, **kwargs)
+        # close() takes our loop away, and the connection that it ends still dispatches its disconnect
+        loop = self._connection.loop if self.loop is MISSING else self.loop
         # Schedules the task
-        return asyncio.create_task(wrapped, name=f'discord.py: {event_name}')
+        return loop.create_task(wrapped, name=f'discord.py: {event_name}')
 
     def dispatch(self, event: str, /, *args: Any, **kwargs: Any) -> None:
         _log.debug('Dispatching event %s', event)
@@ -689,9 +691,12 @@ class Client:
             An unknown HTTP related error occurred,
             usually when it isn't 200 or the known incorrect credentials
             passing status code.
+        ClientException
+            The client was closed and cleared before this finished.
         """
 
         _log.info('logging in using static token')
+        closing = self._closing
 
         if self.loop is _loop:
             await self._async_setup_hook()
@@ -715,6 +720,10 @@ class Client:
             self._connection.application_flags = self._application.flags
 
         await self.setup_hook()
+
+        if closing is not self._closing:
+            # connect() would open a second connection for the reopened client
+            raise ClientException('The client was closed and cleared before it finished logging in')
 
     async def connect(self, *, reconnect: bool = True) -> None:
         """|coro|
@@ -871,11 +880,20 @@ class Client:
         After this, the bot can be considered "re-opened", i.e. :meth:`is_closed`
         and :meth:`is_ready` both return ``False`` along with the bot's internal
         cache cleared.
+
+        Raises
+        -------
+        ClientException
+            The client is still closing. Wait for :meth:`close` first.
         """
-        self._closing_task = None
-        self._closing = _Closing()
-        self.loop = _loop
-        self.ws = None  # type: ignore
+        if self._closing_task is not None:
+            if not self._closing_task.done():
+                raise ClientException('Cannot clear the client while it is closing, wait for close() to finish first')
+            # Only a closed client gets a new opening. One that is connected goes on with an empty cache.
+            self._closing_task = None
+            self._closing = _Closing()
+            self.loop = _loop
+            self.ws = None  # type: ignore
         self._ready.clear()
         self._connection.clear()
         self.http.clear()
@@ -903,10 +921,8 @@ class Client:
         TypeError
             An unexpected keyword argument was received.
         """
-        closing = self._closing
         await self.login(token)
-        if not closing.started:
-            await self.connect(reconnect=reconnect)
+        await self.connect(reconnect=reconnect)
 
     def run(
         self,

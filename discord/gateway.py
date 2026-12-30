@@ -169,7 +169,7 @@ class KeepAliveHandler(threading.Thread):
                             f.result(10)
                             break
                         except concurrent.futures.TimeoutError:
-                            if self.ws.loop.is_closed():
+                            if f.done() or self.ws.loop.is_closed():
                                 break
                 except Exception:
                     _log.exception('An error occurred while stopping the gateway. Ignoring.')
