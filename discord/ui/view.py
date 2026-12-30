@@ -235,8 +235,10 @@ class BaseView:
         self.__timeout = timeout
         self._children: List[Item[Self]] = self._init_children()
         self.id: str = os.urandom(16).hex()
-        # What the view store holds for this view, by message ID
-        self._snapshots: Dict[Optional[int], _ViewCacheSnapshot] = {}
+        # What each view store holds for this view, by message ID. Client.clear makes a new store,
+        # and the view may be used again after it.
+        self._snapshots: weakref.WeakKeyDictionary[ViewStore, Dict[Optional[int], _ViewCacheSnapshot]]
+        self._snapshots = weakref.WeakKeyDictionary()
         self.__cancel_callback: Optional[Callable[[BaseView], None]] = None
         self.__timeout_expiry: Optional[float] = None
         self.__timeout_task: Optional[asyncio.Task[None]] = None
@@ -966,8 +968,9 @@ class ViewStore:
         view._start_listening_from_store(self)
         dispatch_info = self._views.get(message_id, {})
         is_fully_dynamic = True
-        older = view._snapshots.get(message_id, _ViewCacheSnapshot())
-        newer = view._snapshots[message_id] = view._get_snapshot()
+        snapshots = view._snapshots.setdefault(self, {})
+        older = snapshots.get(message_id, _ViewCacheSnapshot())
+        newer = snapshots[message_id] = view._get_snapshot()
         for item in view.walk_children():
             if isinstance(item, DynamicItem):
                 pattern = item.__discord_ui_compiled_template__
@@ -992,7 +995,7 @@ class ViewStore:
             self._modals.pop(id(view), None)
             return
 
-        for message_id, snapshot in view._snapshots.items():
+        for message_id, snapshot in view._snapshots.pop(self, {}).items():
             # Dynamic items on a message with no other items keep working after the view has finished
             if message_id in self._views:
                 for pattern in snapshot.dynamic_items:
