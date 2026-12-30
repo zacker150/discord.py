@@ -804,3 +804,18 @@ def test_an_opus_source_can_be_replaced_by_pcm(rig):
     given(until(lambda: rig.ended or second.reads > 1))
     assert not rig.ended, f'playback died: {rig.ended[0][1]!r}'
     assert rig.is_sending(player)
+
+
+# SwapUnpauses: the source is replaced during a pause.
+
+
+def test_changing_the_source_keeps_the_player_paused(rig):
+    rig.play(Source())
+    given(until(lambda: rig.sent))
+    rig.pause()
+    second = Source()
+    rig.vc.source = second
+    assert rig.vc.is_paused(), 'changing the source resumed a paused player'
+    assert not second.reads
+    rig.vc.resume()
+    assert until(lambda: second.reads)
