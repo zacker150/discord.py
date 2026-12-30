@@ -405,6 +405,44 @@ async def test_user_call_that_is_dropped_before_hello_is_repeated(world, call):
     await closed(client, task)
 
 
+# ConcurrentConnects: a shard gets two connections
+
+
+@pytest.mark.asyncio
+async def test_two_calls_open_one_connection(world):
+    client, task = await started(world)
+    shard, gate = client.get_shard(0), world.gate()
+    await shard.disconnect()
+    world.server.hosts[DEFAULT] = Plan(hello_gate=gate)
+
+    calls = [asyncio.create_task(shard.connect()) for _ in range(2)]
+    await gate.reached()
+    await settle()
+    gate.set()
+    for call in calls:
+        await ended(call, 'connect()')
+    await up(world, client, 0, 1, task=task)
+    assert len(world.connections) == 3
+    await closed(client, task)
+
+
+@pytest.mark.asyncio
+async def test_call_during_an_automatic_reconnect_opens_no_connection(world):
+    client, task = await started(world)
+    gate = world.gate()
+    world.server.hosts[RESUME_URL] = Plan(hello_gate=gate)
+    await world.connections[0].abort()
+    await gate.reached()
+
+    call = asyncio.create_task(client.get_shard(0).connect())
+    await settle()
+    gate.set()
+    await ended(call, 'connect()')
+    await up(world, client, 0, 1, task=task)
+    assert len(world.connections) == 3
+    await closed(client, task)
+
+
 # BackoffInSupervisor: the pause of one shard holds up all others, and the end of start()
 
 
