@@ -78,6 +78,40 @@ including failure paths. These callbacks run synchronously on the event loop.
 Extensions accessing a native session from another thread must use the shared
 lock and release it before awaiting or invoking application callbacks.
 
+Starting up and loading members:
+
+- Keep starting the other shards when one of them gets a new session before
+  :func:`on_ready`.
+- Dispatch the event of a guild that arrives while the members of others load, and
+  load its members. The guild was ignored.
+- End :meth:`Guild.chunk` when a shard gets a new session after :func:`on_ready`,
+  and request the members in the new session.
+- Return from :meth:`Guild.chunk` and :meth:`Guild.query_members` if the request
+  ends before its send returns.
+- Send the request of :meth:`Guild.chunk` even if the first of several callers is
+  cancelled. If the send fails, all of them get the error.
+- Request the members of a guild again if Discord refused the request because of its
+  rate limit, or if it may be lost because the session was resumed or the guild
+  was unavailable.
+- Become ready if the connection is lost while the members of a guild are requested,
+  and request them again after the session is resumed.
+- Dispatch the event of a guild that arrives after :func:`on_ready` if its members
+  can't be requested, and request them again after the session is resumed.
+- Call :func:`on_guild_join` for guilds that the client joins before :func:`on_ready`.
+  Don't call it or :func:`on_guild_available` for a guild that became unavailable or
+  was left while its members loaded.
+- Forget guilds that aren't part of a shard's new session. They stayed in
+  :attr:`AutoShardedClient.guilds`.
+- End :meth:`Guild.chunk` when the client is removed from the guild.
+- Don't become ready or announce guilds once :meth:`Client.close` was called, and end
+  :meth:`Guild.chunk`. :meth:`AutoShardedClient.is_ready` is ``False`` after it.
+- Don't call :func:`on_ready` early if the client gets three sessions in a row.
+- Don't call :func:`on_ready` early and twice on Python 3.11 and older if the client
+  gets a new session while guilds or members arrive.
+- Free the memory of :meth:`Guild.query_members` calls that failed.
+- Cache the members if ``Guild.chunk(cache=True)`` is called while a call without
+  ``cache`` runs.
+
 .. _vp2p7p1:
 
 v2.7.1
