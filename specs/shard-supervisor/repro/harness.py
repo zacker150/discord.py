@@ -85,6 +85,9 @@ class Connection:
             elif data['op'] == 2:
                 self.shard = data['d']['shard'][0]
                 self.server.identifies.append(self.shard)
+                if self.server.refuse_identifies:
+                    await self.send(9, False)
+                    continue
                 await self.send(
                     0,
                     {
@@ -136,6 +139,7 @@ class Discord:
         self.resumes = []  # The session ID of every RESUME.
         self.identifies = []  # The shard of every IDENTIFY.
         self.forget_sessions = False  # Answer every RESUME with INVALID_SESSION.
+        self.refuse_identifies = False  # Answer every IDENTIFY with INVALID_SESSION.
         self.drop_before_hello = 0  # How many of the next sockets to close before HELLO.
         self.drop_code = 4000  # The close code for that.
         self.greeting = asyncio.Event()  # HELLO is only sent while this is set.
@@ -215,7 +219,7 @@ class SetupError(Exception):
 async def reopen(bot):
     """close() is done. Starts the client again, as clear() is documented to allow."""
     bot.clear()
-    # clear() forgets the closed connector only with the gateway patch, see ReopenClosedConnector there.
+    # clear() forgets the closed connector only with the gateway fixes, see ReopenClosedConnector there.
     bot.http.connector = discord.utils.MISSING
     await bot._async_setup_hook()  # What `async with bot` does.
     return asyncio.create_task(bot.start('token'))
@@ -271,6 +275,11 @@ async def running(monkeypatch, shards=2, wait=True, reconnect=True, connector=No
     finally:
         clock.frozen = False
         server.greeting.set()
+
+        async def cancelled(*_, **__):
+            raise asyncio.CancelledError
+
+        bot.http.ws_connect = cancelled  # Else a launch that is retried forever can outlive the test.
         for _ in range(20):  # A cancellation can be swallowed.
             if task.done():
                 break
