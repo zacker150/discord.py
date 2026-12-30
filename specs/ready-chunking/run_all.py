@@ -15,6 +15,7 @@ EXPECT = {
     'ReadyChunking': None,
     'Faults': None,
     'Queries': None,
+    'Caching': None,
     'Restarts': None,
     'Reopened': None,
     'OldPython': None,
