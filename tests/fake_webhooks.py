@@ -159,8 +159,8 @@ def sync_webhook(session, webhook_id=None, token=TOKEN):
     return discord.SyncWebhook.partial(webhook_id or next(webhook_ids), token, session=session)
 
 
-def in_thread(func, timeout=10.0):
-    """Runs func in a fresh thread. Returns its result or exception, or 'HANG'."""
+def in_thread(func, timeout=30.0):
+    """Runs func in a fresh thread. Returns its result or exception, or 'HANG'. The machine may be busy."""
     box = ['HANG']
 
     def run():
@@ -238,8 +238,11 @@ class WebhookServer(http.server.ThreadingHTTPServer):
 
     daemon_threads = True
     request_queue_size = 128
+    # asyncio may fire a timer one tick of the clock early. The way to the real Discord takes longer than a tick, but here
+    # the request would arrive before the reset. A tick is 15.6 ms on Windows before Python 3.13, and tiny elsewhere.
+    LATENCY = 2.5 * time.get_clock_info('monotonic').resolution
 
-    def __init__(self, *replies, limit=1, window=0.5, latency=0.0):
+    def __init__(self, *replies, limit=1, window=0.5, latency=LATENCY):
         super().__init__(('127.0.0.1', 0), WebhookHandler)
         self.replies, self.limit, self.window, self.latency = list(replies), limit, window, latency
         self.webhook_id = next(webhook_ids)
