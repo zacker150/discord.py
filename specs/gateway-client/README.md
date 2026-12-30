@@ -3,8 +3,8 @@
 A TLA+ model of how one `discord.Client` without sharding keeps its connection to Discord. TLC, the TLA+ model
 checker, tries every order in which the tasks, the heartbeat thread, Discord and the network can act.
 
-The code has 26 bugs that the model finds and that also happen in the real library. With all of them fixed, TLC finds no
-error within the limits listed under [Results](#results).
+The model finds 26 bugs in the library at commit `6a4a72e4`. Each was reproduced with the real library. With the fixes
+described [below](#fixes), which the library has, TLC finds no error within the limits listed under [Results](#results).
 
 ## How it works
 
@@ -28,8 +28,8 @@ error within the limits listed under [Results](#results).
 | `HeartbeatRequested`, `LimiterOpens`, `ReplyFails` | the reply to a heartbeat request, through `GatewayRatelimiter` |
 
 An action runs from one `await` that really suspends to the next. The heartbeat thread's steps can fall between any two
-of them. The constant `Fixed` names the bugs that are treated as fixed, so the same model describes the current code
-(`{}`) and the proposed one (all of them). The constant `Reconnect` is the argument `reconnect` of `start()`.
+of them. The constant `Fixed` names the bugs that are treated as fixed: `{}` is the library at commit `6a4a72e4`, and all of
+them is the library with the fixes. The constant `Reconnect` is the argument `reconnect` of `start()`.
 
 ## Properties
 
@@ -67,8 +67,9 @@ Discord answers. It assumes nothing about when faults, `close()` or `clear()` ha
 
 ## Bugs
 
-"Severity" is about a bot in production. Every bug has a config with its own name, which fixes all the others and fails with
-the property given here. `repro` names the case in `repro/cases.py`.
+This is the library at commit `6a4a72e4`, and the line numbers are the ones there. "Severity" is about a bot in production.
+Every bug has a config with its own name, which fixes all the others and fails with the property given here. `repro` names
+the case in `repro/cases.py`. The tests of a bug are under its name in `tests/test_gateway_client.py`.
 
 | Bug | What happens | Where | Trigger | Property | Severity | repro |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -99,14 +100,14 @@ the property given here. `repro` names the case in `repro/cases.py`.
 | `CloseCalledTwice` | `connect()` calls the bot's own `close()` again after the bot closed itself. | `client.py:748` | `reconnect=False` and an overridden `close()`. | `CloseCalledOnce` | low | `close_called_twice` |
 | `PrivilegedLeavesOpen` | `PrivilegedIntentsRequired` is raised with the client and its HTTP session still open. Other fatal codes close both. | `client.py:775` | Close code 4014, and `start()` without `async with`. | `FatalClosesClient` | low | `privileged_intents_leave_client_open` |
 
-`CloseWaitsForItself` isn't in this table because the code as written doesn't have it. The `asyncio.shield` that fixes
+`CloseWaitsForItself` isn't in this table because the library at that commit doesn't have it. The `asyncio.shield` that fixes
 `CancelledClose` would add it: a cleanup such as `Translator.unload` that awaits `client.close()` would make the closing
-wait for itself forever. Today that is a `RuntimeError` that leaves the socket open, one way to get `CloseStepRaises`
-(`cleanup_calls_close`). It has a config and a fix like the others.
+wait for itself forever. Without the shield that is a `RuntimeError` that leaves the socket open, one way to get
+`CloseStepRaises` (`cleanup_calls_close`). It has a config, a fix and tests like the others.
 
-### Smallest fixes
+## Fixes
 
-The model's `Fix(...)` branches describe exactly these.
+The library has these, and the model's `Fix(...)` branches describe exactly them.
 
 | Bug | Fix |
 | --- | --- |
@@ -123,7 +124,7 @@ The model's `Fix(...)` branches describe exactly these.
 | `HeartbeatReplyQueued` | Answer with `send_heartbeat`, which skips the limit, as the thread does. |
 | `OrphanConnection` | Close the socket if `from_client` fails after opening it, and in `connect()`'s error branch. `from_client` sends the close frame and doesn't wait for the answer, because the failure may be a cancellation. |
 | `CloseStepRaises` | Put the rest of `_close` in a `finally`. |
-| `IdentifyAtResumeUrl` | Reset `gateway` when the next login is an IDENTIFY. |
+| `IdentifyAtResumeUrl` | Forget the resume URL together with the session, and use it only after an attempt that logged in. |
 | `ThreadOutlivesLoop` | When waiting times out, stop if the loop is closed. |
 | `ReopenClosedConnector` | `HTTPClient.clear` also forgets the closed connector, if the library made it. With a closed connector from the user, logging in raises a `RuntimeError` that says to set a new one. |
 | `ReopenWithoutLoop` | `login()` sets up the asyncio objects once per opening, not once per client. `clear()` leaves `self.loop` alone, because `AutoShardedClient.close` still needs it. |
@@ -131,24 +132,27 @@ The model's `Fix(...)` branches describe exactly these.
 | `OldLoopSurvivesClear` | One "closing has started" token per opening. `clear()` makes a new one. `connect()` keeps the one it began with, and `login()` raises `ClientException` if the token has changed by the time `setup_hook` returns. |
 | `OldLoopDisturbsNew` | `connect()` returns quietly if its token isn't the client's current one. |
 | `ClearDuringClose` | `clear()` raises `ClientException` while the closing runs, and changes nothing. |
-| `ReturnsWhileClosing` | `connect()` waits for the closing task before it returns. Cancelling `connect()` ends the wait at once, and an error in the closing goes to the caller of `close()`. |
+| `ReturnsWhileClosing` | `connect()` waits for the closing task before it returns. Cancelling `connect()` ends the wait at once, and an error in the closing goes to the caller of `close()`. A closing that is already over isn't waited for, because its task may belong to an event loop that is closed. |
 | `CloseCodeOverwritten` | Read the close code, and decide what to do about it, before closing the socket. Upstream has the same fix, see [below](#the-upstream-fix). |
 | `ReconnectFalseIgnored` | `poll_event` attaches a `ConnectionClosed` to `ReconnectWebSocket` when the connection was lost. With `reconnect=False`, `connect()` closes the client and raises that. The same in `Shard`. |
 | `CloseCalledTwice` | Check whether the client is being closed before `reconnect`. |
 | `PrivilegedLeavesOpen` | Close the client first, then raise. |
 | `CloseWaitsForItself` | `close()` returns at once if the closing task itself calls it. |
 
-`repro/proposed_fixes.patch` has all of them as one change to the library. It isn't applied. With it, every bug case in
-`repro/` ends well on Python 3.10 to 3.14, the 416 existing tests pass, and pyright 1.1.394 reports the same as without it.
-
 **Why `clear()` raises.** A closing that only touches the socket, HTTP session and token of its own opening isn't enough.
 Before that, it disconnects voice and unloads the translator, and those belong to the `ConnectionState` that both openings
 share. A late `VoiceClient.cleanup` removes the reopened client's new voice client of the same guild, and a late `unload`
 hits its new translator.
 
-### What changes for a client that stays open
+## The library with the fixes
 
-The patch leaves these as they are:
+`tests/test_gateway_client.py` runs real clients against a fake Discord on 127.0.0.1 (`tests/fake_gateway_server.py`). Each
+bug has at least one test that fails without its fix. One more test takes a client through its whole life: connect, resume,
+start a new session, close, `clear()` and start again.
+
+### Behavior that differs from `6a4a72e4`
+
+The fixes leave these as they were:
 
 - `dispatch()` from another thread, also one with its own event loop, runs the handler in the client's loop
   (`dispatch_from_thread`, `dispatch_from_other_loop`).
@@ -159,7 +163,7 @@ The patch leaves these as they are:
 - The events, log messages, logins and close codes are the same after RECONNECT, INVALID_SESSION, close codes 1000 and
   4000, a lost network, silence and a heartbeat request, with and without sharding.
 
-It changes these:
+For a client that stays open, these are different:
 
 - After 4007 and 4009 the client starts a new session, so READY comes instead of RESUMED.
 - Without sharding, after an attempt that didn't log in, for example a RESUME answered by INVALID_SESSION, there is a
@@ -174,27 +178,36 @@ And for a client that is closed or reopened:
 - `clear()` raises while the client is closing. That includes a `clear()` in `on_disconnect` when the client shuts down: the
   error goes to `on_error`, and the rest of the handler doesn't run.
 - A `wait_until_ready()` from before `close()` returns when the client is reopened in the same event loop and gets ready
-  (`waiter_from_before_close`). Today it waits forever if the client is entered with `async with` again.
+  (`waiter_from_before_close`). It used to wait forever if the client was entered with `async with` again.
 
 ### Sharded clients
 
-`AutoShardedClient` has its own `connect()` and `close()`, so the fixes in those two methods don't reach it. It inherits
-these from `Client`, with their changes:
+`AutoShardedClient` has its own `connect()` and `close()`, so the fixes in those two methods don't reach it. So a sharded
+`start()` can return while the closing still runs, for example if a shard is asked to reconnect meanwhile. A `clear()` right
+after it then raises `ClientException`. Calling `await client.close()` first avoids that, because it waits for the closing:
+
+```python
+await client.start(token)
+await client.close()
+client.clear()
+```
+
+`AutoShardedClient` inherits these from `Client`, with their changes:
 
 | Inherited | With sharding |
 | --- | --- |
 | `clear()` | Raises while closing. It leaves the event loop, the shards and their queue alone, so a `close()` after it works (`sharded_close_after_clear`, `sharded_restart_loop`). |
-| `login()` | Makes a new shard queue for each opening. Today, after a cancelled `start()`, the "clean close" item in the old queue ends the next `start()` at once (`sharded_restart_after_cancelled_start`). |
-| `dispatch()` | Works between `clear()` and `start()`, as today (`sharded_dispatch_after_clear`). |
+| `login()` | Makes a new shard queue for each opening. After a cancelled `start()`, the "clean close" item in the old queue used to end the next `start()` at once (`sharded_restart_after_cancelled_start`). |
+| `dispatch()` | Works between `clear()` and `start()`, as before (`sharded_dispatch_after_clear`). |
 | `async with` | Cancelling its end doesn't cancel the closing. |
 
 The fixes in `gateway.py` and `http.py`, and `reconnect=False`, cover sharded clients too.
 
 ### The upstream fix
 
-Upstream's commit `5ebf4e59` fixes `CloseCodeOverwritten` with the same lines in `poll_event`. The patch contains them and
-adds two things around them: 4007 and 4009 start a new session, and the exception says whether the connection was lost.
-Upstream's fix alone still resumes after 4009.
+Upstream's commit `5ebf4e59` fixes `CloseCodeOverwritten` with the same lines in `poll_event`. The library has them, and
+two things around them that upstream doesn't: 4007 and 4009 start a new session, and the exception says whether the
+connection was lost. Upstream's fix alone still resumes after 4009.
 
 ## Results
 
@@ -204,7 +217,7 @@ Run from this directory (`tlc.py` is a wrapper that starts `tla2tools.jar` with 
 python tlc.py -config GatewayClient.cfg -coverage 1 -lncheck final GatewayClient.tla
 python tlc.py -config AsWritten.cfg GatewayClient.tla
 python tlc.py -config DeadResumeUrl.cfg GatewayClient.tla      (and so on for each bug)
-python repro/run.py                                            (every case against the installed library)
+python repro/run.py                                            (looks for each bug in the installed library)
 python repro/limits.py                                         (the known limits)
 ```
 
@@ -263,9 +276,9 @@ one. With everything fixed, `SeesDead` and `LimiterOpens` can't happen: they are
   about to end. If another were needed, the model waits for that thread first. Four are allowed in `MoreFaults.cfg`, and find
   nothing new. With reopening, only three were tried.
 
-**Python versions.** Without the patch, `repro/run.py` gives the expected result for all 54 cases on Python 3.10 and 3.14.
-With it, all 54 end well on Python 3.10, 3.11, 3.12, 3.13 and 3.14. All with aiohttp 3.14.5. A case that doesn't end within
-90 s is reported as an error. `run.py` exits with 1 on a patched library, because it expects the bugs.
+**Python versions.** All tests in `tests/` pass on Python 3.10, 3.11, 3.12, 3.13 and 3.14 with aiohttp 3.14.5, on Windows.
+There `repro/run.py` also finds none of the bugs in any of its 54 cases. Against the library at commit `6a4a72e4` it finds
+them and exits with 1. A case that doesn't end within 90 s is reported as an error.
 
 ## Assumptions that TLC doesn't check
 
@@ -293,11 +306,11 @@ With it, all 54 end well on Python 3.10, 3.11, 3.12, 3.13 and 3.14. All with aio
   (`fallback_dropped_before_ready`). This is deliberate: the client always tries the session it has first, and Discord
   invalidates the session if it is gone.
 - **`connect(reconnect=False)` still reconnects when Discord asks for it** with RECONNECT or INVALID_SESSION
-  (`reconnect_false_follows_discord`). Only losses and timeouts count as failures. The patch says so in the docs.
+  (`reconnect_false_follows_discord`). Only losses and timeouts count as failures. The documentation of `connect()` says so.
 
 ## Known limits
 
-These happen in the library as it is and with the proposed fixes. `repro/limits.py` shows those without a case name.
+These happen with and without the fixes. `repro/limits.py` shows those without a case name.
 
 - **A ready task from before `clear()` can mark the reopened client as ready too early.** `ConnectionState.clear` doesn't
   cancel `_ready_task`, which runs until no guild has arrived for `guild_ready_timeout` (2 s). It takes `close()`, `clear()`
@@ -306,9 +319,9 @@ These happen in the library as it is and with the proposed fixes. `repro/limits.
   WebSocket handshake has just completed. The client is closed all the same.
 - **`clear()` and `start()` without `close()`** leave two `connect()` loops and two connections. `clear()` is documented to
   reopen a client, not to close it.
-- **A cleanup that waits for another task, which in turn awaits `client.close()`, hangs forever**, today and with the patch.
-  Only a direct call from the closing task can be told apart. With the patch, a cleanup that waits for `start()` itself hangs
-  too. Today that hangs only while the client is connected.
+- **A cleanup that waits for another task, which in turn awaits `client.close()`, hangs forever.**
+  Only a direct call from the closing task can be told apart. A cleanup that waits for `start()` itself hangs too, because
+  `start()` waits for the closing. Without the fixes that hangs only while the client is connected.
 - **An overridden `close()` can still run twice** if the connection is lost with `reconnect=False` while the override does
   its own work, before it calls `super().close()`. Until then the library can't know that the client is closing.
 - **`AutoShardedClient.connect()` and `close()`** still have the bugs of `Client.connect()` and `close()` that aren't in
@@ -319,6 +332,7 @@ These happen in the library as it is and with the proposed fixes. `repro/limits.
 
 - Sharding (`shard.py`), READY and member chunking (`state.py`), and voice. `_ready` is set at READY here.
 - Real time. A pause is a state that ends some time later, so TLC can't tell 5 s from 1024 s.
-- Python before 3.12, where `wait_for` runs `from_client` in a task of its own.
+- Python before 3.12, where `wait_for` runs `from_client` in a task of its own. The tests cover it: `connect()` hears of the
+  end of an attempt a moment later, so `clear()` can come first.
 - More than one reopening, and a `clear()` without `close()`.
-- Threads that call `dispatch()`, and connectors from the user. Only the cases in `repro/` cover those.
+- Threads that call `dispatch()`, and connectors from the user. The tests and the cases in `repro/` cover those.

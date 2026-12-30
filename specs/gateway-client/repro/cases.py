@@ -527,7 +527,7 @@ async def reopen():
 
 
 def fix_connector():
-    """The proposed fix for ``reopen``, to reach what is behind it."""
+    """The fix for ``reopen``, so that a library without it gets to what is behind it."""
     clear = HTTPClient.clear
 
     def fixed(self):
@@ -629,24 +629,6 @@ async def old_loop_survives_clear():
                 return len(
                     live
                 ) > 1, f'{len(live)} live logged-in connections for one client; old and new connect(): {state}'
-
-
-# Behavior that is meant to stay: `python run.py` expects these to pass
-NOT_BUGS = (
-    'dispatch_after_close_while_polling',
-    'reconnect_false_follows_discord',
-    'fallback_dropped_before_ready',
-    'dispatch_from_thread',
-    'dispatch_from_other_loop',
-    'own_connector_after_reopening',
-    'clear_while_connected',
-    'sharded_close_after_clear',
-    'sharded_dispatch_after_clear',
-    'sharded_restart_loop',
-    'close_from_everywhere',
-    'cancel_while_closing',
-    'cancelled_attempt_with_silent_server',
-)
 
 
 class Sharded(discord.AutoShardedClient):

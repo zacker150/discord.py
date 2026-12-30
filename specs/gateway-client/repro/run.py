@@ -1,4 +1,4 @@
-"""python run.py [case ...]: show each bug against the installed library. Exit 0 if every case ended as expected."""
+"""python run.py [case ...]: look for each bug in the installed library. Exit 0 if none is there."""
 
 import asyncio
 import concurrent.futures
@@ -20,7 +20,7 @@ if __name__ == '__main__':
         print(evidence, flush=True)
         os._exit(0 if reproduced else 3)  # don't wait for a thread that a bug left behind
 
-    from cases import CASES, NOT_BUGS
+    from cases import CASES
 
     def one(name):
         start = time.perf_counter()
@@ -40,7 +40,7 @@ if __name__ == '__main__':
     with concurrent.futures.ThreadPoolExecutor(4) as pool:
         for name, (result, seconds) in zip(names, pool.map(one, names)):
             verdict = {0: 'BUG', 3: 'ok '}.get(result.returncode, 'ERR')
-            failed += result.returncode != (3 if name in NOT_BUGS else 0)
+            failed += result.returncode != 3
             print(
                 f'{verdict} {seconds:4.1f}s {name}: {result.stdout.strip() if verdict != "ERR" else result.stderr[-1500:]}',
                 flush=True,

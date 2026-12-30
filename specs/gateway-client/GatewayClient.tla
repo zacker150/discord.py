@@ -11,7 +11,8 @@
 (* `await` that really suspends to the next. The heartbeat thread is a     *)
 (* real OS thread: each of its steps is its own action.                    *)
 (*                                                                         *)
-(* `Fixed` is the set of bugs treated as fixed. {} is the code as written. *)
+(* `Fixed` is the set of bugs treated as fixed. {} is the library at       *)
+(* commit 6a4a72e4, and all of them is the library with the fixes.         *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
@@ -274,7 +275,7 @@ Dial(l) ==
             IN /\ free # {}
                /\ pc' = [pc EXCEPT ![l] = "dial"]
                /\ bad' = IF failed[l] THEN bad \union {"hot"} ELSE bad
-               \* Only the code as written reads the old 'gateway' again, in NextPar
+               \* Only the library at commit 6a4a72e4 reads the old 'gateway' again, in NextPar
                /\ par' = IF Fix("IdentifyAtResumeUrl") THEN [par EXCEPT ![l] = FirstPar] ELSE par
                /\ Update([ws EXCEPT ![w] = [Blank EXCEPT !.owner = l, !.born = opening, !.at = par[l].gw,
                                                          !.gw = par[l].gw, !.resume = par[l].resume,

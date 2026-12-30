@@ -1,4 +1,4 @@
-"""python limits.py: the known limits from the README. They happen with and without the proposed fixes."""
+"""python limits.py: the known limits from the README. They happen with and without the fixes."""
 
 import asyncio
 import os
