@@ -559,3 +559,207 @@ def test_update_can_take_the_slash_group_away():
     group.update(with_app_command=False)
     assert not group.app_command
     assert group.all_commands == {'child': child}
+
+
+def find_slash_command(bot: commands.Bot, path: str, guild=None):
+    """What an interaction for this command runs."""
+    *groups, last = path.split()
+    option = {'name': last, 'type': 1, 'options': []}
+    for name in reversed(groups):
+        option = {'name': name, 'type': 2, 'options': [option]}
+    data = {**option, 'type': 1}
+    if guild is not None:
+        data['guild_id'] = guild
+    return bot.tree._get_app_command_options(data)[0]
+
+
+def slash_paths(tree: app_commands.CommandTree, guild=None) -> set:
+    """All slash commands by the names that sync() sends to Discord."""
+
+    def walk(option, prefix=''):
+        path = prefix + option['name']
+        options = [o for o in option['options'] if o['type'] in (1, 2)]
+        return set().union(*(walk(o, path + ' ') for o in options)) if options else {path}
+
+    guild = guild and discord.Object(guild)
+    return set().union(*(walk(command.to_dict(tree)) for command in tree.get_commands(guild=guild)))
+
+
+@pytest.mark.parametrize('name', ['group', 'nested'])
+@pytest.mark.parametrize('guild', [None, 7])
+def test_renamed_group_works_under_its_old_name_until_it_is_added_again(name, guild):
+    """That is so for text commands: the bot or the group knows them by the name they were added with."""
+    bot = commands.Bot('!', intents=discord.Intents.none(), help_command=None)
+    group = make_hybrid_group()
+    if guild:
+        group.update(guild_ids=[guild])
+    bot.add_command(group)
+    parent, renamed = (bot, group) if name == 'group' else (group, group.get_command('nested'))
+    old = {'group get', 'group child', 'group nested show', 'group nested leaf'}
+    kwargs = {'guild_ids': [guild]} if guild and name == 'group' else {}
+
+    renamed.update(name='new', **kwargs)
+    assert renamed.name == renamed.app_command.name == 'new'
+    assert parent.get_command(name) is renamed and parent.get_command('new') is None
+
+    # Later changes of its subcommands are for both names
+    @renamed.command()
+    async def later(ctx):
+        ...
+
+    renamed.remove_command('child' if name == 'group' else 'leaf')
+    old = {path for path in old if path != ('group child' if name == 'group' else 'group nested leaf')}
+    old.add('group later' if name == 'group' else 'group nested later')
+    assert slash_paths(bot.tree, guild) == old
+    assert {find_slash_command(bot, path, guild).name for path in old} == {path.split()[-1] for path in old}
+
+    assert parent.remove_command(name) is renamed
+    parent.add_command(renamed)
+    assert parent.get_command('new') is renamed and parent.get_command(name) is None
+    new = {path.replace(name, 'new') for path in old}
+    assert slash_paths(bot.tree, guild) == new
+    assert {find_slash_command(bot, path, guild).qualified_name for path in new} == new
+
+
+@pytest.mark.parametrize('name', ['group', 'nested'])
+def test_rename_before_the_group_is_added(name):
+    bot = commands.Bot('!', intents=discord.Intents.none(), help_command=None)
+    group = make_hybrid_group()
+    nested = group.get_command('nested')
+    if name == 'nested':
+        group.remove_command('nested')
+    (group if name == 'group' else nested).update(name='new')
+    if name == 'nested':
+        group.add_command(nested)
+    bot.add_command(group)
+    paths = {path.replace(name, 'new') for path in ('group get', 'group child', 'group nested show', 'group nested leaf')}
+    assert slash_paths(bot.tree) == paths
+    assert {find_slash_command(bot, path).qualified_name for path in paths} == paths
+
+
+def test_rename_to_the_name_of_another_command():
+    """The other one keeps its name, as with text commands."""
+    bot = commands.Bot('!', intents=discord.Intents.none(), help_command=None)
+    group = make_hybrid_group()
+    bot.add_command(group)
+
+    @bot.hybrid_command()
+    async def other(ctx):
+        ...
+
+    group.update(name='other')
+    assert find_slash_command(bot, 'other') is other.app_command
+    assert find_slash_command(bot, 'group child') is group.get_command('child').app_command
+    bot.remove_command('group')
+    with pytest.raises(commands.CommandRegistrationError):
+        bot.add_command(group)
+    assert find_slash_command(bot, 'other') is other.app_command
+
+
+@pytest.mark.asyncio
+async def test_renamed_group_in_a_cog_works_under_its_old_name():
+    class Cog(commands.Cog):
+        @commands.hybrid_group(fallback='get')
+        async def group(self, ctx):
+            ...
+
+        @group.command()
+        async def child(self, ctx):
+            ...
+
+    cog = Cog()
+    bot = commands.Bot('!', intents=discord.Intents.none(), help_command=None)
+    await bot.add_cog(cog)
+    cog.group.update(name='new')
+    assert slash_paths(bot.tree) == {'group get', 'group child'}
+    assert find_slash_command(bot, 'group get').binding is cog
+    assert find_slash_command(bot, 'group child') is cog.child.app_command
+
+
+def state_of(group) -> list:
+    """Everything that an update can change in a group and its subcommands."""
+    states = [dict(group.__dict__), dict(group.all_commands)]
+    slash = [command.app_command for command in (group, *group.walk_commands()) if command.app_command]
+    for command in slash:
+        states.append(dict(command.__dict__))
+        if isinstance(command, app_commands.Group):
+            states.append(dict(command._children))
+    return states
+
+
+def make_text_group(callback=None):
+    async def group(ctx):
+        ...
+
+    return commands.hybrid_group(name='group', with_app_command=False)(callback or group)
+
+
+def test_refused_slash_group_with_a_conflict_changes_nothing():
+    group = make_text_group()
+
+    @group.command()
+    async def get(ctx):
+        ...
+
+    before = state_of(group)
+    with pytest.raises(commands.CommandRegistrationError):
+        group.update(with_app_command=True, fallback='get', help='new')
+    assert state_of(group) == before
+
+
+@pytest.mark.parametrize('fallback', [None, 'get'])
+def test_refused_slash_group_that_is_too_large_changes_nothing(fallback):
+    group = make_text_group()
+
+    async def child(ctx):
+        ...
+
+    for i in range(25 if fallback else 26):
+        group.command(name=f'child{i}')(child)
+    before = state_of(group)
+    with pytest.raises(ValueError):
+        group.update(with_app_command=True, fallback=fallback, help='new')
+    assert state_of(group) == before
+    if fallback:
+        group.update(with_app_command=True)
+        assert len(group.app_command.commands) == 25
+
+
+@pytest.mark.parametrize('place', ['above', 'below'])
+def test_refused_slash_group_that_is_too_nested_changes_nothing(place):
+    """Text groups can be nested deeper if they are put together from the inside."""
+    group, outer = make_text_group(), make_hybrid_group()
+    if place == 'above':
+        outer.remove_command('nested')
+
+        @group.group()
+        async def nested(ctx):
+            ...
+
+        outer.add_command(group)
+    else:
+        outer.update(name='outer')
+        group.add_command(outer)
+    before = state_of(group)
+    with pytest.raises(ValueError):
+        group.update(with_app_command=True, help='new')
+    assert state_of(group) == before
+
+
+@pytest.mark.parametrize('with_app_command', [False, True])
+@pytest.mark.parametrize('kwargs', [{'name': 'Not Valid'}, {'fallback': 'Not Valid'}, {'fallback': 'get'}])
+def test_refused_update_changes_nothing(with_app_command, kwargs):
+    async def callback(ctx, *, argument: dict[str, int]):  # Slash commands can't have it
+        ...
+
+    async def child(ctx):
+        ...
+
+    group = make_text_group(callback)
+    if with_app_command:
+        group = commands.hybrid_group(name='group')(callback)
+    group.command()(child)
+    before = state_of(group)
+    with pytest.raises((TypeError, ValueError)):
+        group.update(with_app_command=True, help='new', **kwargs)
+    assert state_of(group) == before

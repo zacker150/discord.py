@@ -40,6 +40,7 @@ from typing import (
     overload,
 )
 
+from copy import copy as shallow_copy
 import discord
 import inspect
 from discord import app_commands
@@ -363,6 +364,12 @@ def replace_parameters(
         params[name] = param
 
     return list(params.values())
+
+
+def _copy_texts(source: Any, target: Any) -> None:
+    """Copies the name and description of an application command or group."""
+    target.name, target._locale_name = source.name, source._locale_name
+    target.description, target._locale_description = source.description, source._locale_description
 
 
 class HybridAppCommand(discord.app_commands.Command[CogT, P, T]):
@@ -811,44 +818,64 @@ class HybridGroup(Group[CogT, P, T]):
         return copy
 
     def update(self, **kwargs: Unpack[_HybridGroupDecoratorKwargs]) -> None:
-        group, fallback = self.app_command, self._fallback_command
-        name = dict(self.__original_kwargs__, **kwargs).get('fallback')
-        if group and name is not None:
-            name = name.message if isinstance(name, app_commands.locale_str) else name
-            if group.get_command(name) not in (None, fallback):
-                raise CommandRegistrationError(name)
-            if fallback is None and len(group._children) >= 25:
-                raise ValueError('maximum number of child commands exceeded')
+        before = self.__dict__.copy()
+        try:
+            super().update(**kwargs)  # type: ignore # description
+            self._update_app_command(before['app_command'], before['fallback'], 'guild_ids' in kwargs)
+        except Exception:
+            # Some errors only come from __init__, for example for a name that slash commands can't have
+            self.__dict__ = before
+            raise
 
-        super().update(**kwargs)  # type: ignore # description
-        updated, updated_fallback = self.app_command, self._fallback_command
+    def _update_app_command(self, group: app_commands.Group, fallback_name: Optional[str], new_guilds: bool) -> None:
+        updated, fallback = self.app_command, self._fallback_command
         if not updated:
             return
 
-        if not group:
-            for command in self.commands:
-                if isinstance(command, (HybridCommand, HybridGroup)) and command.app_command:
-                    updated.add_command(command.app_command)
-            return
+        # Nothing outside of this command may change before the last check
+        children: Dict[str, Union[app_commands.Command[Any, ..., Any], app_commands.Group]] = {}
+        if fallback:
+            children[fallback.name] = fallback
+        if group:
+            old_fallback = group.get_command(fallback_name)  # type: ignore # None is not found
+            subcommands = [(name, child) for name, child in group._children.items() if child is not old_fallback]
+        else:
+            old_fallback = None
+            hybrids = [command for command in self.commands if isinstance(command, (HybridCommand, HybridGroup))]
+            subcommands = [(command.app_command.name, command.app_command) for command in hybrids if command.app_command]
+            for name, child in subcommands:
+                if isinstance(child, app_commands.Group) and (
+                    self.parent is not None or any(isinstance(c, app_commands.Group) for c in child.commands)
+                ):
+                    raise ValueError(f'{name!r} is too nested, groups can only be nested at most one level')
+        for name, child in subcommands:
+            if name in children:
+                raise CommandRegistrationError(name)
+            children[name] = child
+        if len(children) > 25:
+            raise ValueError('maximum number of child commands exceeded')
 
-        # The command tree, the parent and the cog have the old group, so keep it and change its texts. It also
-        # has the subcommands, and what was set on it or on its fallback command after they were made.
-        changed: List[Tuple[Any, Any]] = [(updated, group)]
-        children = {name: child for name, child in group._children.items() if child is not fallback}
-        if updated_fallback:
-            if fallback:
-                changed.append((updated_fallback, fallback))
-            else:
-                fallback = updated_fallback
-                fallback.parent = group
-            children = {updated_fallback.name: fallback, **children}
-        for source, target in changed:
-            target.name, target._locale_name = source.name, source._locale_name
-            target.description, target._locale_description = source.description, source._locale_description
-        if 'guild_ids' in kwargs:
-            group._guild_ids = updated._guild_ids
-        group._children = children
-        self.app_command = group
+        if fallback and old_fallback:
+            # It has what was set on it after it was made
+            _copy_texts(fallback, old_fallback)
+            children[fallback.name] = old_fallback
+        if group:
+            # The command tree, the parent and the cog have the old group, so keep it and change its texts. But they
+            # know it by its name. If that changes, they keep the old group with its old name, like the name by which
+            # the text command is invoked. The new name is for the next time that this command is added.
+            target = group if group.name == updated.name else shallow_copy(group)
+            _copy_texts(updated, target)
+            if new_guilds:
+                target._guild_ids = updated._guild_ids
+            # Both of them have the same subcommands, also later
+            target._children.clear()
+        else:
+            target = updated
+            target.parent = (isinstance(self.parent, HybridGroup) and self.parent.app_command) or None
+        target._children.update(children)
+        for child in children.values():
+            child.parent = target
+        self.app_command = target
 
     def _update_copy(self, kwargs: Dict[str, Any]) -> Self:
         copy = super()._update_copy(kwargs)
