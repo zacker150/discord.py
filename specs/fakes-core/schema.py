@@ -177,6 +177,10 @@ def extract(pages):
         'modal_submit_interaction_metadata',
     ):
         values[kind + '.type'] = values['interaction.type']
+    values['message_create.channel_type'] = values['channel.type']
+    values['presence_update.status'] = ['idle', 'dnd', 'online', 'offline']
+    for platform in fields['client_status']:
+        values['client_status.' + platform.rstrip('?')] = ['idle', 'dnd', 'online']
     values['interaction.version'] = [1]
     values['thread_metadata.auto_archive_duration'] = [60, 1440, 4320, 10080]
     values['channel.default_auto_archive_duration'] = values['thread_metadata.auto_archive_duration']

@@ -1,6 +1,7 @@
 """JSON-ready Discord payloads. IDs on the wire are strings."""
 
 import datetime
+from decimal import Decimal
 import functools
 import json
 import math
@@ -60,25 +61,62 @@ def _require(ok, path, expected):
         raise ValueError(f'{path}: expected {expected}')
 
 
+def _number(value):
+    return int(value.lstrip('0') or '0')
+
+
 def _id(value, path):
     _require(
-        isinstance(value, str) and re.fullmatch(r'[0-9]{1,20}', value) and int(value) < 2**64,
+        isinstance(value, str)
+        and re.fullmatch(r'[0-9]+', value)
+        and len(value.lstrip('0')) <= len(str(2**64 - 1))
+        and _number(value) < 2**64,
         path,
         'uint64 snowflake string',
     )
 
 
 def _date(value, path):
-    _require(isinstance(value, str) and 'T' in value, path, 'ISO8601 timestamp')
+    # Normalize fractions before fromisoformat, whose grammar differs across Python versions.
+    match = isinstance(value, str) and re.fullmatch(
+        r'([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.([0-9]+))?(Z|[+-][0-9]{2}:[0-5][0-9])?', value
+    )
+    if not match:
+        raise ValueError(f'{path}: expected ISO8601 timestamp')
+    stamp, fraction, offset = match.groups('')
     try:
-        result = datetime.datetime.fromisoformat(value.replace('Z', '+00:00'))
+        result = datetime.datetime.fromisoformat(stamp + '.' + fraction[:6].ljust(6, '0') + offset.replace('Z', '+00:00'))
     except ValueError:
         raise ValueError(f'{path}: expected ISO8601 timestamp') from None
     _require(result.tzinfo is not None, path, 'timestamp with UTC offset')
     return result
 
 
-def _value(spec, value, path):
+# Minimum fields of partial objects, by enclosing table and field. An empty
+# tuple means the docs specify no minimum. Prohibited fields are checked below.
+_PARTIAL = {
+    'application.bot': (),
+    'application.owner': (),
+    'application.guild': (),
+    'guild_create.presences': (),
+    'guild_create.voice_states': (),
+    'interaction.channel': (),
+    'interaction.guild': (),
+    'message.application': (),
+    'message_create.application': (),
+    'message_create.member': (),
+    'message_interaction.member': (),
+    'message_snapshot.message': (),
+    'reaction.emoji': ('id', 'name'),
+    'resolved_data.channels': ('id', 'type'),
+    'resolved_data.members': ('roles', 'joined_at', 'flags'),
+    'resolved_data.messages': (),
+    'webhook.source_channel': (),
+    'webhook.source_guild': (),
+}
+
+
+def _value(spec, value, path, partial=None):
     if value is None and (spec.startswith('?') or spec == 'null'):
         return
     spec = spec.lstrip('?')
@@ -103,16 +141,16 @@ def _value(spec, value, path):
             'guild feature strings': 'string',
             'role object ids': 'snowflake',
             'select option values': 'string',
-            'buttons': 'activity_buttons',
+            'buttons': 'string',  # Gateway receives labels, sends objects.
             'message components': 'message_component',
         }.get(item, item)
         for i, element in enumerate(value):
-            _value(item, element, f'{path}[{i}]')
+            _value(item, element, f'{path}[{i}]', partial)
     elif spec.startswith('map of snowflakes to '):
         _require(isinstance(value, dict), path, spec)
         for key, entry in value.items():
             _id(key, path)
-            _value(spec.split(' to ')[1], entry, f'{path}.{key}')
+            _value(spec.split(' to ')[1], entry, f'{path}.{key}', partial)
             _require(entry.get('id', key) == key, path, 'key equal to object ID')
     elif spec.startswith('dictionary with keys'):
         _require(isinstance(value, dict), path, spec)
@@ -130,11 +168,16 @@ def _value(spec, value, path):
             return
         if 'interaction_metadata' in kind:
             _require(type(value.get('type')) is int, path + '.type', 'integer')
+            if ' or ' in spec:
+                _require(value['type'] in (2, 3), path + '.type', 'command or component')
             kind = {2: 'application_command', 3: 'message_component', 5: 'modal_submit'}.get(
                 value.get('type'), 'unknown'
             ) + '_interaction_metadata'
             _require(kind in _FIELDS, path, spec)
-        _object(kind, value, path, partial=spec.startswith('partial '))
+        if spec.startswith('partial '):
+            assert partial is not None, spec
+            _require(set(partial) <= value.keys(), path, partial)
+        _object(kind, value, path, partial=partial is not None)
 
 
 def _object(kind, data, path, partial=False):
@@ -166,21 +209,60 @@ def _object(kind, data, path, partial=False):
             spec = 'reaction_count_details'
         if kind == 'collectible' and key == 'nameplate':
             spec = 'nameplate'
-        _value(spec, value, field)
-        enum = _ENUMS.get(base + '.' + key)
+        _value(spec, value, field, _PARTIAL.get(kind + '.' + key))
+        enum = _ENUMS.get(kind + '.' + key) or _ENUMS.get(base + '.' + key)
         if enum and value is not None and key != 'integration_types_config':
             for item in value if key == 'features' else [value]:
                 _require(item in enum, field, enum)
         if key in ('permissions', 'app_permissions', 'allow', 'deny', 'flags_new'):
             _require(re.fullmatch('[0-9]+', value), field, 'decimal bit set')
+    _rules(kind, base, data, path, partial)
+
+
+def _rules(kind, base, data, path, partial):
+    """Cross-field constraints on incoming objects, after checking their wire types."""
     if base == 'message' and 'id' in data and 'timestamp' in data:
         _require(
-            snowflake(_date(data['timestamp'], path + '.timestamp')) == str((int(data['id']) >> 22) << 22),
+            snowflake(_date(data['timestamp'], path + '.timestamp')) == str((_number(data['id']) >> 22) << 22),
             path + '.timestamp',
             'snowflake creation millisecond',
         )
     if base == 'guild' and 'roles' in data and 'id' in data:
         _require(any(role['id'] == data['id'] for role in data['roles']), path + '.roles', '@everyone with the guild ID')
+    if base == 'guild' and 'features' in data and 'ENHANCED_ROLE_COLORS' not in data['features']:
+        for role_data in data.get('roles', []):
+            colors = role_data['colors']
+            _require(colors['secondary_color'] is None and colors['tertiary_color'] is None, path, 'basic role colors')
+    if kind == 'role':
+        _require(data['color'] == data['colors']['primary_color'], path + '.color', 'primary role color')
+    if kind in ('application', 'ready_application') and 'flags' in data:
+        _require(0 <= data['flags'] < 2**31, path + '.flags', '31-bit application flags')
+        if 'flags_new' in data:
+            _require(data['flags'] == _low_flags(data['flags_new']), path + '.flags', 'low bits of flags_new')
+    if kind == 'activity':
+        _require(len(data.get('buttons', [])) <= 2, path + '.buttons', 'at most two labels')
+    if kind == 'message_reference':
+        _require('channel_id' in data, path, 'channel_id on received references')
+    if base == 'message':
+        if 'thread' in data:
+            _thread(data['thread'], path + '.thread')
+        if 'referenced_message' in data and 'type' in data:
+            _require(data['type'] in (19, 21, 23), path + '.referenced_message', 'reply, thread starter or context menu')
+        _require(len(data.get('message_snapshots', [])) <= 1, path, 'at most one snapshot')
+    if kind == 'message_snapshot':
+        allowed = 'type content embeds attachments timestamp edited_timestamp flags mentions mention_roles stickers sticker_items components'
+        _require(data['message'].keys() <= set(allowed.split()), path, 'snapshot fields')
+    if kind == 'message_create':
+        if 'member' in data:
+            _require('user' not in data['member'], path + '.member', 'message member without user')
+        if data.get('flags', 0) & 64:
+            _require(not {'guild_id', 'member'}.intersection(data), path, 'ephemeral message without guild_id or member')
+        if 'webhook_id' in data:
+            _require('member' not in data, path, 'webhook message without member')
+        for i, mention in enumerate(data['mentions']):
+            if 'member' in mention:
+                _object('guild_member', mention['member'], f'{path}.mentions[{i}].member', partial=True)
+                _require('user' not in mention['member'], path, 'mention member without user')
     if kind == 'default_reaction' or kind == 'forum_tag':
         count = sum(data[k] is not None for k in ('emoji_id', 'emoji_name'))
         _require(count == 1 if kind == 'default_reaction' else count <= 1, path, 'valid emoji selection')
@@ -188,8 +270,6 @@ def _object(kind, data, path, partial=False):
         _require(data['name'] is not None, path + '.name', 'non-reaction emoji name')
     if kind in ('guild_create', 'guild_members_chunk'):
         _require(all('pending' in m for m in data['members']), path + '.members', 'pending on guild event members')
-    if kind == 'message_create' and 'member' in data:
-        _require('user' not in data['member'], path + '.member', 'message member without user')
     if kind == 'interaction_callback_resource':
         if 'activity_instance' in data:
             _require(data['type'] == 12, path + '.activity_instance', 'launch activity callback')
@@ -199,7 +279,21 @@ def _object(kind, data, path, partial=False):
         _require(len(data['members']) <= 1000, path + '.members', 'up to 1000 members')
         _require(len(data.get('nonce', '').encode()) <= 32, path + '.nonce', 'up to 32 bytes')
         _require(0 <= data['chunk_index'] < data['chunk_count'], path + '.chunk_index', 'index within chunk count')
+    if kind == 'message_component_data' and data['component_type'] in (3, 5, 6, 7, 8):
+        _require('values' in data, path + '.values', 'select values')
+        if data['component_type'] != 3:
+            for entry in data['values']:
+                _id(entry, path + '.values')
+    if kind == 'application_command_interaction_data_option':
+        _require(('value' in data) != ('options' in data), path, 'one of value or options')
+        _require(('options' in data) == (data['type'] in (1, 2)), path, 'options only on subcommands and groups')
+    if kind == 'interaction' and data['type'] == 1:
+        _require(not {'data', 'locale'}.intersection(data), path, 'ping without data or locale')
     if kind == 'interaction' and data['type'] != 1:
+        owners = data['authorizing_integration_owners']
+        if '0' in owners:
+            _require(owners['0'] == data.get('guild_id', '0'), path, 'guild installation owner or bot DM sentinel')
+            _require(data.get('context') != 2, path, 'guild installation in guild or bot DM')
         if 'guild_id' in data:
             _require('user' not in data, path + '.user', 'member instead of DM user')
         else:
@@ -217,9 +311,23 @@ def _object(kind, data, path, partial=False):
                 _require('thread_metadata' in entry, path + '.channels', 'thread metadata')
             _require(entry.keys() <= set(allowed), path + '.channels', 'partial channel fields')
     if kind == 'guild_create':
+        for entry in data['threads']:
+            _thread(entry, path + '.threads')
         _require(all('guild_id' not in v for v in data['voice_states']), path + '.voice_states', 'states without guild_id')
     if kind == 'unavailable_guild':
         _require(data['unavailable'], path, 'unavailable guild')
+
+
+def _low_flags(value):
+    # Allow arbitrarily long decimal strings without relying on int's digit cap.
+    result = 0
+    for digit in value:
+        result = (result * 10 + int(digit)) % 2**31
+    return result
+
+
+def _thread(data, path):
+    _require(data['type'] in (10, 11, 12), path + '.type', 'thread channel')
 
 
 def validate(kind, data, *, allow_extra=False):
@@ -228,10 +336,11 @@ def validate(kind, data, *, allow_extra=False):
     Set allow_extra for additional top-level keys. Known fields are checked recursively.
     """
     kind = kind.lower()
+    is_thread = kind == 'thread'
     kind = _ALIASES.get(kind, kind)
     if kind == 'guild' and isinstance(data, dict) and 'members' in data:
         kind = 'guild_create'
-    if kind == 'message' and isinstance(data, dict) and ('guild_id' in data or 'member' in data):
+    if kind == 'message' and isinstance(data, dict) and {'guild_id', 'member', 'channel_type'}.intersection(data):
         kind = 'message_create'
     if kind == 'guild_create' and isinstance(data, dict) and data.get('unavailable') is True:
         kind = 'unavailable_guild'
@@ -241,7 +350,13 @@ def validate(kind, data, *, allow_extra=False):
         unknown = data.keys() - {key.rstrip('?') for key in _FIELDS[kind]}
         if unknown:
             raise ValueError(f'{kind}: unknown fields {unknown}')
+    try:
+        json.dumps(data, allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f'{kind}: expected JSON data') from exc
     _object(kind, data, kind)
+    if is_thread:
+        _thread(data, 'thread')
 
 
 def _builder(make) -> Callable[..., dict]:
@@ -252,8 +367,6 @@ def _builder(make) -> Callable[..., dict]:
         data.update(overrides)
         name = make.__name__
         validate({'guild': 'guild_create', 'message': 'message_create'}.get(name, name), data, allow_extra=allow_extra)
-        if name == 'thread':
-            _require(data['type'] in (10, 11, 12), 'thread.type', 'thread channel')
         return data
 
     return build
@@ -264,15 +377,19 @@ EPOCH = datetime.datetime(2015, 1, 1, tzinfo=datetime.timezone.utc)
 
 def snowflake(at):
     """Return a snowflake as a string for a datetime or Unix time in seconds."""
-    if not isinstance(at, datetime.datetime):
-        at = datetime.datetime.fromtimestamp(at, datetime.timezone.utc)
-    result = str(((at - EPOCH) // datetime.timedelta(milliseconds=1)) << 22)
+    if isinstance(at, datetime.datetime):
+        _require(at.utcoffset() is not None, 'at', 'aware datetime')
+        millis = (at - EPOCH) // datetime.timedelta(milliseconds=1)
+    else:
+        _require(type(at) in (int, float) and 1420070400 <= at < 1420070400 + 2**42 / 1000, 'at', 'snowflake time')
+        millis = int((Decimal(str(at)) - 1420070400) * 1000)
+    result = str(millis << 22)
     _id(result, 'at')
     return result
 
 
 def _timestamp(id):
-    return (EPOCH + datetime.timedelta(milliseconds=int(id) >> 22)).isoformat()
+    return (EPOCH + datetime.timedelta(milliseconds=_number(str(id)) >> 22)).isoformat()
 
 
 @_builder
@@ -287,11 +404,13 @@ def member(id, **overrides):
 
 @_builder
 def role(id, **overrides):
+    colors = overrides.get('colors')
+    color = colors.get('primary_color', 0) if isinstance(colors, dict) else overrides.get('color', 0)
     return dict(
         id=str(id),
         name='@everyone',
-        color=0,
-        colors=dict(primary_color=0, secondary_color=None, tertiary_color=None),
+        color=color,
+        colors=dict(primary_color=color, secondary_color=None, tertiary_color=None),
         hoist=False,
         position=0,
         permissions='0',
@@ -410,6 +529,7 @@ def voice_state(id, **overrides):
 
 @_builder
 def application(id, **overrides):
+    bits = overrides.get('flags_new', str(overrides.get('flags', 0)))
     return dict(
         id=str(id),
         name='app',
@@ -419,8 +539,8 @@ def application(id, **overrides):
         bot_require_code_grant=False,
         verify_key='0' * 64,
         team=None,
-        flags=0,
-        flags_new='0',
+        flags=_low_flags(bits) if isinstance(bits, str) and re.fullmatch('[0-9]+', bits) else 0,
+        flags_new=bits,
         owner=user(1),
     )
 
