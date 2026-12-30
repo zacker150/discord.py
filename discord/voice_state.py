@@ -384,6 +384,7 @@ class VoiceConnectionState:
                 self.dave_session.execute_transition(transition_id)
             self._transition_executed(protocol_version)
             _log.debug('Transition id %d executed', transition_id)
+            self._log_dave_ready()
 
     def _transition_executed(self, protocol_version: int) -> None:
         with self.dave_lock:
