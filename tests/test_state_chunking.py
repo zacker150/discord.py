@@ -212,6 +212,32 @@ async def test_restart_within_30_seconds():
         assert len(refused) == 1 and len(w.requests()) == 2
 
 
+@pytest.mark.parametrize('retry_after', [20, 50])
+@pytest.mark.parametrize('then', ['resumed', 'outage'])
+@fake_clock
+async def test_refused_request_waits_as_long_as_discord_says(then, retry_after):
+    """The refusal comes before the send returns. Nothing that happens meanwhile sends the request earlier."""
+    async with World(1) as w:
+        await w.log_in()
+        w.slow_sends(lambda: asyncio.sleep(1))
+        task = w.chunk()
+        await settle()
+        await w.rate_limited(w.requests()[0], retry_after)
+        await asyncio.sleep(5)
+        if then == 'resumed':
+            await w.reconnect()
+        else:
+            await w.down(1)
+            await w.up(1)
+        before = len(w.requests())
+        await asyncio.sleep(retry_after - 5.1)
+        assert len(w.requests()) == before
+        await asyncio.sleep(0.2)
+        assert len(w.requests()) == before + 1
+        await w.answer(w.requests()[-1])
+        assert await finishes(task) and len(task.result()) == 3
+
+
 @fake_clock
 async def test_guild_was_unavailable():
     """The guild goes down before it answers."""
