@@ -210,6 +210,8 @@ class Interaction(Generic[ClientT]):
         self._client: ClientT = state._get_client()
         self._session: ClientSession = state.http._HTTPClient__session  # type: ignore # Mangled attribute for __session
         self._original_response: Optional[InteractionMessage] = None
+        # The message that @original stands for, as far as an answer of Discord told.
+        # Only edit_original_response needs it, to know which message it edits.
         self._original_message_id: Optional[int] = None
         # This baton is used for extra data that might be useful for the lifecycle of
         # an interaction. This is mainly for internal purposes and it gives it a free-for-all slot.
@@ -516,6 +518,7 @@ class Interaction(Generic[ClientT]):
         # The state and channel parameters are mocked here
         message = InteractionMessage(state=state, channel=channel, data=data)  # type: ignore
         self._original_response = message
+        self._original_message_id = message.id
         return message
 
     async def edit_original_response(
@@ -596,15 +599,8 @@ class Interaction(Generic[ClientT]):
             The newly edited message.
         """
 
-        message_id: Optional[int] = None
-        if view is not MISSING:
-            message_id = self._original_message_id
-            if message_id is None and self.message is not None:
-                if self.response.type is InteractionResponseType.deferred_message_update:
-                    message_id = self.message.id
-
-        if message_id is not None:
-            self._state.prevent_view_updates_for(message_id)
+        if view is not MISSING and self._original_message_id is not None:
+            self._state.prevent_view_updates_for(self._original_message_id)
 
         previous_mentions: Optional[AllowedMentions] = self._state.allowed_mentions
         with handle_message_parameters(
@@ -783,8 +779,10 @@ class InteractionCallbackResponse(Generic[ClientT]):
         self._ephemeral: bool = interaction.get('response_message_ephemeral', False)
 
         self.message_id: Optional[int] = utils._get_as_snowflake(interaction, 'response_message_id')
-        # Lets Interaction.edit_original_response know which message it edits
-        self._parent._original_message_id = self.message_id
+        if self.message_id is not None:
+            self._parent._original_message_id = self.message_id
+        elif self.type is InteractionResponseType.deferred_message_update and self._parent.message is not None:
+            self._parent._original_message_id = self._parent.message.id
 
         self.activity_id: Optional[str] = interaction.get('activity_instance_id')
 

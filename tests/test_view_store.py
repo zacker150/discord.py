@@ -718,6 +718,18 @@ async def test_unguarded_edit_second_edit_after_a_deferred_command(d):
 
 
 @on_fake_clock
+async def test_unguarded_edit_edit_of_a_fetched_reply(d):
+    """Only the answer to `original_response` names the message as the reply."""
+    d.leave_out_message_ids()
+    view = Clicks('ok')
+    interaction = await d.command()
+    await interaction.response.defer()
+    await interaction.followup.send(view=view)
+    reply = await interaction.original_response()
+    assert await d.keeps_its_label(view, reply.id, lambda: reply.edit(view=view))
+
+
+@on_fake_clock
 async def test_unguarded_edit_edit_of_a_webhook_message(d):
     """Such as `interaction.followup.send` returns."""
     view = Clicks('ok')
