@@ -346,6 +346,12 @@ async def clean_up_with(client, run):
     await app_commands.CommandTree(client).set_translator(Cleanup(run))
 
 
+def reopen(client):
+    """clear() a closed client. A new connector lets it log in whether or not clear() takes care of that."""
+    client.clear()
+    client.http.connector = aiohttp.TCPConnector(limit=0)
+
+
 async def close(client):
     await ended(asyncio.create_task(client.close()), 'close()')
 
@@ -1124,6 +1130,59 @@ def test_heartbeat_thread_ends_with_the_loop(monkeypatch, heartbeat_timeout):
         thread.join(10)
 
 
+# ReopenWithoutLoop: the heartbeat thread of a client that was reopened without `async with` dies at once
+
+
+@pytest.mark.asyncio
+async def test_reopened_client_sends_heartbeats(world):
+    client = world.client()
+    task, _ = await world.connected(client)
+    await closed(client, task)
+    reopen(client)
+
+    world.gateway.interval = 20
+    task, second = await world.connected(client)
+    await until(lambda: heartbeats(second) >= 3, 'heartbeats')
+    await closed(client, task)
+
+
+@pytest.mark.asyncio
+async def test_sharded_client_restarts_after_a_cancelled_start(world):
+    # Closing leaves a message for connect() in the shard queue, which a cancelled connect() never takes
+    client = world.client(ShardedClient, shard_count=1)
+    for _ in range(2):
+        task, _ = await world.connected(client)
+        task.cancel()
+        await until(task.done, 'start() to end')
+        await close(client)
+        reopen(client)
+
+    task, connection = await world.connected(client)
+    await settle()
+    assert not task.done()
+    assert not connection.closed
+    await closed(client, task)
+
+
+@pytest.mark.asyncio
+async def test_wait_until_ready_from_before_close(world):
+    client = world.client()
+    world.server.plans.append(Plan(lose={'READY'}))
+    async with client:
+        task = world.start(client)
+        waiting = asyncio.create_task(client.wait_until_ready())
+        await world.connection(1, logged_in=True)
+        await closed(client, task)
+    reopen(client)
+    async with client:
+        task, _ = await world.connected(client)
+        try:
+            await ended(waiting, 'wait_until_ready()')
+        finally:
+            waiting.cancel()
+        await closed(client, task)
+
+
 # CloseCodeOverwritten: the close code is lost if the connection is already going down when the client reads it
 
 
@@ -1363,6 +1422,25 @@ async def test_dispatch_from_another_thread(world, own_loop):
     await closed(client, task)
 
 
+@pytest.mark.asyncio
+async def test_sharded_client_between_clear_and_start(world):
+    class Listening(ShardedClient):
+        songs = 0
+
+        async def on_song_end(self):
+            self.songs += 1
+
+    client = world.client(Listening, shard_count=1)
+    task, _ = await world.connected(client)
+    await closed(client, task)
+    client.clear()
+
+    client.dispatch('song_end')
+    await until(lambda: client.songs == 1, 'on_song_end')
+    await close(client)
+    await close(client)
+
+
 @pytest.mark.parametrize(
     ('hook', 'wait'),
     # before_identify_hook that waits for close() is under OrphanConnection
@@ -1399,6 +1477,21 @@ async def test_pauses_leave_nothing_behind(world, caplog):
 
     before = await futures_after(5)
     assert await futures_after(55) < before + 25
+    await closed(client, task)
+
+
+@pytest.mark.asyncio
+async def test_login_again_while_a_sharded_client_is_connected(world):
+    client = world.client(ShardedClient, shard_count=1)
+    task, first = await world.connected(client)
+    await client.login(world.gateway.token)
+
+    # connect() already waits for the shards' queue, so a new queue would only show the second time
+    await send(first, RECONNECT)
+    second = await world.connection(2, logged_in=True)
+    await second.seen()
+    await send(second, RECONNECT)
+    await world.connection(3, logged_in=True)
     await closed(client, task)
 
 
