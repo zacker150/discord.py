@@ -1,6 +1,6 @@
 # Discord REST test service
 
-`Rest` owns the messages, incoming webhooks, configured bot identities, quotas and request history. It accepts a clock function and does no network I/O. The three adapters share the byte parser and the same synchronous transaction. Gates, sleeps and socket operations happen outside the lock. Each request has one place in the history even when its reply never arrives. Channel messages and incoming webhooks use the same `MessageStore` as the interactions fixture. The REST layer handles routing, authorisation, nonce lookup and thread selection.
+`Rest` owns the messages, incoming webhooks, configured bot identities, quotas and request history. It accepts a clock function and does no network I/O. The three adapters use the shared `fakes.forms` parser and the same synchronous transaction. Gates, sleeps and socket operations happen outside the lock. Each request has one place in the history even when its reply never arrives. Channel messages and incoming webhooks use the same `MessageStore` as the interactions fixture. The REST layer handles routing, authorisation, nonce lookup and thread selection.
 
 ```python
 from fakes.http import AGENT, Bucket, FakeSession, Rest
@@ -15,29 +15,29 @@ async def send():
                 assert (await reply.json())["channel_id"] == "2"
 ```
 
-* `async with server(api) as base` binds 127.0.0.1 on an OS-assigned port. It patches discord.py's process-wide `Route.BASE` until cleanup. Use `patch_route=False` for independent URLs. Run blocking clients on a worker thread.
+* `async with server(api) as base` binds 127.0.0.1 on an OS-assigned port. It patches discord.py's process-wide `Route.BASE` until cleanup. Run blocking clients on a worker thread.
 * `FakeSyncSession(api)` uses the optional requests library to prepare requests and construct real Response objects. Its send method never opens a socket. `FakeSession` implements the async request context used by discord.py.
-* `api.mount(handler, ('POST', r'/interactions/[^/]+/[^/]+/callback'))` delegates to `handler.handle(method, path, query, body, now, files=None)`. It returns a status, headers and JSON value. The first matching mount wins. Paths exclude the API prefix. The query is a multidict on the wire. Both `files` and `api.requests[-1].files` map string indices to (filename, bytes) pairs. The recorded body, query and file map are snapshots. Each returned payload is a copy. Use `auth=True` for bot routes and `interaction=True` for interaction-token webhook routes. Mount ordinary command registration separately, subject to global limits.
+* `api.mount(handler, ('POST', r'/interactions/[^/]+/[^/]+/callback'))` delegates to `handler.handle(method, path, query, body, now, files=None)`. It returns a status, headers and JSON value. The first matching mount wins. It enforces its own upload allowance. The built-in channel request limit and per-file limit do not apply to mounts. Paths exclude the API prefix. The query is a multidict on the wire. Both `files` and `api.requests[-1].files` map string indices to (filename, bytes) pairs. The recorded body, query and file map are snapshots. Each returned payload is a copy. Use `auth=True` for bot routes and `interaction=True` for interaction-token webhook routes. Mount ordinary command registration separately, subject to global limits.
 * `api.requests` records the input, IP, time, plan and status. `api.replies` groups channel sends by bot. Use `api.expect(401, 404)` for intentional client errors. Unexpected 4xx responses other than quota replies, unused plans and unmet expectations fail clean context exits. A direct rules user can call `assert_clean()`.
-* Queue `Fault(502, after=True)` in `api.plans` to lose confirmation of a completed operation. A status, a response triple (use bytes for raw text), an exception, `drop`, `reset`, `hang` or `html` normally replaces the operation. `after=True` runs it first, even if it fails. `type` and `json` corrupt a real reply. Use `delay`, `body_delay` in seconds or an Event `gate` to reorder replies. Async gates must be `asyncio.Event` objects. Sync gates must be `threading.Event` objects. Session close sets its outstanding sync gates and releases waits with a connection error. Use a separate gate per session to isolate cancellation.
+* Queue `Fault(502, after=True)` in `api.plans` to lose confirmation of a completed operation. A status, a response triple (use bytes for raw text), an exception, `drop`, `reset`, `hang` or `html` normally replaces the operation. `after=True` runs it first, even if it fails. `type` and `json` corrupt a real reply. Use `delay`, `body_delay` in seconds or an Event `gate` to reorder replies. Async gates must be `asyncio.Event` objects. Sync gates must be `threading.Event` objects. Closing an async session interrupts pending I/O, including gates and delayed reads, with ServerDisconnectedError. Cancelling the caller still raises CancelledError. Sync session close sets outstanding sync gates and releases waits with a connection error. Use a separate gate per session to isolate cancellation.
 * Memory sessions wait indefinitely unless given a timeout. The async adapter accepts seconds or `aiohttp.ClientTimeout`. Its total deadline includes encoding, waiting for headers and reading the body. A socket read timeout applies to each simulated read. The sync adapter accepts seconds or (connect, read) pairs. There is no simulated connect phase. The gate and header delay share a read budget and the body gets its own. Memory sessions raise scripted Python exceptions after the specified delay.
-* A loopback server cannot transmit Python exceptions. It maps a connection reset to a TCP reset and other exceptions to an ordinary disconnect. The reset uses SO_LINGER with a zero interval. On Windows the proactor cleanup sees a close-only view of the socket so it skips shutdown. Windows can report a reset as WinError 64. A clean disconnect raises ServerDisconnectedError in aiohttp. Clients may retry idempotent requests internally.
+* A loopback server cannot transmit Python exceptions. It maps a connection reset to a TCP reset and other exceptions to an ordinary disconnect. The reset uses SO_LINGER with a zero interval. On Windows the proactor cleanup sees a close-only view of the socket so it skips shutdown. Windows can report a reset as WinError 64. A clean disconnect raises ServerDisconnectedError in aiohttp. Clients may retry idempotent requests internally. A disconnected peer can abandon a delayed body without a cleanup error. Exceptions raised by rules or a mounted handler still fail cleanup.
 * The virtual clock avoids Windows socket pairs for memory tests. Real asyncio loops still use CPython's socketpair during construction. The generated network examples reuse a loop to reduce socket churn.
 
 ## Evidence by rule
 
-The source key and section identify the short quotation in each row. The 48 rows cover the REST surface in this suite. Counts overlap across methods. There are 14 TLC rows, 36 conformance rows, 16 schema rows, 18 fuzz rows and 12 unchecked groups. **TLC** means an action or property in Rest.tla. **Conformance** means full graph replay for the modeled part of a row and executable examples for its other cases. **Schema** checks required fields, nullable values and types against the shared field tables or the small response structures checked here. **Fuzz** refers to the generated properties below. Each row has one ID even when several methods apply. D rows are harness contracts. N rows list limits to coverage.
+The source key and section identify the short quotation in each row. The 48 rows cover the REST surface in this suite. Counts overlap across methods. There are 14 TLC rows, 36 conformance rows, 16 schema rows, 24 fuzz rows and 12 unchecked groups. **TLC** means an action or property in Rest.tla. **Conformance** means full graph replay for the modeled part of a row and executable examples for its other cases. **Schema** checks required fields, nullable values and types against the shared field tables or the small response structures checked here. **Fuzz** refers to the generated properties below. Each row has one ID even when several methods apply. D rows are harness contracts. N rows list limits to coverage.
 
 | ID | Page and section | Short quote | Observable behavior | Checks |
 |---|---|---|---|---|
 | R1 | Rates, introduction | “top-level resources” | Method and path can share a bucket hash. Partition usage by principal and channel, guild, webhook ID or ID with token. The hash excludes that resource. TLC covers one IP, a fixed hash, two channel IDs and two aliases on one channel. | TLC, conformance, fuzz |
 | R2 | Rates, Header Format | “Epoch time” | Optional limit, remaining, reset in Unix seconds, reset-after in seconds with millisecond precision and bucket. Success consumes capacity. Expiry reopens it. TLC checks a two-use limit over two integer ticks. Decimal headers and live arrivals use Python tests. | TLC, conformance, fuzz |
 | R3 | Rates, Exceeding A Rate Limit | “retry_after” | HTTP 429, message, float seconds, global boolean and optional integer code. Retry-After in seconds. Scope user, shared or global only on 429. Only global sets Global. Shared can have remaining capacity and a separate deadline. TLC checks scope, remaining capacity and retry ticks with coincident shared and individual windows. The separate shared deadline and header representation use examples. | TLC, conformance, schema, fuzz |
-| R4 | Rates, Global Rate Limit | “50 requests per second” | One global budget per bot across routes, per IP without Authorization. Interaction callbacks and marked followups are exempt. TLC covers one principal, three requests per tick and one exempt callback. | TLC, conformance |
-| R5 | Rates, Invalid Request Limit | “10,000 per 10 minutes” | Count 401, 403, user and global 429 by IP. A temporary restriction affects subsequent requests. TLC uses a threshold of two over two ticks. The full threshold has an example. | TLC, conformance |
-| R6 | Rates, Invalid Request Limit | “not counted” | Shared 429 does not increment the invalid count. Other statuses such as 400 and 404 stay out of this counter. TLC checks shared denials and blocked traffic. Webhook errors are in a separate projection. | TLC, conformance |
+| R4 | Rates, Global Rate Limit | “50 requests per second” | One global budget per bot ID across routes and configured token aliases. Requests without a recognized bot use the IP budget. Interaction callbacks and marked followups are exempt. TLC covers one principal, three requests per tick and one exempt callback. | TLC, conformance, fuzz |
+| R5 | Rates, Invalid Request Limit | “10,000 per 10 minutes” | Count 401, 403, user and global 429 by IP. A temporary restriction affects subsequent requests. TLC uses a threshold of two over two ticks. The full threshold has an example. | TLC, conformance, fuzz |
+| R6 | Rates, Invalid Request Limit | “not counted” | Shared 429 does not increment the invalid count. Other statuses such as 400 and 404 stay out of this counter. TLC checks shared denials and blocked traffic. Webhook errors are in a separate projection. | TLC, conformance, fuzz |
 | A1 | Reference, API Versioning | “400 Bad Request” | Versioned or default API path. Accept v6–10, including deprecated versions. Discontinued v3–5 fail with 400. | conformance |
-| A2 | Reference, Authentication | “Authorization” | Protected routes require Bot and a configured identity. Missing and unknown credentials return 401. TLC covers an unauthorised route only. | TLC, conformance |
+| A2 | Reference, Authentication | “Authorization” | Protected routes require Bot and a configured identity. Missing and unknown credentials return 401. TLC covers an unauthorised route only. | TLC, conformance, fuzz |
 | A3 | Reference, User Agent | “DiscordBot” | The documented DiscordBot identifier includes a URL, comma and version. The default accepts deviations. The strict option enforces the format. | conformance |
 | A4 | Reference, Content Type | “application/json” | Decode UTF-8 JSON, URL-encoded forms or multipart for requests with bodies. Reject invalid types with 50035. | conformance, fuzz |
 | A5 | Reference, Boolean Query Strings | “True” | Accept True, true, 1 and False, false, 0 for wait and with_components. Reject other spellings. | conformance, fuzz |
@@ -45,10 +45,10 @@ The source key and section identify the short quotation in each row. The 48 rows
 | A7 | Reference, Error Messages | “Invalid Form Body” | Validation errors contain 50035, message and nested field or index errors with code and message at each leaf. | conformance, schema, fuzz |
 | A8 | Codes, HTTP and JSON | “Method not allowed” | 200 for success with JSON, empty 204, 400 invalid input, 401 unauthenticated, 403 forbidden, 404 missing, 405 wrong method on known resources, 429 limited and scripted 5xx. JSON errors carry a numeric code and string message. TLC covers the modeled successes, denials, missing targets, empty sends and 502. The other codes use examples. | TLC, conformance, schema, fuzz |
 | L1 | User, Get Current User | “requester's account” | GET /users/@me returns the authenticated bot user. Distinct configured tokens can select different users. | conformance, schema |
-| L2 | Application, Get Current Application | “requesting bot user” | GET /applications/@me returns the bot's application, also available on the configured legacy alias. | conformance, schema |
+| L2 | Application, Get Current Application | “requesting bot user” | GET /applications/@me returns the bot's application, also available on the legacy OAuth2 alias. | conformance, schema |
 | L3 | Gateway, Get Gateway | “WSS URL” | GET /gateway returns a URL without requiring credentials. The default host is deliberately non-routable. | conformance, schema |
 | L4 | Gateway, Get Gateway Bot and Session Start Limit | “Number of milliseconds” | A bot token is required. Return URL, shard recommendation and integer total, remaining, reset_after in ms and max_concurrency per five seconds. The fixture supplies the snapshot. | conformance, schema |
-| W1 | Webhook, Get, Modify and Delete Webhook with Token | “returns no user” | Incoming webhook metadata supports GET, PATCH and DELETE. A token needs no Authorization, hides the creator and cannot move a hook. Delete is permanent and returns 204. TLC covers deletion and later denial. | TLC, conformance, schema |
+| W1 | Webhook, Get, Modify and Delete Webhook with Token | “returns no user” | Incoming webhook metadata supports GET, PATCH and DELETE. A token needs no Authorization, hides the creator and cannot move a hook. Delete is permanent and returns 204. TLC covers deletion and later denial. | TLC, conformance, schema, fuzz |
 | W2 | Webhook, Execute Webhook | “defaults to false” | A send with wait returns the message and 200. Otherwise 204 has no body. Files force wait. Quiet sends can be lost by choice. With `with_components` enabled, unowned hooks may include only non-interactive components. TLC covers ordinary successful sends with and without a reply body. | TLC, conformance, schema, fuzz |
 | W3 | Webhook, Execute Webhook | “automatically be unarchived” | A registered thread must belong to the webhook channel. Only successful delivery reopens it. Forum and media fixtures require a thread ID or a new thread name. Codes 220001–3 distinguish missing, conflicting and misplaced parameters. | conformance, fuzz |
 | W4 | Codes, JSON | “Unknown webhook” | Unknown or deleted hooks give 404 with 10015. A bad token gives 401 with 50027 by default. TLC uses one live token, one bad token and a deleted hook. | TLC, conformance, fuzz |
@@ -56,16 +56,16 @@ The source key and section identify the short quotation in each row. The 48 rows
 | M1 | Message, Create Message and Webhook, Execute Webhook | “2000 characters” | Channel and webhook sends require content or supported media. Empty sends use 50006. Channel creates enforce 25 MiB per request. Webhook ID and author reflect the source. TLC distinguishes empty and nonempty text on one webhook. | TLC, conformance, schema, fuzz |
 | M2 | Message, Edit Message and Delete Message | “original message author” | The author can edit and delete. Another bot without moderation rights receives 403. Edits set an ISO8601 time. | conformance, schema |
 | M3 | Message, Create Message | “enforce_nonce” | String or integer nonce up to 25 characters. Reusing a recent nonce for the same author with enforcement returns the prior message. | conformance, fuzz |
-| M4 | Message, Allowed Mentions | “max 100” | By default channel messages parse users, roles and everyone. Webhooks parse users. Respect explicit lists, reject overlap with parse and recompute on content edit. | conformance, schema |
+| M4 | Message, Allowed Mentions | “max 100” | By default channel messages parse users, roles and everyone. Ordinary incoming webhooks also parse all three categories. Interaction responses have separate rules. Respect explicit lists, reject overlap with parse and recompute on content edit. | conformance, schema |
 | M5 | Message, Embed Limits | “6000 characters” | At most 10 embeds and 25 fields each. Trim and check title, description, field names and values, author and footer plus the aggregate. Force rich type and strip server-set media metadata. | conformance, schema |
 | M6 | Message, Message Flags and Edit Message | “SUPPRESS_EMBEDS” | Suppressed embeds return when the flag clears. Incoming webhooks require application ownership for interactive components. Components V2 excludes ordinary content, embeds, polls and retained webhook files. Edits can clear fields with null. V2 stays set. | conformance |
 | F1 | Reference, Uploading Files | “files[n]” | Form fields or payload_json and uniquely indexed file parts with Content-Disposition and filename. Preserve file bytes and associate placeholder IDs. | conformance, fuzz |
 | F2 | Reference, Uploading Files and Codes, JSON | “20 MiB” | Default per-file limit and at most ten attachments. Return 50045 or 30015 on overflow. | conformance |
-| F3 | Message, Attachment Request Structure and Reference, Editing Message Attachments | “is_spoiler” | Keep only listed old attachments, resolve new file IDs, update descriptions and spoiler flags. Validate returned attachment metadata. | conformance, schema, fuzz |
+| F3 | Message, Attachment Request Structure and Reference, Editing Message Attachments | “is_spoiler” | Editing with an explicit list keeps only listed attachments. Without a list, uploads append. Resolve new file IDs and update descriptions and spoiler flags. Validate returned attachment metadata. | conformance, schema, fuzz |
 | D1 | Codes, HTTP | “502” | Script failure, reset or disconnect before or after work. A completed send persists despite a lost reply. TLC covers 502 before and after a send. Connection outcomes use transport tests. | TLC, conformance, fuzz |
 | D2 | Reference, Consistency | “any order” | Hold replies, hang until cancellation, delay bodies, corrupt JSON or content type and serve an HTML restriction. | conformance |
 | D3 | Test contract | — | Unexpected requests fail cleanup unless explicitly expected. | conformance, fuzz |
-| D4 | Test contract | — | Mount a synchronous handle method on any adapter. Forward parsed multipart files and repeated query keys. Preserve the handler response through the quota layer. | conformance |
+| D4 | Test contract | — | Mount a synchronous handle method on any adapter. Forward parsed multipart files and repeated query keys. The handler enforces its upload limit. The generated quota histories use a mounted callback. Preserve the handler response through the quota layer. | conformance, fuzz |
 | N1 | Rates, introduction and Invalid Request Limit | “inaccurate” | Emoji quotas, sanctions on repeated webhook 404s, app-specific grants and account revocation are outside the fixture. No general thresholds are specified. | not checked |
 | N2 | Reference, Authentication and Encryption | “Bearer” | OAuth scopes, Basic credentials and TLS negotiation require a different identity or transport fixture. The server is local HTTP. | not checked |
 | N3 | Reference, API Versioning and Array Query Strings | “multiple instances” | Historical payload formats, undocumented future versions and endpoint-specific arrays are outside v10 examples. Repeated keys remain available to mounts. | not checked |
@@ -74,7 +74,7 @@ The source key and section identify the short quotation in each row. The 48 rows
 | N6 | User, Get Current User and Application, Edit Current Application | “identify” | Scope-dependent fields, profile and application edits, guild membership, connections and install flows are unrelated to bot login. | not checked |
 | N7 | Webhook, Create Webhook and Get Guild Webhooks | “MANAGE_WEBHOOKS” | The fixture seeds incoming hooks. Creation restrictions, listing, permission resolution, audit reasons, follower hooks, avatar hashing, Slack and GitHub compatibility routes and gateway events are outside this service. | not checked |
 | N8 | Webhook, Execute Webhook | “with_components” | Component layout details and interaction token rules have separate tests. Forum tags, thread membership and avatar URL resolution require other resources. | not checked |
-| N9 | Message, Create Message and Message Reference | “SEND_MESSAGES” | Guild permissions, intent redaction, forwards, shared themes, poll structure, sanitization and gateway delivery require richer state. The HTTP checks do not cover the shared store’s reply, voice and sticker rules. | not checked |
+| N9 | Message, Create Message and Message Reference | “SEND_MESSAGES” | Guild permissions, intent redaction, forwards, shared themes, poll structure, sanitization and gateway delivery require richer state. HTTP examples check initial poll results, IDs and expiry. Other poll rules and the shared store’s reply, voice and sticker behavior have separate tests. | not checked |
 | N10 | Message, Allowed Mentions and Embed Object | “push notification” | No notification side effects, markdown parsing, link previews, URL deduplication, file rendering, media scans or attachment expiry. Component mention handling belongs to the shared tests. | not checked |
 | N11 | Message, Get Channel Messages and Bulk Delete Messages | “newest to oldest” | No history pages, search, bulk delete, crossposts, pins or reactions. Single-message operations are the surface under test. | not checked |
 | N12 | Codes, HTTP and JSON | “304” | Cache validators, create-only status 201 and error codes for unrelated resources require other routes. The fake implements the errors listed above. | not checked |
@@ -84,10 +84,10 @@ The source key and section identify the short quotation in each row. The 48 rows
 The source pages give examples of headers and errors. They do not fix every policy below. Inject a handler or a response triple for other behaviors.
 
 * No per-route quota is presumed. `Limits.bind` takes concrete bucket names, ceilings, windows and optional shared ceilings. The last matching binding wins. By default the public hash also names the balance. Set `Bucket.identity` to preserve a balance across a hash change or select a fresh balance for the same public hash. A lower limit never reports negative capacity. A binding can group multiple methods. The default fixed window starts on first use. `aligned=True` aligns it to multiples of its length since the Unix epoch. The global check charges before the route check. The route check precedes the shared check. `charge_shared=False` preserves the individual balance on shared denial. `with_token=False` keys all webhook requests by ID alone.
-* `global_limit` defaults to 50 per second. `global_until` forces a global block through a Unix timestamp. `invalid_limit` and `invalid_seconds` default to 10000 and 600. The open-left rolling interval blocks subsequent requests until the count drops below the limit. A blocked request does not extend it. `restricted` supplies the restriction response, default HTML 429. Discord gives no duration for the restriction.
-* `headers=False` omits bucket headers. `via` defaults to `1.1 google`, which the library uses to classify a limit. None omits it. None of the eight pages specifies Via. `code` optionally adds an integer to the JSON 429. `rounding` accepts Decimal rounding modes. Defaults round positive deltas and epoch timestamps up to the next millisecond and Retry-After up to integer seconds. Every positive delta reports at least one millisecond even with floor rounding. Reset comparisons use the unrounded deadline. The default `grace=0` expires at equality. `grace=0.001` allows a request one millisecond early for compatibility with the legacy harness.
-* A measurement supplied on 2026-12-30 found HTTP 200 on GET /users/@me both without the comma and without DiscordBot. The default `agent='allow'` accepts both. `agent='strict'` chooses a 403 with 40333 on invalid agents. This status is a fixture choice. The six accepted boolean spellings come from the reference. Rejecting every other spelling is a fixture choice. `default_version=10` is a fixture choice because the retrieved Markdown has no default marker. `legacy_application=False` disables the OAuth2 alias used by older clients. `bots` maps synthetic token strings to IDs. The default is bot → 1. A configured bot uses the same ID for its application. `gateway`, `shards` and `session_start` are fixtures. A loop clock below Discord's epoch gets `clock_epoch` seconds added for REST timestamps. By default this offset is 1700000000. Mounted handlers receive the original clock.
-* `bad_token_status=401` chooses the HTTP mapping for 50027. `require_thread=False` allows fetching a known thread message without its thread ID. `save_quiet=False` validates the message and simulates loss before storage for an ordinary quiet send. A file upload still forces a response. Seed existing threads in `api.threads` with a string parent_id and archived status. A missing or mismatched thread gives a validation error. `nonce_seconds=180` chooses a duration for the unspecified few minutes of nonce reuse. `file_size` selects a per-file allowance. Error wording, precedence between multiple bad fields and the inner validation code are illustrative. Use scripted replies for other combinations.
+* `global_limit` defaults to 50 per second. `global_until` forces a global block through a Unix timestamp. `invalid_limit` and `invalid_seconds` default to 10000 and 600. The open-left rolling interval blocks subsequent requests until the count drops below the limit. A blocked request does not extend it. The restriction returns HTML with status 429. Discord gives no duration for the restriction.
+* `headers=False` omits bucket headers. `via` defaults to `1.1 google`, which the library uses to classify a limit. None omits it. None of the eight pages specifies Via. `code` optionally adds an integer to the JSON 429. `rounding` accepts Decimal rounding modes. Defaults round positive deltas and epoch timestamps up to the next millisecond and Retry-After up to integer seconds. Every positive delta reports at least one millisecond even with floor rounding. Reset comparisons use the unrounded deadline. The default `grace=0` expires at equality. `grace=0.001` allows a request one millisecond early for compatibility with the legacy harness. It covers ordinary windows and forced global blocks. It does not affect invalid-request expiry.
+* A measurement supplied on 2026-12-30 found HTTP 200 on GET /users/@me both without the comma and without DiscordBot. The default `agent='allow'` accepts both. `agent='strict'` chooses a 403 with 40333 on invalid agents. This status is a fixture choice. The six accepted boolean spellings come from the reference. Rejecting every other spelling is a fixture choice. Unversioned requests use v10. The retrieved Markdown has no default marker. The OAuth2 application alias is available to older clients. `bots` maps synthetic token strings to IDs. The default is bot → 1. A configured bot uses the same ID for its application. The gateway URL is fixed. The `shards` and `session_start` fixtures supply bot metadata. A loop clock below Discord's epoch gets `clock_epoch` seconds added for REST timestamps. By default this offset is 1700000000. Mounted handlers receive the original clock.
+* `bad_token_status=401` chooses the HTTP mapping for 50027. `require_thread=False` allows fetching a known thread message without its thread ID. `save_quiet=False` validates the message and simulates loss before storage for an ordinary quiet send. A file upload still forces a response. Seed existing threads in `api.threads` with a string parent_id and archived status. A missing or mismatched thread gives a validation error. The nonce interval is 180 seconds, a fixture value for the unspecified few minutes of reuse. `file_size` selects the built-in per-file allowance. Error wording, precedence between multiple bad fields and the inner validation code are illustrative. Use scripted replies for other combinations.
 * TLS failures, TCP timing, delays and response loss are transport scenarios. The docs do not specify the order or frequency of those faults. Only the explicitly selected plan applies. Scripted replies bypass normal validation and counting unless the underlying request runs first.
 
 ## Formal checks
@@ -97,6 +97,7 @@ The source pages give examples of headers and errors. They do not fix every poli
 * The quota projection counts one principal at one IP. Two aliases on channel A distinguish a route from a bucket. Channel B has the same hash but its own capacity and a shared sublimit. Two uses per two ticks distinguish available, last and exhausted. Three global requests per tick let the individual limit fail first. Two invalid replies in two ticks distinguish a new, aging, expired or blocking error. Tick advances time even when blocked.
 * The webhook projection retains a live bit and the latest target, absent, sent or edited. Older IDs are outside this input alphabet. Each request advances a second to decouple global limits. A failed confirmation after execution replaces any underlying reply. The webhook and quota projections are disjoint. A request outstanding across a reset is outside both. The graph checks that an already deleted webhook stays deleted.
 * Weak fairness requires only quota time to advance. Refill requires global exhaustion eventually to clear. Reopen checks the countdown on every tick and releases expired route capacity. There is no assumption of retry or eventual delivery.
+* The `Contracts` invariant checks enabledness for each of the 17 inputs in both projections. It requires an enabled successor and rules out any successor with a different state, action ID or answer, including self-loops. The contract uses the starting balances, deadlines, error ages, webhook liveness and target directly. It specifies the fields that stay unchanged as well as the writes. It does not call the transition helpers for its expectations.
 * The graph has 1,062 distinct states, 7,593 edges including 548 self-loops and all 17 inputs. The largest shortest distance from either initial state is eight edges or nine states including the initial state. Parallel TLC search depth depends on scheduling.
 
 ### Replay abstraction
@@ -107,9 +108,11 @@ Replay constructs all outgoing inputs independently and compares each observed s
 
 Three prefixes per initial state use zero, one or three prior requests. They vary expired quota entries and older webhook messages without changing the initial projection. The request history remains intact along every path. This gives 22,779 edge comparisons. The abstraction assumes that older messages, earlier history, and absolute clock offsets beyond these samples cannot affect the next projected result. Exhausting this finite graph does not establish that assumption for arbitrary histories.
 
+Generated histories check this assumption separately. One reference counts spends from channel arrival times and records invalid responses by second. A second keeps every issued message ID, including deleted IDs and writes with lost confirmations. Reads and edits can select older IDs. Each step compares complete replies and the projected counters or full message map. The references do not use the graph. Fixed cases cover a forbidden request spending the last global slot, repeated callbacks, retry after a lost confirmation, repeated edits, lookup by the retry ID and lookup by the earlier ID.
+
 ### Model checks
 
-TLC generated 7,595 states including two initial states in three seconds. Each negative configuration checks its named property in isolation. Distinct counts at the first failure depend on exploration order. Wall time includes the runner’s launch interval.
+TLC generated 7,595 states including two initial states in three seconds. Each negative configuration checks its named property in isolation. Distinct counts at the first failure depend on exploration order. An initial failure stops during initialization before TLC prints a distinct-state count. Runner time includes launch overhead.
 
 | Fault | Change | Failed property | Distinct states | Runner seconds |
 |---|---|---|---:|---:|
@@ -119,14 +122,64 @@ TLC generated 7,595 states including two initial states in three seconds. Each n
 | 4 | Return a message for a quiet send | Quiet | 192 | 6 |
 | 5 | Freeze global consumption across ticks | Refill | 903 | 6 |
 | 6 | Deliver before a pre-delivery failure | Before | 25 | 6 |
-| 7 | Count shared denials as invalid | Accounting | 99 | 6 |
+| 7 | Count shared denials as invalid | Accounting | 106 | 6 |
 | 8 | Always report two remaining | Capacity | 57 | 6 |
-| 9 | Report 999 seconds for a one-second global limit | Retry | 172 | 6 |
+| 9 | Report 999 seconds for a one-second global limit | Retry | 178 | 6 |
 | 10 | Lose a write when confirmation fails | After | 27 | 6 |
 | 11 | Keep channel A exhausted | Reopen | 83 | 6 |
 | 12 | Combine the channel balances | Separate | 52 | 6 |
-| 13 | Globally deny interaction callbacks | Served | 170 | 6 |
+| 13 | Globally deny interaction callbacks | Served | 176 | 6 |
 | 14 | Ignore webhook deletion | Deleted | 21 | 6 |
+| 15 | Ignore a successful edit | Contracts | 37 | 6 |
+| 16 | Ignore message deletion | Contracts | 44 | 6 |
+| 17 | Deliver with an invalid token | Contracts | initial | 6 |
+| 18 | Mislabel an unknown message | Contracts | initial | 6 |
+| 19 | Lose a waited send | Contracts | initial | 6 |
+| 20 | Never spend global capacity | Contracts | initial | 6 |
+| 21 | Discard the invalid log on tick | Contracts | 68 | 6 |
+| 22 | Disable shared denials | Contracts | 75 | 6 |
+| 23 | Report zero reset delay | Contracts | initial | 6 |
+| 24 | Never spend route capacity | Contracts | initial | 6 |
+| 25 | Erase the target on webhook deletion | Contracts | 37 | 6 |
+| 26 | Report success for an invalid token | Contracts | initial | 6 |
+| 27 | Hide a pre-delivery 502 | Contracts | initial | 6 |
+| 28 | Increase the invalid threshold | Contracts | 121 | 6 |
+| 29 | Clear older errors on each request | Contracts | 142 | 6 |
+| 30 | Refund a forbidden request | Contracts | initial | 6 |
+| 31 | Disable the forbidden route | Contracts | initial | 6 |
+| 32 | Enable a quota action on the webhook projection | Contracts | initial | 6 |
+| 33 | Mislabel a route alias | Contracts | initial | 6 |
+| 34 | Report 403 for a missing identity | Contracts | initial | 6 |
+| 35 | Always read the original content | Contracts | 80 | 6 |
+| 36 | Mislabel an empty send | Contracts | initial | 6 |
+| 37 | Revoke the hook on message deletion | Contracts | initial | 6 |
+| 38 | Mark the target edited on hook deletion | Contracts | initial | 6 |
+| 39 | Reduce the global threshold | Contracts | 68 | 6 |
+| 40 | Shorten the initial route window | Contracts | initial | 6 |
+| 41 | Discard the countdown on the first tick | Contracts | 57 | 6 |
+| 42 | Allow a forbidden request | Contracts | initial | 6 |
+
+### Boundary and field checks
+
+The conformance examples use the following pairs. Sizes refer to bytes. The request-size check supplies the encoded length to the rules directly. The file-size check supplies real byte strings.
+
+| Input | At the limit | Beyond the limit |
+|---|---|---|
+| Global requests per second | 50 served | 51st denied |
+| Invalid requests per IP | 10,000th counted | Next request blocked until the oldest entries expire at 600 seconds |
+| File | 20 MiB | One extra byte gives 50045 |
+| Channel request | 25 MiB | One extra byte gives 40005 |
+| Attachments | 10 | 11 gives 30015 |
+| Channel ID | 2⁶⁴ − 1 | 2⁶⁴ gives 50035 |
+| Content and nonce | 2,000 and 25 characters | One extra character gives 50035 |
+| Explicit user and role mentions | 100 each | 101 gives 50035 |
+| Embeds and fields per embed | 10 and 25 | One extra gives 50035 |
+| Embed title, author name and field name | 256 characters | 257 gives 50035 |
+| Embed description, footer and field value | 4,096, 2,048 and 1,024 characters | One extra character gives 50035 |
+| Combined embed text | 6,000 characters | 6,001 gives 50035 |
+| Attachment description | 1,024 characters | 1,025 gives 50035 |
+
+Field checks compare returned values for gateway shards and all four session-start fields, webhook name, avatar and channel, message author and application ID, text, TTS, flags, nonce, components, embed fields, attachment names, sizes and descriptions. A handler that edits its arguments leaves the recorded query, body and file map intact.
 
 ## Generated cases and mutations
 
@@ -144,12 +197,14 @@ Each property has a deterministic short profile of 12 examples and a long profil
 | sync_client | Real SyncWebhook uploads, edits and deletes in threads | 200 |
 | http_client | Real HTTPClient retries a 502 with a nonce across fractional windows | 200 |
 | real_clock | Live timestamps and reset decisions agree with observed arrival times | 200 |
+| quota_history | All seven quota inputs, repeated requests and ticks against an independent log | 200 |
+| webhook_history | All ten webhook inputs and targeted retries, edits and reads by ID against a separate message map | 200 |
 
-`mutate.py` runs the original test for each target, then loads one source change at a time into a fresh Python module. It checks the evidence for each implemented rule group. It leaves the source tree unchanged. All 110 selected mutations of HTTP and shared message rules were detected. None survived. The cases include the 23 independent review changes, adapted to the shared store. The resource-type mutation uses a synthetic mounted route to exercise the namespace policy. An additional case tests ignoring a valid channel move separately from skipping validation of an invalid move. A killed mutant means the targeted check fails. The mutation count covers only these selected errors.
+`mutate.py` runs the original test for each target, then loads one source change at a time into a fresh Python module. It checks the evidence for each implemented rule group. It leaves the source tree unchanged. All 138 selected mutations of the REST service, form parser and shared message rules were detected. None survived. They include both size boundaries, cross-webhook reads, duplicate bot identities, mutable handler inputs, timeouts, disconnects, a refunded 403 and stale reads after retries or repeated edits. The resource-type mutation uses a synthetic mounted route to exercise the namespace policy. An additional case tests ignoring a valid channel move separately from skipping validation of an invalid move. A killed mutant means the targeted check fails. The mutation count covers only these selected errors.
 
 ## Client findings
 
-The Python 3.14 root suite has 556 passing tests and seven expected failures. Four strict expected failures belong to HTTP. Python 3.8.10 has 43 passing HTTP tests with aiohttp 3.7.4 and yarl 1.0.0 and those same four expected failures. The real client tests isolate the documented User-Agent format by using explicit headers or the permissive fixture policy in unrelated scenarios.
+The Python 3.14 root suite has 593 passing tests and six expected failures. Four strict expected failures belong to HTTP. Python 3.8.10 has 52 passing HTTP tests with aiohttp 3.7.4 and yarl 1.0.0 and those same four expected failures. The real client tests isolate the documented User-Agent format by using explicit headers or the permissive fixture policy in unrelated scenarios.
 
 | Test | Observation |
 |---|---|
@@ -165,17 +220,17 @@ Run these commands from the repository root on a supported Python with the voice
 ```sh
 python -m pytest tests/test_fakes_http*.py
 FAKES_HTTP_LONG=1 python -m pytest tests/test_fakes_http_fuzz.py --hypothesis-show-statistics
-python specs/fakes-http/mutate.py
+python "$GUARD" python specs/fakes-http/mutate.py
 ```
 
-The sync examples skip if requests is absent. Tests with real library clients use strict xfails for the User-Agent format in HTTPClient, missing DiscordBot identification in Webhook and SyncWebhook, and the RuntimeError after five sync server errors. The fake does not patch library behavior.
+The audit uses the external memory guard `$GUARD` for intentionally broken code. Outside the audit environment, omit the `python "$GUARD"` prefix. The sync examples skip if requests is absent. Tests with real library clients use strict xfails for the User-Agent format in HTTPClient, missing DiscordBot identification in Webhook and SyncWebhook, and the RuntimeError after five sync server errors. The fake does not patch library behavior.
 
-From `specs/fakes-http`, use the audit's external TLC runner and a scratch directory. The second graph command generates 14 negative configurations in scratch and submits them together. Each checks one property.
+From `specs/fakes-http`, use the audit's external TLC runner and a scratch directory. The second graph command generates 42 negative configurations in scratch and submits them together. Each checks one property.
 
 ```sh
 python "$TLC_RUNNER" --heap 512m -dump dot,actionlabels "$SCRATCH/rest.dot" -config Rest.cfg Rest.tla
 python graph.py "$SCRATCH/rest.dot"
-python graph.py "$TLC_RUNNER" "$SCRATCH/mutants"
+python "$GUARD" python graph.py "$TLC_RUNNER" "$SCRATCH/mutants"
 git diff -- graph.json
 ```
 
