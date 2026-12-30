@@ -152,8 +152,14 @@ class Rig:
         guild = types.SimpleNamespace(id=1, voice_client=None, me=types.SimpleNamespace(voice=None))
         guild.change_voice_state = self.change_voice_state
         channel = types.SimpleNamespace(id=10, guild=guild, _get_voice_client_key=lambda: (1, 'guild_id'))
-        connection = types.SimpleNamespace(loop=self.loop, user=None, _remove_voice_client=lambda key: None)
-        self.vc = VoiceClient(types.SimpleNamespace(loop=self.loop, _connection=connection), channel)
+        connection = types.SimpleNamespace(
+            loop=self.loop,
+            user=None,
+            _remove_voice_client=lambda key: None,
+            _forget_voice_client=lambda voice: None,
+        )
+        client = types.SimpleNamespace(loop=self.loop, _connection=connection, is_closed=lambda: False)
+        self.vc = VoiceClient(client, channel)
         self.state = self.vc._connection
         self.state.mode = 'aead_xchacha20_poly1305_rtpsize'
         self.state.secret_key = [1] * 32
