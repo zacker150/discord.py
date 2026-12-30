@@ -1316,10 +1316,10 @@ def test_closed_client_in_a_second_event_loop(monkeypatch, method):
         # There was no clear(), so the client is closed and there is nothing to do
         async with FakeGateway.run(monkeypatch) as gateway:
             if method == 'connect':
-                await client.connect()
+                await ended(asyncio.create_task(client.connect()), 'connect() to return')
             else:
                 client.http.connector = aiohttp.TCPConnector(limit=0)
-                await client.start('token')
+                await ended(gateway.start(client), 'start() to return')
                 await client.http.close()
             assert gateway.history == []
 
