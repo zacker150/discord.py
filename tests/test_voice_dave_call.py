@@ -9,6 +9,7 @@ import pytest
 pytest.importorskip('davey')
 pytest.importorskip('nacl')
 
+from discord import voice_state
 from discord.player import AudioSource
 from fake_voice_server import (
     ALICE,
@@ -358,3 +359,44 @@ async def test_bot_recovers_from_a_damaged_welcome_after_an_overtaken_downgrade(
         assert len(voice.key_packages()) == packages + 1
         assert await group.admit(5)
         assert await group.heard() == 'heard'
+
+
+# --- Accepting unencrypted audio after a downgrade -------------------------
+
+
+@pytest.fixture
+def no_grace_period(monkeypatch):
+    """The end of passthrough takes effect at once, not after ten seconds."""
+
+    class Session:
+        def __init__(self, *args):
+            self.dave = original(*args)
+
+        def __getattr__(self, name):
+            return getattr(self.dave, name)
+
+        def set_passthrough_mode(self, enabled, expiry):
+            self.dave.set_passthrough_mode(enabled, expiry if enabled else 0)
+
+    original = voice_state.davey.DaveSession
+    monkeypatch.setattr(voice_state.davey, 'DaveSession', Session)
+    yield
+    # Before the fake server's own sessions are used again.
+    monkeypatch.undo()
+
+
+@pytest.mark.parametrize(
+    'executed, transition_id',
+    [(True, 0), (True, 4), (False, 0), (False, 4)],
+)
+async def test_encrypted_call_stops_accepting_plaintext(no_grace_period, executed, transition_id):
+    async with FakeDiscord() as discord:
+        voice, group = await join(discord)
+        voice.send(PREPARE_TRANSITION, {'transition_id': 3, 'protocol_version': 0})
+        if executed:
+            voice.send(EXECUTE_TRANSITION, {'transition_id': 3})
+        voice.send(PREPARE_EPOCH, {'epoch': 1, 'protocol_version': 1})
+        await voice.settle()
+        assert await group.admit(transition_id)
+        assert await group.heard() == 'heard'
+        assert not discord.state.dave_session.can_passthrough(ALICE)

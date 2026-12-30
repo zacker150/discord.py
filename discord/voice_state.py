@@ -395,11 +395,13 @@ class VoiceConnectionState:
             if old_version != self.dave_protocol_version and self.dave_protocol_version == 0:
                 self.dave_downgraded = True
                 _log.info('DAVE Session downgraded')
-            elif self.dave_protocol_version > 0 and self.dave_downgraded:
-                self.dave_downgraded = False
+            elif self.dave_protocol_version > 0:
+                # Always: a downgrade that was announced and never executed opened it too. This never extends it.
                 if self.dave_session:
                     self.dave_session.set_passthrough_mode(False, 10)
-                _log.info('DAVE Session upgraded')
+                if self.dave_downgraded:
+                    self.dave_downgraded = False
+                    _log.info('DAVE Session upgraded')
 
     async def voice_state_update(self, data: GuildVoiceStatePayload) -> None:
         channel_id = data['channel_id']
