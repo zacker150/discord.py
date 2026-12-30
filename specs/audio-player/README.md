@@ -208,6 +208,8 @@ configuration.
   `test_stop_in_the_middle_of_an_ogg_page_is_not_an_error` and `test_real_ffmpeg` do.
 - The moment between loading the source and noting it for `stop()`. The model makes that one step, and assumes that `stop()`
   reaches the source being read. `test_stop_reaches_a_source_that_is_replaced_as_its_read_begins` covers it.
+- The settings of the encoder. The model only knows whether there is one.
+  `test_setting_a_source_does_not_replace_the_encoder_of_the_next_audio` covers them.
 - Encryption, packet contents and timing. How the connection itself recovers.
 - The user's `stderr` object failing. Child processes that ffmpeg itself starts.
 - Exceptions that aren't `Exception`, such as SystemExit, raised in a source or in `after`.
