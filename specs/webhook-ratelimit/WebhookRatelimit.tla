@@ -84,8 +84,12 @@ Sync == mode = "sync"
 Has(bug) == bug \notin Fixed
 
 \* A reply can name two deadlines:
-\*   "quota"  the header X-Ratelimit-Reset-After, with "0 requests left"
-\*   "retry"  retry_after in the body of a 429
+\*   "quota"  the header X-Ratelimit-Reset-After, with "0 requests left": the time
+\*            when ALL requests of the limit are free again
+\*   "retry"  retry_after in the body of a 429: the time when the NEXT one is
+\* A 429 can name both. Then only "retry" counts: from then on, a request is no
+\* longer too early. "quota" counts if the body has no usable retry_after, or
+\* never arrives. So how long a 429 lasts is known only at the end of its body.
 \* Those of different calls are different times. All can pass in any order. Two
 \* replies to one call name the same ones: a fixed call sends again only when
 \* all that it knows have passed.
@@ -98,12 +102,13 @@ Never == <<0, "never">>
 (***************************************************************************)
 (* Replies. "0" at the end means X-Ratelimit-Remaining is 0.               *)
 (***************************************************************************)
-Headers == {"final", "final0",      \* handled without a retry: 2xx, 4xx, and 429
-                                    \* without a Via header (a Cloudflare ban)
+Headers == {"final", "final0",      \* handled without a retry: 2xx and 4xx
             "err5xx", "err5xx0",
             "429json", "429json0",  \* a normal rate limit: JSON with retry_after
             "429bad", "429bad0",    \* the same status, but no retry_after in the body,
-                                    \* or a body that HTTPException can't handle
+                                    \* or a body that HTTPException can't handle.
+                                    \* With all fixes, a 429 without a Via header (a
+                                    \* Cloudflare ban) is the same: not retried
             "finalInf", "429inf"}   \* the reset time or retry_after is not finite
 HeadersWithout429 == {"final", "final0", "err5xx", "err5xx0"}
 Exhausted(r) == r \in {"final0", "err5xx0", "429json0", "429bad0"}
@@ -255,13 +260,13 @@ WaitsForReset(c) == pc[c] = "send" /\ ~Has("KeepDeadline") /\ stored # {}
 \* webhook (call d), and c goes on only when d is done. That code is
 \*   at "logging"    a logging handler that got the "rate limited" warning
 \*   at "inflight"   a response hook of requests, or a signal handler
-\*   at the sleeps   a signal handler
+\*   at "body" and at the sleeps   a signal handler
 \* It may happen again and again. Outside logging, the inner call does not
 \* start further calls: such a hook would never end even without this library.
 Reenter(c, d) ==
     /\ Sync /\ ~Blocked(c)
     /\ \/ pc[c] = "logging"
-       \/ (pc[c] \in {"inflight", "sleep", "exitDelay"} \/ WaitsForReset(c)) /\ parent[c] = 0
+       \/ (pc[c] \in {"inflight", "body", "sleep", "exitDelay"} \/ WaitsForReset(c)) /\ parent[c] = 0
     /\ pc[d] = "idle" /\ MyTurn(d) /\ host[d] = host[c]
     /\ parent' = [parent EXCEPT ![d] = c]
     /\ Enter(d)
@@ -291,9 +296,10 @@ StrayWake(c) == TakeLock(c) /\ ~WakeArrives(c)
 (***************************************************************************)
 \* The `with` body of call c ends with result r. As written, __exit__ and
 \* __aexit__ then sleep for the stored delay, counted from now, and release the
-\* lock after that. Fixed: the lock is released at once.
-Leave(c, r) ==
-    LET wait == IF Has("KeepDeadline") THEN delta[c] # {}
+\* lock after that. Fixed: the lock is released at once. `new` are deadlines that
+\* the code notes in this same step.
+LeaveNoting(c, r, new) ==
+    LET wait == IF Has("KeepDeadline") THEN delta[c] \cup new # {}
                 ELSE "SleepOnExit" \in Fixed /\ stored # {}
         l == lockOf[c]
     IN /\ result' = [result EXCEPT ![c] = r]
@@ -304,11 +310,14 @@ Leave(c, r) ==
        /\ lockOf' = [lockOf EXCEPT ![c] = IF wait THEN l ELSE 0]
        /\ waits' = [waits EXCEPT ![c] =
                        IF ~wait THEN {}
-                       ELSE IF Has("KeepDeadline") THEN delta[c] \cap limited[host[c]] ELSE stored]
+                       ELSE IF Has("KeepDeadline") THEN (delta[c] \cap limited[host[c]]) \cup new
+                       ELSE stored]
        /\ IF wait
           THEN UNCHANGED <<relBy, locked>>
           ELSE /\ locked' = FreedBy(c, l)
                /\ relBy' = WokenBy(l, host[c])
+
+Leave(c, r) == LeaveNoting(c, r, {})
 
 ExitDelayDone(c) ==
     /\ pc[c] = "exitDelay" /\ waits[c] = {}
@@ -334,12 +343,13 @@ Send(c) ==
 Tell(c, deadlines) == limited' = [limited EXCEPT ![host[c]] = @ \cup deadlines]
 \* The code notes that it has to wait. As written: in the DeferredLock of this
 \* call. Fixed: in the shared table, which keeps the latest deadline.
+Table(deadlines) ==
+    IF Has("KeepDeadline") THEN stored
+    ELSE IF "LastDeadline" \in Fixed /\ deadlines # {} THEN deadlines
+    ELSE stored \cup deadlines
 Keep(c, deadlines) ==
-    IF Has("KeepDeadline")
-    THEN delta' = [delta EXCEPT ![c] = @ \cup deadlines] /\ UNCHANGED stored
-    ELSE /\ stored' = IF "LastDeadline" \in Fixed /\ deadlines # {}
-                      THEN deadlines ELSE stored \cup deadlines
-         /\ UNCHANGED delta
+    /\ stored' = Table(deadlines)
+    /\ delta' = IF Has("KeepDeadline") THEN [delta EXCEPT ![c] = @ \cup deadlines] ELSE delta
 
 \* What a time that is not finite does without the EndlessDelay fix. As written,
 \* time.sleep() in sync code raises OverflowError. Async code waits forever, and so
@@ -352,32 +362,47 @@ HeaderLimit(c, r) ==
     IF Exhausted(r) THEN {<<c, "quota">>}
     ELSE IF r = "finalInf" /\ EndlessWait THEN {Never} ELSE {}
 
-\* The status line and headers arrive. async: the body is a second await
-\* (`await json_or_text(response)`). sync: requests has read the body already.
-\* As written the limit is stored after the body, and never for a 429. Fixed:
-\* it is stored before the body, for every status.
+\* The status line and headers arrive. The body is a second step: in async code
+\* `await json_or_text(response)`, in sync code `response.text`. As written, sync
+\* code reads the body inside session.request(), so a broken body hides the headers
+\* from it. As written the limit is stored after the body, and never for a 429.
+\* Fixed: it is stored before the body, or for a 429 at the end of the body.
 Reply(c, r) ==
+    LET lim == IF Is429(r) THEN {} ELSE HeaderLimit(c, r) IN
     /\ pc[c] = "inflight"
     /\ resp' = [resp EXCEPT ![c] = r]
-    /\ pc' = [pc EXCEPT ![c] = IF Async THEN "body" ELSE "handle"]
-    /\ Tell(c, HeaderLimit(c, r))
-    /\ Keep(c, IF ~Has("LimitHeaderLost") \/ (Sync /\ ~Is429(r)) THEN HeaderLimit(c, r) ELSE {})
+    /\ pc' = [pc EXCEPT ![c] = "body"]
+    /\ Tell(c, lim)
+    /\ Keep(c, IF Has("LimitHeaderLost") THEN {} ELSE lim)
     /\ UNCHANGED <<constVars, result, attempt, waits, parent, pinned, lockOf, locks, lockVars,
                    early, added, cancels>>
 
-BodyArrives(c) ==
-    /\ pc[c] = "body"
-    /\ pc' = [pc EXCEPT ![c] = "handle"]
-    /\ Keep(c, IF Has("LimitHeaderLost") /\ ~Is429(resp[c]) THEN HeaderLimit(c, resp[c]) ELSE {})
-    /\ UNCHANGED <<constVars, result, attempt, resp, waits, parent, pinned, lockOf, locks,
-                   lockVars, limited, early, added, cancels>>
+\* The limit in the headers of a 429 that turns out to name no retry_after
+HeaderLimit429(c) == IF Is429(resp[c]) THEN HeaderLimit(c, resp[c]) ELSE {}
+FixedOnly(deadlines) == IF Has("LimitHeaderLost") THEN {} ELSE deadlines
 
-\* The connection breaks while the body arrives (aiohttp.ClientPayloadError)
+BodyArrives(c) ==
+    LET lim == IF resp[c] = "429json0" THEN {} ELSE HeaderLimit429(c)
+        late == IF Has("LimitHeaderLost") /\ ~Is429(resp[c]) THEN HeaderLimit(c, resp[c]) ELSE {}
+    IN /\ pc[c] = "body"
+       /\ pc' = [pc EXCEPT ![c] = "handle"]
+       /\ Tell(c, lim)
+       /\ Keep(c, FixedOnly(lim) \cup late)
+       /\ UNCHANGED <<constVars, result, attempt, resp, waits, parent, pinned, lockOf, locks,
+                      lockVars, early, added, cancels>>
+
+\* The call ends while the body arrives. How long a 429 lasts is only in its headers.
+BodyLost(c) ==
+    /\ LeaveNoting(c, "documented", FixedOnly(HeaderLimit429(c)))
+    /\ Tell(c, HeaderLimit429(c))
+    /\ stored' = Table(FixedOnly(HeaderLimit429(c)))
+
+\* The connection breaks while the body arrives (aiohttp.ClientPayloadError, or
+\* requests.exceptions.ChunkedEncodingError)
 BodyFails(c) ==
     /\ pc[c] = "body"
-    /\ Leave(c, "documented")
-    /\ UNCHANGED <<constVars, stored, parent, pinned, locks, queue, slept, loopOf, limited, early,
-                   added, cancels>>
+    /\ BodyLost(c)
+    /\ UNCHANGED <<constVars, parent, pinned, locks, queue, slept, loopOf, early, added, cancels>>
 
 \* `if response:` after the loop. requests.Response is falsy for 4xx and 5xx.
 OutOfAttempts ==
@@ -413,11 +438,9 @@ Handle5xx(c) ==
 \* This thread is already inside `_log.warning()` of another call
 AlreadyLogging(c) == \E d \in Calls : pc[d] = "logging" /\ host[d] = host[c]
 
-\* As written: `sleep(retry_after)` after a 429, whatever the headers say.
+\* As written: `sleep(retry_after)` after a 429.
 \* Fixed: go on at once. The next try waits for the stored deadline.
-RetryWait(c, lim) ==
-    IF ~Has("KeepDeadline") THEN {}
-    ELSE lim \cap ({<<c, "retry">>, Never} \cup IF Has("LimitHeaderLost") THEN {} ELSE delta[c])
+RetryWait(c, lim) == IF ~Has("KeepDeadline") THEN {} ELSE lim \cap {<<c, "retry">>, Never}
 
 \* The end of a sleep between two attempts: `continue`
 NextAttempt(c) ==
@@ -505,9 +528,9 @@ CancelRunning(c) ==
     /\ pc[c] \in {"inflight", "body", "sleep"} \/ WaitsForReset(c)
     /\ Interruptible(c)
     /\ cancels' = cancels + 1
-    /\ Leave(c, "documented")
-    /\ UNCHANGED <<constVars, stored, parent, pinned, locks, queue, slept, loopOf, limited, early,
-                   added>>
+    /\ IF pc[c] = "body" THEN BodyLost(c)
+                         ELSE Leave(c, "documented") /\ UNCHANGED <<stored, limited>>
+    /\ UNCHANGED <<constVars, parent, pinned, locks, queue, slept, loopOf, early, added>>
 
 \* As written the exception leaves __aexit__ / __exit__ before
 \* `self.lock.release()`.
@@ -612,7 +635,8 @@ LockHasOwner ==
     \A l \in Locks : (locked[l] /\ Referenced(l)) =>
         \E c \in Calls : lockOf[c] = l /\ Holds(c)
 
-\* No request is sent while its thread knows that a limit is in force
+\* No request is sent while its thread knows that a limit is in force. A limit that
+\* a 429 told ends after its retry_after, whatever the headers of the 429 say.
 NoEarlySend == ~early
 
 \* A wait starts only for limits that are still in force. As written the waits

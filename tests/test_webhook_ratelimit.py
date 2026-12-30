@@ -21,6 +21,8 @@ from contextlib import asynccontextmanager
 from unittest import mock
 
 import pytest
+import requests
+from urllib3.exceptions import ProtocolError
 
 import discord
 from discord import utils
@@ -205,8 +207,8 @@ def test_first_call_ends_early(monkeypatch, new_api, point, how):
 
     A second call is cancelled while it waits or runs. A third call must then get through, on time.
     """
-    # The limit is stored once the body has arrived.
-    limit_known = point not in ('enter', 'body', 'wait after reset')
+    # Until the headers are read, nobody knows about the limit.
+    limit_known = point not in ('enter', 'wait after reset')
     replies = {
         'wait after 429': limited(5),
         'wait after 5xx': (503, quota(0, 5), BODY),
@@ -868,3 +870,107 @@ def test_odd_header_sync(new_api, clock, headers):
     for _ in range(2):
         result = in_thread(webhook.fetch)
         assert isinstance(result, discord.SyncWebhook), repr(result)
+
+
+# -- LimitHeaderLost
+
+
+@pytest.mark.parametrize('status', [200, 429])
+@fake_clock
+async def test_timeout_after_the_headers(new_api, status):
+    """The headers say that no requests are left. A timeout while the body arrives must not lose that."""
+    _, headers, body = limited(5, quota(0, 5))
+    reply = None if status == 200 else (429, headers, body.encode())
+    api = new_api(Fault(reply, after=True, body_delay=60), seconds=5)
+    first = asyncio.create_task(asyncio.wait_for(fetch(api), 1))
+    await asyncio.sleep(0.5)
+    second = asyncio.create_task(fetch(api))
+    with pytest.raises(asyncio.TimeoutError):
+        await first
+    await second
+    assert api.sent == [0, 5] and api.statuses == [status, 200]
+
+
+def break_first_body(webhook):
+    """The connection breaks while the first body arrives. requests reads the body inside send(), except with stream=True."""
+    send = webhook.session.send
+
+    def send_and_break(request, **kwargs):
+        webhook.session.send = send
+        response = send(request, **kwargs)
+        response._content = response._content_consumed = False
+        response.raw = mock.Mock(**{'stream.side_effect': ProtocolError('broken')})
+        if not kwargs['stream']:
+            response.content
+        return response
+
+    webhook.session.send = send_and_break
+
+
+@pytest.mark.parametrize('status', [200, 429])
+def test_broken_body_after_the_headers(new_api, clock, status):
+    api = new_api(limited(1, quota(0, 5)) if status == 429 else None, seconds=5)
+    webhook = sync_webhook(api, clock)
+    break_first_body(webhook)
+
+    def main():
+        with pytest.raises(requests.exceptions.ChunkedEncodingError):
+            webhook.fetch()
+        return webhook.fetch()
+
+    result = in_thread(main)
+    assert isinstance(result, discord.SyncWebhook), repr(result)
+    assert api.sent == [0, 5] and api.statuses == [status, 200]
+
+
+@pytest.mark.parametrize('body, seconds', [(HTML_429[2], 5), ('{"retry_after": 1}', 1)], ids=['html', 'json'])
+def test_429_that_is_not_retried(new_api, clock, body, seconds):
+    """It has no Via header. Its headers say that no requests are left for 5 s, so the next request must wait.
+
+    A retry_after in the body is the better time.
+    """
+    api = new_api((429, {**JSON, **quota(0, 5)} if seconds == 1 else {**quota(0, 5), 'Content-Type': 'text/html'}, body))
+    webhook = sync_webhook(api, clock)
+
+    def main():
+        try:
+            webhook.fetch()
+        except discord.HTTPException:
+            webhook.fetch()
+
+    in_thread(main)
+    assert api.sent == [0, seconds] and api.statuses == [429, 200]
+
+
+@fake_clock
+async def test_time_in_the_body_of_a_429_async(new_api):
+    """The body says when the next request is free: in 1 s. The headers say when all of them are: in 5 s.
+
+    Nobody sends earlier than in 1 s, or waits longer.
+    """
+    api = new_api(limited(1, quota(0, 5)))
+    await asyncio.gather(fetch(api), fetch(api))
+    assert api.sent == [0, 1, 1] and api.statuses == [429, 200, 200]
+
+
+def test_time_in_the_body_of_a_429_sync(new_api, clock):
+    api = new_api(limited(1, quota(0, 5)))
+    in_thread(sync_webhook(api, clock).fetch)
+    assert api.sent == [0, 1] and api.statuses == [429, 200]
+
+
+@pytest.mark.parametrize('headers', ODD_HEADERS.values(), ids=ODD_HEADERS)
+def test_429_with_an_odd_header_is_retried(new_api, clock, headers):
+    """The body has a usable time, so an odd header must not become an error."""
+    reply = limited(1, {**JSON, 'X-Ratelimit-Remaining': '0', **headers})
+    api = new_api(reply)
+
+    @fake_clock
+    async def main():
+        await asyncio.wait_for(fetch(api), 60)
+
+    main()
+    clock.before_sleep = no_endless_sleep
+    sync_api = new_api(reply)
+    assert isinstance(in_thread(sync_webhook(sync_api, clock).fetch), discord.SyncWebhook)
+    assert api.sent == sync_api.sent == [0, 1]

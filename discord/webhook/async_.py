@@ -196,23 +196,33 @@ class AsyncWebhookAdapter:
                             url,
                             response.status,
                         )
-                        data = await json_or_text(response)
 
                         remaining = response.headers.get('X-Ratelimit-Remaining')
-                        if remaining == '0' and response.status != 429:
+                        if remaining == '0':
                             delta = utils._parse_ratelimit_header(response)
                             _log.debug(
                                 'Webhook ID %s has exhausted its rate limit bucket (retry: %s).',
                                 webhook_id,
                                 delta,
                             )
-                            self._resets.delay_by(bucket, delta, time.monotonic())
+                            now = time.monotonic()
+                            if response.status != 429:
+                                self._resets.delay_by(bucket, delta, now)
+
+                        retry_after = None
+                        try:
+                            data = await json_or_text(response)
+                            if response.status == 429:
+                                retry_after = utils._parse_retry_after(data)
+                        finally:
+                            if response.status == 429 and remaining == '0':
+                                # The headers say when all requests are free again, retry_after when the next one is.
+                                self._resets.delay_by(bucket, delta if retry_after is None else retry_after, now)
 
                         if 300 > response.status >= 200:
                             return data
 
                         if response.status == 429:
-                            retry_after = utils._parse_retry_after(data)
                             if not response.headers.get('Via') or retry_after is None:
                                 raise HTTPException(response, data)
                             fmt = 'Webhook ID %s is rate limited. Retrying in %.2f seconds.'

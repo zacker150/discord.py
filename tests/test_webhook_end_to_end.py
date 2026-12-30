@@ -230,3 +230,35 @@ async def test_infinite_times(monkeypatch, kind):
         assert await send(kind, api, '3') is None
     assert api.texts == ['1', '3']
     assert api.statuses == [204, 429, 204]
+
+
+@both
+@pytest.mark.asyncio
+async def test_429_with_a_later_time_in_the_headers(kind):
+    """The later one is for all requests of the limit. A program that waits for it hangs."""
+    async with running(api := WebhookAPI(Fault(limited(0.1, quota(0, 3600))))):
+        assert await send(kind, api, 'hi') is None
+    first, second = api.requests
+    assert second.at - first.at >= 0.1
+
+
+@pytest.mark.asyncio
+async def test_sync_timeout_after_the_headers():
+    """The body of the first reply never arrives. The headers said that no requests are left."""
+
+    def shorten_timeout(response, **kwargs):  # Called when the headers are there
+        response.raw.connection.sock.settimeout(0.01)
+
+    def main():
+        with requests.Session() as session:
+            webhook = discord.SyncWebhook.partial(api.webhook_id, TOKEN, session=session)
+            session.hooks['response'].append(shorten_timeout)
+            with pytest.raises(requests.ConnectionError):
+                webhook.fetch()
+            session.hooks['response'].clear()
+            webhook.fetch()
+
+    async with running(api := WebhookAPI(Fault(body_delay=3600), seconds=1)):
+        assert await in_thread(main) is None
+    first, second = api.requests
+    assert api.statuses == [200, 200] and second.at - first.at >= 1
