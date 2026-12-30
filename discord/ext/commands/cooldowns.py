@@ -198,38 +198,36 @@ class _Semaphore:
     def locked(self) -> bool:
         return self.value == 0
 
-    def is_active(self) -> bool:
-        return len(self._waiters) > 0
-
-    def wake_up(self) -> None:
-        while self._waiters:
-            future = self._waiters.popleft()
-            if not future.done():
-                future.set_result(None)
-                return
-
     async def acquire(self, *, wait: bool = False) -> bool:
         if not wait and self.value <= 0:
             # signal that we're not acquiring
             return False
 
-        while self.value <= 0:
-            future = self.loop.create_future()
-            self._waiters.append(future)
-            try:
-                await future
-            except:
-                future.cancel()
-                if self.value > 0 and not future.cancelled():
-                    self.wake_up()
-                raise
+        if self.value > 0:
+            self.value -= 1
+            return True
 
-        self.value -= 1
+        future = self.loop.create_future()
+        self._waiters.append(future)
+        try:
+            await future
+        except:
+            # Cancelling a task has already cancelled the future, unless release was faster
+            future.cancel()
+            if not future.cancelled():
+                # release gave us the slot, so pass it on
+                self.release()
+            raise
         return True
 
     def release(self) -> None:
+        while self._waiters:
+            future = self._waiters.popleft()
+            if not future.done():
+                # The slot now belongs to this waiter, so the value stays the same
+                future.set_result(None)
+                return
         self.value += 1
-        self.wake_up()
 
 
 class MaxConcurrency:
@@ -281,5 +279,5 @@ class MaxConcurrency:
         else:
             sem.release()
 
-        if sem.value >= self.number and not sem.is_active():
+        if sem.value >= self.number:
             del self._mapping[key]
