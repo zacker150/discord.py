@@ -76,8 +76,11 @@ VARIABLES
     uncached, \* the guilds whose request was started with cache=False
     lacks,    \* [Guilds -> SUBSET {"ready", "event"}] which tasks asked for the guild's members, if those haven't come yet
               \* ChunkRequest.needed is true if this isn't empty.
-    \* Only for the properties:
-    owed,     \* [Guilds -> BOOLEAN] a GUILD_CREATE arrived and no event about it was dispatched yet
+    \* Only for the properties, except for the "join" in `owed`:
+    owed,     \* [Guilds -> SUBSET {"event", "join"}]
+              \*   "event"  a GUILD_CREATE arrived in this session, and no event about it was dispatched yet
+              \*   "join"   the bot joined the guild, and on_guild_join wasn't dispatched yet. A new session doesn't end that.
+              \*            With "WrongEvent" fixed, the library knows it too: `_joined_guilds`.
     shown,    \* [Shards -> BOOLEAN] on_ready (on_shard_ready) was dispatched for the shard's last READY
     bad       \* names of wrong things that happened
 
@@ -86,7 +89,8 @@ vars == <<srv, cache, req, nready, latest, queue, curq, rt, rtasks, agg, rtask, 
 
 (***************************************************************************)
 (* An entry is a Guild object that a task holds, with its request future.  *)
-(*   kind  what the GUILD_CREATE meant: "available" or "join"              *)
+(*   kind  what the GUILD_CREATE said: "available" or "join". With         *)
+(*         "WrongEvent" fixed no task keeps that, so it's always "any".    *)
 (*   old   "no" while this object is the cached one. Otherwise it was      *)
 (*         replaced or removed, and this is its final `unavailable`.       *)
 (*   fut   "idle"    chunk_guild not called yet                            *)
@@ -124,7 +128,7 @@ Init ==
     /\ conn = [s \in Shards |-> "up"]
     /\ faults = 0
     /\ uncached = {}
-    /\ owed = [g \in Guilds |-> FALSE]
+    /\ owed = [g \in Guilds |-> {}]
     /\ shown = [s \in Shards |-> FALSE]
     /\ bad = {}
 
@@ -155,20 +159,23 @@ FreezeQueue(q, G) == [n \in Idx |-> FreezeSeq(q[n], G)]
 
 \* What is dispatched for an entry: "available", "join" or "nothing".
 \* As written, the ready task derives it from `guild.unavailable` at that moment, `_chunk_and_dispatch` from the payload.
-\* Fixed, both use the payload's kind and check that it still holds.
+\* Fixed, both ask whether a join is still to be announced, and leave a replaced object to the next GUILD_CREATE.
 Announce(e, by) ==
     IF closing /\ Is("Closing") THEN "nothing"
     ELSE IF Is("WrongEvent")
-    THEN CASE e.kind = "available" -> IF e.old = "no" /\ cache[e.g] = "avail" THEN "available" ELSE "nothing"
-           [] e.kind = "join"      -> IF cache[e.g] # "absent" THEN "join" ELSE "nothing"
+    THEN IF e.old # "no" THEN "nothing"
+         ELSE IF "join" \in owed[e.g] THEN "join"
+         ELSE IF cache[e.g] = "avail" THEN "available" ELSE "nothing"
     ELSE IF by = "event" THEN e.kind
          ELSE IF (IF e.old = "no" THEN cache[e.g] ELSE e.old) = "avail" THEN "available" ELSE "join"
 
 \* on_guild_available / on_guild_join for an entry, and what is wrong with it.
 Dispatch(e, by) ==
     LET a == Announce(e, by) IN
-    /\ owed' = IF a # "nothing" /\ e.old = "no" THEN [owed EXCEPT ![e.g] = FALSE] ELSE owed
-    /\ bad' = bad \cup (IF a \notin {"nothing", e.kind} THEN {"wrong kind of guild event"} ELSE {})
+    /\ owed' = IF a = "nothing" \/ e.old # "no" THEN owed
+               ELSE [owed EXCEPT ![e.g] = IF a = "join" THEN {} ELSE @ \ {"event"}]
+    /\ bad' = bad \cup (IF a # "nothing" /\ (a = "join") # ("join" \in owed[e.g]) THEN {"wrong kind of guild event"} ELSE {})
+                  \cup (IF a # "nothing" /\ e.old # "no" THEN {"event with an old Guild object"} ELSE {})
                   \cup (IF a # "nothing" /\ cache[e.g] = "absent" THEN {"event for a removed guild"} ELSE {})
                   \cup (IF a # "nothing" /\ closing THEN {"event after close"} ELSE {})
                   \cup (IF a = "available" /\ cache[e.g] = "unavail" THEN {"unavailable guild called available"} ELSE {})
@@ -256,7 +263,7 @@ ReadyEvent(s, L) ==
     /\ agg' = LET a == IF Sharded /\ rtask # 0 THEN CancelAgg(agg, {rtask}) ELSE agg
               IN IF full THEN [a EXCEPT ![n] = [NoAgg EXCEPT !.st = "new"]] ELSE a
     /\ rtask' = IF ~Sharded \/ full THEN n ELSE rtask
-    /\ owed' = [g \in Guilds |-> owed[g] /\ g \notin mine]
+    /\ owed' = [g \in Guilds |-> IF g \notin mine THEN owed[g] ELSE IF g \in L THEN owed[g] \ {"event"} ELSE {}]
     /\ lacks' = Without(mine)
     /\ shown' = [shown EXCEPT ![s] = FALSE]
     /\ bad' = bad \cup (IF \E k \in KeysOf(mine) \ K : req[k] # "none" THEN {"request outlives its session"} ELSE {})
@@ -266,7 +273,8 @@ ReadyEvent(s, L) ==
 GuildCreate(g, needs) ==
     LET s    == ShardOf[g]
         kind == IF srv[g] = "absent" THEN "join" ELSE "available"
-        e    == Entry(g, kind)
+        e    == Entry(g, IF Is("WrongEvent") THEN "any" ELSE kind)
+        new  == IF kind = "join" THEN {"event", "join"} ELSE owed[g] \cup {"event"}
         \* A join makes a new Guild object. It replaces one only if a removed guild was still cached.
         G    == IF kind = "join" /\ cache[g] # "absent" THEN {g} ELSE {}
     IN
@@ -282,18 +290,20 @@ GuildCreate(g, needs) ==
           /\ curq[s] # 0 /\ ~needs /\ UNCHANGED bad
           /\ queue' = [FreezeQueue(queue, G) EXCEPT ![curq[s]] = Append(@, e)]
           /\ ev' = FreezeEv(ev, G)
-          /\ owed' = [owed EXCEPT ![g] = TRUE]
+          /\ owed' = [owed EXCEPT ![g] = new]
        \/ /\ curq[s] = 0 /\ needs /\ UNCHANGED bad
           /\ queue' = FreezeQueue(queue, G)
-          /\ owed' = [owed EXCEPT ![g] = TRUE]
+          /\ owed' = [owed EXCEPT ![g] = new]
           /\ \E i \in Evs : /\ ev[i].st = "none" /\ \A j \in 1..(i - 1) : ev[j].st # "none"
                             /\ ev' = [FreezeEv(ev, G) EXCEPT ![i] = [st |-> "new", e |-> e]]
        \/ \* Dispatched at once.
           /\ curq[s] = 0 /\ ~needs
           /\ queue' = FreezeQueue(queue, G)
           /\ ev' = FreezeEv(ev, G)
-          /\ owed' = [owed EXCEPT ![g] = FALSE]
-          /\ bad' = IF closing /\ ~Is("Closing") THEN bad \cup {"event after close"} ELSE bad
+          /\ LET joins == IF Is("WrongEvent") THEN "join" \in new ELSE kind = "join" IN
+             /\ owed' = [owed EXCEPT ![g] = IF joins THEN {} ELSE new \ {"event"}]
+             /\ bad' = bad \cup (IF joins # ("join" \in new) THEN {"wrong kind of guild event"} ELSE {})
+                           \cup (IF closing /\ ~Is("Closing") THEN {"event after close"} ELSE {})
     /\ UNCHANGED <<nready, latest, curq, rtasks, agg, rtask, user, ready, closing, closed, shown, conn, faults, reopened,
                    uncached, lacks>>
 
@@ -305,7 +315,7 @@ GuildDown(g, X) ==
     /\ changes' = changes + 1
     /\ srv' = [srv EXCEPT ![g] = "down"]
     /\ cache' = [cache EXCEPT ![g] = "unavail"]
-    /\ owed' = [owed EXCEPT ![g] = FALSE]
+    /\ owed' = [owed EXCEPT ![g] = @ \ {"event"}]
     /\ UNCHANGED <<nready, latest, queue, curq, rt, rtasks, agg, rtask, ev, user, ready, closing, closed, shown, bad,
                    conn, faults, reopened, uncached, lacks>>
 
@@ -316,7 +326,7 @@ GuildGone(g) ==
     /\ changes' = changes + 1
     /\ srv' = [srv EXCEPT ![g] = "absent"]
     /\ cache' = [cache EXCEPT ![g] = "absent"]
-    /\ owed' = [owed EXCEPT ![g] = FALSE]
+    /\ owed' = [owed EXCEPT ![g] = {}]
     /\ queue' = FreezeQueue(queue, {g})
     /\ rt' = EndRt(FreezeRt(rt, {g}), K, "ok")
     /\ ev' = EndEv(FreezeEv(ev, {g}), K, "ok")
@@ -430,7 +440,7 @@ UserCall(c, g) ==
             /\ user' = [user EXCEPT ![c] = [st |-> "send", g |-> g, fut |-> IF Is("LostWakeup") THEN "pend" ELSE "unreg"]]
             /\ UNCHANGED <<uncached, bad>>
        ELSE /\ StartReq(g, c \in CacheCallers, "user")
-            /\ bad' = IF c \in CacheCallers /\ ~Starts(g) /\ g \in uncached' THEN bad \cup {"cache=True ignored"} ELSE bad
+            /\ UNCHANGED bad
             /\ user' = [user EXCEPT ![c] = [st |-> IF Starts(g) THEN "send" ELSE "wait", g |-> g, fut |-> FirstFut(g)]]
     /\ UserRest
 
@@ -654,7 +664,7 @@ Reopen ==
     /\ srv' = [g \in Guilds |-> "absent"] /\ cache' = [g \in Guilds |-> "absent"]
     /\ latest' = [s \in Shards |-> 0] /\ shown' = [s \in Shards |-> FALSE]
     /\ conn' = [s \in Shards |-> "up"]
-    /\ owed' = [g \in Guilds |-> FALSE] /\ lacks' = Without(Guilds)
+    /\ owed' = [g \in Guilds |-> {}] /\ lacks' = Without(Guilds)
     /\ queue' = FreezeQueue(queue, Guilds)
     /\ LET K == IF Is("Closing") THEN Keys ELSE {} IN
        /\ rt' = EndRt(FreezeRt(rt, Guilds), K, "ok") /\ ev' = EndEv(FreezeEv(ev, Guilds), K, "ok")
@@ -707,6 +717,7 @@ TypeOK ==
     /\ srv \in [Guilds -> {"absent", "pending", "up", "down"}]
     /\ cache \in [Guilds -> {"absent", "unavail", "avail"}]
     /\ req \in [Keys -> {"none", "unsent", "dropped", "sent", "lost", "again", "resend", "failed"}]
+    /\ owed \in [Guilds -> SUBSET {"event", "join"}]
     /\ lacks \in [Guilds -> SUBSET {"ready", "event"}] /\ (closed => closing)
     /\ curq \in [Shards -> 0..MaxReady] /\ rtasks \in [Shards -> 0..MaxReady] /\ rtask \in 0..MaxReady
     /\ \A n \in Idx : rt[n].st \in {"none", "new", "get", "send", "wait", "done", "failed"}
@@ -715,12 +726,13 @@ TypeOK ==
     /\ \A c \in Users : user[c].st \in {"idle", "send", "wait", "done"}
 
 GuildEventsAreTrue == bad \cap {"wrong kind of guild event", "event for a removed guild",
-                                "unavailable guild called available"} = {}
+                                "unavailable guild called available", "event with an old Guild object"} = {}
 ReadyIsNotEarly == "ready too early" \notin bad
 OneReadyTask == \A s \in Shards : Cardinality({n \in Idx : rt[n].shard = s /\ Unfinished(n) /\ ~rt[n].cancel}) <= 1
 NotReadyWhenClosed == (closed => ~ready) /\ "ready after close" \notin bad
 NoEventAfterClose == "event after close" \notin bad
-CacheIsHonored == "cache=True ignored" \notin bad
+\* Nobody who passed cache=True waits for a request that doesn't cache its members.
+CacheIsHonored == \A c \in CacheCallers : Live(user[c].fut) => user[c].g \notin uncached
 CacheMatchesDiscord == \A g \in Guilds : ~closed => (cache[g] = "absent" <=> srv[g] = "absent")
 NoRequestFromOldSession == "request outlives its session" \notin bad
 NoRequestForRemovedGuild == \A k \in Keys : req[k] # "none" => cache[GuildOf(k)] # "absent"
@@ -739,7 +751,8 @@ ClientBecomesReady == (\A s \in Shards : latest[s] # 0) ~> (ready \/ closing)
 \* Every READY leads to on_ready (sharded: on_shard_ready), or to a newer READY that does.
 SessionBecomesReady == \A s \in Shards : (latest[s] # 0 /\ ~shown[s]) ~> (shown[s] \/ closing)
 \* Every GUILD_CREATE leads to a guild event, unless the guild goes away again or a new session starts.
-GuildsAreAnnounced == \A g \in Guilds : owed[g] ~> (~owed[g] \/ closing)
+Owed(g) == "event" \in owed[g]
+GuildsAreAnnounced == \A g \in Guilds : Owed(g) ~> (~Owed(g) \/ closing)
 \* Guild.chunk() and query_members() end, unless the guild is unavailable from some moment on.
 Waiting(c) == user[c].st \in {"send", "wait"} /\ (closed \/ srv[user[c].g] \notin {"pending", "down"})
 CallsEnd == \A c \in Users : Waiting(c) ~> ~Waiting(c)
@@ -755,7 +768,7 @@ MembersArrive == \A g \in Guilds : Lacks(g) ~> ~Lacks(g)
 AtRest == ~ENABLED (Library \/ DiscordOwes)
 RestClientReady  == ((\A s \in Shards : latest[s] # 0) /\ ~ready /\ ~closing) => ~AtRest
 RestSessionReady == ((\E s \in Shards : latest[s] # 0 /\ ~shown[s]) /\ ~closing) => ~AtRest
-RestAnnounced    == ((\E g \in Guilds : owed[g]) /\ ~closing) => ~AtRest
+RestAnnounced    == ((\E g \in Guilds : Owed(g)) /\ ~closing) => ~AtRest
 RestCallsEnd     == (\E c \in Users : Waiting(c)) => ~AtRest
 RestMembers      == (\E g \in Guilds : Lacks(g)) => ~AtRest
 =============================================================================
