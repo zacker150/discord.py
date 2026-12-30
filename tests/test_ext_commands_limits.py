@@ -20,6 +20,19 @@ import pytest_asyncio
 
 from fakes.clock import settle, wall
 from limits_application import BOT, CATEGORY_A, CATEGORY_B, HIGH_ROLE, LOW_ROLE, Application, World
+from fake_discord import (
+    CATEGORY_A,
+    CATEGORY_B,
+    CHANNEL,
+    HIGH_ROLE,
+    LOW_ROLE,
+    NOW,
+    THREAD,
+    FakeBot,
+    message_data,
+    seconds,
+    settle,
+)
 
 BucketType = commands.BucketType
 
@@ -2754,6 +2767,18 @@ async def test_limiter_accepts_messages():
 
 
 @pytest.mark.asyncio
+async def test_limiter_accepts_other_objects():
+    # They have what the key needs, but cannot be referenced weakly
+    source = SimpleNamespace(guild=SimpleNamespace(id=1))
+    limiter = commands.MaxConcurrency(1, per=BucketType.guild, wait=False)
+    await limiter.acquire(source)
+    with pytest.raises(commands.MaxConcurrencyReached):
+        await limiter.acquire(source)
+    await limiter.release(source)
+    assert limiter._mapping == {}
+
+
+@pytest.mark.asyncio
 async def test_limiter_subclass_can_override_acquire_and_release():
     calls = []
 
@@ -3465,13 +3490,135 @@ async def test_app_command_cooldown_does_not_keep_removed_cogs():
     assert cog() is None
 
 
+# Cooldowns in time
+
+
+def add_limited(bot, kind, check=None):
+    """A command with one use per 60 seconds, and when its accepted uses were sent."""
+    accepted = []
+    if kind == 'text':
+
+        @bot.command()
+        @commands.cooldown(1, 60, BucketType.user)
+        async def work(ctx):
+            accepted.append(seconds(ctx.message))
+
+        if check:
+            work.add_check(lambda ctx: check(ctx.message))
+    else:
+
+        @bot.tree.command(description='...')
+        @app_commands.checks.cooldown(1, 60)
+        @app_commands.check(check or (lambda interaction: True))
+        async def work(interaction):
+            accepted.append(seconds(interaction))
+
+    return accepted
+
+
+def add_dynamic(bot, kind):
+    """A command with a cooldown of 10 seconds for a use of second 0, and of 60 seconds for later ones."""
+    accepted, made = [], []
+
+    def factory(source):
+        source = source if kind == 'slash' else source.message
+        made.append(commands.Cooldown(1, 10 if seconds(source) == 0 else 60))
+        return made[-1]
+
+    if kind == 'text':
+
+        @bot.command()
+        @commands.dynamic_cooldown(factory, BucketType.user)
+        async def work(ctx):
+            accepted.append(seconds(ctx.message))
+
+    else:
+
+        @bot.tree.command(description='...')
+        @app_commands.checks.dynamic_cooldown(factory)
+        async def work(interaction):
+            accepted.append(seconds(interaction))
+
+    return accepted, made
+
+
+@text_and_slash
 @pytest.mark.asyncio
-async def test_limiter_accepts_other_objects():
-    # They have what the key needs, but cannot be referenced weakly
-    source = SimpleNamespace(guild=SimpleNamespace(id=1))
-    limiter = commands.MaxConcurrency(1, per=BucketType.guild, wait=False)
-    await limiter.acquire(source)
-    with pytest.raises(commands.MaxConcurrencyReached):
-        await limiter.acquire(source)
-    await limiter.release(source)
-    assert limiter._mapping == {}
+async def test_refused_use_does_not_keep_an_expired_dynamic_cooldown(kind):
+    bot = await FakeBot.create()
+    accepted, _ = add_dynamic(bot, kind)
+    for at in (0, 9, 11, 25, 70, 72):
+        await invoke(bot, kind, 'work', 1, at=NOW + at)
+    assert accepted == [0, 11, 72]
+
+
+@text_and_slash
+@pytest.mark.asyncio
+async def test_use_after_a_reset_gets_a_new_dynamic_cooldown(kind):
+    bot = await FakeBot.create()
+    accepted, made = add_dynamic(bot, kind)
+    await invoke(bot, kind, 'work', 1, at=NOW)
+    made[0].reset()
+    for at in (3, 20):
+        await invoke(bot, kind, 'work', 1, at=NOW + at)
+    assert accepted == [0, 3]
+    assert [cooldown.per for cooldown in made] == [10, 60]
+
+
+@pytest.mark.parametrize(('earlier', 'other'), [((0, 30), 61)])
+@text_and_slash
+@pytest.mark.asyncio
+async def test_use_of_somebody_else_does_not_end_the_cooldown_for_a_use_that_waits(kind, earlier, other):
+    bot = await FakeBot.create()
+    ready = asyncio.Event()
+
+    async def check(source):
+        if seconds(source) == 59:
+            await ready.wait()
+        return True
+
+    accepted = add_limited(bot, kind, check)
+    for at in earlier:
+        await invoke(bot, kind, 'work', 1, at=NOW + at)
+    await invoke(bot, kind, 'work', 1, at=NOW + 59)
+    await invoke(bot, kind, 'work', 2, at=NOW + other)
+    # The use of second 59 goes on only now
+    ready.set()
+    await settle()
+    assert accepted == [0, other]
+
+
+@text_and_slash
+@pytest.mark.asyncio
+async def test_late_old_message_does_not_end_the_cooldown(kind):
+    bot = await FakeBot.create()
+    slow = asyncio.Event()
+
+    async def check(source):
+        if seconds(source) == 0:
+            await slow.wait()
+        return True
+
+    accepted = add_limited(bot, kind, check)
+    await invoke(bot, kind, 'work', 1, at=NOW)
+    await invoke(bot, kind, 'work', 1, at=NOW + 50)
+    slow.set()
+    await settle()
+    await invoke(bot, kind, 'work', 1, at=NOW + 61)
+    assert accepted == [50]
+
+
+@pytest.mark.asyncio
+async def test_message_that_waited_is_measured_by_the_time_it_was_sent():
+    bot = await FakeBot.create()
+
+    @bot.command()
+    @commands.cooldown(1, 60)
+    @commands.max_concurrency(1, wait=True)
+    async def work(ctx):
+        await bot.body(ctx)
+
+    await invoke(bot, 'text', 'work', 1, at=NOW)
+    await invoke(bot, 'text', 'work', 2, at=NOW + 1)
+    await end(bot, 1)
+    assert bot.error_types == [commands.CommandOnCooldown]

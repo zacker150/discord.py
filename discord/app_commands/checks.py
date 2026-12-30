@@ -178,6 +178,7 @@ class Cooldown:
         """Reset the cooldown to its initial state."""
         self._tokens = self.rate
         self._last = 0.0
+        self._window = 0.0
 
     def copy(self) -> Self:
         """Creates a copy of this cooldown.
@@ -386,17 +387,19 @@ def _create_cooldown_decorator(
             mapping = cooldowns.setdefault(predicate, {})
 
         current = interaction.created_at.timestamp()
-        dead_keys = [k for k, v in mapping.items() if current > v._last + v.per]
+        # The ones that are over for this use. They are thrown away later than that, since the checks of an earlier
+        # interaction can take longer
+        over = [v for v in mapping.values() if current > v._window + v.per]
+        dead_keys = [k for k, v in mapping.items() if current > max(v._last, v._window) + v.per]
         for k in dead_keys:
             del mapping[k]
 
         k = await maybe_coroutine(key, interaction)
-        if k not in mapping:
-            bucket: Optional[Cooldown] = await maybe_coroutine(factory, interaction)
+        bucket = mapping.get(k)
+        if bucket is None or bucket in over:
+            bucket = await maybe_coroutine(factory, interaction)
             if bucket is not None:
                 mapping[k] = bucket
-        else:
-            bucket = mapping[k]
 
         return bucket
 
