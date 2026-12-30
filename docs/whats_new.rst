@@ -33,6 +33,20 @@ validated for DAVE and emits a warning at import.
   DAVE is negotiated but not ready, counting them in ``_dave_frames_dropped``
   and logging once per readiness gap. Frames are not buffered; consumers should
   wait for readiness before starting playback. Version 0 retains plaintext audio.
+- Connect to voice on Linux and macOS when the process has more than a thousand
+  open files and connections. The thread that reads voice packets could not watch
+  such a socket, and kept a CPU core busy.
+- Allow receive extensions to add and remove socket listeners on any thread while
+  the client moves or disconnects. A listener could stay without packets, or the
+  thread that reads them could take a full CPU core or never end.
+- Give a voice packet to every socket listener, also when another one removes
+  itself while it handles that packet.
+- Drop packets of the previous voice server after a move. An old answer to IP
+  discovery could be taken for the new server's.
+- End the thread that reads voice packets when connecting fails before it has
+  started, and don't miss a socket that is opened before that.
+- End the thread that reads voice packets when a socket listener is removed right
+  after a disconnect.
 - Keep reconnecting to voice until it works or someone else disconnects the
   client, instead of giving up on the first error that isn't a timeout. A voice
   server crash (4015) reconnects from scratch, because the resume never finished.
