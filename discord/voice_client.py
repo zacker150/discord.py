@@ -236,6 +236,8 @@ class VoiceClient(VoiceProtocol):
         self.sequence: int = 0
         self.timestamp: int = 0
         self._player: Optional[AudioPlayer] = None
+        # Guards _player.
+        self._player_lock: threading.RLock = threading.RLock()
         self.encoder: Encoder = MISSING
         self._incr_nonce: int = 0
         self._dave_frames_dropped: int = 0
@@ -622,51 +624,64 @@ class VoiceClient(VoiceProtocol):
             An improper value was passed as an encoder parameter.
         """
 
-        if not self.is_connected():
-            raise ClientException('Not connected to voice.')
-
-        if self.is_playing():
-            raise ClientException('Already playing audio.')
-
         if not isinstance(source, AudioSource):
             raise TypeError(f'source must be an AudioSource not {source.__class__.__name__}')
 
-        if not source.is_opus():
-            self.encoder = opus.Encoder(
-                application=application,
-                bitrate=bitrate,
-                fec=fec,
-                expected_packet_loss=expected_packet_loss,
-                bandwidth=bandwidth,
-                signal_type=signal_type,
-            )
+        is_opus = source.is_opus()
+        with self._player_lock:
+            if not self.is_connected():
+                raise ClientException('Not connected to voice.')
 
-        self._player = AudioPlayer(source, self, after=after)
-        self._player.start()
+            if self.is_playing():
+                raise ClientException('Already playing audio.')
+
+            if not is_opus:
+                self.encoder = opus.Encoder(
+                    application=application,
+                    bitrate=bitrate,
+                    fec=fec,
+                    expected_packet_loss=expected_packet_loss,
+                    bandwidth=bandwidth,
+                    signal_type=signal_type,
+                )
+
+            player = AudioPlayer(source, self, after=after)
+            player.start()
+            # dropping the old player may clean up its source, so keep it until the lock is free
+            _old, self._player = self._player, player
 
     def is_playing(self) -> bool:
         """Indicates if we're currently playing audio."""
-        return self._player is not None and self._player.is_playing()
+        player = self._player
+        return player is not None and player.is_playing()
 
     def is_paused(self) -> bool:
         """Indicates if we're playing audio, but if we're paused."""
-        return self._player is not None and self._player.is_paused()
+        player = self._player
+        return player is not None and player.is_paused()
 
     def stop(self) -> None:
         """Stops playing audio."""
-        if self._player:
-            self._player.stop()
-            self._player = None
+        with self._player_lock:
+            player = self._player
+        if player:
+            player.stop()
+            with self._player_lock:
+                # Its after callback may have started the next one already.
+                if self._player is player:
+                    self._player = None
 
     def pause(self) -> None:
         """Pauses the audio playing."""
-        if self._player:
-            self._player.pause()
+        player = self._player
+        if player:
+            player.pause()
 
     def resume(self) -> None:
         """Resumes the audio playing."""
-        if self._player:
-            self._player.resume()
+        player = self._player
+        if player:
+            player.resume()
 
     @property
     def source(self) -> Optional[AudioSource]:
@@ -674,17 +689,19 @@ class VoiceClient(VoiceProtocol):
 
         This property can also be used to change the audio source currently being played.
         """
-        return self._player.source if self._player else None
+        player = self._player
+        return player.source if player else None
 
     @source.setter
     def source(self, value: AudioSource) -> None:
         if not isinstance(value, AudioSource):
             raise TypeError(f'expected AudioSource not {value.__class__.__name__}.')
 
-        if self._player is None:
+        player = self._player
+        if player is None:
             raise ValueError('Not playing anything.')
 
-        self._player.set_source(value)
+        player.set_source(value)
 
     def send_audio_packet(self, data: bytes, *, encode: bool = True) -> None:
         """Sends an audio packet composed of the data.

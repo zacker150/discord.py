@@ -1,7 +1,7 @@
 # Audio playback
 
 Two TLA+ models of how discord.py plays audio, and the 20 bugs that they and the code show.
-The library has none of the fixes yet.
+Some of them are fixed, see the last column of the table.
 
 - [AudioPlayer.tla](AudioPlayer.tla): `AudioPlayer` in `discord/player.py`, and `play`, `stop`, `pause`, `resume` and the
   `source` setter of `VoiceClient` in `discord/voice_client.py`.
@@ -56,7 +56,7 @@ wrong.
 
 | Bug | What goes wrong | When | File:line | Severity | Fix | Property | Fixed |
 |---|---|---|---|---|---|---|---|
-| `UnlockedSlot` | `stop()` forgets the audio that `after` just started: it plays on, `is_playing()` says no, and nothing can stop it. Or two `play()` calls both start a source. Or a method fails with AttributeError. | `after` calls `play()` while `stop()` runs. Without any forced timing, 19 to 38 of 50 runs for a paused player, depending on the machine and its load | voice_client.py:628, 644, 657-659 | high | One lock around the check and start in `play()`; `stop()` clears `_player` only if it is still the player it stopped | `NoOrphan`, `NoCrash` | no |
+| `UnlockedSlot` | `stop()` forgets the audio that `after` just started: it plays on, `is_playing()` says no, and nothing can stop it. Or two `play()` calls both start a source. Or a method fails with AttributeError. | `after` calls `play()` while `stop()` runs. Without any forced timing, 19 to 38 of 50 runs for a paused player, depending on the machine and its load | voice_client.py:628, 644, 657-659 | high | One lock around the check and start in `play()`; `stop()` clears `_player` only if it is still the player it stopped | `NoOrphan`, `NoCrash` | yes |
 | `PlayWhilePaused` | The paused player waits forever. Its `after` and `cleanup()` never run, and its ffmpeg stays. | `play()` while paused | voice_client.py:628 | high | Raise "Already playing audio" when paused too | `NoOrphan` | no |
 | `UnlockedPlayer` | The bot shows as speaking when nothing plays, or not while audio plays. Or the player hangs in a pause that nobody can end. | `stop()` right after `play()`; `resume()` after the end; a stopped source that ends late; `pause()` on one thread during `stop()` on another | player.py:857-874, 790 | medium | Change and announce the state under the lock, and never after the end | `SpeakingOff`, `SpeakingOn`, `StopEnds` | no |
 | `ReconnectWait` | Playback ends although the bot is still reconnecting; or `stop()` has no effect until the reconnect timeout, 30 s. | A second attempt to reconnect; `stop()` during an outage | player.py:816, voice_state.py:599 | high | Wait on the condition "stopped or connected". Once connected, go on, even if the connection is lost again before the player wakes | `SurvivesReconnect`, `StopEnds` | no |
@@ -76,6 +76,16 @@ wrong.
 | `SwapUnpauses` | A paused player goes on. | `source` is set during a pause | player.py:880-884 | medium | Only change the source | `StaysPaused` | no |
 | `MissedReconnect` | The bot isn't shown as speaking. | The connection is lost and restored during one slow `read()` | player.py:812 | low | Announce speaking on each new websocket | `SpeakingOn` | no |
 | `PaceRace` | The player sleeps for as long as it had already played. | `resume()` or the setter during `loops += 1`. Reproduced with a forced switch; CPython 3.10 and later with the GIL don't switch there | player.py:827, 868 | low | Only the player's thread sets its pace | `StopEnds` | no |
+
+## What users notice
+
+- `play()` checks the type of the source before the connection, so with two mistakes the other error is raised.
+
+## Tests
+
+The tests of each fixed bug are under its name in `tests/test_voice_player.py`. They use real
+threads, and hold a thread at a chosen point, so that each run has the order of events that shows the bug.
+`tests/audio_rig.py` has a real `VoiceClient` whose websocket, UDP socket and libopus are fake.
 
 ## Known limits
 
