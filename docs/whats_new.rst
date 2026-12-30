@@ -258,6 +258,20 @@ The fork requires Python 3.10 or newer and validates CI on Python 3.14.
 Install the ``voice`` extra for DAVE support. Free-threaded Python is not yet
 validated for DAVE and emits a warning at import.
 
+Changing commands:
+
+- |commands| Keep the checks, hooks and parent of a command in
+  :meth:`Command.update <.ext.commands.Command.update>`.
+- |commands| Keep the subcommands when a :class:`Group <.ext.commands.Group>` is updated.
+  Making it case insensitive raises
+  :exc:`CommandRegistrationError <.ext.commands.CommandRegistrationError>` if two names
+  become the same.
+- |commands| Keep the slash subcommands when a
+  :class:`HybridGroup <.ext.commands.HybridGroup>` is updated, and update the slash group
+  that is in the command tree.
+
+Voice:
+
 - A1: Add voice opcode constants and a binary websocket hook, including frames
   received before the DAVE session exists.
 - A2: Handle JSON transitions and epochs without requiring an existing session;
