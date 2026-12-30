@@ -21,16 +21,17 @@ VARIABLE s
      pc      where the task is; "idle" = there is no unfinished task
      cpu     inside user code: "fresh" (on the CPU, may still await), "wait"
              (suspended), "last" (on the CPU, will not await again)
-     fired   the timer of the current sleep has fired, the task did not resume yet
+     fired   the clock has reached the end of the current sleep, the task did not
+             resume yet (its timer may even be late)
      creq    task.cancel() was called, CancelledError was not thrown yet
      mode    "rel" (seconds=...) or "exp" (time=...);  count: 0 = None
      stopF _stop_next_iteration   cancF _is_being_cancelled   failF _has_failed
      lastFail _last_iteration_failed   cur _current_loop
      lastSet _last_iteration is not MISSING
-     lastBehind, nextBehind   _last_iteration / _next_iteration lies in the past
-             because of change_interval, not because the body was slow
-     nextNew, hNew   _next_iteration / the sleeping timer was computed from the
-             newest interval
+     behind  "rel" only: _next_iteration lies in the past, so the loop catches up
+     nextNew _next_iteration comes from the newest interval, or was due already
+             when the interval changed
+     hNew    the current sleep ends at that _next_iteration
      cbs     restart callbacks on the unfinished task (the restart's number
              stands for its arguments)
      ready   callbacks of a finished task that asyncio has yet to call
@@ -41,6 +42,7 @@ VARIABLE s
      good    successful iterations of this run
      stopped stop() was called during this run
      dlv     CancelledError was thrown into this run
+     err     user code raised, and the error handler was not called yet
      entered before_loop returned, so this run owes a call of after_loop
      after   after_loop was reached
      live    number of unfinished tasks
@@ -63,7 +65,7 @@ Init ==
          armed |-> TRUE, mode |-> m, count |-> c,
          stopF |-> FALSE, cancF |-> FALSE, failF |-> FALSE,
          lastFail |-> FALSE, cur |-> 0, lastSet |-> FALSE,
-         lastBehind |-> FALSE, nextBehind |-> FALSE,
+         behind |-> FALSE, err |-> FALSE,
          nextNew |-> TRUE, hNew |-> TRUE, cbs |-> <<>>, ready |-> <<>>,
          want |-> "run", owed |-> FALSE, args |-> 0, good |-> 0,
          stopped |-> FALSE, dlv |-> FALSE, entered |-> FALSE, after |-> FALSE,
@@ -81,7 +83,8 @@ Sleep(t, p) == [t EXCEPT !.pc = p, !.fired = FALSE, !.armed = TRUE,
    how = "raised": after_loop raised or was cancelled inside `finally`
    how = "early":  the run ended before the `try` block *)
 End(t, how) ==
-  LET u == Flag(t, "noafter", t.entered /\ ~t.after)
+  LET v == Flag(t, "noafter", t.entered /\ ~t.after)
+      u == [Flag(v, "unreported", t.err) EXCEPT !.err = FALSE]
       resets(b) == how = "clean" \/ (how = "raised" /\ Fix(b))
   IN [u EXCEPT !.pc = "idle", !.cpu = "fresh", !.creq = FALSE,
                !.fired = FALSE, !.live = @ - 1,
@@ -96,27 +99,25 @@ Exit(t) ==
 ExitStopped(t) == Exit(Flag(t, "stopleak", ~t.stopped))
 
 (* `except Exception`: remember the failure and call the error handler. *)
-Raise(t) == User([t EXCEPT !.failF = TRUE], "error")
+Report(t, p) == User([t EXCEPT !.failF = TRUE, !.err = FALSE], p)
 
 BodyStart(t) ==
   IF Fix("StopExtraRun") /\ t.stopF /\ ~t.lastFail
   THEN ExitStopped(t)
   ELSE LET a == Flag(t, "extra", t.want = "stop" /\ ~t.lastFail)
-           b == Flag(a, "cancelbody", t.creq)
-           c == Flag(b, "burst", t.mode = "rel" /\ t.lastBehind)
-       IN User(c, "body")
+       IN User(Flag(a, "cancelbody", t.creq), "body")
 
-(* _get_next_sleep_time *)
-Next1(t) == [t EXCEPT !.nextNew = TRUE,
-                      !.nextBehind = (t.mode = "rel" /\ t.lastBehind)]
+(* _get_next_sleep_time. A loop that catches up may still be behind afterwards. *)
+Next1(t) == {[t EXCEPT !.nextNew = TRUE, !.behind = b] :
+               b \in IF t.mode = "rel" /\ t.behind THEN BOOLEAN ELSE {FALSE}}
 
 (* From waking up to the body. A set, because an explicit-time loop may wake a
    moment early and then sleeps once more ("clock drift"). *)
 Advance(t) ==
   IF t.lastFail THEN {BodyStart(t)}
-  ELSE LET u == Next1([t EXCEPT !.lastSet = TRUE, !.lastBehind = t.nextBehind])
-       IN {BodyStart(u)} \cup
-          (IF t.mode = "exp" THEN {Sleep(u, "drift")} ELSE {})
+  ELSE UNION {{BodyStart(u)} \cup
+              (IF t.mode = "exp" THEN {Sleep(u, "drift")} ELSE {}) :
+                u \in Next1([t EXCEPT !.lastSet = TRUE])}
 
 LoopTop(t) ==
   IF t.mode = "exp" /\ ~(Fix("RetryWaits") /\ t.lastFail)
@@ -127,7 +128,8 @@ FirstCheck(t) == IF t.stopF THEN {ExitStopped(t)} ELSE LoopTop(t)
 
 AfterBefore(t) ==    \* before_loop returned
   LET u == [t EXCEPT !.entered = TRUE, !.lastFail = FALSE, !.nextNew = TRUE,
-                    !.nextBehind = FALSE]
+                    !.behind = FALSE,
+                    !.lastSet = IF Fix("ChangeIgnored") THEN FALSE ELSE @]
   IN IF t.mode = "exp" \/ "NoYield" \in Break THEN FirstCheck(u)
      ELSE {Sleep(u, "yield")}
 
@@ -175,9 +177,10 @@ UserAwait ==    \* user code awaits something that really suspends
   /\ s.pc \in UserPcs /\ s.cpu = "fresh"
   /\ s' = [s EXCEPT !.cpu = "wait"]
 
-UserResume ==
+UserResume ==   \* a slow body runs past the next iteration
   /\ s.pc \in UserPcs /\ s.cpu = "wait" /\ ~s.creq
-  /\ s' = [s EXCEPT !.cpu = "last"]
+  /\ \E late \in IF s.pc = "body" /\ s.mode = "rel" THEN BOOLEAN ELSE {FALSE} :
+       s' = [s EXCEPT !.cpu = "last", !.behind = @ \/ late]
 
 OnCpu(p) == s.pc = p /\ s.cpu # "wait"
 
@@ -190,22 +193,21 @@ AfterErrReturns  == OnCpu("aftererr") /\ s' = End(s, "raised")
 
 Fault == s.faults < MaxFaults
 Used  == [s EXCEPT !.faults = @ + 1]
+Raised == [Used EXCEPT !.err = TRUE]
 
 BodyRetryable ==   \* OSError etc. with reconnect=True: back off, then retry
   /\ Fault /\ OnCpu("body")
   /\ s' = Sleep([Used EXCEPT !.lastFail = TRUE], "backoff")
-BodyFails == Fault /\ OnCpu("body") /\ s' = Raise(Used)
+BodyFails == Fault /\ OnCpu("body") /\ s' = Report(Raised, "error")
 BeforeFails ==
   /\ Fault /\ OnCpu("before")
   /\ s' = IF Fix("BeforeErrorHidden")
-          THEN User([Used EXCEPT !.failF = TRUE], "beforeerr")
-          ELSE End(Flag(Used, "unreported", TRUE), "early")
+          THEN Report(Raised, "beforeerr") ELSE End(Raised, "early")
 ErrorFails == Fault /\ OnCpu("error") /\ s' = Exit(Used)
 AfterFails ==
   /\ Fault /\ OnCpu("after")
   /\ s' = IF Fix("AfterErrorHidden")
-          THEN User([Used EXCEPT !.failF = TRUE], "aftererr")
-          ELSE End(Flag(Used, "unreported", TRUE), "raised")
+          THEN Report(Raised, "aftererr") ELSE End(Raised, "raised")
 BeforeErrFails == Fault /\ OnCpu("beforeerr") /\ s' = End(Used, "early")
 AfterErrFails  == Fault /\ OnCpu("aftererr") /\ s' = End(Used, "raised")
 
@@ -217,7 +219,7 @@ Wake ==         \* the task resumes after a sleep
   /\ s.pc \in SleepPcs /\ s.fired /\ ~s.creq
   /\ s' \in CASE s.pc = "yield"     -> FirstCheck(s)
               [] s.pc = "presleep"  -> Advance(s)
-              [] s.pc = "drift"     -> {BodyStart(Next1(s))}
+              [] s.pc = "drift"     -> {BodyStart(u) : u \in Next1(s)}
               [] s.pc = "postsleep" -> CountStep(s)
               [] s.pc = "backoff"   -> LoopTop(s)
 
@@ -278,14 +280,26 @@ RestartCallback ==   \* restart_when_over, called by asyncio
      IN s' = IF Idle(s) \/ "NoStartGuard" \in Break THEN NewRun(b)
              ELSE Flag(t, "cberr", TRUE)      \* start() raises RuntimeError
 
-(* change_interval(). `late`: last iteration + new interval is already over. *)
+(* change_interval(). `late`: last iteration + new interval is already over.
+   "burst": the loop has to catch up on iterations that it was not behind on.
+   "dropped": it was behind and no longer catches up. *)
 Change(m, late) ==
   /\ May
-  /\ LET t == [Call EXCEPT !.mode = m, !.nextNew = FALSE, !.hNew = FALSE]
-         asleep == s.pc \in HandlePcs /\ ~s.fired /\ ~s.creq
-         behind == m = "rel" /\ late /\ s.lastSet /\ ~Fix("ChangeBurst")
-     IN s' = IF Idle(s) \/ ~(s.lastSet \/ Fix("ChangeIgnored")) THEN t
-             ELSE [t EXCEPT !.nextNew = TRUE, !.nextBehind = behind,
+  /\ LET t == [Call EXCEPT !.mode = m, !.nextNew = FALSE, !.hNew = FALSE,
+                           !.behind = @ /\ m = "rel"]
+         sleeps == s.pc \in HandlePcs /\ ~s.creq
+         asleep == sleeps /\ ~s.fired
+         due    == sleeps /\ (s.fired \/ s.behind)
+         over   == m = "rel" /\ late /\ s.lastSet
+         behind == over /\ (Fix("ChangeBurst") => s.behind)
+                        /\ "DropBacklog" \notin Break
+         used   == s.pc \in SleepPcs \cup {"body"}  \* else computed again before use
+         f      == Flag(t, "burst", used /\ behind /\ ~s.behind)
+         g      == Flag(f, "dropped", used /\ over /\ s.behind /\ ~behind)
+     IN s' = IF due /\ Fix("ChangeSkipsIteration")
+             THEN [t EXCEPT !.nextNew = s.nextNew, !.hNew = s.hNew]
+             ELSE IF Idle(s) \/ ~(s.lastSet \/ Fix("ChangeIgnored")) THEN t
+             ELSE [g EXCEPT !.nextNew = TRUE, !.behind = behind,
                             !.hNew = asleep,
                             !.armed = ~(asleep /\ "LostTimer" \in Break)]
 ChangeInterval == \E m \in {"rel", "exp"}, late \in BOOLEAN : Change(m, late)
@@ -315,8 +329,9 @@ IdleFlagsClear      == Idle(s) => (~s.cancF /\ s.cur = 0)
 StopIsFinal         == "extra" \notin s.bad
 NoBodyAfterCancel   == "cancelbody" \notin s.bad
 RetryAfterBackoff   == ~(s.pc = "presleep" /\ s.lastFail)
-ChangeTakesEffect   == (s.pc \in HandlePcs /\ ~s.fired /\ ~s.creq) => s.hNew
+ChangeTakesEffect   == (s.pc \in HandlePcs /\ ~s.creq) => s.hNew
 NoInventedBacklog   == "burst" \notin s.bad
+BacklogKept         == "dropped" \notin s.bad
 ErrorsReported      == "unreported" \notin s.bad
 AfterLoopRuns       == "noafter" \notin s.bad
 AfterLoopSeesCancel == "blind" \notin s.bad
