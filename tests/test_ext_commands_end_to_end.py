@@ -43,6 +43,36 @@ async def ping(ctx):
     await ctx.send('pong')
 
 
+@pytest.mark.asyncio
+async def test_text_and_slash_invocations_share_a_limit(monkeypatch):
+    bot = Bot()
+
+    @bot.hybrid_command()
+    @commands.max_concurrency(1, commands.BucketType.guild)
+    async def work(ctx):
+        await bot.work(ctx)
+
+    async with FakeDiscord.run(monkeypatch) as server, server.connected(bot) as discord_:
+        assert server.synced == {'bot': ['work']}
+        await discord_.message('!work', 1)
+        await discord_.replied('start 1')
+        # Whoever is refused must not free the slot of user 1
+        for user in (2, 3):
+            await discord_.slash('work', user)
+            await discord_.replied(f'MaxConcurrencyReached {user}')
+        await discord_.message('!work', 4)
+        await discord_.replied('MaxConcurrencyReached 4')
+
+        bot.gates[1].set()
+        await discord_.message('!ping', 1)
+        await discord_.replied('pong')
+        await discord_.slash('work', 5)
+        await discord_.replied('start 5')
+        await discord_.message('!work', 6)
+        await discord_.replied('MaxConcurrencyReached 6')
+        bot.gates[5].set()
+
+
 @pytest.mark.parametrize('kind', ['text', 'slash'])
 @pytest.mark.asyncio
 async def test_waiting_invocations_run_one_by_one_in_order(monkeypatch, kind):

@@ -152,6 +152,11 @@ repository with `python -m pytest tests`.
 
 - Waiting commands run in the order they came. A new one does not get a free slot before them.
 
+### Known limits
+
+- A subclass of `MaxConcurrency` whose `acquire` fails after `super().acquire()` succeeded has to release that slot
+  itself. The library cannot know that there is one.
+
 ## Looked like bugs, but aren't
 
 - **Cancelling a woken waiter** does not lose the wake-up. The `except` block in `_Semaphore.acquire` wakes the next one.
