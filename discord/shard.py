@@ -498,12 +498,18 @@ class AutoShardedClient(Client):
         return SessionStartLimits(**limits)
 
     async def launch_shard(self, gateway: yarl.URL, shard_id: int, *, initial: bool = False) -> None:
+        if self._closing.started:
+            return
+
         try:
             coro = DiscordWebSocket.from_client(self, initial=initial, gateway=gateway, shard_id=shard_id)
             ws = await asyncio.wait_for(coro, timeout=self.shard_connect_timeout)
         except Exception:
+            if self._closing.started:
+                return
+
             _log.exception('Failed to connect for shard_id: %s. Retrying...', shard_id)
-            await asyncio.sleep(5.0)
+            await self._closing.wait(5.0)
             return await self.launch_shard(gateway, shard_id)
 
         # keep reading the shard while others connect
@@ -602,6 +608,7 @@ class AutoShardedClient(Client):
             if self.__queue is not MISSING:
                 self.__queue.put_nowait(EventItem(EventType.clean_close, None, None))
 
+        self._closing.start()
         self._closing_task = asyncio.create_task(_close())
         if self.__locking is not None:
             self.__locking.cancel()
