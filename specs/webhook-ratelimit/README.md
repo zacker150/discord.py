@@ -188,7 +188,8 @@ The tests also cover what the model leaves out:
 - After 5 failed tries, `SyncWebhook` raises `DiscordServerError` or `HTTPException`, like `Webhook`.
 - `HTTPException` accepts any JSON body. For bodies that Discord documents, its text and code are the same as before.
 - A 429 without a usable `retry_after` raises `HTTPException`.
-- A time that is not a finite number is not waited for:
+- A time that is not a finite number is not waited for. If the `speed` extra is installed, `Webhook` raises
+  `JSONDecodeError` for such a number in a body, because `orjson` refuses the body. This is so in `6a4a72e4` too.
 
   | Value | In `retry_after` | In a reset header |
   |---|---|---|
