@@ -71,6 +71,8 @@ Starting up and loading members:
 - Don't call :func:`on_guild_join` for other guilds, or :func:`on_guild_available`
   for one that became unavailable while its members loaded. Call neither for one
   that the client left meanwhile.
+- Forget guilds that aren't part of a shard's new session. They stayed in
+  :attr:`AutoShardedClient.guilds`.
 
 .. _vp2p7p1:
 
