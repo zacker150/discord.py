@@ -8,6 +8,7 @@ and after `latency` seconds, through `ConnectionState.parse_voice_state_update` 
 from __future__ import annotations
 
 import asyncio
+import collections
 import contextlib
 from unittest.mock import Mock
 
@@ -30,8 +31,14 @@ class VoiceSocket:
         self.seq_ack = -1
         self.closed = asyncio.get_running_loop().create_future()
         self.finished = False  # Whether close() got to its end.
+        self.polls = 0  # After it closed.
 
     async def poll_event(self):
+        if self.closed.done():
+            # Nothing here gives way to other tasks, so without a limit, a client that never stops would hang the test.
+            self.polls += 1
+            if self.polls > 1000:
+                raise RuntimeError('the client goes on receiving from a closed websocket')
         if self.closed.done() or self.secret_key is not None:
             code = await asyncio.shield(self.closed)
             raise ConnectionClosed(Mock(close_code=code), shard_id=None, code=code)
@@ -80,13 +87,20 @@ class Discord:
         self.latency = latency
         self.place = None  # Where Discord has the bot.
         self.token = 0  # Of the current voice server.
+        self.move_token = 0  # Of the first one after the last join or move.
+        self.told_token = 0  # The same, when Discord sent the last state event that has arrived.
+        self._told = collections.deque()
+        self.held = None  # A list: events go there, and the test calls `arrive` for each.
         self.ops = []  # What the library asked for: channel IDs, or None to leave.
         self.sockets = []
         self.ignore_joins = False  # As for a full channel.
         self.closes_sockets = True  # After a leave or a move. Otherwise the library has to.
         self.state_first = True  # The order of the two events. Discord doesn't promise one.
+        self.jitter = None  # A function: how much longer an event of a kind takes. Each kind stays in order.
+        self._last = {'state': 0, 'server': 0, 'no server': 0}
         self.rejections = 0
         self.on_handshake = lambda: None
+        self.on_leave = lambda: None  # Just before Discord handles one.
         self.reads = True  # Whether the library reads its gateway.
         self.gates = {name: asyncio.Event() for name in ('open', 'handshake', 'close', 'sent')}
         for gate in self.gates.values():
@@ -120,9 +134,17 @@ class Discord:
 
     # What Discord does
 
+    def new_server(self):
+        """The voice server changes. The bot stays in its channel."""
+        self.token += 1
+        if self.closes_sockets:
+            self._end_socket(4014)
+        self.event('server', self.token)
+
     def receive(self, channel_id):
         self.ops.append(channel_id)
         if channel_id is None:
+            self.on_leave()
             self.kick()
         elif not self.ignore_joins:
             self.move(channel_id)
@@ -142,6 +164,7 @@ class Discord:
         moved = self.place is not None
         self.place = channel_id
         self.token += 1
+        self.move_token = self.token
         if moved and self.closes_sockets:
             self._end_socket(4014)
         events = [('state', channel_id), ('server', self.token)]
@@ -154,7 +177,17 @@ class Discord:
 
     def event(self, kind, value):
         self.pending += 1
-        self._events.put_nowait((asyncio.get_running_loop().time() + self.latency, kind, value))
+        if kind == 'state':
+            self._told.append(self.move_token)
+        loop = asyncio.get_running_loop()
+        at = loop.time() + self.latency
+        if self.held is not None:
+            self.held.append((kind, value))
+        elif self.jitter is None:
+            self._events.put_nowait((at, kind, value))
+        else:
+            at = self._last[kind] = max(at + self.jitter(kind), self._last[kind] + 1e-6)
+            loop.call_at(at, self.arrive, kind, value)
 
     async def deliver(self, count):
         """Deliver the next events now, whatever the latency."""
@@ -183,28 +216,34 @@ class Discord:
         while True:
             at, kind, value = await self._events.get()
             await self._wait_for(at)
-            self.pending -= 1
-            if not self.reads:
-                continue
-            if kind == 'state':
-                channel_id = None if value is None else str(value)
-                self.state.parse_voice_state_update(
-                    {
-                        'guild_id': '1',
-                        'channel_id': channel_id,
-                        'user_id': str(BOT),
-                        'session_id': 's',
-                        'deaf': False,
-                        'mute': False,
-                        'self_deaf': False,
-                        'self_mute': False,
-                        'self_video': False,
-                        'suppress': False,
-                        'request_to_speak_timestamp': None,
-                    }
-                )
-            else:
-                self.state.parse_voice_server_update({'guild_id': '1', 'token': f't{value}', 'endpoint': 'voice'})
+            self.arrive(kind, value)
+
+    def arrive(self, kind, value):
+        self.pending -= 1
+        if kind == 'state':
+            self.told_token = self._told.popleft()
+        if not self.reads:
+            return
+        if kind == 'state':
+            channel_id = None if value is None else str(value)
+            self.state.parse_voice_state_update(
+                {
+                    'guild_id': '1',
+                    'channel_id': channel_id,
+                    'user_id': str(BOT),
+                    'session_id': 's',
+                    'deaf': False,
+                    'mute': False,
+                    'self_deaf': False,
+                    'self_mute': False,
+                    'self_video': False,
+                    'suppress': False,
+                    'request_to_speak_timestamp': None,
+                }
+            )
+        else:
+            endpoint = 'voice' if kind == 'server' else None  # Discord has none yet.
+            self.state.parse_voice_server_update({'guild_id': '1', 'token': f't{value}', 'endpoint': endpoint})
 
     async def open_socket(self, connection, **_):
         token = int(connection.token[1:])
@@ -220,8 +259,14 @@ class Discord:
 
     def served(self, vc):
         """Discord and the library agree that `vc` is connected."""
-        socket = vc._connection.ws
-        return vc.is_connected() and bool(socket) and socket.healthy and vc.channel.id == self.place
+        connection = vc._connection
+        if not vc.is_connected() or not connection.ws or connection.socket.fileno() == -1:
+            return False
+        return connection.ws.healthy and vc.channel.id == self.place
+
+    def followed(self, vc):
+        """`vc` is connected to the voice server of the channel that it was last told of, or to a later one."""
+        return vc.is_connected() and vc._connection.ws.token >= self.told_token
 
 
 @contextlib.contextmanager
@@ -235,7 +280,10 @@ def no_waiting():
     def select(timeout=None):
         nonlocal now
         if timeout is None:
-            return original(None)
+            events = original(30)  # Only a thread can end this.
+            if not events:
+                raise RuntimeError('everything waits for something else')
+            return events
         events = original(0)
         if not events:
             now += timeout

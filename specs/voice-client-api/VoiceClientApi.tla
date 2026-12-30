@@ -11,7 +11,7 @@
 (* of the library run one after the other. Operators named after a         *)
 (* function take a state and return the next one, or a set of them.        *)
 (***************************************************************************)
-EXTENDS Naturals, Sequences, FiniteSets
+EXTENDS Integers, Sequences, FiniteSets
 
 CONSTANTS
     N,          \* Voice clients that can exist. A dead one is reused.
@@ -29,19 +29,28 @@ CONSTANTS
          "refuse"  another error: the gateway can't send a join or a move, or
                    the voice server can't be reached or doesn't answer
          "full"    Discord ignores a join or a move, as for a full channel
+         "server"  the bot gets another voice server in the same channel
          "drain"   a send to the gateway writes its message, but returns only
                    after the answers have arrived *)
     Faults,
     Endless,    \* Faults that never stop.
     Reconnect,  \* connect(reconnect=...)
+    (* The two events of a join or a move, which Discord promises no order for:
+         "state"   the state event comes first
+         "either"  the server event can come first, too
+         "any"     and events of the next move can come between them. Events of one
+                   kind stay in order, and none passes a leave. *)
+    Order,
     Fixed       \* Bugs treated as fixed: see the README.
 
 AllBugs == {"cancel", "restart", "joining", "handler", "force", "evict", "stale",
             "swallow", "oldpython", "silent", "movestate", "arrive",
-            "pending", "gone", "clock", "late", "early", "shutdown", "rejoin"}
+            "pending", "gone", "clock", "late", "early", "shutdown", "rejoin",
+            "halves", "older"}
 
 ASSUME /\ Fixed \subseteq AllBugs /\ Endless \subseteq Faults
        /\ Reconnect \in BOOLEAN /\ 0 \notin Tasks
+       /\ Order \in {"state", "either", "any"}
 
 VARIABLE s
 
@@ -63,12 +72,18 @@ Fix(bug) == bug \in Fixed
    s.reads            somebody still reads the gateway
    s.ops, s.faults    how many there have been
    s.crossed          a request and an event passed each other; see NoStaleKick
+   s.swap             1 if the bot has got another voice server in the same channel,
+                      2 if that was mixed up with a move; see HonestMove
    s.bad              what has gone wrong; see the properties *)
 
-(* An event: 1 or 2 is a VOICE_STATE_UPDATE with that channel. Server is a
-   VOICE_SERVER_UPDATE. Asked(c) and Kicked(c) are a VOICE_STATE_UPDATE
+(* An event: 1 or 2 is a VOICE_STATE_UPDATE with that channel after a join or a move,
+   and Same(1) or Same(2) one that changes nothing. Server is the VOICE_SERVER_UPDATE
+   of a join or a move, and Swap that of another voice server in the same channel. The
+   library can't tell Server from Swap, or 1 from Same(1). Asked(c) and Kicked(c) are a VOICE_STATE_UPDATE
    without a channel, because client c left or because a moderator did it. *)
 Server == 3
+Swap == 4
+Same(ch) == 4 + ch
 Asked(c) == 10 + c
 Kicked(c) == 20 + c
 IsLeave(e) == e > 10
@@ -86,9 +101,12 @@ IsLeave(e) == e > 10
    due    _expecting_disconnect: it expects to hear of a leave
    told   _disconnected is set
    heard  session_id is set: Discord has told it of a channel
-   req    the channel the last move_to() asked for, 0 if there was none, or
-          Unsure if Discord may not have got that request
+   req    the channel the last move_to() asked for since the client last left, 0 if
+          there was none, or Unsure if Discord may not have got that request
           (_requested_channel_id, which the "pending" fix adds)
+   at     VoiceEvents, which the "halves" fix adds: the channel Discord last told it
+   bal    of, 0 if none; voice servers minus channels it has been told of; and the
+   srv    voice servers that came without a channel, as of the last move_to()
    over   somebody has called disconnect(cleanup=True) on it (_closed, which
           the fixes add)
    gone   its cleanup is done (_cleaned_up)
@@ -97,7 +115,7 @@ IsLeave(e) == e > 10
 Client(ch) ==
     [st |-> "disc", chan |-> ch, drv |-> "join", role |-> "conn", res |-> "none",
      ws |-> "none", due |-> FALSE, told |-> FALSE, heard |-> FALSE,
-     req |-> 0, over |-> FALSE, gone |-> FALSE, hs |-> {}]
+     req |-> 0, at |-> 0, bal |-> 0, srv |-> 0, over |-> FALSE, gone |-> FALSE, hs |-> {}]
 Unsure == 3
 Unused == [Client(1) EXCEPT !.drv = "none", !.gone = TRUE, !.over = TRUE]
 
@@ -129,11 +147,12 @@ Init == s = [owner |-> 0, place |-> 0, fresh |-> 0, last |-> 0, asked |-> 0,
              ignored |-> FALSE, ev |-> <<>>, reg |-> 0,
              k |-> [c \in Clients |-> Unused], u |-> [t \in Tasks |-> Idle],
              closing |-> FALSE, exited |-> FALSE, reads |-> TRUE,
-             ops |-> 0, faults |-> 0, crossed |-> FALSE, bad |-> {}]
+             ops |-> 0, faults |-> 0, crossed |-> FALSE, swap |-> 0, bad |-> {}]
 
 K(z, c, r) == [z EXCEPT !.k[c] = r]
 Say(z, cond, what) == IF cond THEN [z EXCEPT !.bad = @ \cup {what}] ELSE z
-Pending(ev) == \E i \in 1..Len(ev) : ev[i] = Server
+Pending(ev) == \E i \in 1..Len(ev) : ev[i] \in {Server, Swap}
+Max(a, b) == IF a > b THEN a ELSE b
 \* Every event that is going to arrive has. Timeouts are much longer than that takes.
 Quiet(z) == z.ev = <<>> \/ ~z.reads
 Can(f) == f \in Faults /\ (f \in Endless \/ s.faults < MaxFaults)
@@ -149,14 +168,24 @@ Out(z, event) ==
     ELSE [EndSocket(z, z.owner, "c14") EXCEPT
             !.owner = 0, !.place = 0, !.fresh = 0, !.last = 0, !.ev = Append(@, event)]
 
+\* The ways to put event e behind all events of its kind and behind all leaves.
+Put(ev, kind, e) ==
+    LET behind == {i \in 1..Len(ev) : ev[i] \in kind \/ IsLeave(ev[i])} IN
+    {SubSeq(ev, 1, i) \o <<e>> \o SubSeq(ev, i + 1, Len(ev)) :
+        i \in {j \in 0..Len(ev) : \A b \in behind : b <= j}}
+
+Both(ev, ch) ==
+    CASE Order = "state" -> {ev \o <<ch, Server>>}
+      [] Order = "either" -> {ev \o <<ch, Server>>, ev \o <<Server, ch>>}
+      [] Order = "any" -> UNION {Put(w, {Server, Swap}, Server) : w \in Put(ev, {1, 2, Same(1), Same(2)}, ch)}
+
 (* Discord may close the old websocket after a move, or leave that to the client.
    Joining the channel it's already in changes nothing, so there's no new server. *)
 In(z, c, ch, t) ==
-    LET w == [z EXCEPT !.owner = c, !.place = ch, !.fresh = 0, !.last = t,
-                       !.ev = @ \o <<ch, Server>>] IN
-    IF z.owner = c /\ z.place = ch THEN {[z EXCEPT !.last = t, !.ev = Append(@, ch)]}
-    ELSE IF z.owner = c THEN {w, EndSocket(w, c, "c14")}
-    ELSE {EndSocket(w, z.owner, "c14")}
+    LET w(ev) == [z EXCEPT !.owner = c, !.place = ch, !.fresh = 0, !.last = t, !.ev = ev] IN
+    IF z.owner = c /\ z.place = ch THEN {[z EXCEPT !.last = t, !.ev = Append(@, Same(ch))]}
+    ELSE IF z.owner = c THEN UNION {{w(ev), EndSocket(w(ev), c, "c14")} : ev \in Both(z.ev, ch)}
+    ELSE {EndSocket(w(ev), z.owner, "c14") : ev \in Both(z.ev, ch)}
 
 -----------------------------------------------------------------------------
 (* Parts of VoiceConnectionState *)
@@ -166,7 +195,8 @@ Leave(z, c, records) ==
     LET k == z.k[c]
         w == Say([z EXCEPT !.crossed = @ \/ z.ev # <<>>], z.owner \notin {0, c}, "evict") IN
     Out(K(w, c, [k EXCEPT !.st = "disc", !.due = records \/ @,
-                          !.told = ~records /\ @]), Asked(c))
+                          !.told = ~records /\ @,
+                          !.req = IF Fix("pending") THEN 0 ELSE @]), Asked(c))
 
 (* disconnect(cleanup=True) up to its first await. A task that isn't c's own stops
    c's runner. The "joining" fix stops its connector too. *)
@@ -229,11 +259,13 @@ StartOver(z, c, st) ==
 
 (* _voice_connect. With the "early" fix, the state says so before the join is sent.
    A client that starts over because it was moved is in voice already, so with the
-   "rejoin" fix it sends nothing. "wrong": the join undoes a move. *)
+   "rejoin" fix it sends nothing. "wrong": the join undoes a move. "older": it asks for
+   another channel than a move_to() since the client left. *)
 Join(c) ==
     LET k == s.k[c]
-        before == Say(Say(s, k.over \/ s.reg # c, "zombie"),
-                      s.owner = c /\ s.place # k.chan, "wrong")
+        before == Say(Say(Say(s, k.over \/ s.reg # c, "zombie"),
+                          s.owner = c /\ s.place # k.chan, "wrong"),
+                      k.st = "disc" /\ k.req \notin {0, k.chan}, "older")
         ready == [k EXCEPT !.st = IF @ = "disc" THEN "guild" ELSE @, !.drv = "wait"]
         slow == [ready EXCEPT !.st = IF Fix("early") THEN @ ELSE k.st, !.drv = "sent"]
     IN
@@ -335,20 +367,27 @@ OwnCloses(c) ==
 -----------------------------------------------------------------------------
 (* voice_state_update and voice_server_update, for the registered client *)
 
+(* With the "older" fix, a client that is out of voice ignores the channel of an event
+   if a move_to() has chosen one since it left. *)
 StateArrives(z, c, ch) ==
     LET k == z.k[c]
-        moved == ch # k.chan
-        there == [k EXCEPT !.heard = TRUE, !.chan = ch] IN
+        old == Fix("older") /\ k.st = "disc" /\ k.req = k.chan
+        moved == ch # k.chan /\ ~old
+        told == IF Fix("halves") /\ ch # k.at THEN [k EXCEPT !.at = ch, !.bal = @ - 1] ELSE k
+        there == [told EXCEPT !.heard = TRUE, !.chan = IF old THEN @ ELSE ch]
+        first == Fix("halves") /\ there.bal >= 0  \* The new server's event came first.
+    IN
     CASE k.st = "guild" -> K(z, c, [there EXCEPT !.st = "gotS"])
       [] k.st = "gotV" -> K(z, c, [there EXCEPT !.st = "both"])
       [] k.st \in {"conn", "disc"} -> K(z, c, there)
-      [] OTHER -> IF moved THEN StartOver(K(z, c, there), c, "gotS") ELSE K(z, c, there)
+      [] OTHER -> IF moved THEN StartOver(K(z, c, there), c, IF first THEN "both" ELSE "gotS")
+                  ELSE K(z, c, there)
 
 (* The library remembers the token whatever its state. A connected client closes
    its websocket with 4014, which wakes its runner. *)
 ServerArrives(z, c) ==
-    LET k == z.k[c]
-        w == [z EXCEPT !.fresh = IF Pending(z.ev) \/ z.owner # c THEN @ ELSE c]
+    LET k == [z.k[c] EXCEPT !.bal = IF Fix("halves") THEN @ + 1 ELSE @]
+        w == [K(z, c, k) EXCEPT !.fresh = IF Pending(z.ev) \/ z.owner # c THEN @ ELSE c]
         set == [k EXCEPT !.st = "gotV", !.ws = IF @ = "open" THEN "c14" ELSE @] IN
     CASE k.st = "guild" -> K(w, c, [k EXCEPT !.st = "gotV"])
       [] k.st = "gotS" -> K(w, c, [k EXCEPT !.st = "both"])
@@ -360,8 +399,9 @@ ServerArrives(z, c) ==
 
 (* "stale": a client takes a leave for a kick, though it's an answer to a client
    that left. *)
-LeaveArrives(z, c, e) ==
-    LET k == z.k[c] IN
+LeaveArrives(y0, c, e) ==
+    LET k == [y0.k[c] EXCEPT !.at = 0, !.bal = 0, !.srv = 0]
+        z == K(y0, c, k) IN
     IF Fix("stale") /\ ~k.heard THEN z
     ELSE IF k.due THEN K(z, c, [k EXCEPT !.due = FALSE, !.told = TRUE])
     ELSE IF Done(z, c) THEN K(z, c, [k EXCEPT !.told = TRUE])
@@ -375,9 +415,9 @@ Deliver ==
     /\ LET e == Head(s.ev)
            z == [s EXCEPT !.ev = Tail(@)] IN
        s' = IF s.reg = 0 THEN z
-            ELSE IF e = Server THEN ServerArrives(z, s.reg)
+            ELSE IF e \in {Server, Swap} THEN ServerArrives(z, s.reg)
             ELSE IF IsLeave(e) THEN LeaveArrives(z, s.reg, e)
-            ELSE StateArrives(z, s.reg, e)
+            ELSE StateArrives(z, s.reg, IF e > 4 THEN e - 4 ELSE e)
 
 \* The websocket an event handler was closing has closed.
 HandlerGoesOn(c) == \E h \in s.k[c].hs :
@@ -498,17 +538,30 @@ CancelDisconnect(t) ==
    a later one, the client can't know. *)
 Elsewhere(ch) == s.place \notin {0, ch} /\ s.last # 0 /\ ~s.ignored
 
+(* The client has been told of a channel, but the server event of that move is still on
+   its way. If it says it's connected, then to the old server. *)
+Count(ev, kind) == Cardinality({i \in 1..Len(ev) : ev[i] \in kind})
+Halfway(z) == Count(z.ev, {Server}) > Count(z.ev, Channels)
+
+\* _connected_to
+At(k, ch) == k.st = "conn" /\ (Fix("arrive") => k.chan = ch) /\ (Fix("halves") => k.bal >= k.srv)
+
 (* "lie": move_to returned as if it had worked, but the client isn't connected there,
    or it won't be for long, though nobody has asked for anything else since. *)
 Skips(c, ch) == /\ ch = s.k[c].chan
-                /\ Fix("pending") => s.k[c].st = "conn" /\ s.k[c].req \in {0, ch}
+                /\ Fix("pending") => At(s.k[c], ch) /\ s.k[c].req \in {0, ch}
 
 (* The "movestate" fix leaves the state alone. If no join is out, it leaves the
    move to the next one. *)
 MoveTo(t, c, ch, tmo) ==
     LET k == s.k[c]
-        z == Say(Called, k.over, "zombie")
-        r == [k EXCEPT !.st = IF Fix("movestate") THEN @ ELSE "guild", !.req = ch]
+        now == [Called EXCEPT !.swap = IF @ # 0 /\ s.ev # <<>> THEN 2 ELSE @]
+        calm == k.st = "conn" /\ k.req \in {0, k.chan} /\ ch # k.chan
+        r == [k EXCEPT !.st = IF Fix("movestate") THEN @ ELSE "guild", !.req = ch,
+                       !.srv = IF Fix("halves") /\ calm THEN Max(k.bal, 0) ELSE @]
+        \* It waits with a server that it can't tell the reason for.
+        unclear == r.bal > r.srv
+        z == Say([now EXCEPT !.swap = IF @ # 0 /\ unclear THEN 2 ELSE @], k.over, "zombie")
         w == [K(z, c, r) EXCEPT !.crossed = @ \/ \E i \in 1..Len(s.ev) : IsLeave(s.ev[i]),
                                 !.asked = t, !.ignored = FALSE,
                                 !.u[t] = [Idle EXCEPT !.pc = "mwait", !.c = c, !.ch = ch,
@@ -516,21 +569,21 @@ MoveTo(t, c, ch, tmo) ==
     /\ Call(t, "move")
     /\ k # Unused
     /\ IF Fix("gone") /\ k.over THEN s' = Called
-       ELSE IF Skips(c, ch) THEN s' = Say(Called, Elsewhere(ch), "lie")
+       ELSE IF Skips(c, ch)
+       THEN s' = Say(Say(now, Elsewhere(ch), "lie"), k.st = "conn" /\ Halfway(s) /\ now.swap # 2, "soon")
        ELSE IF Fix("movestate") /\ k.st = "disc" THEN s' = [w EXCEPT !.k[c].chan = ch]
        ELSE \/ s' \in In(w, c, ch, t)
             \/ Can("full") /\ s' = Hurt([w EXCEPT !.ignored = TRUE], "full")
-            \/ Can("refuse") /\ s' = Hurt([Called EXCEPT !.k[c].req = Unsure], "refuse")
+            \/ Can("refuse") /\ s' = Hurt([now EXCEPT !.swap = z.swap, !.k[c].req = Unsure, !.k[c].srv = r.srv], "refuse")
 
 Arrived(t) ==
-    LET k == s.k[s.u[t].c] IN
-    k.st = "conn" /\ (Fix("arrive") => k.chan = s.u[t].ch)
+    At(s.k[s.u[t].c], s.u[t].ch)
 
 MoveReturns(t) ==
     LET u == s.u[t]
         lies == s.k[u.c].chan # u.ch \/ (s.asked = t /\ Elsewhere(u.ch)) IN
     /\ u.pc = "mwait" /\ Arrived(t)
-    /\ s' = Return(Say(s, lies, "lie"), t)
+    /\ s' = Return(Say(Say(s, lies, "lie"), Halfway(s) /\ s.swap # 2, "soon"), t)
 
 MoveFindsItGone(t) ==
     /\ s.u[t].pc = "mwait" /\ Fix("gone") /\ s.k[s.u[t].c].over
@@ -579,7 +632,15 @@ ModeratorMoves == /\ Can("move") /\ s.owner # 0
                   /\ s' \in In(Hurt(s, "move"), s.owner, 3 - s.place, 0)
 
 ModeratorMutes == /\ Can("mute") /\ s.owner # 0
-                  /\ s' = Hurt([s EXCEPT !.ev = Append(@, s.place)], "mute")
+                  /\ s' = Hurt([s EXCEPT !.ev = Append(@, Same(s.place))], "mute")
+
+ServerChanges == /\ Can("server") /\ s.owner # 0
+                 /\ LET k == s.k[s.owner]
+                        mixed == \/ s.ev # <<>> \/ k.req \notin {0, k.chan}
+                                 \/ \E t \in Tasks : s.u[t].pc = "mwait"
+                        w == [Hurt(s, "server") EXCEPT !.fresh = 0, !.ev = Append(@, Swap),
+                                                       !.swap = IF mixed THEN 2 ELSE Max(@, 1)] IN
+                    s' \in {w, EndSocket(w, s.owner, "c14")}
 
 Drop(c) == /\ Can("drop") /\ s.k[c].ws = "open" /\ s.k[c].drv = "poll"
            /\ s' = Hurt(EndSocket(s, c, "c06"), "drop")
@@ -605,7 +666,7 @@ Calls(t) ==
 Cancels(t) == CancelConnect(t) \/ CancelDisconnect(t) \/ CancelMove(t)
 
 Next ==
-    \/ Deliver \/ Exits \/ Kick \/ ModeratorMoves \/ ModeratorMutes
+    \/ Deliver \/ Exits \/ Kick \/ ModeratorMoves \/ ModeratorMutes \/ ServerChanges
     \/ \E c \in Clients : ClientStep(c) \/ Drop(c)
     \/ \E t \in Tasks : TaskGoesOn(t) \/ Calls(t) \/ Cancels(t)
 
@@ -632,12 +693,13 @@ Spec == Init /\ [][Next]_s /\ Fairness
 (* Safety *)
 
 TypeOK ==
-    /\ s.owner \in 0..N /\ s.place \in 0..2 /\ s.fresh \in 0..N /\ s.reg \in 0..N
+    /\ s.owner \in 0..N /\ s.place \in 0..2 /\ s.swap \in 0..2 /\ s.fresh \in 0..N /\ s.reg \in 0..N
     /\ (s.owner = 0) = (s.place = 0)
     /\ \A c \in Clients :
         /\ s.k[c].st \in {"disc", "guild", "gotS", "gotV", "both", "ws", "conn"}
         /\ s.k[c].drv \in Drivers /\ s.k[c].ws \in {"none", "open", "c14", "c06"}
         /\ s.k[c].chan \in Channels /\ s.k[c].req \in {0, Unsure} \cup Channels
+        /\ s.k[c].at \in 0..2 /\ s.k[c].srv \in Nat /\ s.k[c].bal \in Int
         /\ s.k[c].hs \subseteq {"restart", "setV", "clean"}
     /\ \A t \in Tasks : s.u[t].pc \in {"idle", "conn", "mwait", "dclose", "dwait", "djoin"}
 
@@ -656,12 +718,17 @@ NothingLeft == "left" \notin s.bad
 NoFalseCancel == "restart" \notin s.bad
 \* A cancelled task gets its CancelledError.
 CancelArrives == "swallowed" \notin s.bad
-(* move_to returns only if the client is connected to that channel, and no earlier
-   move will take it away. If Discord ignores a request to go back while an earlier
-   move is on its way, the client can't tell. That is the one exception. *)
-HonestMove == s.bad \cap {"lie", "silent"} = {}
+(* move_to returns only if the client is connected to that channel, through the voice
+   server it got for it, and no earlier move of this program leaves it elsewhere. If Discord ignores a request to go back while an earlier
+   move is on its way, the client can't tell. Nor can it tell another voice server from
+   the first event of a move, if both are on their way at once, or if move_to is called
+   before the client has followed the change or while an earlier request may be on its
+   way. Those are the two exceptions. *)
+HonestMove == s.bad \cap {"lie", "silent", "soon"} = {}
 \* The library never moves the bot back to where it was before a move.
 KeepsMoves == "wrong" \notin s.bad
+\* A join asks for the channel that move_to() chose since the client left.
+KeepsRequest == "older" \notin s.bad
 \* A join doesn't time out if Discord has answered it. See NoStaleKick for s.crossed.
 NoMissedAnswer == "missed" \in s.bad => s.crossed
 \* Client.close() never waits out a timeout.

@@ -8,21 +8,23 @@ Behind a `VoiceClient` is a `VoiceConnectionState` (`discord/voice_state.py`). I
 
 - To join, move or leave, the library sends one message over the bot's main connection to Discord, the *gateway*.
 - Discord answers a join or a move to another channel with two events. The *state* event says which channel the bot is
-  in. The *server* event says which voice server to use, with a new token. It answers a leave with a state event without
-  a channel. When a moderator moves or kicks the bot, the same events come, and nothing in them says who did it.
+  in. The *server* event says which voice server to use, with a new token. Discord documents no order for the two. It
+  answers a leave with a state event without a channel. When a moderator moves or kicks the bot, the same events come,
+  and nothing in them says who did it.
 - With both events, a task called the *connector* opens a websocket to the voice server and does a handshake. Then a
   second task, the *runner*, watches that websocket and reconnects when it closes.
 - The library allows one voice client per guild. The one it has is the *registered* client, and gets the events.
 
-This folder has a TLA+ model of that, and a patch that fixes 21 bugs in the real code and adds tests for them. **The
-library itself is not changed here.** TLA+ is a language for describing a system as steps. The program TLC then tries every
-order in which the steps can happen.
+This folder has a TLA+ model of that, and a patch that fixes 22 bugs in the real code and adds tests for them. **The
+library itself is not changed here.** TLA+ is a language for describing a system as steps. The program TLC then tries
+every order in which the steps can happen.
 
 ## Bugs
 
-The patch and the line numbers are for the end of the DAVE stack, `stack/dave-session/09-stale-channel` (64186693).
-Lines are in `discord/voice_state.py` unless another file is named. The patch's `tests/test_voice_client.py` has a section
-for each bug, with at least one test that fails without the fix.
+The patch and the line numbers are for the end of the DAVE stack, `stack/dave-session/09-stale-channel` (64186693),
+together with 39a7cc13, which makes `tests/test_voice_reconnect.py` wait for events instead of fixed times. This branch
+has both. Lines are in `discord/voice_state.py` unless another file is named. The patch's `tests/test_voice_client.py`
+has a section for each bug, with at least one test that fails without the fix.
 
 | Name | What goes wrong | Where | Trigger | Property broken | Config | Severity |
 |---|---|---|---|---|---|---|
@@ -47,6 +49,7 @@ for each bug, with at least one test that fails without the fix.
 | `late` | The client says for good that it isn't connected, though it is. The state is written after a wait, over a newer one. | 499-500 | two moves while the old websocket closes slowly | `Settles` | `No_late` | low |
 | `early` | The client misreads Discord's answer, because it writes down what it asked for only after the send has returned. The join then times out. | 563-566, 761-763 | the answer comes before the send returns, which needs a full network buffer | `NoMissedAnswer` | `No_early` | low |
 | `uncached` | The client loses its channel. `disconnect()` raises `AttributeError`, and the client stays registered, so nobody can connect again. `VoiceProtocol.cleanup()` raises too when the channel is `None`. | 903, `voice_client.py:192` | the bot is moved to a channel that isn't in the cache, for example because the guild came from `fetch_guild` | not modeled | none | medium |
+| `endpoint` | The client drops the server event it waits for as a repeated one, and uses an old token. The voice server rejects that, so the client leaves and joins again, or gives up with `reconnect=False`. | 470-479, 504-505 | the bot joins or moves, and Discord sends a server event without an endpoint first, then one with the same token and the endpoint from before | not modeled | none | low |
 
 `oldpython` was reproduced on Python 3.10.8 and can't happen on newer versions. All others were reproduced on 3.14.6.
 `clock` was reproduced by changing the state by hand, `early`, `late` and `handler` by holding up a send or a close, and
@@ -63,15 +66,20 @@ The patch rests on six rules. Each covers several bugs.
    the connector as well as the runner. Afterwards nothing may join again. An event handler that was closing a websocket
    goes on only if nobody has closed or restarted the client meanwhile. A second `disconnect()` only waits for the first.
    (`joining`, `handler`, `force`, `gone`, part of `evict`)
-2. **What the client asked for is written down before the send, and what it was told is written down at once.** `move_to()`
-   leaves the state alone and follows its own move as it follows a moderator's. While no join is out, `move_to()` only
-   changes the channel that the next join asks for. (`early`, `late`, `channel`, `movestate`)
-   **`move_to()` to the current channel sends nothing only if the client is connected there and none of its own requests
-   can still take it away.** That is so if the last request was for this channel, or there was none. If a request failed or
-   was cancelled, Discord may not have got it, so the next call sends one. An extra request does no harm: Discord answers
-   with a state event for the same channel. (`pending`)
-   **It joins only if it isn't in voice.** A client that was moved while joining starts over with the events Discord sends
-   for the move, and asks for nothing. (`rejoin`)
+2. **What the client asked for is written down before the send, and what it was told is written down at once.**
+   `move_to()` leaves the state alone and follows its own move as it follows a moderator's. While no join is out,
+   `move_to()` only changes the channel that the next join asks for. An event that arrives after that, but before the
+   join, is from before the client left, so it changes nothing. (`early`, `late`, `channel`, `movestate`) **`move_to()`
+   to the current channel sends nothing only if the client is connected there and none of its own requests can still
+   take it away.** That is so if the last request was for this channel, or there was none. If a request failed or was
+   cancelled, Discord may not have got it, so the next call sends one. Discord answers an extra request with a state
+   event for the same channel. (`pending`) **It joins only if it isn't in voice.** A client that was moved while joining
+   starts over with the events Discord sends for the move, and asks for nothing. (`rejoin`) **It counts the events to
+   know which belong together** (`VoiceEvents`). Nothing in an event says so, but each move brings one of each kind, and
+   each kind arrives in order. While there have been fewer server events than channels, the server of the current
+   channel is still to come. `move_to()` returns only when it has come and the client is connected to it. A client that
+   is moved while joining starts over with that server if it has it, and waits for it otherwise. A voice server change
+   brings a server event alone. `move_to()` notes how many of those there have been.
 3. **A client only acts for its own place.** It unregisters only itself, whatever its channel is, and ignores a leave that
    arrives before Discord has confirmed its join. If its channel isn't cached, it keeps a copy of the old channel with the
    new ID. (`evict`, `stale`, `uncached`)
@@ -83,25 +91,29 @@ The patch rests on six rules. Each covers several bugs.
    needs there. Before Python 3.12, `wait_for` can lose a cancellation, and it runs the join in a task of its own, which
    sent a join after the leave.
 
-The patch changes three things in the existing tests:
+Two parts of the patch have configs of their own, though the library as it is doesn't have these bugs. Other fixes would
+bring them in. `halves` is the count of the events. Without it, `move_to()` returns before the client has the new server,
+because `movestate` leaves the client connected during a move. A move during a join whose server event comes first would
+wait for another one, because `rejoin` doesn't ask again. `older` is the rule for events from before a leave.
+
+The patch changes two things in the existing tests:
 
 - `test_a_move_while_joining_starts_over` expected the `CancelledError` of `restart`. It still checks what it was written
   for: a move during a join starts over, ends up in the new channel, and has an open socket.
 - `client.is_closed()` of the two `Mock` clients now returns `False`, in `test_voice_reconnect.py` and
-  `fake_voice_server.py`. A `Mock` is true, so the patched `disconnect()` took the bot to be shutting down and never waited.
-  The two tests of `test_disconnecting_does_not_wait_for_news_that_cannot_come` could not fail then. The other `Mock` clients in
-  the voice tests are never asked.
-- `test_reconnecting_goes_on_until_it_works` waits for the result. It allowed 0.5 s for eight connections, and
-  failed at times on a busy PC.
+  `fake_voice_server.py`. A `Mock` is true, so the patched `disconnect()` took the bot to be shutting down and never
+  waited. The two tests of `test_disconnecting_does_not_wait_for_news_that_cannot_come` could not fail then. The other
+  `Mock` clients in the voice tests are never asked.
 
 ### What users would notice
 
 - `move_to()` raises `asyncio.TimeoutError` when the move doesn't happen in time, as its documentation says, and
   `ClientException` when the client is or gets disconnected. Today it returns normally.
 - During a move, the client stays connected until Discord has moved it: `is_connected()` stays true and audio goes on.
+  When `move_to()` returns, the client is connected to the new voice server, as today.
 - `disconnect()` without `force=True` also stops a client that is connecting or reconnecting. Today it returns at once
-  then. Now it leaves and waits for Discord's answer, for as long as the timeout of `connect()` if none comes. `force` has
-  no effect any more.
+  then. Now it leaves and waits for Discord's answer. If none comes, it waits for the timeout of `connect()`, or 30 s
+  after `connect(timeout=None)`, where `disconnect(force=True)` waits forever today. `force` has no effect any more.
 - A second `disconnect()` waits for the first one to finish, and sends nothing.
 - A cancelled `disconnect()` cleans up at once and raises `CancelledError`.
 - A cancelled `connect()` disconnects the bot, and doesn't wait for Discord's answer. It calls a subclass's `stop()` and
@@ -114,7 +126,8 @@ The patch changes three things in the existing tests:
   `ConnectionClosed` (4014) or `TimeoutError`.
 - `move_to(channel, timeout=None)` no longer returns if the bot ends up in another channel. It waits until the bot is
   in `channel` or the client is disconnected.
-- `move_to()` to the current channel waits if the client isn't connected at that moment.
+- `move_to()` to the current channel waits if the client isn't connected at that moment, or hasn't followed a move there
+  yet. It may send a request then. As every `move_to()` does today, that turns self-mute and self-deafen off.
 - After a move to a channel that isn't cached, `channel` is a copy of the old one with the new ID. Its name and other
   attributes are still those of the old channel. Today it's `None`.
 - An ended client can't be used again. Calling its `connect()` raises `ClientException`.
@@ -122,8 +135,8 @@ The patch changes three things in the existing tests:
 - `Client.close()` still tells Discord that the bot leaves, but doesn't wait for the answer.
 - The private `VoiceConnectionState._move_to` is gone.
 
-In a join, a move and a `disconnect()`, a subclass of `VoiceClient` sees its methods called with the same arguments and in the
-same order as today (`test_a_subclass_sees_every_call`). Other `VoiceProtocol`s only get the changed `cleanup()`.
+In a join, a move and a `disconnect()`, a subclass of `VoiceClient` sees its methods called with the same arguments and
+in the same order as today (`test_a_subclass_sees_every_call`). Other `VoiceProtocol`s only get the changed `cleanup()`.
 
 ### Known limits
 
@@ -134,9 +147,18 @@ same order as today (`test_a_subclass_sees_every_call`). Other `VoiceProtocol`s 
   arrives, asks to go back to A. If Discord ignores the second request, for example because A is full by then,
   `move_to(A)` returns, and then the client is moved to B. A further `move_to(A)` in that moment returns too.
   `HonestMove` leaves out this one case. Without the exception it fails.
-- **An older move can override a `move_to()` between two joins.** While the client waits to join again, `move_to()` only
-  changes the channel it will ask for. If the event of an earlier move arrives after that, the client follows it.
-  `move_to()` then raises `TimeoutError`, or waits if it has no timeout.
+- **`move_to()` to the current channel can return before an earlier move happens.** Take the same two calls, and Discord
+  ignores nothing. `move_to(A)` returns at once, because the client is connected in A. It then follows the first move to B
+  and the second one back to A. `move_to(B)` raises `TimeoutError` if the client never got connected in B.
+- **A voice server change looks like the first half of a move.** Both are a server event alone. If one comes at the same
+  time as a move, `move_to()` can return too early, before the client has the server of the new channel. In the other
+  order, a moderator's move to the same channel, whose server event came just before the call and whose state event comes
+  after it, ends in `TimeoutError`, though the client is there. A `move_to()` to another channel, or leaving, corrects the
+  count. After a request that failed or that Discord ignored, the library doesn't know which server events belong to it,
+  so the next `move_to()` can return too early however long ago the change was. `HonestMove` leaves out early returns in
+  these cases: the voice server changed while a move or a call was under way, or `move_to()` was called after a change
+  while other events were on their way, while the client was still connecting to the new server, or after a request that
+  had failed or was unanswered.
 - **Connecting again at once can fail.** If `disconnect()` comes while Discord hasn't answered a reconnect, or `connect()`
   is cancelled before Discord has answered it, the next client may get those answers. That attempt can fail or take
   longer. The one after it works (`test_connecting_while_a_reconnect_is_unanswered`).
@@ -144,9 +166,6 @@ same order as today (`test_a_subclass_sees_every_call`). Other `VoiceProtocol`s 
   cancelled while the library's rate limiter holds the message back.
 - `disconnect()` on a client that isn't in voice waits for its whole timeout, 30 s by default, for example while Discord
   ignores a reconnect. Today only `disconnect(force=True)` does.
-- **A move during a join needs the state event first.** Discord's documentation doesn't promise that order. If the server
-  event comes first, joins and moves work, but a move *during* a join times out: `connect()` raises `TimeoutError`,
-  or a reconnecting client tries again. Today `connect()` raises `CancelledError` there.
 - Other `VoiceProtocol`s that are cancelled in `connect()` stay registered, as today.
 - Before Python 3.12, `DiscordVoiceWebSocket.poll_event` in `gateway.py` can still lose a cancellation, because it uses
   `asyncio.wait_for`.
@@ -155,13 +174,14 @@ same order as today (`test_a_subclass_sees_every_call`). Other `VoiceProtocol`s 
 
 ## Together with the other patches
 
-- **DAVE:** this patch is made for the end of the DAVE stack, and all 472 tests of that branch pass with it. In
+- **DAVE:** this patch is made for the end of the DAVE stack, and all 472 tests of this branch pass with it. In
   `voice_state_update` it keeps the stack's rule that the channel is looked up only if its ID has changed, and applies it
   to a mute event of a connected client too.
 - **Socket reader:** the end of its stack, `stack/socket-reader/06-stop-undone`, merges without conflicts. All tests
   of both pass together on 3.14.
-- **Audio player:** not checked. This patch changes `VoiceClient.disconnect`'s docstring, and only indents the call of
-  `voice_client.stop()` in `disconnect()`.
+- **Audio player:** the end of its stack, `stack/audio-player/20-pace-race`, merges without conflicts too. All tests of
+  the three pass together on 3.14. That needs 6380c8f0 on that stack, which gives the voice client in `tests/audio_rig.py`
+  the two attributes that this patch uses.
 
 ## Properties
 
@@ -174,8 +194,9 @@ same order as today (`test_a_subclass_sees_every_call`). Other `VoiceProtocol`s 
 | `NothingLeft` | When `connect()` or `disconnect()` has returned or raised, no client is left that nobody will clean up. |
 | `NoFalseCancel` | `connect()` raises `CancelledError` only if its task was cancelled. |
 | `CancelArrives` | A cancelled task gets its `CancelledError`. |
-| `HonestMove` | `move_to()` returns only if the client is connected to that channel and no earlier request will take it away, and raises otherwise. The one exception is under "Known limits". |
+| `HonestMove` | `move_to()` returns only if the client is connected in that channel, through the voice server it got for it, and no earlier `move_to()` leaves the bot elsewhere in the end. It raises otherwise. The exceptions are under "Known limits". |
 | `KeepsMoves` | The library never moves the bot back to where it was before a move. |
+| `KeepsRequest` | A join asks for the channel that `move_to()` chose since the client last left. |
 | `NoMissedAnswer` | A join that Discord has answered doesn't time out. |
 | `QuickExit` | `Client.close()` never waits out a timeout. |
 | `CallsEnd` | Every call ends at some point. The exception is a `move_to()` without a timeout while its client lives. |
@@ -189,47 +210,52 @@ model itself. Every other property fails in at least one config below.
 
 | Config | What is fixed | Expected result | Different states | Time |
 |---|---|---|---|---|
-| `VoiceClientApi` | all fixed: 2 calls, 1 fault | passes | 87,136 | 5 min 6 s |
-| `ThreeCalls` | all fixed: 3 calls, no faults | passes | 70,412 | 4 min 15 s |
-| `TwoFaults` | all fixed: 1 call, 2 faults | passes | 5,680 | 10 s |
-| `NoReconnect` | all fixed: `connect(reconnect=False)`, 2 calls, 1 fault | passes | 42,424 | 1 min 58 s |
-| `NeverConnects` | all fixed: 2 calls, and errors that never stop. `Settles` is left out, since no client can connect then. | passes | 12,516 | 23 s |
-| `Safety22` | all fixed: 2 calls, 2 faults, without the last three properties | passes | 694,068 | 25 s |
-| `Safety31` | all fixed: 3 calls, 1 fault, without the last three | passes | 2,472,720 | 1 min 9 s |
-| `Safety32` | all fixed: 3 calls, 2 faults, without the last three | passes | 24,458,852 | 6 min 47 s |
-| `Safety40` | all fixed: 4 calls, no faults, without the last three | passes | 1,129,420 | 36 s |
-| `Safety41` | all fixed: 4 calls, 1 fault, without the last three | passes | 19,368,744 | 5 min 17 s |
-| `Moves50` | all fixed: 5 calls that connect or move, no faults, without the last three | passes | 6,481,245 | 1 min 34 s |
-| `ThreeClients` | all fixed: 3 clients, 3 calls, 1 fault, without the last three | passes | 4,318,784 | 1 min 26 s |
-| `AsWritten` | nothing fixed: 2 calls, 1 fault | `NothingLeft` fails | 31 | 8 s |
-| `No_arrive` | all but `arrive` | `HonestMove` fails | 10,113 | 8 s |
-| `No_cancel` | all but `cancel` | `NothingLeft` fails | 31 | 6 s |
-| `No_clock` | all but `clock` | `CallsEnd` fails | 11,537 | 11 s |
-| `No_early` | all but `early` | `NoMissedAnswer` fails | 1,531 | 6 s |
-| `No_evict` | all but `evict` | `NoEviction` fails | 217 | 6 s |
-| `No_force` | all but `force` | `FullDisconnect` fails | 32 | 6 s |
-| `No_force_Vanishes` | all but `force` | `Vanishes` fails | 89,544 | 10 s |
-| `No_gone` | all but `gone` | `CallsEnd` fails | 87,520 | 13 s |
-| `No_gone_Zombie` | all but `gone` | `StaysEnded` fails | 231 | 6 s |
-| `No_handler` | all but `handler` | `StaysEnded` fails | 768 | 6 s |
-| `No_joining` | all but `joining` | `StaysEnded` fails | 46 | 6 s |
-| `No_late` | all but `late` | `Settles` fails | 2,605 | 6 s |
-| `No_movestate` | all but `movestate` | `Settles` fails | 87,216 | 10 s |
-| `No_oldpython` | all but `oldpython` | `NothingLeft` fails | 318 | 6 s |
-| `No_pending` | all but `pending` | `HonestMove` fails | 2,936 | 6 s |
-| `No_rejoin` | all but `rejoin` | `KeepsMoves` fails | 197 | 6 s |
-| `No_rejoin_Endless` | all but `rejoin` | `Settles` fails | 2,993 | 6 s |
-| `No_restart` | all but `restart` | `NoFalseCancel` fails | 1,490 | 6 s |
-| `No_shutdown` | all but `shutdown` | `QuickExit` fails | 373 | 6 s |
-| `No_silent` | all but `silent` | `HonestMove` fails | 157 | 6 s |
-| `No_stale` | all but `stale` | `NoStaleKick` fails | 3,342 | 6 s |
-| `No_swallow` | all but `swallow` | `CancelArrives` fails | 347 | 6 s |
+| `VoiceClientApi` | all fixed: 2 calls, 1 fault | passes | 334,526 | 1 h 32 min |
+| `ThreeCalls` | all fixed: 3 calls, no faults | passes | 219,976 | 45 min 56 s |
+| `TwoFaults` | all fixed: 1 call, 2 faults | passes | 30,724 | 2 min 53 s |
+| `NoReconnect` | all fixed: `connect(reconnect=False)`, 2 calls, 1 fault | passes | 147,470 | 39 min 29 s |
+| `NeverConnects` | all fixed: 2 calls, and errors that never stop. `Settles` is left out, since no client can connect then. | passes | 23,864 | 2 min 30 s |
+| `Safety22` | all fixed: 2 calls, 2 faults, without the last three properties | passes | 5,549,706 | 7 min 37 s |
+| `Safety31` | all fixed: 3 calls, 1 fault, without the last three | passes | 17,345,752 | 32 min 5 s |
+| `Safety32` | all fixed: 3 calls, 2 faults, without the last three, state event first | passes | 58,200,847 | 1 h 48 min |
+| `Safety40` | all fixed: 4 calls, no faults, without the last three | passes | 5,901,652 | 6 min 18 s |
+| `Safety41` | all fixed: 4 calls, 1 fault, without the last three, state event first | passes | 32,313,888 | 51 min 26 s |
+| `Moves50` | all fixed: 5 calls that connect or move, no faults, without the last three, state event first | passes | 4,025,273 | 5 min 15 s |
+| `ThreeClients` | all fixed: 3 clients, 3 calls, 1 fault, without the last three, state event first | passes | 7,549,632 | 10 min 9 s |
+| `AnyOrder22` | all fixed: 2 calls, 2 faults, events of different moves mixed, without the last three | passes | 6,912,142 | 7 min 13 s |
+| `AnyOrder40` | all fixed: 4 calls that connect or move, no faults, events of different moves mixed, without the last three | passes | 6,679,149 | 7 min 34 s |
+| `AsWritten` | nothing fixed: 2 calls, 1 fault | `NothingLeft` fails | 39 | 10 s |
+| `No_arrive` | all but `arrive` | `HonestMove` fails | 20,068 | 14 s |
+| `No_cancel` | all but `cancel` | `NothingLeft` fails | 39 | 6 s |
+| `No_clock` | all but `clock` | `CallsEnd` fails | 22,685 | 1 min 1 s |
+| `No_early` | all but `early` | `NoMissedAnswer` fails | 2,787 | 11 s |
+| `No_evict` | all but `evict` | `NoEviction` fails | 256 | 6 s |
+| `No_force` | all but `force` | `FullDisconnect` fails | 43 | 8 s |
+| `No_force_Vanishes` | all but `force` | `Vanishes` fails | 341,274 | 1 min 28 s |
+| `No_gone` | all but `gone` | `CallsEnd` fails | 333,854 | 2 min 43 s |
+| `No_gone_Zombie` | all but `gone` | `StaysEnded` fails | 421 | 6 s |
+| `No_halves` | all but `halves`: 2 calls, no faults | `HonestMove` fails | 3,775 | 10 s |
+| `No_halves_Join` | all but `halves` | `NoMissedAnswer` fails | 26,482 | 14 s |
+| `No_handler` | all but `handler` | `StaysEnded` fails | 1,214 | 6 s |
+| `No_joining` | all but `joining` | `StaysEnded` fails | 64 | 9 s |
+| `No_late` | all but `late` | `Settles` fails | 10,269 | 14 s |
+| `No_movestate` | all but `movestate` | `Settles` fails | 317,506 | 1 min 40 s |
+| `No_older` | all but `older` | `KeepsRequest` fails | 102,063 | 12 s |
+| `No_oldpython` | all but `oldpython` | `NothingLeft` fails | 468 | 7 s |
+| `No_pending` | all but `pending` | `HonestMove` fails | 3,082 | 6 s |
+| `No_rejoin` | all but `rejoin` | `KeepsMoves` fails | 363 | 8 s |
+| `No_rejoin_Endless` | all but `rejoin` | `Settles` fails | 14,089 | 9 s |
+| `No_restart` | all but `restart` | `NoFalseCancel` fails | 2,969 | 9 s |
+| `No_shutdown` | all but `shutdown` | `QuickExit` fails | 543 | 6 s |
+| `No_silent` | all but `silent` | `HonestMove` fails | 262 | 8 s |
+| `No_stale` | all but `stale` | `NoStaleKick` fails | 12,391 | 7 s |
+| `No_swallow` | all but `swallow` | `CancelArrives` fails | 636 | 9 s |
 
 All gave the expected result, on a shared PC with 4 workers and `-lncheck final`. Where a property fails, TLC stops early,
 and the number of states varies a little between runs. Every bug's config leaves out that one fix only.
 
-`Safety22` takes every step of the model at least once. In `AsWritten` without properties, three steps never happen: two exist
-only with the fixes, and one needs two faults.
+`Safety22` takes every step of the model at least once. In `AsWritten` without properties, three steps never happen: two
+exist only with the fixes, and one needs two faults.
 
 ## Commands
 
@@ -240,25 +266,25 @@ From this folder, with `tla2tools.jar`:
 Add `-coverage 1` to count how often each step was taken. `-lncheck final` checks the last three properties once, at the
 end.
 
-The patch and its tests, in a copy of the repository at the end of the DAVE stack:
+The patch and its tests, in a copy of this branch:
 
     git apply <this folder>/proposed.patch
     python -m pytest -q tests
 
 - **Without the patch:** add only the two new test files with `git apply --include='tests/*voice_client.py'
   --include='tests/fake_voice_gateway.py' <this folder>/proposed.patch`, and run `tests/test_voice_client.py`.
-  137 of its 152 tests fail on 3.14. On 3.10 it doesn't finish, because one of the tests hangs in
-  the old code.
-- **With the patch**, all 624 tests pass on 3.14 and on 3.10: the 472 of the DAVE stack and 152 new ones. On 3.14, one
-  of the new ones is skipped, because it's about `asyncio.wait_for` before 3.12. The new ones take about 10 s: the event loop's clock
-  jumps ahead whenever there's nothing to do. pyright 1.1.394, `ruff check` and `ruff format --check` report nothing new.
-- **With one piece of the patch removed**, some test fails, for each of 61 pieces. Two of them, which
-  replace `asyncio.wait_for`, are noticed only before Python 3.12.
+  178 of its 216 tests fail on 3.14 if each test function runs in its own process. In a single process, 195 fail,
+  because a failed test can leave a thread behind that the next ones notice.
+- **With the patch**, all 688 tests pass on 3.14 and on 3.10: 472 that were there and 216 new ones. On 3.14, one
+  of the new ones is skipped, because it's about `asyncio.wait_for` before 3.12. The new ones take about 20 s: the event
+  loop's clock jumps ahead whenever there's nothing to do. pyright 1.1.394, `ruff check` and `ruff format --check`
+  report nothing new.
+- **With one piece of the patch removed**, some test fails, for each of 48 pieces in `discord/`.
 
 The tests also cancel `connect()`, `disconnect()` and `move_to()` at every turn of the event loop, once and twice. They
 raise errors from every send, open and close, call the API from event handlers, from `after` and from the websocket hook,
-and use a `VoiceClient` subclass and another `VoiceProtocol`. They change the order of the events, move the bot to a
-new server mid-join, and run 40 random programs.
+and use a `VoiceClient` subclass and another `VoiceProtocol`. They deliver the two events of a move one at a time and in
+both orders, mix those of two moves, move the bot to a new server mid-join, and run 60 random programs.
 
 ## What the model covers
 
@@ -267,23 +293,29 @@ and without `force`) and `Client.close()` on any client they still have. asyncio
 really waits, so one step of the model is what the library does between two of those. Any call can be cancelled wherever
 it waits, except while the bot shuts down.
 
-These can go wrong: a moderator kicks, moves or mutes the bot; a voice websocket closes; the voice server rejects a handshake or
-can't be reached; the gateway can't send; Discord ignores a join or a move; a send returns only after the answer has come. Discord
-may or may not close the old websocket after a move.
+These can go wrong: a moderator kicks, moves or mutes the bot; the voice server changes; a voice websocket closes; the
+voice server rejects a handshake or can't be reached; the gateway can't send; Discord ignores a join or a move; a send
+returns only after the answer has come. Discord may or may not close the old websocket after a move.
+
+`Order` says in which order the two events of a join or a move can arrive: `"state"` first, `"either"` one first, or
+`"any"`, where those of two moves can also mix.
 
 `Fixed` names the bugs that are treated as fixed. `{}` is the code at the end of the DAVE stack.
 
 **Bounds.** Two tasks and two clients: every bug in the model needs at most two of each. `MaxOps` is the number of calls
 and `MaxFaults` that of things that go wrong. Passing at some bounds says nothing about larger ones: a `move_to()` that
-forgot its request as soon as an event named the same channel passed with three calls and one fault and with four calls and
-none, and broke `HonestMove` only with three calls and two faults, or five calls and none. The safety properties pass at
-both of those now, the five calls being joins and moves only, and with four calls and one fault. Not tried: four calls with two faults, five calls with faults or with `disconnect()` or `close()`, and the last
-three properties beyond the first five configs.
+forgot its request as soon as an event named the same channel passed with three calls and one fault and with four calls
+and none, and broke `HonestMove` only with three calls and two faults, or five calls and none. The safety properties
+pass at both of those now, the five calls being joins and moves only, and with four calls and one fault. The four
+largest configs only have the state event first (`Order = "state"`), because the other orders multiply the states. Not
+tried: other orders at those sizes, four calls with two faults, five calls with faults or with `disconnect()` or
+`close()`, and the last three properties beyond the first five configs.
 
 ## Assumptions TLC doesn't check
 
-- Discord's events arrive in the order in which things happened, the state event before the server event. The tests
-  also cover the other order, except for the known limit above.
+- Discord's state events arrive in the order in which things happened, and so do its server events. A move to another
+  channel always brings one of each, and neither is overtaken by the leave after it. A server event without an endpoint is
+  left out: the library ignores it and waits for the next.
 - Joining the channel the bot is in already brings a state event but no server event. Leaving when it isn't in voice
   brings nothing. This was not checked against the real Discord.
 - Timeouts, and the 1 to 7 s sleep after a rejected first handshake, are longer than events take to arrive.
@@ -307,5 +339,6 @@ three properties beyond the first five configs.
 - What makes a websocket close, and which close codes the runner reconnects for. `VoiceReconnect.tla` in the Ducky
   project covers that.
 - `connect()` while `Client.close()` runs, and `Client.close()` called twice.
-- Channels that aren't cached, changing the guild or deleting the channel, and a gateway that reconnects with a new session.
+- Channels that aren't cached, changing the guild or deleting the channel, and a gateway that reconnects with a new
+  session.
 - Several guilds. They share nothing but the gateway and its rate limit.

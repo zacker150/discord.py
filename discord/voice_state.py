@@ -203,6 +203,31 @@ class ConnectionFlowState(Enum):
     # fmt: on
 
 
+class VoiceEvents:
+    """What Discord has told us since the bot last left voice.
+
+    A join or a move to another channel brings two events, one with the channel and one with the voice server, in
+    either order. Nothing in them says which belong together, but the first of one kind goes with the first of the
+    other, and so on. So it's enough to count them.
+    """
+
+    def __init__(self) -> None:
+        self.channel_id: Optional[int] = None
+        # Voice servers minus channels. Below 0, the server of the current channel is still to come.
+        self.balance: int = 0
+        # How many servers came without a new channel, because the voice server changed.
+        self.server_changes: int = 0
+
+    def add_channel(self, channel_id: int) -> None:
+        # Muting the bot, for example, brings an event for the same channel.
+        if channel_id != self.channel_id:
+            self.channel_id = channel_id
+            self.balance -= 1
+
+    def add_server(self) -> None:
+        self.balance += 1
+
+
 class VoiceConnectionState:
     """Represents the internal state of a voice connection."""
 
@@ -260,7 +285,8 @@ class VoiceConnectionState:
         self._runner: Optional[asyncio.Task] = None
         # What ended the connection attempt that connect() waits for.
         self._connect_error: Optional[Exception] = None
-        # The channel move_to() last asked for, or 0 if Discord may not have got that request.
+        self._events = VoiceEvents()
+        # The channel move_to() last asked for since we last left, or 0 if Discord may not have got that request.
         self._requested_channel_id: Optional[int] = None
         self._socket_reader = SocketReader(self)
         self._socket_reader.start()
@@ -428,6 +454,7 @@ class VoiceConnectionState:
         channel_id = data['channel_id']
 
         if channel_id is None:
+            self._events = VoiceEvents()
             if self.session_id is None:
                 # Discord confirms our join before anything else, so an earlier client left.
                 _log.debug('Ignoring a disconnect from before we joined.')
@@ -448,9 +475,13 @@ class VoiceConnectionState:
 
         channel_id = int(channel_id)
         self.session_id = data['session_id']
+        self._events.add_channel(channel_id)
 
         # Whatever we're doing, the next join has to be for the channel we're in now.
         moved = channel_id != self.voice_client.channel.id
+        if self.state is ConnectionFlowState.disconnected and self._requested_channel_id == self.voice_client.channel.id:
+            # This is from before we left, and move_to() has chosen the channel since then.
+            moved = False
         if moved:
             self._update_voice_channel(channel_id)
 
@@ -465,7 +496,10 @@ class VoiceConnectionState:
             if moved:
                 # For some unfortunate reason we were moved during the connection flow
                 _log.info('Handling channel move while connecting...')
-                await self._start_over(ConnectionFlowState.got_voice_state_update)
+                if self._events.balance < 0:
+                    await self._start_over(ConnectionFlowState.got_voice_state_update)
+                else:  # The new voice server came first.
+                    await self._start_over(ConnectionFlowState.got_both_voice_updates)
             else:
                 _log.debug('Ignoring unexpected voice_state_update event')
 
@@ -474,17 +508,19 @@ class VoiceConnectionState:
         previous_server_id = self.server_id
         previous_endpoint = self.endpoint
 
-        self.token = data['token']
-        self.server_id = int(data['guild_id'])
+        token = data['token']
         endpoint = data.get('endpoint')
 
-        if self.token is None or endpoint is None:
+        if token is None or endpoint is None:
             _log.warning(
                 'Awaiting endpoint... This requires waiting. '
                 'If timeout occurred considering raising the timeout and reconnecting.'
             )
             return
 
+        self._events.add_server()
+        self.token = token
+        self.server_id = int(data['guild_id'])
         self.endpoint = endpoint
         if self.endpoint.startswith('wss://'):
             # Just in case, strip it off since we're going to add it later
@@ -516,14 +552,13 @@ class VoiceConnectionState:
 
             # The channel hasn't changed, so there may be no voice_state_update to wait for.
             known = ConnectionFlowState.got_both_voice_updates
-            if await self._start_over(known if self.session_id else ConnectionFlowState.got_voice_server_update):
-                self._create_socket()
+            await self._start_over(known if self.session_id else ConnectionFlowState.got_voice_server_update)
 
-    async def _start_over(self, with_state: ConnectionFlowState) -> bool:
+    async def _start_over(self, with_state: ConnectionFlowState) -> None:
         await self.soft_disconnect(with_state=with_state)
         # Closing the websocket takes a while. Meanwhile, we may have been disconnected, or moved again.
         if self._closed or self._connector:
-            return False
+            return
         await self.connect(
             reconnect=self.reconnect,
             timeout=self.timeout,
@@ -532,7 +567,8 @@ class VoiceConnectionState:
             resume=False,
             wait=False,
         )
-        return True
+        if with_state is not ConnectionFlowState.got_voice_state_update:
+            self._create_socket()  # Otherwise, the voice server's event does it.
 
     async def connect(
         self, *, reconnect: bool, timeout: float, self_deaf: bool, self_mute: bool, resume: bool, wait: bool = True
@@ -674,7 +710,10 @@ class VoiceConnectionState:
                     # The new VoiceConnectionState object receives the voice_state_update event containing channel=None while still
                     # connecting leaving it in a bad state.  Since there's no nice way to transfer state to the new one, we have to do this.
                     try:
-                        await self._wait_until(self._disconnected.is_set, timeout=self.timeout)
+                        # Without a timeout for connecting, this has the usual one. Discord may have nothing to confirm.
+                        await self._wait_until(
+                            self._disconnected.is_set, timeout=30.0 if self.timeout is None else self.timeout
+                        )
                     except asyncio.TimeoutError:
                         _log.debug('Timed out waiting for voice disconnection confirmation')
             finally:
@@ -721,10 +760,13 @@ class VoiceConnectionState:
             await self.disconnect(wait=True)
             return
 
-        # Unless we're connected there, an earlier move of ours may still be on its way.
-        if self.is_connected() and channel.id == self.voice_client.channel.id:
-            if self._requested_channel_id in (None, channel.id):
+        # Otherwise, an earlier move of ours may still be on its way.
+        if self.is_connected() and self._requested_channel_id in (None, self.voice_client.channel.id):
+            if self._connected_to(channel):
                 return
+            if channel.id != self.voice_client.channel.id:
+                # Nothing of ours is on its way, so these servers came without a new channel.
+                self._events.server_changes = max(self._events.balance, 0)
 
         self._requested_channel_id = channel.id
         if self.state is ConnectionFlowState.disconnected:
@@ -737,12 +779,17 @@ class VoiceConnectionState:
             except BaseException:
                 self._requested_channel_id = 0
                 raise
-        await self._wait_until(
-            lambda: self._closed or (self.is_connected() and self.voice_client.channel.id == channel.id),
-            timeout=timeout,
-        )
+        await self._wait_until(lambda: self._closed or self._connected_to(channel), timeout=timeout)
         if self._closed:
             raise ClientException('Disconnected from voice while moving.')
+
+    def _connected_to(self, channel: abc.Snowflake) -> bool:
+        # We hear of the channel and of its voice server separately, and stay connected to the old one meanwhile.
+        return (
+            self.is_connected()
+            and self.voice_client.channel.id == channel.id
+            and self._events.balance >= self._events.server_changes
+        )
 
     def wait(self, timeout: Optional[float] = None) -> bool:
         return self._connected.wait(timeout)
@@ -814,6 +861,8 @@ class VoiceConnectionState:
             self.voice_client.guild.id,
         )
         self.state = ConnectionFlowState.disconnected
+        # Discord has handled our earlier moves by the time it handles the next join.
+        self._requested_channel_id = None
         # The answer can arrive before sending this returns.
         self._expecting_disconnect = True
         self._disconnected.clear()
