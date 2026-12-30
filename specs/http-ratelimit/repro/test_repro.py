@@ -49,11 +49,12 @@ def test_GlobalCancel():
     run(main)
 
 
-def test_GlobalOverlap():
-    """Two requests are told about the global limit: 2 s, then 10 s. Nothing may be sent before 10 s."""
+@pytest.mark.parametrize('first, second', [(2, 10), (10, 2)])
+def test_GlobalOverlap(first, second):
+    """Two requests are told different ends of the global limit. Nothing may be sent before the later one, 10 s."""
 
     async def main():
-        replies = {'1': (0.1, too_many(2, is_global=True)), '2': (0.2, too_many(10, is_global=True))}
+        replies = {'1': (0.1, too_many(first, is_global=True)), '2': (0.2, too_many(second, is_global=True))}
         sent: List[Any] = []
 
         async def handler(url):
@@ -67,8 +68,9 @@ def test_GlobalOverlap():
 
         http = client(handler)
         tasks = [asyncio.create_task(http.request(send(c))) for c in (1, 2)]
-        await asyncio.sleep(1)
-        tasks.append(asyncio.create_task(http.request(send(3))))
+        for channel, when in ((3, 0.15), (4, 1)):  # between the two replies, and after them
+            await asyncio.sleep(when - now())
+            tasks.append(asyncio.create_task(http.request(send(channel))))
         await asyncio.gather(*tasks)
         assert [s for s in sent if 0.2 < s[0] < 10] == []
 
@@ -138,6 +140,31 @@ def test_TimeoutIgnored():
     run(main)
 
 
+def test_TimeoutIgnored_token_left():
+    """The same with 2 per 600 s. The headers say that the window is long while a token is still taken and then lost."""
+
+    async def main():
+        server = FakeDiscord(2, 600)
+        sent = 0
+
+        async def handler(url):
+            nonlocal sent
+            sent += 1
+            if sent == 2:
+                await asyncio.sleep(1)
+                raise OSError('lost before Discord saw it')
+            await asyncio.sleep(0.1)
+            return server.handle(url)
+
+        http = client(handler, max_ratelimit_timeout=30)
+        tasks = [asyncio.create_task(outcome(http.request(send()))) for _ in range(3)]
+        await asyncio.sleep(5)
+        assert [task.done() and task.result() for task in tasks] == ['ok', 'OSError', 'RateLimited']
+        assert server.count('429') == 0, server.log
+
+    run(main)
+
+
 def test_TokensRefused():
     """4 of 5 tokens are left, so the request needn't wait at all."""
 
@@ -178,7 +205,8 @@ def test_InFlight():
     run(main)
 
 
-def test_StaleReset():
+@pytest.mark.parametrize('clock', [True, False], ids=['with X-RateLimit-Reset', 'without'])
+def test_StaleReset(clock):
     """A reply from the last window arrives late. It must not end the current window early."""
 
     async def main():
@@ -187,6 +215,8 @@ def test_StaleReset():
 
         async def handler(url):
             reply = server.handle(url)
+            if not clock:
+                del reply.headers['X-Ratelimit-Reset']
             await asyncio.sleep(next(delays, 0.0))
             return reply
 
@@ -259,6 +289,25 @@ def test_SleeperOwnsReset_failed():
     run(main)
 
 
+def test_SleeperOwnsReset_leak():
+    """The sleeping request and the last waiting one are cancelled. The bucket is idle now, so it must become removable."""
+
+    async def main():
+        server = FakeDiscord(1, 5)
+
+        async def handler(url):
+            return server.handle(url)
+
+        http = client(handler)
+        first = asyncio.create_task(outcome(asyncio.wait_for(http.request(send()), 3)))
+        await asyncio.sleep(1)
+        await asyncio.gather(first, outcome(asyncio.wait_for(http.request(send()), 1)))
+        await asyncio.sleep(10000)
+        assert http._buckets['H:1'].is_inactive()
+
+    run(main)
+
+
 def test_CancelSleeps():
     """wait_for(..., 3) must end after 3 s, not after 3 s plus the rest of the window."""
 
@@ -278,25 +327,6 @@ def test_CancelSleeps():
         start = now()
         await outcome(asyncio.wait_for(http.request(send()), 3))
         assert now() - start < 4
-
-    run(main)
-
-
-def test_DeadWaiter():
-    """A bucket whose last waiter gave up is idle, so it must become removable."""
-
-    async def main():
-        server = FakeDiscord(1, 5)
-
-        async def handler(url):
-            return server.handle(url)
-
-        http = client(handler)
-        first = asyncio.create_task(outcome(asyncio.wait_for(http.request(send()), 3)))
-        await asyncio.sleep(1)
-        await asyncio.gather(first, outcome(asyncio.wait_for(http.request(send()), 1)))
-        await asyncio.sleep(10000)
-        assert http._buckets['H:1'].is_inactive()
 
     run(main)
 
@@ -365,7 +395,7 @@ def test_LimitHeaderLost_later_deadline():
             return ok(5, 4, 5)
 
         await client(handler).request(send())
-        assert sent == [0, 5]
+        assert sent == pytest.approx([0, 5], abs=0.01)
 
     run(main)
 
@@ -383,7 +413,23 @@ def test_RetryBeforeReset():
             return ok(5, 4, 5)
 
         await client(handler).request(send())
-        assert sent == [0, 5]
+        assert sent == pytest.approx([0, 5], abs=0.01)
+
+    run(main)
+
+
+def test_RetryBeforeReset_too_long():
+    """The same, but the reset is in 600 s and the maximum is 30 s: raise, don't wait and don't ask again."""
+
+    async def main():
+        sent: List[float] = []
+
+        async def handler(url):
+            sent.append(now())
+            return FakeResponse(502, bucket_headers(5, 0, 600), {})
+
+        assert await outcome(client(handler, max_ratelimit_timeout=30).request(send())) == 'RateLimited'
+        assert len(sent) == 1
 
     run(main)
 
@@ -537,16 +583,17 @@ def test_EvictsWaiting():
         await http.request(send())
         bucket = http._buckets['H:1']
         await asyncio.sleep(301)
-        http._global_over.clear()
+        server.global_until = now() + 10
+        limited = asyncio.create_task(http.request(send(2)))  # is told about the global limit
+        await asyncio.sleep(2)
         first = asyncio.create_task(http.request(send()))
         await asyncio.sleep(1)
-        for channel in range(2, 260):
+        for channel in range(3, 260):
             http.get_ratelimit(f'other:{channel}')
         second = asyncio.create_task(http.request(send()))
-        await asyncio.sleep(1)
-        http._global_over.set()
-        await asyncio.sleep(0.5)
-        assert bucket.outgoing == 2
-        await asyncio.gather(first, second)
+        while len(server.log) < 3:
+            await asyncio.sleep(0.1)
+        assert http._buckets['H:1'] is bucket
+        await asyncio.gather(limited, first, second)
 
     run(main)

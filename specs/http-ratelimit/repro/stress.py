@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import math
 import random
 import sys
 
@@ -23,6 +24,9 @@ def one(seed: int, cancel: bool) -> collections.Counter:
     async def main():
         loop = asyncio.get_running_loop()
         server = FakeDiscord(rnd.choice([1, 2, 5]), 5)
+        style = rnd.choice(['milliseconds', 'whole seconds', 'missing'])  # of X-RateLimit-Reset
+
+        sent = {}
 
         async def handler(url):
             await asyncio.sleep(rnd.choice([0, 0.05, 0.1]))
@@ -30,19 +34,27 @@ def one(seed: int, cancel: bool) -> collections.Counter:
                 raise OSError('lost before Discord saw it')
             if rnd.random() < 0.02:
                 server.global_until = max(server.global_until, loop.time() + rnd.choice([1, 3]))
+            sent[asyncio.current_task()] = loop.time()
             reply = server.handle(url)
+            if style == 'missing':
+                reply.headers.pop('X-Ratelimit-Reset', None)
+            elif style == 'whole seconds' and 'X-Ratelimit-Reset' in reply.headers:
+                reply.headers['X-Ratelimit-Reset'] = str(math.ceil(float(reply.headers['X-Ratelimit-Reset'])))
             await asyncio.sleep(rnd.choice([0, 0.05, 0.3]))
             return reply
 
         http = client(handler)
+        waited = 0.0
 
         async def call():
+            nonlocal waited
             await asyncio.sleep(rnd.random() * 60)
             start = loop.time()
             timeout = rnd.choice([None, None, 1, 4, 8]) if cancel else None
             try:
                 await asyncio.wait_for(http.request(send(rnd.choice([1, 1, 2]))), timeout)
                 stats['ok'] += 1
+                waited += sent[asyncio.current_task()] - start
             except asyncio.TimeoutError:
                 stats['timeout'] += 1
                 stats['late cancellation'] += loop.time() - start > (timeout or 0) + 0.01
@@ -51,6 +63,7 @@ def one(seed: int, cancel: bool) -> collections.Counter:
 
         await asyncio.wait_for(asyncio.gather(*(call() for _ in range(rnd.choice([10, 40])))), 100000)
         stats['429 for a bucket'] += server.count('429')
+        stats['seconds until sent'] += round(waited)
         stats['429 for the global limit'] += server.count('global 429')
         await asyncio.sleep(1000)
         stats['bucket not removable'] += sum(not b.is_inactive() for b in http._buckets.values())
