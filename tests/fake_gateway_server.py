@@ -15,6 +15,7 @@ import contextlib
 import gc
 import json
 import logging
+import random
 import threading
 import time
 
@@ -348,7 +349,7 @@ class FakeGateway:
         self.plans = []  # for the next attempts, in this order
         self.hosts = {DEFAULT: accept, RESUME_HOST: accept}  # path -> plan of the attempts after those
         self.delay = 0.0  # what the client's backoff waits
-        self.history = []  # the path of each attempt to connect, and 'pause' for each backoff
+        self.history = []  # the path of each attempt to connect, 'pause' for each backoff, 'short pause' after a refusal
         self.connections = []
         self.sessions = []
         self.errors = []  # what went wrong in the background. A test that expects an error takes it from here
@@ -370,6 +371,7 @@ class FakeGateway:
         monkeypatch.setattr(loop, 'time', lambda: clock() + self._skipped, raising=False)
         monkeypatch.setattr(threading, 'excepthook', lambda args: self.errors.append(f'in a thread: {args.exc_value!r}'))
         monkeypatch.setattr(ExponentialBackoff, 'delay', lambda _: self._pause())
+        monkeypatch.setattr(random, 'uniform', self._short_pause)
 
         init = aiohttp.ClientSession.__init__
 
@@ -467,6 +469,11 @@ class FakeGateway:
 
     def _pause(self):
         self.history.append('pause')
+        return self.delay
+
+    def _short_pause(self, shortest, longest):
+        assert 0 < shortest < longest <= 5
+        self.history.append('short pause')
         return self.delay
 
     # The server

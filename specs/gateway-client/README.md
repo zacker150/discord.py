@@ -122,7 +122,7 @@ The library has these, and the model's `Fix(...)` branches describe exactly them
 | `BackoffIgnoresClose` | Wait for "closing has started" with the delay as timeout, instead of sleeping. |
 | `CancelledClose` | Await the closing task through `asyncio.shield`, in `close()` and `__aexit__`. This needs `CloseWaitsForItself` below. |
 | `NoSocketYet` | Leave `ws_params` alone if `self.ws` is None, as the other branch does. |
-| `NoBackoff` | In the `ReconnectWebSocket` and connection-reset branches, back off if the attempt ended without READY or RESUMED. |
+| `NoBackoff` | In the `ReconnectWebSocket` and connection-reset branches, back off if the attempt ended without READY or RESUMED. If Discord refuses a RESUME, the pause is 1 to 5 s instead, because Discord is there. The backoff would still be at the level of the outage before, up to 1024 s. |
 | `ResumeWithoutSession` | IDENTIFY if there is no session ID. |
 | `RefusedSessionLoop` | On 4007 and 4009, forget the session and raise `ReconnectWebSocket(resume=False)`. `poll_event` is shared, so `shard.py` needs no change for this. |
 | `DispatchAfterClose` | Schedule the handler through `ConnectionState.loop`, which `close()` leaves alone. `asyncio.create_task` would be wrong: `dispatch()` may be called from another thread. |
@@ -173,7 +173,7 @@ For a client that stays open, these are different:
 
 - After 4007 and 4009 the client starts a new session, so READY comes instead of RESUMED.
 - Without sharding, after an attempt that didn't log in there is a pause (up to 2 s at first), and the next attempt goes to
-  the default gateway.
+  the default gateway. After a refused RESUME the pause is 1 to 5 s.
 - An attempt that is cancelled or times out after the connection opened now closes that connection. It sends the close
   frame and doesn't wait for the answer (`cancelled_attempt_with_silent_server`).
 - With `reconnect=False`, a lost connection ends `connect()`.

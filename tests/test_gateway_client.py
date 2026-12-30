@@ -249,6 +249,20 @@ async def test_close_ends_the_pause_between_attempts(gateway, answer):
     assert gateway.history == [DEFAULT, 'pause']
 
 
+@pytest.mark.asyncio
+async def test_close_ends_the_pause_after_a_refused_session(gateway):
+    gateway.delay = 1000.0
+    client = gateway.client()
+    task, first = await gateway.connected(client)
+    gateway.sessions[0].alive = False
+    await first.send(RECONNECT)
+    await until(lambda: 'short pause' in gateway.history, 'a pause')
+    await settle()
+
+    await closed(client, task)
+    assert gateway.history == [DEFAULT, RESUME_HOST, 'short pause']
+
+
 # CancelledClose: cancelling one caller of close() cancels the closing itself
 
 
@@ -341,9 +355,31 @@ async def test_pause_after_each_attempt_that_did_not_log_in(gateway, answer):
     await first.send(RECONNECT)
 
     await until(lambda: len(gateway.sessions) == 2 or gateway.history[1:].count(DEFAULT) >= 3, 'a login')
-    attempts = [step for step in gateway.history if step != 'pause']
+    attempts = [step for step in gateway.history if 'pause' not in step]
     assert len(attempts) == 4
-    assert gateway.history == [attempts[0], 'pause', attempts[1], 'pause', attempts[2], 'pause', attempts[3]]
+    # Only the first attempt is a RESUME. If Discord refuses it, a new session can follow soon
+    pauses = ['short pause' if answer is invalidate else 'pause', 'pause', 'pause']
+    assert gateway.history == [attempts[0], pauses[0], attempts[1], pauses[1], attempts[2], pauses[2], attempts[3]]
+    await until(lambda: gateway.live)
+    await closed(client, task)
+
+
+@pytest.mark.parametrize('answer', [accept, refuse_login(4009)], ids=['INVALID_SESSION', '4009'])
+@pytest.mark.asyncio
+async def test_refused_session_does_not_add_to_the_pauses_of_an_outage(gateway, answer):
+    client = gateway.client()
+    task, first = await gateway.connected(client)
+
+    gateway.hosts[DEFAULT] = gateway.hosts[RESUME_HOST] = 503
+    first.abort()
+    await until(lambda: gateway.history.count('pause') >= 6, 'failed attempts')
+    gateway.sessions[0].alive = False
+    gateway.plans = [answer]
+    gateway.hosts[DEFAULT] = gateway.hosts[RESUME_HOST] = accept
+
+    await until(lambda: len(gateway.sessions) == 2, 'a new session')
+    assert [connection.login for connection in gateway.connections] == [IDENTIFY, RESUME, IDENTIFY]
+    assert gateway.history[-4:] == ['pause', DEFAULT, 'short pause', DEFAULT]
     await until(lambda: gateway.live)
     await closed(client, task)
 

@@ -27,6 +27,7 @@ from __future__ import annotations
 import asyncio
 import datetime
 import logging
+import random
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -799,9 +800,11 @@ class Client:
                         return
                     raise e.lost from None
                 logged_in = ws is not None and ws._logged_in
+                refused = ws_params.get('resume', False) and not e.resume
                 next_attempt(logged_in, e.resume)
                 if not logged_in:
-                    await closing.wait(backoff.delay())
+                    # Discord is back if it refuses to resume, so this doesn't add to the pauses of an outage
+                    await closing.wait(random.uniform(1.0, 5.0) if refused else backoff.delay())
                 continue
             except (
                 OSError,
