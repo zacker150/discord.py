@@ -390,6 +390,14 @@ def test_past_times_are_dropped():
     assert set(resets._times) == set(range(995, 1000))
 
 
+def test_an_earlier_time_does_not_replace_a_later_one():
+    """The replies of two threads can arrive in any order."""
+    resets = async_module._ResetTimes()
+    resets.delay_by('bucket', 10, now=0.0)
+    resets.delay_by('bucket', 5, now=1.0)
+    assert resets.remaining('bucket', 1.0) == 9
+
+
 def test_hook_may_wait_for_another_thread():
     """Threads share the limits, but not the lock. So code inside a request can wait for a thread that sends too."""
 
