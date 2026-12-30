@@ -17,7 +17,7 @@
 (* is for sync mode only, so EveryCallFinishes does not speak about this.  *)
 (*                                                                         *)
 (* `Fixed` is the set of fixes that are in place. {} is the code as        *)
-(* written. AllFixes is the proposed design.                               *)
+(* written: commit 6a4a72e4. AllFixes is the fixed design.                 *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets, TLC
 

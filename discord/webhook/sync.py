@@ -129,7 +129,8 @@ class WebhookAdapter:
 
         with lock:
             for attempt in range(5):
-                while delay := self._resets.remaining(bucket, time.monotonic()):
+                now = None  # one sleep is enough if it does not move the clock, as in tests that freeze time
+                while now != (now := time.monotonic()) and (delay := self._resets.remaining(bucket, now)):
                     time.sleep(min(delay, threading.TIMEOUT_MAX))
 
                 for file in files:

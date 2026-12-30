@@ -9,12 +9,13 @@ The code is in two files that are almost copies of each other:
   so does every interaction response.
 - **sync**: `DeferredLock` and `WebhookAdapter.request` in `discord/webhook/sync.py`. `SyncWebhook` uses it.
 
-Result: 13 bugs. Each one is reproduced against the real code. Four can hang a program forever. The proposed design
-passes every check. One known hang stays, and the model does not cover it: an async request that sends to its own webhook
-from an `aiohttp` trace callback (see [Known limits](#known-limits)). `fix.patch` holds the proposed fixes. It is not
-applied to `discord/`.
+The classes, places and line numbers are those of commit `6a4a72e4`. The model finds 13 bugs in it. Four can hang a program
+forever. With all fixes the model passes every check. One known hang stays, and the model does not cover it: an async
+request that sends to its own webhook from an `aiohttp` trace callback (see [Known limits](#known-limits)).
 
 ## How the code works
+
+This is commit `6a4a72e4`:
 
 1. A request looks up a lock for its webhook, by id and token. The lookup table is a weak dictionary: an entry vanishes
    once nobody uses the lock.
@@ -27,7 +28,7 @@ applied to `discord/`.
 Async code has one lookup table for the whole process. Sync code has one per thread, so threads never share a lock. A sync
 lock can therefore only ever be taken already if its own thread took it.
 
-The proposed design stores when the limit of each webhook resets, in one table for all threads. Every try waits for that
+The fixed design stores when the limit of each webhook resets, in one table for all threads. Every try waits for that
 time before it sends. The lock is released as soon as the call ends.
 
 ## What is modeled
@@ -52,7 +53,8 @@ time before it sends. The lock is released as soon as the call ends.
 Time is not a number. Each deadline passes in its own step, `DeadlinePasses`, and a wait ends once the deadlines that it
 waits for have passed.
 
-The constant `Fixed` holds the names of the fixes that are in place. `{}` is the code as it is.
+The constant `Fixed` holds the names of the fixes that are in place. `{}` is commit `6a4a72e4`. "As written" in the model
+means that commit.
 
 ## Properties
 
@@ -66,11 +68,11 @@ The constant `Fixed` holds the names of the fixes that are in place. `{}` is the
 | `PromptInterrupt` | When a call is cancelled or interrupted, it ends at once. It does not wait for the limit first. | safety |
 | `HonestResult` | The caller gets data or a documented error, never an internal `TypeError`, `RuntimeError` or `OverflowError`. | safety |
 | `HarmlessResetsAreRetried` | If a connection is reset during a GET or DELETE, the async code retries while it has tries left. | safety |
-| `NoAddedDuplicates` | No fix repeats a POST that the server already handled, where today's code would have stopped. | safety |
+| `NoAddedDuplicates` | No fix repeats a POST that the server already handled, where `6a4a72e4` would have stopped. | safety |
 | `NoLogRecursion` | A thread never logs a rate limit warning from inside another one. | safety |
 
-Seven properties fail on the code as it is. `OneSenderPerLoop`, `NoAddedDuplicates` and `NoLogRecursion` hold today. They
-guard against bad fixes, and `CarelessNoLock`, `CarelessRetryAnyReset` and `CarelessUnguardedLog` show that they can fail.
+Seven properties fail on `6a4a72e4`. `OneSenderPerLoop`, `NoAddedDuplicates` and `NoLogRecursion` hold there. They guard
+against bad fixes, and `CarelessNoLock`, `CarelessRetryAnyReset` and `CarelessUnguardedLog` show that they can fail.
 
 **Fairness** is what the model assumes will happen sooner or later: the code takes its next step, each request gets a reply
 or an error, and the limit resets. The model does *not* assume that a new call starts, that a cancellation arrives, that a
@@ -78,8 +80,8 @@ handler sends anything, that an event loop ends, or that another thread's event 
 
 ## Bugs
 
-"async" lines are in `discord/webhook/async_.py`, "sync" lines in `discord/webhook/sync.py`, "errors" lines in
-`discord/errors.py`.
+Commit `6a4a72e4` has these bugs. "async" lines are in `discord/webhook/async_.py`, "sync" lines in
+`discord/webhook/sync.py`, "errors" lines in `discord/errors.py`. Each bug has a config with its name.
 
 | Name | What goes wrong | Where | Trigger | Breaks | Severity |
 |---|---|---|---|---|---|
@@ -105,20 +107,19 @@ twice.
 
 A reset does not tell whether the server handled the request. A second POST can post the message twice.
 
-- Today the async code repeats any request, POST included, if the errno is 54 (macOS) or 10054 (Windows with
+- In `6a4a72e4` the async code repeats any request, POST included, if the errno is 54 (macOS) or 10054 (Windows with
   `SelectorEventLoop`). If the server handles each POST and then resets the connection, it gets the same message **5
   times**. Measured on Windows with `SelectorEventLoop`.
 - On Linux, on Windows' default loop, and in all sync code, a POST is sent once and the caller gets the error.
-- The proposed fix leaves both as they are. It adds a retry only for GET and DELETE, and only in async code.
+- The `ResetErrno` fix leaves both as they are. It adds a retry only for GET and DELETE, and only in async code.
 - No error proves that nothing was sent, not even `aiohttp.ClientConnectorError`. The server can handle the POST and answer
   with a redirect, and then the connection to the new address fails. Redirects don't matter to the fix, because it looks at
   the method that the caller asked for, and never adds a retry of a POST or PATCH.
 - A 5xx reply is retried for every method, on every platform. That is a separate decision of the library.
 
-### Smallest fixes
+### Fixes
 
-The model contains exactly these changes. `fix.patch` has them all: 118 lines added and 95 removed. Apply it from the root
-of the repository with `git apply specs/webhook-ratelimit/fix.patch`.
+This is what each name in `Fixed` stands for.
 
 | Name | Fix |
 |---|---|
@@ -128,7 +129,7 @@ of the repository with `git apply specs/webhook-ratelimit/fix.patch`.
 | `EndlessDelay` | A `retry_after` that is not a finite number raises `HTTPException`, like any other odd body. A reset header without a usable time is ignored, because the request itself may have worked. Both checks are in `discord/utils.py`. Finite numbers have no upper limit. |
 | `OddErrorBody` | `HTTPException` accepts any JSON value. It shows odd parts as text. The text of normal errors stays the same. |
 | `FalsyResponse` | `if response is not None:`. |
-| `ResetErrno` | Keep today's check. Also retry if the method is GET or DELETE, and the error or its direct cause (`__cause__`) is a `ConnectionResetError`. |
+| `ResetErrno` | Keep the check of the number. Also retry if the method is GET or DELETE, and the error or its direct cause (`__cause__`) is a `ConnectionResetError`. |
 | `CrossLoopLock` | One dictionary of locks per event loop, in a `WeakKeyDictionary`. A plain key would keep a loop alive that was dropped without `close()`. |
 | `SelfDeadlock` | `threading.RLock()`. Skip the 429 warning if this thread is already logging one: a flag on the adapter, which is per thread already. Store the reset time before logging. |
 
@@ -139,30 +140,13 @@ The table of reset times:
 - There is one table for all async webhooks and one for all sync webhooks. The two don't know each other.
 - A lock protects each update, because reading the old time and storing the later one are two steps.
 - Each update drops the times that have passed. There is no size limit and no longest wait.
-- Sync threads still have their own locks, but they share the table. With 20 threads and 2 requests per window, all 20
-  requests get through without a 429. On the current code 10 of them fail after 5 tries.
+- Sync threads still have their own locks, but they share the table. Threads that wait for the same reset send together
+  (see [Known limits](#known-limits)).
+- A wait looks at the clock again after each sleep, and goes on if the limit has moved. If the clock did not move during a
+  sleep, the wait is over. A program under test may have frozen `time.monotonic()`, and would wait forever.
 
-What changes for a caller:
-
-- A call returns as soon as it has its result. Today it returns after the delay, in async and in sync code. The next call
-  waits instead.
-- The last request of a **process** no longer waits for the reset, so a new process does not know the limit. If a script
-  sends one message and is started again at once, the first try can get a 429. It is retried after `retry_after`.
-- After the fifth 429 the error comes at once, not after another wait.
-
-How `fix.patch` treats odd times:
-
-| Value | In `retry_after` | In a reset header |
-|---|---|---|
-| infinity, NaN, a number too large for a float | `HTTPException` | ignored |
-| `true`, `false` | `HTTPException` | - |
-| text, or missing | `HTTPException` | ignored |
-| negative | the time has passed: try again at once | the time has passed: no wait |
-
-The model has only the infinite time, and an odd error body only in a 429. The tests cover the other cases.
-
-Today a 429 is retried without a look at its reset header. The `LimitHeaderLost` fix reads it, so an odd header must not
-become a new error there. A guard test checks this.
+`6a4a72e4` retries a 429 without a look at its reset header. The `LimitHeaderLost` fix reads it, so an odd header must not
+become a new error there. That fix needs the one for `EndlessDelay`.
 
 All parts of the `SelfDeadlock` fix are needed. With the `RLock` alone, a handler that is rate limited too calls itself
 until `RecursionError` (`CarelessUnguardedLog.cfg`). Logging after the lock is released recurses in the same way. With the
@@ -175,34 +159,43 @@ The lock and the table are both needed. Without the lock, tasks that wait for th
 when the loop ends (`CarelessPerLoopDeadline.cfg`). Waiting at the end of the call as well delays Ctrl-C until the limit
 resets (`CarelessSleepOnExit.cfg`).
 
-### Reproductions
+## The library with the fixes
 
-The tests use the real library code with a fake network, a fake clock or a local server.
+`tests/test_webhook_ratelimit.py` tests each fix with a fake network and a fake clock. `tests/test_webhook_end_to_end.py`
+sends messages with real `aiohttp` and `requests` sessions to a webhook API on 127.0.0.1. Run them from the root of the
+repository with `python -m pytest tests`. They need `requests`, which is in the `test` extra.
 
-| File | Tests | Current code | With `fix.patch` |
-|---|---|---|---|
-| `repro/test_webhook_ratelimit.py`: the bugs. Each test states the correct behavior. | 77 | all fail | all pass |
-| `repro/test_webhook_guards.py`: behavior that works today and that a fix must keep. | 21 | all pass | all pass |
-| `repro/test_webhook_fix.py`: more checks of the fix. | 20 | skipped | all pass |
+The tests also cover what the model leaves out:
 
-The results are the same on Windows (Python 3.14) and Linux (Python 3.10). The 416 tests in `tests/` pass with `fix.patch`
-too (Windows).
+- a clock that stands still, two threads that store a time at the same moment, times that are too long for `time.sleep`,
+  and webhooks that differ only in the id or the token
+- 8 threads that create and drop 200 event loops at the same time
+- ten kinds of odd error bodies, in a 404. The model has one kind, in a 429.
+- the same bodies in a 429
+- every odd time in the table below. The model has only the infinite one.
 
-`test_webhook_fix.py` covers:
+### Behavior that differs from `6a4a72e4`
 
-- The first request is cancelled or fails at each of six points: entering the reply, reading the body, leaving the reply,
-  and the waits after a 429, a 5xx and a reset. In all 12 cases a later request gets through on time, and each request that
-  got the lock releases it once.
-- 8 threads create and drop 200 event loops at the same time. No loop and no dictionary entry is left over.
-- The table of reset times keeps the latest time when two threads store one at the same moment, and drops passed ones.
-- A finished call returns at once, also after the fifth 429.
+- A call returns as soon as it has its result. In `6a4a72e4` it returns after the delay. The next call waits instead.
+- The last request of a **process** does not wait for the reset, so a new process does not know the limit. If a script
+  sends one message and is started again at once, the first try can get a 429. It is retried after `retry_after`.
+- After the fifth 429 the error comes at once, not after another wait.
+- Several event loops can use one webhook at the same time.
+- A logging handler, response hook or signal handler can send to the webhook whose request it runs in. The warnings about
+  429s that such a handler gets itself are not logged.
+- After 5 failed tries, `SyncWebhook` raises `DiscordServerError` or `HTTPException`, like `Webhook`.
+- `HTTPException` accepts any JSON body. For bodies that Discord documents, its text and code are the same as before.
+- A 429 without a usable `retry_after` raises `HTTPException`.
+- A time that is not a finite number is not waited for:
 
-The sync tests need `requests`, which is not part of the `voice` and `test` extras:
-
-```
-uv pip install -p .venv -e '.[voice,test]' requests
-.venv/Scripts/python -m pytest -q specs/webhook-ratelimit/repro
-```
+  | Value | In `retry_after` | In a reset header |
+  |---|---|---|
+  | infinity, NaN, a number too large for a float | `HTTPException` | ignored |
+  | `true`, `false` | `HTTPException` | - |
+  | text, or missing | `HTTPException` | ignored |
+  | negative | the time has passed: try again at once | the time has passed: no wait |
+- The reset time in the headers counts for a 429 too, and also if the body never arrives.
+- `Webhook` repeats a GET or DELETE after a connection reset on every platform.
 
 ## Configs
 
@@ -236,8 +229,8 @@ uv pip install -p .venv -e '.[voice,test]' requests
 | `CarelessLateDeadline.cfg` | all, but `retry_after` is stored after logging, sync | fails: `NoStaleDelay` | about 2,200 |
 | `CarelessUnguardedLog.cfg` | all, without the logging flag, sync | fails: `NoLogRecursion` | about 7,800 |
 
-A failing run stops at the first error, so its count changes a little from run to run. `LeakedLockSync.cfg` also leaves out
-the `SelfDeadlock` fix, because the `RLock` hides the sync leak.
+A failing run stops at the first error, so its count depends on the number of workers and changes from run to run.
+`LeakedLockSync.cfg` also leaves out the `SelfDeadlock` fix, because the `RLock` hides the sync leak.
 
 Run from this directory, with `tla2tools.jar` from the TLA+ project:
 
@@ -247,7 +240,7 @@ java -Xmx2500m -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC -workers 2 -config 
 ```
 
 Add `-coverage 1` to see how often each step was taken. In `WebhookRatelimit.cfg` every step is taken except three
-that only the current code has: `StrayWake` (two event loops share a lock), and `ExitDelayDone` and `CancelExitDelay` (a
+that only `6a4a72e4` has: `StrayWake` (two event loops share a lock), and `ExitDelayDone` and `CancelExitDelay` (a
 call waits when it ends).
 
 ### Why these sizes are enough
@@ -275,13 +268,13 @@ The fixed design also passes with larger sizes: 3 calls, 3 tries and 2 cancellat
 - The dictionary of event loops is used by several threads at once. This is safe under CPython's global lock, and each
   thread only adds its own loop. Python without the global lock is not tested.
 - `time.monotonic()` runs at the same speed in all threads, and an update of the table of reset times is one step.
-- Timers are exact. A timer may fire up to one tick of its clock early. The fixed code then looks at the clock again and
-  waits for the rest.
+- Timers are exact. A timer may fire up to one tick of its clock early. If the clock has moved, the fixed code waits for
+  the rest.
 - One request of the model may be two on the wire: aiohttp itself repeats a GET or DELETE once after a reset.
 
 ## Known limits
 
-These are real, but the fix would cost more than it gives.
+These remain with all fixes. Removing them would cost more than it gives.
 
 - **An async request that sends to its own webhook from inside itself hangs, with or without the fixes.** The trace callbacks
   of an `aiohttp` session are awaited in the middle of the request. If one of them awaits a request to the same webhook, the
@@ -291,6 +284,22 @@ These are real, but the fix would cost more than it gives.
   always does, for example with `asyncio.wait_for`. `asyncio` has no re-entrant lock, and writing one is not a small fix.
   **The model does not cover this:** its calls from inside another call are sync only. Send from such a callback with
   `asyncio.create_task` and don't wait for the task.
+- **Threads and event loops that wait for the same reset send together.** They share the reset time but not the lock. The
+  first ones get through, the others get a 429, and each 429 uses up one of the 5 tries. So with many threads some requests
+  still fail, as in `6a4a72e4`. Measured with a local server that accepts 2 requests per second and takes 50 ms for each:
+
+  | 20 requests to one webhook from | With all fixes | `6a4a72e4` |
+  |---|---|---|
+  | 20 sync threads at once | 10 delivered, 10 fail, 70 429s | 10 delivered, 10 fail, 70 429s |
+  | 20 sync threads, 30 ms apart | 12 delivered, 8 fail, 61 429s | 10 delivered, 10 fail, 70 429s |
+  | 4 event loops with 5 tasks each | 20 delivered, 19 429s | 5 delivered, 15 fail |
+  | 2 event loops with 10 tasks each | 20 delivered, 6 429s | 1 delivered, 19 fail or hang |
+  | 1 event loop with 20 tasks | 20 delivered, no 429 | 20 delivered, no 429 |
+
+  With 5 requests per 2 seconds and 100 ms, all 20 threads get through. To send a lot to one webhook, use one event loop
+  or one thread.
+- **A POST can be sent twice after a connection reset**, if the errno is 54 or 10054. The
+  fixes don't change this. See [above](#what-happens-to-a-post-when-the-connection-is-reset).
 - **A finite but absurd time is taken at its word.** After `retry_after: 1e12` every request to that webhook waits that
   long, until the program restarts.
 - **`CommandSyncFailure` still expects the documented shape** of `errors`. `CommandTree.sync` raises it only for error code
@@ -310,18 +319,18 @@ These are real, but the fix would cost more than it gives.
 
 - **Threads don't share the sync lock.** The adapter is thread-local on purpose (commits a6f7213c and 658b61d4). The cost:
   threads that send to one webhook get 429s together. A shared lock would be worse. A response hook that starts a thread,
-  sends to the same webhook from it and waits for it works today, and would hang. A guard test keeps this. The proposed
-  design shares only the reset times.
+  sends to the same webhook from it and waits for it works, and would hang with a shared lock. The fixed design shares only
+  the reset times.
 - **Two async tasks creating two locks.** There is no `await` between lookup, creation and taking a free lock, so one loop
   can't do it.
 - **The weak dictionary dropping a lock in use.** Every request that holds or waits for the lock keeps it alive.
 - **Sleeping after the last failed try.** It wastes up to 9 seconds after a 5xx, but `discord/http.py` does the same.
 - **A 429 without a `Via` header is not retried.** This is on purpose: it means a Cloudflare ban.
 - **One lock for all routes of a webhook.** Discord counts them separately, so this can be slower than needed. It is safe.
-- **One `asyncio.run()` per message.** Today each call holds its loop open until the limit resets, so the next loop needs no
-  memory of it. Guard tests keep this working.
+- **One `asyncio.run()` per message.** In `6a4a72e4` each call holds its loop open until the limit resets, so the next loop
+  needs no memory of it. In the fixed design the table remembers it.
 - **`ValueError` from `time.sleep` with a negative delay (sync).** It needs a reply with "0 requests left" but no
-  `X-Ratelimit-Reset-After`. Discord documents that it always sends both. The new design covers it.
+  `X-Ratelimit-Reset-After`. Discord documents that it always sends both. The fixed design covers it.
 
 ## Left out
 
@@ -335,6 +344,6 @@ These are real, but the fix would cost more than it gives.
   not stored.
 - A body that is labeled JSON but is not valid JSON. It raises `JSONDecodeError` for any status. The async code shares this
   with `discord/http.py`.
-- Two processes that send to one webhook. They share nothing, today and with the fixes.
+- Two processes that send to one webhook. They share nothing, with or without the fixes.
 - Discord's global rate limit across webhooks, and the bot's REST limiter in `discord/http.py`.
 - `ServerDisconnectedError` from aiohttp (a clean close). The code does not treat it as a reset.
