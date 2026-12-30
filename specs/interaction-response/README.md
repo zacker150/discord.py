@@ -45,7 +45,7 @@ Line numbers without a file are in `discord/interactions.py`; the other response
 | `RetryReported` | The reply to an accepted `ctx.defer()` is lost. The adapter sends it again and gets 40060. `defer()` raises and aborts a healthy command. | `context.py:848`; the retry is at `webhook/async_.py:217` | One 5xx reply at the wrong moment | `DeferCarriesOn` | `MissingRetryReported` |
 | `SendRoute` | `Context.send` decides once between initial response and follow-up. If another response wins meanwhile, the message is lost and `send` raises. | `context.py:1138` | `ctx.send()` while another task sends or defers | `SendNotLost` | `MissingSendRoute` |
 | `TypingRoute` | `ctx.typing()` means "defer unless already answered". If another task answers meanwhile, it raises and the `async with` body never runs. | `context.py:92` | Two tasks use `ctx.typing()`, or one sends | `TypingNotRefused` | `MissingTypingRoute` |
-| `InFlight` | A second call does not notice that a first is under way. It raises `HTTPException` instead of the documented `InteractionResponded`. | `:892`, `:1085` | Two tasks respond at once | `RightException` | `MissingInFlight` |
+| `InFlight` | A second call does not notice that a first is under way. It raises `HTTPException` instead of the documented `InteractionResponded`. | `:892`, `:1085` | Two tasks respond at once, and a message wins | `RightException` | `MissingInFlight` |
 | `HandlerTwice` | An error handler that raises an `AppCommandError`, usually by re-raising the one it got, runs a second time. The user sees the error message twice. The same happens to `CommandTree.on_error`. | `tree.py:1139`, `:1240`, `:1303` | `raise error` at the end of an error handler | `HandlersRunOnce` | `MissingHandlerTwice` |
 | `OnErrorSkipped` | If the command's own error handler fails, the global handler (`CommandTree.on_error`, or `on_command_error` for hybrids) is never called. | `tree.py:1242`, `:1305`; `core.py:672` | The handler's own answer fails | `GlobalHandlerHears` | `MissingOnErrorSkipped` |
 | `FailedFlag` | `Interaction.command_failed` stays `False` for a failed context menu command, and for a hybrid whose error handler raises. | `tree.py:1240`; `hybrid.py:540` | Any failing context menu; a hybrid's handler that fails | `FlagIsRight` | `MissingFailedFlag`, `MissingFailedFlagMenu` |
@@ -54,11 +54,14 @@ Line numbers without a file are in `discord/interactions.py`; the other response
 ## Proposed fixes
 
 The model describes these. `proposed/fixes.patch` is a prototype. With it, `repro.py --fixed` shows none of the bugs and
-all 416 existing tests pass. Pyright 1.1.394, the version CI pins, reports no errors in the changed files. The patch is
-not applied to the library.
+all 416 existing tests pass. Pyright 1.1.394, the version CI pins, reports no errors. The patch is not applied to the
+library.
 
-**The rule: 40060 proves that a response was accepted, not whose.** So the library never reports success after 40060. It
-raises `InteractionResponded`. What happens next depends on two questions.
+**Existing code comes first.** An `except` clause that catches an error today still catches it, and the patch makes no
+private message public. There is one known exception, a second delivery combined with a lost reply (see below).
+
+**40060 proves that a response was accepted, not whose.** So the library never reports success after 40060. `Context` can
+go on with a follow-up instead, if two questions allow it.
 
 *Could the accepted response be our own?* Only if this response object has evidence:
 
@@ -66,25 +69,26 @@ raises `InteractionResponded`. What happens next depends on two questions.
 - a request of this object ended without a clear answer: a timeout, a dropped connection, an unreadable reply or a 5xx.
 
 A definite refusal, such as 50035 for an invalid body, is no evidence. A 40060 without evidence means that someone else
-answered, for example the handler of a second delivery of the same event. `is_done()` then stays false, and
-`Context.send`, `Context.defer` and `Context.typing` raise. The second run stops there, as it does today.
+answered, for example the handler of a second delivery of the same event. The second run then stops there, as it does
+today.
 
-*Could something private become public, or lose its place?* `Context` goes on after a refusal only if the call is public
-and the accepted response is not known to be a private defer. Otherwise it raises.
+*Could something private become public, or lose its place?* The first follow-up after a defer has the defer's visibility.
+So `Context` goes on only if the call is public and the accepted response is not a private defer and cannot be one.
 
 - `LostAck`: a new method, `_respond`, sends every initial response. It notes a request that ended without a clear answer
-  in `_unclear`. A later 40060 then sets `_acknowledged`, and `is_done()` is true if that or the type is set. The type
-  stays `None`, because it is not known. If the adapter retries inside one call, only the adapter knows of the first
-  attempt. It passes that on with an attribute of the exception, `HTTPException._unclear`. This takes a few lines in
-  `AsyncWebhookAdapter.request` and one attribute in `errors.py`.
-- `InFlight`: `_respond` raises `InteractionResponded` for 40060, and for any other `HTTPException` if `is_done()` is true
-  by then.
-- `SendRoute`: `Context.send` catches `InteractionResponded` and, if both answers above allow it, sends a follow-up. It
-  must rewind the files first, because the refused request has read them. TLC cannot see that; the prototype showed it.
-- `TypingRoute`: `DeferTyping.do_defer` ignores `InteractionResponded` under the same conditions.
-- `RetryReported`: `Context.defer` still raises if the interaction was answered *before* the call, as documented. If it
-  finds out *during* the call, it returns under the same conditions. Follow-ups work then, and that is all a public defer
-  is for.
+  in `_unclear`. A later 40060 then sets `_acknowledged`. Only `Context` asks for it. `is_done()` and `type` stay as they
+  are today. If the adapter retries inside one call, only the adapter knows of the first attempt. It passes that on with
+  an attribute of the exception, `HTTPException._unclear`. This takes a few lines in `AsyncWebhookAdapter.request` and one
+  attribute in `errors.py`. **Code that uses `interaction.response` directly still has this bug.** `is_done()` cannot
+  become true for it: code that then follows up would publish private messages (`MutantDoneWhenLost`).
+- `InFlight`: `_respond` raises `InteractionResponded` for 40060 if a *message* of the same object, or another response
+  that is not a defer, was accepted. Code answers that exception with a follow-up, and only here the follow-up surely has
+  the visibility that it asks for. After a defer, and for a private defer that lost, the `HTTPException` stays.
+- `SendRoute`: `Context.send` catches the refusal and, if both answers above allow it, sends a follow-up. It must rewind
+  the files first, because the refused request has read them. TLC cannot see that; the prototype showed it.
+- `TypingRoute` and `RetryReported`: `Context.typing` and `Context.defer` return under the same conditions. Follow-ups work
+  then, and that is all a public defer is for. `Context.defer` still raises `InteractionResponded` if the interaction is
+  known to be answered before the call, as documented.
 - `HandlerTwice`: the task that runs `_call` passes an `AppCommandError` to `_dispatch_error` only if
   `Interaction.command_failed` is still false. If it is true, the handlers have run already. This needs `FailedFlag`.
 - `OnErrorSkipped`: call the global handler in a `finally`, in `_call`, `_call_context_menu` and `Command.dispatch_error`.
@@ -99,22 +103,46 @@ There is no lock in `InteractionResponse`. The adapter already sends these reque
 the loser. A lock would add a deadlock: a translator that answers the interaction inside `autocomplete()` would wait for
 itself.
 
+### The exception
+
+The `InteractionResponded` of `InFlight` is also an `HTTPException`. Its class, `_InteractionRespondedHTTPException`, is
+private and derives from both, so either `except` clause catches it, in either order. It has `status`, `code`, `text` and
+`response` of the refusal, and `interaction`. It can be copied, and pickled if its attributes can. The documentation of
+`InteractionResponded` says when it is an `HTTPException`.
+
+An `InteractionResponded` that is raised before any request is as plain as today. Errors other than 40060 keep their
+class, so `except NotFound` still catches 10062.
+
+### Common user code, before and after
+
+`repro/patterns.py` runs 12 patterns of user code in 6 situations, after each of 4 first responses, public and private:
+552 cases in both versions. No case breaks the two promises above, except 2 that are the known exception. 502 cases do not
+change at all. "Message" stands for `response.send_message`, "loses" for a 40060 because another response was accepted.
+
+| User code | Loses to a message of another task | Loses to a defer of another task | After its own lost reply | In a second delivery |
+| --- | --- | --- | --- | --- |
+| `if is_done(): followup`, `else:` message | the error is also an `InteractionResponded` | same | same | same: stops with 40060 |
+| message, `except InteractionResponded:` followup | before: stops with 40060. After: the follow-up is sent | same: stops with 40060 | same: stops with 40060 | same: stops with 40060 |
+| message, `except HTTPException:` followup | same: follows up | same: follows up | same: follows up | same: follows up |
+| both clauses, `InteractionResponded` first | same messages; the first clause runs, not the second | same: second clause | same: second clause | same: second clause |
+| both clauses, `HTTPException` first | same | same | same | same |
+| message, `except NotFound: pass` | same for 10062 | same for 10062 | same | same |
+| defer, `except InteractionResponded: pass`, followup | public: goes on. Private: same, stops | same: stops | same: stops | same: stops |
+| defer, `except HTTPException: pass`, followup | same | same | same | same |
+| `ctx.send()` | before: raises. After: the message is sent | the same, unless the defer is private | the same, unless the lost one was a private defer | same: raises |
+| `ctx.defer()`, `ctx.send()` | as above | as above | as above | same: raises |
+| `ctx.send(ephemeral=True)`, `ctx.defer(ephemeral=True)` | same: raises, for `send` also an `InteractionResponded` | same: raises | same: raises | same: raises |
+
 ### What users would notice
 
-- These raise `InteractionResponded` instead of `HTTPException` with code 40060:
-  - every method of `InteractionResponse` that sends a response: `defer`, `pong`, `send_message`, `edit_message`,
-    `send_modal`, `autocomplete`, `launch_activity`
-  - `Context.send(ephemeral=True)`, `Context.defer(ephemeral=True)` and `Context.typing(ephemeral=True)`
-  - public `Context.send`, `Context.defer` and `Context.typing` that lose to a private defer, or to a response that is not
-    this object's
-- The same methods raise `InteractionResponded` instead of any other `HTTPException` if another call on the same object was
-  accepted while they waited.
-- **`except HTTPException` does not catch `InteractionResponded`**, which is a `ClientException`. A private subclass of
-  both would be simple: about five lines, because neither base class defines `__slots__`. It keeps `code`, `status` and
-  `interaction`. The patch does not include it.
 - Public `Context.send`, `Context.defer` and `Context.typing` succeed in the cases listed under bugs.
-- `is_done()` can become true although every call failed. `type` is then `None`.
-- `CommandTree.on_error` and `on_command_error` run in cases where they were skipped, and once where they ran twice.
+- A response that loses to a message of another task raises an error that is also an `InteractionResponded`. An
+  `except InteractionResponded` clause that comes before `except HTTPException` now runs instead of it.
+- `CommandTree.on_error` runs in cases where it was skipped, and once where it ran twice.
+- `on_command_error` also runs, with the original error, if the command's own error handler raises. This holds for prefix
+  commands as well as hybrid ones.
+- `Interaction.command_failed` is true for failed context menu commands.
+- Failed `delete_after` deletions no longer appear in the log, whatever the error.
 
 ### What users can still lose
 
@@ -126,32 +154,27 @@ itself.
   that the accepted response is its own (`LimitDuplicateAfterFault`). A timeout while the request still waited for the
   adapter's lock counts as unclear too, although nothing was sent.
 - **A second delivery can use up a private follow-up.** This is the same case with a private defer: the first delivery
-  defers privately, the second one's request gets no clear answer, and its error handler sends a public message. That
-  message takes the private place, and the first delivery's next message is public unless it asks to be private itself
-  (`LimitDuplicateTakesPrivate`). It is the one known way in which the patch can publish a private message through
-  `Context`. It needs a double delivery and a lost reply at once. Closing it would mean never to follow up on a lost
-  reply, which is what `LostAck` is about.
-- **A private answer is held back when in doubt.** After a lost reply, `ctx.send(ephemeral=True)` raises for the rest of
-  the interaction, also in an error handler. A public one that loses to a private defer raises too. The user may keep
-  seeing "thinking…", as today (`LimitPrivateAnswerHeldBack`).
+  defers privately, and the second one's public `ctx.send()` gets no clear answer at first. Its follow-up takes the private
+  place, and the first delivery's next message is public unless it asks to be private itself
+  (`LimitDuplicateTakesPrivate`). It is the one known way in which the patch can make a private message public. It needs
+  a double delivery and a lost reply at once. Closing it would mean never to follow up on a lost reply, which is what
+  `LostAck` is about.
+- **A private answer is held back when in doubt.** `ctx.send(ephemeral=True)` still raises if it is refused, also in an
+  error handler. So does a public one that loses to a private defer, or that comes after a private defer with a lost
+  reply. The user may keep seeing "thinking…", as today (`LimitPrivateAnswerHeldBack`).
+- **Code that uses `interaction.response` directly still loses its answer** after a lost reply, as today. `is_done()` stays
+  false, and every later response gets 40060 (`LimitUserCodeAnswerLost`). `interaction.followup.send` would work.
 - **A message can be lost if Discord answers 10062.** A response is accepted, its reply is lost, and the bot answers
   again more than 3 seconds later. The model covers two possible answers. With 40060 the message goes out as a follow-up.
   With 10062 ("Unknown interaction") the library cannot tell this from an interaction that was never answered, so
   `ctx.send()` raises. `LimitLateUnknown` shows it. **Which one Discord sends has not been verified.**
-- **`interaction.response.*` still raises after a lost reply**, although the response may be visible. `is_done()` is then
-  true, so follow-ups work. The view and `delete_after` of a raw `send_message` are not set up in this case.
-- **User code that asks `is_done()` itself must know what was accepted.** If a public defer got lost and `is_done()` has
-  become true, `followup.send(ephemeral=True)` is public. As written, `is_done()` stays false here and nothing is shown.
-  The same holds for code that sends a public follow-up whenever it catches `InteractionResponded`: it can use up the
-  private follow-up of another task's defer. As written, that `except` clause does not run here.
-- **`is_done()` can be false right after a timeout**, although Discord accepted the response. Nobody has told the library
-  yet.
 
 These privacy problems exist today, and the patch does not change them. `LimitNeverPublic` shows that they need no fault:
 
 - `ctx.send(ephemeral=True)` after a known public defer is public.
 - A public `ctx.send()` after a known private defer uses up the private follow-up. The next message is public unless it
   asks to be private itself.
+- Code that follows up on every `HTTPException` can do both, also in a second delivery.
 - `ctx.send(ephemeral=True)` more than 15 minutes after the interaction is an ordinary, public channel message.
 
 ### Wrong fixes
@@ -163,6 +186,9 @@ Each of these fails in the model.
 | Treat 40060 as success of the own request | With a second delivery of the event, a message is reported as sent that nobody ever sees | `MutantTrust40060` |
 | Follow up after every 40060 | A second delivery answers again, and its command body runs again | `MutantAlwaysOurs` |
 | Count a definite refusal as evidence | The same, after an invalid first request | `MutantRefusalIsDoubt` |
+| Raise `InteractionResponded` for every 40060 | Code that follows up on it answers a second delivery, and can publish the private text | `MutantAlwaysResponded`, `MutantAlwaysRespondedPrivate` |
+| Raise it whenever another call on the object was accepted | A private follow-up on it is public after a public defer, and a public one uses up a private defer | `MutantRespondedAfterDefer` |
+| Let `is_done()` become true after a lost reply | The same, for code that asks `is_done()` | `MutantDoneWhenLost` |
 | Record the caller's own type on 40060 | The type can be wrong | `MutantGuessType` |
 | Let private calls go on too | The message can be public | `MutantPrivateCarriesOn`, `MutantDeferIsTrue` |
 | Let public calls go on after a private defer | They use up its private follow-up, and the private message becomes public | `MutantEatsPrivateDefer` |
@@ -176,7 +202,7 @@ cancel in that sleep has two effects:
 
 - The lock is never released. A deletion, a follow-up or the whole command then waits forever. This is bug `LeakedLock`
   of the webhook rate limit model (branch `tla/webhook-ratelimit`, `specs/webhook-ratelimit`).
-- The reply was read, but `_respond` never sees it. The acknowledgment is lost, and `is_done()` stays false.
+- The reply was read, but `_respond` never sees it. The acknowledgment is lost.
 
 **`DeleteEnds`, `EveryCallReturns`, `CommandEnds` and `KnownIsRecorded` hold only with the fix of that model**, which
 releases the lock later with `call_later` instead of sleeping. The constant `Limiter` selects one of them: `asis` or
@@ -192,16 +218,16 @@ must keep both the new sleep and `unclear = True`.
 
 | Property | In plain words |
 | --- | --- |
-| `DoneMeansAccepted` | If `is_done()` is true, Discord did accept a response. |
-| `KnownIsRecorded` | Once Discord has said so of a response of this object, `is_done()` is true. |
+| `DoneMeansAccepted` | If `is_done()` is true or `_acknowledged` is set, Discord did accept a response. |
+| `KnownIsRecorded` | Once Discord has said that a response of this object was accepted, the object knows it: the type or `_acknowledged` is set. |
 | `RecordedTypeIsRight` | `InteractionResponse.type` is the accepted type or `None`, never a wrong one. |
-| `RightException` | A caller that is refused because of another response gets `InteractionResponded`. |
-| `SendNotLost` | A public `Context.send` never fails with 40060 or `InteractionResponded` if this object's own response was accepted, unless that was a private defer. |
+| `RightException` | A 40060 raises `InteractionResponded` exactly if a response of the same object was accepted that is not a defer, and the refused one is not a private defer. Otherwise it stays an `HTTPException`. |
+| `SendNotLost` | A public `Context.send` never fails with 40060 or `InteractionResponded` if this object's own response was accepted, unless that was a private defer or the object cannot rule it out. |
 | `TypingNotRefused` | The same for `ctx.typing()`. |
 | `DeferCarriesOn` | The same for `ctx.defer()`, for a response it learned of during the call. |
 | `DeferIsTrue` | When `ctx.defer()` returns, follow-ups work. When `ctx.defer(ephemeral=True)` returns, they are private. |
-| `FallbackKeepsPrivate` | When `Context` goes on after a refusal, it never makes a private message public, and never uses up the private follow-up that another task was promised. Excepted is a second delivery with a request that got no clear answer. |
-| `DuplicateStaysSilent` | An object whose requests all got clear answers never goes on after another object's response. |
+| `FallbackKeepsPrivate` | When a call goes on after a refusal and would not today, it never makes a private message public, and never uses up the private follow-up that another task was promised. This covers `Context` and user code that catches `InteractionResponded`. Excepted is a second delivery with a request that got no clear answer. |
+| `DuplicateStaysSilent` | An object whose requests all got clear answers never goes on after another object's response, unless user code does so today. |
 | `SuccessIsReal` | An initial response that reports success was accepted. |
 | `TwiceOnlyAfterLostReply` | One `send` call shows its message twice only if the reply to its first copy was lost. It says nothing about two deliveries; `DuplicateStaysSilent` does. |
 | `FollowUpAfterAccept` | No follow-up is sent before Discord accepted a response. |
@@ -212,7 +238,7 @@ must keep both the new sleep and `unclear = True`.
 | `DeleteIsQuiet` | A failed `delete_after` never becomes an unhandled exception. |
 | `EveryCallReturns` | Liveness: every library call ends. |
 | `CommandEnds`, `DeleteEnds` | Liveness: the command task and the deletion task end. |
-| `UserGetsAnswer` | Liveness: after an accepted defer the user eventually gets a message, unless the error handler's own answer was hit by a fault or held back for privacy, or time ran out. After `interaction_check` refused a context menu, only `CommandTree.on_error` can answer; that answer is not modeled. |
+| `UserGetsAnswer` | Liveness: after an accepted defer the user eventually gets a message, unless the error handler's own answer was hit by a fault or held back for privacy, was refused to user code as it is today, or time ran out. After `interaction_check` refused a context menu, only `CommandTree.on_error` can answer; that answer is not modeled. |
 | `UserGetsAnswerOrLate` | The same, but excusing an answer refused with 10062. |
 
 Fairness: a task that can run eventually runs, and a request is eventually answered or fails. The model never forces a
@@ -224,55 +250,65 @@ Every config gave the expected result. A failing run stops early, so its state c
 
 | Config | What it checks | Expected and observed | Distinct states | Time |
 | --- | --- | --- | ---: | ---: |
-| `InteractionResponse` | every bug fixed; slash and hybrid commands | no error | 425,476 | 04min 45s |
-| `Privacy` | every bug fixed; private and public calls; hybrid commands | no error | 483,238 | 05min 24s |
-| `ContextMenu` | every bug fixed; context menus | no error | 70,700 | 37s |
-| `DuplicateEvent` | every bug fixed; Discord delivers the event twice; hybrid commands | no error | 205,000 | 02min 09s |
-| `LateUnknown` | every bug fixed; Discord answers 10062 after 3 seconds | no error | 252,787 | 02min 38s |
-| `LimiterToday` | every bug fixed, but not the limiter's; safety without `KnownIsRecorded` | no error | 299,690 | 12s |
-| `AsWrittenCoverage` | nothing fixed; only types and termination are checked, so the whole state space is visited | no error | 238,950 | 01min 53s |
-| `AsWrittenKeeps` | nothing fixed; the three properties that the code as written has and the fixes must keep | no error | 807,528 | 22s |
-| `AsWritten` | nothing fixed (several properties fail; which one TLC meets first varies) | fails | 3,198 | 03s |
-| `MissingLostAck` | all but `LostAck` | fails `KnownIsRecorded` | 4,211 | 02s |
-| `MissingLostAckAnswer` | all but `LostAck` | fails `UserGetsAnswer` | 194,294 | 24s |
-| `MissingRetryReported` | all but `RetryReported` | fails `DeferCarriesOn` | 5,429 | 01s |
-| `MissingSendRoute` | all but `SendRoute` | fails `SendNotLost` | 3,925 | 02s |
-| `MissingTypingRoute` | all but `TypingRoute` | fails `TypingNotRefused` | 6,484 | 02s |
-| `MissingInFlight` | all but `InFlight` | fails `RightException` | 3,915 | 02s |
-| `MissingHandlerTwice` | all but `HandlerTwice` | fails `HandlersRunOnce` | 21,068 | 02s |
-| `MissingOnErrorSkipped` | all but `OnErrorSkipped` | fails `GlobalHandlerHears` | 3,918 | 01s |
-| `MissingFailedFlag` | all but `FailedFlag` | fails `FlagIsRight` | 9,230 | 02s |
-| `MissingFailedFlagMenu` | all but `FailedFlag` | fails `FlagIsRight` | 9,640 | 02s |
-| `MissingDeleteNoise` | all but `DeleteNoise` | fails `DeleteIsQuiet` | 16,659 | 02s |
-| `LimitShownTwice` | every bug fixed; a limit of the design | fails `NeverTwice` | 11,969 | 02s |
-| `LimitLateUnknown` | every bug fixed; a limit of the design | fails `UserGetsAnswer` | 252,787 | 28s |
-| `LimitNeverPublic` | every bug fixed; a limit of the design | fails `NeverPublic` | 1,023 | 01s |
-| `LimitDuplicateAfterFault` | every bug fixed; a limit of the design | fails `OneAnswerPerEvent` | 11,806 | 02s |
-| `LimitDuplicateTakesPrivate` | every bug fixed; a limit of the design | fails `FallbackNeverPublic` | 129,413 | 04s |
-| `LimitPrivateAnswerHeldBack` | every bug fixed; a limit of the design | fails `UserGetsAnswerAnyway` | 162,500 | 19s |
-| `LimiterDelete` | every bug fixed, but not the limiter's | fails `DeleteEnds` | 23,905 | 05s |
-| `LimiterCall` | every bug fixed, but not the limiter's | fails `EveryCallReturns` | 15,348 | 04s |
-| `LimiterCommand` | every bug fixed, but not the limiter's | fails `CommandEnds` | 23,206 | 04s |
-| `LimiterForgets` | every bug fixed, but not the limiter's | fails `KnownIsRecorded` | 438 | 01s |
-| `MutantTrust40060` | every bug fixed, plus a wrong idea | fails `SuccessIsReal` | 3,581 | 02s |
-| `MutantAlwaysOurs` | every bug fixed, plus a wrong idea | fails `DuplicateStaysSilent` | 4,207 | 02s |
-| `MutantRefusalIsDoubt` | every bug fixed, plus a wrong idea | fails `DuplicateStaysSilent` | 91,761 | 04s |
-| `MutantPrivateCarriesOn` | every bug fixed, plus a wrong idea | fails `FallbackKeepsPrivate` | 34,368 | 03s |
-| `MutantEatsPrivateDefer` | every bug fixed, plus a wrong idea | fails `FallbackKeepsPrivate` | 149,845 | 04s |
-| `MutantDeferIsTrue` | every bug fixed, plus a wrong idea | fails `DeferIsTrue` | 5,558 | 02s |
-| `MutantMenuHearsChecks` | every bug fixed, plus a wrong idea | fails `MenuHandlerHearsMenu` | 219 | 01s |
-| `MutantGuessType` | every bug fixed, plus a wrong idea | fails `RecordedTypeIsRight` | 4,463 | 02s |
+| `InteractionResponse` | every bug fixed; slash and hybrid commands | no error | 425,701 | 03min 46s |
+| `Privacy` | every bug fixed; private and public calls; hybrid commands | no error | 509,931 | 04min 32s |
+| `ContextMenu` | every bug fixed; context menus | no error | 67,712 | 26s |
+| `DuplicateEvent` | every bug fixed; Discord delivers the event twice; hybrid commands | no error | 209,363 | 05min 43s |
+| `LateUnknown` | every bug fixed; Discord answers 10062 after 3 seconds | no error | 260,776 | 06min 52s |
+| `UserCode` | every bug fixed; user code that catches errors and follows up; safety only | no error | 1,991,525 | 59s |
+| `DuplicateEveryCall` | every bug fixed; the event is delivered twice; public and private calls, all kinds of command; safety only | no error | 1,383,719 | 38s |
+| `DuplicateUserCode` | every bug fixed; the event is delivered twice; user code that catches errors and follows up; safety only | no error | 2,064,234 | 01min 02s |
+| `LimiterToday` | every bug fixed, but not the limiter's; safety without `KnownIsRecorded` | no error | 294,070 | 11s |
+| `AsWrittenCoverage` | nothing fixed; only types and termination are checked, so the whole state space is visited | no error | 226,473 | 01min 08s |
+| `AsWrittenKeeps` | nothing fixed; the three properties that the code as written has and the fixes must keep | no error | 790,684 | 17s |
+| `AsWrittenUserCode` | nothing fixed; the two rules for going on after a refusal, with user code, one and two deliveries | no error | 1,927,597 | 41s |
+| `AsWritten` | nothing fixed (several properties fail; which one TLC meets first varies) | fails | 1,097 | 03s |
+| `MissingLostAck` | all but `LostAck` | fails `KnownIsRecorded` | 3,838 | 05s |
+| `MissingLostAckAnswer` | all but `LostAck` | fails `UserGetsAnswer` | 183,134 | 01min 03s |
+| `MissingRetryReported` | all but `RetryReported` | fails `DeferCarriesOn` | 3,936 | 02s |
+| `MissingSendRoute` | all but `SendRoute` | fails `SendNotLost` | 5,764 | 02s |
+| `MissingTypingRoute` | all but `TypingRoute` | fails `TypingNotRefused` | 4,233 | 02s |
+| `MissingInFlight` | all but `InFlight` | fails `RightException` | 12,684 | 02s |
+| `MissingHandlerTwice` | all but `HandlerTwice` | fails `HandlersRunOnce` | 24,223 | 03s |
+| `MissingOnErrorSkipped` | all but `OnErrorSkipped` | fails `GlobalHandlerHears` | 4,773 | 02s |
+| `MissingFailedFlag` | all but `FailedFlag` | fails `FlagIsRight` | 10,975 | 02s |
+| `MissingFailedFlagMenu` | all but `FailedFlag` | fails `FlagIsRight` | 10,723 | 02s |
+| `MissingDeleteNoise` | all but `DeleteNoise` | fails `DeleteIsQuiet` | 14,775 | 02s |
+| `LimitUserCodeAnswerLost` | every bug fixed; a limit of the design | fails `UserGetsAnswerAnyway` | 68,691 | 08s |
+| `LimitShownTwice` | every bug fixed; a limit of the design | fails `NeverTwice` | 9,899 | 02s |
+| `LimitLateUnknown` | every bug fixed; a limit of the design | fails `UserGetsAnswer` | 260,776 | 18s |
+| `LimitNeverPublic` | every bug fixed; a limit of the design | fails `NeverPublic` | 1,066 | 01s |
+| `LimitDuplicateAfterFault` | every bug fixed; a limit of the design | fails `OneAnswerPerEvent` | 8,480 | 02s |
+| `LimitDuplicateTakesPrivate` | every bug fixed; a limit of the design | fails `FallbackNeverPublic` | 133,574 | 04s |
+| `LimitPrivateAnswerHeldBack` | every bug fixed; a limit of the design | fails `UserGetsAnswerAnyway` | 164,953 | 14s |
+| `LimiterDelete` | every bug fixed, but not the limiter's | fails `DeleteEnds` | 31,047 | 05s |
+| `LimiterCall` | every bug fixed, but not the limiter's | fails `EveryCallReturns` | 19,124 | 04s |
+| `LimiterCommand` | every bug fixed, but not the limiter's | fails `CommandEnds` | 32,333 | 04s |
+| `LimiterForgets` | every bug fixed, but not the limiter's | fails `KnownIsRecorded` | 568 | 01s |
+| `MutantTrust40060` | every bug fixed, plus a wrong idea | fails `SuccessIsReal` | 1,821 | 01s |
+| `MutantAlwaysOurs` | every bug fixed, plus a wrong idea | fails `DuplicateStaysSilent` | 2,756 | 02s |
+| `MutantRefusalIsDoubt` | every bug fixed, plus a wrong idea | fails `DuplicateStaysSilent` | 65,236 | 03s |
+| `MutantPrivateCarriesOn` | every bug fixed, plus a wrong idea | fails `FallbackKeepsPrivate` | 26,106 | 03s |
+| `MutantEatsPrivateDefer` | every bug fixed, plus a wrong idea | fails `FallbackKeepsPrivate` | 156,978 | 04s |
+| `MutantAlwaysResponded` | every bug fixed, plus a wrong idea | fails `DuplicateStaysSilent` | 2,423 | 02s |
+| `MutantAlwaysRespondedPrivate` | every bug fixed, plus a wrong idea | fails `FallbackKeepsPrivate` | 6,009 | 02s |
+| `MutantRespondedAfterDefer` | every bug fixed, plus a wrong idea | fails `FallbackKeepsPrivate` | 14,434 | 02s |
+| `MutantDoneWhenLost` | every bug fixed, plus a wrong idea | fails `FallbackKeepsPrivate` | 52,994 | 03s |
+| `MutantDeferIsTrue` | every bug fixed, plus a wrong idea | fails `DeferIsTrue` | 4,369 | 01s |
+| `MutantMenuHearsChecks` | every bug fixed, plus a wrong idea | fails `MenuHandlerHearsMenu` | 389 | 01s |
+| `MutantGuessType` | every bug fixed, plus a wrong idea | fails `RecordedTypeIsRight` | 4,636 | 02s |
 | `MutantNaiveClaim` | every bug fixed, plus a wrong idea | fails `DoneMeansAccepted` | 2 | 01s |
-| `MutantNaiveClaimFollowUp` | every bug fixed, plus a wrong idea | fails `FollowUpAfterAccept` | 290 | 01s |
+| `MutantNaiveClaimFollowUp` | every bug fixed, plus a wrong idea | fails `FollowUpAfterAccept` | 436 | 01s |
 
 ## Running it
 
 ```
 cd specs/interaction-response
-python run_all.py <path to tlc.py>                        # every config, compared with the expected result
+python run_all.py <path to tlc.py>                        # every config, compared with the expected result; `-j 8` runs 8 at once
 python <path to tlc.py> -config MissingLostAck.cfg InteractionResponse.tla      # one config
 ../../.venv/Scripts/python repro/repro.py                 # the bugs, in this checkout
 DISCORD_PY=<checkout with the patch> ../../.venv/Scripts/python repro/repro.py --fixed
+../../.venv/Scripts/python repro/patterns.py ../.. <checkout with the patch>     # user code, before and after
 DISCORD_PY=<checkout> ../../.venv/Scripts/python repro/suspensions.py
 ```
 
@@ -292,13 +328,15 @@ needs at most 2 tasks and 2 faults. With every bug fixed, larger bounds also giv
 
 | Raised to | Distinct states |
 | --- | ---: |
-| 3 faults; slash commands | 429,198 |
-| 2 calls in the other task; slash commands | 695,856 |
-| 2 calls in the other task; private calls, hybrid commands (safety only) | 1,548,885 |
-| 3 faults; private calls, hybrid commands (safety only) | 911,750 |
-| 3 calls in the command; all calls, slash commands (safety only) | 621,052 |
-| 3 attempts and 3 faults; slash commands (safety only) | 474,438 |
-| 3 faults; the event is delivered twice, private calls (safety only) | 659,644 |
+| 2 calls in the other task, 1 fault; user code, slash commands (safety only) | 1,706,260 |
+| 3 faults; user code, slash commands (safety only) | 4,242,154 |
+| 3 faults; slash commands | 432,231 |
+| 2 calls in the other task; slash commands | 711,867 |
+| 2 calls in the other task; private calls, hybrid commands (safety only) | 1,685,697 |
+| 3 faults; private calls, hybrid commands (safety only) | 1,014,410 |
+| 3 calls in the command; all calls, slash commands (safety only) | 651,833 |
+| 3 attempts and 3 faults; slash commands (safety only) | 473,013 |
+| 3 faults; the event is delivered twice, private calls (safety only) | 705,155 |
 
 More than two tasks were not tried. The adapter sends one request at a time per interaction, so a third task can only
 wait like the second.
@@ -324,8 +362,8 @@ wait like the second.
 - The first follow-up after a defer takes the defer's visibility, also if a public message comes first. Discord documents
   the first part.
 - The webhook limiter never sleeps between reading a reply and returning it (see above).
-- Error handlers answer with `Context.send`, or by the pattern "follow up if `is_done()`, else respond; on
-  `InteractionResponded`, follow up if `is_done()` is true by then".
+- Error handlers of slash commands and context menus answer through `interaction.response`, and follow up on
+  `InteractionResponded` or on `HTTPException`. Those of hybrid commands use `Context.send`.
 - Nobody sets `Interaction.command_failed` before an error is raised. If `interaction_check` did both, `HandlerTwice`'s fix
   would skip the handlers.
 

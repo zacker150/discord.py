@@ -37,8 +37,12 @@ Bugs == {"InFlight", "SendRoute", "TypingRoute", "LostAck", "RetryReported",
 ASSUME Fixed \subseteq Bugs
 ASSUME Mutations \subseteq {"NaiveClaim", "Trust40060", "GuessType", "PrivateCarriesOn",
                           "EatsPrivateDefer", "AlwaysOurs", "RefusalIsDoubt",
-                          "MenuHearsChecks"}
-AllOps == {"send", "psend", "typing", "ptyping", "defer", "pdefer", "raw"}
+                          "MenuHearsChecks", "AlwaysResponded", "RespondedAfterDefer",
+                          "DoneWhenLost"}
+\* User code that answers through Interaction.response and follows up itself.
+UserMessages == {"catch", "pcatch", "http", "phttp", "note"}
+UserOps == UserMessages \cup {"udefer", "updefer"}
+AllOps == {"send", "psend", "typing", "ptyping", "defer", "pdefer", "raw"} \cup UserOps
 ASSUME Ops \subseteq AllOps /\ "send" \in Ops /\ Limiter \in {"asis", "fixed"}
 ASSUME LateAnswer \in {"40060", "10062"}
 
@@ -57,7 +61,9 @@ VARIABLES
   \* ---- InteractionResponse, one per object ----
   rtype,    \* _response_type
   unclear,  \* proposed: a request ended without an answer from Discord
-  ack,      \* proposed: and a later one got 40060; answered, type unknown
+  ack,      \* proposed: and a later one got 40060, so it was accepted; only
+            \* Context asks for this
+  hides,    \* proposed: _private_defer, the accepted one is or may be private
   \* ---- the webhook adapter's locks ----
   http,     \* holder for the callback route
   hook,     \* holder for the follow-up route, also used by deletions
@@ -77,7 +83,7 @@ VARIABLES
   leak, exposed, thief, withheld, doubt, intruder
 
 discord == <<acc, owner, pend, shown, ghosts, age>>
-resp    == <<rtype, unclear, ack>>
+resp    == <<rtype, unclear, ack, hides>>
 privacy == <<carry, relies, leak, exposed, thief, withheld, intruder>>
 call    == <<pc, op, tries, ans, out, left>>
 tree    == <<cmdKind, stage, err, failed, checked, flag>>
@@ -88,16 +94,17 @@ vars    == <<discord, resp, http, hook, call, twin, tree, del, faults, marks, ow
              runs, excuse, privacy, doubt>>
 
 Obj(t) == IF twin /\ t = "bg" THEN 2 ELSE 1
-Done(o) == rtype[o] # No \/ ack[o]      \* is_done()
+Done(o) == rtype[o] # No \/ ("DoneWhenLost" \in Mutations /\ ack[o])   \* is_done()
 
-Kind(o) == CASE o \in {"typing", "defer"} -> "defer"
-             [] o \in {"ptyping", "pdefer"} -> "pdefer"
+Kind(o) == CASE o \in {"typing", "defer", "udefer"} -> "defer"
+             [] o \in {"ptyping", "pdefer", "updefer"} -> "pdefer"
              [] OTHER -> "msg"
 
 Init ==
   /\ acc = No /\ owner = 0 /\ pend = FALSE /\ shown = FALSE /\ ghosts = {} /\ age = 0
   /\ rtype = [o \in Objects |-> No] /\ ack = [o \in Objects |-> FALSE]
-  /\ unclear = [o \in Objects |-> FALSE] /\ doubt = [o \in Objects |-> FALSE]
+  /\ unclear = [o \in Objects |-> FALSE] /\ hides = [o \in Objects |-> FALSE]
+  /\ doubt = [o \in Objects |-> FALSE]
   /\ carry = [t \in Tasks |-> FALSE] /\ relies = [t \in Tasks |-> No]
   /\ leak = FALSE /\ exposed = FALSE /\ thief = FALSE /\ withheld = FALSE
   /\ intruder = No
@@ -133,28 +140,38 @@ Forget(t) == mine' = [mine EXCEPT ![t] = FALSE] /\ lost' = [lost EXCEPT ![t] = F
 (*   defer, pdefer     Context.defer                                        *)
 (*   raw      InteractionResponse.send_message; defer, edit_message,        *)
 (*            send_modal, autocomplete and launch_activity have its shape   *)
-(*   careful  user code: follow up if is_done(), else response.send_message,*)
-(*            and on InteractionResponded follow up if is_done() by then    *)
-Private(o) == o \in {"psend", "ptyping", "pdefer"}
+(* User code. Its first request is an initial response as well; then:        *)
+(*   catch, pcatch     message; follow up `except InteractionResponded`. The *)
+(*                     same as asking is_done() first and catching as well.  *)
+(*   http, phttp       message; follow up `except HTTPException`             *)
+(*   note              a public message; a private follow-up `except         *)
+(*                     InteractionResponded`                                 *)
+(*   udefer, updefer   defer; `except InteractionResponded: pass`            *)
+Private(o) == o \in {"psend", "ptyping", "pdefer", "pcatch", "phttp", "updefer"}
 Sends(o)   == o \in {"send", "psend"}
-Defers(o)  == o \in {"typing", "ptyping", "defer", "pdefer"}
+Defers(o)  == o \in {"typing", "ptyping", "defer", "pdefer", "udefer", "updefer"}
+Answers(o) == Sends(o) \/ o \in UserMessages   \* the user gets a message
+Catches(o) == o \in {"catch", "pcatch", "note", "udefer", "updefer"}
+
+\* InteractionResponse._allows_public_followup, for a call of Context
+Open(k) == rtype[k] # No \/ ack[k]
+Allows(k, o) == /\ Open(k) /\ (~hides[k] \/ "EatsPrivateDefer" \in Mutations)
+                /\ (~Private(o) \/ "PrivateCarriesOn" \in Mutations)
+FixOf(o) == CASE Sends(o) -> "SendRoute"
+              [] o \in {"typing", "ptyping"} -> "TypingRoute"
+              [] o \in {"defer", "pdefer"} -> "RetryReported"
+              [] OTHER -> "none"
 
 \* AsyncWebhookAdapter.request, `async with AsyncDeferredLock(lock)`. Taking a
 \* free asyncio.Lock does not suspend.
 Request(t) == IF http = No THEN http' = t /\ Goto(t, "post")
                            ELSE UNCHANGED http /\ Goto(t, "queue")
 
-\* Context.send and DeferTyping go straight on if the type of the response is
-\* known. As written they ask is_done(), which is the same thing there.
-GoesOn(t, o) ==
-  LET k == Obj(t) IN
-  \/ rtype[k] # No
-  \/ ack[k] /\ ~(Private(o) /\ (IF Sends(o) THEN "SendRoute" ELSE "TypingRoute") \in Fixed)
-
-\* An answer in the error handler that the rules for privacy hold back.
+\* An answer in the error handler that the rules for privacy hold back, or that
+\* user code loses as it does today.
 HeldBack(t, o, refused) ==
-  withheld' = (withheld \/ (refused /\ t = "cmd" /\ stage # "body" /\ Sends(o)
-                           /\ (Private(o) \/ acc = "pdefer")))
+  withheld' = (withheld \/ (refused /\ t = "cmd" /\ stage # "body" /\ Answers(o)
+                           /\ (Private(o) \/ hides[Obj(t)] \/ o \in UserOps)))
 Told(o) == IF Private(o) THEN "yes" ELSE No   \* "the next message is private"
 
 \* The part of a call before its first suspending await.
@@ -164,23 +181,25 @@ StartCall(t, o) ==
   /\ left' = [left EXCEPT ![t] = IF @ > 0 THEN @ - 1 ELSE 0]
   /\ rtype' = IF "NaiveClaim" \in Mutations /\ ~Done(Obj(t))
               THEN [rtype EXCEPT ![Obj(t)] = Kind(o)] ELSE rtype
-  /\ carry' = [carry EXCEPT ![t] = rtype[Obj(t)] = No /\ ack[Obj(t)]]
-  /\ LET done == Done(Obj(t))
-         on   == GoesOn(t, o)
-         refuse == End(t, "responded") /\ UNCHANGED <<http, relies>> /\ HeldBack(t, o, TRUE)
-         follow == Goto(t, "follow") /\ UNCHANGED <<http, relies, withheld>>
-     IN CASE Sends(o) /\ age = 2             -> /\ Goto(t, "channel") \* is_expired()
+  /\ LET k     == Obj(t)
+         \* Context goes on without a request if an earlier refusal allows it
+         knows == rtype[k] = No /\ ack[k] /\ FixOf(o) \in Fixed /\ Allows(k, o)
+     IN
+     /\ carry' = [carry EXCEPT ![t] = rtype[k] = No /\ (knows \/ Done(k))]
+     /\ CASE Sends(o) /\ age = 2             -> /\ Goto(t, "channel") \* is_expired()
                                                 /\ UNCHANGED <<http, relies, withheld>>
-          [] Sends(o) /\ age < 2 /\ on       -> follow
-          [] o = "careful" /\ done           -> follow
-          [] o \in {"typing", "ptyping"} /\ on
-                   -> /\ End(t, "ok") /\ UNCHANGED <<http, withheld>>
-                      /\ relies' = [relies EXCEPT ![t] = Told(o)]
-          [] ~(Sends(o) /\ age = 2) /\ ~on /\ done /\ o # "careful" -> refuse
-          [] o \in {"defer", "pdefer", "raw"} /\ on -> refuse
+          [] Answers(o) /\ ~(Sends(o) /\ age = 2) /\ o \notin {"http", "phttp"}
+             /\ (Done(k) \/ knows)           -> /\ Goto(t, "follow")
+                                                /\ UNCHANGED <<http, relies, withheld>>
+          [] \/ o \in {"typing", "ptyping", "udefer", "updefer"} /\ (Done(k) \/ knows)
+             \/ o = "defer" /\ knows          -> /\ End(t, "ok") /\ UNCHANGED <<http, withheld>>
+                                                /\ relies' = [relies EXCEPT ![t] = Told(o)]
+          [] o \in {"defer", "pdefer", "raw", "http", "phttp"} /\ Done(k)
+             \* a plain InteractionResponded, as it is today
+             -> End(t, "responded") /\ UNCHANGED <<http, relies>> /\ HeldBack(t, o, TRUE)
           [] OTHER -> Request(t) /\ UNCHANGED <<relies, withheld>>
-  /\ UNCHANGED <<discord, unclear, ack, hook, ans, twin, del, faults, marks, own, eRuns,
-                 excuse, leak, exposed, thief, intruder, doubt>>
+  /\ UNCHANGED <<discord, unclear, ack, hides, hook, ans, twin, del, faults, marks, own,
+                 eRuns, excuse, leak, exposed, thief, intruder, doubt>>
 
 \* A call that had to wait gets the adapter's lock.
 AdapterLock(t) ==
@@ -236,27 +255,32 @@ Reply(t) ==
       refused == ans[t] \in {"40060", "10062", "bad", "5xx"} /\ ~retry
       trusts  == ans[t] = "40060" /\ "Trust40060" \in Mutations
       \* The adapter notes a 5xx on the exception that a later attempt raises.
-      doubts  == \/ unclear[o]
-                 \/ "LostAck" \in Fixed /\ ans[t] \in {"5xx", "conn"}
+      vague   == \/ "LostAck" \in Fixed /\ ans[t] \in {"5xx", "conn"}
                  \/ "RefusalIsDoubt" \in Mutations /\ ans[t] = "bad"
       learns  == ans[t] = "40060" /\ "LostAck" \in Fixed
-                 /\ (doubts \/ "AlwaysOurs" \in Mutations)
-      done    == Done(o) \/ learns
-      \* InteractionResponse._allows_public_followup
-      open    == done /\ (rtype[o] # "pdefer" \/ "EatsPrivateDefer" \in Mutations)
-      public  == ~Private(op[t]) \/ "PrivateCarriesOn" \in Mutations
-      follows == \/ op[t] = "careful" /\ done
-                 \/ Sends(op[t]) /\ "SendRoute" \in Fixed /\ open /\ public
-      goesOn  == /\ open /\ public
-                 /\ \/ op[t] \in {"typing", "ptyping"} /\ "TypingRoute" \in Fixed
-                    \/ op[t] \in {"defer", "pdefer"} /\ "RetryReported" \in Fixed
-      \* the loser could have carried on: our own response, and not a private one
-      ours    == owner = o /\ acc # "pdefer"
+                 /\ (unclear[o] \/ "AlwaysOurs" \in Mutations)
+      \* Context: _allows_public_followup, after the refusal was recorded
+      allowed == /\ FixOf(op[t]) \in Fixed
+                 /\ rtype[o] # No \/ ack[o] \/ learns
+                 /\ ~hides[o] \/ "EatsPrivateDefer" \in Mutations
+                 /\ ~Private(op[t]) \/ "PrivateCarriesOn" \in Mutations
+      \* _respond raises the InteractionResponded that is also an HTTPException
+      dual    == /\ ans[t] = "40060" /\ "InFlight" \in Fixed
+                 /\ \/ "AlwaysResponded" \in Mutations
+                    \/ rtype[o] = "msg" /\ Kind(op[t]) # "pdefer"
+                    \/ rtype[o] # No /\ "RespondedAfterDefer" \in Mutations
+      caught  == \/ Catches(op[t]) /\ dual
+                 \/ op[t] \in {"http", "phttp"} /\ ans[t] = "40060"
+      goesOn  == allowed \/ caught
+      name    == IF dual THEN "responded" ELSE IF ans[t] = "5xx" THEN "net" ELSE ans[t]
+      ours    == owner = o /\ ~hides[o] /\ acc # "pdefer"
       keep    == UNCHANGED <<relies, withheld, intruder>>
   IN
   /\ pc[t] \in {"reply", "held"} /\ ans' = [ans EXCEPT ![t] = No]
   /\ told' = [told EXCEPT ![o] = @ \/ (ans[t] \in {"ok", "40060"} /\ owner = o)]
-  /\ unclear' = [unclear EXCEPT ![o] = doubts]
+  /\ unclear' = [unclear EXCEPT ![o] = @ \/ vague]
+  /\ hides' = [hides EXCEPT ![o] = IF ans[t] = "ok" THEN Kind(op[t]) = "pdefer"
+                                   ELSE @ \/ (vague /\ Kind(op[t]) = "pdefer")]
   /\ \/ /\ ans[t] = "ok"
         /\ rtype' = [rtype EXCEPT ![o] = Kind(op[t])]
         /\ relies' = [relies EXCEPT ![t] = IF Defers(op[t]) THEN Told(op[t]) ELSE No]
@@ -268,24 +292,22 @@ Reply(t) ==
                     THEN [rtype EXCEPT ![o] = Kind(op[t])] ELSE rtype
         /\ hollow' = (hollow \/ (trusts /\ ~mine[t]))
         /\ carry' = [carry EXCEPT ![t] = TRUE]
-        /\ CASE trusts -> /\ End(t, "ok") /\ Forget(t) /\ keep
-                          /\ UNCHANGED <<wrongEx, denied, lateLost>>
-             [] ~trusts /\ (done \/ ans[t] = "40060") /\ "InFlight" \in Fixed
-                -> /\ UNCHANGED <<wrongEx, lateLost>>
-                   /\ CASE follows -> Goto(t, "follow") /\ keep /\ UNCHANGED <<own, denied>>
-                        [] goesOn  -> /\ End(t, "ok") /\ Forget(t) /\ UNCHANGED <<denied, withheld>>
-                                      /\ relies' = [relies EXCEPT ![t] =
-                                             IF Private(op[t]) THEN "carried" ELSE No]
-                                      /\ intruder' = IF owner = o \/ intruder = "clean" THEN intruder
-                                                     ELSE IF doubt[o] THEN "doubt" ELSE "clean"
-                        [] OTHER   -> /\ End(t, "responded") /\ Forget(t)
-                                      /\ denied' = (denied \/ (op[t] = "defer" /\ ours))
-                                      /\ HeldBack(t, op[t], owner = o) /\ UNCHANGED <<relies, intruder>>
+        \* RightException, both ways
+        /\ wrongEx' = (wrongEx \/ (ans[t] = "40060" /\ ~trusts /\ FixOf(op[t]) = "none" /\
+              dual # (rtype[o] = "msg" /\ Kind(op[t]) # "pdefer")))
+        /\ CASE trusts -> End(t, "ok") /\ Forget(t) /\ keep /\ UNCHANGED <<denied, lateLost>>
+             [] ~trusts /\ goesOn /\ Answers(op[t])
+                -> Goto(t, "follow") /\ keep /\ UNCHANGED <<own, denied, lateLost>>
+             [] ~trusts /\ goesOn /\ ~Answers(op[t])
+                -> /\ End(t, "ok") /\ Forget(t) /\ UNCHANGED <<denied, withheld, lateLost>>
+                   /\ relies' = [relies EXCEPT ![t] = IF Private(op[t]) THEN "carried" ELSE No]
+                   /\ intruder' = IF owner = o \/ intruder = "clean" THEN intruder
+                                  ELSE IF doubt[o] THEN "doubt" ELSE "clean"
              [] OTHER
-                -> /\ End(t, IF ans[t] = "5xx" THEN "net" ELSE ans[t]) /\ Forget(t) /\ keep
-                   /\ wrongEx' = (wrongEx \/ done \/ ans[t] = "40060")
+                -> /\ End(t, name) /\ Forget(t) /\ UNCHANGED <<relies, intruder>>
                    /\ denied' = (denied \/ (op[t] = "defer" /\ ans[t] = "40060" /\ ours))
                    /\ lateLost' = (lateLost \/ (ans[t] = "10062" /\ acc # No))
+                   /\ HeldBack(t, op[t], ans[t] = "40060" /\ owner = o)
      \/ /\ retry /\ keep
         \* The adapter keeps its lock and sleeps before the next attempt. A
         \* timeout in that sleep is a Cancel in "post" whose ghost is lost.
@@ -303,10 +325,11 @@ Reply(t) ==
 \* a private defer of the same task. If the limit is used up, the limiter as it
 \* is sleeps here with its lock held.
 Follow(t) ==
-  LET hidden == IF pend THEN acc = "pdefer" ELSE op[t] = "psend"
-      secret == op[t] = "psend" \/ relies[t] # No
-      \* Context's own decision; "careful" is user code that decides for itself
-      fallback == carry[t] /\ op[t] # "careful"
+  LET asks   == Private(op[t]) \/ op[t] = "note"      \* ephemeral=True
+      hidden == IF pend THEN acc = "pdefer" ELSE asks
+      secret == asks \/ relies[t] # No
+      \* `except HTTPException` follows up after a 40060 as written, too
+      fallback == carry[t] /\ op[t] \notin {"http", "phttp"}
   IN
   /\ pc[t] = "follow" /\ hook = No
   /\ relies' = [relies EXCEPT ![t] = No]
@@ -320,7 +343,7 @@ Follow(t) ==
           /\ leak' = (leak \/ (secret /\ ~hidden /\ (fallback \/ thief \/ relies[t] = "carried")))
           /\ thief' = (thief \/ (fallback /\ pend /\ acc = "pdefer"
                                   /\ \E u \in Tasks \ {t} : relies[u] = "yes"))
-          /\ intruder' = IF owner = Obj(t) \/ intruder = "clean" THEN intruder
+          /\ intruder' = IF owner = Obj(t) \/ ~fallback \/ intruder = "clean" THEN intruder
                          ELSE IF doubt[Obj(t)] THEN "doubt" ELSE "clean"
           /\ \/ End(t, "ok") /\ UNCHANGED hook
              \/ Limiter = "asis" /\ Goto(t, "limited") /\ hook' = t
@@ -361,6 +384,8 @@ Cancel(t) ==
   /\ LET asking == pc[t] \in {"queue", "post", "reply", "held"}
      IN /\ doubt' = [doubt EXCEPT ![Obj(t)] = @ \/ asking]
         /\ unclear' = [unclear EXCEPT ![Obj(t)] = @ \/ (asking /\ "LostAck" \in Fixed)]
+        /\ hides' = [hides EXCEPT ![Obj(t)] = @ \/ (asking /\ "LostAck" \in Fixed
+                                                    /\ Kind(op[t]) = "pdefer")]
   /\ ghosts' = IF pc[t] = "post" THEN ghosts \cup {<<Kind(op[t]), Obj(t)>>} ELSE ghosts
   /\ http' = IF pc[t] = "held" THEN "leaked" ELSE Free(http, t)
   /\ hook' = IF pc[t] = "limited" THEN "leaked" ELSE Free(hook, t)
@@ -409,11 +434,11 @@ BodyOver == /\ left' = [left EXCEPT !["cmd"] = 0]
 \* has answered.
 BodyCall ==
   /\ BodyIdle /\ left["cmd"] > 0 /\ ~BodyBad
-  /\ \E o \in (IF left["cmd"] = 1 THEN Ops \cap {"send", "psend"} ELSE Ops) : StartCall("cmd", o)
+  /\ \E o \in (IF left["cmd"] = 1 THEN {p \in Ops : Answers(p)} ELSE Ops) : StartCall("cmd", o)
   /\ UNCHANGED <<tree, hRuns>>
 
 BodyReturn ==
-  /\ BodyIdle /\ Sends(op["cmd"]) /\ out["cmd"] = "ok"
+  /\ BodyIdle /\ Answers(op["cmd"]) /\ out["cmd"] = "ok"
   /\ stage' = "end" /\ BodyOver
   /\ UNCHANGED <<Rest, cmdKind, err, failed, checked, flag, runs>>
 
@@ -437,7 +462,8 @@ CheckRaise ==
 HandlerCall ==
   /\ stage \in {"h1", "h2"} /\ stage' = IF stage = "h1" THEN "h1run" ELSE "h2run"
   /\ hRuns' = hRuns + 1
-  /\ \E o \in (IF cmdKind = "hybrid" THEN Ops \cap {"send", "psend"} ELSE {"careful"}) :
+  /\ \E o \in (IF cmdKind = "hybrid" THEN Ops \cap {"send", "psend"}
+                ELSE {"catch"} \cup (Ops \cap UserMessages)) :
         StartCall("cmd", o)
   /\ UNCHANGED <<cmdKind, err, failed, checked, flag>>
 
@@ -517,22 +543,23 @@ TypeOK ==
   /\ {http, hook} \subseteq Tasks \cup {No, "leaked"}
   /\ owner \in {0} \cup Objects /\ (acc = No <=> owner = 0)
 
-DoneMeansAccepted   == \A o \in Objects : Done(o) => acc # No
+DoneMeansAccepted   == \A o \in Objects : Open(o) => acc # No
 Holding(o)          == \E t \in Tasks : pc[t] = "held" /\ Obj(t) = o
-KnownIsRecorded     == \A o \in Objects : told[o] => Done(o) \/ Holding(o)
+KnownIsRecorded     == \A o \in Objects : told[o] => Open(o) \/ Holding(o)
 RecordedTypeIsRight == \A o \in Objects : rtype[o] # No => rtype[o] = acc
 RightException      == ~wrongEx
 Refusals            == {"40060", "responded"}
-\* Refused although the accepted response came from the same object and is not a
-\* private defer.
-Lost(t)             == out[t] \in Refusals /\ owner = Obj(t) /\ acc # "pdefer"
+\* Refused although the accepted response came from the same object, and it is not
+\* a private defer and cannot be one.
+Lost(t)             == out[t] \in Refusals /\ owner = Obj(t) /\ acc # "pdefer" /\ ~hides[Obj(t)]
 SendNotLost         == \A t \in Tasks : op[t] = "send" => ~Lost(t)
 TypingNotRefused    == \A t \in Tasks : op[t] = "typing" => ~Lost(t)
 DeferCarriesOn      == ~denied
 DeferIsTrue ==      \* a defer that returns: follow-ups work, and stay private
   \A t \in Tasks : out[t] = "ok" => /\ Defers(op[t]) => acc # No
                                     /\ op[t] = "pdefer" => acc = "pdefer"
-\* Going on after a refusal, Context neither publishes something private nor uses up the
+\* What goes on after a refusal, but would not as written, neither publishes
+\* something private nor uses up the
 \* private follow-up that another task was promised.
 \* The exception is OneAnswerPerEvent's: a second delivery that takes the first
 \* one's private defer for its own.

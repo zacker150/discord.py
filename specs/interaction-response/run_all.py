@@ -1,10 +1,12 @@
-"""Runs every config, one after another, and compares the result with the expected one.
+"""Runs every config and compares the result with the expected one.
 
-usage: python run_all.py <path to tlc.py> [config names...]
+usage: python run_all.py [-j <runs at the same time, 1 if not given>] <path to tlc.py> [config names...]
 
 A config that should pass also reports the actions that TLC never took.
 """
 
+import argparse
+import concurrent.futures
 import pathlib
 import re
 import subprocess
@@ -17,9 +19,13 @@ EXPECTED = {
     'ContextMenu': None,
     'DuplicateEvent': None,
     'LateUnknown': None,
+    'UserCode': None,
+    'DuplicateEveryCall': None,
+    'DuplicateUserCode': None,
     'LimiterToday': None,
     'AsWrittenCoverage': None,
     'AsWrittenKeeps': None,
+    'AsWrittenUserCode': None,
     'AsWritten': 'any',
     'MissingLostAck': 'KnownIsRecorded',
     'MissingLostAckAnswer': 'UserGetsAnswer',
@@ -32,6 +38,7 @@ EXPECTED = {
     'MissingFailedFlag': 'FlagIsRight',
     'MissingFailedFlagMenu': 'FlagIsRight',
     'MissingDeleteNoise': 'DeleteIsQuiet',
+    'LimitUserCodeAnswerLost': 'UserGetsAnswerAnyway',
     'LimitShownTwice': 'NeverTwice',
     'LimitLateUnknown': 'UserGetsAnswer',
     'LimitNeverPublic': 'NeverPublic',
@@ -47,6 +54,10 @@ EXPECTED = {
     'MutantRefusalIsDoubt': 'DuplicateStaysSilent',
     'MutantPrivateCarriesOn': 'FallbackKeepsPrivate',
     'MutantEatsPrivateDefer': 'FallbackKeepsPrivate',
+    'MutantAlwaysResponded': 'DuplicateStaysSilent',
+    'MutantAlwaysRespondedPrivate': 'FallbackKeepsPrivate',
+    'MutantRespondedAfterDefer': 'FallbackKeepsPrivate',
+    'MutantDoneWhenLost': 'FallbackKeepsPrivate',
     'MutantDeferIsTrue': 'DeferIsTrue',
     'MutantMenuHearsChecks': 'MenuHandlerHearsMenu',
     'MutantGuessType': 'RecordedTypeIsRight',
@@ -77,11 +88,16 @@ def run(tlc, name):
 
 
 if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('-j', type=int, default=1)
+    parser.add_argument('tlc')
+    parser.add_argument('names', nargs='*')
+    args = parser.parse_args()
     ok = True
-    for name in sys.argv[2:] or EXPECTED:
-        good, line, text = run(sys.argv[1], name)
-        ok &= good
-        print(line, flush=True)
-        if not good:
-            print(text[-3000:])
+    with concurrent.futures.ThreadPoolExecutor(args.j) as pool:
+        for good, line, text in pool.map(lambda name: run(args.tlc, name), args.names or EXPECTED):
+            ok &= good
+            print(line, flush=True)
+            if not good:
+                print(text[-3000:])
     sys.exit(not ok)

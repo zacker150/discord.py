@@ -7,10 +7,13 @@ A scenario returns what it saw. SCENARIOS holds what the code as written and the
 """
 
 import asyncio
+import copy
 import datetime
 import gc
 import io
+import itertools
 import logging
+import pickle
 import sys
 
 from fake_discord import (
@@ -37,17 +40,43 @@ def refused(result):
 
 
 def said(result):
-    """'returned', Discord's error code, or the name of the exception."""
+    """'returned', Discord's error code, or the name of the exception. Both, if the exception has both."""
     if isinstance(result, str):
         return result
+    if isinstance(result, discord.InteractionResponded):
+        return f'InteractionResponded {code(result) or ""}'.strip()
     return code(result) or type(result).__name__
 
 
 async def in_flight():
-    """Two tasks respond at once. The loser must get InteractionResponded."""
+    """Two tasks respond at once and a message wins. The loser must get InteractionResponded."""
     response = (await make_context(FakeDiscord())).interaction.response
-    results = await asyncio.gather(outcome(response.defer()), outcome(response.send_message('hi')))
+    results = await asyncio.gather(outcome(response.send_message('hi')), outcome(response.defer()))
     return [said(r) for r in results]
+
+
+async def exception_is_both():
+    """What code may do with the error of `in_flight`, whichever class it catches."""
+    response = (await make_context(FakeDiscord())).interaction.response
+    _, error = await asyncio.gather(outcome(response.send_message('hi')), outcome(response.defer()))
+    attributes = error.status, error.code, error.text, type(error.response).__name__
+    caught = []
+    for first, second in itertools.permutations((discord.InteractionResponded, discord.HTTPException)):
+        try:
+            raise error
+        except first:
+            caught.append(first.__name__)
+        except second:
+            caught.append(second.__name__)
+    survives = []
+    if isinstance(error, discord.InteractionResponded):
+        assert isinstance(error.interaction, discord.Interaction)
+        error.interaction = None  # an Interaction cannot be pickled
+        for copied in (copy.copy(error), copy.deepcopy(error), pickle.loads(pickle.dumps(error))):
+            same = str(copied) == str(error) and copied.code == error.code and copied.response.status == 400
+            survives.append(same and type(copied) is type(error))
+        assert repr(error) and str(error) == str(error.__cause__)
+    return attributes, caught, survives
 
 
 async def send_route():
@@ -543,14 +572,22 @@ async def private_after_expiry():
 
 
 async def user_code_after_lost_defer():
-    """User code that asks is_done() itself. Its private follow-up takes the lost defer's place."""
+    """User code that asks is_done() itself. A follow-up would take the lost defer's place and be public."""
     server = FakeDiscord(['lost_hang'])
     interaction = (await make_context(server)).interaction
     await outcome(asyncio.wait_for(interaction.response.defer(), 1))
-    await outcome(interaction.response.send_message('secret', ephemeral=True))
+    result = await outcome(interaction.response.send_message('secret', ephemeral=True))
     if interaction.response.is_done():
         await interaction.followup.send('secret', ephemeral=True)
-    return server.public
+    return said(result), server.visible
+
+
+async def lost_private_defer():
+    """A private defer got lost. Its owner may still rely on the private follow-up, so Context leaves it alone."""
+    server = FakeDiscord(['lost_502'])
+    ctx = await make_context(server)
+    results = [await outcome(ctx.defer(ephemeral=True)), await outcome(ctx.send('sorry'))]
+    return [said(r) for r in results], server.visible
 
 
 async def user_code_takes_private_followup():
@@ -580,12 +617,11 @@ async def duplicate_after_lost_reply():
 
 
 async def private_defer_taken_by_duplicate():
-    """The second delivery's private defer gets lost. Its error handler then uses the first one's private follow-up."""
+    """The second delivery's public message gets no clear answer. Its retry uses the first one's private follow-up."""
     server = FakeDiscord(['ok', 'drop_502'])
     ctx = await make_context(server)
     twin = await ctx.bot.get_context(deliver_again(ctx.interaction))
     await ctx.defer(ephemeral=True)
-    await outcome(twin.defer(ephemeral=True))
     await outcome(twin.send('sorry'))
     await ctx.send('secret')
     return server.visible, server.public
@@ -593,13 +629,19 @@ async def private_defer_taken_by_duplicate():
 
 DROPPED = 'ServerDisconnectedError'
 RESPONDED = 'InteractionResponded'
+ACKNOWLEDGED = 'Interaction has already been acknowledged.'
 SCENARIOS = [
     # scenario, as written, fixed
-    (in_flight, ['returned', 40060], ['returned', RESPONDED]),
+    (in_flight, ['returned', 40060], ['returned', f'{RESPONDED} 40060']),
+    (
+        exception_is_both,
+        ((400, 40060, ACKNOWLEDGED, 'Reply'), ['HTTPException'] * 2, []),
+        ((400, 40060, ACKNOWLEDGED, 'Reply'), [RESPONDED, 'HTTPException'], [True] * 3),
+    ),
     (send_route, (['returned', 40060], []), (['returned', 'returned'], ['the answer'])),
     (send_route_file, (40060, [b'data']), ('returned', [b'data', b'data'])),
     (typing_route, ['a'], ['a', 'b']),
-    (lost_ack, ('TimeoutError', 40060, False, []), ('TimeoutError', 'returned', True, ['sorry'])),
+    (lost_ack, ('TimeoutError', 40060, False, []), ('TimeoutError', 'returned', False, ['sorry'])),
     (retry_reported, [], ['the answer']),
     (handler_twice, ['sorry', 'sorry'], ['sorry']),
     (global_handler_twice, ['CommandInvokeError'] * 2, ['CommandInvokeError']),
@@ -609,8 +651,9 @@ SCENARIOS = [
     (delete_noise, [DROPPED] * 3 + ['JSONDecodeError', 'RateLimited'], []),
     (shown_twice, (40060, ['the answer']), ('returned', ['the answer', 'the answer'])),
     (late_unknown, (10062, []), (10062, [])),
-    (user_code_after_lost_defer, [], ['secret']),
-    (user_code_takes_private_followup, (['secret'], []), (['progress', 'secret'], ['secret'])),
+    (user_code_after_lost_defer, *[(40060, [])] * 2),
+    (lost_private_defer, *[([40060] * 2, [])] * 2),
+    (user_code_takes_private_followup, *[(['secret'], [])] * 2),
     (duplicate_after_lost_reply, (40060, ['the answer']), ('returned', ['the answer'] * 2)),
     (private_defer_taken_by_duplicate, (['secret'], []), (['sorry', 'secret'], ['secret'])),
     (private_send_loses, *[(True, [])] * 2),
@@ -634,13 +677,7 @@ SCENARIOS = [
 ]
 
 # The fixed code trades one loss for another here.
-LIMITS = {
-    shown_twice,
-    duplicate_after_lost_reply,
-    private_defer_taken_by_duplicate,
-    user_code_after_lost_defer,
-    user_code_takes_private_followup,
-}
+LIMITS = {shown_twice, duplicate_after_lost_reply, private_defer_taken_by_duplicate}
 
 
 if __name__ == '__main__':
