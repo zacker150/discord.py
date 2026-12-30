@@ -852,8 +852,6 @@ class AudioPlayer(threading.Thread):
                     break
                 source = None
                 continue  # it was replaced just as it ended
-            # If it was replaced, this may clean it up. That mustn't wait for a pause to end.
-            source = None
 
             # are we disconnected from voice?
             if not client.is_connected():
@@ -873,7 +871,9 @@ class AudioPlayer(threading.Thread):
                 self.loops = 0
                 self._start = time.perf_counter()
 
-            encode = not self.source.is_opus()
+            encode = not source.is_opus()
+            # If it was replaced, this may clean it up. That mustn't wait for a pause to end, nor happen under the lock.
+            source = None
             with client._send_lock:
                 if self._end.is_set():
                     break
