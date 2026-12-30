@@ -125,6 +125,22 @@ _cancelled_before: contextvars.ContextVar[Tuple[Any, int]] = contextvars.Context
 )
 
 
+# The dictionaries that hold the subcommands of some groups, each with a copy
+_Subcommands = List[Tuple[Dict[str, Any], Dict[str, Any]]]
+
+
+def _copy_subcommands(group: GroupMixin[Any]) -> _Subcommands:
+    # Includes the groups inside of the group, and the slash half of hybrid groups
+    tables: _Subcommands = [(group.all_commands, dict(group.all_commands))]
+    if isinstance(group, HybridGroup) and group.app_command:
+        children: Dict[str, Any] = group.app_command._children
+        tables.append((children, dict(children)))
+    for command in group.commands:
+        if isinstance(command, GroupMixin):
+            tables.extend(_copy_subcommands(command))
+    return tables
+
+
 class _CleanUp:
     """Runs steps of user code that all have to happen, although each of them can raise or be cancelled.
 
@@ -993,7 +1009,8 @@ class BotBase(GroupMixin[None]):
         # waiting for the first can take forever: it runs user code, which can even be what called us.
         if name in self.__busy_extensions:
             exc = error(name=name)
-            exc.args = (f'Extension {name!r} is still being loaded, unloaded or reloaded.',)
+            message = f'Extension {name!r} is still being loaded, unloaded or reloaded.'
+            errors.ExtensionError.__init__(exc, message, name=name)
             raise exc
 
         self.__busy_extensions.add(name)
@@ -1019,7 +1036,7 @@ class BotBase(GroupMixin[None]):
             del sys.modules[key]
         sys.modules.update({key: module for key, module in modules.items() if self._owns_module(name, key)})
 
-    async def _remove_module_references(self, name: str, clean_up: _CleanUp) -> None:
+    async def _remove_module_references(self, name: str, clean_up: _CleanUp) -> _Subcommands:
         # find all references to the module
         # remove the cogs registered from the module
         for cogname, cog in self.__cogs.copy().items():
@@ -1028,10 +1045,14 @@ class BotBase(GroupMixin[None]):
                 await clean_up.run(self.remove_cog, cogname)
 
         # remove all the commands from the module
+        subcommands: _Subcommands = []
         for cmd in self.all_commands.copy().values():
             if self._owns_module(name, cmd.module):
-                # a group keeps its subcommands, since a failed reload adds the same group again
                 self.remove_command(cmd.name)
+                if isinstance(cmd, GroupMixin):
+                    # a roll-back adds the same group again. It has to be empty then, since setup may fill it
+                    subcommands.extend(_copy_subcommands(cmd))
+                    cmd.recursively_remove_all_commands()
 
         # remove all the listeners from the module
         for event_list in self.extra_events.copy().values():
@@ -1045,6 +1066,7 @@ class BotBase(GroupMixin[None]):
 
         # remove all relevant application commands from the tree
         self.__tree._remove_with_module(lambda module: self._owns_module(name, module))
+        return subcommands
 
     async def _call_module_finalizers(self, lib: types.ModuleType, key: str, clean_up: _CleanUp) -> None:
         try:
@@ -1058,10 +1080,12 @@ class BotBase(GroupMixin[None]):
             sys.modules.pop(key, None)
             self._restore_modules(lib.__name__, {})
 
-    async def _unload_module(self, lib: types.ModuleType, key: str, clean_up: _CleanUp) -> None:
+    async def _unload_module(self, lib: types.ModuleType, key: str, clean_up: _CleanUp) -> _Subcommands:
         # Always leaves nothing behind. The caller has to raise the error in clean_up.
-        await self._remove_module_references(lib.__name__, clean_up)
+        # Returns what was in the command groups, for a roll-back.
+        subcommands = await self._remove_module_references(lib.__name__, clean_up)
         await self._call_module_finalizers(lib, key, clean_up)
+        return subcommands
 
     async def _load_from_module_spec(self, spec: importlib.machinery.ModuleSpec, key: str) -> None:
         # precondition: key not in self.__extensions
@@ -1266,7 +1290,7 @@ class BotBase(GroupMixin[None]):
 
             # Unload and then load the module...
             clean_up = _CleanUp()
-            await self._unload_module(lib, name, clean_up)
+            subcommands = await self._unload_module(lib, name, clean_up)
             if clean_up.error is None:
                 token = _reloading.set((self, name))
                 try:
@@ -1284,17 +1308,31 @@ class BotBase(GroupMixin[None]):
 
             # a cancelled task has to end, but setup could take forever
             if not clean_up.cancelled:
-                await self._roll_back(lib, name, modules, clean_up.error)
+                await self._roll_back(lib, name, modules, subcommands, clean_up.error)
             clean_up.finish()
 
     async def _roll_back(
-        self, lib: types.ModuleType, name: str, modules: Dict[str, types.ModuleType], error: Optional[BaseException]
+        self,
+        lib: types.ModuleType,
+        name: str,
+        modules: Dict[str, types.ModuleType],
+        subcommands: _Subcommands,
+        error: Optional[BaseException],
     ) -> None:
         # let's load it from our old compiled library.
         # its modules have to be back before that, since setup can import them
         self._restore_modules(lib.__name__, modules)
+
+        async def setup() -> None:
+            await lib.setup(self)
+            # put back the subcommands that decorators had added, unless setup used their name for another one
+            for current, before in subcommands:
+                for key, command in before.items():
+                    if key not in current and current.get(command.name, command) is command:
+                        current[key] = command
+
         clean_up = _CleanUp()
-        await clean_up.run(lib.setup, self)
+        await clean_up.run(setup)
         if clean_up.error is None:
             self.__extensions[name] = lib
             return
