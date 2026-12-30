@@ -380,6 +380,12 @@ class DiscordWebSocket:
     def log_receive(self, _: Dict[str, Any], /) -> None:
         pass
 
+    def debug_log_send(self, data: Dict[str, Any], /) -> None:
+        self._dispatch('socket_raw_send', utils._to_json(data))
+
+    def log_send(self, _: Dict[str, Any], /) -> None:
+        pass
+
     @classmethod
     async def from_client(
         cls,
@@ -440,6 +446,7 @@ class DiscordWebSocket:
         if client._enable_debug_events:
             ws.send = ws.debug_send
             ws.log_receive = ws.debug_log_receive
+            ws.log_send = ws.debug_log_send
 
         client._connection._update_references(ws)
 
@@ -584,6 +591,8 @@ class DiscordWebSocket:
             if op == self.HEARTBEAT:
                 if self._keep_alive:
                     beat = self._keep_alive.beat()
+                    # This skips send(), and with it the event for debugging
+                    self.log_send(beat)
                     await self.send_heartbeat(beat)
                 return
 
