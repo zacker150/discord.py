@@ -54,7 +54,7 @@ index 86ba49b4..df8eba1e 100644
          await self._connection.move_to(channel, timeout)
  
 diff --git a/discord/voice_state.py b/discord/voice_state.py
-index a40fa717..cacc0c0f 100644
+index a40fa717..c61ddb83 100644
 --- a/discord/voice_state.py
 +++ b/discord/voice_state.py
 @@ -42,6 +42,7 @@ from __future__ import annotations
@@ -79,7 +79,35 @@ index a40fa717..cacc0c0f 100644
  has_dave: bool
  
  try:
-@@ -198,6 +206,11 @@ class ConnectionFlowState(Enum):
+@@ -195,9 +203,39 @@ class ConnectionFlowState(Enum):
+     # fmt: on
+ 
+ 
++class VoiceEvents:
++    """What Discord has told us since the bot last left voice.
++
++    A join or a move to another channel brings two events, one with the channel and one with the voice server, in
++    either order. Nothing in them says which belong together, but the first of one kind goes with the first of the
++    other, and so on. So it's enough to count them.
++    """
++
++    def __init__(self) -> None:
++        self.channel_id: Optional[int] = None
++        # Voice servers minus channels. Below 0, the server of the current channel is still to come.
++        self.balance: int = 0
++        # How many servers came without a new channel, because the voice server changed.
++        self.server_changes: int = 0
++
++    def add_channel(self, channel_id: int) -> None:
++        # Muting the bot, for example, brings an event for the same channel.
++        if channel_id != self.channel_id:
++            self.channel_id = channel_id
++            self.balance -= 1
++
++    def add_server(self) -> None:
++        self.balance += 1
++
++
  class VoiceConnectionState:
      """Represents the internal state of a voice connection."""
  
@@ -91,19 +119,20 @@ index a40fa717..cacc0c0f 100644
      def __init__(
          self,
          voice_client: VoiceClient,
-@@ -245,7 +258,10 @@ class VoiceConnectionState:
+@@ -245,7 +283,11 @@ class VoiceConnectionState:
          self._state_waiters: Set[asyncio.Future[None]] = set()
          self._disconnected = asyncio.Event()
          self._runner: Optional[asyncio.Task] = None
 -        self._connector: Optional[asyncio.Task] = None
 +        # What ended the connection attempt that connect() waits for.
 +        self._connect_error: Optional[Exception] = None
-+        # The channel move_to() last asked for, or 0 if Discord may not have got that request.
++        self._events = VoiceEvents()
++        # The channel move_to() last asked for since we last left, or 0 if Discord may not have got that request.
 +        self._requested_channel_id: Optional[int] = None
          self._socket_reader = SocketReader(self)
          self._socket_reader.start()
  
-@@ -258,15 +274,18 @@ class VoiceConnectionState:
+@@ -258,15 +300,18 @@ class VoiceConnectionState:
          if state is not self._state:
              _log.debug('Connection state changed to %s', state.name)
          self._state = state
@@ -125,10 +154,11 @@ index a40fa717..cacc0c0f 100644
      @property
      def guild(self) -> Guild:
          return self.voice_client.guild
-@@ -409,7 +428,13 @@ class VoiceConnectionState:
+@@ -409,7 +454,14 @@ class VoiceConnectionState:
          channel_id = data['channel_id']
  
          if channel_id is None:
++            self._events = VoiceEvents()
 +            if self.session_id is None:
 +                # Discord confirms our join before anything else, so an earlier client left.
 +                _log.debug('Ignoring a disconnect from before we joined.')
@@ -139,34 +169,39 @@ index a40fa717..cacc0c0f 100644
  
              # If we know we're going to get a voice_state_update where we have no channel due to
              # being in the reconnect or disconnect flow, we ignore it.  Otherwise, it probably wasn't from us.
-@@ -424,41 +449,23 @@ class VoiceConnectionState:
+@@ -423,42 +475,31 @@ class VoiceConnectionState:
+ 
          channel_id = int(channel_id)
          self.session_id = data['session_id']
++        self._events.add_channel(channel_id)
++
++        # Whatever we're doing, the next join has to be for the channel we're in now.
++        moved = channel_id != self.voice_client.channel.id
++        if self.state is ConnectionFlowState.disconnected and self._requested_channel_id == self.voice_client.channel.id:
++            # This is from before we left, and move_to() has chosen the channel since then.
++            moved = False
++        if moved:
++            self._update_voice_channel(channel_id)
  
--        # we got the event while connecting
+         # we got the event while connecting
 -        if self.state in (ConnectionFlowState.set_guild_voice_state, ConnectionFlowState.got_voice_server_update):
 -            if self.state is ConnectionFlowState.set_guild_voice_state:
 -                self.state = ConnectionFlowState.got_voice_state_update
--
++        if self.state is ConnectionFlowState.set_guild_voice_state:
++            self.state = ConnectionFlowState.got_voice_state_update
+ 
 -                # we moved ourselves
 -                if channel_id != self.voice_client.channel.id:
 -                    self._update_voice_channel(channel_id)
 -
 -            else:
 -                self.state = ConnectionFlowState.got_both_voice_updates
-+        # Whatever we're doing, the next join has to be for the channel we're in now.
-+        moved = channel_id != self.voice_client.channel.id
-+        if moved:
-+            self._update_voice_channel(channel_id)
- 
+-
 -                # we were moved
 -                if channel_id != self.voice_client.channel.id:
 -                    self._update_voice_channel(channel_id)
 -            return
-+        # we got the event while connecting
-+        if self.state is ConnectionFlowState.set_guild_voice_state:
-+            self.state = ConnectionFlowState.got_voice_state_update
- 
+-
 -        if self.state is ConnectionFlowState.connected:
 -            self._update_voice_channel(channel_id)
 +        elif self.state is ConnectionFlowState.got_voice_server_update:
@@ -189,11 +224,37 @@ index a40fa717..cacc0c0f 100644
 -                    resume=False,
 -                    wait=False,
 -                )
-+                await self._start_over(ConnectionFlowState.got_voice_state_update)
++                if self._events.balance < 0:
++                    await self._start_over(ConnectionFlowState.got_voice_state_update)
++                else:  # The new voice server came first.
++                    await self._start_over(ConnectionFlowState.got_both_voice_updates)
              else:
                  _log.debug('Ignoring unexpected voice_state_update event')
  
-@@ -496,8 +503,9 @@ class VoiceConnectionState:
+@@ -467,17 +508,19 @@ class VoiceConnectionState:
+         previous_server_id = self.server_id
+         previous_endpoint = self.endpoint
+ 
+-        self.token = data['token']
+-        self.server_id = int(data['guild_id'])
++        token = data['token']
+         endpoint = data.get('endpoint')
+ 
+-        if self.token is None or endpoint is None:
++        if token is None or endpoint is None:
+             _log.warning(
+                 'Awaiting endpoint... This requires waiting. '
+                 'If timeout occurred considering raising the timeout and reconnecting.'
+             )
+             return
+ 
++        self._events.add_server()
++        self.token = token
++        self.server_id = int(data['guild_id'])
+         self.endpoint = endpoint
+         if self.endpoint.startswith('wss://'):
+             # Just in case, strip it off since we're going to add it later
+@@ -496,8 +539,9 @@ class VoiceConnectionState:
  
          elif self.state is ConnectionFlowState.connected:
              _log.debug('Voice server update, closing old voice websocket')
@@ -204,7 +265,7 @@ index a40fa717..cacc0c0f 100644
  
          elif self.state is not ConnectionFlowState.disconnected:
              # eventual consistency
-@@ -506,20 +514,32 @@ class VoiceConnectionState:
+@@ -506,20 +550,32 @@ class VoiceConnectionState:
  
              _log.debug('Unexpected server update event, attempting to handle')
  
@@ -220,14 +281,13 @@ index a40fa717..cacc0c0f 100644
 -            self._create_socket()
 +            # The channel hasn't changed, so there may be no voice_state_update to wait for.
 +            known = ConnectionFlowState.got_both_voice_updates
-+            if await self._start_over(known if self.session_id else ConnectionFlowState.got_voice_server_update):
-+                self._create_socket()
++            await self._start_over(known if self.session_id else ConnectionFlowState.got_voice_server_update)
 +
-+    async def _start_over(self, with_state: ConnectionFlowState) -> bool:
++    async def _start_over(self, with_state: ConnectionFlowState) -> None:
 +        await self.soft_disconnect(with_state=with_state)
 +        # Closing the websocket takes a while. Meanwhile, we may have been disconnected, or moved again.
 +        if self._closed or self._connector:
-+            return False
++            return
 +        await self.connect(
 +            reconnect=self.reconnect,
 +            timeout=self.timeout,
@@ -236,7 +296,8 @@ index a40fa717..cacc0c0f 100644
 +            resume=False,
 +            wait=False,
 +        )
-+        return True
++        if with_state is not ConnectionFlowState.got_voice_state_update:
++            self._create_socket()  # Otherwise, the voice server's event does it.
  
      async def connect(
          self, *, reconnect: bool, timeout: float, self_deaf: bool, self_mute: bool, resume: bool, wait: bool = True
@@ -247,7 +308,7 @@ index a40fa717..cacc0c0f 100644
          if self._connector:
              self._connector.cancel()
              self._connector = None
-@@ -533,26 +553,31 @@ class VoiceConnectionState:
+@@ -533,26 +589,31 @@ class VoiceConnectionState:
          self._connector = self.voice_client.loop.create_task(
              self._wrap_connect(reconnect, timeout, self_deaf, self_mute, resume), name='Voice connector'
          )
@@ -291,7 +352,7 @@ index a40fa717..cacc0c0f 100644
  
      async def _inner_connect(self, reconnect: bool, self_deaf: bool, self_mute: bool, resume: bool) -> None:
          for i in range(5):
-@@ -561,9 +586,6 @@ class VoiceConnectionState:
+@@ -561,9 +622,6 @@ class VoiceConnectionState:
              _log.info('Starting voice handshake... (connection attempt %d)', i + 1)
  
              await self._voice_connect(self_deaf=self_deaf, self_mute=self_mute)
@@ -301,7 +362,7 @@ index a40fa717..cacc0c0f 100644
  
              await self._wait_for_state(ConnectionFlowState.got_both_voice_updates, ConnectionFlowState.disconnected)
              if self.state is ConnectionFlowState.disconnected:
-@@ -576,38 +598,37 @@ class VoiceConnectionState:
+@@ -576,38 +634,37 @@ class VoiceConnectionState:
                  await self._handshake_websocket()
                  break
              except ConnectionClosed:
@@ -359,7 +420,7 @@ index a40fa717..cacc0c0f 100644
  
          try:
              try:
-@@ -620,44 +641,53 @@ class VoiceConnectionState:
+@@ -620,44 +677,56 @@ class VoiceConnectionState:
              _log.debug('Ignoring exception disconnecting from voice', exc_info=True)
              # Discord can't confirm a leave it never got.
              wait = False
@@ -430,7 +491,10 @@ index a40fa717..cacc0c0f 100644
 +                    # The new VoiceConnectionState object receives the voice_state_update event containing channel=None while still
 +                    # connecting leaving it in a bad state.  Since there's no nice way to transfer state to the new one, we have to do this.
 +                    try:
-+                        await self._wait_until(self._disconnected.is_set, timeout=self.timeout)
++                        # Without a timeout for connecting, this has the usual one. Discord may have nothing to confirm.
++                        await self._wait_until(
++                            self._disconnected.is_set, timeout=30.0 if self.timeout is None else self.timeout
++                        )
 +                    except asyncio.TimeoutError:
 +                        _log.debug('Timed out waiting for voice disconnection confirmation')
 +            finally:
@@ -449,7 +513,7 @@ index a40fa717..cacc0c0f 100644
  
      async def soft_disconnect(self, *, with_state: ConnectionFlowState = ConnectionFlowState.got_both_voice_updates) -> None:
          _log.debug('Soft disconnecting from voice')
-@@ -691,23 +721,28 @@ class VoiceConnectionState:
+@@ -691,23 +760,36 @@ class VoiceConnectionState:
              await self.disconnect(wait=True)
              return
  
@@ -461,11 +525,7 @@ index a40fa717..cacc0c0f 100644
 -        # this is only an outgoing ws request
 -        # if it fails, nothing happens and nothing changes (besides self.state)
 -        await self._move_to(channel)
-+        # Unless we're connected there, an earlier move of ours may still be on its way.
-+        if self.is_connected() and channel.id == self.voice_client.channel.id:
-+            if self._requested_channel_id in (None, channel.id):
-+                return
- 
+-
 -        last_state = self.state
 -        try:
 -            await self.wait_async(timeout)
@@ -474,6 +534,14 @@ index a40fa717..cacc0c0f 100644
 -            if self.state is last_state:
 -                _log.debug('Reverting to previous state %s', previous_state.name)
 -                self.state = previous_state
++        # Otherwise, an earlier move of ours may still be on its way.
++        if self.is_connected() and self._requested_channel_id in (None, self.voice_client.channel.id):
++            if self._connected_to(channel):
++                return
++            if channel.id != self.voice_client.channel.id:
++                # Nothing of ours is on its way, so these servers came without a new channel.
++                self._events.server_changes = max(self._events.balance, 0)
++
 +        self._requested_channel_id = channel.id
 +        if self.state is ConnectionFlowState.disconnected:
 +            # The next join takes us there. If we went ahead of it, it would change nothing and get no server.
@@ -485,16 +553,21 @@ index a40fa717..cacc0c0f 100644
 +            except BaseException:
 +                self._requested_channel_id = 0
 +                raise
-+        await self._wait_until(
-+            lambda: self._closed or (self.is_connected() and self.voice_client.channel.id == channel.id),
-+            timeout=timeout,
-+        )
++        await self._wait_until(lambda: self._closed or self._connected_to(channel), timeout=timeout)
 +        if self._closed:
 +            raise ClientException('Disconnected from voice while moving.')
++
++    def _connected_to(self, channel: abc.Snowflake) -> bool:
++        # We hear of the channel and of its voice server separately, and stay connected to the old one meanwhile.
++        return (
++            self.is_connected()
++            and self.voice_client.channel.id == channel.id
++            and self._events.balance >= self._events.server_changes
++        )
  
      def wait(self, timeout: Optional[float] = None) -> bool:
          return self._connected.wait(timeout)
-@@ -736,18 +771,39 @@ class VoiceConnectionState:
+@@ -736,18 +818,39 @@ class VoiceConnectionState:
          self, state: ConnectionFlowState, *other_states: ConnectionFlowState, timeout: Optional[float] = None
      ) -> None:
          states = (state, *other_states)
@@ -544,11 +617,13 @@ index a40fa717..cacc0c0f 100644
          channel = self.voice_client.channel
          await channel.guild.change_voice_state(channel=channel, self_deaf=self_deaf, self_mute=self_mute)
  
-@@ -758,9 +814,14 @@ class VoiceConnectionState:
+@@ -758,9 +861,16 @@ class VoiceConnectionState:
              self.voice_client.guild.id,
          )
          self.state = ConnectionFlowState.disconnected
 -        await self.voice_client.channel.guild.change_voice_state(channel=None)
++        # Discord has handled our earlier moves by the time it handles the next join.
++        self._requested_channel_id = None
 +        # The answer can arrive before sending this returns.
          self._expecting_disconnect = True
          self._disconnected.clear()
@@ -560,7 +635,7 @@ index a40fa717..cacc0c0f 100644
  
      async def _connect_websocket(self, resume: bool) -> DiscordVoiceWebSocket:
          seq_ack = -1
-@@ -778,6 +839,8 @@ class VoiceConnectionState:
+@@ -778,6 +888,8 @@ class VoiceConnectionState:
          self.state = ConnectionFlowState.got_ip_discovery
          while self.ws.secret_key is None:
              await self.ws.poll_event()
@@ -569,7 +644,7 @@ index a40fa717..cacc0c0f 100644
          # Reconnecting leaves voice first. Having heard about that mustn't make the next close look like a kick.
          self._disconnected.clear()
          self._expecting_disconnect = False
-@@ -790,7 +853,7 @@ class VoiceConnectionState:
+@@ -790,7 +902,7 @@ class VoiceConnectionState:
  
      async def _poll_voice_ws(self, reconnect: bool) -> None:
          backoff = ExponentialBackoff()
@@ -578,7 +653,7 @@ index a40fa717..cacc0c0f 100644
              try:
                  await self.ws.poll_event()
              except asyncio.CancelledError:
-@@ -852,7 +915,7 @@ class VoiceConnectionState:
+@@ -852,7 +964,7 @@ class VoiceConnectionState:
                  await asyncio.sleep(1.0)
  
      async def _reconnect_until_connected(self, backoff: ExponentialBackoff) -> None:
@@ -587,7 +662,7 @@ index a40fa717..cacc0c0f 100644
              retry = backoff.delay()
              _log.info('Reconnecting to voice in %.2fs.', retry)
              await asyncio.sleep(retry)
-@@ -891,13 +954,16 @@ class VoiceConnectionState:
+@@ -891,13 +1003,16 @@ class VoiceConnectionState:
              self._reset_dave_state()
              self.ws = await self._connect_websocket(False)
              # A lost UDP packet would otherwise hang the handshake.
@@ -635,10 +710,10 @@ index 5a6cf7ec..8afe684f 100644
  ``on_dave_transition_executed`` and ``on_dave_epoch_prepared``. The
 diff --git a/tests/fake_voice_gateway.py b/tests/fake_voice_gateway.py
 new file mode 100644
-index 00000000..06eaa298
+index 00000000..4503c65e
 --- /dev/null
 +++ b/tests/fake_voice_gateway.py
-@@ -0,0 +1,303 @@
+@@ -0,0 +1,351 @@
 +"""A fake Discord for one guild, and the real library on top of it.
 +
 +Everything in ``discord`` is real except two things: the main gateway's socket (`Gateway`) and the voice
@@ -649,6 +724,7 @@ index 00000000..06eaa298
 +from __future__ import annotations
 +
 +import asyncio
++import collections
 +import contextlib
 +from unittest.mock import Mock
 +
@@ -671,8 +747,14 @@ index 00000000..06eaa298
 +        self.seq_ack = -1
 +        self.closed = asyncio.get_running_loop().create_future()
 +        self.finished = False  # Whether close() got to its end.
++        self.polls = 0  # After it closed.
 +
 +    async def poll_event(self):
++        if self.closed.done():
++            # Nothing here gives way to other tasks, so without a limit, a client that never stops would hang the test.
++            self.polls += 1
++            if self.polls > 1000:
++                raise RuntimeError('the client goes on receiving from a closed websocket')
 +        if self.closed.done() or self.secret_key is not None:
 +            code = await asyncio.shield(self.closed)
 +            raise ConnectionClosed(Mock(close_code=code), shard_id=None, code=code)
@@ -721,13 +803,20 @@ index 00000000..06eaa298
 +        self.latency = latency
 +        self.place = None  # Where Discord has the bot.
 +        self.token = 0  # Of the current voice server.
++        self.move_token = 0  # Of the first one after the last join or move.
++        self.told_token = 0  # The same, when Discord sent the last state event that has arrived.
++        self._told = collections.deque()
++        self.held = None  # A list: events go there, and the test calls `arrive` for each.
 +        self.ops = []  # What the library asked for: channel IDs, or None to leave.
 +        self.sockets = []
 +        self.ignore_joins = False  # As for a full channel.
 +        self.closes_sockets = True  # After a leave or a move. Otherwise the library has to.
 +        self.state_first = True  # The order of the two events. Discord doesn't promise one.
++        self.jitter = None  # A function: how much longer an event of a kind takes. Each kind stays in order.
++        self._last = {'state': 0, 'server': 0, 'no server': 0}
 +        self.rejections = 0
 +        self.on_handshake = lambda: None
++        self.on_leave = lambda: None  # Just before Discord handles one.
 +        self.reads = True  # Whether the library reads its gateway.
 +        self.gates = {name: asyncio.Event() for name in ('open', 'handshake', 'close', 'sent')}
 +        for gate in self.gates.values():
@@ -761,9 +850,17 @@ index 00000000..06eaa298
 +
 +    # What Discord does
 +
++    def new_server(self):
++        """The voice server changes. The bot stays in its channel."""
++        self.token += 1
++        if self.closes_sockets:
++            self._end_socket(4014)
++        self.event('server', self.token)
++
 +    def receive(self, channel_id):
 +        self.ops.append(channel_id)
 +        if channel_id is None:
++            self.on_leave()
 +            self.kick()
 +        elif not self.ignore_joins:
 +            self.move(channel_id)
@@ -783,6 +880,7 @@ index 00000000..06eaa298
 +        moved = self.place is not None
 +        self.place = channel_id
 +        self.token += 1
++        self.move_token = self.token
 +        if moved and self.closes_sockets:
 +            self._end_socket(4014)
 +        events = [('state', channel_id), ('server', self.token)]
@@ -795,7 +893,17 @@ index 00000000..06eaa298
 +
 +    def event(self, kind, value):
 +        self.pending += 1
-+        self._events.put_nowait((asyncio.get_running_loop().time() + self.latency, kind, value))
++        if kind == 'state':
++            self._told.append(self.move_token)
++        loop = asyncio.get_running_loop()
++        at = loop.time() + self.latency
++        if self.held is not None:
++            self.held.append((kind, value))
++        elif self.jitter is None:
++            self._events.put_nowait((at, kind, value))
++        else:
++            at = self._last[kind] = max(at + self.jitter(kind), self._last[kind] + 1e-6)
++            loop.call_at(at, self.arrive, kind, value)
 +
 +    async def deliver(self, count):
 +        """Deliver the next events now, whatever the latency."""
@@ -824,28 +932,34 @@ index 00000000..06eaa298
 +        while True:
 +            at, kind, value = await self._events.get()
 +            await self._wait_for(at)
-+            self.pending -= 1
-+            if not self.reads:
-+                continue
-+            if kind == 'state':
-+                channel_id = None if value is None else str(value)
-+                self.state.parse_voice_state_update(
-+                    {
-+                        'guild_id': '1',
-+                        'channel_id': channel_id,
-+                        'user_id': str(BOT),
-+                        'session_id': 's',
-+                        'deaf': False,
-+                        'mute': False,
-+                        'self_deaf': False,
-+                        'self_mute': False,
-+                        'self_video': False,
-+                        'suppress': False,
-+                        'request_to_speak_timestamp': None,
-+                    }
-+                )
-+            else:
-+                self.state.parse_voice_server_update({'guild_id': '1', 'token': f't{value}', 'endpoint': 'voice'})
++            self.arrive(kind, value)
++
++    def arrive(self, kind, value):
++        self.pending -= 1
++        if kind == 'state':
++            self.told_token = self._told.popleft()
++        if not self.reads:
++            return
++        if kind == 'state':
++            channel_id = None if value is None else str(value)
++            self.state.parse_voice_state_update(
++                {
++                    'guild_id': '1',
++                    'channel_id': channel_id,
++                    'user_id': str(BOT),
++                    'session_id': 's',
++                    'deaf': False,
++                    'mute': False,
++                    'self_deaf': False,
++                    'self_mute': False,
++                    'self_video': False,
++                    'suppress': False,
++                    'request_to_speak_timestamp': None,
++                }
++            )
++        else:
++            endpoint = 'voice' if kind == 'server' else None  # Discord has none yet.
++            self.state.parse_voice_server_update({'guild_id': '1', 'token': f't{value}', 'endpoint': endpoint})
 +
 +    async def open_socket(self, connection, **_):
 +        token = int(connection.token[1:])
@@ -861,8 +975,14 @@ index 00000000..06eaa298
 +
 +    def served(self, vc):
 +        """Discord and the library agree that `vc` is connected."""
-+        socket = vc._connection.ws
-+        return vc.is_connected() and bool(socket) and socket.healthy and vc.channel.id == self.place
++        connection = vc._connection
++        if not vc.is_connected() or not connection.ws or connection.socket.fileno() == -1:
++            return False
++        return connection.ws.healthy and vc.channel.id == self.place
++
++    def followed(self, vc):
++        """`vc` is connected to the voice server of the channel that it was last told of, or to a later one."""
++        return vc.is_connected() and vc._connection.ws.token >= self.told_token
 +
 +
 +@contextlib.contextmanager
@@ -876,7 +996,10 @@ index 00000000..06eaa298
 +    def select(timeout=None):
 +        nonlocal now
 +        if timeout is None:
-+            return original(None)
++            events = original(30)  # Only a thread can end this.
++            if not events:
++                raise RuntimeError('everything waits for something else')
++            return events
 +        events = original(0)
 +        if not events:
 +            now += timeout
@@ -959,16 +1082,17 @@ index 5d5dab63..ac49caa4 100644
          assert await until(lambda: not self.state._socket_reader._idle_paused)
 diff --git a/tests/test_voice_client.py b/tests/test_voice_client.py
 new file mode 100644
-index 00000000..2e60942d
+index 00000000..98ca05eb
 --- /dev/null
 +++ b/tests/test_voice_client.py
-@@ -0,0 +1,1309 @@
+@@ -0,0 +1,1604 @@
 +"""What a program sees of voice clients: connect, move_to, disconnect and Client.close, at once and cancelled anywhere.
 +
 +Only the two sockets are fake. The sections have the names of the bugs in specs/voice-client-api/README.md.
 +"""
 +
 +import asyncio
++import copy
 +import gc
 +import logging
 +import random
@@ -976,6 +1100,7 @@ index 00000000..2e60942d
 +import threading
 +import time
 +import weakref
++from unittest.mock import Mock
 +
 +import pytest
 +
@@ -1573,6 +1698,273 @@ index 00000000..2e60942d
 +        assert moving.done() and discord.served(vc)
 +
 +
++# --- halves ---------------------------------------------------------------------
++
++
++@pytest.mark.parametrize('first', ['state', 'server'])
++@pytest.mark.parametrize('before', ['nothing', 'a new server', 'a new server and a failed request', 'a move'])
++async def test_a_move_returns_on_the_new_server(before, first):
++    async with running() as discord:
++        vc = await discord.a.connect(timeout=5)
++        target = discord.b
++        if before.startswith('a new server'):  # An event that belongs to no move.
++            discord.new_server()
++        elif before == 'a move':
++            await vc.move_to(discord.b, timeout=5)
++            target = discord.a
++        await quiet(discord)
++        await until(lambda: discord.served(vc))
++        if before.endswith('a failed request'):
++            original, discord.client.ws.voice_state = discord.client.ws.voice_state, Mock(side_effect=ConnectionResetError)
++            assert isinstance(await outcome(vc.move_to(target, timeout=5)), ConnectionResetError)
++            discord.client.ws.voice_state = original
++        discord.state_first = first == 'state'
++        discord.latency = 1000  # The test delivers the events.
++        moving = asyncio.ensure_future(vc.move_to(target, timeout=5))
++        await turns(5)
++        assert not moving.done()
++        await discord.deliver(1)
++        await turns(30)
++        assert not moving.done()
++        discord.gates['handshake'].clear()
++        await discord.deliver(1)
++        await turns(30)
++        if first == 'state':
++            assert not moving.done() and not vc.is_connected()  # It still has to connect.
++        discord.gates['handshake'].set()
++        await moving
++        assert discord.served(vc)
++
++
++async def test_moving_to_a_channel_whose_server_is_still_to_come():
++    async with running() as discord:
++        vc = await discord.a.connect(timeout=5)
++        discord.new_server()
++        await quiet(discord)
++        await until(lambda: discord.served(vc))
++        await vc.move_to(discord.b, timeout=5)  # Finds out that the new server came without a move.
++        discord.closes_sockets = False
++        discord.move(A)  # By a moderator, as the next one.
++        await quiet(discord)
++        await until(lambda: discord.served(vc))
++        discord.latency = 1000
++        discord.move(B)
++        await discord.deliver(1)
++        assert vc.channel.id == B and vc.is_connected()
++        moving = asyncio.ensure_future(vc.move_to(discord.b, timeout=5))
++        await turns(30)
++        assert not moving.done()
++        await discord.deliver(discord.pending)
++        await moving
++        assert discord.served(vc)
++
++
++async def test_moving_on_from_a_channel_whose_server_is_still_to_come():
++    async with running() as discord:
++        vc = await discord.a.connect(timeout=5)
++        discord.closes_sockets = False
++        discord.latency = 1000
++        discord.move(B)  # By a moderator.
++        await discord.deliver(1)
++        moving = asyncio.ensure_future(vc.move_to(discord.a, timeout=5))
++        await turns(3)
++        discord.token -= 1  # The voice server for B still lets the client in.
++        for _ in range(2):  # The server for B, and the news of being in A.
++            await discord.deliver(1)
++            await turns(30)
++        assert vc.is_connected() and vc.channel.id == A and not moving.done()
++        discord.token += 1
++        await discord.deliver(1)
++        await moving
++        assert discord.served(vc)
++
++
++@pytest.mark.parametrize('order', ['BA12', 'B1A2', '1B2A', '12BA', '1BA2', 'B12A'])
++async def test_two_moves_in_a_row(order):
++    # Letters are state events, and digits server events.
++    async with running() as discord:
++        vc = await discord.a.connect(timeout=5)
++        discord.held = []
++        away = asyncio.ensure_future(outcome(vc.move_to(discord.b, timeout=5)))
++        await turns(3)
++        back = asyncio.ensure_future(outcome(vc.move_to(discord.a, timeout=5)))
++        await turns(3)
++        events = dict(zip('B1A2', discord.held))
++        for name in order:
++            discord.arrive(*events[name])
++            await turns(30)
++        # If it had to join again, those answers come last.
++        later, discord.held = discord.held[4:], None
++        for event in later:
++            discord.arrive(*event)
++        assert await back is None
++        assert isinstance(await away, (type(None), asyncio.TimeoutError))
++        await until(lambda: discord.served(vc), 10)
++        assert discord.place == A
++        # It knows where it stands, so the next move works as usual.
++        await vc.move_to(discord.b, timeout=5)
++        assert discord.served(vc) and discord.place == B
++
++
++@pytest.mark.parametrize('first', ['state', 'server'])
++@pytest.mark.parametrize('client', ['joins', 'reconnects'])
++@pytest.mark.parametrize('who', ['moderator', 'program'])
++@pytest.mark.parametrize('at_once', [True, False])
++async def test_a_move_during_a_join(who, client, first, at_once):
++    async with running() as discord:
++        discord.state_first = first == 'state'
++        joining = None
++        if client == 'reconnects':
++            await discord.a.connect(timeout=5)
++        discord.gates['handshake'].clear()
++        if client == 'reconnects':
++            discord.sockets[-1].end(1006)
++            await until(lambda: len(discord.sockets) == 2, 5)
++        else:
++            joining = asyncio.ensure_future(outcome(discord.a.connect(timeout=5)))
++            await until(lambda: discord.sockets)
++        await quiet(discord)
++        vc, moving = discord.registered, None
++        discord.ops.clear()
++        discord.latency = 1000
++        if who == 'moderator':
++            discord.move(B)
++        else:
++            moving = asyncio.ensure_future(outcome(vc.move_to(discord.b, timeout=5)))
++            await turns(3)
++        if at_once:
++            await discord.deliver(2)
++        else:
++            opened = len(discord.sockets)
++            await discord.deliver(1)
++            await asyncio.sleep(0.5)
++            if first == 'state':
++                assert len(discord.sockets) == opened  # The old server wouldn't let it in.
++            await discord.deliver(1)
++        discord.gates['handshake'].set()
++        for call in (joining, moving):
++            assert call is None or await call is None
++        await until(lambda: discord.served(vc))
++        assert discord.ops == ([] if who == 'moderator' else [B])  # It never leaves.
++
++
++@pytest.mark.parametrize('first', ['state', 'server'])
++async def test_a_move_in_the_middle_of_a_join(first):
++    async with running() as discord:
++        discord.state_first = first == 'state'
++        discord.latency = 1000
++        joining = asyncio.ensure_future(outcome(discord.a.connect(timeout=5)))
++        await until(lambda: discord.pending)
++        await discord.deliver(1)  # One of the two events of the join.
++        moving = asyncio.ensure_future(outcome(discord.registered.move_to(discord.b, timeout=5)))
++        await turns(3)
++        discord.gates['handshake'].clear()
++        for _ in range(3):
++            await discord.deliver(1)
++            await turns(30)
++        discord.gates['handshake'].set()
++        assert await moving is None and await joining is None
++        assert discord.served(discord.registered) and discord.place == B
++
++
++async def test_a_new_server_and_a_move_while_joining():
++    # The server's event comes while the first websocket still closes. Only one connector may go on, with a socket.
++    async with running() as discord:
++        discord.state_first = False
++        discord.closes_sockets = False
++        discord.gates['handshake'].clear()
++        joining = asyncio.ensure_future(outcome(discord.a.connect(timeout=5)))
++        await until(lambda: discord.sockets)
++        await quiet(discord)
++        discord.gates['close'].clear()
++        discord.move(B)
++        await quiet(discord)
++        discord.gates['handshake'].set()
++        await until(lambda: discord.served(discord.registered))
++        discord.gates['close'].set()
++        assert await joining is None
++        await asyncio.sleep(10)
++        assert discord.served(discord.registered)
++        assert discord.ops == [A]
++
++
++@pytest.mark.parametrize('client', ['connected', 'joining', 'moving'])
++async def test_a_voice_server_that_is_not_ready(client):
++    # An event without an endpoint says that another one follows.
++    async with running() as discord:
++        discord.closes_sockets = False
++        joining = moving = None
++        if client == 'joining':
++            discord.gates['handshake'].clear()
++            joining = asyncio.ensure_future(outcome(discord.a.connect(timeout=5, reconnect=False)))
++            await until(lambda: discord.sockets)
++        else:
++            vc = await discord.a.connect(timeout=5, reconnect=False)
++        await quiet(discord)
++        if client == 'moving':
++            discord.held = []
++            moving = asyncio.ensure_future(vc.move_to(discord.b, timeout=5))
++            await turns(3)
++            state, server = discord.held
++            discord.arrive(*state)
++            discord.arrive('no server', server[1])
++            await turns(30)
++            assert not moving.done()
++            discord.held = None
++        else:
++            discord.token += 1
++            discord.event('no server', discord.token)
++            await quiet(discord)
++        discord.event('server', discord.token)  # The endpoint is the one from before.
++        await quiet(discord)
++        discord.gates['handshake'].set()
++        for call in (joining, moving):
++            assert call is None or await call is None
++        await until(lambda: discord.served(discord.registered))
++
++
++# --- older ----------------------------------------------------------------------
++
++
++@pytest.mark.parametrize('target', ['the first channel', 'a third channel', 'the same channel'])
++async def test_an_older_move_does_not_override_a_newer_one(target):
++    async with running(latency=0.05) as discord:
++        third = copy.copy(discord.a)
++        third.id = 12
++        discord.guild._add_channel(third)
++        channel = {'the first channel': discord.a, 'a third channel': third, 'the same channel': discord.b}[target]
++        discord.gates['handshake'].clear()
++        joining = asyncio.ensure_future(outcome(discord.a.connect(timeout=30)))
++        await until(lambda: discord.sockets)
++        discord.closes_sockets = False
++        discord.move(B)
++        discord.gates['handshake'].set()
++        await until(lambda: discord.ops == [A, None])
++        vc = discord.registered
++        await vc.move_to(channel, timeout=5)  # Newer than the event of the other move, which arrives after it.
++        assert await joining is None
++        assert discord.ops == [A, None, channel.id]
++        assert discord.served(vc)
++
++
++async def test_an_old_request_does_not_hide_a_move():
++    # move_to() chose the channel before the client left, so the other move is newer.
++    async with running(latency=0.05) as discord:
++        vc = await discord.a.connect(timeout=5)
++        await vc.move_to(discord.b, timeout=5)
++        await quiet(discord)
++        discord.closes_sockets = False
++        discord.gates['sent'].clear()
++        discord.ops.clear()
++        discord.sockets[-1].end(1006)
++        discord.on_leave = lambda: discord.move(A)  # Discord moves the bot just before it handles the leave.
++        await until(lambda: discord.ops == [None], 5)
++        await quiet(discord)
++        discord.gates['sent'].set()
++        await until(lambda: discord.served(vc), 10)
++        assert discord.ops == [None, A]
++
++
 +# --- pending --------------------------------------------------------------------
 +
 +
@@ -1736,6 +2128,22 @@ index 00000000..2e60942d
 +
 +
 +# --- oldpython ------------------------------------------------------------------
++
++
++@pytest.mark.parametrize('force', [False, True])
++async def test_a_leave_that_is_not_confirmed_without_a_timeout(force):
++    async with running() as discord:
++        vc = await discord.a.connect(timeout=None)
++        discord.ignore_joins = True
++        discord.ops.clear()
++        discord.sockets[-1].end(1006)
++        await until(lambda: discord.ops == [None, A], 10)
++        await quiet(discord)
++        loop = asyncio.get_running_loop()
++        start = loop.time()
++        await asyncio.wait_for(vc.disconnect(force=force), 100)  # The bot isn't in voice, so Discord confirms nothing.
++        assert 29 < loop.time() - start < 31
++        await nothing_left(discord)
 +
 +
 +async def test_a_leave_that_is_not_confirmed():
@@ -2216,11 +2624,15 @@ index 00000000..2e60942d
 +# --- Everything at once ---------------------------------------------------------
 +
 +
-+@pytest.mark.parametrize('seed', range(40))
++@pytest.mark.parametrize('seed', range(60))
 +async def test_random_programs(seed):
 +    rng = random.Random(seed)
 +    async with running(latency=0.002) as discord:
-+        old = []
++        order = ['state first', 'server first', 'mixed'][seed % 3]
++        discord.state_first = order != 'server first'
++        if order == 'mixed':
++            discord.jitter = lambda _: rng.random() * 0.01
++        old, early = [], []
 +        loop = asyncio.get_running_loop()
 +        end = loop.time() + 0.8
 +
@@ -2234,7 +2646,7 @@ index 00000000..2e60942d
 +                if call == 'connect':
 +                    coro = channel.connect(timeout=0.2)
 +                elif call == 'move' and vc:
-+                    coro = vc.move_to(channel, timeout=0.1)
++                    coro = move(vc, channel)
 +                elif call == 'disconnect' and vc:
 +                    coro = vc.disconnect(force=rng.random() < 0.5)
 +                elif call == 'old' and old:
@@ -2252,6 +2664,11 @@ index 00000000..2e60942d
 +        async def outcome_of(coro):
 +            await coro
 +
++        async def move(vc, channel):
++            await vc.move_to(channel, timeout=0.1)
++            if not discord.followed(vc) or vc.channel != channel:
++                early.append(channel)
++
 +        async def trouble():
 +            while loop.time() < end:
 +                await asyncio.sleep(rng.random() * 0.05)
@@ -2266,6 +2683,7 @@ index 00000000..2e60942d
 +                    discord.rejections = 1
 +
 +        await asyncio.gather(user(), user(), user(), trouble())
++        assert not early
 +        discord.rejections = 0
 +        # A registered client recovers or goes away. One that isn't registered leaves nothing behind.
 +        await until(lambda: discord.served(discord.registered) if discord.registered else discord.place is None, timeout=20)
@@ -2273,10 +2691,10 @@ index 00000000..2e60942d
 +            await discord.registered.disconnect(force=True)
 +        await nothing_left(discord)
 diff --git a/tests/test_voice_reconnect.py b/tests/test_voice_reconnect.py
-index ef5f4c33..823891ea 100644
+index d48dbd48..02b2bfd9 100644
 --- a/tests/test_voice_reconnect.py
 +++ b/tests/test_voice_reconnect.py
-@@ -53,6 +53,7 @@ class FakeDiscord:
+@@ -65,6 +65,7 @@ class FakeDiscord:
          channel.guild.voice_client = None  # Not registered, so there's no leave to wait for.
          self.answer_joins = True
          self.voice_client = Mock(loop=asyncio.get_running_loop(), channel=channel, guild=channel.guild)
@@ -2284,31 +2702,13 @@ index ef5f4c33..823891ea 100644
          self.state = VoiceConnectionState(self.voice_client)
          monkeypatch.setattr(DiscordVoiceWebSocket, 'from_connection_state', self.open_socket)
          monkeypatch.setattr('discord.voice_state.ExponentialBackoff.delay', lambda _: 0.01)
-@@ -120,11 +121,14 @@ async def test_a_closed_connection_is_replaced(monkeypatch, code):
- )
- async def test_reconnecting_goes_on_until_it_works(monkeypatch, failures):
-     async with running(monkeypatch) as discord:
-+
-+        async def recovered():
-+            while discord.failures or not discord.served:
-+                await asyncio.sleep(0.01)
-+
-         discord.failures = list(failures)
-         await discord.state.ws.close(1006)
--        await asyncio.sleep(0.5)
--        assert not discord.failures
--        assert discord.served
-+        await asyncio.wait_for(recovered(), timeout=10)
-         discord.voice_client.cleanup.assert_not_called()
- 
- 
-@@ -303,8 +307,7 @@ async def test_a_move_while_joining_starts_over(monkeypatch):
+@@ -331,8 +332,7 @@ async def test_a_move_while_joining_starts_over(monkeypatch):
          monkeypatch.setattr(discord.state, '_handshake_websocket', handshake)
          discord.answer_joins = False
          discord.moved_to(11)
 -        with pytest.raises(asyncio.CancelledError):
 -            await joining
 +        await joining  # It follows the move, and nobody cancelled it.
+         await discord.served_by(2)
          await discord.settle()
          assert discord.served
-         assert discord.voice_client.channel.id == 11
