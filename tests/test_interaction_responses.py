@@ -425,7 +425,7 @@ async def test_send_after_a_lost_defer_reaches_the_user(how):
         assert w.requests() == [('callback', 200), ('callback', 400), ('followup', 200), ('followup', 200)]
 
 
-@pytest.mark.parametrize('call', [lambda ctx: ctx.typing()])
+@pytest.mark.parametrize('call', [lambda ctx: ctx.typing(), lambda ctx: ctx.defer()])
 @fake_clock
 async def test_public_defers_after_a_lost_defer_succeed(call):
     async with World(lost('hang'), refused=[40060]) as w:
@@ -482,6 +482,47 @@ async def test_refused_response_changes_nothing():
         assert response.type is None
         assert await outcome(response.defer()) == 'returned'
         assert response.type is discord.InteractionResponseType.deferred_channel_message
+
+
+# ---- a defer that the library sends again (RetryReported) ----
+
+
+@pytest.mark.parametrize('kind', [502, 'reset'])
+@fake_clock
+async def test_command_carries_on_if_the_reply_to_its_defer_is_lost(kind):
+    async with World(lost(kind), refused=[40060]) as w:
+        errors = []
+
+        @w.bot.hybrid_command()
+        async def go(ctx):
+            await ctx.defer()
+            await ctx.send('the answer')
+
+        @go.error
+        async def go_error(ctx, error):
+            errors.append(error)
+
+        await dispatch(w.bot, w.interaction())
+        assert errors == []
+        assert w.shown() == ['the answer']
+
+
+@fake_clock
+async def test_defer_that_loses_carries_on():
+    async with World(refused=[40060]) as w:
+        ctx = await w.context()
+        results = await asyncio.gather(outcome(ctx.interaction.response.send_message('hi')), outcome(ctx.defer()))
+        assert results == ['returned', 'returned']
+
+
+@fake_clock
+async def test_defer_after_a_known_response_raises():
+    """Guard. This is documented."""
+    async with World() as w:
+        ctx = await w.context()
+        await ctx.defer()
+        error = await outcome(ctx.defer())
+        assert is_responded(error) and not isinstance(error, discord.HTTPException)
 
 
 # ---- one event that is delivered twice ----
