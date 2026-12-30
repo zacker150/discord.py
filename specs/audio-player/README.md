@@ -74,7 +74,7 @@ wrong.
 | `MixedFormats` | An Opus frame goes to the encoder, which reads 3840 bytes from a much smaller buffer; or raw PCM is sent as Opus. | `source` is changed to the other format during `read()` | player.py:826 | medium | Ask the source that the frame came from | `RightFormat` | yes |
 | `NoEncoder` | Playback ends with an AttributeError. | An Opus source is replaced by a PCM one, and no PCM was played before | voice_client.py:687 | medium | The setter makes the encoder | `HasEncoder` | yes |
 | `SwapUnpauses` | A paused player goes on. | `source` is set during a pause | player.py:880-884 | medium | Only change the source | `StaysPaused` | yes |
-| `MissedReconnect` | The bot isn't shown as speaking. | The connection is lost and restored during one slow `read()` | player.py:812 | low | Announce speaking on each new websocket | `SpeakingOn` | no |
+| `MissedReconnect` | The bot isn't shown as speaking. | The connection is lost and restored during one slow `read()` | player.py:812 | low | Announce speaking on each new websocket | `SpeakingOn` | yes |
 | `PaceRace` | The player sleeps for as long as it had already played. | `resume()` or the setter during `loops += 1`. Reproduced with a forced switch; CPython 3.10 and later with the GIL don't switch there | player.py:827, 868 | low | Only the player's thread sets its pace | `StopEnds` | no |
 
 ## What users notice
@@ -93,6 +93,7 @@ wrong.
 - `after` gets the failures of ffmpeg behind a volume transformer too.
 - Setting `source` raises ValueError once the audio has ended.
 - Setting `source` keeps a pause.
+- The bot shows as speaking from the first frame, not from before the first `read()`.
 
 ## Tests
 

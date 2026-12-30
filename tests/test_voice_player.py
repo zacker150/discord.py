@@ -859,3 +859,33 @@ def test_changing_the_source_keeps_the_player_paused(rig):
     assert not second.reads
     rig.vc.resume()
     assert until(lambda: second.reads)
+
+
+# MissedReconnect: the connection is lost and restored while the player is inside read().
+
+
+@pytest.mark.parametrize('read', ['first', 'later'])
+def test_speaking_is_on_after_a_reconnect_during_a_slow_read(rig, read):
+    source = Source()
+    source.hold = read == 'first'
+    player = rig.play(source)
+    if read == 'later':
+        given(until(lambda: len(rig.sent) >= 3) and rig.speaking == 'voice')
+    source.hold_read()
+    rig.lose_connection()
+    rig.connect()
+    source.let_go()
+    given(rig.is_sending(player))
+    assert rig.speaking == 'voice', 'audio is sent on a connection that was never told we speak'
+
+
+@pytest.mark.parametrize('call', ['pause', 'stop'])
+def test_a_player_paused_or_stopped_during_its_first_read_does_not_announce_speaking(rig, call):
+    source = Source()
+    source.hold = True
+    player = rig.play(source)
+    source.hold_read()
+    getattr(rig.vc, call)()
+    source.let_go()
+    given(until(lambda: rig.ended if call == 'stop' else player._resumed._cond._waiters))
+    assert rig.speaking == 'none', f'nothing plays after {call}(), but the bot shows as speaking'
