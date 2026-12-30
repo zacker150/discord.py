@@ -506,3 +506,121 @@ def test_a_source_replaced_during_a_pause_is_cleaned_up_at_once(rig):
     rig.vc.source = Source()
     gc.collect()
     assert cleaned.wait(HANG)
+
+
+# OverlappingSends: a stopped player that is still busy when the next one starts.
+
+
+def test_a_stopped_player_does_not_send_into_the_next_audio(rig):
+    first = Source()
+    old = rig.play(first, 'first')
+    first.hold_read()
+    rig.vc.stop()
+    new = rig.play(Source(), 'second')
+    given(rig.is_sending(new))
+    mark = len(rig.sent)
+    first.let_go()
+    given(until(lambda: rig.ended))
+    late = rig.senders()[mark:].count(old)
+    assert not late, f'{late} packets of the stopped audio were sent in the middle of the next'
+
+
+@pytest.mark.parametrize('sending', ['frame', 'silence'])
+def test_the_next_audio_waits_for_a_packet_that_is_being_sent(rig, sending):
+    rig.vc._send_lock = lock = WatchedLock()
+    first = Source()
+    old = rig.play(first, 'first')
+    given(until(lambda: rig.sent))
+    inside, go, entered = threading.Event(), threading.Event(), []
+
+    def on_send(packet):
+        if threading.current_thread() is not old:
+            entered.append(packet)
+        elif not inside.is_set():
+            inside.set()
+            go.wait(PATIENCE)
+
+    if sending == 'silence':  # The first packet of a player that is stopped during read() is silence.
+        first.hold_read()
+        rig.vc.stop()
+        rig.on_send = on_send
+        first.let_go()
+        given(inside.wait(PATIENCE))
+    else:
+        rig.on_send = on_send
+        given(inside.wait(PATIENCE))
+        rig.vc.stop()
+    new = rig.play(Source(), 'second')
+    given(until(lambda: entered or new in lock.waited))
+    overlapped = bool(entered)
+    go.set()
+    given(rig.is_sending(new))
+    assert not overlapped, 'two threads were inside send_audio_packet at once'
+
+
+def test_two_players_do_not_use_one_nonce(rig):
+    """Both build a packet at once: the same sequence number and nonce go out twice."""
+    rig.vc._send_lock = lock = WatchedLock()
+    old = rig.play(Source(), 'first')
+    given(until(lambda: rig.sent))
+    real, inside, other_sent = rig.vc.checked_add, threading.Event(), threading.Event()
+
+    def checked_add(attr, value, limit):
+        if attr == '_incr_nonce':  # The nonce has been read but not yet incremented.
+            if threading.current_thread() is not old:
+                other_sent.set()
+            elif not inside.is_set():
+                inside.set()
+                until(lambda: other_sent.is_set() or lock.waited)
+        real(attr, value, limit)
+
+    rig.vc.checked_add = checked_add
+    given(inside.wait(PATIENCE))
+    rig.vc.stop()
+    new = rig.play(Source(), 'second')
+    given(rig.is_sending(new))
+    given(until(lambda: rig.ended))
+    nonces = [bytes(packet[-4:]) for _, packet in list(rig.sent)]
+    assert len(set(nonces)) == len(nonces), 'two packets were encrypted with the same key and nonce'
+
+
+@pytest.mark.filterwarnings('ignore::pytest.PytestUnhandledThreadExceptionWarning')
+@pytest.mark.parametrize('method', ['read', 'is_opus', 'cleanup', 'after'])
+def test_user_code_runs_without_our_locks_and_may_raise(rig, method):
+    held = []
+
+    def check():
+        if isinstance(threading.current_thread(), AudioPlayer):
+            held.append(not (is_free(rig, '_player_lock') and is_free(rig, '_send_lock')))
+            raise RuntimeError('from user code')
+
+    source = Source()
+    if method == 'after':
+        rig.vc.play(source, after=lambda error: check())
+        rig.vc.stop()
+    else:
+        real = getattr(source, method)
+        setattr(source, method, lambda: (check(), real())[1])
+        player = rig.play(source)
+        if method == 'cleanup':
+            rig.vc.stop()
+            player.join(PATIENCE)
+        else:
+            assert until(lambda: rig.ended)
+            assert 'from user code' in str(rig.ended[0][1])
+    assert until(lambda: held) and not any(held)
+    assert until(lambda: not rig.vc.is_playing())
+    assert rig.is_sending(rig.play(Source(), 'next'))  # Nothing is left locked.
+    vars(source).pop(method, None)  # It is garbage from here on. A player of a later test may be the one that collects it.
+
+
+def test_a_client_subclass_may_stop_while_sending(rig):
+    class Client(VoiceClient):
+        def send_audio_packet(self, data, *, encode=True):
+            super().send_audio_packet(data, encode=encode)
+            if len(rig.sent) == 3:
+                self.stop()
+
+    rig.vc.__class__ = Client
+    rig.play(Source())
+    assert until(lambda: rig.ended == [('audio', None)], HANG)

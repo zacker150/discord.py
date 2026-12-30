@@ -238,6 +238,8 @@ class VoiceClient(VoiceProtocol):
         self._player: Optional[AudioPlayer] = None
         # Guards _player and its state. Notified when the player is stopped and when the connection is up.
         self._player_lock: threading.Condition = threading.Condition()
+        # Held while a player sends: a stopped one may still be sending when the next one starts.
+        self._send_lock: threading.RLock = threading.RLock()
         self.encoder: Encoder = MISSING
         self._incr_nonce: int = 0
         self._dave_frames_dropped: int = 0
