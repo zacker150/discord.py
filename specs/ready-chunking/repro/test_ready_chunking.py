@@ -10,7 +10,12 @@ import pytest
 
 from world import World, finishes, run, settle
 
-bug = pytest.mark.xfail(strict=True, raises=AssertionError)
+
+def bug(test):
+    """Marks the tests that fail without the fix."""
+    return test
+
+
 BIG = 300
 
 
@@ -132,7 +137,7 @@ async def test_late_guild():
         assert w.count('guild_available', 2) == 1
 
 
-@pytest.mark.xfail(sys.version_info >= (3, 12), reason='bug', strict=True, raises=AssertionError)
+@bug
 @scenario
 async def test_late_guild_same_tick():
     """A guild arrives in the same loop iteration in which the 2 second timer fires. Only since Python 3.12."""
