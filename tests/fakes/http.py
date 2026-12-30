@@ -21,7 +21,7 @@ from decimal import Decimal, ROUND_CEILING
 from email import policy
 from email.parser import BytesParser
 from http import HTTPStatus
-from typing import Any, Optional, cast
+from typing import Any, Optional, Tuple, cast
 from urllib.parse import parse_qsl, quote, urlencode
 from unittest.mock import patch
 
@@ -71,6 +71,10 @@ class Exchange:
     status: Optional[int] = None
 
 
+def _suppressed(data):
+    return data.get('flags', 0) & 4
+
+
 def _error(status, code, message):
     return status, {}, {'code': code, 'message': message}
 
@@ -110,9 +114,12 @@ class Limits:
         invalid_seconds=600,
         with_token=True,
         rounding=ROUND_CEILING,
-        via='1.1 google',
+        via: Optional[str] = '1.1 google',
         headers=True,
         charge_shared=True,
+        aligned=False,
+        restricted=_html,
+        code=None,
     ):
         self.global_limit = global_limit
         self.invalid_limit = invalid_limit
@@ -122,6 +129,9 @@ class Limits:
         self.via = via
         self.headers = headers
         self.charge_shared = charge_shared
+        self.aligned = aligned
+        self.restricted = restricted
+        self.code = code
         self.routes = []
         self.windows = {}
         self.invalid = defaultdict(deque)
@@ -142,12 +152,17 @@ class Limits:
         if scope == 'global':
             headers['X-RateLimit-Global'] = 'true'
         message = 'The resource is being rate limited.' if scope == 'shared' else 'You are being rate limited.'
-        return 429, headers, {'message': message, 'retry_after': float(delay), 'global': scope == 'global'}
+        data = {'message': message, 'retry_after': float(delay), 'global': scope == 'global'}
+        if self.code is not None:
+            data['code'] = self.code
+        return 429, headers, data
 
     def _window(self, key, seconds, now):
         used, end = self.windows.get(key, (0, now))
         if now >= end:
-            return 0, now + Decimal(str(seconds))
+            length = Decimal(str(seconds))
+            start = now - now % length if self.aligned else now
+            return 0, start + length
         return used, end
 
     def check(self, req, interaction):
@@ -156,7 +171,7 @@ class Limits:
         while invalid and invalid[0] <= now - Decimal(str(self.invalid_seconds)):
             invalid.popleft()
         if len(invalid) >= self.invalid_limit:
-            return _html()
+            return self.restricted()
 
         user = ('auth', req.headers['Authorization']) if 'Authorization' in req.headers else ('ip', req.ip)
         headers = {} if self.via is None else {'Via': self.via}
@@ -227,6 +242,8 @@ class Rest:
         bad_token_status=401,
         legacy_application=True,
         clock_epoch=1700000000,
+        require_thread=True,
+        save_quiet=True,
     ):
         self.limits = limits or Limits()
         if agent not in ('strict', 'allow'):
@@ -240,6 +257,8 @@ class Rest:
         self.bad_token_status = bad_token_status
         self.legacy_application = legacy_application
         self.clock_epoch = clock_epoch
+        self.require_thread = require_thread
+        self.save_quiet = save_quiet
         self.session_start = dict(total=1000, remaining=1000, reset_after=86400000, max_concurrency=1)
         self.shards = 1
         self.hooks = {}
@@ -281,14 +300,15 @@ class Rest:
 
     def mount(self, handler, *routes, interaction=False, auth=False):
         """Delegate (method, path regex) pairs. Mark followup routes interaction=True."""
+        handle = getattr(handler, 'handle', None) or handler.request
         for method, pattern in routes:
-            self.mounts.append((method, re.compile(pattern), handler, interaction, auth))
+            self.mounts.append((method, re.compile(pattern), handle, interaction, auth))
 
     def _new_id(self, at):
         self._last_id = max(self._last_id + 1, int(payloads.snowflake(at)))
         return str(self._last_id)
 
-    def handle(self, method, path, query, body, now, **kwargs):
+    def handle(self, method, path, query, body, now, **kwargs) -> Tuple[Optional[int], CIMultiDict, Any]:
         return self.exchange(method, path, query, body, now, **kwargs)[1]
 
     def exchange(self, method, path, query, body, now, *, headers=None, files=None, ip='127.0.0.1', size=0, malformed=None):
@@ -321,7 +341,7 @@ class Rest:
             elif fault == 'html':
                 result = _html()
             elif fault in ('drop', 'reset', 'hang') or isinstance(fault, Exception):
-                return req, (None, {}, None)
+                return req, (None, CIMultiDict(), None)
             elif fault == 'json':
                 result = status, response_headers, b'{'
             elif fault == 'type':
@@ -357,6 +377,8 @@ class Rest:
         else:
             result = self._dispatch(req, mount, now)
         status, extra, data = result
+        if not mount and status == 200 and isinstance(data, dict) and _suppressed(data) and 'embeds' in data:
+            data = {**data, 'embeds': []}
         headers.update(extra)
         return status, headers, data
 
@@ -370,11 +392,16 @@ class Rest:
         if (mount[4] if mount else not public) and bot is None:
             return _error(401, 40001, 'Unauthorized')
         if mount:
-            return mount[2].handle(m, path, req.query, req.body, now)
+            return mount[2](m, path, req.query, req.body, now)
         if m == 'GET':
             if path == '/gateway':
                 return 200, {}, dict(url=self.gateway)
             if path == '/gateway/bot':
+                for field in ('total', 'remaining', 'reset_after', 'max_concurrency'):
+                    if type(self.session_start[field]) is not int:
+                        raise ValueError(f'Expected integer session_start_limit.{field}')
+                if type(self.shards) is not int or not isinstance(self.gateway, str):
+                    raise ValueError('Invalid gateway metadata')
                 return 200, {}, dict(url=self.gateway, shards=self.shards, session_start_limit=self.session_start)
             if path == '/users/@me':
                 return 200, {}, payloads.user(bot, bot=True)
@@ -417,6 +444,7 @@ class Rest:
                         hook[field] = str(body[field]) if field == 'channel_id' else body[field]
             elif req.method != 'GET':
                 return _error(405, 0, 'Method not allowed')
+            payloads.validate('webhook', hook)
             result = hook.copy()
             if token:
                 result.pop('user', None)
@@ -442,6 +470,10 @@ class Rest:
                 if not isinstance(name, str):
                     return _invalid('thread_name')
                 thread = self._new_id(req.at)
+        if message_id and thread is None and not self.require_thread and message_id in self.messages:
+            thread = self.messages[message_id]['channel_id']
+        if req.method == 'POST' and not self.save_quiet and not BOOLEAN[req.query.get('wait', 'false')] and not req.files:
+            return 204, {}, None
         result = self._message(req, thread or channel, message_id, hook=hook)
         if req.method == 'POST' and result[0] == 200:
             if thread:
@@ -498,7 +530,9 @@ class Rest:
                 )
             else:
                 author = payloads.user(bot, bot=True)
-            message: dict = payloads.message(self._new_id(req.at), channel_id=channel, author=author, tts=body.get('tts', False))
+            message: dict = payloads.message(
+                self._new_id(req.at), channel_id=channel, author=author, tts=body.get('tts', False)
+            )
             if hook:
                 message['webhook_id'] = hook['id']
                 if hook['application_id']:
@@ -518,6 +552,12 @@ class Rest:
             not hook or hook['application_id'] or BOOLEAN[req.query.get('with_components', 'false')]
         ):
             message['components'] = body['components'] or []
+        if 'poll' in body and body['poll'] is not None:
+            if not creating:
+                return _error(400, 520003, 'Cannot edit a poll')
+            if not isinstance(body['poll'], dict):
+                return _invalid('poll')
+            message['poll'] = body['poll']
         if 'flags' in body:
             flags = body['flags'] or 0
             if creating and flags & ~(4 | 4096 | 32768 | (0 if hook else 8192)):
