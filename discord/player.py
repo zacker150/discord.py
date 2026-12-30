@@ -36,6 +36,7 @@ import json
 import sys
 import re
 import io
+import weakref
 
 from typing import Any, Callable, Generic, IO, Optional, TYPE_CHECKING, Tuple, TypeVar, Union
 
@@ -115,6 +116,9 @@ class AudioSource:
         """
         pass
 
+    def _interrupt(self) -> None:
+        """Makes a :meth:`read` that blocks in the player's thread return, because playback was stopped."""
+
     def __del__(self) -> None:
         self.cleanup()
 
@@ -189,16 +193,19 @@ class FFmpegAudio(AudioSource):
         self._current_error: Optional[Exception] = None
         self._stopped: bool = False
 
+        # These threads mustn't hold a reference to this source, or it would never be cleaned up when it's dropped.
         if piping_stdin:
             n = f'popen-stdin-writer:pid-{self._process.pid}'
             self._stdin = self._process.stdin
-            self._pipe_writer_thread = threading.Thread(target=self._pipe_writer, args=(source,), daemon=True, name=n)
+            args = (source, self._process, weakref.ref(self))
+            self._pipe_writer_thread = threading.Thread(target=self._pipe_writer, args=args, daemon=True, name=n)
             self._pipe_writer_thread.start()
 
         if piping_stderr:
             n = f'popen-stderr-reader:pid-{self._process.pid}'
             self._stderr = self._process.stderr
-            self._pipe_reader_thread = threading.Thread(target=self._pipe_reader, args=(stderr,), daemon=True, name=n)
+            args = (self._stderr, stderr)
+            self._pipe_reader_thread = threading.Thread(target=self._pipe_reader, args=args, daemon=True, name=n)
             self._pipe_reader_thread.start()
 
     def _spawn_process(self, args: Any, **subprocess_kwargs: Any) -> subprocess.Popen:
@@ -215,13 +222,12 @@ class FFmpegAudio(AudioSource):
             return process
 
     def _check_process_returncode(self) -> None:
-        """Set _current_error if FFmpeg exited with a non-zero code."""
+        """Set _current_error if FFmpeg exits with a non-zero code. To be called when its output has ended."""
         if self._process is MISSING:
             return
 
-        ret = self._process.poll()
-        if ret is None:
-            return  # still running
+        # The output ends a moment before the process does.
+        ret = self._process.wait()
 
         if self._stopped:
             return  # intentionally stopped
@@ -240,9 +246,6 @@ class FFmpegAudio(AudioSource):
             self._current_error = FFmpegProcessError(f'FFmpeg exited with code {ret}. Stderr: {stderr_info}')
 
     def _kill_process(self) -> None:
-        # check if FFmpeg process failed
-        self._check_process_returncode()
-
         # this function gets called in __del__ so instance attributes might not even exist
         proc = getattr(self, '_process', MISSING)
         # Only proceed if proc is a subprocess.Popen instance
@@ -281,39 +284,59 @@ class FFmpegAudio(AudioSource):
                 getattr(proc, 'returncode', 'unknown'),
             )
 
-    def _pipe_writer(self, source: io.BufferedIOBase) -> None:
-        while self._process:
-            data = source.read(self.BLOCKSIZE)
-            if not data:
-                if self._stdin is not None:
-                    self._stdin.close()
-                return
+    @classmethod
+    def _pipe_writer(cls, source: io.BufferedIOBase, process: subprocess.Popen, owner: weakref.ref[FFmpegAudio]) -> None:
+        stdin: IO[bytes] = process.stdin  # type: ignore # this thread is only started when stdin is a pipe
+        try:
+            while True:
+                try:
+                    data = source.read(cls.BLOCKSIZE)
+                except Exception as exc:
+                    _log.debug('Read error for the input of ffmpeg process %s', process.pid, exc_info=True)
+                    audio = owner()
+                    if audio is not None:
+                        audio._current_error = exc
+                    return
+                if not data:
+                    return
+                try:
+                    stdin.write(data)
+                except Exception:
+                    _log.debug(
+                        'Write error for ffmpeg process %s, this is probably not a problem', process.pid, exc_info=True
+                    )
+                    # at this point the source data is either exhausted or the process is fubar
+                    process.terminate()
+                    return
+        finally:
+            # Without this, ffmpeg would wait for more input forever.
             try:
-                if self._stdin is not None:
-                    self._stdin.write(data)
+                stdin.close()
             except Exception:
-                _log.debug('Write error for %s, this is probably not a problem', self, exc_info=True)
-                # at this point the source data is either exhausted or the process is fubar
-                self._process.terminate()
-                return
+                _log.debug('Ignoring error closing the input of ffmpeg process %s', process.pid, exc_info=True)
 
-    def _pipe_reader(self, dest: IO[bytes]) -> None:
-        while self._process:
-            if self._stderr is None:
-                return
+    @classmethod
+    def _pipe_reader(cls, stderr: IO[bytes], dest: IO[bytes]) -> None:
+        while True:
             try:
-                data: bytes = self._stderr.read(self.BLOCKSIZE)
+                data = stderr.read(cls.BLOCKSIZE)
             except Exception:
-                _log.debug('Read error for %s, this is probably not a problem', self, exc_info=True)
+                _log.debug('Read error for the stderr of ffmpeg, this is probably not a problem', exc_info=True)
                 return
-            if data is None:
+            if not data:
                 return
             try:
                 dest.write(data)
             except Exception:
-                _log.exception('Write error for %s', self)
-                self._stderr.close()
+                _log.exception('Write error for the stderr of ffmpeg')
+                stderr.close()
                 return
+
+    def _interrupt(self) -> None:
+        self._stopped = True
+        proc = getattr(self, '_process', MISSING)
+        if proc is not MISSING:
+            proc.kill()
 
     def cleanup(self) -> None:
         self._stopped = True
@@ -698,10 +721,16 @@ class FFmpegOpusAudio(FFmpegAudio):
         return codec, bitrate
 
     def read(self) -> bytes:
-        data = next(self._packet_iter, b'')
-        if not data:
-            # Check for FFmpeg process failure when read returns empty
+        try:
+            data = next(self._packet_iter, None)
+        except Exception:
+            if self._stopped:  # killed in the middle of a page
+                return b''
+            raise
+        if data is None:
+            # Check for FFmpeg process failure when the output has ended
             self._check_process_returncode()
+            return b''
         return data
 
     def is_opus(self) -> bool:
@@ -749,8 +778,15 @@ class PCMVolumeTransformer(AudioSource, Generic[AT]):
     def volume(self, value: float) -> None:
         self._volume = max(value, 0.0)
 
+    @property
+    def _current_error(self) -> Optional[Exception]:
+        return getattr(self.original, '_current_error', None)
+
     def cleanup(self) -> None:
         self.original.cleanup()
+
+    def _interrupt(self) -> None:
+        self.original._interrupt()
 
     def read(self) -> bytes:
         ret = self.original.read()
@@ -776,19 +812,21 @@ class AudioPlayer(threading.Thread):
         self._resumed: threading.Event = threading.Event()
         self._resumed.set()  # we are not paused
         self._current_error: Optional[Exception] = None
-        self._lock: threading.Lock = threading.Lock()
+        # Guards the source and the events. Never held while running the user's code, such as the source's.
+        self._lock: threading.Condition = client._player_lock
+        self._reading: Optional[AudioSource] = None
 
         if after is not None and not callable(after):
             raise TypeError('Expected a callable for the "after" parameter.')
 
     def _do_run(self) -> None:
-        self.loops = 0
-        self._start = time.perf_counter()
+        self._reset_pace()
 
         # getattr lookup speed ups
         client = self.client
         play_audio = client.send_audio_packet
-        self._speak(SpeakingState.voice)
+        # the websocket that was told we are speaking
+        ws = None
 
         while not self._end.is_set():
             # are we paused?
@@ -796,34 +834,50 @@ class AudioPlayer(threading.Thread):
                 self.send_silence()
                 # wait until we aren't
                 self._resumed.wait()
+                self._reset_pace()
                 continue
 
-            data = self.source.read()
+            with self._lock:
+                if self._end.is_set():
+                    break
+                source = self._reading = self.source
+            data = source.read()
+            self._reading = None
 
             if not data:
                 # Check if the source has an error (e.g., from FFmpegAudio process failure)
-                if self._current_error is None:
-                    source_error = getattr(self.source, '_current_error', None)
-                    if source_error:
-                        self._current_error = source_error
-                self.stop()
-                break
+                error = getattr(source, '_current_error', None)
+                if self._finish(source, error):
+                    break
+                source = None
+                continue  # it was replaced just as it ended
 
             # are we disconnected from voice?
             if not client.is_connected():
                 _log.debug('Not connected, waiting for %ss...', client.timeout)
                 # wait until we are connected, but not forever
-                connected = client.wait_until_connected(client.timeout)
+                with self._lock:
+                    connected = self._lock.wait_for(lambda: self._end.is_set() or client.is_connected(), client.timeout)
                 if self._end.is_set() or not connected:
                     _log.debug('Aborting playback')
-                    return
+                    self.stop()
+                    break
                 _log.debug('Reconnected, resuming playback')
-                self._speak(SpeakingState.voice)
-                # reset our internal data
-                self.loops = 0
-                self._start = time.perf_counter()
+                self._reset_pace()
 
-            play_audio(data, encode=not self.source.is_opus())
+            if client.ws is not ws:
+                ws = client.ws
+                with self._lock:
+                    if self.is_playing():
+                        self._speak(SpeakingState.voice)
+
+            encode = not source.is_opus()
+            # If it was replaced, this may clean it up. That mustn't wait for a pause to end, nor happen under the lock.
+            source = None
+            with client._send_lock:
+                if self._end.is_set():
+                    break
+                play_audio(data, encode=encode)
             self.loops += 1
             next_time = self._start + self.DELAY * self.loops
             delay = max(0, self.DELAY + (next_time - time.perf_counter()))
@@ -831,6 +885,10 @@ class AudioPlayer(threading.Thread):
 
         if client.is_connected():
             self.send_silence()
+
+    def _reset_pace(self) -> None:
+        self.loops: int = 0
+        self._start: float = time.perf_counter()
 
     def run(self) -> None:
         try:
@@ -854,22 +912,46 @@ class AudioPlayer(threading.Thread):
         elif error:
             _log.exception('Exception in voice thread %s', self.name, exc_info=error)
 
+    def _finish(self, source: Optional[AudioSource] = None, error: Optional[Exception] = None) -> bool:
+        """Ends playback, unless ``source`` is given and was replaced. Returns whether playback has ended."""
+        with self._lock:
+            if self._end.is_set():
+                return True
+            if source is not None and source is not self.source:
+                return False
+            if self._current_error is None:
+                self._current_error = error
+            # Before the end is set, because the next player may start right after that.
+            self._speak(SpeakingState.none)
+            self._end.set()
+            self._resumed.set()
+            self._lock.notify_all()
+            return True
+
     def stop(self) -> None:
-        self._end.set()
-        self._resumed.set()
-        self._speak(SpeakingState.none)
+        self._finish()
+        for source in (self._reading, self.source):
+            try:
+                if source is not None:
+                    source._interrupt()
+            except Exception:
+                _log.debug('Ignoring error interrupting %s', source, exc_info=True)
 
     def pause(self, *, update_speaking: bool = True) -> None:
-        self._resumed.clear()
-        if update_speaking:
-            self._speak(SpeakingState.none)
+        with self._lock:
+            if self._end.is_set():
+                return
+            self._resumed.clear()
+            if update_speaking:
+                self._speak(SpeakingState.none)
 
     def resume(self, *, update_speaking: bool = True) -> None:
-        self.loops: int = 0
-        self._start: float = time.perf_counter()
-        self._resumed.set()
-        if update_speaking:
-            self._speak(SpeakingState.voice)
+        with self._lock:
+            if self._end.is_set():
+                return
+            self._resumed.set()
+            if update_speaking:
+                self._speak(SpeakingState.voice)
 
     def is_playing(self) -> bool:
         return self._resumed.is_set() and not self._end.is_set()
@@ -879,9 +961,10 @@ class AudioPlayer(threading.Thread):
 
     def set_source(self, source: AudioSource) -> None:
         with self._lock:
-            self.pause(update_speaking=False)
-            self.source = source
-            self.resume(update_speaking=False)
+            if self._end.is_set():
+                raise ValueError('Not playing anything.')
+            # dropping the old source may clean it up, so keep it until the lock is free
+            _old, self.source = self.source, source
 
     def _speak(self, speaking: SpeakingState) -> None:
         try:
@@ -891,8 +974,11 @@ class AudioPlayer(threading.Thread):
 
     def send_silence(self, count: int = 5) -> None:
         try:
-            for n in range(count):
-                self.client.send_audio_packet(OPUS_SILENCE, encode=False)
+            with self.client._send_lock:
+                if self.client._player not in (None, self):
+                    return  # the next player has taken over
+                for n in range(count):
+                    self.client.send_audio_packet(OPUS_SILENCE, encode=False)
         except Exception:
             # Any possible error (probably a socket error) is so inconsequential it's not even worth logging
             pass

@@ -236,6 +236,10 @@ class VoiceClient(VoiceProtocol):
         self.sequence: int = 0
         self.timestamp: int = 0
         self._player: Optional[AudioPlayer] = None
+        # Guards _player and its state. Notified when the player is stopped and when the connection is up.
+        self._player_lock: threading.Condition = threading.Condition()
+        # Held while a player sends: a stopped one may still be sending when the next one starts.
+        self._send_lock: threading.RLock = threading.RLock()
         self.encoder: Encoder = MISSING
         self._incr_nonce: int = 0
         self._dave_frames_dropped: int = 0
@@ -583,6 +587,9 @@ class VoiceClient(VoiceProtocol):
         .. versionchanged:: 2.4
             Added encoder parameters as keyword arguments.
 
+        .. versionchanged:: 2.8
+            This now raises :exc:`ClientException` while audio is paused. Call :meth:`stop` first.
+
         Parameters
         -----------
         source: :class:`AudioSource`
@@ -616,7 +623,7 @@ class VoiceClient(VoiceProtocol):
         Raises
         -------
         ClientException
-            Already playing audio or not connected.
+            Already playing audio, which may be paused, or not connected.
         TypeError
             Source is not a :class:`AudioSource` or after is not a callable.
         OpusNotLoaded
@@ -625,69 +632,95 @@ class VoiceClient(VoiceProtocol):
             An improper value was passed as an encoder parameter.
         """
 
-        if not self.is_connected():
-            raise ClientException('Not connected to voice.')
-
-        if self.is_playing():
-            raise ClientException('Already playing audio.')
-
         if not isinstance(source, AudioSource):
             raise TypeError(f'source must be an AudioSource not {source.__class__.__name__}')
 
-        if not source.is_opus():
-            self.encoder = opus.Encoder(
-                application=application,
-                bitrate=bitrate,
-                fec=fec,
-                expected_packet_loss=expected_packet_loss,
-                bandwidth=bandwidth,
-                signal_type=signal_type,
-            )
+        is_opus = source.is_opus()
+        with self._player_lock:
+            if not self.is_connected():
+                raise ClientException('Not connected to voice.')
 
-        self._player = AudioPlayer(source, self, after=after)
-        self._player.start()
+            if self.is_playing() or self.is_paused():
+                raise ClientException('Already playing audio.')
+
+            if not is_opus:
+                self.encoder = opus.Encoder(
+                    application=application,
+                    bitrate=bitrate,
+                    fec=fec,
+                    expected_packet_loss=expected_packet_loss,
+                    bandwidth=bandwidth,
+                    signal_type=signal_type,
+                )
+
+            player = AudioPlayer(source, self, after=after)
+            player.start()
+            # dropping the old player may clean up its source, so keep it until the lock is free
+            _old, self._player = self._player, player
 
     def is_playing(self) -> bool:
         """Indicates if we're currently playing audio."""
-        return self._player is not None and self._player.is_playing()
+        player = self._player
+        return player is not None and player.is_playing()
 
     def is_paused(self) -> bool:
         """Indicates if we're playing audio, but if we're paused."""
-        return self._player is not None and self._player.is_paused()
+        player = self._player
+        return player is not None and player.is_paused()
 
     def stop(self) -> None:
         """Stops playing audio."""
-        if self._player:
-            self._player.stop()
-            self._player = None
+        with self._player_lock:
+            player = self._player
+        if player:
+            player.stop()
+            with self._player_lock:
+                # Its after callback may have started the next one already.
+                if self._player is player:
+                    self._player = None
 
     def pause(self) -> None:
         """Pauses the audio playing."""
-        if self._player:
-            self._player.pause()
+        player = self._player
+        if player:
+            player.pause()
 
     def resume(self) -> None:
         """Resumes the audio playing."""
-        if self._player:
-            self._player.resume()
+        player = self._player
+        if player:
+            player.resume()
 
     @property
     def source(self) -> Optional[AudioSource]:
         """Optional[:class:`AudioSource`]: The audio source being played, if playing.
 
         This property can also be used to change the audio source currently being played.
+
+        .. versionchanged:: 2.8
+            Changing the source no longer resumes paused audio, and raises :exc:`ValueError`
+            once the audio has ended.
         """
-        return self._player.source if self._player else None
+        player = self._player
+        return player.source if player else None
 
     @source.setter
     def source(self, value: AudioSource) -> None:
         if not isinstance(value, AudioSource):
             raise TypeError(f'expected AudioSource not {value.__class__.__name__}.')
 
-        if self._player is None:
+        player = self._player
+        if player is None:
             raise ValueError('Not playing anything.')
 
-        self._player.set_source(value)
+        if not value.is_opus() and self.encoder is MISSING:
+            self.encoder = opus.Encoder()
+        player.set_source(value)
+
+    def _connection_ready(self) -> None:
+        """Wakes a player that is waiting for the connection."""
+        with self._player_lock:
+            self._player_lock.notify_all()
 
     def send_audio_packet(self, data: bytes, *, encode: bool = True) -> None:
         """Sends an audio packet composed of the data.
