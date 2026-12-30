@@ -1949,8 +1949,8 @@ class AutoShardedConnectionState(ConnectionState[ClientT]):
 
         if shard_id in self._ready_tasks:
             self._ready_tasks[shard_id].cancel()
-            self.clear_chunk_requests(shard_id)
 
+        self.clear_chunk_requests(shard_id)
         if shard_id not in self._ready_states:
             self._ready_states[shard_id] = asyncio.Queue()
 
