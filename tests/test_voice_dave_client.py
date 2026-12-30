@@ -139,7 +139,7 @@ def test_free_threaded_import_warning(gil):
         [sys.executable, '-c', f'import sys\n{setup}\nimport discord.voice_client'],
         capture_output=True,
         text=True,
-        timeout=20,
+        timeout=300,  # Only for a hang. A busy machine takes longer than 20 seconds to import the library.
     )
     assert result.returncode == 0, result.stderr
     assert ('DAVE voice is unvalidated on free-threaded Python' in result.stderr) == (gil == 'disabled')
