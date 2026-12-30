@@ -706,13 +706,18 @@ class VoiceClient(VoiceProtocol):
         if not isinstance(value, AudioSource):
             raise TypeError(f'expected AudioSource not {value.__class__.__name__}.')
 
-        player = self._player
-        if player is None:
-            raise ValueError('Not playing anything.')
+        is_opus = value.is_opus()
+        # Without the lock, another thread's play() could make its encoder just before this one is stored.
+        with self._player_lock:
+            player = self._player
+            if player is None or player._end.is_set():
+                raise ValueError('Not playing anything.')
 
-        if not value.is_opus() and self.encoder is MISSING:
-            self.encoder = opus.Encoder()
-        player.set_source(value)
+            if not is_opus and self.encoder is MISSING:
+                self.encoder = opus.Encoder()
+            # dropping the old source may clean it up, so keep it until the lock is free
+            _old = player.source
+            player.set_source(value)
 
     def _connection_ready(self) -> None:
         """Wakes a player that is waiting for the connection."""

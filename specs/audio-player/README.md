@@ -123,9 +123,9 @@ threads and processes, and hold a thread at a chosen point, so that each run has
 `tests/test_voice_player_end_to_end.py` joins a voice server on 127.0.0.1 over a real websocket and UDP. The bot plays, pauses,
 reconnects, stops and plays the next source, with a real child process in place of ffmpeg.
 
-[mutate.py](mutate.py) takes one piece out of the fixes at a time, 40 in all, and runs the tests on each. They catch 39. The
+[mutate.py](mutate.py) takes one piece out of the fixes at a time, 45 in all, and runs the tests on each. They catch 44. The
 last one, `equivalent_speak_after_end`, changes nothing that can be observed. Every place that takes one of the two locks is among
-the 39, or can't work without it because it waits on the lock or notifies it. So no lock depends on the model alone.
+the 44, or can't work without it because it waits on the lock or notifies it. So no lock depends on the model alone.
 
     python specs/audio-player/mutate.py <empty folder>
 
@@ -233,6 +233,11 @@ configuration.
   `test_stop_in_the_middle_of_an_ogg_page_is_not_an_error` and `test_real_ffmpeg` do.
 - The moment between loading the source and noting it for `stop()`. The model makes that one step, and assumes that `stop()`
   reaches the source being read. `test_stop_reaches_a_source_that_is_replaced_as_its_read_begins` covers it.
+- The settings of the encoder. The model only knows whether there is one.
+  `test_setting_a_source_does_not_replace_the_encoder_of_the_next_audio` covers them.
+- Packets sent without a gap to catch up lost time. The model only knows a sleep that is too long.
+  `test_a_new_source_does_not_catch_up_what_the_old_one_lost`, `test_lost_time_is_not_caught_up_by_a_burst` and
+  `test_a_pause_during_a_slow_read_is_not_caught_up_by_a_burst` cover that.
 - Encryption, packet contents and timing. How the connection itself recovers.
 - The user's `stderr` object failing. Child processes that ffmpeg itself starts.
 - Exceptions that aren't `Exception`, such as SystemExit, raised in a source or in `after`.
