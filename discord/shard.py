@@ -221,8 +221,6 @@ class Shard:
             retry = self._handle_reconnect(e)
         except self._handled_exceptions as e:
             retry = self._handle_disconnect(e)
-        except asyncio.CancelledError:
-            return
         except Exception as e:
             self._queue_put(EventItem(EventType.terminate, self, e))
             return
