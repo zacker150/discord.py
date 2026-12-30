@@ -15,6 +15,18 @@ from discord.gateway import DiscordVoiceWebSocket, DiscordWebSocket
 from discord.flags import Intents
 from discord.voice_state import ConnectionFlowState, VoiceConnectionState
 
+PATIENCE = 30  # For things that must happen. The machine may be busy.
+
+
+async def until(condition):
+    """Wait for something that must happen."""
+
+    async def wait():
+        while not condition():
+            await asyncio.sleep(0.005)
+
+    await asyncio.wait_for(wait(), PATIENCE)
+
 
 class VoiceSocket:
     """The voice server's end of a connection."""
@@ -87,11 +99,25 @@ class FakeDiscord:
         return self.sockets[-1]
 
     async def connect(self):
-        await self.state.connect(reconnect=True, timeout=0.5, self_deaf=False, self_mute=False, resume=False)
+        await self.state.connect(reconnect=True, timeout=PATIENCE, self_deaf=False, self_mute=False, resume=False)
         self.ops.clear()
 
     async def settle(self):
+        """Give something that must not happen the time to do so."""
         await asyncio.sleep(0.3)
+
+    async def served_by(self, number):
+        """Wait until the client uses the socket with this number. The first one is number 1."""
+        await until(lambda: len(self.sockets) >= number and self.served)
+
+    def when_backing_off(self, monkeypatch, action):
+        """Start `action` when the client begins to wait before it reconnects. It runs before the wait can end."""
+
+        def delay(_):
+            asyncio.ensure_future(action())
+            return 0.1
+
+        monkeypatch.setattr('discord.voice_state.ExponentialBackoff.delay', delay)
 
     @property
     def served(self):
@@ -103,6 +129,7 @@ class FakeDiscord:
 async def test_a_closed_connection_is_replaced(monkeypatch, code):
     async with running(monkeypatch) as discord:
         await discord.state.ws.close(code)
+        await discord.served_by(2)
         await discord.settle()
         assert discord.served
         assert discord.ops == ['leave', 'join']
@@ -122,9 +149,8 @@ async def test_reconnecting_goes_on_until_it_works(monkeypatch, failures):
     async with running(monkeypatch) as discord:
         discord.failures = list(failures)
         await discord.state.ws.close(1006)
-        await asyncio.sleep(0.5)
+        await discord.served_by(2)
         assert not discord.failures
-        assert discord.served
         discord.voice_client.cleanup.assert_not_called()
 
 
@@ -146,22 +172,21 @@ async def test_a_join_rejected_five_times_fails(monkeypatch):
 @pytest.mark.asyncio
 async def test_a_kick_ends_the_reconnecting(monkeypatch):
     async with running(monkeypatch) as discord:
-        monkeypatch.setattr('discord.voice_state.ExponentialBackoff.delay', lambda _: 0.1)
+        discord.when_backing_off(monkeypatch, lambda: discord.state.voice_state_update({'channel_id': None}))
         await discord.state.ws.close(1006)
-        await asyncio.sleep(0.05)
-        await discord.state.voice_state_update({'channel_id': None})
+        await until(lambda: discord.voice_client.cleanup.called)
         await discord.settle()
         assert 'join' not in discord.ops
-        discord.voice_client.cleanup.assert_called()
 
 
 @pytest.mark.asyncio
 async def test_a_new_server_after_a_reconnect_is_not_a_kick(monkeypatch):
     async with running(monkeypatch) as discord:
         await discord.state.ws.close(1006)
-        await discord.settle()
+        await discord.served_by(2)
         discord.ops.clear()
         discord.new_server()
+        await discord.served_by(3)
         await discord.settle()
         assert discord.served
         assert discord.ops == []
@@ -172,20 +197,24 @@ async def test_a_new_server_that_cannot_be_reached_is_retried(monkeypatch):
     async with running(monkeypatch) as discord:
         discord.failures = [aiohttp.ClientError('503')]
         discord.new_server()
-        await discord.settle()
-        assert discord.served
+        await discord.served_by(2)
+        assert not discord.failures
 
 
 @pytest.mark.asyncio
 async def test_a_handshake_that_hangs_after_a_move_is_retried(monkeypatch):
     async with running(monkeypatch) as discord:
         handshake = discord.state._handshake_websocket
-        monkeypatch.setattr(discord.state, '_handshake_websocket', asyncio.Event().wait)
+
+        async def hang():  # Only this handshake hangs, and only its timeout is short.
+            monkeypatch.setattr(discord.state, '_handshake_websocket', handshake)
+            discord.state.timeout = PATIENCE
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(discord.state, '_handshake_websocket', hang)
+        discord.state.timeout = 0.1
         discord.new_server()
-        await asyncio.sleep(0.1)
-        monkeypatch.setattr(discord.state, '_handshake_websocket', handshake)
-        await asyncio.sleep(0.7)
-        assert discord.served
+        await discord.served_by(3)
 
 
 @pytest.mark.asyncio
@@ -200,11 +229,11 @@ async def test_disconnecting_closes_the_socket_without_the_gateway(monkeypatch):
 async def test_a_state_change_is_seen_however_early_it_comes(monkeypatch):
     async with running(monkeypatch) as discord:
         wanted = ConnectionFlowState.got_voice_server_update
-        waiting = asyncio.ensure_future(discord.state._wait_for_state(wanted, timeout=1))
+        waiting = asyncio.ensure_future(discord.state._wait_for_state(wanted, timeout=5))
         await asyncio.sleep(0)  # It has just started to wait.
         discord.state.state = wanted
         discord.state.state = wanted
-        await asyncio.wait_for(waiting, 0.1)
+        await waiting
 
 
 @pytest.mark.asyncio
@@ -221,7 +250,7 @@ async def test_the_reader_moves_on_to_a_new_socket(monkeypatch):
         discord.state.socket.bind(('127.0.0.1', 0))
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
             sender.sendto(b'hello', discord.state.socket.getsockname())
-        await asyncio.wait_for(received.wait(), 2)
+        await asyncio.wait_for(received.wait(), PATIENCE)
 
 
 @pytest.mark.asyncio
@@ -285,11 +314,11 @@ async def test_a_kick_fails_the_join_at_once(monkeypatch):
     async with running(monkeypatch) as discord:
         discord.answer_joins = False
         joining = await start_joining(discord)
-        await asyncio.sleep(0.05)
+        await until(lambda: 'join' in discord.ops and discord.state._state_waiters and discord.state._disconnected.is_set())
         await discord.state.voice_state_update({'channel_id': None})  # The leave we sent.
         await discord.state.voice_state_update({'channel_id': None})
-        with pytest.raises(ClientException):
-            await asyncio.wait_for(joining, 0.1)
+        with pytest.raises(ClientException):  # Not the TimeoutError of a join that got no answer.
+            await joining
 
 
 @pytest.mark.asyncio
@@ -298,13 +327,13 @@ async def test_a_move_while_joining_starts_over(monkeypatch):
         handshake = discord.state._handshake_websocket
         monkeypatch.setattr(discord.state, '_handshake_websocket', asyncio.Event().wait)
         joining = await start_joining(discord)
-        while not discord.sockets:
-            await asyncio.sleep(0.01)
+        await until(lambda: discord.sockets)
         monkeypatch.setattr(discord.state, '_handshake_websocket', handshake)
         discord.answer_joins = False
         discord.moved_to(11)
         with pytest.raises(asyncio.CancelledError):
             await joining
+        await discord.served_by(2)
         await discord.settle()
         assert discord.served
         assert discord.voice_client.channel.id == 11
@@ -323,16 +352,15 @@ async def test_disconnecting_does_not_wait_for_news_that_cannot_come(monkeypatch
         loop = asyncio.get_running_loop()
         started = loop.time()
         await discord.state.disconnect(wait=True)
-        assert loop.time() - started < 0.1
+        assert loop.time() - started < discord.state.timeout / 2
 
 
 @pytest.mark.asyncio
 async def test_disconnecting_ends_the_reconnecting(monkeypatch):
     async with running(monkeypatch) as discord:
-        monkeypatch.setattr('discord.voice_state.ExponentialBackoff.delay', lambda _: 0.1)
+        discord.when_backing_off(monkeypatch, discord.state.disconnect)
         await discord.state.ws.close(1006)
-        await asyncio.sleep(0.05)
-        await discord.state.disconnect()
+        await until(lambda: discord.voice_client.cleanup.called)
         await discord.settle()
         assert 'join' not in discord.ops
         assert discord.state._runner.done()
