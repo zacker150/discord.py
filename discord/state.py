@@ -92,6 +92,7 @@ if TYPE_CHECKING:
     from .gateway import DiscordWebSocket
     from .ui.item import Item
     from .ui.dynamic import DynamicItem
+    from .ui.modal import Modal
     from .app_commands import CommandTree, Translator
     from .poll import Poll
 
@@ -414,6 +415,9 @@ class ConnectionState(Generic[ClientT]):
 
     def store_view(self, view: BaseView, message_id: Optional[int] = None) -> None:
         self._view_store.add_view(view, message_id)
+
+    def store_modal(self, modal: Modal, user_id: int) -> None:
+        self._view_store.add_modal(modal, user_id)
 
     def prevent_view_updates_for(self, message_id: int) -> Optional[BaseView]:
         return self._view_store.remove_message_tracking(message_id)

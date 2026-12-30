@@ -90,8 +90,11 @@ def in_a_thread(function):
 
 
 def stored(client):
-    """The tables of the view store that aren't empty, apart from those that hold nothing of a view."""
-    others = {'_state', '_ViewStore__tasks', '_registered_dynamic_items'}
+    """The tables of the view store that aren't empty, apart from those that hold nothing of a view.
+
+    `_sent_modals` has only weak references.
+    """
+    others = {'_state', '_ViewStore__tasks', '_registered_dynamic_items', '_sent_modals'}
     return {name: value for name, value in vars(client._connection._view_store).items() if name not in others and value}
 
 

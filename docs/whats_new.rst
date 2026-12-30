@@ -54,6 +54,8 @@ Views and modals:
   submission, until the modal is sent again. It can still be sent any number of times.
 - Keep the buttons and modals of other views when a view ends. A newer view with the
   same ``custom_id`` stopped working.
+- Give each user their own modal if several have one with the same ``custom_id`` open. One
+  user's submission could go to the modal of another.
 
 The fork requires Python 3.10 or newer and validates CI on Python 3.14.
 Install the ``voice`` extra for DAVE support. Free-threaded Python is not yet

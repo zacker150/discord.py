@@ -11,8 +11,8 @@ A view *ends* when the app calls `stop()` or its timeout runs out. `await view.w
 leaves when it ends. Most of what goes wrong here is one view's end or edit touching what belongs to another view.
 
 Three models in TLA+ describe this. TLC, their checker, tries every possible order of events. They found ten bugs in
-commit `6a4a72e4`. So far, the library here has the fixes for `CancelledWait`, `MadeOutsideLoop` and `EndTakesOthers`.
-"Today" and "as written", in this folder, mean that commit.
+commit `6a4a72e4`. So far, the library here has the fixes for `CancelledWait`, `MadeOutsideLoop`, `EndTakesOthers` and
+`ModalCrossUser`. "Today" and "as written", in this folder, mean that commit.
 
 ## What is modeled
 
@@ -241,8 +241,9 @@ From the repository root:
 python -m pytest tests/test_view_store.py tests/test_view_callbacks.py
 ```
 
-- `tests/test_view_store.py` has a section for each bug that is fixed here, and one for the known limits. The network
-  and the clock are fake (`tests/fake_views.py`), so a test decides in which order things happen.
+- `tests/test_view_store.py` has a section for each bug that is fixed here, for a mistake that a fix could make, and for
+  the known limits. The network and the clock are fake (`tests/fake_views.py`), so a test decides in which order things
+  happen.
 - `tests/test_view_callbacks.py` runs user code at awkward moments: `stop`, `edit`, `add_item`, `remove_item`,
   `clear_items` and a new `timeout`, each from the callback, `interaction_check`, `on_error` and `on_timeout`. It also
   checks that ended views and modals can be garbage collected.

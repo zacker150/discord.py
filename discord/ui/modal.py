@@ -143,6 +143,8 @@ class Modal(BaseView):
         self.custom_id: str = os.urandom(16).hex() if custom_id is MISSING else custom_id
 
         super().__init__(timeout=timeout)
+        # How many entries of ViewStore._sent_modals refer to this modal
+        self._sent_count: int = 0
 
         try:
             asyncio.get_running_loop()
