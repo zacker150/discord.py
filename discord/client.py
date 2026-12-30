@@ -176,6 +176,8 @@ _loop: Any = _LoopSentinel()
 class _Closing:
     def __init__(self) -> None:
         self.started = False
+        # Whether the asyncio objects of this opening exist
+        self.set_up = False
         self._waiters: List[asyncio.Future[None]] = []
 
     def start(self) -> None:
@@ -640,11 +642,14 @@ class Client:
     async def _async_setup_hook(self) -> None:
         # Called whenever the client needs to initialise asyncio objects with a running loop
         loop = asyncio.get_running_loop()
+        if self._ready is MISSING or self._connection.loop is not loop:
+            # Otherwise the client was reopened, and somebody may be waiting for this already
+            self._ready = asyncio.Event()
+
         self.loop = loop
         self.http.loop = loop
         self._connection.loop = loop
-
-        self._ready = asyncio.Event()
+        self._closing.set_up = True
 
     async def setup_hook(self) -> None:
         """|coro|
@@ -698,7 +703,7 @@ class Client:
         _log.info('logging in using static token')
         closing = self._closing
 
-        if self.loop is _loop:
+        if not closing.set_up:
             await self._async_setup_hook()
 
         if not isinstance(token, str):
@@ -787,7 +792,7 @@ class Client:
                 _log.debug('Got a request to %s the websocket.', e.op)
                 self.dispatch('disconnect')
                 if closing.started:
-                    return
+                    break
                 if e.lost is not None and not reconnect:
                     await self.close()
                     if e.lost.code == 1000:
@@ -812,7 +817,7 @@ class Client:
                     return
                 self.dispatch('disconnect')
                 if closing.started:
-                    return
+                    break
                 logged_in = ws is not None and ws._logged_in
                 if not reconnect:
                     await self.close()
@@ -844,6 +849,10 @@ class Client:
                 # If the connection is not RESUME-able then the gateway will invalidate the session.
                 # This is apparently what the official Discord client does.
                 next_attempt(logged_in, True)
+
+        if closing is self._closing and self._closing_task not in (None, asyncio.current_task()):
+            # Return once the client is closed, so that clear() can follow. Errors go to whoever called close().
+            await asyncio.wait([self._closing_task])
 
     async def close(self) -> None:
         """|coro|
@@ -892,7 +901,6 @@ class Client:
             # Only a closed client gets a new opening. One that is connected goes on with an empty cache.
             self._closing_task = None
             self._closing = _Closing()
-            self.loop = _loop
             self.ws = None  # type: ignore
         self._ready.clear()
         self._connection.clear()

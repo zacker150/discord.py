@@ -3,6 +3,7 @@
 import asyncio
 import os
 
+import aiohttp
 from discord import app_commands
 
 from cases import NoWaitClient, client_ready, fix_connector, live_connections, next_login, normal, running
@@ -72,6 +73,20 @@ async def privileged():
         )
 
 
+async def closed_as_the_handshake_ends():
+    # The trace callback runs after the response to the handshake, and before aiohttp uses the connection
+    async def on_request_end(session, context, params):
+        if params.url.path == '/gw':
+            await client.close()
+
+    trace = aiohttp.TraceConfig()
+    trace.on_request_end.append(on_request_end)
+    async with FakeDiscord(normal):
+        client = make_client(http_trace=trace)
+        ended = await outcome(asyncio.create_task(client.start('token')), 5)
+        print(f'close() as the handshake ends: start() ended with {ended!r}', flush=True)
+
+
 async def clear_without_close():
     async with FakeDiscord(normal) as server:
         client = make_client()
@@ -118,6 +133,7 @@ async def main():
     await privileged()
     await old_ready_task()
     await clear_without_close()
+    await closed_as_the_handshake_ends()
     await nested()
     os._exit(0)
 

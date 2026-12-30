@@ -43,7 +43,7 @@ VARIABLES
     closer,     \* closer[o]: where the _close() task of opening o is
     opening,    \* the current opening
     ready,      \* Client._ready: the cache is filled
-    loopAttr,   \* Client.loop: "ok", "missing" after close(), "unset" as in a new client
+    loopAttr,   \* Client.loop: "ok", "missing" after close(), "unset" in a new client
     loopAlive,  \* the asyncio event loop still runs
     http,       \* the aiohttp session: "none", "open", "closed"
     host,       \* the resume URL's host: "ok", "5xx", "down", "drops"
@@ -101,6 +101,9 @@ Fault == faults > 0 /\ faults' = faults - 1
 (* that login() and connect() compare with the client's current one.       *)
 IsClosed(l) == IF Fix("OldLoopSurvivesClear") THEN closing[l] ELSE closing[opening]
 
+(* The _close() task of opening o is done.                                 *)
+Closed(o) == closer[o] \in {"done", "failed", "cancelled"}
+
 (* What a loop's reader is suspended in: aiohttp's receive().              *)
 Reading(w) == \E l \in Openings : cur[l] = w /\ pc[l] \in {"recv", "hello"}
 
@@ -143,8 +146,17 @@ NextPar(l, s, wantRes, setGw, ok) ==
 (* "redial" a new attempt after a loss, in spite of reconnect=False        *)
 (* "twice"  connect() calls close() of a client that is being closed       *)
 (* "open"   connect() raised for a fatal close code and closed nothing     *)
-Bad == {"hot", "late", "redial", "twice", "open"}
+(* "early"  connect() returned while the client was still closing          *)
+(* "misread" a fatal close code was taken for a lost connection            *)
+Bad == {"hot", "late", "redial", "twice", "open", "early", "misread"}
 Late(l) == IF opening # l THEN {"late"} ELSE {}
+
+(* connect() is about to return because the client is being closed. With   *)
+(* the fix it waits for the closing, unless clear() has reopened the       *)
+(* client, which it can only do after that.                                *)
+StillClosing(l) == opening = l /\ closing[l] /\ ~Closed(l)
+Early(l) == IF StillClosing(l) /\ ~Fix("ReturnsWhileClosing") THEN {"early"} ELSE {}
+Returned(l) == IF StillClosing(l) /\ Fix("ReturnsWhileClosing") THEN "closing" ELSE "done"
 
 (* close() was called: _closing_task is set. With the fix this also ends   *)
 (* a backoff. p is pc after the step.                                      *)
@@ -165,7 +177,7 @@ SelfClose(l) ==
 
 (* connect() returns.                                                      *)
 Return(l) ==
-    /\ pc' = [pc EXCEPT ![l] = "done"]
+    /\ pc' = [pc EXCEPT ![l] = Returned(l)]
     /\ par' = [par EXCEPT ![l] = FirstPar]
     /\ failed' = [failed EXCEPT ![l] = FALSE]
     /\ UNCHANGED <<closing, closer>>
@@ -177,17 +189,20 @@ Superseded(l) == opening # l /\ Fix("OldLoopDisturbsNew")
 
 (* `except ReconnectWebSocket`. s, k: sockets and cur after the attempt.   *)
 (* lost: the connection was lost. Otherwise Discord asked for this.        *)
-OnReconnect(l, s, k, resume, lost, ok) ==
+(* seen: what to add to `bad`.                                             *)
+OnReconnectAfter(l, s, k, resume, lost, ok, seen) ==
     /\ Update(s, k, cws)
     /\ IF Superseded(l) THEN Return(l) /\ UNCHANGED bad
        ELSE IF DispatchFails \/ (cws = 0 /\ ~Fix("NoSocketYet")) THEN Crash(l)
-       ELSE IF IsClosed(l) THEN Return(l) /\ bad' = bad \union Late(l)
+       ELSE IF IsClosed(l) THEN Return(l) /\ bad' = bad \union Late(l) \union Early(l)
        ELSE IF lost /\ ~Reconnect /\ Fix("ReconnectFalseIgnored") THEN SelfClose(l)
        ELSE /\ par' = [par EXCEPT ![l] = NextPar(l, s, resume, resume, ok)]
             /\ failed' = [failed EXCEPT ![l] = ~ok]
             /\ pc' = [pc EXCEPT ![l] = IF Fix("NoBackoff") /\ ~ok THEN "backoff" ELSE "top"]
-            /\ bad' = bad \union Late(l) \union (IF lost /\ ~Reconnect THEN {"redial"} ELSE {})
+            /\ bad' = bad \union seen \union Late(l) \union (IF lost /\ ~Reconnect THEN {"redial"} ELSE {})
             /\ UNCHANGED <<closing, closer>>
+
+OnReconnect(l, s, k, resume, lost, ok) == OnReconnectAfter(l, s, k, resume, lost, ok, {})
 
 (* `except (OSError, ...)`: a lost network, a refused connection, a        *)
 (* timeout, or ConnectionClosed with 1000. `reset` is errno 54/10054.      *)
@@ -197,7 +212,7 @@ OnError(l, s, k, ok, reset) ==
        ELSE IF DispatchFails THEN Crash(l)
        \* As written, `if not reconnect` comes before `if self.is_closed()`
        ELSE IF ~Reconnect /\ (~IsClosed(l) \/ ~Fix("CloseCalledTwice")) THEN SelfClose(l)
-       ELSE IF IsClosed(l) THEN Return(l) /\ bad' = bad \union Late(l)
+       ELSE IF IsClosed(l) THEN Return(l) /\ bad' = bad \union Late(l) \union Early(l)
        ELSE /\ par' = [par EXCEPT ![l] = NextPar(l, s, TRUE, TRUE, ok)]
             /\ failed' = [failed EXCEPT ![l] = ~ok]
             /\ pc' = [pc EXCEPT ![l] = IF reset /\ cws # 0 /\ ~(Fix("NoBackoff") /\ ~ok) THEN "top" ELSE "backoff"]
@@ -234,8 +249,8 @@ Login(l) ==
             /\ UNCHANGED <<http, loopAttr>>
        ELSE /\ pc' = [pc EXCEPT ![l] = "setup"]
             /\ http' = "open"
-            \* `if self.loop is _loop: await self._async_setup_hook()`
-            /\ loopAttr' = IF loopAttr = "unset" THEN "ok" ELSE loopAttr
+            \* `if self.loop is _loop: await self._async_setup_hook()`. The fix does it once per opening
+            /\ loopAttr' = IF loopAttr = "unset" \/ Fix("ReopenWithoutLoop") THEN "ok" ELSE loopAttr
     /\ UNCHANGED <<ws, cws, cur, par, exc, failed, bad, closing, closer, opening, ready, loopAlive,
                    host, badSeq, sessLive, faults>>
 
@@ -250,10 +265,10 @@ SetupEnds(l) ==
 Dial(l) ==
     /\ pc[l] = "top"
     /\ IF IsClosed(l)
-       THEN /\ pc' = [pc EXCEPT ![l] = "done"]
+       THEN /\ pc' = [pc EXCEPT ![l] = Returned(l)]
             /\ Update(ws, [cur EXCEPT ![l] = 0], cws)
             /\ par' = [par EXCEPT ![l] = FirstPar]
-            /\ UNCHANGED bad
+            /\ bad' = bad \union Early(l)
        ELSE LET free == {w \in Sockets : ws[w] = Blank /\ ~Referenced(cws, [cur EXCEPT ![l] = 0], w)}
                 w    == CHOOSE x \in free : \A y \in free : x <= y
             IN /\ free # {}
@@ -512,6 +527,12 @@ BackoffEnds(l) ==
     /\ failed' = [failed EXCEPT ![l] = FALSE]
     /\ UNCHANGED <<ws, cws, cur, par, bad, faults>> /\ UNCHANGED Others
 
+(* The fix: connect() has waited for the closing task, and returns.        *)
+ClosingSeen(l) ==
+    /\ pc[l] = "closing" /\ Closed(l)
+    /\ pc' = [pc EXCEPT ![l] = "done"]
+    /\ UNCHANGED <<ws, cws, cur, par, failed, bad, faults>> /\ UNCHANGED Others
+
 (* ---------------------------------------------------------------- close() *)
 
 (* The user calls close(), at any moment after start().                    *)
@@ -522,16 +543,25 @@ UserCloses ==
 
 (* Discord closes with a code that a new attempt can't fix (4004, 4010-14).*)
 (* connect() closes the client and raises. As written, not for 4014.       *)
-FatalClose(l) ==
+FatalCode(l) ==
     LET s == [ws EXCEPT ![cur[l]].sock = "closed", ![cur[l]].stop = TRUE] IN
-    /\ Polling(l) /\ Fault
     /\ Update(s, [cur EXCEPT ![l] = 0], cws)
     /\ IF Superseded(l) THEN Return(l) /\ UNCHANGED bad
        ELSE IF DispatchFails THEN Crash(l)
-       ELSE IF IsClosed(l) /\ (Reconnect \/ Fix("CloseCalledTwice")) THEN Return(l) /\ bad' = bad \union Late(l)
+       ELSE IF IsClosed(l) /\ (Reconnect \/ Fix("CloseCalledTwice"))
+       THEN Return(l) /\ bad' = bad \union Late(l) \union Early(l)
        ELSE \/ SelfClose(l)
             \/ /\ Reconnect /\ ~Fix("PrivilegedLeavesOpen")
                /\ Return(l) /\ bad' = bad \union {"open"} \union Late(l)
+
+(* As written, poll_event reads the code after its own close(). If the     *)
+(* transport is closing by then, aiohttp has replaced the code with 1006.  *)
+FatalClose(l) ==
+    /\ Polling(l) /\ Fault
+    /\ \/ FatalCode(l)
+       \/ /\ ~Fix("CloseCodeOverwritten")
+          /\ OnReconnectAfter(l, [ws EXCEPT ![cur[l]].sock = "closed", ![cur[l]].stop = TRUE],
+                              [cur EXCEPT ![l] = 0], TRUE, TRUE, LoggedIn(l), {"misread"})
     /\ UNCHANGED Rest
 
 (* `await self.close()` in connect() returns, or raises what the task did. *)
@@ -605,7 +635,7 @@ CloseCallerCancelled(o) ==
 
 (* The task running connect() is cancelled at an await.                    *)
 ConnectCancelled(l) ==
-    /\ pc[l] \in {"setup", "dial", "hello", "hook", "recv", "limiter", "shut", "backoff"} /\ Fault
+    /\ pc[l] \in {"setup", "dial", "hello", "hook", "recv", "limiter", "shut", "backoff", "closing"} /\ Fault
     /\ pc' = [pc EXCEPT ![l] = "done"]
     /\ Update(IF pc[l] \in {"dial", "hello", "hook"} THEN Abandon(l)
               \* receive() was cancelled after it was told to stop: whoever closes sends the frame
@@ -618,17 +648,14 @@ ConnectCancelled(l) ==
 (* have been cancelled (CloseCallerCancelled), or be another task. As      *)
 (* written the closing then goes on in the reopened client. With the fix   *)
 (* clear() raises while the closing runs, and changes nothing.             *)
-Closed(o) == closer[o] \in {"done", "failed", "cancelled"}
-
 Clear ==
     /\ Reopen /\ loopAlive /\ opening = 1 /\ closing[1]
     /\ Fix("ClearDuringClose") => Closed(1)
     /\ opening' = 2
     /\ ready' = FALSE
     /\ http' = IF http = "closed" THEN "none" ELSE http  \* HTTPClient.clear only forgets a closed session
-    /\ loopAttr' = IF Fix("ReopenWithoutLoop") THEN "unset" ELSE loopAttr
     /\ Update(ws, cur, IF Fix("ReopenResumesOldSession") THEN 0 ELSE cws)
-    /\ UNCHANGED <<pc, par, exc, failed, bad, closing, closer, loopAlive, host, badSeq, sessLive, faults>>
+    /\ UNCHANGED <<pc, par, exc, failed, bad, closing, closer, loopAttr, loopAlive, host, badSeq, sessLive, faults>>
 
 (* The program is over: asyncio.run() closes the event loop.               *)
 Finished(l) == pc[l] \in {"done", "crashed", "loginFailed"}
@@ -714,6 +741,7 @@ Progress(l) ==
     \/ (LostBeforeHello(l) /\ faults' = faults) \/ HookEnds(l)
     \/ Ready(l) \/ Resumed(l) \/ LoginRefused(l) \/ (InvalidSession(l) /\ faults' = faults)
     \/ LimiterOpens(l) \/ Notice(l) \/ SeesDead(l) \/ ShutEnds(l) \/ BackoffEnds(l) \/ FatalEnds(l)
+    \/ ClosingSeen(l)
 
 CloserSteps(o) == CloseVoice(o) \/ CloseSocketEnds(o) \/ CloseEnds(o)
 
@@ -751,7 +779,7 @@ Spec == Init /\ [][Next]_vars /\ Fairness
 TypeOK ==
     /\ cws \in 0..W /\ cur \in [Openings -> 0..W] /\ faults \in 0..MaxFaults
     /\ pc \in [Openings -> {"idle", "loginFailed", "top", "dial", "hello", "hook", "recv", "limiter", "shut",
-                            "backoff", "fatal", "done", "crashed", "setup"}]
+                            "backoff", "fatal", "closing", "done", "crashed", "setup"}]
     /\ bad \subseteq Bad
     /\ closer \in [Openings -> {"none", "voice", "socket", "http", "done", "failed", "cancelled", "stuck"}]
     /\ \A w \in Sockets : /\ ws[w].sock \in {"none", "open", "closing", "closed", "dead"}
@@ -813,8 +841,20 @@ ReconnectFalseHolds == "redial" \notin bad
 (* connect() doesn't call close() again on a client that is being closed.  *)
 CloseCalledOnce == "twice" \notin bad
 
+(* When connect() returns because the client was closed, closing is over,  *)
+(* so that clear() can follow.                                             *)
+ReturnMeansClosed == "early" \notin bad
+
+(* A fatal close code ends connect(), whatever happens to the transport.   *)
+FatalCodeEndsConnect == "misread" \notin bad
+
 (* When connect() raises for a fatal close code, the client is closed.     *)
 FatalClosesClient == "open" \notin bad
+
+(* For Coverage.cfg: `bad` and `failed` only record what happened, and no  *)
+(* step depends on them, so states that differ only there count as one.    *)
+WithoutRecords == <<ws, cws, pc, cur, par, exc, closing, closer, opening, ready, loopAttr, loopAlive, http, host,
+                    badSeq, sessLive, faults>>
 
 (* The client gets logged in, unless it is closed or connect() ends.       *)
 Connects ==
