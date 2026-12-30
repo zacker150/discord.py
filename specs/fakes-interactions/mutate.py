@@ -19,7 +19,7 @@ I4|if include else (204, None)|if True else (204, None)
 I4|response_message_loading=code == 5|response_message_loading=False
 I4|response_message_ephemeral=bool|response_message_ephemeral=not bool
 I5|2: [4, 5, 9]|2: [4, 5]
-I5|if kind == 5 and self.modal_updates|if False and self.modal_updates
+I5|if kind == 5 and 'message' in event:|if False:
 I5|if self.activities:|if True:
 I5|if self.monetized:|if True:
 I6|choices(data['choices'])|pass
@@ -82,7 +82,7 @@ C9|data.get('file_types', []), 10|data.get('file_types', []), 11
 M1|string(msg['content'], 2000)|string(msg['content'], 2001)
 M1|loading or any(msg.get(k)|True or any(msg.get(k)
 M2|check(not flags & ~mask|check(True
-M2|if v2:\n            check(|if False:\n            check(
+M2|if v2:\n            if incoming:|if False:\n            if incoming:
 M2|msg['flags'] & ~4|msg['flags'] & ~(4 + V2)
 M2|msg['flags'] & 4:|False:
 M3|array(items, 10)|array(items, 11)
@@ -174,6 +174,54 @@ A9|project_localizations(child, locale)|pass
 A4|value.lower() for value in data['file_types']|value for value in data['file_types']
 A8|self.bulk_change_type or current[old]['type'] == key[0]|True
 A8|if not bulk or self.bulk_match_name else None|if True else None
+I11|data['resolved'] = resolved\n        return self.deliver(now, kind=3|data['resolved'] = {}\n        return self.deliver(now, kind=3
+I11|data['values'] = array(values, node.get('max_values', 1), node.get('min_values', 1))|data['values'] = list(reversed(array(values, node.get('max_values', 1), node.get('min_values', 1))))
+I14|context.update(kwargs)|context.pop('locale', None)\n        context.update(kwargs)
+I11|set(data['values']) <= {o['value'] for o in node['options']}|True
+I11|id=outer['id']|id=9999
+C9|answer in [o['value'] for o in node['options']]|True
+C9|integer(answer, 0, 0xFFFFFF)|integer(answer, 0, 0x1000000)
+I11|id=node['id'], custom_id=name|id=node['id'], custom_id='bad'
+A2|integer(data['handler'], 1, 2)|integer(data['handler'], 1, 3)
+A12|integer(value, 0, maximum)|integer(value, -1, maximum)
+A4|valid = (int,) if kind == 4|valid = (int, float) if kind == 4
+C3|string(c['url'], 512, 1)|string(c['url'], 513, 1)
+C4|string(option['label'], 100)|string(option['label'], 101)
+C4|string(option['value'], 100)|string(option['value'], 101)
+C4|string(option.get('description', ''), 100)|string(option.get('description', ''), 101)
+C5|string(c.get('description', ''), 100)|string(c.get('description', ''), 101)
+M3|'footer', 'text', 2048|'footer', 'text', 2049
+M3|'author', 'name', 256|'author', 'name', 257
+M3|entry, 'value', 1024|entry, 'value', 1025
+M3|entry, 'name', 256|entry, 'name', 257
+M3|'description', 4096|'description', 4097
+M6|msg['nonce'] = data['nonce']|msg['nonce'] = 'replaced'
+M6|msg['tts'] = data.get('tts', False)|msg['tts'] = False
+M7|attachment['description'] = string(item['description'], 1024)|attachment['description'] = string(item['description'], 1024)[:1]
+M8|duration_secs=item['duration_secs']|duration_secs=0
+M9|question=question,|question={},
+M7|existing.pop(key)|existing[key]
+M2|(v2_files or not msg['attachments'])|True
+M10|(not previous or not ids)|True
+I15|result['target_user'] = data['resolved']['users'][data['target_id']]|result['target_user'] = dict(data['resolved']['users'][data['target_id']],id='998')
+I1|if response.accepted and|if response.accepted and not (len(self.requests)==19 and at==0) and
+F4|return 200, message\n\n    def _existing|if len(response.followups)==5 and at==4 and sum(r[0]=='GET' for r in self.requests)>=4:\n            return 200, dict(message,flags=0)\n        return 200, message\n\n    def _existing
+M9|answer_id=ident|answer_id=0
+M9|datetime.timedelta(hours=hours)|datetime.timedelta(hours=1)
+M9|is_finalized=False|is_finalized=True
+M9|check('poll' not in previous|check(True
+M9|array(data['answers'], 10, 1)|array(data['answers'], 11, 1)
+M9|string(question['text'], 300)|string(question['text'], 301)
+M9|string(media['text'], 55)|string(media['text'], 56)
+M9|32 * 24|32 * 24 + 1
+M7|if append else []|if False else []
+M4|if reply_author and allowed.get('replied_user')|if False
+M6|target['type'] in (0, 19, 20, 21, 23, 46)|True
+M4|collect(message['components'])|collect(message['components'])\n        texts = [''.join(texts)]
+A11|if v != data[field]|if True
+I10|self.use_deleted_snapshot = use_deleted_snapshot|self.use_deleted_snapshot = False
+C6|if self.allow_blank_optional and|if False and
+A12|accept_null_contexts=True|accept_null_contexts=False
 """
 
 

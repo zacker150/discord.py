@@ -19,6 +19,7 @@ from hypothesis import given, settings, strategies as st
 import pytest
 from yarl import URL
 
+from fakes import forms
 from fakes.interactions import Interactions
 from test_fakes_interactions import CHANNEL, COMMANDS, interaction, paths, replay, schema, send
 
@@ -102,10 +103,35 @@ def test_many_tokens(actions, only_user):
         assert len(api.messages) == sum(max(len(h) - 1, 1) for h in history if h)
 
 
+@st.composite
+def histories(draw):
+    # Ticks stop at expiry. Every callback and webhook remains available.
+    ops = []
+    ticks = 0
+    for _ in range(draw(st.integers(1, 50))):
+        op = draw(st.integers(1, 12 if ticks < 2 else 11))
+        ops.append(op)
+        ticks += int(op == 12)
+    return ops
+
+
 @fast
-@given(st.sampled_from([1, 2, 3, 4, 5]), st.lists(st.sampled_from([7, 8, 9, 10, 11]), min_size=1, max_size=40))
-def test_graph_histories(initial, suffix):
-    replay([initial, *suffix])
+@given(histories())
+def test_graph_histories(ops):
+    replay(ops)
+
+
+def dispatch(api, method, path, query, now, uploads, headers, raw):
+    if forms.oversized(method, path, len(raw)):
+        return 400, {'Content-Type': forms.JSON}, dict(code=40005, message='Request entity too large')
+    try:
+        parsed, files = forms.decode(headers, raw)
+    except ValueError as exc:
+        return 400, {'Content-Type': forms.JSON}, dict(code=50035, message=str(exc))
+    uploads.extend(content for _, content in files.values())
+    response = api.handle(method, path, query, parsed, now, files)
+    schema(path, *response)
+    return response
 
 
 class Memory:
@@ -122,20 +148,13 @@ class Memory:
 
     @asynccontextmanager
     async def request(self, method, url, *, data=None, params=None, **kwargs):
-        files = {}
-        if isinstance(data, aiohttp.FormData):
-            for part, _, value in data._fields:
-                if part['name'] == 'payload_json':
-                    data = value
-                else:
-                    content = value if isinstance(value, bytes) else value.read()
-                    self.uploads.append(content)
-                    files[part['name'][6:-1]] = (part['filename'], content)
-        assert data is None or isinstance(data, (str, bytes, bytearray))
-        parsed = json.loads(data) if data else None
-        path = URL(url).path
-        status, headers, body = self.api.handle(method, path, params or {}, parsed, self.now, files)
-        schema(path, status, headers, body)
+        incoming = dict(kwargs.get('headers') or {})
+        if isinstance(data, (str, bytes, bytearray)):
+            incoming.setdefault('Content-Type', forms.JSON)
+        raw = await forms.encode(incoming, data)
+        status, headers, body = dispatch(
+            self.api, method, URL(url).path, params or {}, self.now, self.uploads, incoming, raw
+        )
         if self.plan:
             fault = self.plan.pop(0)
             if isinstance(fault, Exception):
@@ -151,19 +170,9 @@ class Memory:
 @asynccontextmanager
 async def socket(api, now, uploads):
     async def handle(request):
-        files = {}
-        if request.content_type == 'multipart/form-data':
-            form = await request.post()
-            data = json.loads(form['payload_json'])
-            for key, field in form.items():
-                if isinstance(field, web.FileField):
-                    content = field.file.read()
-                    uploads.append(content)
-                    files[key[6:-1]] = (field.filename, content)
-        else:
-            data = await request.json() if request.can_read_body else None
-        status, headers, body = api.handle(request.method, request.path, request.query, data, now, files)
-        schema(request.path, status, headers, body)
+        status, headers, body = dispatch(
+            api, request.method, request.path, request.query, now, uploads, request.headers, await request.read()
+        )
         return web.Response(status=status, headers=headers, body=json.dumps(body).encode() if body is not None else None)
 
     app = web.Application(client_max_size=0)
@@ -187,6 +196,10 @@ async def exercise(api, base, private, text, file, count):
 
             synced = await bot.tree.sync()
             assert [cmd.name for cmd in synced] == ['go']
+            guild = discord.Object(2)
+            bot.tree.copy_global_to(guild=guild)
+            guild_commands = await bot.tree.sync(guild=guild)
+            assert [(cmd.name, cmd.guild_id) for cmd in guild_commands] == [('go', 2)]
             events = [api.deliver(lambda: 0, data=dict(name='go', type=1, id=str(synced[0].id))) for _ in range(count)]
             for event in events:
                 interaction(event)
@@ -216,7 +229,7 @@ async def exercise(api, base, private, text, file, count):
 @wire
 @given(st.booleans(), st.text(min_size=1), st.binary(), st.integers(1, 16))
 async def test_real_client_and_transport_parity(private, text, file, count):
-    with Interactions(accept_null_contexts=True) as memory, Interactions(accept_null_contexts=True) as remote:
+    with Interactions() as memory, Interactions() as remote:
         session = Memory(memory, lambda: 0)
         with patch.object(aiohttp, 'ClientSession', return_value=session):
             a = await exercise(memory, 'http://memory.invalid', private, text, file, count)
@@ -329,21 +342,71 @@ async def test_large_upload():
                     await session.close()
 
 
+@pytest.mark.asyncio
+async def test_channel_forms():
+    assert not forms.oversized('POST', CHANNEL, 25 << 20)
+    assert forms.oversized('POST', CHANNEL, (25 << 20) + 1)
+    for memory in (True, False):
+        with Interactions() as api:
+            async with socket(api, lambda: 0, []) as base:
+                session = Memory(api, lambda: 0) if memory else aiohttp.ClientSession()
+                try:
+                    for mode in ('file', 'fields', 'conflict', 'oversize'):
+                        form = aiohttp.FormData()
+                        if mode in ('fields', 'conflict'):
+                            form.add_field('content', 'text')
+                            form.add_field('tts', 'true')
+                        if mode == 'conflict':
+                            form.add_field('payload_json', '{}')
+                        if mode == 'oversize':
+                            for i in range(2):
+                                form.add_field(f'files[{i}]', io.BytesIO(bytes(13 << 20)), filename=f'f{i}')
+                        else:
+                            form.add_field('files[0]', io.BytesIO(b'hi'), filename='file')
+                        async with session.request('POST', base + CHANNEL, data=form) as reply:
+                            result = json.loads(await reply.text())
+                            if mode in ('oversize', 'conflict'):
+                                assert reply.status == 400 and result['code'] == (40005 if mode == 'oversize' else 50035)
+                            else:
+                                assert reply.status == 200 and result['attachments'][0]['size'] == 2
+                                assert result['content'] == ('text' if mode == 'fields' else '')
+                                assert result['tts'] == (mode == 'fields')
+                    assert len(api.messages) == 2
+                finally:
+                    await session.close()
+
+
 @pytest.mark.skipif(sys.version_info < (3, 10), reason='discord.py requires Python 3.10')
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason='Command lists are optional. The client serializes unset integration_types as null.',
-)
-def test_command_omits_unset_integration_types():
+@pytest.mark.asyncio
+async def test_client_polls():
+    import datetime
     import discord
-    from discord.ext import commands
+    from discord.http import Route
 
-    bot = commands.Bot('!', intents=discord.Intents.none())
-
-    @bot.tree.command()
-    async def go(interaction: discord.Interaction):
-        pass
-
-    data = go.to_dict(bot.tree)
-    assert data.get('integration_types', []) is not None
+    with Interactions() as api:
+        session = Memory(api, time.time)
+        with (
+            patch.object(aiohttp, 'ClientSession', return_value=session),
+            patch.object(Route, 'BASE', 'http://memory.invalid'),
+        ):
+            async with discord.Client(intents=discord.Intents.none()) as client:
+                await client.login('fixture')
+                for deferred in (False, True):
+                    event: Any = api.deliver(time.time, guild_id=2)
+                    obj = discord.Interaction(data=event, state=client._connection)
+                    poll = discord.Poll(question='Pick', duration=datetime.timedelta(hours=24))
+                    poll.add_answer(text='a').add_answer(text='b')
+                    if deferred:
+                        await obj.response.defer()
+                        await obj.edit_original_response(poll=poll)
+                    else:
+                        await obj.response.send_message(poll=poll)
+                    msg = await obj.original_response()
+                    saved = msg.poll
+                    assert saved and saved.question == 'Pick' and saved.expires_at and saved.duration == poll.duration
+                    assert [(a.id, a.text) for a in saved.answers] == [(1, 'a'), (2, 'b')]
+                    assert not saved.is_finalised() and saved.total_votes == 0
+                    with pytest.raises(discord.HTTPException) as error:
+                        await obj.edit_original_response(content='changed')
+                    assert error.value.code == 520003
+                    api.assert_clean(520003)

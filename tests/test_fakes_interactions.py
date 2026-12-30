@@ -67,6 +67,15 @@ def message(payload):
         user(item)
     for item in payload['attachments']:
         fields(item, id=str, filename=str, size=int, url=str, proxy_url=str)
+    if 'poll' in payload:
+        poll = payload['poll']
+        fields(poll, question=dict, answers=list, expiry=str, allow_multiselect=bool, layout_type=int, results=dict)
+        assert 'duration' not in poll
+        fields(poll['question'], text=str)
+        for answer in poll['answers']:
+            fields(answer, answer_id=int, poll_media=dict)
+            fields(answer['poll_media'], text=str)
+        fields(poll['results'], is_finalized=bool, answer_counts=list)
     if 'interaction_metadata' in payload:
         fields(payload, application_id=str, webhook_id=str)
         metadata(payload['interaction_metadata'])
@@ -330,6 +339,8 @@ def replay(ops):
 
 
 def test_alternate_histories():
+    replay([1] * 20)
+    replay([1, 12, 7, 7, 7, 7, 10, 10, 10, 10, 11])
     for initial in (1, 2, 5):
         replay([initial, 11, 10, 11, 10, 8, 7, 9])
     replay([3, 10, 11, 10, 11, 10, 8, 9])
@@ -404,6 +415,8 @@ def test_followups():
             assert send(api, 'PATCH', path, dict(content='bye'))['content'] == 'bye'
             send(api, 'DELETE', path, None, 204)
             send(api, 'GET', path, None, 404, 10008)
+        plain = send(api, 'POST', hook, dict(content='x', thread_name='new'))
+        assert 'thread_name' not in plain and plain['channel_id'] == '1'
         other, other_hook, _ = paths(api.deliver(lambda: 0))
         send(api, 'POST', other, dict(type=5), 204)
         other_message = send(api, 'POST', other_hook, dict(content='a'))
@@ -903,7 +916,7 @@ def test_metadata_and_request_log():
 
 
 def test_command_schemas_and_matching():
-    with Interactions(locale='fr') as api:
+    with Interactions(locale='fr', accept_null_contexts=False, ignore_guild_contexts=False) as api:
         first = send(api, 'POST', COMMANDS, dict(COMMAND, dm_permission=None), 201)
         assert 'dm_permission' not in first
         second = send(api, 'POST', COMMANDS, dict(COMMAND, name='second'), 201)
@@ -997,3 +1010,386 @@ def test_store_author_thread_and_source():
         assert api.events[-1] == ('MESSAGE_UPDATE', edited)
         api.store.delete(edited)
         assert msg['id'] not in api.store.sources
+
+
+def test_command_nulls_and_localizations():
+    for path in (COMMANDS, GUILD):
+        for method in ('POST', 'PUT'):
+            with Interactions(locale='en-US') as api:
+                command: dict = dict(COMMAND, contexts=None, integration_types=None, default_member_permissions=None)
+                for key in ('contexts', 'integration_types', 'default_member_permissions'):
+                    bad = {**command, key: 'text'}
+                    send(api, method, path, [bad] if method == 'PUT' else bad, 400, 50035)
+                command['name_localizations'] = {'en-US': 'go', 'fr': 'aller'}
+                command['options'] = [dict(COMMAND, type=3, description_localizations={'en-US': 'go'})]
+                if method == 'PUT':
+                    result = send(api, method, path, [command])[0]
+                else:
+                    result = send(api, method, path, command, 201)
+                assert result['default_member_permissions'] is None
+                assert result['name_localizations'] == {'fr': 'aller'}
+                assert not result['options'][0].get('description_localizations')
+                projected = send(api, 'GET', path)[0]
+                assert 'name_localized' not in projected and 'description_localized' not in projected['options'][0]
+    with Interactions() as api:
+        send(api, 'PUT', GUILD, [dict(COMMAND, contexts=[0], integration_types=[1])])
+        send(api, 'POST', GUILD, dict(COMMAND, integration_types=[-1]), 400, 50035)
+        send(api, 'POST', GUILD, dict(COMMAND, dm_permission='text'), 400, 50035)
+        send(api, 'POST', COMMANDS, dict(COMMAND, options=[dict(COMMAND, type=4, min_value=0.5)]), 400, 50035)
+
+
+def test_message_store_boundary():
+    with Interactions() as api:
+        store = api.store
+        for bad in (
+            dict(components=[{}]),
+            dict(embeds=[dict(title=7)]),
+            dict(content='x', allowed_mentions=[]),
+            dict(attachments=[{}]),
+            dict(poll={'question': None}),
+            dict(embeds=[{'fields': [None]}]),
+        ):
+            with pytest.raises(Invalid):
+                store.write(bad, 0, '1', api._id, author=api.user)
+        with pytest.raises(Invalid):
+            store.delete({})
+        assert not api.events and not api.messages
+        file = {'0': ('name', b'abc')}
+        result = store.write(dict(content=None), 0, '1', api._id, author=api.user, files=file)
+        assert result['content'] == '' and result['attachments'][0]['size'] == 3
+        with pytest.raises(Invalid):
+            store.write(dict(content=None), 0, '1', api._id, author=api.user, files=file, allow_null=False)
+        data = dict(content='reply', nonce='once', enforce_nonce=True, tts=True)
+        sent = [send(api, 'POST', CHANNEL, data) for _ in range(2)]
+        assert sent[0]['id'] != sent[1]['id']
+        assert api.events[-2:] == [('MESSAGE_CREATE', m) for m in sent]
+        assert all(m['nonce'] == 'once' and m['tts'] is True for m in sent)
+
+
+def test_edit_fields_and_uploads():
+    for append in (True, False):
+        for channel in (True, False):
+            with Interactions(append_files=append) as api:
+                files = {'0': ('a', b'abc')}
+                data = dict(content='old', embeds=[dict(title='x')], components=[ROW], flags=4)
+                if channel:
+                    msg = send(api, 'POST', CHANNEL, data, files=files)
+                    path = CHANNEL + '/' + msg['id']
+                else:
+                    cb, _, path = paths(api.deliver(lambda: 0))
+                    send(api, 'POST', cb, dict(type=4, data=data), 204, files=files)
+                    msg = send(api, 'GET', path)
+                newer = send(api, 'PATCH', path, {}, files={'0': ('b', b'1234')})
+                assert [a['filename'] for a in newer['attachments']] == (['a', 'b'] if append else ['b'])
+                retained = newer['attachments'][-1]
+                send(api, 'PATCH', path, dict(attachments=[retained, retained]), 400, 50035)
+                assert send(api, 'GET', path) == newer
+                cleared = send(
+                    api,
+                    'PATCH',
+                    path,
+                    dict(content=None, flags=None, allowed_mentions=None, embeds=None, components=None, poll=None),
+                )
+                assert (
+                    cleared['flags'] == 0 and cleared['content'] == '' and cleared['embeds'] == cleared['components'] == []
+                )
+                assert cleared['attachments'] == newer['attachments']
+                assert send(api, 'PATCH', path, dict(content='new', attachments=None))['attachments'] == []
+                send(api, 'PATCH', path, dict(sticker_ids=['1']), 400, 50035)
+                if not channel:
+                    send(
+                        api,
+                        'PATCH',
+                        path,
+                        dict(content=None, flags=32768, components=[dict(type=10, content='x')]),
+                        400,
+                        50035,
+                        files=files,
+                    )
+
+
+def test_mention_sources():
+    with Interactions() as api:
+        for pieces in (('<@', '42>'), ('<@&', '88>'), ('@every', 'one')):
+            parts = [dict(type=10, content=part) for part in pieces]
+            msg = send(api, 'POST', CHANNEL, dict(flags=32768, components=[dict(type=17, components=parts)]))
+            assert not (msg['mentions'] or msg['mention_roles'] or msg['mention_everyone'])
+        author = payloads.user('7', username='Original')
+        target = api.store.write(dict(content='hello'), 0, '1', api._id, author=author)
+        reply = dict(content='reply', message_reference=dict(message_id=target['id']))
+        for enabled in (True, False):
+            sent = send(api, 'POST', CHANNEL, dict(reply, allowed_mentions=dict(replied_user=enabled)))
+            assert sent['type'] == 19 and sent['mentions'] == ([author] if enabled else [])
+        system = api.store.write(dict(content='system'), 0, '1', api._id, author=author, fields=dict(type=7))
+        send(api, 'POST', CHANNEL, dict(reply, message_reference=dict(message_id=system['id'])), 400, 50035)
+
+
+def test_modal_source_and_optional_fields():
+    for permissive in (True, False):
+        with Interactions(allow_blank_optional=permissive, use_deleted_snapshot=permissive) as api:
+            msg = send(api, 'POST', CHANNEL, dict(components=[ROW]))
+            click = api.click(lambda: 0, msg['id'], 'ok')
+            text = dict(LABEL['component'], required=False, min_length=2)
+            form = dict(MODAL, components=[dict(LABEL, component=text)])
+            send(api, 'POST', paths(click)[0], dict(type=9, data=form), 204)
+
+            def submit(name):
+                return api.submit(lambda: 0, click['token'], dict(name=name))
+
+            with pytest.raises(Invalid):
+                submit('a')
+            if permissive:
+                assert submit('')['data']['components'][0]['component']['value'] == ''
+            else:
+                with pytest.raises(Invalid):
+                    submit('')
+            send(api, 'DELETE', CHANNEL + '/' + msg['id'], None, 204)
+            if permissive:
+                submitted = submit('ok')
+                assert submitted['message'] == msg
+                send(api, 'POST', paths(submitted)[0], dict(type=7, data=dict(content='new')), 404, 10008)
+            else:
+                with pytest.raises(Invalid, match='Unknown source message'):
+                    submit('ok')
+            assert not api.messages
+
+
+def test_interaction_fields():
+    with Interactions(channel_contexts={'1': dict(locale='fr')}) as api:
+        choices = [dict(label=x, value=x) for x in 'ab']
+        selects = [dict(type=3, custom_id='letters', options=choices, max_values=2), dict(type=5, custom_id='user')]
+        msg = send(api, 'POST', CHANNEL, dict(components=[dict(type=1, components=[s]) for s in selects]))
+        with pytest.raises(Invalid):
+            api.click(lambda: 0, msg['id'], 'letters', values=['bad'])
+        click = api.click(lambda: 0, msg['id'], 'letters', values=['b', 'a'])
+        assert click['locale'] == 'fr' and click['data']['values'] == ['b', 'a']
+        resolved = dict(users={'7': payloads.user(7)})
+        user_click = api.click(lambda: 0, msg['id'], 'user', values=['7'], resolved=resolved)
+        assert user_click['data']['resolved'] == resolved
+        command = dict(id='2', name='Inspect', type=2, target_id='7', resolved=resolved)
+        event = api.deliver(lambda: 0, data=command)
+        reply = send(api, 'POST', paths(event)[0], dict(type=4, data=dict(content='hi')), with_response='1')
+        assert reply['resource']['message']['interaction_metadata']['target_user'] == resolved['users']['7']
+        radio = dict(type=21, custom_id='pick', options=choices)
+        color = dict(type=28, custom_id='color')
+        form = dict(
+            MODAL,
+            components=[
+                dict(LABEL, id=i, component=dict(node, id=i + 1))
+                for i, node in ((3, LABEL['component']), (5, radio), (7, color))
+            ],
+        )
+        send(api, 'POST', paths(click)[0], dict(type=9, data=form), 204)
+        values = dict(name='abc', pick='b', color=0xFFFFFF)
+        for bad in (dict(values, pick='other'), dict(values, color=0x1000000)):
+            with pytest.raises(Invalid):
+                api.submit(lambda: 0, click['token'], bad)
+        submitted = api.submit(lambda: 0, click['token'], values)
+        assert submitted['data']['components'] == [
+            dict(type=18, id=i, component=dict(type=kind, id=i + 1, custom_id=name, value=values[name]))
+            for i, kind, name in ((3, 4, 'name'), (5, 21, 'pick'), (7, 28, 'color'))
+        ]
+
+
+def poll_data() -> dict:
+    return dict(question=dict(text='Pick'), answers=[dict(poll_media=dict(text=c)) for c in 'ab'])
+
+
+def test_poll_projection():
+    with Interactions() as api:
+        data = poll_data()
+        msg = send(api, 'POST', CHANNEL, dict(poll=data))
+        assert msg['poll'] == dict(
+            question=data['question'],
+            answers=[dict(answer_id=i, **a) for i, a in enumerate(data['answers'], 1)],
+            layout_type=1,
+            allow_multiselect=False,
+            expiry='2023-11-15T22:13:20+00:00',
+            results=dict(is_finalized=False, answer_counts=[]),
+        )
+        assert api.events == [('MESSAGE_CREATE', msg)]
+        path = CHANNEL + '/' + msg['id']
+        for change in (dict(content='new'), dict(poll=None), dict(flags=4)):
+            send(api, 'PATCH', path, change, 400, 520003)
+        assert send(api, 'GET', path) == msg and len(api.events) == 1
+        cb, hook, orig = paths(api.deliver(lambda: 0))
+        send(api, 'POST', cb, dict(type=5), 204)
+        completed = send(api, 'POST', hook, dict(poll=dict(data, duration=1, allow_multiselect=True)), at=5)
+        assert completed['poll']['expiry'] == '2023-11-14T23:13:25+00:00' and completed['poll']['allow_multiselect']
+        send(api, 'PATCH', orig, dict(content='new'), 400, 520003)
+        normal = send(api, 'POST', CHANNEL, dict(content='normal'))
+        send(api, 'PATCH', CHANNEL + '/' + normal['id'], dict(poll=data), 400, 50035)
+
+
+def test_limits_and_copied_fields():
+    # Each factory changes one dimension. Compare all supplied fields recursively
+    # except those with a separate documented response representation.
+    def contains(actual, expected):
+        if isinstance(expected, dict):
+            for key, value in expected.items():
+                contains(actual[key], value)
+        elif isinstance(expected, list):
+            assert len(actual) == len(expected)
+            for a, b in zip(actual, expected):
+                contains(a, b)
+        else:
+            assert actual == expected
+
+    def row(node):
+        return dict(components=[dict(type=1, components=[node])])
+
+    def v2(node):
+        return dict(flags=32768, components=[node])
+
+    def label(node):
+        return dict(MODAL, components=[dict(LABEL, component=node)])
+
+    def option(**fields):
+        return dict(COMMAND, options=[{**COMMAND, 'type': 3, **fields}])
+
+    def budget(n):
+        # Two options and 40 choices. Four 2-character names/descriptions
+        # plus the command's own two fields contribute 12 characters.
+        choice = dict(name='a' * 100, value='x' * 100)
+        last = dict(choice, value='x' * (n - 7912))
+        return dict(
+            COMMAND,
+            options=[
+                dict(COMMAND, type=3, name='aa', choices=[choice] * 20),
+                dict(COMMAND, type=3, name='bb', choices=[choice] * 19 + [last]),
+            ],
+        )
+
+    pick = dict(type=3, custom_id='s', options=[dict(label='a', value='a')])
+    text = dict(type=10, content='a')
+    media = dict(media=dict(url='https://example.org/a'))
+    choices = [dict(label=str(i), value=str(i)) for i in range(26)]
+    cases = [
+        ('message', 2000, lambda n: dict(content='x' * n, tts=True)),
+        ('message', 25, lambda n: dict(content='x', nonce='x' * n)),
+        ('message', 10, lambda n: dict(embeds=[dict(title='a')] * n)),
+        ('message', 256, lambda n: dict(embeds=[dict(title='x' * n)])),
+        ('message', 4096, lambda n: dict(embeds=[dict(description='x' * n)])),
+        ('message', 2048, lambda n: dict(embeds=[dict(footer=dict(text='x' * n))])),
+        ('message', 256, lambda n: dict(embeds=[dict(author=dict(name='x' * n))])),
+        ('message', 25, lambda n: dict(embeds=[dict(fields=[dict(name='x', value='y')] * n)])),
+        ('message', 256, lambda n: dict(embeds=[dict(fields=[dict(name='x' * n, value='y')])])),
+        ('message', 1024, lambda n: dict(embeds=[dict(fields=[dict(name='x', value='y' * n)])])),
+        ('message', 6000, lambda n: dict(embeds=[dict(description='x' * 3000), dict(description='y' * (n - 3000))])),
+        ('message', 100, lambda n: dict(content='x', allowed_mentions=dict(users=['1'] * n))),
+        ('message', 100, lambda n: dict(content='x', allowed_mentions=dict(roles=['1'] * n))),
+        ('message', 3, lambda n: dict(sticker_ids=[str(i + 1) for i in range(n)])),
+        (
+            'message',
+            5,
+            lambda n: dict(components=[dict(type=1, components=[dict(BUTTON, custom_id=str(i))]) for i in range(n)]),
+        ),
+        (
+            'message',
+            5,
+            lambda n: dict(components=[dict(type=1, components=[dict(BUTTON, custom_id=str(i)) for i in range(n)])]),
+        ),
+        ('message', 100, lambda n: row(dict(BUTTON, custom_id='x' * n))),
+        ('message', 80, lambda n: row(dict(BUTTON, label='x' * n))),
+        ('message', 512, lambda n: row(dict(type=2, style=5, url='https://example.org/'.ljust(n, 'a')))),
+        ('message', 25, lambda n: row(dict(pick, options=choices[:n]))),
+        ('message', 25, lambda n: row(dict(pick, options=choices[:25], max_values=n))),
+        ('message', 150, lambda n: row(dict(pick, placeholder='x' * n))),
+        ('message', 40, lambda n: dict(flags=32768, components=[text] * n)),
+        ('message', 4000, lambda n: v2(dict(text, content='x' * n))),
+        ('message', 3, lambda n: v2(dict(type=9, components=[text] * n, accessory=BUTTON))),
+        ('message', 10, lambda n: v2(dict(type=12, items=[media] * n))),
+        ('message', 1024, lambda n: v2(dict(type=12, items=[dict(media, description='x' * n)]))),
+        ('message', 10, lambda n: v2(dict(type=24, items=[dict(label='a', components=[text])] * n))),
+        (
+            'message',
+            8,
+            lambda n: dict(
+                flags=32768,
+                **row(
+                    dict(type=25, groups=[dict(components=[dict(type=26, label='a', custom_id=str(i)) for i in range(n)])])
+                ),
+            ),
+        ),
+        ('message', 0xFFFFFF, lambda n: v2(dict(type=17, accent_color=n, components=[text]))),
+        ('message', 2**32 - 1, lambda n: v2(dict(text, id=n))),
+        ('modal', 45, lambda n: dict(MODAL, title='t' * n)),
+        ('modal', 100, lambda n: dict(MODAL, custom_id='t' * n)),
+        ('modal', 5, lambda n: dict(MODAL, components=[text] * (n - 1) + [LABEL])),
+        ('modal', 45, lambda n: dict(MODAL, components=[dict(LABEL, label='x' * n)])),
+        ('modal', 100, lambda n: dict(MODAL, components=[dict(LABEL, description='x' * n)])),
+        ('modal', 4000, lambda n: label(dict(LABEL['component'], value='x' * n))),
+        ('modal', 4000, lambda n: label(dict(LABEL['component'], max_length=n))),
+        ('modal', 100, lambda n: label(dict(LABEL['component'], placeholder='x' * n))),
+        ('modal', 10, lambda n: label(dict(type=19, custom_id='f', max_values=n))),
+        ('modal', 10, lambda n: label(dict(type=19, custom_id='f', file_types=['.txt'] * n))),
+        ('modal', 10, lambda n: label(dict(type=21, custom_id='r', options=choices[:n]))),
+        ('modal', 10, lambda n: label(dict(type=22, custom_id='r', options=choices[:n]))),
+        ('modal', 0xFFFFFF, lambda n: label(dict(type=28, custom_id='color', default=n))),
+        ('command', 32, lambda n: dict(COMMAND, name='a' * n)),
+        ('command', 100, lambda n: dict(COMMAND, description='x' * n)),
+        ('command', 25, lambda n: dict(COMMAND, options=[dict(COMMAND, name=str(i), type=3) for i in range(n)])),
+        ('command', 25, lambda n: option(choices=[dict(name=str(i), value=str(i)) for i in range(n)])),
+        ('command', 100, lambda n: option(choices=[dict(name='x' * n, value='x')])),
+        ('command', 100, lambda n: option(choices=[dict(name='x', value='x' * n)])),
+        ('command', 6000, lambda n: option(max_length=n)),
+        ('command', 2**53 - 1, lambda n: option(type=4, max_value=n)),
+        ('command', 2**53, lambda n: option(type=10, max_value=n)),
+        ('command', 2, lambda n: dict(COMMAND, type=4, handler=n)),
+        ('command', 1, lambda n: dict(COMMAND, integration_types=[n])),
+        ('command', 2, lambda n: dict(COMMAND, contexts=[n])),
+        ('command', 8000, budget),
+        ('message', 300, lambda n: dict(poll=dict(poll_data(), question=dict(text='x' * n)))),
+        ('message', 55, lambda n: dict(poll=dict(poll_data(), answers=[dict(poll_media=dict(text='x' * n))] * 2))),
+        (
+            'message',
+            10,
+            lambda n: dict(poll=dict(poll_data(), answers=[dict(poll_media=dict(text=str(i))) for i in range(n)])),
+        ),
+        ('message', 768, lambda n: dict(poll=dict(poll_data(), duration=n))),
+    ]
+    for key in ('label', 'value', 'description'):
+        cases.append(('message', 100, lambda n, key=key: row(dict(pick, options=[{**choices[0], key: 'x' * n}]))))
+    for kind, limit, build in cases:
+        with Interactions(activities=True) as api:
+            for n in (limit, limit + 1):
+                data = build(n)
+                bad = n > limit
+                if kind == 'modal':
+                    event = api.deliver(lambda: 0)
+                    send(api, 'POST', paths(event)[0], dict(type=9, data=data), 400 if bad else 204, 50035 if bad else None)
+                    result = api.responses[event['token']].modal
+                elif kind == 'command':
+                    result = send(api, 'POST', COMMANDS, data, 400 if bad else 201, 50035 if bad else None)
+                else:
+                    result = send(api, 'POST', CHANNEL, data, 400 if bad else 200, 50035 if bad else None)
+                if not bad:
+                    if 'sticker_ids' in data:
+                        assert [item['id'] for item in result['sticker_items']] == data.pop('sticker_ids')
+                    data.pop('allowed_mentions', None)
+                    if 'poll' in data:
+                        data['poll'].pop('duration', None)
+                    contains(result, data)
+                    if kind == 'message':
+                        assert api.events[-1] == ('MESSAGE_CREATE', result)
+
+    with Interactions() as api:
+        for n in (10, 11):
+            files = {str(i): (str(i), b'x') for i in range(n)}
+            result = send(api, 'POST', CHANNEL, {}, 400 if n == 11 else 200, 30015 if n == 11 else None, files=files)
+            if n == 10:
+                assert len(result['attachments']) == 10
+        for n in (1024, 1025):
+            audio = dict(id=0, description='x' * n, duration_secs=1.25, waveform='YQ==')
+            result = send(
+                api,
+                'POST',
+                CHANNEL,
+                dict(flags=8192, attachments=[audio]),
+                400 if n == 1025 else 200,
+                50035 if n == 1025 else None,
+                files={'0': ('test.ogg', b'abc')},
+            )
+            if n == 1024:
+                audio.pop('id')
+                contains(result['attachments'][0], dict(audio, filename='test.ogg', size=3))
