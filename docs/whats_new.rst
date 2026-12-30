@@ -57,6 +57,8 @@ Views and modals:
 - Give each user their own modal if several have one with the same ``custom_id`` open. One
   user's submission could go to the modal of another.
 - Forget all messages of a view when it ends, not only the last one.
+- Keep dynamic items when a view with them ends, if another view has them or they were
+  added with :meth:`Client.add_dynamic_items`. They stopped working.
 
 The fork requires Python 3.10 or newer and validates CI on Python 3.14.
 Install the ``voice`` extra for DAVE support. Free-threaded Python is not yet
