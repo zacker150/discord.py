@@ -121,7 +121,7 @@ async def test_closing_goes_on_when_a_caller_is_cancelled(gateway, cancelled):
     await settle()
     impatient, patient = callers[cancelled], callers[1 - cancelled]
     impatient.cancel()
-    await asyncio.wait([impatient])
+    await until(impatient.done, 'the cancelled close() to end')
     assert impatient.cancelled()
     await settle()
     gate.open()
@@ -129,7 +129,7 @@ async def test_closing_goes_on_when_a_caller_is_cancelled(gateway, cancelled):
     await ended(patient, 'the other close()')
     await ended(task, 'start() to return')
     await until(lambda: not connection.open, 'the connection to close')
-    await client.close()
+    await close(client)
 
 
 @pytest.mark.parametrize('cls', [Client, ShardedClient])
@@ -151,7 +151,7 @@ async def test_closing_goes_on_when_async_with_is_cancelled(gateway, cls):
     leave.set()
     await settle()
     using.cancel()
-    await asyncio.wait([using])
+    await until(using.done, 'the cancelled `async with` to end')
     gate.open()
 
     await ended(closing, 'close()')
