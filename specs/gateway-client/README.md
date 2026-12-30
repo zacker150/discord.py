@@ -6,7 +6,8 @@ checker, tries every order in which the tasks, the heartbeat thread, Discord and
 The model finds 27 bugs in the library at commit `6a4a72e4`. Each was reproduced with the real library. With the fixes
 described [below](#fixes), TLC finds no error within the limits listed under [Results](#results).
 
-So far, the library here has the fixes for `CloseCodeLost`, `BareFallbackUrl` and `HeartbeatReplyQueued`.
+So far, the library here has the fixes for `CloseCodeLost`, `BareFallbackUrl`, `HeartbeatReplyQueued` and
+`ThreadOutlivesLoop`.
 
 ## How it works
 

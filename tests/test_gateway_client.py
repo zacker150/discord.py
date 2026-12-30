@@ -1,7 +1,14 @@
 """How a client connects, resumes, reconnects and closes, against a fake Discord. Grouped by the bug that a test is for."""
 
+import asyncio
+import concurrent.futures
+import threading
+import types
+
 import pytest
 import pytest_asyncio
+
+from discord.gateway import KeepAliveHandler
 
 from fake_gateway_server import DEFAULT, HEARTBEAT, RECONNECT, RESUME_HOST, FakeGateway, ended, settle, until
 
@@ -64,3 +71,76 @@ async def test_heartbeat_request_is_answered_while_ratelimited(gateway):
     await connection.send(HEARTBEAT)
     await until(lambda: connection.heartbeats > before, 'the heartbeat')
     await closed(client, task)
+
+
+# ThreadOutlivesLoop: the heartbeat thread waits forever for an event loop that is closed
+
+
+@pytest.mark.filterwarnings('ignore:coroutine .* was never awaited:RuntimeWarning')
+@pytest.mark.parametrize('heartbeat_timeout', [60.0, -1.0], ids=['sending', 'closing'])
+def test_heartbeat_thread_ends_with_the_loop(monkeypatch, heartbeat_timeout):
+    """The loop is closed after the thread scheduled a heartbeat, or the closing of a silent connection."""
+    give_up = threading.Event()
+    result = concurrent.futures.Future.result
+
+    def short_result(self, timeout=None):
+        # The thread waits 10 s at a time
+        while True:
+            if give_up.is_set():
+                raise RuntimeError('the test is over')
+            try:
+                return result(self, 0.01)
+            except concurrent.futures.TimeoutError:
+                if timeout is not None:
+                    raise
+
+    monkeypatch.setattr(concurrent.futures.Future, 'result', short_result)
+    scheduled = threading.Event()
+
+    class Loop(asyncio.SelectorEventLoop):
+        def call_soon_threadsafe(self, *args, **kwargs):
+            handle = super().call_soon_threadsafe(*args, **kwargs)
+            scheduled.set()
+            return handle
+
+    async def nothing(*args):
+        pass
+
+    loop = Loop()
+    ws = types.SimpleNamespace(
+        HEARTBEAT=1,
+        sequence=None,
+        thread_id=threading.get_ident(),
+        loop=loop,
+        send_heartbeat=nothing,
+        close=nothing,
+        _max_heartbeat_timeout=heartbeat_timeout,
+    )
+    thread = KeepAliveHandler(ws=ws, interval=0.001, shard_id=None)
+    thread.start()
+    try:
+        assert scheduled.wait(10)
+        loop.close()
+        thread.join(5)
+        assert not thread.is_alive()
+    finally:
+        loop.close()
+        give_up.set()
+        thread.stop()
+        thread.join(10)
+
+
+# What works and has to stay that way
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_thread_ends_if_closing_times_out():
+    async def time_out(code):
+        raise asyncio.TimeoutError
+
+    ws = types.SimpleNamespace(
+        thread_id=threading.get_ident(), loop=asyncio.get_running_loop(), close=time_out, _max_heartbeat_timeout=-1.0
+    )
+    thread = KeepAliveHandler(ws=ws, interval=0.001, shard_id=None)
+    thread.start()
+    await until(lambda: not thread.is_alive(), 'the thread to end')

@@ -98,6 +98,8 @@ Connecting, reconnecting and closing:
   gateway because the address for resuming answers with a server error.
 - Answer Discord's heartbeat requests at once, also when the client has reached its
   limit on sending. It received no events until it could send again.
+- End the heartbeat thread when its event loop is closed. It could stay forever and
+  log a warning every 10 seconds.
 
 .. _vp2p7p1:
 
