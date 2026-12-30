@@ -213,7 +213,7 @@ class WebhookAdapter:
                         continue
                     raise
 
-            if response:
+            if response is not None:
                 if response.status_code >= 500:
                     raise DiscordServerError(response, data)
                 raise HTTPException(response, data)

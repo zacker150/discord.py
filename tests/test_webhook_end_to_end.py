@@ -12,7 +12,7 @@ import pytest
 import requests
 
 import discord
-from fake_webhooks import TOKEN, WebhookServer, in_thread, sync_webhook
+from fake_webhooks import TOKEN, WebhookServer, in_thread, limited, sync_webhook
 
 both = pytest.mark.parametrize('kind', ['async', 'sync'])
 
@@ -121,3 +121,10 @@ def test_log_handler_reports_its_own_limit():
     assert result is None
     assert server.statuses == [200, 429, 200, 200]
     assert 'is rate limited' in server.messages[0] and server.messages[1] == 'hi'
+
+
+@both
+def test_five_429s(kind):
+    with WebhookServer(*[limited(0.05)] * 5) as server:
+        error = send(kind, server, 'hi')
+    assert type(error) is discord.HTTPException and error.status == 429, repr(error)
