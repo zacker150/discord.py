@@ -283,6 +283,22 @@ def test_an_input_stream_error_ends_the_audio_and_reaches_after(rig, crashes):
     assert not crashes
 
 
+def test_a_stream_that_keeps_its_error_does_not_keep_the_source(crashes):
+    """The traceback of the error leads to the frame of the writer thread."""
+    stream = Stream(error=ConnectionResetError('stream lost'))
+    # The child writes more than the pipe holds, so it can't end by itself.
+    source = child('sys.stdin.buffer.read();sys.stdout.buffer.write(bytes(10_000_000))', stream, pipe=True)
+    process, writer = source._process, source._pipe_writer_thread
+    writer.join(PATIENCE)
+    given(stream.error.__traceback__ is not None and source._current_error is stream.error)
+    del source
+    gc.collect()
+    gone = until(lambda: process.poll() is not None, HANG)
+    process.kill()
+    assert gone, 'nobody can reach the source any more, but its child process goes on'
+    assert not crashes
+
+
 @pytest.mark.skipif(not shutil.which('ffmpeg'), reason='needs ffmpeg')
 @pytest.mark.parametrize('cls', [discord.FFmpegPCMAudio, discord.FFmpegOpusAudio])
 def test_real_ffmpeg(rig, cls):
