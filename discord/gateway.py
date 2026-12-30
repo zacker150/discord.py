@@ -1113,6 +1113,8 @@ class DiscordVoiceWebSocket:
                 if epoch == 1:
                     with state.dave_lock:
                         state.dave_protocol_version = protocol_version
+                        # They were for the group this one replaces.
+                        state.dave_pending_transitions.clear()
                     await state.reinit_dave_session()
                 self._call_dave_callback(state.voice_client.on_dave_epoch_prepared, epoch, protocol_version)
         except Exception:

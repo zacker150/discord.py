@@ -326,3 +326,35 @@ async def test_sending_while_not_connected_does_not_blame_the_group(caplog):
         assert 'DAVE' not in caplog.text
         assert discord.bot._dave_frames_dropped == 0
         assert discord.bot.timestamp == timestamp + 960
+
+
+# --- A downgrade that the next upgrade overtakes ---------------------------
+
+
+async def downgrade_overtaken(voice):
+    voice.send(PREPARE_TRANSITION, {'transition_id': 3, 'protocol_version': 0})
+    voice.send(PREPARE_EPOCH, {'epoch': 1, 'protocol_version': 1})
+    voice.send(EXECUTE_TRANSITION, {'transition_id': 3})
+    await voice.settle()
+
+
+async def test_downgrade_executed_after_the_next_upgrade_was_announced():
+    async with FakeDiscord() as discord:
+        voice, group = await join(discord)
+        await downgrade_overtaken(voice)
+        assert await group.admit(4)
+        assert discord.bot.dave_protocol_version == 1
+        assert await group.heard() == 'heard'
+
+
+async def test_bot_recovers_from_a_damaged_welcome_after_an_overtaken_downgrade():
+    async with FakeDiscord() as discord:
+        voice, group = await join(discord)
+        await downgrade_overtaken(voice)
+        packages = len(voice.key_packages())
+        voice.send(WELCOME, numbered(4, group.add_bot()[:-1]))
+        await voice.settle()
+        assert voice.transitions(INVALID) == [4]
+        assert len(voice.key_packages()) == packages + 1
+        assert await group.admit(5)
+        assert await group.heard() == 'heard'
