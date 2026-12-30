@@ -115,6 +115,9 @@ class AudioSource:
         """
         pass
 
+    def _interrupt(self) -> None:
+        """Makes a :meth:`read` that blocks in the player's thread return, because playback was stopped."""
+
     def __del__(self) -> None:
         self.cleanup()
 
@@ -314,6 +317,12 @@ class FFmpegAudio(AudioSource):
                 _log.exception('Write error for %s', self)
                 self._stderr.close()
                 return
+
+    def _interrupt(self) -> None:
+        self._stopped = True
+        proc = getattr(self, '_process', MISSING)
+        if proc is not MISSING:
+            proc.kill()
 
     def cleanup(self) -> None:
         self._stopped = True
@@ -698,7 +707,12 @@ class FFmpegOpusAudio(FFmpegAudio):
         return codec, bitrate
 
     def read(self) -> bytes:
-        data = next(self._packet_iter, b'')
+        try:
+            data = next(self._packet_iter, b'')
+        except Exception:
+            if self._stopped:  # killed in the middle of a page
+                return b''
+            raise
         if not data:
             # Check for FFmpeg process failure when read returns empty
             self._check_process_returncode()
@@ -752,6 +766,9 @@ class PCMVolumeTransformer(AudioSource, Generic[AT]):
     def cleanup(self) -> None:
         self.original.cleanup()
 
+    def _interrupt(self) -> None:
+        self.original._interrupt()
+
     def read(self) -> bytes:
         ret = self.original.read()
         return audioop.mul(ret, 2, min(self._volume, 2.0))
@@ -778,6 +795,7 @@ class AudioPlayer(threading.Thread):
         self._current_error: Optional[Exception] = None
         # Guards the source and the events. Never held while running the user's code, such as the source's.
         self._lock: threading.Condition = client._player_lock
+        self._reading: Optional[AudioSource] = None
 
         if after is not None and not callable(after):
             raise TypeError('Expected a callable for the "after" parameter.')
@@ -801,7 +819,13 @@ class AudioPlayer(threading.Thread):
                 self._resumed.wait()
                 continue
 
-            data = self.source.read()
+            with self._lock:
+                if self._end.is_set():
+                    break
+                source = self._reading = self.source
+            data = source.read()
+            # If it was replaced, this may clean it up. That mustn't wait for a pause to end.
+            source = self._reading = None
 
             if not data:
                 # Check if the source has an error (e.g., from FFmpegAudio process failure)
@@ -809,7 +833,7 @@ class AudioPlayer(threading.Thread):
                     source_error = getattr(self.source, '_current_error', None)
                     if source_error:
                         self._current_error = source_error
-                self.stop()
+                self._finish()
                 break
 
             # are we disconnected from voice?
@@ -861,7 +885,8 @@ class AudioPlayer(threading.Thread):
         elif error:
             _log.exception('Exception in voice thread %s', self.name, exc_info=error)
 
-    def stop(self) -> None:
+    def _finish(self) -> None:
+        """Ends playback."""
         with self._lock:
             if self._end.is_set():
                 return
@@ -870,6 +895,15 @@ class AudioPlayer(threading.Thread):
             self._end.set()
             self._resumed.set()
             self._lock.notify_all()
+
+    def stop(self) -> None:
+        self._finish()
+        for source in (self._reading, self.source):
+            try:
+                if source is not None:
+                    source._interrupt()
+            except Exception:
+                _log.debug('Ignoring error interrupting %s', source, exc_info=True)
 
     def pause(self, *, update_speaking: bool = True) -> None:
         with self._lock:

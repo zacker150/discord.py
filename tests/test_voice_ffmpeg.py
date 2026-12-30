@@ -1,0 +1,88 @@
+"""FFmpeg sources, with a Python program in place of ffmpeg. The names are those of specs/audio-player."""
+
+import shlex
+import sys
+import threading
+import time
+
+import pytest
+
+import discord
+from discord.oggparse import OggStream
+
+from audio_rig import HANG, PATIENCE, given, rig, until
+
+
+def child(code, source='-', cls=discord.FFmpegPCMAudio, **kwargs):
+    """A real FFmpegAudio source whose child process runs this Python code."""
+    code = 'import os,sys,time;' + code
+    return cls(source, executable=sys.executable, before_options='-S -c ' + shlex.quote(code), **kwargs)
+
+
+def signal_read(source):
+    """An event that is set when somebody is about to read from this source."""
+    reading, real = threading.Event(), source.read
+
+    def read():
+        reading.set()
+        return real()
+
+    source.read = read
+    return reading
+
+
+# StuckRead: stop() during a read() that doesn't return, because ffmpeg waits for a dead network stream.
+
+
+@pytest.mark.parametrize('volume', [False, True])
+def test_stop_ends_a_player_whose_ffmpeg_stalled(rig, volume):
+    source = child('time.sleep(60)', 'audio.mp3')
+    process, reading = source._process, signal_read(source)
+    rig.play(discord.PCMVolumeTransformer(source) if volume else source)
+    given(reading.wait(PATIENCE))
+    rig.vc.stop()
+    ended = until(lambda: rig.ended, HANG)
+    alive = process.poll() is None
+    process.kill()
+    assert ended and not alive, 'the player is stuck in read(): no after callback, and the child process stays'
+    assert rig.ended == [('audio', None)]
+
+
+def test_stop_in_the_middle_of_an_ogg_page_is_not_an_error(rig):
+    """The end of the child cuts the page short, which OggStream reports by raising."""
+    code = "sys.stdout.buffer.write(b'OggS'+bytes(10));sys.stdout.flush();time.sleep(60)"
+    source = child(code, 'audio.mp3', cls=discord.FFmpegOpusAudio)
+    process, stdout, in_page = source._process, source._stdout, threading.Event()
+
+    class Output:
+        def read(self, size):
+            if size != 4:  # OggStream has read the 4 bytes 'OggS', and wants the rest of the header.
+                in_page.set()
+            return stdout.read(size)
+
+    source._packet_iter = OggStream(Output()).iter_packets()
+    rig.play(source)
+    given(in_page.wait(PATIENCE))
+    rig.vc.stop()
+    ended = until(lambda: rig.ended, HANG)
+    process.kill()
+    assert ended, 'the player is stuck in read()'
+    assert rig.ended == [('audio', None)], f'an intentional stop gave after an error: {rig.ended[0][1]!r}'
+
+
+def test_stop_survives_a_half_built_source(rig):
+    class Half(discord.FFmpegPCMAudio):
+        def __init__(self):
+            pass
+
+        def read(self):
+            return bytes(3840)
+
+        def cleanup(self):
+            pass
+
+    player = rig.play(Half())
+    assert rig.is_sending(player)
+    rig.vc.stop()
+    player.join(PATIENCE)
+    assert rig.ended == [('audio', None)]
