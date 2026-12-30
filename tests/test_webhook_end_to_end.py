@@ -1,0 +1,80 @@
+"""Sends webhook messages with real aiohttp and requests sessions to a webhook API on 127.0.0.1, with the real clock."""
+
+from __future__ import annotations
+
+import asyncio
+import time
+
+import aiohttp
+import pytest
+import requests
+
+import discord
+from fake_webhooks import TOKEN, WebhookServer, in_thread, sync_webhook
+
+both = pytest.mark.parametrize('kind', ['async', 'sync'])
+
+
+def send(kind, server, *texts):
+    """A program that sends messages one after the other. Returns None, its error, or 'HANG'."""
+
+    async def main():
+        async with aiohttp.ClientSession() as session:
+            webhook = discord.Webhook.partial(server.webhook_id, TOKEN, session=session)
+            for text in texts:
+                await webhook.send(text)
+
+    def sync_main():
+        with requests.Session() as session:
+            webhook = sync_webhook(session, server.webhook_id)
+            for text in texts:
+                webhook.send(text)
+
+    return in_thread(sync_main if kind == 'sync' else lambda: asyncio.run(main()))
+
+
+@both
+def test_messages_keep_to_the_limit(kind):
+    """In one program, and with a new thread and event loop for each message."""
+    with WebhookServer(limit=2, window=0.3) as server:
+        assert send(kind, server, '1', '2', '3') is None
+        for text in '456':
+            assert send(kind, server, text) is None
+    assert server.messages == list('123456')
+    assert server.statuses == [200] * 6
+
+
+def test_simultaneous_messages_keep_to_the_limit():
+    async def main():
+        async with aiohttp.ClientSession() as session:
+            webhook = discord.Webhook.partial(server.webhook_id, TOKEN, session=session)
+            await asyncio.gather(*(webhook.send(text) for text in '123456'))
+
+    with WebhookServer(limit=2, window=0.3) as server:
+        assert in_thread(lambda: asyncio.run(main())) is None
+    assert server.messages == list('123456')
+    assert server.statuses == [200] * 6
+
+
+@both
+def test_send_returns_before_the_limit_resets(kind):
+    with WebhookServer(window=3) as server:
+        start = time.monotonic()
+        assert send(kind, server, 'hi') is None
+        assert time.monotonic() - start < 2
+
+
+def test_timeout_of_a_delivered_message():
+    """The timeout is shorter than the limit. The message was delivered, so it is no error, and the next one gets its turn."""
+
+    async def main():
+        async with aiohttp.ClientSession() as session:
+            webhook = discord.Webhook.partial(server.webhook_id, TOKEN, session=session)
+            first = asyncio.create_task(asyncio.wait_for(webhook.send('1'), 1))
+            await asyncio.sleep(0.1)
+            await webhook.send('2')
+            await first
+
+    with WebhookServer(window=2) as server:
+        assert in_thread(lambda: asyncio.run(main())) is None
+    assert server.messages == ['1', '2']
