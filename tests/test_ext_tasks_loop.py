@@ -332,3 +332,44 @@ def test_a_handled_error_is_retried_after_the_backoff():
         assert hours == [1.0, 1.0, 25.0], f'the body ran {hours} hours after the start'
 
     run(scenario)
+
+
+# DoubleRestart
+
+
+def test_the_last_of_two_restarts_wins():
+    async def scenario(loop):
+        ran = []
+
+        @tasks.loop(seconds=5)
+        async def job(arg):
+            ran.append(arg)
+
+        job.start('old')
+        await settle()
+        ran.clear()
+        job.restart('first')
+        job.restart('second')
+        await settle()
+        assert ran == ['second'] and not loop.errors, f'ran with {ran}; asyncio logged {loop.errors}'
+
+    run(scenario)
+
+
+def test_start_between_the_end_of_the_task_and_the_restart():
+    async def scenario(loop):
+        ran = []
+
+        @tasks.loop(seconds=5)
+        async def job(arg):
+            ran.append(arg)
+
+        task = job.start('old')
+        await settle()
+        ran.clear()
+        task.add_done_callback(lambda _: job.start('mine'))  # registered first, so called first
+        job.restart('restarted')
+        await settle()
+        assert ran == ['mine'] and not loop.errors, f'ran with {ran}; asyncio logged {loop.errors}'
+
+    run(scenario)
