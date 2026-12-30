@@ -146,6 +146,9 @@ But `setup` doesn't bring back what decorators had added. So the roll-back remem
   cancellation ends the hook that is running. If another clean-up hook then hangs, the operation may never end, and a
   second cancellation is needed. That one also ends all hooks that are left, each where it first waits. `asyncio.wait_for`
   and `asyncio.run` cancel only once. See `ExtHangOneCancel.cfg`.
+- If `teardown` unloads another extension in a task of its own and awaits that task, then the task counts its cancellations
+  from zero. The first one that reaches it ends only one hook, so a third cancellation may be needed, and one more for each
+  further task in between. An `await bot.unload_extension(...)` without a task doesn't have this limit.
 - **Worse than in the original library:** a program whose unload has two hanging hooks doesn't end by itself. Take an extension
   with two cogs whose `cog_unload` never returns, and a `main()` that ends while `unload_extension` still runs. Originally
   `asyncio.run` returned after 0.4 seconds, and half of the extension was left. Now it doesn't return: `asyncio.run` cancels

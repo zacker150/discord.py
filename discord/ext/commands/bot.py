@@ -42,6 +42,7 @@ from typing import (
     Mapping,
     List,
     Dict,
+    NoReturn,
     TYPE_CHECKING,
     Optional,
     Sequence,
@@ -160,6 +161,16 @@ def _copy_subcommands(group: GroupMixin[Any]) -> _Subcommands:
     return copies
 
 
+def _raise(error: BaseException) -> NoReturn:
+    # Raises an error that was caught before. If something else is being handled, then Python would
+    # replace the context, and with it the error that caused this one.
+    context = error.__context__
+    try:
+        raise error
+    finally:
+        error.__context__ = context
+
+
 class _CleanUp:
     """Runs steps of user code that all have to happen, although each of them can raise or be cancelled.
 
@@ -227,7 +238,7 @@ class _CleanUp:
 
     def finish(self) -> None:
         if self.error is not None:
-            raise self.error
+            _raise(self.error)
 
 
 def when_mentioned(bot: _Bot, msg: Message, /) -> List[str]:
@@ -442,7 +453,7 @@ class BotBase(GroupMixin[None]):
         finally:
             self.__places = {}
         if error is not None:
-            raise error
+            _raise(error)
 
     def hybrid_command(
         self,
@@ -1380,18 +1391,16 @@ class BotBase(GroupMixin[None]):
             if loaded is not None:
                 await self._unload_module(loaded, name, clean_up)
 
-            # a cancelled task has to end, but setup could take forever
-            if not clean_up.cancelled:
-                await self._roll_back(lib, name, modules, subcommands, clean_up.error)
-            clean_up.finish()
+            try:
+                clean_up.finish()
+            except Exception:
+                # if the old setup fails, then Python adds this error at the end of its context
+                await self._roll_back(lib, name, modules, subcommands)
+                raise
+            # no roll-back after a cancellation: the task has to end, but setup could take forever
 
     async def _roll_back(
-        self,
-        lib: types.ModuleType,
-        name: str,
-        modules: Dict[str, types.ModuleType],
-        subcommands: _Subcommands,
-        error: Optional[BaseException],
+        self, lib: types.ModuleType, name: str, modules: Dict[str, types.ModuleType], subcommands: _Subcommands
     ) -> None:
         # let's load it from our old compiled library.
         # its modules have to be back before that, since setup can import them
@@ -1415,7 +1424,6 @@ class BotBase(GroupMixin[None]):
             return
 
         # neither version works, so nothing may stay
-        clean_up.error.__context__ = error
         await self._unload_module(lib, name, clean_up)
         clean_up.finish()
 
