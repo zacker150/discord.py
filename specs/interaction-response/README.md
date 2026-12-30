@@ -11,8 +11,8 @@ can go wrong here happens between those two moments. The rest is in the error ha
 
 `InteractionResponse.tla` is a model of this in TLA+. TLC, its checker, tries every possible order of events.
 
-The model found nine bugs in commit `6a4a72e4`. The library now has fixes for all of them. "As written" in this file, in the
-model and in config names means that commit.
+The model found nine bugs in commit `6a4a72e4`. "As written" in this file, in the model and in config names means that commit.
+The library now has the fixes for all of them.
 
 ## What is modeled
 
@@ -35,13 +35,15 @@ can cancel a call wherever it waits. A cancelled request that was already on the
 
 *Private* means that only the user who ran the command can see the message (`ephemeral=True`).
 
-The constant `Fixed` lists the bugs treated as fixed. Empty means the code as written, all nine means the library now.
+The constant `Fixed` lists the bugs treated as fixed. Empty means the code as written, all nine means the library with
+all fixes.
 
 ## Bugs
 
 Commit `6a4a72e4` has these bugs, and line numbers are those of that commit. Line numbers without a file are in
-`discord/interactions.py`; the other response methods repeat the same lines. The tests show each bug with the real library,
-see [Tests](#tests).
+`discord/interactions.py`; the other response methods repeat the same lines.
+
+For each bug that is fixed, tests show it with the real library, see [Tests](#tests).
 
 | Name | What happens | Where | Trigger | Property violated | Config |
 | --- | --- | --- | --- | --- | --- |
@@ -56,6 +58,8 @@ see [Tests](#tests).
 | `DeleteNoise` | `delete_after` promises that a failed deletion is silently ignored. Only `HTTPException` is. Any other failure ends the task with an unhandled exception in the log. | `:1113`, `:1259`, `:1649`; `webhook/async_.py:976`; the same line in `message.py:1303` | The connection drops, a reply is not valid JSON, or `RateLimited` is raised (`max_ratelimit_timeout`) | `DeleteIsQuiet` | `MissingDeleteNoise` |
 
 ## Fixes
+
+This section describes the library with all nine fixes.
 
 **Existing code comes first.** An `except` clause that caught an error as written still catches it, and the fixes make no
 private message public. There is one known exception, a second delivery combined with a lost reply (see below).
@@ -86,7 +90,7 @@ So `Context` goes on only if the call is public and the accepted response is not
   the visibility that it asks for. After a defer, and for a private defer that lost, the `HTTPException` stays, see
   [below](#why-not-for-all-code).
 - `SendRoute`: `Context.send` catches the refusal and, if both answers above allow it, sends a follow-up. It rewinds
-  the files first, because the refused request has read them. The model has no files; a test covers this.
+  the files first, because the refused request has read them. The model has no files.
 - `TypingRoute` and `RetryReported`: `Context.typing` and `Context.defer` return under the same conditions. Follow-ups work
   then, and that is all a public defer is for. `Context.defer` still raises `InteractionResponded` if the interaction is
   known to be answered before the call, as documented.
@@ -135,20 +139,18 @@ visibility: a private one is public after a public defer, and a public one uses 
 messages would become public that were not (`MutantDoneWhenLost`, `MutantRespondedAfterDefer`).
 
 This is not a new kind of leak. The same user code publishes the same messages anyway, also as written, whenever the reply
-is *not* lost, and whenever the defer is known before the call instead of during it. `patterns.py` has 86 cases for the
-first idea and 56 for the second in which user code would newly publish something. In every one, the same code already
-publishes it in the run without the fault or the race. The fixes keep those cases as they are because a change of the
-library should not publish anything that it did not publish before. The price is that code on `interaction.response` still
-loses its answer in these cases.
+is *not* lost, and whenever the defer is known before the call instead of during it. The fixes keep those cases as they are
+because a change of the library should not publish anything that it did not publish before. The price is that code on
+`interaction.response` still loses its answer in these cases.
+
+`patterns.py`, see below, has 86 cases for the first idea and 56 for the second in which user code would newly publish
+something. In every one, the same code already publishes it in the run without the fault or the race.
 
 ### Common user code, before and after
 
-`patterns.py` runs common patterns of user code, public and private, in 9 situations: races, lost replies, and a second
-delivery. It covers slash commands, components, modals and autocomplete, and every first response that they allow, such as
-messages, edits, modals, and defers with and without "thinking". That gives 6,066 cases in both versions. No case breaks the
-two promises above, except 6 that are the known exception. 5,775 cases do not change at all. In the table, "message" stands
-for `response.send_message`, and `response.edit_message` and `response.send_modal` behave the same. "Loses" stands for a
-40060 because another response was accepted.
+"Before" is the code as written, and "after" is the library with all fixes. "Message" stands for `response.send_message`,
+and `response.edit_message` and `response.send_modal` behave the same. "Loses" stands for a 40060 because another response
+was accepted.
 
 | User code | Loses to a message of another task | Loses to a defer of another task | After its own lost reply | In a second delivery |
 | --- | --- | --- | --- | --- |
@@ -163,6 +165,11 @@ for `response.send_message`, and `response.edit_message` and `response.send_moda
 | `ctx.send()` | before: raises. After: the message is sent | the same, unless the defer is private | the same, unless the lost one was a private defer | same: raises |
 | `ctx.defer()`, `ctx.send()` | as above | as above | as above | same: raises |
 | `ctx.send(ephemeral=True)`, `ctx.defer(ephemeral=True)` | same: raises, for `send` also an `InteractionResponded` | same: raises | same: raises | same: raises |
+
+`patterns.py` compares two checkouts. It runs common patterns of user code, public and private, in 9 situations: races, lost
+replies, and a second delivery. It covers slash commands, components, modals and autocomplete, and every first response
+that they allow, such as messages, edits, modals, and defers with and without "thinking". That gives 6,066 cases. With all
+fixes, no case breaks the two promises above, except 6 that are the known exception. 5,775 cases do not change at all.
 
 ### What users would notice
 
@@ -234,7 +241,7 @@ adapter slept before it returned, with its lock held. A cancel in that sleep had
 
 - The lock was never released. A deletion, a follow-up or the whole command then waited forever. This is bug `LeakedLock`
   of the webhook rate limit model (`specs/webhook-ratelimit`).
-- The reply was read, but `_respond` never saw it. The acknowledgment was lost.
+- The reply was read, but the response object never saw it. The acknowledgment was lost.
 
 **`DeleteEnds`, `EveryCallReturns`, `CommandEnds` and `KnownIsRecorded` hold only with the fix of that model**, which the
 library has. It returns the reply at once, and remembers when the limit resets. The next request to the same webhook waits
@@ -256,7 +263,8 @@ used-up limit, and with a server that answers before the upload ends. There is n
 - `tests/test_interaction_end_to_end.py` logs a `Bot` in to a fake Discord on 127.0.0.1, which refuses second responses,
   drops connections and delivers events twice.
 
-They also cover what the model leaves out: files, cancelled error handlers, and the errors that asyncio logs.
+An error in the background, which the bot, asyncio or the fake server only logs, fails a test unless the test expects it.
+The tests also cover what the model leaves out: files and cancelled error handlers.
 
 ## Properties
 
@@ -404,8 +412,7 @@ wait like the second.
 - The first follow-up after a defer takes the defer's visibility, also if a public message comes first. Discord documents
   the first part.
 - The webhook limiter never sleeps between reading a reply and returning it (see above).
-- Nobody cancels the command's task itself. The faults in the model are timeouts around a single call. Tests cover a
-  cancelled error handler.
+- Nobody cancels the command's task itself. The faults in the model are timeouts around a single call.
 - Error handlers of slash commands and context menus answer through `interaction.response`, and follow up on
   `InteractionResponded` or on `HTTPException`. Those of hybrid commands use `Context.send`.
 - Nobody sets `Interaction.command_failed` before an error is raised. If `interaction_check` did both, the

@@ -10,8 +10,11 @@ A FakeClockLoop never sleeps: when nothing is ready to run, it jumps to the next
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
+import gc
 import json
+import logging
 import selectors
 import time
 from unittest import mock
@@ -267,18 +270,34 @@ async def outcome(coro):
     return 'returned'
 
 
-async def dispatch(bot, interaction):
-    """Runs the command as the gateway would; returns exceptions nobody handled."""
-    unhandled = []
+async def dispatch(bot, interaction, raises=()):
+    """Runs the command as the gateway would, and returns the errors that end its tasks. `raises` are their types."""
+    errors = []
     before = asyncio.all_tasks()
     bot.tree._from_interaction(interaction)
     while tasks := asyncio.all_tasks() - before:
-        unhandled += [r for r in await asyncio.gather(*tasks, return_exceptions=True) if isinstance(r, BaseException)]
-    return unhandled
+        errors += [r for r in await asyncio.gather(*tasks, return_exceptions=True) if isinstance(r, BaseException)]
+    assert [type(error) for error in errors] == list(raises), errors
+    return errors
 
 
-def code(e):
-    return getattr(e, 'code', None)
+@contextlib.contextmanager
+def no_errors_in_background(expected=()):
+    """An error that ends a task, or that the library or aiohttp catches, only gets into the log. Here it fails the test.
+
+    `expected` are the types of those that belong to the test.
+    """
+    records = []
+    handler = logging.Handler(logging.ERROR)
+    handler.emit = records.append
+    logging.getLogger().addHandler(handler)
+    try:
+        yield
+        gc.collect()  # asyncio logs the error when the task is freed
+    finally:
+        logging.getLogger().removeHandler(handler)
+    found = [record.exc_info and record.exc_info[0] for record in records]
+    assert found == list(expected), [(record.getMessage(), record.exc_info) for record in records]
 
 
 async def _alone(main):
@@ -288,7 +307,8 @@ async def _alone(main):
         left = asyncio.all_tasks() - {asyncio.current_task()}
         for task in left:
             task.cancel()
-        await asyncio.gather(*left, return_exceptions=True)
+        if left:
+            await asyncio.wait(left)  # and leave their errors to asyncio
 
 
 def run(main):
@@ -301,10 +321,11 @@ def run(main):
 
 
 def fake_clock(test):
-    """Runs an async test on a FakeClockLoop."""
+    """Runs an async test on a FakeClockLoop. It fails if there is an error in the background."""
 
     @functools.wraps(test)
     def wrapper(*args, **kwargs):
-        run(test(*args, **kwargs))
+        with no_errors_in_background():
+            run(test(*args, **kwargs))
 
     return wrapper

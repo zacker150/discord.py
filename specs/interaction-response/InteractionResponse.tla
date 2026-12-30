@@ -15,7 +15,7 @@
 (* between two such awaits is one action here.                              *)
 (*                                                                         *)
 (* Fixed is the set of bugs treated as fixed. {} is the library at commit   *)
-(* 6a4a72e4, "as written" below. The library now has all fixes.             *)
+(* 6a4a72e4, "as written" below.                                            *)
 (* Mutations adds deliberate mistakes, to show that properties can fail.    *)
 (***************************************************************************)
 EXTENDS Naturals

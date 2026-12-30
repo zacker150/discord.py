@@ -348,7 +348,7 @@ async def test_command_carries_on_if_the_reply_to_its_defer_is_lost(fault):
     async def go_error(ctx, error):
         errors.append(error)
 
-    assert await dispatch(bot, make_interaction(bot)) == []
+    await dispatch(bot, make_interaction(bot))
     assert errors == []
     assert session.visible == ['the answer']
 
@@ -396,7 +396,8 @@ async def test_second_delivery_shows_nothing(first, faults):
         await interaction.response.send_message('the answer')
     else:
         await dispatch(bot, interaction)
-    await dispatch(bot, twin)
+    # the error handler can't answer either
+    await dispatch(bot, twin, raises=[commands.CommandInvokeError])
     assert session.visible == ['the answer']
     assert not twin.response.is_done()
 
@@ -445,9 +446,9 @@ class Failing:
             if tree_handler is not None:
                 await tree_handler(error)
 
-    async def run(self):
+    async def run(self, raises=()):
         self.interaction = make_interaction(self.bot, kind=self.kind)
-        return await dispatch(self.bot, self.interaction)
+        return await dispatch(self.bot, self.interaction, raises)
 
 
 async def reraise(error):
@@ -465,7 +466,7 @@ async def break_down(error):
 @fake_clock
 async def test_error_handler_that_raises_the_error_again_runs_once():
     failing = Failing('command', reraise)
-    await failing.run()
+    await failing.run(raises=[app_commands.CommandInvokeError])
     assert [type(error) for error in failing.heard] == [app_commands.CommandInvokeError]
     assert failing.tree_heard == failing.heard
 
@@ -474,7 +475,7 @@ async def test_error_handler_that_raises_the_error_again_runs_once():
 @fake_clock
 async def test_tree_error_handler_that_raises_the_error_again_runs_once(kind):
     failing = Failing(kind, ignore, reraise)
-    unhandled = await failing.run()
+    unhandled = await failing.run(raises=[app_commands.CommandInvokeError])
     assert len(failing.heard) == 1
     assert failing.tree_heard == failing.heard
     assert unhandled == failing.heard  # guard: asyncio reports it
@@ -492,7 +493,7 @@ async def test_context_menu_error_handler_that_raises_again_ends_quietly(other):
         raise raised[0]
 
     failing = Failing('menu', raise_again)
-    assert await failing.run() == []
+    await failing.run()
     assert len(failing.heard) == 1
     assert failing.tree_heard == raised
 
@@ -506,7 +507,7 @@ async def test_context_menu_error_handler_does_not_hear_failed_checks():
         raise app_commands.CheckFailure
 
     failing.bot.tree.interaction_check = check
-    assert await failing.run() == []
+    await failing.run()
     assert failing.heard == []
     assert [type(error) for error in failing.tree_heard] == [app_commands.CheckFailure]
 
@@ -518,10 +519,9 @@ async def test_context_menu_error_handler_does_not_hear_failed_checks():
 @fake_clock
 async def test_tree_error_handler_runs_if_the_commands_own_fails(kind):
     failing = Failing(kind, break_down)
-    unhandled = await failing.run()
+    await failing.run(raises=[RuntimeError])
     assert [type(error) for error in failing.tree_heard] == [app_commands.CommandInvokeError]
     assert failing.tree_heard == failing.heard
-    assert [type(error) for error in unhandled] == [RuntimeError]
 
 
 @pytest.mark.parametrize('kind', ['command', 'menu'])
@@ -535,11 +535,11 @@ async def test_cancelled_error_handler_does_not_start_the_next_one(kind):
         await asyncio.sleep(1000)
 
     failing = Failing(kind, wait)
-    task = asyncio.create_task(failing.run())
+    task = asyncio.create_task(failing.run(raises=[asyncio.CancelledError]))
     await started.wait()
     (invoker,) = [task for task in asyncio.all_tasks() if task.get_name() == 'CommandTree-invoker']
     invoker.cancel()
-    assert [type(error) for error in await task] == [asyncio.CancelledError]
+    await task
     assert failing.tree_heard == []
 
 
@@ -569,7 +569,7 @@ class Hybrid:
 @fake_clock
 async def test_on_command_error_runs_if_the_hybrid_commands_own_handler_fails():
     hybrid = Hybrid(break_down)
-    await dispatch(hybrid.bot, make_interaction(hybrid.bot))
+    await dispatch(hybrid.bot, make_interaction(hybrid.bot), raises=[commands.CommandInvokeError])
     assert hybrid.heard == [commands.HybridCommandError]
 
 
@@ -620,7 +620,7 @@ async def test_command_failed_is_set_for_context_menus():
 async def test_command_failed_is_set_for_hybrid_commands(handler):
     hybrid = Hybrid(handler)
     interaction = make_interaction(hybrid.bot)
-    await dispatch(hybrid.bot, interaction)
+    await dispatch(hybrid.bot, interaction, raises=[commands.CommandInvokeError] * (handler is break_down))
     assert interaction.command_failed
 
 
@@ -668,21 +668,16 @@ async def follow_up_and_delete(ctx):  # WebhookMessage.delete
 @pytest.mark.parametrize('call', [send_and_delete, edit_and_delete, context_send_and_delete, follow_up_and_delete])
 @fake_clock
 async def test_failed_deletion_is_ignored(call, fault):
-    escaped = []
-    asyncio.get_running_loop().set_exception_handler(lambda loop, context: escaped.append(context))
     session = FakeSession()
     await call(await make_context(session))
     session.faults = [fault]
     await asyncio.sleep(10)
-    gc.collect()
     assert session.log[-1][0] == 'delete'
-    assert escaped == []
 
 
 @fake_clock
 async def test_failed_deletion_of_a_channel_message_is_ignored():
-    escaped, calls = [], []
-    asyncio.get_running_loop().set_exception_handler(lambda loop, context: escaped.append(context))
+    calls = []
 
     async def delete_message(*args, **kwargs):
         calls.append(args)
@@ -692,9 +687,7 @@ async def test_failed_deletion_of_a_channel_message_is_ignored():
     ctx.bot.http.delete_message = delete_message
     await discord.PartialMessage(channel=ctx.channel, id=77).delete(delay=5)
     await asyncio.sleep(10)
-    gc.collect()
     assert len(calls) == 1
-    assert escaped == []
 
 
 @fake_clock

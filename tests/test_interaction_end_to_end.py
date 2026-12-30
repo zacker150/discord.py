@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import gc
 import time
 
 import discord
@@ -13,6 +12,7 @@ from discord.ext import commands
 import pytest
 
 from fake_discord import CHANNEL, FakeDiscord, channel_data, json_response, member_data, message_data, slash_data
+from fake_interactions import no_errors_in_background
 
 
 class Discord(FakeDiscord):
@@ -98,17 +98,6 @@ class Bot(commands.Bot):
         self.heard.append(type(error))
 
 
-@contextlib.asynccontextmanager
-async def connect(monkeypatch, bot):
-    async with Discord.run(monkeypatch) as server, server.connected(bot) as user:
-        user.server = server
-        yield user
-
-
-def slash(name, author=1, **kwargs):
-    return slash_data(name, author, at=time.time(), **kwargs)  # older ones have expired
-
-
 async def end():
     """Wait for the commands that run, and then for their delete_after tasks."""
     for is_ours in (
@@ -117,6 +106,20 @@ async def end():
     ):
         while tasks := [task for task in asyncio.all_tasks() if is_ours(task)]:
             await asyncio.wait(tasks)
+
+
+@contextlib.asynccontextmanager
+async def connect(monkeypatch, bot, raises=()):
+    """`raises` are the types of the errors that end tasks of the bot."""
+    with no_errors_in_background(raises):
+        async with Discord.run(monkeypatch) as server, server.connected(bot) as user:
+            user.server = server
+            yield user
+            await end()
+
+
+def slash(name, author=1, **kwargs):
+    return slash_data(name, author, at=time.time(), **kwargs)  # older ones have expired
 
 
 def click(custom_id, author=1):
@@ -250,7 +253,8 @@ async def test_event_that_is_delivered_twice_is_answered_once(monkeypatch):
     async def work_error(ctx, error):
         await ctx.send('sorry')
 
-    async with connect(monkeypatch, bot) as user:
+    # the error handler can't answer either
+    async with connect(monkeypatch, bot, raises=[commands.CommandInvokeError]) as user:
         data = slash('work')
         await user.server.interact(data)
         await user.replied('the answer')
@@ -283,15 +287,13 @@ async def test_error_handler_that_raises_again_answers_once(monkeypatch, kind):
         await send('sorry')
         raise error
 
-    reports = []
-    asyncio.get_running_loop().set_exception_handler(lambda loop, context: reports.append(context))
-    async with connect(monkeypatch, bot) as user:
+    raises = [app_commands.CommandInvokeError] if kind == 'command' else []
+    async with connect(monkeypatch, bot, raises) as user:
         await user.server.interact(slash('work', target=2 if kind == 'menu' else None))
         await user.replied('sorry')
         await end()
         assert user.replies == []
         assert bot.heard == [app_commands.CommandInvokeError]
-    assert len(reports) == (kind == 'command')
 
 
 @pytest.mark.parametrize('kind', ['command', 'hybrid', 'text'])
@@ -305,7 +307,8 @@ async def test_global_error_handler_runs_if_the_commands_own_cannot_answer(monke
     async def work_error(ctx, error):
         raise RuntimeError('could not answer')
 
-    async with connect(monkeypatch, bot) as user:
+    raises = [RuntimeError if kind == 'command' else commands.CommandInvokeError]
+    async with connect(monkeypatch, bot, raises) as user:
         if kind == 'command':
 
             @bot.tree.command(name='work')
@@ -335,8 +338,6 @@ async def test_delete_after(monkeypatch, fault):
     async def work(ctx):
         await ctx.send('bye', delete_after=0.2)
 
-    reports = []
-    asyncio.get_running_loop().set_exception_handler(lambda loop, context: reports.append(context))
     async with connect(monkeypatch, bot) as user:
         user.server.faults = ['ok', fault, fault]
         await user.server.interact(slash('work'))
@@ -344,8 +345,6 @@ async def test_delete_after(monkeypatch, fault):
         await end()
         # aiohttp may send a deletion again by itself
         assert user.replies in (['deleted'], ['deleted'] * 2)
-    gc.collect()
-    assert reports == []
 
 
 @pytest.mark.asyncio
