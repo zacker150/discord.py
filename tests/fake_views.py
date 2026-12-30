@@ -97,6 +97,10 @@ class World:
         await asyncio.wait_for(until(self.client.is_ready), 60)
         self.channel = self.client.get_channel(CHANNEL)
 
+    @property
+    def store(self):
+        return self.state._view_store  # Client.clear makes a new one
+
     def anything_stored(self):
         return stored(self.client)
 
