@@ -17,6 +17,7 @@ from fake_voice_server import (
     PREPARE_TRANSITION,
     PROPOSALS,
     TRANSITION_READY,
+    WELCOME,
     FakeDiscord,
     Group,
     Peer,
@@ -71,6 +72,34 @@ async def test_bot_is_heard_after_its_own_commit(transition_id):
             voice.send(EXECUTE_TRANSITION, {'transition_id': transition_id})
         await voice.settle()
         assert await group.heard() == 'heard'
+
+
+@pytest.mark.parametrize('first', [0, 1])
+async def test_group_is_logged_once_its_keys_are_in_use(caplog, first):
+    def logged():
+        return [record.args for record in caplog.records if 'group ready' in record.msg]
+
+    async with FakeDiscord() as discord:
+        voice, group = await join(discord)
+        with caplog.at_level('INFO', logger='discord.voice_state'):
+            voice.send(WELCOME, numbered(first, group.add_bot()))
+            await voice.settle()
+            expected = [(1, group.alice.dave.voice_privacy_code)]
+            if first:
+                assert logged() == []
+                voice.send(EXECUTE_TRANSITION, {'transition_id': first})
+                await voice.settle()
+            assert logged() == expected
+
+            proposals, commit = group.add_bob()
+            voice.send(PROPOSALS, proposals)
+            voice.send(COMMIT, numbered(2, commit))
+            await voice.settle()
+            assert logged() == expected
+            group.alice.enter(commit=commit)
+            voice.send(EXECUTE_TRANSITION, {'transition_id': 2})
+            await voice.settle()
+            assert logged() == [*expected, (2, group.alice.dave.voice_privacy_code)]
 
 
 async def test_bot_stays_heard_through_a_whole_call():
