@@ -1208,6 +1208,8 @@ class DiscordVoiceWebSocket:
                     finally:
                         self.dave_mls_processing_ms = (time.perf_counter() - started) * 1000
                     state._prepare_transition(transition_id, state.dave_protocol_version)
+                    if transition_id == 0:
+                        state._transition_executed(state.dave_protocol_version)
             except Exception:
                 _log.exception('Failed to process MLS commit for transition id %d', transition_id)
                 await state._recover_from_invalid_commit(transition_id)
@@ -1231,6 +1233,8 @@ class DiscordVoiceWebSocket:
                     finally:
                         self.dave_mls_processing_ms = (time.perf_counter() - started) * 1000
                     state._prepare_transition(transition_id, state.dave_protocol_version)
+                    if transition_id == 0:
+                        state._transition_executed(state.dave_protocol_version)
             except Exception:
                 _log.exception('Failed to process MLS welcome for transition id %d', transition_id)
                 await state._recover_from_invalid_commit(transition_id)
