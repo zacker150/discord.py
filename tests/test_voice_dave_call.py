@@ -158,6 +158,34 @@ async def test_bot_is_heard_after_its_own_commit(transition_id):
         assert len(call.rules.commits) == 1
 
 
+@pytest.mark.parametrize('first, second', [(0, 2), (1, 2), (1, 0)])
+@pytest.mark.asyncio
+async def test_group_is_logged_once_its_keys_are_in_use(caplog, first, second):
+    def logged():
+        return [record.args for record in caplog.records if 'group ready' in record.msg]
+
+    async with Call() as call:
+        link, group = await join(call)
+        call.rules.dave.others_ready = False
+        with caplog.at_level('INFO', logger='discord.voice_state'):
+            link.push(group.start())
+            await admit(link, group, first)
+            expected = [(1, group.alice.dave.voice_privacy_code)]
+            if first:
+                assert logged() == []
+                await execute(call)
+                call.rules.dave.others_ready = False
+            assert logged() == expected
+
+            commit = send_bob(call, group, second)
+            await settled(link)
+            group.alice.enter(commit=commit)
+            if second:
+                assert logged() == expected
+                await execute(call)
+            assert logged() == [*expected, (2, group.alice.dave.voice_privacy_code)]
+
+
 @pytest.mark.asyncio
 async def test_bot_stays_heard_through_a_whole_call():
     async with Call(legacy=True) as call:
