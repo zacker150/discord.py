@@ -8,7 +8,7 @@ import asyncio
 import pytest
 
 from fakes.clock import until
-from fakes.voice import Call
+from fakes.voice import Call, VoiceServer
 from test_socket_reader import limit_select
 
 PLAIN = dict(legacy=True, peer_version=0)  # No end-to-end encryption
@@ -47,3 +47,21 @@ async def test_a_listener_for_one_packet_hides_it_from_nobody():  # SkippedListe
             call.say(packet)
         await asyncio.wait_for(until(lambda: b'audio 2' in heard), 5)
         assert heard == [b'audio 1', b'audio 2']
+
+
+@pytest.mark.asyncio
+async def test_a_moved_bot_tells_the_new_server_its_own_answer():  # StaleAnswer
+    async with Call(sees_port=1111, **PLAIN) as old, VoiceServer(place=old.place, sees_port=2222, **PLAIN) as new:
+        await old.join(reconnect=False)
+        assert old.rules.chosen['port'] == 1111
+        await asyncio.sleep(0.4)  # The reader finishes its last look at the socket. Nobody listens now.
+        # A slow answer makes the bot ask twice, and this is the answer to the second question.
+        old.say(old.discovery(old.rules.datagrams[0], old.rules.source)[0])
+        await asyncio.sleep(0.1)
+        old.client.http.ws_connect = new.connect
+        old.queue([new.allocate()])
+        await asyncio.wait_for(until(lambda: new.rules.chosen or new.place.violations), 5)
+        assert not new.place.violations
+        assert new.rules.chosen['port'] == 2222
+        await asyncio.wait_for(until(old.bot.is_connected), 5)
+        await old.bot.disconnect()
