@@ -14,7 +14,8 @@
 (* Asyncio switches tasks only at an await that suspends, so everything     *)
 (* between two such awaits is one action here.                              *)
 (*                                                                         *)
-(* Fixed is the set of bugs treated as fixed. {} is the code as written.    *)
+(* Fixed is the set of bugs treated as fixed. {} is the library at commit   *)
+(* 6a4a72e4, "as written" below. The library now has all fixes.             *)
 (* Mutations adds deliberate mistakes, to show that properties can fail.    *)
 (***************************************************************************)
 EXTENDS Naturals
@@ -60,10 +61,10 @@ VARIABLES
   age,      \* 0: under 3 s, 1: over 3 s, 2: over 15 minutes
   \* ---- InteractionResponse, one per object ----
   rtype,    \* _response_type
-  unclear,  \* proposed: a request ended without an answer from Discord
-  ack,      \* proposed: and a later one got 40060, so it was accepted; only
-            \* Context asks for this
-  hides,    \* proposed: _private_defer, the accepted one is or may be private
+  unclear,  \* _unclear: a request ended without an answer from Discord
+  ack,      \* _acknowledged: and a later one got 40060, so it was accepted;
+            \* only Context asks for this
+  hides,    \* _private_defer: the accepted one is or may be private
   \* ---- the webhook adapter's locks ----
   http,     \* holder for the callback route
   hook,     \* holder for the follow-up route, also used by deletions
@@ -488,11 +489,13 @@ HandlerEnds ==
   /\ UNCHANGED <<Rest, call, cmdKind, failed, checked, runs>>
 
 \* CommandTree.on_error, which may re-raise; Bot.on_command_error runs in a task
-\* of its own.
+\* of its own. An error that a slash command's handler raised goes on after it. The
+\* one of a context menu's handler was given to CommandTree.on_error, and ends there.
 GlobalHandler ==
   /\ stage \in {"e1", "e2"} /\ eRuns' = eRuns + 1
   /\ \E again \in (IF cmdKind = "hybrid" THEN {FALSE} ELSE BOOLEAN) :
-        stage' = IF stage = "e1" /\ (again \/ err = "app") THEN Leaves ELSE "end"
+        stage' = IF stage = "e1" /\ (again \/ (err = "app" /\ cmdKind # "menu"))
+                 THEN Leaves ELSE "end"
   /\ flag' = (flag \/ stage' # "end")
   /\ err' = No
   /\ UNCHANGED <<Rest, call, cmdKind, failed, checked, hRuns>>

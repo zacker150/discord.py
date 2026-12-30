@@ -1,7 +1,7 @@
 """Does anything suspend between reading the reply to a callback request and returning it to the caller?
 
 A cancel in such a suspension loses an answer that was already read. This uses the real aiohttp client, and a real aiohttp
-server on 127.0.0.1. DISCORD_PY names the checkout to test, as in repro.py.
+server on 127.0.0.1. It tests the checkout that PYTHONPATH names.
 """
 
 import asyncio
@@ -9,8 +9,8 @@ import io
 
 import aiohttp
 from aiohttp import web
-from fake_discord import AsyncWebhookAdapter, discord
 
+import discord
 from discord.http import Route
 from discord.webhook import async_
 
@@ -65,7 +65,7 @@ async def measure(session, upload):
         fields.append({'name': 'files[0]', 'value': files[0].fp, 'filename': 'f'})
     route = Route('POST', '/callback', webhook_id=1, webhook_token='token')
     try:
-        await Steps(AsyncWebhookAdapter().request(route, session=session, multipart=fields, files=files))
+        await Steps(async_.AsyncWebhookAdapter().request(route, session=session, multipart=fields, files=files))
     except discord.HTTPException as e:
         return e.code, late
     return 'ok', late

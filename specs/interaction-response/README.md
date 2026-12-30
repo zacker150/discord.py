@@ -7,9 +7,12 @@ first is accepted, the bot may send *follow-ups* for 15 minutes. A common first 
 
 The library remembers whether the initial response is done in one field, `InteractionResponse._response_type`.
 `is_done()` reads it. The field is checked before the request is sent and set after the reply arrives. Most of what
-goes wrong here happens between those two moments. The rest is in the error handlers that run afterwards.
+can go wrong here happens between those two moments. The rest is in the error handlers that run afterwards.
 
 `InteractionResponse.tla` is a model of this in TLA+. TLC, its checker, tries every possible order of events.
+
+The model found nine bugs in commit `6a4a72e4`. The library now has fixes for all of them. "As written" in this file, in the
+model and in config names means that commit.
 
 ## What is modeled
 
@@ -32,12 +35,13 @@ can cancel a call wherever it waits. A cancelled request that was already on the
 
 *Private* means that only the user who ran the command can see the message (`ephemeral=True`).
 
-The constant `Fixed` lists the bugs treated as fixed. Empty means the code as written.
+The constant `Fixed` lists the bugs treated as fixed. Empty means the code as written, all nine means the library now.
 
 ## Bugs
 
-All are reproduced against the real library by `repro/repro.py`. Only the network and the clock are fake.
-Line numbers without a file are in `discord/interactions.py`; the other response methods repeat the same lines.
+Commit `6a4a72e4` has these bugs, and line numbers are those of that commit. Line numbers without a file are in
+`discord/interactions.py`; the other response methods repeat the same lines. The tests show each bug with the real library,
+see [Tests](#tests).
 
 | Name | What happens | Where | Trigger | Property violated | Config |
 | --- | --- | --- | --- | --- | --- |
@@ -51,14 +55,9 @@ Line numbers without a file are in `discord/interactions.py`; the other response
 | `FailedFlag` | `Interaction.command_failed` stays `False` for a failed context menu command, and for a hybrid whose error handler raises. | `tree.py:1240`; `hybrid.py:540` | Any failing context menu; a hybrid's handler that fails | `FlagIsRight` | `MissingFailedFlag`, `MissingFailedFlagMenu` |
 | `DeleteNoise` | `delete_after` promises that a failed deletion is silently ignored. Only `HTTPException` is. Any other failure ends the task with an unhandled exception in the log. | `:1113`, `:1259`, `:1649`; `webhook/async_.py:976`; the same line in `message.py:1303` | The connection drops, a reply is not valid JSON, or `RateLimited` is raised (`max_ratelimit_timeout`) | `DeleteIsQuiet` | `MissingDeleteNoise` |
 
-## Proposed fixes
+## Fixes
 
-The model describes these. `proposed/fixes.patch` is a prototype. It goes on top of the webhook limiter's fix:
-`specs/webhook-ratelimit/fix.patch` of branch `tla/webhook-ratelimit`, commit `b6275b8a`. Neither is applied to the library.
-With both, `repro.py --fixed` shows none of the bugs, all 416 existing tests pass, and so do the 118 tests of the limiter's
-fix. Pyright 1.1.394, the version CI pins, reports no errors.
-
-**Existing code comes first.** An `except` clause that catches an error today still catches it, and the patch makes no
+**Existing code comes first.** An `except` clause that caught an error as written still catches it, and the fixes make no
 private message public. There is one known exception, a second delivery combined with a lost reply (see below).
 
 **40060 proves that a response was accepted, not whose.** So the library never reports success after 40060. `Context` can
@@ -70,35 +69,45 @@ go on with a follow-up instead, if two questions allow it.
 - a request of this object ended without a clear answer: a timeout, a dropped connection, an unreadable reply or a 5xx.
 
 A definite refusal, such as 50035 for an invalid body, is no evidence. A 40060 without evidence means that someone else
-answered, for example the handler of a second delivery of the same event. The second run then stops there, as it does
-today.
+answered, for example the handler of a second delivery of the same event. The second run then stops there, as it
+always did.
 
 *Could something private become public, or lose its place?* The first follow-up after a defer has the defer's visibility.
 So `Context` goes on only if the call is public and the accepted response is not a private defer and cannot be one.
 
 - `LostAck`: a new method, `_respond`, sends every initial response. It notes a request that ended without a clear answer
   in `_unclear`. A later 40060 then sets `_acknowledged`. Only `Context` asks for it. `is_done()` and `type` stay as they
-  are today. If the adapter retries inside one call, only the adapter knows of the first attempt. It passes that on with
+  were. If the adapter retries inside one call, only the adapter knows of the first attempt. It passes that on with
   an attribute of the exception, `HTTPException._unclear`. This takes a few lines in `AsyncWebhookAdapter.request` and one
-  attribute in `errors.py`. **Code that uses `interaction.response` directly still has this bug.** `is_done()` cannot
-  become true for it: code that then follows up would publish private messages (`MutantDoneWhenLost`).
+  attribute in `errors.py`. **Code that uses `interaction.response` directly still has this bug**, see
+  [below](#why-not-for-all-code).
 - `InFlight`: `_respond` raises `InteractionResponded` for 40060 if a *message* of the same object, or another response
   that is not a defer, was accepted. Code answers that exception with a follow-up, and only here the follow-up surely has
-  the visibility that it asks for. After a defer, and for a private defer that lost, the `HTTPException` stays.
-- `SendRoute`: `Context.send` catches the refusal and, if both answers above allow it, sends a follow-up. It must rewind
-  the files first, because the refused request has read them. TLC cannot see that; the prototype showed it.
+  the visibility that it asks for. After a defer, and for a private defer that lost, the `HTTPException` stays, see
+  [below](#why-not-for-all-code).
+- `SendRoute`: `Context.send` catches the refusal and, if both answers above allow it, sends a follow-up. It rewinds
+  the files first, because the refused request has read them. The model has no files; a test covers this.
 - `TypingRoute` and `RetryReported`: `Context.typing` and `Context.defer` return under the same conditions. Follow-ups work
   then, and that is all a public defer is for. `Context.defer` still raises `InteractionResponded` if the interaction is
   known to be answered before the call, as documented.
 - `HandlerTwice`: the task that runs `_call` passes an `AppCommandError` to `_dispatch_error` only if
-  `Interaction.command_failed` is still false. If it is true, the handlers have run already. This needs `FailedFlag`.
-- `OnErrorSkipped`: call the global handler in a `finally`, in `_call`, `_call_context_menu` and `Command.dispatch_error`.
-  The last one also changes prefix commands, which have the same gap.
-- `FailedFlag`: set `command_failed` in `_call_context_menu`, and in the `finally` of `_invoke_with_namespace`.
+  `Interaction.command_failed` is still false. If it is true, the handlers have run already.
+- `OnErrorSkipped`: `_call` and `_call_context_menu` run the global handler after the command's own one returned or raised an
+  `Exception`. They don't if the task was cancelled: a handler that starts then would delay the shutdown of the bot. In
+  `Command.dispatch_error`, the global handler is an event with a task of its own, so a `finally` is enough. This one also
+  changes prefix commands, which had the same gap.
+- An `AppCommandError` that a context menu's own handler raises goes to `CommandTree.on_error` instead of the original
+  error, and ends there, as it always did. For slash commands, `CommandTree.on_error` gets the original error, and the new
+  one stays with the task. asyncio logs it, as it always did.
+- `FailedFlag`: `command_failed` is set in `_call_context_menu`, and in the `finally` of `_invoke_with_namespace`.
 - `DeleteNoise`: `except Exception` instead of `except HTTPException` in the five deletion tasks.
 
+`HandlerTwice` and `OnErrorSkipped` belong together. With only the first, a handler that raises the error again would keep
+`CommandTree.on_error` from running. With only the second, `CommandTree.on_error` would run twice for it. `HandlerTwice` also
+needs `FailedFlag` for context menus.
+
 A context menu's own handler still hears only failures of the menu itself. An error raised by
-`CommandTree.interaction_check` goes to `CommandTree.on_error` alone, as it does today.
+`CommandTree.interaction_check` goes to `CommandTree.on_error` alone, as it always did.
 
 There is no lock in `InteractionResponse`. The adapter already sends these requests one at a time, and 40060 tells
 the loser. A lock would add a deadlock: a translator that answers the interaction inside `autocomplete()` would wait for
@@ -111,14 +120,35 @@ private and derives from both, so either `except` clause catches it, in either o
 `response` of the refusal, and `interaction`. It can be copied, and pickled if its attributes can. The documentation of
 `InteractionResponded` says when it is an `HTTPException`.
 
-An `InteractionResponded` that is raised before any request is as plain as today. Errors other than 40060 keep their
+An `InteractionResponded` that is raised before any request is as plain as ever. Errors other than 40060 keep their
 class, so `except NotFound` still catches 10062.
+
+### Why not for all code
+
+Two fixes could go further, but don't:
+
+- `is_done()` could become true once a refusal proved that a lost response was accepted.
+- `InteractionResponded` could also be raised by a response that loses to a *defer* of the same object.
+
+Both would make existing user code follow up where it always got an error. After a defer, the first follow-up has the defer's
+visibility: a private one is public after a public defer, and a public one uses up the private place of a private defer. So
+messages would become public that were not (`MutantDoneWhenLost`, `MutantRespondedAfterDefer`).
+
+This is not a new kind of leak. The same user code publishes the same messages anyway, also as written, whenever the reply
+is *not* lost, and whenever the defer is known before the call instead of during it. `patterns.py` has 86 cases for the
+first idea and 56 for the second in which user code would newly publish something. In every one, the same code already
+publishes it in the run without the fault or the race. The fixes keep those cases as they are because a change of the
+library should not publish anything that it did not publish before. The price is that code on `interaction.response` still
+loses its answer in these cases.
 
 ### Common user code, before and after
 
-`repro/patterns.py` runs 12 patterns of user code in 6 situations, after each of 4 first responses, public and private:
-552 cases in both versions. No case breaks the two promises above, except 2 that are the known exception. 502 cases do not
-change at all. "Message" stands for `response.send_message`, "loses" for a 40060 because another response was accepted.
+`patterns.py` runs common patterns of user code, public and private, in 9 situations: races, lost replies, and a second
+delivery. It covers slash commands, components, modals and autocomplete, and every first response that they allow, such as
+messages, edits, modals, and defers with and without "thinking". That gives 6,066 cases in both versions. No case breaks the
+two promises above, except 6 that are the known exception. 5,775 cases do not change at all. In the table, "message" stands
+for `response.send_message`, and `response.edit_message` and `response.send_modal` behave the same. "Loses" stands for a
+40060 because another response was accepted.
 
 | User code | Loses to a message of another task | Loses to a defer of another task | After its own lost reply | In a second delivery |
 | --- | --- | --- | --- | --- |
@@ -139,7 +169,8 @@ change at all. "Message" stands for `response.send_message`, "loses" for a 40060
 - Public `Context.send`, `Context.defer` and `Context.typing` succeed in the cases listed under bugs.
 - A response that loses to a message of another task raises an error that is also an `InteractionResponded`. An
   `except InteractionResponded` clause that comes before `except HTTPException` now runs instead of it.
-- `CommandTree.on_error` runs in cases where it was skipped, and once where it ran twice.
+- `CommandTree.on_error` runs in cases where it was skipped, and once where it ran twice. The same goes for the command's
+  own handler, which does not run again if it raises the error again.
 - `on_command_error` also runs, with the original error, if the command's own error handler raises. This holds for prefix
   commands as well as hybrid ones.
 - `Interaction.command_failed` is true for failed context menu commands.
@@ -157,20 +188,20 @@ change at all. "Message" stands for `response.send_message`, "loses" for a 40060
 - **A second delivery can use up a private follow-up.** This is the same case with a private defer: the first delivery
   defers privately, and the second one's public `ctx.send()` gets no clear answer at first. Its follow-up takes the private
   place, and the first delivery's next message is public unless it asks to be private itself
-  (`LimitDuplicateTakesPrivate`). It is the one known way in which the patch can make a private message public. It needs
+  (`LimitDuplicateTakesPrivate`). It is the one known way in which the fixes can make a private message public. It needs
   a double delivery and a lost reply at once. Closing it would mean never to follow up on a lost reply, which is what
   `LostAck` is about.
 - **A private answer is held back when in doubt.** `ctx.send(ephemeral=True)` still raises if it is refused, also in an
   error handler. So does a public one that loses to a private defer, or that comes after a private defer with a lost
-  reply. The user may keep seeing "thinking…", as today (`LimitPrivateAnswerHeldBack`).
-- **Code that uses `interaction.response` directly still loses its answer** after a lost reply, as today. `is_done()` stays
+  reply. The user may keep seeing "thinking…", as before (`LimitPrivateAnswerHeldBack`).
+- **Code that uses `interaction.response` directly still loses its answer** after a lost reply, as before. `is_done()` stays
   false, and every later response gets 40060 (`LimitUserCodeAnswerLost`). `interaction.followup.send` would work.
 - **A message can be lost if Discord answers 10062.** A response is accepted, its reply is lost, and the bot answers
   again more than 3 seconds later. The model covers two possible answers. With 40060 the message goes out as a follow-up.
   With 10062 ("Unknown interaction") the library cannot tell this from an interaction that was never answered, so
   `ctx.send()` raises. `LimitLateUnknown` shows it. **Which one Discord sends has not been verified.**
 
-These privacy problems exist today, and the patch does not change them. `LimitNeverPublic` shows that they need no fault:
+These privacy problems are older than the fixes, which do not change them. `LimitNeverPublic` shows that they need no fault:
 
 - `ctx.send(ephemeral=True)` after a known public defer is public.
 - A public `ctx.send()` after a known private defer uses up the private follow-up. The next message is public unless it
@@ -198,25 +229,34 @@ Each of these fails in the model.
 
 ## Depends on the webhook limiter
 
-When a reply says that the rate limit is used up, the adapter of today sleeps before it returns, with its lock held. A
-cancel in that sleep has two effects:
+Every response goes through `AsyncWebhookAdapter.request`. As written, when a reply said that the rate limit was used up, the
+adapter slept before it returned, with its lock held. A cancel in that sleep had two effects:
 
-- The lock is never released. A deletion, a follow-up or the whole command then waits forever. This is bug `LeakedLock`
-  of the webhook rate limit model (branch `tla/webhook-ratelimit`, `specs/webhook-ratelimit`).
-- The reply was read, but `_respond` never sees it. The acknowledgment is lost.
+- The lock was never released. A deletion, a follow-up or the whole command then waited forever. This is bug `LeakedLock`
+  of the webhook rate limit model (`specs/webhook-ratelimit`).
+- The reply was read, but `_respond` never saw it. The acknowledgment was lost.
 
-**`DeleteEnds`, `EveryCallReturns`, `CommandEnds` and `KnownIsRecorded` hold only with the fix of that model.** It returns
-the reply at once, and remembers when the limit resets. The next request to the same webhook waits for that time before it
-is sent. The constant `Limiter` selects one of them: `asis` or `fixed`. `LimiterDelete`, `LimiterCall`, `LimiterCommand` and
-`LimiterForgets` show the four failures.
+**`DeleteEnds`, `EveryCallReturns`, `CommandEnds` and `KnownIsRecorded` hold only with the fix of that model**, which the
+library has. It returns the reply at once, and remembers when the limit resets. The next request to the same webhook waits
+for that time before it is sent. The constant `Limiter` selects one of them: `asis` or `fixed`. `LimiterDelete`,
+`LimiterCall`, `LimiterCommand` and `LimiterForgets` show the four failures of the old one.
 
 The wait of the fixed limiter is not a step of its own here. Discord has not seen the waiting request, so it is in the state
 `post`, or `follow` for a follow-up. A cancel there is covered: in `post` it may leave a request that never arrives.
 
-With that fix, nothing suspends between reading the reply and recording it. `repro/suspensions.py` counts suspensions with
-a real aiohttp client and server on this machine (aiohttp 3.14.5), for both statuses, with and without an upload, and
-with a server that answers before the upload ends. With today's adapter there is one if the limit is used up. With both
-patches there is none.
+With that fix, nothing suspends between reading the reply and recording it. `suspensions.py` counts suspensions with a real
+aiohttp client and server on this machine (aiohttp 3.14.5), for both statuses, with and without an upload, with and without a
+used-up limit, and with a server that answers before the upload ends. There is none.
+
+## Tests
+
+- `tests/test_interaction_responses.py` tests each fix with a real `Bot`. The network and the clock are fake
+  (`tests/fake_interactions.py`), so faults and timeouts happen exactly where a test wants them. Its sections are named after
+  the bugs. Tests marked "Guard" also pass without the fixes: they keep what the fixes must not change.
+- `tests/test_interaction_end_to_end.py` logs a `Bot` in to a fake Discord on 127.0.0.1, which refuses second responses,
+  drops connections and delivers events twice.
+
+They also cover what the model leaves out: files, cancelled error handlers, and the errors that asyncio logs.
 
 ## Properties
 
@@ -230,8 +270,8 @@ patches there is none.
 | `TypingNotRefused` | The same for `ctx.typing()`. |
 | `DeferCarriesOn` | The same for `ctx.defer()`, for a response it learned of during the call. |
 | `DeferIsTrue` | When `ctx.defer()` returns, follow-ups work. When `ctx.defer(ephemeral=True)` returns, they are private. |
-| `FallbackKeepsPrivate` | When a call goes on after a refusal and would not today, it never makes a private message public, and never uses up the private follow-up that another task was promised. This covers `Context` and user code that catches `InteractionResponded`. Excepted is a second delivery with a request that got no clear answer. |
-| `DuplicateStaysSilent` | An object whose requests all got clear answers never goes on after another object's response, unless user code does so today. |
+| `FallbackKeepsPrivate` | When a call goes on after a refusal and would not as written, it never makes a private message public, and never uses up the private follow-up that another task was promised. This covers `Context` and user code that catches `InteractionResponded`. Excepted is a second delivery with a request that got no clear answer. |
+| `DuplicateStaysSilent` | An object whose requests all got clear answers never goes on after another object's response, unless user code does so as written, too. |
 | `SuccessIsReal` | An initial response that reports success was accepted. |
 | `TwiceOnlyAfterLostReply` | One `send` call shows its message twice only if the reply to its first copy was lost. It says nothing about two deliveries; `DuplicateStaysSilent` does. |
 | `FollowUpAfterAccept` | No follow-up is sent before Discord accepted a response. |
@@ -242,7 +282,7 @@ patches there is none.
 | `DeleteIsQuiet` | A failed `delete_after` never becomes an unhandled exception. |
 | `EveryCallReturns` | Liveness: every library call ends. |
 | `CommandEnds`, `DeleteEnds` | Liveness: the command task and the deletion task end. |
-| `UserGetsAnswer` | Liveness: after an accepted defer the user eventually gets a message, unless the error handler's own answer was hit by a fault or held back for privacy, was refused to user code as it is today, or time ran out. After `interaction_check` refused a context menu, only `CommandTree.on_error` can answer; that answer is not modeled. |
+| `UserGetsAnswer` | Liveness: after an accepted defer the user eventually gets a message, unless the error handler's own answer was hit by a fault or held back for privacy, was refused to user code as before, or time ran out. After `interaction_check` refused a context menu, only `CommandTree.on_error` can answer; that answer is not modeled. |
 | `UserGetsAnswerOrLate` | The same, but excusing an answer refused with 10062. |
 
 Fairness: a task that can run eventually runs, and a request is eventually answered or fails. The model never forces a
@@ -256,11 +296,11 @@ Every config gave the expected result. A failing run stops early, so its state c
 | --- | --- | --- | ---: | ---: |
 | `InteractionResponse` | every bug fixed; slash and hybrid commands | no error | 425,701 | 03min 46s |
 | `Privacy` | every bug fixed; private and public calls; hybrid commands | no error | 509,931 | 04min 32s |
-| `ContextMenu` | every bug fixed; context menus | no error | 67,712 | 26s |
+| `ContextMenu` | every bug fixed; context menus | no error | 67,712 | 58s |
 | `DuplicateEvent` | every bug fixed; Discord delivers the event twice; hybrid commands | no error | 209,363 | 05min 43s |
 | `LateUnknown` | every bug fixed; Discord answers 10062 after 3 seconds | no error | 260,776 | 06min 52s |
 | `UserCode` | every bug fixed; user code that catches errors and follows up; safety only | no error | 1,991,525 | 59s |
-| `DuplicateEveryCall` | every bug fixed; the event is delivered twice; public and private calls, all kinds of command; safety only | no error | 1,383,719 | 38s |
+| `DuplicateEveryCall` | every bug fixed; the event is delivered twice; public and private calls, all kinds of command; safety only | no error | 1,383,719 | 01min 07s |
 | `DuplicateUserCode` | every bug fixed; the event is delivered twice; user code that catches errors and follows up; safety only | no error | 2,064,234 | 01min 02s |
 | `LimiterToday` | every bug fixed, but not the limiter's; safety without `KnownIsRecorded` | no error | 294,070 | 11s |
 | `AsWrittenCoverage` | nothing fixed; only types and termination are checked, so the whole state space is visited | no error | 226,473 | 01min 08s |
@@ -273,10 +313,10 @@ Every config gave the expected result. A failing run stops early, so its state c
 | `MissingSendRoute` | all but `SendRoute` | fails `SendNotLost` | 5,764 | 02s |
 | `MissingTypingRoute` | all but `TypingRoute` | fails `TypingNotRefused` | 4,233 | 02s |
 | `MissingInFlight` | all but `InFlight` | fails `RightException` | 12,684 | 02s |
-| `MissingHandlerTwice` | all but `HandlerTwice` | fails `HandlersRunOnce` | 24,223 | 03s |
+| `MissingHandlerTwice` | all but `HandlerTwice` | fails `HandlersRunOnce` | 16,474 | 10s |
 | `MissingOnErrorSkipped` | all but `OnErrorSkipped` | fails `GlobalHandlerHears` | 4,773 | 02s |
 | `MissingFailedFlag` | all but `FailedFlag` | fails `FlagIsRight` | 10,975 | 02s |
-| `MissingFailedFlagMenu` | all but `FailedFlag` | fails `FlagIsRight` | 10,723 | 02s |
+| `MissingFailedFlagMenu` | all but `FailedFlag` | fails `FlagIsRight` | 12,651 | 12s |
 | `MissingDeleteNoise` | all but `DeleteNoise` | fails `DeleteIsQuiet` | 14,775 | 02s |
 | `LimitUserCodeAnswerLost` | every bug fixed; a limit of the design | fails `UserGetsAnswerAnyway` | 68,691 | 08s |
 | `LimitShownTwice` | every bug fixed; a limit of the design | fails `NeverTwice` | 9,899 | 02s |
@@ -299,7 +339,7 @@ Every config gave the expected result. A failing run stops early, so its state c
 | `MutantRespondedAfterDefer` | every bug fixed, plus a wrong idea | fails `FallbackKeepsPrivate` | 14,434 | 02s |
 | `MutantDoneWhenLost` | every bug fixed, plus a wrong idea | fails `FallbackKeepsPrivate` | 52,994 | 03s |
 | `MutantDeferIsTrue` | every bug fixed, plus a wrong idea | fails `DeferIsTrue` | 4,369 | 01s |
-| `MutantMenuHearsChecks` | every bug fixed, plus a wrong idea | fails `MenuHandlerHearsMenu` | 389 | 01s |
+| `MutantMenuHearsChecks` | every bug fixed, plus a wrong idea | fails `MenuHandlerHearsMenu` | 364 | 04s |
 | `MutantGuessType` | every bug fixed, plus a wrong idea | fails `RecordedTypeIsRight` | 4,636 | 02s |
 | `MutantNaiveClaim` | every bug fixed, plus a wrong idea | fails `DoneMeansAccepted` | 2 | 01s |
 | `MutantNaiveClaimFollowUp` | every bug fixed, plus a wrong idea | fails `FollowUpAfterAccept` | 436 | 01s |
@@ -308,27 +348,18 @@ Every config gave the expected result. A failing run stops early, so its state c
 
 ```
 cd specs/interaction-response
-python run_all.py <path to tlc.py>                        # every config, compared with the expected result; `-j 8` runs 8 at once
-python <path to tlc.py> -config MissingLostAck.cfg InteractionResponse.tla      # one config
-../../.venv/Scripts/python repro/repro.py                 # the bugs, in this checkout
-DISCORD_PY=<checkout with both patches> ../../.venv/Scripts/python repro/repro.py --fixed
-../../.venv/Scripts/python repro/patterns.py ../.. <checkout with both patches>     # user code, before and after
-DISCORD_PY=<checkout> ../../.venv/Scripts/python repro/suspensions.py
+java -cp tla2tools.jar tlc2.TLC -config MissingLostAck.cfg InteractionResponse.tla      # one config
+python run_all.py "java -cp tla2tools.jar tlc2.TLC"                       # every config, compared with the expected result
+python patterns.py <checkout of 6a4a72e4> <this checkout>                 # user code, before and after
+PYTHONPATH=<this checkout> python suspensions.py
+cd <this checkout>
+python -m pytest tests/test_interaction_responses.py tests/test_interaction_end_to_end.py
 ```
-
-A checkout with both patches:
-
-```
-git show b6275b8a:specs/webhook-ratelimit/fix.patch | git apply
-git apply specs/interaction-response/proposed/fixes.patch
-```
-
-`tlc.py` only wraps `java -cp tla2tools.jar tlc2.TLC`.
 
 ## Is the model big enough?
 
 `run_all.py` reports with `-coverage 1` which actions TLC never took in a config that passes. Each action is taken in some
-passing config. `Sleep` and `LimitOver` exist only with today's limiter, in `LimiterToday`. `CheckRaise` does not apply to
+passing config. `Sleep` and `LimitOver` exist only with the old limiter, in `LimiterToday`. `CheckRaise` does not apply to
 hybrid commands, so `Privacy` and `DuplicateEvent` never take it.
 
 Each property fails in some config above, with two exceptions. `TwiceOnlyAfterLostReply` and `UserGetsAnswerOrLate` are
@@ -355,7 +386,7 @@ wait like the second.
 ## Looked like bugs, but aren't
 
 - **The `delete_after` task has no reference in the library.** Python may collect such a task. Here the event loop holds
-  the timer or the socket it waits for, so it survives. `repro.py` checks this with forced collections.
+  the timer or the socket it waits for, so it survives. A test checks this with forced collections.
 - **`delete_after` longer than 15 minutes never deletes.** The token has expired by then. The documentation says failed
   deletions are ignored.
 - **`Context.send` fails with "Unknown interaction" if nobody answered within 3 seconds.** That is Discord's limit, and
@@ -373,10 +404,12 @@ wait like the second.
 - The first follow-up after a defer takes the defer's visibility, also if a public message comes first. Discord documents
   the first part.
 - The webhook limiter never sleeps between reading a reply and returning it (see above).
+- Nobody cancels the command's task itself. The faults in the model are timeouts around a single call. Tests cover a
+  cancelled error handler.
 - Error handlers of slash commands and context menus answer through `interaction.response`, and follow up on
   `InteractionResponded` or on `HTTPException`. Those of hybrid commands use `Context.send`.
-- Nobody sets `Interaction.command_failed` before an error is raised. If `interaction_check` did both, `HandlerTwice`'s fix
-  would skip the handlers.
+- Nobody sets `Interaction.command_failed` before an error is raised. If `interaction_check` did both, the
+  handlers would be skipped.
 
 ## Left out
 
