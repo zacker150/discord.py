@@ -693,6 +693,9 @@ class VoiceClient(VoiceProtocol):
         """Optional[:class:`AudioSource`]: The audio source being played, if playing.
 
         This property can also be used to change the audio source currently being played.
+
+        .. versionchanged:: 2.8
+            Changing the source raises :exc:`ValueError` once the audio has ended.
         """
         player = self._player
         return player.source if player else None
