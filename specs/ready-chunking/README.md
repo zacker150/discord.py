@@ -140,6 +140,8 @@ The first two use the real client, state, `DiscordWebSocket` and send limit. Onl
 - `chunk()` can take up to 30 s longer after a RESUMED, and `retry_after` longer after a RATE_LIMITED. It used to never end.
 - If the connection is lost as the library requests the members of a guild, they come after the RESUMED. If that takes
   too long (5 s or more, as for any answer), the guild is announced before that.
+- `on_guild_join` also comes for a guild that is joined before `on_ready`. That used to be `on_guild_available`.
+- If a guild goes down or is left while its members load, `on_guild_available` doesn't come.
 
 ### Known limits
 
