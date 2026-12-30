@@ -491,6 +491,9 @@ class VoiceClient(VoiceProtocol):
     def _get_voice_packet(self, data: bytes) -> Optional[bytes]:
         with self.dave_lock:
             state = self._connection
+            if not state.is_connected():
+                # We may have been moved since the caller looked. A reset state looks like an unencrypted call.
+                return None
             if state.dave_protocol_version > 0:
                 session = state.dave_session
                 if session is None or not state.can_encrypt:
@@ -716,10 +719,13 @@ class VoiceClient(VoiceProtocol):
             encoded_data = data
         packet = self._get_voice_packet(encoded_data)
         if packet is None:
-            self._dave_frames_dropped += 1
-            if not self._dave_waiting_for_ready:
-                _log.warning('Dropping voice frames while waiting for the DAVE group to become ready')
-                self._dave_waiting_for_ready = True
+            if not self.is_connected():
+                _log.debug('Dropping a voice frame while not connected (seq: %s)', self.sequence)
+            else:
+                self._dave_frames_dropped += 1
+                if not self._dave_waiting_for_ready:
+                    _log.warning('Dropping voice frames while waiting for the DAVE group to become ready')
+                    self._dave_waiting_for_ready = True
             self.checked_add('timestamp', opus.Encoder.SAMPLES_PER_FRAME, 4294967295)
             return
         self._dave_waiting_for_ready = False
