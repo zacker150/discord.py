@@ -100,6 +100,41 @@ async def closed(client, task):
     await ended(task, 'start() to return')
 
 
+# DeadResumeUrl: the client dials a dead resume URL forever, and never the default gateway
+
+
+@pytest.mark.parametrize('answer', [None, 404, drop(4000), refuse_login(4000)], ids=['hangs-up', '404', 'drops', 'refuses'])
+@pytest.mark.asyncio
+async def test_dead_resume_url_falls_back_to_the_default_gateway(gateway, answer):
+    client = gateway.client()
+    task, first = await gateway.connected(client)
+
+    gateway.hosts[RESUME_HOST] = answer
+    await first.send(RECONNECT)
+
+    await until(lambda: len(gateway.history) >= 4)
+    assert gateway.history[:4] == [DEFAULT, RESUME_HOST, 'pause', DEFAULT]
+    await until(lambda: gateway.live)
+    # Still the old session, because only the host is gone
+    assert gateway.live[0].data(RESUME)[0]['session_id'] == gateway.sessions[0].id
+    await closed(client, task)
+
+
+@pytest.mark.asyncio
+async def test_silent_resume_url_falls_back_to_the_default_gateway(gateway):
+    client = gateway.client()
+    task, first = await gateway.connected(client)
+
+    gateway.hosts[RESUME_HOST] = silent
+    await first.send(RECONNECT)
+    await (await gateway.connection(2)).client_reads()
+    gateway.skip(61)
+
+    await until(lambda: gateway.live or len(gateway.history) > 4)
+    assert gateway.history == [DEFAULT, RESUME_HOST, 'pause', DEFAULT]
+    await closed(client, task)
+
+
 # ResumeUrlForgotten: a session that was resumed at the default gateway never goes back to its resume URL
 
 
@@ -109,6 +144,25 @@ async def reconnected(connection, gateway):
     number = len(gateway.connections) + 1
     await connection.send(RECONNECT)
     return await gateway.connection(number, login=True)
+
+
+@pytest.mark.asyncio
+async def test_session_keeps_its_resume_url_after_an_outage(gateway):
+    client = gateway.client()
+    task, first = await gateway.connected(client)
+
+    gateway.hosts[DEFAULT] = gateway.hosts[RESUME_HOST] = 503
+    first.abort()
+    await until(lambda: gateway.history.count('pause') >= 3, 'three failed attempts')
+    gateway.hosts[DEFAULT] = gateway.hosts[RESUME_HOST] = accept
+    connection = await gateway.connection(2, login=True)
+    assert (connection.path, connection.login) == (DEFAULT, RESUME)
+
+    for _ in range(3):
+        connection = await reconnected(connection, gateway)
+        assert (connection.path, connection.login) == (RESUME_HOST, RESUME)
+    assert len(gateway.sessions) == 1
+    await closed(client, task)
 
 
 @pytest.mark.asyncio
@@ -123,6 +177,19 @@ async def test_session_keeps_its_resume_url_after_a_fallback_was_dropped(gateway
 
     fourth = await reconnected(third, gateway)
     assert (fourth.path, fourth.login) == (RESUME_HOST, RESUME)
+    await closed(client, task)
+
+
+@pytest.mark.asyncio
+async def test_dead_resume_url_costs_one_attempt_per_reconnect(gateway):
+    client = gateway.client()
+    task, connection = await gateway.connected(client)
+    gateway.hosts[RESUME_HOST] = None
+    gateway.history.clear()
+    for _ in range(3):
+        connection = await reconnected(connection, gateway)
+        assert connection.login == RESUME
+    assert gateway.history == [RESUME_HOST, 'pause', DEFAULT] * 3
     await closed(client, task)
 
 
@@ -616,6 +683,21 @@ async def test_connection_that_worked_is_resumed_without_a_pause(gateway):
         await settle()
         assert connection.data(RESUME)[0]['session_id'] == gateway.sessions[0].id
     assert gateway.history == [DEFAULT, RESUME_HOST, RESUME_HOST]
+    await closed(client, task)
+
+
+@pytest.mark.asyncio
+async def test_session_is_resumed_after_a_fallback_was_dropped(gateway):
+    # The client always tries the session that it has first, and Discord invalidates it if it is gone
+    client = gateway.client()
+    task, first = await gateway.connected(client)
+    gateway.hosts[RESUME_HOST] = 503
+    gateway.plans = [503, refuse_login(4000)]
+    await first.send(RECONNECT)
+
+    second, third = await gateway.connection(2, login=True), await gateway.connection(3, login=True)
+    assert second.login == IDENTIFY
+    assert third.data(RESUME)[0]['session_id'] == gateway.sessions[0].id
     await closed(client, task)
 
 
