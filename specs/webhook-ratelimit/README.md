@@ -178,6 +178,8 @@ The tests also cover what the model leaves out:
   sends one message and is started again at once, the first try can get a 429. It is retried after `retry_after`.
 - After the fifth 429 the error comes at once, not after another wait.
 - Several event loops can use one webhook at the same time.
+- A logging handler, response hook or signal handler can send to the webhook whose request it runs in. The warnings about
+  429s that such a handler gets itself are not logged.
 
 ## Configs
 

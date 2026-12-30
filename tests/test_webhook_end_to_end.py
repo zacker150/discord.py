@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import threading
 import time
 
@@ -91,3 +92,32 @@ def test_threads_with_event_loops_share_a_webhook():
             thread.join()
     assert results == [None, None]
     assert sorted(server.messages) == list('112233')
+
+
+def test_log_handler_reports_its_own_limit():
+    """The library warns that the webhook is limited, and a logging handler sends the warning to that webhook."""
+
+    class Handler(logging.Handler):
+        def emit(self, record):
+            send_from_here(self.format(record))
+
+    def main():
+        nonlocal send_from_here
+        with requests.Session() as session:
+            send_from_here = sync_webhook(session, server.webhook_id).send
+            send_from_here('hi')
+
+    send_from_here = None
+    handler, logger = Handler(logging.WARNING), logging.getLogger('discord.webhook.sync')
+    logger.addHandler(handler)
+    try:
+        with WebhookServer() as server:
+            # Another program uses up the limit
+            requests.get(f'http://127.0.0.1:{server.server_port}/').close()
+            result = in_thread(main)
+    finally:
+        handler.lock = None  # a hung thread holds it, and logging.shutdown would wait for it
+        logger.removeHandler(handler)
+    assert result is None
+    assert server.statuses == [200, 429, 200, 200]
+    assert 'is rate limited' in server.messages[0] and server.messages[1] == 'hi'

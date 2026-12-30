@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import logging
 import sys
 import threading
 import time
@@ -20,6 +21,7 @@ from discord.webhook import async_ as async_module
 from discord.webhook.async_ import AsyncWebhookAdapter, async_context
 from fake_webhooks import (
     BODY,
+    JSON,
     OK,
     TOKEN,
     FakeResponse,
@@ -32,6 +34,7 @@ from fake_webhooks import (
     limited,
     quota,
     run,
+    sync_response,
     sync_webhook,
     webhook_ids,
 )
@@ -484,3 +487,79 @@ def test_loops_in_many_threads():
     assert len(loops) == 200 and not any(ref() for ref in loops)
     assert not len(adapter._locks)
     assert len(adapter._resets._times) == 200
+
+
+# -- SelfDeadlock
+
+
+class WebhookLogHandler(logging.Handler):
+    """Sends the warnings of the library to a webhook, while the block runs."""
+
+    def __init__(self, webhook):
+        super().__init__(logging.WARNING)
+        self.webhook = webhook
+
+    def emit(self, record):
+        self.webhook.fetch()
+
+    def __enter__(self):
+        logging.getLogger('discord').addHandler(self)
+
+    def __exit__(self, *args):
+        self.lock = None  # a hung thread holds it, and logging.shutdown would wait for it
+        logging.getLogger('discord').removeHandler(self)
+
+
+@pytest.mark.parametrize(
+    'is_limited',
+    [lambda n: n == 1, lambda n: n % 2 == 1, lambda n: True],
+    ids=['first reply is a 429', 'every second reply is a 429', 'every reply is a 429'],
+)
+def test_log_handler_sends_to_the_limited_webhook(monkeypatch, is_limited):
+    """The handler must not hang, or call itself without end."""
+    fake_time(monkeypatch)
+
+    class Session(FakeSyncSession):
+        def request(self, *args, **kwargs):
+            self.sent.append(None)
+            return sync_response(*(limited(1) if is_limited(len(self.sent)) else OK))
+
+    session = Session()
+    webhook = sync_webhook(session)
+    with WebhookLogHandler(webhook):
+        result = in_thread(webhook.fetch)
+    # It ends, and sends at most 5 warnings of 5 tries each.
+    assert result != 'HANG' and not isinstance(result, RecursionError), repr(result)
+    assert len(session.sent) <= 30
+
+
+@pytest.mark.parametrize('nested_reply', [(200, quota(0, 5), BODY), (404, JSON, '{}')], ids=['limited', 'fails'])
+def test_log_handler_waits_for_the_limit(monkeypatch, nested_reply):
+    """What the handler sends waits too. Whatever it gets, nothing is sent early."""
+    fake_time(monkeypatch)
+    session = FakeSyncSession(limited(5), nested_reply, OK)
+    webhook = sync_webhook(session)
+
+    def main():
+        try:
+            webhook.fetch()
+        except discord.NotFound:
+            webhook.fetch()
+
+    with WebhookLogHandler(webhook):
+        in_thread(main)
+    assert session.sent == ([0, 5, 10] if nested_reply[0] == 200 else [0, 5, 5])
+
+
+def test_request_from_inside_a_request():
+    """Code that runs inside a request, such as a response hook or a signal handler, sends one too."""
+
+    class Session(FakeSyncSession):
+        def request(self, *args, **kwargs):
+            if not self.sent:
+                self.sent.append(None)
+                webhook.fetch()
+            return super().request(*args, **kwargs)
+
+    webhook = sync_webhook(Session(OK, OK))
+    assert isinstance(in_thread(webhook.fetch), discord.SyncWebhook)
