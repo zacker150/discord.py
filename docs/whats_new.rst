@@ -40,6 +40,11 @@ Answering interactions:
 - |commands| Don't raise from a public :meth:`Context.defer <.ext.commands.Context.defer>`
   if Discord accepted it but the reply was lost, or if another task responds first.
 
+Views and modals:
+
+- Keep a view alive if a task that awaits :meth:`~ui.View.wait` is cancelled, for example
+  by :func:`asyncio.wait_for`. Clicks were ignored and the timeout never came.
+
 The fork requires Python 3.10 or newer and validates CI on Python 3.14.
 Install the ``voice`` extra for DAVE support. Free-threaded Python is not yet
 validated for DAVE and emits a warning at import.

@@ -11,8 +11,8 @@ A view *ends* when the app calls `stop()` or its timeout runs out. `await view.w
 leaves when it ends. Most of what goes wrong here is one view's end or edit touching what belongs to another view.
 
 Three models in TLA+ describe this. TLC, their checker, tries every possible order of events. They found ten bugs in
-commit `6a4a72e4`. The library here still has them, and this folder describes a fix for each. "Today" and "as written",
-in this folder, mean that commit.
+commit `6a4a72e4`. So far, the library here has the fix for `CancelledWait`. "Today" and "as written", in this folder,
+mean that commit.
 
 ## What is modeled
 
@@ -30,7 +30,8 @@ The constant `Fixed` lists the bugs treated as fixed. Empty means commit `6a4a72
 ## Bugs
 
 Commit `6a4a72e4` has these bugs, and line numbers are those of that commit. Those without a file are in
-`discord/ui/view.py`.
+`discord/ui/view.py`. Each bug that is fixed here has a section with its name in `tests/test_view_store.py`, whose tests
+fail without its fix.
 
 | Name | What happens | Where | Trigger | Property violated | Config |
 | --- | --- | --- | --- | --- | --- |
@@ -232,9 +233,23 @@ configs do.
 The bounds: every bug needs at most two views or modals, two messages, three requests and one failure. The configs `Deep`,
 `MoreViews`, `MoreModals` and `ImportedModal` go one step further and find nothing new.
 
+## Tests
+
+From the repository root:
+
+```
+python -m pytest tests/test_view_store.py tests/test_view_callbacks.py
+```
+
+- `tests/test_view_store.py` has a section for each bug that is fixed here, and one for the known limits. The network
+  and the clock are fake (`tests/fake_views.py`), so a test decides in which order things happen.
+- `tests/test_view_callbacks.py` runs user code at awkward moments: `stop`, `edit`, `add_item`, `remove_item`,
+  `clear_items` and a new `timeout`, each from the callback, `interaction_check`, `on_error` and `on_timeout`. It also
+  checks that ended views and modals can be garbage collected.
+
 ## Known limits
 
-These stay as they are, also with the ten fixes.
+These stay as they are, also with all ten fixes. The last section of `tests/test_view_store.py` shows most of them.
 
 | Limit | Why no fix |
 | --- | --- |
