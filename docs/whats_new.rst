@@ -102,6 +102,8 @@ Connecting, reconnecting and closing:
   log a warning every 10 seconds.
 - Close the client before :exc:`PrivilegedIntentsRequired` is raised, like for other
   errors that end the connection.
+- Don't call an overridden :meth:`Client.close` again after the bot closed itself with
+  ``reconnect=False``.
 
 .. _vp2p7p1:
 

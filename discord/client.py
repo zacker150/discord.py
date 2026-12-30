@@ -745,15 +745,14 @@ class Client:
                 asyncio.TimeoutError,
             ) as exc:
                 self.dispatch('disconnect')
+                if self.is_closed():
+                    return
                 if not reconnect:
                     await self.close()
                     if isinstance(exc, ConnectionClosed) and exc.code == 1000:
                         # clean close, don't re-raise this
                         return
                     raise
-
-                if self.is_closed():
-                    return
 
                 # If we get connection reset by peer then try to RESUME
                 if self.ws is not None and isinstance(exc, OSError) and exc.errno in (54, 10054):
