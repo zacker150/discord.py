@@ -432,3 +432,20 @@ async def test_executed_callback_is_only_for_transitions_that_were_executed():
         assert executed == []
         assert await group.admit(8)
         assert executed == [(8, 1)]
+
+
+# --- Moving to another channel ---------------------------------------------
+
+
+@pytest.mark.parametrize('state_first', [True, False])
+async def test_bot_is_heard_after_a_move(state_first):
+    async with FakeDiscord() as discord:
+        _, group = await join(discord)
+        assert await group.admit(1)
+        discord.state_first = state_first
+        voice = await discord.move(200)
+        assert discord.bot.channel.id == 200
+        group = Group(voice, 200)
+        voice.send(EXTERNAL_SENDER, group.mls.sender)
+        assert await group.admit(1)
+        assert await group.heard() == 'heard'
