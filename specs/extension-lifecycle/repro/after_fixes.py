@@ -17,7 +17,7 @@ from discord import app_commands
 from discord.ext import commands
 
 sys.path.insert(0, __file__.rpartition('repro')[0] + 'repro')
-from repro_lifecycle import GUILD, TWO_COGS, bot, cancel, ext, gates, leftovers, outcome  # noqa: E402, F401
+from repro_lifecycle import GROUPS, GUILD, TWO_COGS, bot, cancel, ext, gates, leftovers, outcome  # noqa: E402, F401
 import discord  # noqa: E402
 
 pytestmark = pytest.mark.asyncio
@@ -80,6 +80,8 @@ async def test_own_name_is_refused_not_awaited(bot, ext, gates):
         'lcx_a.py',
         """
         async def attempt(where, awaitable):
+            gates.calls += 1
+            if gates.calls > 20: return awaitable.close()  # it would never end
             try: await awaitable
             except Exception as e: gates.log.append((where, type(e).__name__))
             else: gates.log.append((where, 'ok'))
@@ -107,6 +109,45 @@ async def test_own_name_is_refused_not_awaited(bot, ext, gates):
         ('cog_unload', 'ExtensionNotLoaded'),
         ('teardown', 'ExtensionNotLoaded'),
     ]
+
+
+async def test_setup_of_a_reload_may_not_load_its_own_name(bot, ext, gates):
+    ext('lcx_a.py', EMPTY)
+    await bot.load_extension('lcx_a')
+    ext(
+        'lcx_a.py',
+        """
+        async def setup(bot):
+            gates.calls += 1
+            if gates.calls > 5: return  # it would never end
+            try: await bot.load_extension('lcx_a')
+            except commands.ExtensionAlreadyLoaded as e: gates.log.append(str(e))
+            else: gates.log.append('loaded twice')
+        """,
+    )
+    await bot.reload_extension('lcx_a')
+    assert gates.log == ["Extension 'lcx_a' is still being loaded, unloaded or reloaded."]
+
+
+@pytest.mark.parametrize('where', ['one.load', 'one.unload'])
+async def test_refusal_says_why(bot, ext, gates, where):
+    gates.hold = set()
+    ext('lcx_a.py', TWO_COGS.format(version=1))
+    await bot.load_extension('lcx_a')
+    gates.hold = {where.rpartition('.')[2]}
+    task = asyncio.create_task(bot.reload_extension('lcx_a'))
+    await gates.until(where)
+    for method, error in [
+        (bot.load_extension, commands.ExtensionAlreadyLoaded),
+        (bot.unload_extension, commands.ExtensionNotLoaded),
+        (bot.reload_extension, commands.ExtensionNotLoaded),
+    ]:
+        with pytest.raises(error, match="'lcx_a' is still being loaded, unloaded or reloaded") as info:
+            await method('lcx_a')
+        assert info.value.name == 'lcx_a'
+    await cancel(task)
+    with pytest.raises(commands.ExtensionNotLoaded, match='has not been loaded'):
+        await bot.unload_extension('lcx_a')
 
 
 @pytest.mark.parametrize('where', ['one.load', 'one.unload', 'teardown'])
@@ -257,44 +298,246 @@ async def test_cancel_during_the_clean_up_of_a_failure(bot, ext, gates):
     assert leftovers(bot, 'lcx_a') == {}
 
 
-@pytest.mark.parametrize('end', ['cancel', 'fail', 'ok'])
-async def test_cancel_during_roll_back(bot, ext, gates, end):
-    """The new setup is cancelled. The old one is then cancelled too, or fails, or works."""
-    source = """
-        VERSION = {}
-        class One(commands.Cog): pass
-        async def setup(bot):
-            await bot.add_cog(One())
-            if gates.hold:
-                await gates.wait(f'setup {{VERSION}}')
-                if gates.fail: raise RuntimeError
-        async def teardown(bot): raise RuntimeError
-        """
+ONE_COG = """
+VERSION = {version}
+class One(commands.Cog): pass
+async def setup(bot):
+    await bot.add_cog(One())
+    if gates.hold:
+        await gates.wait('setup {version}')
+"""
+
+
+async def test_cancelled_reload_runs_no_setup(bot, ext, gates):
+    """Whatever made the new setup hang can also hang the old one, and then a time limit would do nothing."""
     gates.hold = set()
-    ext('lcx_a.py', source.format(1))
+    ext('lcx_a.py', ONE_COG.format(version=1))
     await bot.load_extension('lcx_a')
-    before = leftovers(bot, 'lcx_a')
-    ext('lcx_a.py', source.format(2))
+    ext('lcx_a.py', ONE_COG.format(version=2))
+    gates.hold = {'setup'}
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(bot.reload_extension('lcx_a'), 0.05)
+    assert gates.log == ['setup 2']
+    assert leftovers(bot, 'lcx_a') == {}
+    gates.hold = set()
+    await bot.load_extension('lcx_a')
+
+
+async def test_cancelled_roll_back(bot, ext, gates):
+    """The new version fails, and the old setup is cancelled."""
+    gates.hold = set()
+    ext('lcx_a.py', ONE_COG.format(version=1))
+    await bot.load_extension('lcx_a')
+    ext('lcx_a.py', 'raise RuntimeError')
     gates.hold = {'setup'}
     task = asyncio.create_task(bot.reload_extension('lcx_a'))
-    await gates.until('setup 2')
-    task.cancel()
     await gates.until('setup 1')
-    if end == 'fail':
-        gates.fail.add('setup')
-    if end == 'cancel':
-        task.cancel()
-    gates.release('setup 1')
-    await asyncio.wait([task])
+    await cancel(task)
     assert task.cancelled()
-    assert leftovers(bot, 'lcx_a') == (before if end == 'ok' else {})
-    # the name is free again
-    gates.hold = set()
-    gates.fail.clear()
-    if end != 'ok':
-        await bot.load_extension('lcx_a')
-    await bot.reload_extension('lcx_a')
-    assert leftovers(bot, 'lcx_a') == before
+    assert leftovers(bot, 'lcx_a') == {}
+
+
+STUCK = """
+def stuck(name):
+    async def cog_unload(self):
+        gates.log.append(f'{name} starts')
+        await gates.wait(name)
+    return type(name, (commands.Cog,), {'cog_unload': cog_unload, '__module__': __name__})
+async def setup(bot):
+    for name in NAMES: await bot.add_cog(stuck(name)())
+"""
+
+
+async def test_first_cancel_ends_one_hook(bot, ext, gates):
+    """The hooks after it run to their end. An error of teardown is ignored, as always."""
+    ext(
+        'lcx_a.py',
+        "NAMES = ['A', 'B']\n"
+        + STUCK
+        + "async def teardown(bot):\n    await gates.wait('teardown')\n    raise RuntimeError\n",
+    )
+    await bot.load_extension('lcx_a')
+    task = asyncio.create_task(bot.unload_extension('lcx_a'))
+    await gates.until('A')
+    task.cancel()
+    for name in ('B', 'teardown'):
+        await gates.until(name)
+        await asyncio.sleep(0.05)
+        assert not task.done() and gates.log[-1] == name
+        gates.release(name)
+    await asyncio.wait([task], timeout=5)
+    assert task.cancelled()
+    assert leftovers(bot, 'lcx_a') == {}
+
+
+async def test_errors(bot, ext, gates):
+    """What the caller sees when clean-up hooks or the roll-back fail."""
+    ext('lcx_a.py', 'async def setup(bot): pass\nasync def teardown(bot): raise RuntimeError\n')
+    await bot.load_extension('lcx_a')
+    await bot.unload_extension('lcx_a')
+
+    ext('lcx_b.py', "async def setup(bot):\n    if gates.fail: raise RuntimeError('old')\n")
+    await bot.load_extension('lcx_b')
+    ext('lcx_b.py', "async def setup(bot): raise RuntimeError('new')\n")
+    gates.fail.add('setup')
+    with pytest.raises(RuntimeError, match='old') as info:
+        await bot.reload_extension('lcx_b')
+    # the traceback also shows why there was a roll-back
+    assert str(info.value.__context__.original) == 'new'
+
+
+async def test_second_cancel_ends_the_clean_up(bot, ext, gates):
+    """Every hook waits forever. The first cancellation ends one of them, the second one all others."""
+    ext(
+        'lcx_p/__init__.py',
+        "NAMES = ['A', 'B', 'C']\n" + STUCK + "async def teardown(bot): await bot.unload_extension('lcx_p.child')\n",
+    )
+    ext('lcx_p/child.py', "NAMES = ['D', 'E']\n" + STUCK + "async def teardown(bot): await gates.wait('teardown')\n")
+    await bot.load_extension('lcx_p')
+    await bot.load_extension('lcx_p.child')
+    task = asyncio.create_task(bot.unload_extension('lcx_p'))
+    await gates.until('A')
+    task.cancel()
+    await gates.until('B')
+    assert not task.done()
+    task.cancel()
+    await asyncio.wait([task], timeout=5)
+    assert task.cancelled()
+    # each hook began, so it could stop its background tasks
+    assert [entry for entry in gates.log if 'starts' in entry] == [f'{name} starts' for name in 'ABCDE']
+    assert gates.log[-1] == 'teardown'
+    assert leftovers(bot, 'lcx_p') == {}
+
+
+async def test_second_cancel_in_a_nested_unload(bot, ext, gates):
+    """The second cancellation arrives while teardown unloads another extension."""
+    ext('lcx_a.py', "NAMES = ['A']\n" + STUCK + "async def teardown(bot): await bot.unload_extension('lcx_b')\n")
+    ext('lcx_b.py', "NAMES = ['B', 'C', 'D']\n" + STUCK)
+    await bot.load_extension('lcx_a')
+    await bot.load_extension('lcx_b')
+    task = asyncio.create_task(bot.unload_extension('lcx_a'))
+    for name in 'AB':
+        await gates.until(name)
+        task.cancel()
+    await asyncio.wait([task], timeout=5)
+    assert task.cancelled()
+    assert leftovers(bot, 'lcx_a') == leftovers(bot, 'lcx_b') == {}
+
+
+async def test_clean_up_leaves_the_task_as_it_was(bot, ext, gates):
+    """The clean-up cancels its own task to interrupt hooks. The caller must not notice."""
+    ext('lcx_a.py', "NAMES = ['A', 'B', 'C']\n" + STUCK + "async def teardown(bot): gates.log.append('teardown')\n")
+    await bot.load_extension('lcx_a')
+    after = []
+
+    async def caller():
+        try:
+            await bot.unload_extension('lcx_a')
+        except asyncio.CancelledError:
+            after.append(getattr(asyncio.current_task(), 'cancelling', lambda: 2)())
+            await asyncio.sleep(0.05)
+            after.append('awaited')
+
+    task = asyncio.create_task(caller())
+    for name in 'AB':
+        await gates.until(name)
+        task.cancel()
+    await finish(task)
+    assert after == [2, 'awaited']
+    assert gates.log[-1] == 'teardown'
+
+
+@pytest.mark.skipif(sys.version_info < (3, 11), reason='asyncio can not tell these from real cancellations')
+async def test_hooks_that_raise_cancelled_error_do_not_interrupt_others(bot, ext, gates):
+    """cog_unload often cancels a task of its own and awaits it."""
+    worker = """
+async def forever(): await asyncio.Event().wait()
+def worker(name):
+    async def cog_load(self):
+        self.task = asyncio.create_task(forever())
+    async def cog_unload(self):
+        self.task.cancel()
+        await self.task
+    return type(name, (commands.Cog,), {'cog_load': cog_load, 'cog_unload': cog_unload, '__module__': __name__})
+async def setup(bot):
+    for name in 'ABC': await bot.add_cog(worker(name)())
+async def teardown(bot):
+    await gates.wait('teardown')
+    gates.log.append('end of teardown')
+"""
+    ext('lcx_a.py', 'import asyncio\n' + worker)
+    await bot.load_extension('lcx_a')
+    task = asyncio.create_task(bot.unload_extension('lcx_a'))
+    await gates.until('teardown')
+    await asyncio.sleep(0.05)
+    gates.release('teardown')
+    await asyncio.wait([task], timeout=5)
+    assert gates.log[-1] == 'end of teardown'
+    assert leftovers(bot, 'lcx_a') == {}
+
+
+async def test_a_task_of_a_hook_has_its_own_cancellations(bot, ext, gates):
+    """teardown is cancelled twice and leaves the unload of another extension to a task."""
+    ext('lcx_a.py', "NAMES = ['A', 'B']\n" + STUCK + 'async def teardown(bot): gates.start()\n')
+    ext('lcx_b.py', "NAMES = ['C', 'D']\n" + STUCK)
+    await bot.load_extension('lcx_a')
+    await bot.load_extension('lcx_b')
+    started = []
+    gates.start = lambda: started.append(asyncio.create_task(bot.unload_extension('lcx_b')))
+    task = asyncio.create_task(bot.unload_extension('lcx_a'))
+    for name in 'AB':
+        await gates.until(name)
+        task.cancel()
+    await asyncio.wait([task], timeout=5)
+    await gates.until('C')
+    started[0].cancel()
+    await gates.until('D')
+    await asyncio.sleep(0.05)
+    assert not started[0].done()
+    gates.release('D')
+    await asyncio.wait(started, timeout=5)
+    assert started[0].cancelled()
+
+
+async def test_old_cancellations_do_not_interrupt_hooks(bot, ext, gates):
+    """A task that ignored two cancellations earlier is still counted as cancelled twice by asyncio."""
+    ext('lcx_a.py', "NAMES = ['A', 'B']\n" + STUCK)
+    await bot.load_extension('lcx_a')
+
+    async def caller():
+        for _ in range(2):
+            asyncio.current_task().cancel()
+            try:
+                await asyncio.sleep(0)
+            except asyncio.CancelledError:
+                pass
+        await bot.unload_extension('lcx_a')
+
+    task = asyncio.create_task(caller())
+    for name in 'AB':
+        await gates.until(name)
+        gates.release(name)
+    await finish(task)
+    assert leftovers(bot, 'lcx_a') == {}
+
+
+async def test_cancelled_cog_load_leaves_no_group(bot, gates):
+    class G(commands.GroupCog, name='g'):
+        async def cog_load(self):
+            await gates.wait('load')
+
+        async def cog_unload(self):
+            gates.log.append('unload')
+
+        @app_commands.command()
+        async def sub(self, interaction): ...
+
+    task = asyncio.create_task(bot.add_cog(G()))
+    await gates.until('load')
+    await cancel(task)
+    assert task.cancelled()
+    # cog_load did not finish, so there is nothing for cog_unload to undo
+    assert (leftovers(bot), gates.log) == ({}, ['load'])
 
 
 # ---- modules
@@ -315,6 +558,35 @@ async def test_nested_extension_keeps_its_modules(bot, ext, gates):
     await bot.unload_extension('lcx_p')
     assert leftovers(bot, 'lcx_p')['modules'] == ['lcx_p.child', 'lcx_p.child.part']
     await bot.unload_extension('lcx_p.child')
+    assert leftovers(bot, 'lcx_p') == {}
+
+
+async def test_nested_extension_that_is_being_loaded(bot, ext, gates):
+    """lcx_p is unloaded while lcx_p.child is in setup and not listed yet."""
+    gates.hold = {'load'}
+    ext('lcx_p/__init__.py', EMPTY)
+    ext('lcx_p/child.py', TWO_COGS.format(version=1))
+    await bot.load_extension('lcx_p')
+    task = asyncio.create_task(bot.load_extension('lcx_p.child'))
+    await gates.until('one.load')
+    gates.release('one.load')
+    await gates.until('two.load')
+    await bot.unload_extension('lcx_p')
+    gates.release('two.load')
+    await task
+    assert sorted(bot.cogs) == ['One', 'Two']
+    assert sys.modules['lcx_p.child'] is bot.extensions['lcx_p.child']
+
+
+async def test_limit_one_module_for_two_extensions(bot, ext, gates):
+    """lcx_p adds a cog from lcx_p.part, which is an extension too. The cog counts as part of lcx_p.part."""
+    ext('lcx_p/__init__.py', 'from .part import Shared\nasync def setup(bot): await bot.add_cog(Shared())\n')
+    ext('lcx_p/part.py', 'class Shared(commands.Cog): pass\n' + EMPTY)
+    await bot.load_extension('lcx_p')
+    await bot.load_extension('lcx_p.part')
+    await bot.unload_extension('lcx_p')
+    assert list(bot.cogs) == ['Shared']
+    await bot.unload_extension('lcx_p.part')
     assert leftovers(bot, 'lcx_p') == {}
 
 
@@ -340,6 +612,18 @@ async def test_failed_load_keeps_what_was_imported_before(bot, ext, gates, failu
     ext('lcx_p/__init__.py', failure)
     assert await outcome(bot.load_extension('lcx_p')) in ('ExtensionFailed', 'NoEntryPointError')
     assert (sys.modules.get('lcx_p'), sys.modules.get('lcx_p.tool')) == (package, tool)
+
+
+async def test_groups_are_collected(bot, ext, gates):
+    ext('lcx_a.py', GROUPS)
+    await bot.load_extension('lcx_a')
+    commands_ = [bot.get_command(name) for name in ('admin', 'admin ban', 'mixed', 'mixed sub')]
+    refs = [weakref.ref(command) for command in commands_] + [weakref.ref(bot.extensions['lcx_a'])]
+    del commands_
+    await bot.unload_extension('lcx_a')
+    gc.collect()
+    assert leftovers(bot, 'lcx_a') == {}
+    assert [ref() for ref in refs] == [None] * 5
 
 
 @pytest.mark.parametrize('how', ['unload', 'fail', 'cancel'])
@@ -444,5 +728,21 @@ async def test_removing_an_alias_keeps_the_slash_command_of_that_name(bot, gates
     @bot.tree.command()
     async def short(interaction): ...
 
-    bot.remove_command('short')
+    hybrid = bot.get_command('long')
+    assert bot.remove_command('short') is hybrid
     assert bot.tree.get_command('short') is short
+    assert bot.get_command('long') is hybrid
+    assert bot.tree.get_command('long') is hybrid.app_command
+
+
+async def test_a_failed_hybrid_command_leaves_nothing(bot, gates):
+    @bot.tree.command()
+    async def taken(interaction): ...
+
+    @commands.hybrid_command(name='taken', aliases=['t'])
+    async def loses(ctx): ...
+
+    with pytest.raises(app_commands.CommandAlreadyRegistered):
+        bot.add_command(loses)
+    assert leftovers(bot) == {'global app commands': ['taken']}
+    assert bot.tree.get_command('taken') is taken

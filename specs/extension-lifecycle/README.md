@@ -21,8 +21,9 @@ Code covered:
 
 ## Result
 
-The current code has 16 bugs. All were reproduced with the real library. Four mechanisms fix them, in `fixes.patch`.
-The patch is a prototype against commit 6a4a72e4. It is not applied on this branch.
+The current code has 17 bugs. All were reproduced with the real library. Four mechanisms fix them, in `fixes.patch`.
+The patch is a prototype. It is made for the command concurrency stack (`stack/command-concurrency/12-cancelled-waiter-leaks`,
+commit e70aa299) and also applies to commit 6a4a72e4. It is not applied on this branch.
 
 ## What is modeled
 
@@ -50,28 +51,32 @@ The constant `Fixed` lists the bugs that count as fixed. With an empty set the m
 | `SuccessLasts` | Cog | After a successful `add_cog` the cog stays until somebody removes it |
 | `HooksPaired` | Cog | A cog whose `cog_load` finished gets `cog_unload` when it isn't registered any more |
 | `OthersUntouched` | Cog | The main program's slash command survives, unless `override=True` replaced it |
-| `LastSuccessWins` | Ext | An extension is what the last successful operation left. A failure changes nothing |
+| `LastSuccessWins` | Ext | An extension is what the last successful operation left. A failure changes nothing, and a cancelled reload leaves the extension unloaded |
+| `GroupsIntact` | Ext | The command groups of a loaded extension have their subcommands |
 | `OwnCode` | Ext | A module and its `setup` use the submodule of their own version |
 | `CancelIsRaised` | both | A task that was cancelled ends as cancelled |
 | `EveryoneFinishes` | both | Every operation ends, even if a hook of another task never returns |
+| `CancelEnds` | Ext | A cancelled operation ends, if only `setup` and `cog_load` can hang |
+| `SecondCancelEnds` | Ext | An operation that was cancelled twice ends, no matter which hooks hang |
 
-`EveryoneFinishes` is the liveness property. It assumes that a started task gets to run, and that every hook ends in the
-end, except those of the task named by `Hang`. That task has no promise, and neither does anything it calls.
+The last three are liveness properties. They assume that a started task gets to run, and that every hook ends in the end,
+except those of the task named by `Hang`. `HangIn` says which of its hooks may never return.
 
 ## Bugs
 
-Lines are those of commit 6a4a72e4. "Config" fixes every bug except this one. Test names are in `repro/repro_lifecycle.py`.
+Lines are those of commit 6a4a72e4. "Config" fixes every bug except this one. The tests in `repro/repro_lifecycle.py` have
+the names of the bugs.
 
 | Name | What goes wrong | Trigger | Where | Severity | Violates | Config |
 |---|---|---|---|---|---|---|
 | `Overlap` | A successful load is wiped, or a successful reload is reverted to the old version | Two operations on one extension overlap, for example `!reload` typed twice | `bot.py` 956, 1041, 1088 | high | `OwnCode`, `LastSuccessWins` | `ExtOverlap` |
 | `RollbackNewCode` | The roll-back runs the old `setup` with the new, broken submodule. The extension is lost | A failed reload, if `setup` itself imports a submodule | `bot.py` 1148-1152 | high | `OwnCode` | `ExtRollbackNewCode` |
-| `CancelReload` | The extension is gone or half there. No roll-back | A reload is cancelled, for example by a timeout | `bot.py` 1144 | high | `LastSuccessWins` | `ExtCancelReload` |
 | `InjectNoUndo` | Commands, listeners and the bot-wide check of a failed cog stay. The check can block every command | A slash command of the cog has a name that is taken | `cog.py` 709-751, `bot.py` 262 | high | `AllOrNothing`, `HooksPaired` | `CogInjectNoUndo` |
 | `RemoveByName` | Cleaning up a hybrid command deletes a slash command of another cog | A hybrid command fails to load because its name or alias is taken | `bot.py` 273-287 | high | `OthersUntouched` | `CogRemoveByName` |
 | `GroupNotRemoved` | `remove_cog` looks for the slash group under the cog's name. The group stays, and a command with the cog's name is deleted | The group's name differs from the cog's, which is the default, or the group is for a guild | `bot.py` 892-898 | medium | `AllOrNothing` | `CogGroupNotRemoved` |
-| `CancelLoad` | Cogs, listeners and the module stay, but the extension isn't listed | A load is cancelled | `bot.py` 974 | medium | `AllOrNothing` | `ExtCancelLoad` |
-| `CancelUnload` | Half of the extension stays | An unload is cancelled during `cog_unload` | `bot.py` 911, 1041 | medium | `AllOrNothing` | `ExtCancelUnload` |
+| `GroupEmptied` | Command groups of the extension come back without their subcommands, as text and as slash commands | A failed reload, if the groups are defined at module level | `bot.py` 922 | medium | `GroupsIntact` | `ExtGroupEmptied` |
+| `CancelLoad` | Cogs, listeners and the module stay, but the extension isn't listed | A load or reload is cancelled in `setup` or `cog_load`, for example by a timeout | `bot.py` 974 | medium | `AllOrNothing` | `ExtCancelLoad` |
+| `CancelUnload` | Half of the extension stays | An unload or reload is cancelled in `cog_unload` | `bot.py` 911, 1041 | medium | `AllOrNothing` | `ExtCancelUnload` |
 | `AddCogRace` | Both calls succeed. Listeners and checks of the first cog can never be removed | Two `add_cog` calls with one name overlap, and the cogs have no commands | `bot.py` 797-810 | medium | `AllOrNothing`, `SuccessLasts` | `CogAddCogRace` |
 | `RollbackRemnants` | Cogs of the old version stay, but the extension isn't listed | The old `setup` fails in the roll-back | `bot.py` 1148 | medium | `AllOrNothing` | `ExtRollbackRemnants` |
 | `SubmodulesKept` | The next load uses an old submodule, even after the file was corrected | The extension's module raises while it is imported | `bot.py` 962-970 | medium | `AllOrNothing` | `ExtSubmodulesKept` |
@@ -80,15 +85,16 @@ Lines are those of commit 6a4a72e4. "Config" fixes every bug except this one. Te
 | `StickyGuild` | A global slash command stays after `remove_cog` | The cog has a guild slash command before it | `cog.py` 763 | medium | `AllOrNothing` | `CogStickyGuild` |
 | `StaleSnapshot` | An unload removes a cog of another extension | While `A` unloads, `B` replaces one of `A`'s cogs | `bot.py` 914-916 | low | `AllOrNothing` | `ExtStaleSnapshot` |
 | `SwallowedCancel` | The task goes on as if it wasn't cancelled | Cancelled in `cog_unload` after a failed `add_cog` | `cog.py` 726-729 | low | `CancelIsRaised` | `CogSwallowedCancel` |
+| `GuildArguments` | The call raises `TypeError`, but the cog's listeners and checks stay, or the cog is gone from `bot.cogs` | `add_cog` or `remove_cog` gets both `guild` and `guilds` | `bot.py` 797, 884 | low | - | test only |
 
 ## Fixes
 
 | Mechanism | What it does | Fixes |
 |---|---|---|
-| One undo for a cog | `Cog._inject` and `Cog._eject` share one function that removes what the cog added, by object and not by name. A hybrid command that fails to register removes its own text half | `GroupLeak`, `GroupNotRemoved`, `InjectNoUndo`, `RemoveByName`, `StickyGuild`, `SwallowedCancel` |
-| Clean-up runs to the end | Each step runs even if the one before it failed or was cancelled. Then the cancellation is raised, or else the first error. If the old `setup` fails in a roll-back, its error is raised | `CancelLoad`, `CancelUnload`, `CancelReload`, `RollbackRemnants` |
+| One undo for a cog | `Cog._inject` and `Cog._eject` share one function that removes what the cog added, by object and not by name. A hybrid command that fails to register removes its own text half. Wrong arguments are refused before anything changes | `GroupLeak`, `GroupNotRemoved`, `InjectNoUndo`, `RemoveByName`, `StickyGuild`, `SwallowedCancel`, `GuildArguments` |
+| Clean-up runs to the end | Each step runs even if the one before it failed or was cancelled. Then the cancellation is raised, or else the first error. A second cancellation also ends the hooks that are left. If the old `setup` fails in a roll-back, its error is raised | `CancelLoad`, `CancelUnload`, `RollbackRemnants` |
 | Names have an owner | A name that is being worked on is refused to others. A module belongs to the nearest extension that contains it. A cog is removed only if it still has the name | `Overlap`, `AddCogRace`, `StaleSnapshot`, `NestedStrip` |
-| Modules are saved and put back | A failed load or reload restores `sys.modules`, and a roll-back does so before the old `setup` runs | `RollbackNewCode`, `SubmodulesKept` |
+| The old version stays usable | A failed load or reload restores `sys.modules`, and a roll-back does so before the old `setup` runs. An unload no longer empties command groups | `RollbackNewCode`, `SubmodulesKept`, `GroupEmptied` |
 
 Overlapping operations are refused, not queued. `ExtHangWait.cfg` and `CogHangWait.cfg` show why: with a queue, one hook
 that never returns also blocks `close`, or anyone else who uses the name.
@@ -96,26 +102,42 @@ that never returns also blocks `close`, or anyone else who uses the name.
 `reload_extension` calls `load_extension`, which subclasses may override. A context variable tells that call that the
 name is reserved for it, even if the override awaits something first or uses a helper task.
 
-Checked with the patch on a full checkout, with Python 3.14 on Windows:
+A cancelled reload is not rolled back. `ExtHangRollback.cfg` shows why: whatever made the new `setup` hang can also hang the
+old one. Then a time limit for the reload has no effect, and `asyncio.run` never returns. The documentation promises a
+roll-back "if an operation fails", and the patch adds that a cancelled reload leaves the extension unloaded.
 
-- All 416 existing tests pass. All 28 tests of `repro_lifecycle.py` pass; without the patch 25 of them fail.
-- All 28 tests of `after_fixes.py` pass. They try user code that calls back into the bot, overridden bot methods, sync
-  hooks, a second cancellation during clean-up, a stuck operation during `close`, and garbage collection.
-- pyright 1.1.394 reports the same 0 errors and 19 warnings as before. `ruff format --check` (0.12) reports nothing.
-- It also applies on top of `specs/command-concurrency/fixes.patch` (commit 75802a88). Both change `cog.py`, but not the
-  same lines: that patch changes `Cog.__new__`, this one the imports and `_inject` to `_eject`. With both, all tests
-  above and that patch's own scripts pass.
+The call that emptied command groups, `recursively_remove_all_commands`, came with the first version of extensions in 2016
+(commit b87d5e53), which gives no reason. Unloaded modules with groups are still garbage collected without it.
+
+Checked with the patch on the command concurrency stack, with Python 3.14 on Windows:
+
+- All 482 tests of that branch pass: the 416 of commit 6a4a72e4 and 66 of the stack.
+- All 31 tests of `repro_lifecycle.py` pass; without the patch 27 of them fail.
+- All 43 tests of `after_fixes.py` pass, and with Python 3.10 all that apply there (42). They try user code that calls back
+  into the bot, overridden bot methods, sync hooks, a second cancellation during clean-up, a stuck operation during `close`,
+  and garbage collection.
+- `mutations.py` undoes one part of the patch at a time. The tests notice each one: 45 with Python 3.14 and 44 with 3.10.
+- On commit 6a4a72e4 with the patch, its 416 tests and the three bug scripts pass too.
+- pyright 1.1.394 reports the same 0 errors with and without the patch, and the same warnings. Their number depends on the
+  installed packages: 19 here, 10 in the set-up that CI uses. `ruff format --check` (0.12) reports nothing.
 
 ### What users notice
 
 - A second operation on an extension that is being loaded, unloaded or reloaded raises `ExtensionAlreadyLoaded` (load)
-  or `ExtensionNotLoaded` (unload, reload). If a hook never returns, the name stays refused until that task is cancelled.
+  or `ExtensionNotLoaded` (unload, reload), with the message "Extension 'x' is still being loaded, unloaded or reloaded."
+  If a hook never returns, the name stays refused until that task is cancelled.
 - `add_cog` raises `ClientException` while a cog with the same name is being added, even with `override=True`.
 - Unloading `p` no longer removes the cogs of `p.child` if that was loaded as an extension. If `setup` of `p` loads
   `p.child`, then `teardown` has to unload it. Without that, `p.child` now keeps working after `p` is unloaded.
   Reloading such a `p` fails with `ExtensionAlreadyLoaded`, as it does today.
-- A cancelled unload finishes the clean-up first, and a cancelled reload runs the old `setup` again. So they end later
-  than today. Another cancellation interrupts the hook that is running, never the clean-up itself.
+- A cancelled operation finishes the clean-up before it raises `CancelledError`, so it can end later than today. The
+  cancellation ends the hook that is running. If another clean-up hook then hangs, the operation may never end, and a
+  second cancellation is needed. That one also ends all hooks that are left, each where it first waits. `asyncio.wait_for`
+  and `asyncio.run` cancel only once. See `ExtHangOneCancel.cfg`.
+- Python before 3.11 can't tell a cancellation from a hook that raises `CancelledError` by itself, for example by awaiting a
+  task it cancelled. There, two such hooks also end the hooks that are left.
+- A cancelled reload leaves the extension unloaded and nothing of it behind.
+- `remove_cog` also raises `TypeError` for `guild` together with `guilds` if there is no cog with that name.
 - `cog_unload` is now also called if a slash command of the cog can't be added. If it raises then, that is logged.
 - If an overridden `remove_cog` raises, the unload finishes before it raises the error.
 
@@ -133,23 +155,30 @@ Checked with the patch on a full checkout, with Python 3.14 on Windows:
 - `close` doesn't stop a load or reload that is in progress. The extension can appear after `close` returned.
 - A `cog_unload` that raises `CancelledError` by itself, by awaiting a task it cancelled, stops `close`. The bot is then
   not closed. A second `close` works. Python before 3.11 can't tell this from a real cancellation.
+- The owner of a cog or command is found by the module that defines it. If `p` adds a cog from `p/part.py` and `p.part` is
+  loaded as an extension too, then the cog counts as part of `p.part`. It stays when `p` is unloaded, and `p` can't be loaded
+  again before `p.part` is unloaded.
+- A `tasks.loop` at module level can break the roll-back. If `teardown` cancels it and the new file fails at once, the old
+  `setup` starts the loop before it could end. That raises `RuntimeError`, and the extension is lost. Loops in cogs are fine.
+- A nested extension that stays loaded while its parent is unloaded runs the parent's file again when it imports from it.
 - If someone else calls `add_cog` with a cog of an extension while that extension unloads, the cog can stay.
 - If `setup` starts `add_cog` in a task of its own and fails, that task goes on after the clean-up.
 - A slash command that `override=True` replaced doesn't come back if the new cog fails to load.
 
 ## Configs
 
-"Error" is the expected result where a property is named. Times are TLC's own, with 2 workers.
+"Error" is the expected result where a property is named. Times are TLC's own on a busy PC, with 2 workers for `Cog` and 4 for `Ext`.
 
 | Config | Expected | Distinct states | Time |
 |---|---|---|---|
 | `CogHang` | no error | 121,670 | 13 s |
 | `CogMoreFaults` | no error | 161,301 | 30 s |
 | `CogRegistration` | no error | 121,670 | 24 s |
-| `ExtHang` | no error | 72,000 | 8 s |
-| `ExtThreeTasks` | no error | 276,294 | 1 min |
-| `ExtWait` | no error | 68,444 | 24 s |
-| `ExtensionLifecycle` | no error | 245,670 | 1 min |
+| `ExtHangSetup` | no error | 124,844 | 4 min |
+| `ExtHang` | no error | 124,844 | 5 min |
+| `ExtThreeTasks` | no error | 191,694 | 4 min |
+| `ExtWait` | no error | 63,854 | 1 min |
+| `ExtensionLifecycle` | no error | 190,810 | 3 min |
 | `CogAddCogRace` | `AllOrNothing` | 40,478 | 7 s |
 | `CogAsWritten` | `AllOrNothing` | 5,571 | 3 s |
 | `CogGroupLeak` | `AllOrNothing` | 5,548 | 3 s |
@@ -161,21 +190,29 @@ Checked with the patch on a full checkout, with Python 3.14 on Windows:
 | `CogStickyGuild` | `AllOrNothing` | 18,793 | 5 s |
 | `CogSuccessLasts` | `SuccessLasts` | 40,478 | 8 s |
 | `CogSwallowedCancel` | `CancelIsRaised` | 18,447 | 4 s |
-| `ExtAsWritten` | `AllOrNothing` | 406 | 2 s |
-| `ExtCancelIsRaised` | `CancelIsRaised` | 2,922 | 2 s |
-| `ExtCancelLoad` | `AllOrNothing` | 1,370 | 2 s |
-| `ExtCancelReload` | `LastSuccessWins` | 3,261 | 3 s |
-| `ExtCancelUnload` | `AllOrNothing` | 1,453 | 2 s |
-| `ExtHangWait` | `EveryoneFinishes` | 35,369 | 4 s |
-| `ExtLastSuccessWins` | `LastSuccessWins` | 14,375 | 4 s |
-| `ExtNestedStrip` | `AllOrNothing` | 3,140 | 2 s |
-| `ExtOverlap` | `OwnCode` | 1,368 | 2 s |
-| `ExtRollbackNewCode` | `OwnCode` | 3,260 | 3 s |
-| `ExtRollbackRemnants` | `AllOrNothing` | 6,733 | 3 s |
-| `ExtStaleSnapshot` | `AllOrNothing` | 22,997 | 6 s |
-| `ExtSubmodulesKept` | `AllOrNothing` | 406 | 2 s |
+| `ExtAsWritten` | `AllOrNothing` | 413 | 20 s |
+| `ExtCancelIsRaised` | `CancelIsRaised` | 2,951 | 30 s |
+| `ExtCancelLoad` | `AllOrNothing` | 1,380 | 28 s |
+| `ExtCancelUnload` | `AllOrNothing` | 1,481 | 37 s |
+| `ExtGroupEmptied` | `GroupsIntact` | 13,038 | 50 s |
+| `ExtHangFinish` | `SecondCancelEnds` | 39,274 | 2 min |
+| `ExtHangOneCancel` | `CancelEnds` | 65,770 | 1 min |
+| `ExtHangRollback` | `CancelEnds` | 60,785 | 2 min |
+| `ExtHangWait` | `EveryoneFinishes` | 63,854 | 1 min |
+| `ExtLastSuccessWins` | `LastSuccessWins` | 14,343 | 1 min |
+| `ExtNestedStrip` | `AllOrNothing` | 3,217 | 43 s |
+| `ExtOverlap` | `OwnCode` | 1,376 | 34 s |
+| `ExtRollbackNewCode` | `OwnCode` | 3,766 | 35 s |
+| `ExtRollbackRemnants` | `AllOrNothing` | 7,635 | 55 s |
+| `ExtStaleSnapshot` | `AllOrNothing` | 22,203 | 2 min |
+| `ExtSubmodulesKept` | `AllOrNothing` | 413 | 14 s |
 
-For runs that stop at an error, the number of states varies a little from run to run.
+For runs that stop at an error, the number of states varies from run to run. It varies a lot for those that stop at
+`EveryoneFinishes`, `CancelEnds` or `SecondCancelEnds`.
+
+`ExtHang` and `ExtHangSetup` show the patch: a second cancellation always ends an operation, and one is enough if only
+`setup` and `cog_load` hang. `ExtHangOneCancel`, `ExtHangRollback` and `ExtHangFinish` show the limit and two designs that
+were rejected.
 
 Each task does one operation. No bug in the table needs more than two that overlap. More were compared: three tasks on one
 extension (`ExtThreeTasks`), and in the cog model three tasks with two faults and two cancellations (`CogMoreFaults`).
@@ -199,6 +236,7 @@ python -m pytest specs/extension-lifecycle/repro/repro_lifecycle.py   # fails fo
 python -m pytest specs/extension-lifecycle/repro/not_bugs.py          # passes with and without the patch
 git apply specs/extension-lifecycle/fixes.patch                       # in a copy of the repository
 python -m pytest specs/extension-lifecycle/repro/after_fixes.py       # passes with the patch
+python specs/extension-lifecycle/repro/mutations.py CHECKOUT SCRATCH  # undoes parts of the patch in copies of CHECKOUT
 ```
 
 ## Not checked by TLC
@@ -207,5 +245,6 @@ python -m pytest specs/extension-lifecycle/repro/after_fixes.py       # passes w
 - Hooks that call back into the bot, overridden methods, and garbage collection. `after_fixes.py` tests them.
 - Modules that were imported before their extension was loaded. The patch puts them back after a failed load. The model
   has none, so there the fix only removes submodules.
+- `GuildArguments`, and hooks that ignore a cancellation.
 - Context menus, message commands with several aliases, the help command, and other threads. The bot isn't thread-safe.
 - That each fix works without the others. The models fix all bugs but one, or none.
