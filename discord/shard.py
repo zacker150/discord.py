@@ -592,7 +592,7 @@ class AutoShardedClient(Client):
         while not closing.started:
             item = await self.__queue.get()
             if closing.started:
-                return
+                break
             if item.type == EventType.close:
                 await self.close()
                 if isinstance(item.error, ConnectionClosed):
@@ -613,6 +613,16 @@ class AutoShardedClient(Client):
                     await item.shard.reconnect()
                 else:
                     await item.shard.reidentify(item.error)
+
+        # If clear() came first, the closing task can already be the one of the next opening.
+        # It is our own task if a cleanup calls connect(). One that is done can belong to an event loop that is closed
+        if (
+            closing is self._closing
+            and self._closing_task not in (None, asyncio.current_task())
+            and not self._closing_task.done()
+        ):
+            # Return once the client is closed, so that clear() can follow. Errors go to whoever called close()
+            await asyncio.wait([self._closing_task])
 
     async def close(self) -> None:
         """|coro|

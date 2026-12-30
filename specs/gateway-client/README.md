@@ -190,15 +190,8 @@ And for a client that is closed or reopened:
 
 ### Sharded clients
 
-`AutoShardedClient` has its own `connect()` and `close()`, so the fixes in those two methods don't reach it. So a sharded
-`start()` can return while the closing still runs, for example if a shard is asked to reconnect meanwhile. A `clear()` right
-after it then raises `ClientException`. Calling `await client.close()` first avoids that, because it waits for the closing:
-
-```python
-await client.start(token)
-await client.close()
-client.clear()
-```
+`AutoShardedClient` has its own `connect()` and `close()`, so the fixes in those two methods don't reach it. Its own fixes are
+those of the [shard supervisor model](../shard-supervisor/README.md).
 
 `AutoShardedClient` inherits these from `Client`, with their changes:
 
@@ -335,8 +328,6 @@ These happen with and without the fixes. `repro/limits.py` shows those without a
   `start()` waits for the closing. Without the fixes that hangs only while the client is connected.
 - **An overridden `close()` can still run twice** if the connection is lost with `reconnect=False` while the override does
   its own work, before it calls `super().close()`. Until then the library can't know that the client is closing.
-- **`AutoShardedClient.connect()` and `close()`** still have some of the bugs of `Client.connect()` and `close()`. The
-  [shard supervisor model](../shard-supervisor/README.md) lists them.
 - With `reconnect=False`, close code 4014 raises `ConnectionClosed`, not `PrivilegedIntentsRequired`, as before.
 
 ## Left out
