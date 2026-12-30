@@ -84,6 +84,8 @@ Errors ==
 Initial == /\ turn= <<0,FALSE>> /\ sent=0
            /\ x= <<0,<<>>,FALSE,<<>>>>
 Shape == /\ DOMAIN x = 1..4 /\ DOMAIN turn = 1..2
+         /\ turn[1] \in (0..14) \cup (20..(21+Bound))
+         /\ DOMAIN h = 1..n /\ DOMAIN x[4] = 1..Len(x[4])
          /\ p \in 0..3 /\ b \in BOOLEAN /\ turn[2] \in BOOLEAN
          /\ n \in 0..Bound /\ sent \in 0..n
          /\ \A j \in 1..n: h[j] \in 1..3
@@ -97,7 +99,7 @@ Allowed(k) ==
       [] k>=20 -> p#0 /\ ~(p=1 /\ n=Bound /\ k-20 \in 1..sent)
       [] OTHER -> p#0
 Available == \A k \in Alphabet:
-    Allowed(k) = ENABLED (k \in Inputs /\ Attempt(k) /\ turn' = <<k,~turn[2]>>)
+    Allowed(k) = ENABLED (Next /\ turn' = <<k,~turn[2]>>)
 Reported == /\ i \in Alphabet /\ Allowed(i) /\ turn'[2] # turn[2]
             /\ sent' = IF x'[2]= <<>> THEN 0 ELSE
                            IF x'[1]=2 THEN Len(x'[2]) ELSE sent
