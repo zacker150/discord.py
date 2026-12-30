@@ -84,9 +84,11 @@ Retry == Quota /\ op \in 2..7 =>
     out[5] = CASE out[2] = 3 -> 1
                [] out[2] \in {1,2} -> IF op = 4 THEN s[5] ELSE s[3]
                [] OTHER -> 0
-\* R2: each expired window opens at the next tick.
+\* R2: every tick advances each active deadline and releases expired capacity.
 Reopen == [][Quota /\ op' = 1 =>
-    \A j \in {2,4} : s[j+1] = 1 => s'[j] = 0 /\ s'[j+1] = 0]_vars
+    \A j \in {2,4} :
+        IF s[j+1] > 1 THEN s'[j+1] = s[j+1]-1 /\ s'[j] = s[j]
+        ELSE s'[j] = 0 /\ s'[j+1] = 0]_vars
 \* R1: requests on one channel leave the other's balance unchanged.
 Separate == [][Quota /\ op' \in 2..4 =>
     IF op' = 4 THEN s'[2] = s[2] ELSE s'[4] = s[4]]_vars
