@@ -7,7 +7,7 @@ import asyncio
 import pytest
 
 import discord
-from fake_gateway import World, finishes, run, scenario, settle
+from fake_gateway import World, finishes, member, run, scenario, settle
 
 BIG = 300  # Members. The guild is large, so the library asks for them.
 OTHER_SHARD = 1 << 22  # A guild of shard 1 if there are two shards.
@@ -213,6 +213,33 @@ async def test_restart_within_30_seconds():
         assert w.client.get_guild(1).get_member(3)
 
 
+@pytest.mark.parametrize('retry_after', [20, 50])
+@pytest.mark.parametrize('then', ['resumed', 'outage'])
+@scenario
+async def test_refused_request_waits_as_long_as_discord_says(then, retry_after):
+    """The refusal comes before the send returns. Nothing that happens meanwhile sends the request earlier."""
+    async with World() as w:
+        await w.log_in(1)
+        w.ws[0].socket.on_send = lambda message: asyncio.sleep(1)
+        task = w.chunk()
+        await settle()
+        await w.rate_limited(w.requests()[0], retry_after)
+        await asyncio.sleep(5)
+        if then == 'resumed':
+            w.connect()
+            await w.resumed()
+        else:
+            await w.guild_down(1)
+            await w.guild_create(1, members=1)
+        before = len(w.requests())
+        await asyncio.sleep(retry_after - 5.1)
+        assert len(w.requests()) == before
+        await asyncio.sleep(0.2)
+        assert len(w.requests()) == before + 1
+        await w.answer(w.requests()[-1])
+        assert await finishes(task) and len(task.result()) == 3
+
+
 @scenario
 async def test_guild_was_unavailable():
     """The guild goes down before it answers."""
@@ -263,7 +290,7 @@ async def test_half_an_answer_is_forgotten():
         await w.answer(w.requests()[0], ids=[1, 2], count=2)
         await w.answer(w.requests()[0], ids=[3], index=1, count=2)
         await settle()
-        assert sorted(member.id for member in task.result()) == [1, 2, 3]
+        assert sorted(m.id for m in task.result()) == [1, 2, 3]
 
 
 @scenario
@@ -447,9 +474,11 @@ async def test_bot_is_removed_while_chunk_waits():
         await w.log_in(1)
         task = w.chunk()
         await settle()
+        await w.answer(w.requests()[0], ids=[1, 2], count=2)
         await w.guild_gone(1)
-        await w.answer(w.requests()[0])
-        assert await finishes(task) and w.state._chunk_requests == {}
+        await w.answer(w.requests()[0], ids=[3], index=1, count=2)
+        assert await finishes(task) and [m.id for m in task.result()] == [1, 2]
+        assert w.state._chunk_requests == {}
 
 
 @scenario
@@ -470,8 +499,9 @@ async def test_close_while_chunk_waits():
         await w.log_in(1)
         task = w.chunk()
         await settle()
+        await w.answer(w.requests()[0], ids=[1, 2], count=2)
         await w.client.close()
-        assert await finishes(task)
+        assert await finishes(task) and [m.id for m in task.result()] == [1, 2]
 
 
 @pytest.mark.parametrize('kind', ['close', 'ready', 'removed'])
@@ -585,3 +615,74 @@ async def test_chunk_with_cache_joins_one_without():
         await w.answer(request, ids=[3], index=1, count=2)
         await asyncio.gather(first, second)
         assert w.client.get_guild(1).get_member(2) and w.client.get_guild(1).get_member(3)
+
+
+@pytest.mark.parametrize('cache', [False, True])
+@scenario
+async def test_member_leaves_before_the_end_of_the_answer(cache):
+    """`cache` is that of the first call."""
+    async with World(member_cache_flags=discord.MemberCacheFlags.none(), chunk_guilds_at_startup=False) as w:
+        await w.log_in(1)
+        first = w.chunk(cache=cache)
+        await settle()
+        request = w.requests()[0]
+        await w.answer(request, ids=[1, 2], count=2)
+        await w.member_removed(2)
+        await w.member_removed(5)  # It isn't in the answer
+        second = w.chunk(cache=True)
+        await settle()
+        await w.answer(request, ids=[3], index=1, count=2)
+        assert [m.id for m in await first] == [m.id for m in await second] == [1, 3]
+        guild = w.client.get_guild(1)
+        assert guild.get_member(1) and guild.get_member(3) and guild.get_member(2) is None
+
+
+@scenario
+async def test_member_changes_before_it_is_cached():
+    async with World(member_cache_flags=discord.MemberCacheFlags.none(), chunk_guilds_at_startup=False) as w:
+        await w.log_in(1)
+        first = w.chunk(cache=False)
+        await settle()
+        await w.answer(w.requests()[0], ids=[1, 2], count=2)
+        for id in (2, 5):  # The answer doesn't have 5
+            await w.event('GUILD_MEMBER_UPDATE', {'guild_id': '1', **member(id), 'nick': 'new'})
+        w.chunk(cache=True)
+        await settle()
+        guild = w.client.get_guild(1)
+        assert guild.get_member(1).nick is None and guild.get_member(2).nick == 'new' and guild.get_member(5) is None
+        assert w.count('member_update', 2) == 0
+        await w.client.close()
+        await first
+
+
+@pytest.mark.parametrize('voice', [False, True])  # If False, users aren't cached either
+@scenario
+async def test_user_changes_before_the_member_is_cached(voice):
+    flags = discord.MemberCacheFlags.none()
+    flags.voice = voice
+    changes = {
+        'username': 'new name',
+        'global_name': 'new global name',
+        'avatar': 'new',
+        'avatar_decoration_data': {'asset': 'new', 'sku_id': '7'},
+        'primary_guild': {'identity_guild_id': '1', 'identity_enabled': True, 'tag': 'NEW', 'badge': 'new'},
+    }
+    async with World(member_cache_flags=flags, chunk_guilds_at_startup=False) as w:
+        await w.log_in(1)
+        first = w.chunk(cache=False)
+        await settle()
+        await w.answer(w.requests()[0], ids=[1, 2], count=2)
+        updates = []
+        w.state.dispatch, dispatch = lambda *args: (updates.append(args), dispatch(*args)), w.state.dispatch
+        for _ in range(2):
+            data = member(2)
+            await w.event('GUILD_MEMBER_UPDATE', {'guild_id': '1', **data, 'user': {**data['user'], **changes}})
+        w.chunk(cache=True)
+        await settle()
+        user = w.client.get_guild(1).get_member(2)
+        assert (user.name, user.global_name, user.avatar.key) == ('new name', 'new global name', 'new')
+        assert user.avatar_decoration_sku_id == 7
+        assert user.primary_guild.tag == 'NEW'
+        assert [(args[1].name, args[2].name) for args in updates if args[0] == 'user_update'] == [('u2', 'new name')]
+        await w.client.close()
+        await first

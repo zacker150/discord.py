@@ -180,12 +180,18 @@ Starting up and loading members:
   and request them again after the session is resumed.
 - Dispatch the event of a guild that arrives after :func:`on_ready` if its members
   can't be requested, and request them again after the session is resumed.
-- Call :func:`on_guild_join` for guilds that the client joins before :func:`on_ready`.
-  Don't call it or :func:`on_guild_available` for a guild that became unavailable or
-  was left while its members loaded.
+- Call :func:`on_guild_join` once for each guild that the client joins, also before
+  :func:`on_ready`, or if a new session starts while its members load.
+- Don't call :func:`on_guild_join` for other guilds, or :func:`on_guild_available`
+  for one that became unavailable while its members loaded. Call neither for one
+  that the client left meanwhile.
 - Forget guilds that aren't part of a shard's new session. They stayed in
   :attr:`AutoShardedClient.guilds`.
 - End :meth:`Guild.chunk` when the client is removed from the guild.
+- Return the members that have arrived, which can be none, from a :meth:`Guild.chunk`
+  that ends early because of a new session, a removal or :meth:`Client.close`. It
+  doesn't raise.
+- Leave out members who left the guild while :meth:`Guild.chunk` ran.
 - Don't become ready or announce guilds once :meth:`Client.close` was called, and end
   :meth:`Guild.chunk`. :meth:`AutoShardedClient.is_ready` is ``False`` after it.
 - Don't call :func:`on_ready` early if the client gets three sessions in a row.

@@ -185,6 +185,9 @@ class World:
     async def guild_gone(self, guild, shard=0):
         await self.event('GUILD_DELETE', {'id': str(guild)}, shard)
 
+    async def member_removed(self, id, guild=1, shard=0):
+        await self.event('GUILD_MEMBER_REMOVE', {'guild_id': str(guild), 'user': user(id)}, shard)
+
     def requests(self, shard=0):
         """The member requests that reached Discord on this connection."""
         return [m['d'] for m in self.ws[shard].socket.sent if m['op'] == 8]
