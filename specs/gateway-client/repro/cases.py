@@ -68,7 +68,8 @@ async def running(client):
         yield task
     finally:
         task.cancel()
-        await asyncio.wait([task])
+        # Shard.reidentify can swallow the cancellation, and before Python 3.12 the task then goes on
+        await asyncio.wait([task], timeout=5)
         with contextlib.suppress(BaseException):
             await asyncio.wait_for(client.close(), 2)
 
@@ -636,6 +637,10 @@ NOT_BUGS = (
     'reconnect_false_follows_discord',
     'fallback_dropped_before_ready',
     'waiter_from_before_close',
+    'dispatch_from_thread',
+    'dispatch_from_other_loop',
+    'own_connector_after_reopening',
+    'clear_while_connected',
 )
 
 
@@ -781,12 +786,12 @@ async def close_called_twice():
         return client.calls > 1, f'the bot closed itself once, its close() ran {client.calls} times'
 
 
-async def reopened_under_a_held_hook(hook, *, reconnect=True, listener=False):
+async def reopened_under_a_held_hook(hook, *, reconnect=True, listener=False, base=NoWaitClient):
     """close(), clear() and start() while a hook of the first start() is suspended. Then let the hook go on."""
     fix_connector()
     held, release = asyncio.Event(), asyncio.Event()
 
-    class Holding(NoWaitClient):
+    class Holding(base):
         hold = True
         late = 0
 
@@ -824,7 +829,7 @@ async def reopened_under_a_held_hook(hook, *, reconnect=True, listener=False):
                 await client_ready(client)
                 release.set()
                 old_ended = await outcome(old, 1)
-                live = [c for c in server.connections if (c.ops(IDENTIFY) or c.ops(RESUME)) and not c.ws.closed]
+                live = live_connections(server)
                 new_ended = await outcome(new, 0.1)
                 old.cancel()
                 return (
@@ -887,6 +892,163 @@ async def waiter_from_before_close():
                 return ended != 'running', f'the reopened client is ready, the old wait_until_ready() is {ended}'
 
 
+def live_connections(server):
+    return [c for c in server.connections if (c.ops(IDENTIFY) or c.ops(RESUME)) and not c.ws.closed]
+
+
+async def reopened_while_closing(*, timed_out):
+    """clear() and start() while the closing still runs, because disconnecting voice takes 0.5 s."""
+    backoff(0.05)
+    async with FakeDiscord(normal) as server:
+        client = make_client()
+        old = asyncio.create_task(client.start('token'))
+        await client_ready(client)
+        client._connection._voice_clients[1] = SlowVoice()
+        if timed_out:
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(client.close(), 0.1)
+        else:
+            closing = asyncio.create_task(client.close())
+            await asyncio.sleep(0.1)
+        try:
+            client.clear()
+            refused = None
+        except discord.ClientException as exc:
+            refused = exc
+            await client.close()
+            client.clear()
+        new = asyncio.create_task(client.start('token'))
+        await asyncio.sleep(1.5)
+        live, session = len(live_connections(server)), client.http._HTTPClient__session
+        broken = session.closed or client.loop is discord.utils.MISSING
+        result = (
+            f'clear() raised {refused!r}; 1.5 s after reopening: is_closed()={client.is_closed()}, is_ready()={client.is_ready()}, '
+            f'HTTP session closed={session.closed}, loop={type(client.loop).__name__}, {live} live connections, '
+            f'old start(): {(await outcome(old, 0.1))[:60]}, new start(): {(await outcome(new, 0.1))[:60]}'
+        )
+        if not timed_out:
+            await asyncio.wait([closing])
+        return live != 1 or broken or not client.is_ready(), result
+
+
+async def clear_after_close_timed_out():
+    return await reopened_while_closing(timed_out=True)
+
+
+async def clear_while_closing():
+    return await reopened_while_closing(timed_out=False)
+
+
+async def login_outlives_clear():
+    # As setup_hook_outlives_clear, with login() and connect() instead of start()
+    class TwoSteps(NoWaitClient):
+        async def start(self, token, *, reconnect=True):
+            await self.login(token)
+            await self.connect(reconnect=reconnect)
+
+    return await reopened_under_a_held_hook('setup_hook', base=TwoSteps)
+
+
+async def dispatched_from_thread(run):
+    where = []
+
+    class Listening(NoWaitClient):
+        async def on_song_end(self):
+            where.append((threading.current_thread() is main, asyncio.get_running_loop() is loop))
+
+    main, loop, errors = threading.current_thread(), asyncio.get_running_loop(), []
+    async with FakeDiscord(normal):
+        client = make_client(Listening)
+        async with running(client):
+            await client_ready(client)
+
+            def in_thread():
+                try:
+                    run(client)
+                except Exception as exc:
+                    errors.append(repr(exc))
+
+            await asyncio.to_thread(in_thread)
+            await until(lambda: where, 1)
+            return where != [
+                (True, True)
+            ], f"handler ran in the client's (thread, loop): {where}, dispatch() raised {errors}"
+
+
+async def dispatch_from_thread():
+    # For example the `after` callback of VoiceClient.play
+    return await dispatched_from_thread(lambda client: client.dispatch('song_end'))
+
+
+async def dispatch_from_other_loop():
+    # For example a web server that runs next to the bot
+    def run(client):
+        async def web():
+            client.dispatch('song_end')
+            await asyncio.sleep(0.2)
+
+        asyncio.run(web())
+
+    return await dispatched_from_thread(run)
+
+
+async def own_connector_after_reopening():
+    async with FakeDiscord(normal):
+        mine, second = aiohttp.TCPConnector(limit=7), aiohttp.TCPConnector(limit=8)
+        client = make_client(connector=mine)
+        task = asyncio.create_task(client.start('token'))
+        await client_ready(client)
+        used = client.http.connector is mine
+        await client.close()
+        await outcome(task)
+        client.clear()
+        async with client:
+            reopened = await outcome(asyncio.create_task(client.start('token')), 1)
+            client.http.connector = second
+            async with running(client):
+                ready = await until(client.is_ready, 2)
+                kept = client.http.connector is second
+        return (
+            not used or not reopened.startswith('RuntimeError') or not ready or not kept,
+            f'reopened with the closed connector: {reopened}; with a new one: ready={ready}, still in use={kept}',
+        )
+
+
+async def clear_while_connected():
+    # clear() on a client that was never closed only empties the cache
+    class Listening(NoWaitClient):
+        seen = []
+
+        async def on_resumed(self):
+            self.seen.append('resumed')
+
+    async def on_connection(server, conn):
+        await conn.hello()
+        if await next_login(conn) == RESUME:
+            await conn.send(DISPATCH, {}, t='RESUMED', s=2)
+        else:
+            await conn.ready(server)
+            await server.go.wait()
+            await conn.send(RECONNECT)
+        await conn.read_forever()
+
+    backoff(0.01)
+    async with FakeDiscord(on_connection) as server:
+        server.go = asyncio.Event()
+        client = make_client(Listening)
+        async with running(client) as task:
+            await client_ready(client)
+            client.clear()
+            has_socket = client.ws is not None
+            server.go.set()
+            resumed = await until(lambda: client.seen, 2)
+            ended = await outcome(task, 0.1)
+            return (
+                not has_socket or not resumed or ended != 'running',
+                f'after clear(): client.ws is set={has_socket}, on_resumed after a RECONNECT={resumed}, connect(): {ended}',
+            )
+
+
 CASES = {name: fn for name, fn in list(globals().items()) if asyncio.iscoroutinefunction(fn) and fn.__module__ == __name__}
 for helper in (
     'normal',
@@ -895,5 +1057,7 @@ for helper in (
     'refused_resumes',
     'lose_connection',
     'reopened_under_a_held_hook',
+    'reopened_while_closing',
+    'dispatched_from_thread',
 ):
     del CASES[helper]

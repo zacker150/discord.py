@@ -47,16 +47,43 @@
          else:
              await self.close()
  
-@@ -523,7 +547,7 @@
+@@ -522,8 +546,10 @@
+         **kwargs: Any,
      ) -> asyncio.Task:
          wrapped = self._run_event(coro, event_name, *args, **kwargs)
++        # close() takes our loop away, and the connection that it ends still dispatches its disconnect
++        loop = self._connection.loop if self.loop is MISSING else self.loop
          # Schedules the task
 -        return self.loop.create_task(wrapped, name=f'discord.py: {event_name}')
-+        return asyncio.create_task(wrapped, name=f'discord.py: {event_name}')
++        return loop.create_task(wrapped, name=f'discord.py: {event_name}')
  
      def dispatch(self, event: str, /, *args: Any, **kwargs: Any) -> None:
          _log.debug('Dispatching event %s', event)
-@@ -706,7 +730,9 @@
+@@ -665,9 +691,12 @@
+             An unknown HTTP related error occurred,
+             usually when it isn't 200 or the known incorrect credentials
+             passing status code.
++        ClientException
++            The client was closed and cleared before this finished.
+         """
+ 
+         _log.info('logging in using static token')
++        closing = self._closing
+ 
+         if self.loop is _loop:
+             await self._async_setup_hook()
+@@ -692,6 +721,10 @@
+ 
+         await self.setup_hook()
+ 
++        if closing is not self._closing:
++            # connect() would open a second connection for the reopened client
++            raise ClientException('The client was closed and cleared before it finished logging in')
++
+     async def connect(self, *, reconnect: bool = True) -> None:
+         """|coro|
+ 
+@@ -706,7 +739,9 @@
              If we should attempt reconnecting, either due to internet
              failure or a specific failure on Discord's part. Certain
              disconnects that lead to bad state will not be handled (such as
@@ -67,7 +94,7 @@
  
          Raises
          -------
-@@ -722,19 +748,46 @@
+@@ -722,19 +757,46 @@
              'initial': True,
              'shard_id': self.shard_id,
          }
@@ -120,7 +147,7 @@
                  continue
              except (
                  OSError,
-@@ -744,7 +797,14 @@
+@@ -744,7 +806,14 @@
                  aiohttp.ClientError,
                  asyncio.TimeoutError,
              ) as exc:
@@ -135,7 +162,7 @@
                  if not reconnect:
                      await self.close()
                      if isinstance(exc, ConnectionClosed) and exc.code == 1000:
-@@ -752,18 +812,9 @@
+@@ -752,18 +821,9 @@
                          return
                      raise
  
@@ -156,7 +183,7 @@
                      continue
  
                  # We should only get this when an unhandled close code happens,
-@@ -771,27 +822,19 @@
+@@ -771,27 +831,19 @@
                  # sometimes, discord sends us 1000 for unknown reasons so we should reconnect
                  # regardless and rely on is_closed instead
                  if isinstance(exc, ConnectionClosed):
@@ -188,7 +215,7 @@
  
      async def close(self) -> None:
          """|coro|
-@@ -799,23 +842,28 @@
+@@ -799,23 +851,28 @@
          Closes the connection to Discord.
          """
          if self._closing_task:
@@ -227,17 +254,29 @@
  
      def clear(self) -> None:
          """Clears the internal state of the bot.
-@@ -825,6 +873,9 @@
+@@ -823,8 +880,20 @@
+         After this, the bot can be considered "re-opened", i.e. :meth:`is_closed`
+         and :meth:`is_ready` both return ``False`` along with the bot's internal
          cache cleared.
++
++        Raises
++        -------
++        ClientException
++            The client is still closing. Wait for :meth:`close` first.
          """
-         self._closing_task = None
-+        self._closing = _Closing()
-+        self.loop = _loop
-+        self.ws = None  # type: ignore
+-        self._closing_task = None
++        if self._closing_task is not None:
++            if not self._closing_task.done():
++                raise ClientException('Cannot clear the client while it is closing, wait for close() to finish first')
++            # Only a closed client gets a new opening. One that is connected goes on with an empty cache.
++            self._closing_task = None
++            self._closing = _Closing()
++            self.loop = _loop
++            self.ws = None  # type: ignore
          self._ready.clear()
          self._connection.clear()
          self.http.clear()
-@@ -843,15 +894,19 @@
+@@ -843,7 +912,9 @@
              If we should attempt reconnecting, either due to internet
              failure or a specific failure on Discord's part. Certain
              disconnects that lead to bad state will not be handled (such as
@@ -248,18 +287,7 @@
  
          Raises
          -------
-         TypeError
-             An unexpected keyword argument was received.
-         """
-+        closing = self._closing
-         await self.login(token)
--        await self.connect(reconnect=reconnect)
-+        if not closing.started:
-+            await self.connect(reconnect=reconnect)
- 
-     def run(
-         self,
-@@ -890,7 +945,9 @@
+@@ -890,7 +961,9 @@
              If we should attempt reconnecting, either due to internet
              failure or a specific failure on Discord's part. Certain
              disconnects that lead to bad state will not be handled (such as
@@ -295,7 +323,7 @@
 +                            f.result(10)
 +                            break
 +                        except concurrent.futures.TimeoutError:
-+                            if self.ws.loop.is_closed():
++                            if f.done() or self.ws.loop.is_closed():
 +                                break
                  except Exception:
                      _log.exception('An error occurred while stopping the gateway. Ignoring.')
@@ -439,14 +467,37 @@
          await self._rate_limiter.block()
 --- a/discord/http.py
 +++ b/discord/http.py
-@@ -552,6 +552,7 @@
+@@ -528,6 +528,7 @@
+     ) -> None:
+         self.loop: asyncio.AbstractEventLoop = loop
+         self.connector: aiohttp.BaseConnector = connector or MISSING
++        self.__own_connector: aiohttp.BaseConnector = MISSING  # the one that static_login made, if any
+         self.__session: aiohttp.ClientSession = MISSING  # filled in static_login
+         # Route key -> Bucket hash
+         self._bucket_hashes: Dict[str, str] = {}
+@@ -552,6 +553,8 @@
      def clear(self) -> None:
          if self.__session and self.__session.closed:
              self.__session = MISSING
-+            self.connector = MISSING
++            if self.connector is self.__own_connector:
++                self.connector = self.__own_connector = MISSING
  
      async def ws_connect(self, url: str, *, compress: int = 0) -> aiohttp.ClientWebSocketResponse:
          try:
+@@ -829,7 +832,12 @@
+     async def static_login(self, token: str) -> user.User:
+         # Necessary to get aiohttp to stop complaining about session creation
+         if self.connector is MISSING:
+-            self.connector = aiohttp.TCPConnector(limit=0)
++            self.connector = self.__own_connector = aiohttp.TCPConnector(limit=0)
++        elif self.connector.closed and self.connector is not self.__own_connector:
++            raise RuntimeError(
++                'The connector given to the client is closed, because closing a client also closes its connector. '
++                'Set Client.http.connector to a new one before logging in again.'
++            )
+ 
+         self.__session = aiohttp.ClientSession(
+             connector=self.connector,
 --- a/discord/shard.py
 +++ b/discord/shard.py
 @@ -173,6 +173,9 @@

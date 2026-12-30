@@ -618,9 +618,10 @@ class AutoShardedClient(Client):
         await asyncio.shield(self._closing_task)
 
     def clear(self) -> None:
-        """Clears the internal state of the bot and forgets its shards. See :meth:`Client.clear`."""
-        super().clear()
-        self.__shards = {}
+        closed = self._closing_task is not None
+        super().clear()  # Raises if the client is still closing
+        if closed:
+            self.__shards = {}
 
     async def change_presence(
         self,
