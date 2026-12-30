@@ -79,6 +79,8 @@ Starting up and loading members:
   doesn't raise.
 - Follow the members who join, leave or change while :meth:`Guild.chunk` runs. Its result
   could have members who left, or old details, which ``cache=True`` then cached.
+- Don't return or cache a member who leaves before the answer to
+  :meth:`Guild.query_members` comes.
 - Don't become ready or announce guilds once :meth:`Client.close` was called, and end
   :meth:`Guild.chunk`. :meth:`AutoShardedClient.is_ready` is ``False`` after it.
 - Don't call :func:`on_ready` early if the client gets three sessions in a row.

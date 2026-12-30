@@ -867,7 +867,8 @@ async def test_member_joins_before_the_end_of_the_answer(cache, voice):
             assert sorted(m.id for m in await task) == [1, 2, 3, 4]
         guild = w.client.get_guild(1)
         assert [guild.get_member(id) is not None for id in (1, 2, 3, 4)] == [True] * 4
-        assert guild.get_member(2).nick == 'new'
+        assert guild.get_member(2).nick == 'new' and guild.get_member(4).nick == 'joined'
+        assert [m.nick for m in await first if m.id == 4] == ['joined']
         assert w.count('member_join', 2) == w.count('member_join', 4) == 1
 
 
@@ -891,3 +892,111 @@ async def test_known_member_joins_again():
         assert w.client.get_guild(1).get_member(2) is not None
         await w.client.close()
         assert [m.id for m in await first] == [1, 2]
+
+
+async def send_answer(w, *members, presences=()):
+    """The whole answer to the last request."""
+    data = {'guild_id': '1', 'members': members, 'presences': presences, 'chunk_index': 0, 'chunk_count': 1}
+    await w.event('GUILD_MEMBERS_CHUNK', {**data, 'nonce': w.requests()[-1]['nonce']})
+
+
+def ask(w, kind, **kwargs):
+    return w.chunk() if kind == 'chunk' else asyncio.create_task(w.client.get_guild(1).query_members('u', **kwargs))
+
+
+@pytest.mark.parametrize('rejoins', [False, True])
+@pytest.mark.parametrize('kind', ['chunk', 'query'])
+@scenario
+async def test_member_leaves_before_the_answer(kind, rejoins):
+    """The answer still has them. Without this, the cache would keep a member who isn't in the guild."""
+    async with World(member_cache_flags=discord.MemberCacheFlags(joined=False), chunk_guilds_at_startup=False) as w:
+        await w.log_in(1)
+        guild = w.client.get_guild(1)
+        task = ask(w, kind)
+        await settle()
+        await w.member_removed(2)
+        if rejoins:
+            await w.event('GUILD_MEMBER_ADD', {'guild_id': '1', **member(2), 'nick': 'joined'})
+        await send_answer(w, {**member(2), 'nick': 'before leaving'}, member(3))
+        # The result of query_members() doesn't get those who join
+        expected = {2: 'joined', 3: None} if rejoins and kind == 'chunk' else {3: None}
+        assert {m.id: m.nick for m in await task} == expected
+        assert {m.id: m.nick for m in guild.members if m.id != 99} == expected
+
+
+@pytest.mark.parametrize('kind', ['chunk', 'query'])
+@scenario
+async def test_cached_member_is_out_of_date(kind):
+    """The events of an unavailable guild are lost. The result has what Discord answered, and the cache keeps its member."""
+    async with World(chunk_guilds_at_startup=False) as w:
+        await w.log_in(1)
+        guild = w.client.get_guild(1)
+        await w.event('GUILD_MEMBER_ADD', {'guild_id': '1', **member(2), 'nick': 'old'})
+        await w.guild_down(1)
+        await w.guild_create(1, members=2)
+        cached = guild.get_member(2)
+        task = ask(w, kind)
+        await settle()
+        await send_answer(w, {**member(2), 'nick': 'new'})
+        assert [m.nick for m in await task] == ['new']
+        assert guild.get_member(2) is cached and cached.nick == 'old'
+
+
+@pytest.mark.parametrize('before', ['offline', 'dnd'])
+@scenario
+async def test_query_with_presences_for_a_cached_member(before):
+    """The result has the presence that Discord answered. The cached member changes only with the event."""
+    async with World(chunk_guilds_at_startup=False) as w:
+        await w.log_in(1)
+        cached = []
+        w.state.dispatch, dispatch = lambda *args: (cached.append(args), dispatch(*args)), w.state.dispatch
+        await w.event('GUILD_MEMBER_ADD', {'guild_id': '1', **member(2)})
+        if before != 'offline':
+            await w.event('PRESENCE_UPDATE', {**presence(2), 'status': before})
+        cached.clear()
+        task = ask(w, 'query', presences=True)
+        await settle()
+        await send_answer(w, member(2), presences=[presence(2)])
+        assert [m.status for m in await task] == [discord.Status.idle]
+        await w.event('PRESENCE_UPDATE', presence(2))
+        updates = [(old.raw_status, new.raw_status) for name, old, new in cached if name == 'presence_update']
+        assert updates == [(before, 'idle')]
+
+
+@pytest.mark.parametrize('kind', [None, 'chunk', 'query'])
+@scenario
+async def test_user_update_does_not_depend_on_an_open_request(kind):
+    """The user is known, but not as a member of the guild."""
+    async with World(member_cache_flags=discord.MemberCacheFlags(joined=False), chunk_guilds_at_startup=False) as w:
+        await w.log_in(1)
+        user = w.state.store_user(member(2)['user'])
+        if kind:
+            ask(w, kind)
+            await settle()
+        await w.event('GUILD_MEMBER_UPDATE', {'guild_id': '1', **member(2), 'user': {**member(2)['user'], **NEW_USER}})
+        await w.event('PRESENCE_UPDATE', presence(2, **{'discriminator': '0', **NEW_USER}))
+        assert w.count('user_update', 2, 2) == 0 and user.name == 'u2'
+        await w.client.close()
+
+
+@scenario
+async def test_request_without_an_answer_keeps_only_who_left():
+    """It can stay open for a long time."""
+    async with World(member_cache_flags=discord.MemberCacheFlags.none(), chunk_guilds_at_startup=False) as w:
+        await w.log_in(1)
+        task = w.chunk()
+        await asyncio.sleep(3600)
+        request = w.state._chunk_requests[1]
+
+        def sizes():
+            return {name: len(value) for name, value in vars(request).items() if hasattr(value, '__len__')}
+
+        before = sizes()
+        for id in range(100, 200):
+            await w.event('PRESENCE_UPDATE', presence(id))
+            await w.event('GUILD_MEMBER_UPDATE', {'guild_id': '1', **member(id)})
+        assert sizes() == before
+        await w.member_removed(100)
+        assert sizes() == {**before, 'left': 1}
+        await w.client.close()
+        assert await task == []
