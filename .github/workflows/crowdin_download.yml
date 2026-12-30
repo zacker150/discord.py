@@ -27,10 +27,12 @@ jobs:
     environment: Crowdin
     name: download
     steps:
-      - uses: actions/checkout@v2
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           ref: master
+          # create-pull-request sets its own credentials, and fails to push if checkout leaves some too
+          persist-credentials: false
 
       - name: Install system dependencies
         run: |
