@@ -11,7 +11,7 @@ from discord.player import AudioPlayer
 from discord.voice_client import VoiceClient
 from discord.voice_state import ConnectionFlowState
 
-from audio_rig import HANG, PATIENCE, GatedEvent, Source, WatchedLock, given, rig, until
+from audio_rig import HANG, PATIENCE, PCM_FRAME, GatedEvent, Source, WatchedLock, given, rig, until
 
 
 def test_audio_plays_pauses_and_stops(rig):
@@ -712,3 +712,32 @@ def test_after_may_call_anything(rig, what, where):
     assert rig.vc.is_playing() == (what == 'play')
     if what == 'play':
         assert rig.is_sending(rig.vc._player)
+
+
+# MixedFormats: PCM is replaced by Opus audio, or the other way round, during read().
+
+
+@pytest.mark.parametrize('opus', [True, False])
+def test_a_frame_is_sent_in_its_own_format(rig, opus):
+    first = Source(opus=opus)
+    rig.play(first)
+    first.hold_read()
+    encoded = []
+
+    class Encoder:
+        SAMPLES_PER_FRAME = 960
+
+        def encode(self, data, _):
+            encoded.append(len(data))
+            return data[:60]
+
+    rig.vc.encoder = Encoder()
+    mark = len(rig.sent)
+    rig.vc.source = Source(opus=not opus)
+    first.let_go()
+    given(until(lambda: len(rig.sent) >= mark + 2))
+    if opus:
+        assert set(encoded) <= {len(PCM_FRAME)}, f'libopus is told to read 3840 bytes from a {encoded[0]} byte buffer'
+    else:
+        size = max(len(packet) for _, packet in list(rig.sent))
+        assert size < 1000, f'a raw PCM frame was sent as if it were Opus, {size} bytes'
