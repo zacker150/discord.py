@@ -6,12 +6,14 @@ import asyncio
 import contextlib
 from typing import List
 
+import discord
 from discord.ext import commands
 import pytest
 import pytest_asyncio
 
 from fakes.clock import settle, wall
 from limits_application import BOT, Application, World
+from fake_discord import CHANNEL, FakeBot, message_data, settle
 
 BucketType = commands.BucketType
 
@@ -96,6 +98,12 @@ async def invoke(bot, kind, name, user, **kwargs):
 async def end(bot, user):
     bot.finish(user)
     await settle()
+
+
+async def make_context(bot, name, user):
+    """A context for code that calls prepare itself."""
+    data = message_data('!' + name, user)
+    return await bot.get_context(discord.Message(state=bot._connection, channel=bot.get_channel(CHANNEL), data=data))
 
 
 @pytest_asyncio.fixture(autouse=True)
@@ -236,6 +244,50 @@ async def test_hooks_and_callbacks_may_invoke_other_commands():
         await invoke(bot, 'text', 'outer', user)
     assert bot.order == ['inner', 'inner', 'outer', 'inner']
     assert slots(inner) == slots(outer) == {}
+
+
+@pytest.mark.parametrize('place', ['check', 'task of a check', 'override of prepare'])
+@text_and_slash
+@pytest.mark.asyncio
+async def test_prepare_for_somebody_else_takes_a_slot_of_its_own(kind, place):
+    bot = await FakeBot.create()
+    others = []
+
+    async def prepare_for_user_2():
+        if not others:
+            others.append(await make_context(bot, 'work', 2))
+            await command.prepare(others[0])
+
+    class Early(commands.HybridCommand):
+        async def prepare(self, ctx):
+            if place == 'override of prepare':
+                await prepare_for_user_2()
+            await super().prepare(ctx)
+
+    @commands.max_concurrency(1, BucketType.user)
+    async def work(ctx):
+        await bot.body(ctx)
+
+    command = Early(work, name='work')
+    bot.add_command(command)
+
+    @command.add_check
+    async def check(ctx):
+        if place == 'check':
+            await prepare_for_user_2()
+        elif place == 'task of a check':
+            await asyncio.create_task(prepare_for_user_2())
+        return True
+
+    await invoke(bot, kind, 'work', 1)
+    assert sorted(slots(command)) == [1, 2]
+    await end(bot, 1)
+    assert sorted(slots(command)) == [2]
+    await command._max_concurrency.release(others[0])
+    assert slots(command) == {}
+    await invoke(bot, kind, 'work', 1)
+    assert bot.running == {1}
+    await end(bot, 1)
 
 
 @pytest.mark.parametrize('same_context', [False, True])
