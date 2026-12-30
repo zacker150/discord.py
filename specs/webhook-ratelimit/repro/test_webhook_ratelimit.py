@@ -25,7 +25,7 @@ import requests
 from multidict import CIMultiDict
 
 import discord
-from discord.webhook import sync as sync_module
+from discord.webhook import async_ as async_module, sync as sync_module
 from discord.webhook.async_ import AsyncWebhookAdapter, async_context
 
 TOKEN = 'a' * 68
@@ -72,6 +72,15 @@ class VirtualLoop(asyncio.SelectorEventLoop):
 
     def time(self):
         return self.now
+
+
+def monotonic():
+    """The virtual clock inside a VirtualLoop, the real one elsewhere."""
+    loop = asyncio._get_running_loop()
+    return loop.time() if isinstance(loop, VirtualLoop) else time.monotonic()
+
+
+async_module.time = types.SimpleNamespace(monotonic=monotonic)
 
 
 def run(main):
@@ -186,6 +195,7 @@ def fake_time(monkeypatch, sleep=lambda delay: None):
 
     clock = types.SimpleNamespace(sleep=fake_sleep, monotonic=lambda: now[0], time=lambda: now[0])
     monkeypatch.setattr(sync_module, 'time', clock)
+    return now
 
 
 # -- LeakedLock
@@ -216,17 +226,20 @@ async def test_leaked_lock_retry_in_except():
 
 
 def test_leaked_lock_sync(monkeypatch):
-    """Ctrl-C during the deferred delay, then a goodbye message from the except block."""
+    """Ctrl-C while the program waits for the limit, then a goodbye message from the except block."""
     session = FakeSyncSession((200, quota(0, 5), BODY), OK)
+    interrupts = [KeyboardInterrupt]
 
     def interrupted(delay):
-        raise KeyboardInterrupt
+        if interrupts:
+            raise interrupts.pop()
 
     fake_time(monkeypatch, interrupted)
 
     def main():
         webhook = sync_webhook(session)
         try:
+            webhook.fetch()
             webhook.fetch()
         except KeyboardInterrupt:
             webhook.fetch()
@@ -248,6 +261,52 @@ async def test_forgotten_delay():
     await asyncio.wait([first])
     await second
     assert session.sent[1] - session.sent[0] >= 5
+
+
+def test_forgotten_delay_sync(monkeypatch):
+    """Ctrl-C ends the wait after a 429. The next request must still wait."""
+    now = fake_time(monkeypatch, interrupt_once(KeyboardInterrupt))
+    session = FakeSyncSession(limited(5), OK)
+
+    def main():
+        webhook = sync_webhook(session)
+        try:
+            webhook.fetch()
+        except KeyboardInterrupt:
+            webhook.fetch()
+
+    in_thread(main)
+    assert now[0] == 105
+
+
+def interrupt_once(kind):
+    interrupts = [kind]
+
+    def sleep(delay):
+        if interrupts:
+            raise interrupts.pop()
+
+    return sleep
+
+
+# -- LateInterrupt: the first reply says "0 requests left", and the interrupt comes in the 1 s backoff
+
+
+@run
+async def test_late_interrupt_async():
+    task = asyncio.create_task(fetch(FakeSession((500, quota(0, 60), BODY), OK)))
+    await asyncio.sleep(0.5)
+    task.cancel()
+    await asyncio.wait([task])
+    assert asyncio.get_running_loop().time() < 1
+
+
+@pytest.mark.parametrize('kind', [KeyboardInterrupt, SystemExit])
+def test_late_interrupt_sync(monkeypatch, kind):
+    now = fake_time(monkeypatch, interrupt_once(kind))
+    result = in_thread(sync_webhook(FakeSyncSession((500, quota(0, 60), BODY), OK)).fetch)
+    assert isinstance(result, kind)
+    assert now[0] == 100
 
 
 # -- RetryBeforeReset / StaleDelay
@@ -292,21 +351,25 @@ def test_limit_header_lost_async(status):
 
 def test_limit_header_lost_sync(monkeypatch):
     """A 429 that is not retried says that the quota is used up. The next request must wait."""
-    slept = []
-    fake_time(monkeypatch, slept.append)
+    now, waited = fake_time(monkeypatch), []
+
+    class Session(FakeSyncSession):
+        def request(self, *args, **kwargs):
+            waited.append(now[0] - 100)
+            return super().request(*args, **kwargs)
+
     headers = {**HTML_429[1], 'X-Ratelimit-Remaining': '0', 'X-Ratelimit-Reset-After': '5'}
-    webhook = sync_webhook(FakeSyncSession((429, headers, HTML_429[2]), OK))
+    webhook = sync_webhook(Session((429, headers, HTML_429[2]), OK))
 
     def main():
         try:
             webhook.fetch()
         except Exception:
             pass
-        waited = sum(slept)
         webhook.fetch()
-        return waited
 
-    assert in_thread(main) >= 5
+    in_thread(main)
+    assert waited == [0, 5]
 
 
 @run
@@ -442,12 +505,26 @@ def test_negative_retry_after_sync(monkeypatch):
     assert isinstance(result, discord.SyncWebhook), repr(result)
 
 
-# -- NullMessage
+# -- OddErrorBody
 
 
-@pytest.mark.parametrize('body', ['{"message": null}', '{"message": null, "errors": {"a": "b"}}', '{"message": 5}'])
+ODD_BODIES = [
+    '5',
+    'true',
+    '{"message": null}',
+    '{"message": 5}',
+    '{"message": null, "errors": {"a": "b"}}',
+    '{"errors": ["a"]}',
+    '{"errors": 5}',
+    '{"errors": {"a": {"_errors": [{"message": null}]}}}',
+    '{"errors": {"a": {"_errors": ["b", null]}}}',
+    '{"errors": {"a": {"_errors": null}}}',
+]
+
+
+@pytest.mark.parametrize('body', ODD_BODIES, ids=lambda body: body[:50])
 @pytest.mark.parametrize('status, expected', [(404, discord.NotFound), (429, discord.HTTPException)])
-def test_null_message(status, expected, body):
+def test_odd_error_body(status, expected, body):
     @run
     async def main():
         with pytest.raises(expected):
@@ -603,7 +680,7 @@ def test_self_deadlock_log(monkeypatch, is_limited):
 
 @pytest.mark.parametrize('nested_reply', [(200, quota(0, 5), BODY), (404, JSON, '{}')], ids=['limited', 'fails'])
 def test_self_deadlock_deadline(monkeypatch, nested_reply):
-    """What the handler sends takes time, or fails. The limit of the outer request stays as it was."""
+    """What the handler sends waits for the limit too. Whatever it gets, nothing is sent early."""
     now, sent = [0.0], []
 
     def sleep(delay):
@@ -637,7 +714,7 @@ def test_self_deadlock_deadline(monkeypatch, nested_reply):
     finally:
         handler.lock = None
         logger.removeHandler(handler)
-    assert result == [0, 0, 5]
+    assert result == ([0, 5, 10] if nested_reply[0] == 200 else [0, 5, 5])
 
 
 def test_self_deadlock_hook():
