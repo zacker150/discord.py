@@ -911,6 +911,28 @@ async def test_disconnect_event_does_not_wait_for_discord(gateway, monkeypatch):
     await closed(client, task)
 
 
+# HiddenError: start(reconnect=False) returns as if the client was closed on purpose
+
+
+@pytest.mark.asyncio
+async def test_start_raises_the_error_that_ended_it_without_reconnect(gateway):
+    client, task = await started(gateway, reconnect=False)
+    gateway.hosts[RESUME_HOST] = None
+    await gateway.connections[0].send(RECONNECT)
+
+    with pytest.raises(aiohttp.ServerDisconnectedError):
+        await ended(task, 'start() to raise')
+    assert client.is_closed()
+
+
+@pytest.mark.asyncio
+async def test_start_returns_if_discord_closes_normally_without_reconnect(gateway):
+    client, task = await started(gateway, reconnect=False)
+    await gateway.connections[0].close(1000)
+    await ended(task, 'start() to return')
+    assert client.is_closed()
+
+
 # ClearDuringClose: the closing goes on in a client that was cleared meanwhile. The gateway client's fixes cover it
 
 

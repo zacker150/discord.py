@@ -573,9 +573,9 @@ class AutoShardedClient(Client):
                 if isinstance(item.error, ConnectionClosed):
                     if item.error.code == 4014:
                         raise PrivilegedIntentsRequired(item.shard.id) from None
-                    if item.error.code != 1000:
-                        raise item.error
-                return
+                    if item.error.code == 1000:
+                        return
+                raise item.error
             elif item.type == EventType.terminate:
                 await self.close()
                 raise item.error
