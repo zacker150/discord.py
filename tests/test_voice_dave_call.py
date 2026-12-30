@@ -2,12 +2,14 @@
 
 import asyncio
 import struct
+import threading
 
 import pytest
 
 pytest.importorskip('davey')
 pytest.importorskip('nacl')
 
+from discord.player import AudioSource
 from fake_voice_server import (
     ALICE,
     BOB,
@@ -245,3 +247,82 @@ async def test_sender_of_the_last_server_is_forgotten():
         await join(discord)
         await discord.move(200)
         assert discord.state.dave_external_sender is None
+
+
+# --- The player while the connection goes away -----------------------------
+
+
+class HeldSource(AudioSource):
+    """`is_opus` runs between the player's look at the connection and its use of the DAVE state. It can wait there."""
+
+    def __init__(self):
+        self.hold, self.held, self.go = False, threading.Event(), threading.Event()
+
+    def read(self):
+        return b'\xfcsecret speech'
+
+    def is_opus(self):
+        if self.hold:
+            self.held.set()
+            self.go.wait(30)
+            self.hold = False
+        return True
+
+
+async def test_player_never_sends_plaintext_when_the_bot_is_moved():
+    async with FakeDiscord() as discord:
+        old, group = await join(discord)
+        assert await group.admit(1)
+        source = HeldSource()
+        discord.bot.play(source)
+        assert await until(lambda: old.audio)
+        source.hold = True
+        assert await until(source.held.is_set)
+
+        discord.answers.clear()
+        await discord.placed_in(200)
+        assert await until(lambda: len(discord.voices) == 2)
+        assert discord.bot.dave_protocol_version == 0
+        source.go.set()
+        assert await until(lambda: not source.hold)
+        player = discord.bot._player
+        discord.bot.stop()
+        discord.answers.set()  # The player may be waiting for the new connection.
+        await asyncio.to_thread(player.join)
+        await asyncio.sleep(0)
+        assert not [frame for voice in discord.voices for frame in voice.audio if b'secret' in frame]
+
+
+@pytest.mark.parametrize('cached', [True, False])
+async def test_player_never_sends_plaintext_when_the_bot_disconnects(cached):
+    # An unknown channel is None, and leaving that fails early.
+    async with FakeDiscord() as discord:
+        _, group = await join(discord)
+        assert await group.admit(1)
+        if not cached:
+            discord.guild.get_channel = lambda id: None
+            await discord.bot.on_voice_state_update({'channel_id': '300', 'session_id': 's'})
+        packets = []
+        reset = discord.state._reset_dave_state
+
+        def reset_then_play():
+            reset()
+            packets.append((discord.bot.is_connected(), discord.bot._get_voice_packet(b'\xfcsecret speech')))
+            discord.bot.channel = discord.channel(300)  # Only what happens up to here matters.
+
+        discord.state._reset_dave_state = reset_then_play
+        await discord.bot.disconnect(force=True)
+        assert packets == [(False, None)]
+
+
+async def test_sending_while_not_connected_does_not_blame_the_group(caplog):
+    async with FakeDiscord() as discord:
+        await discord.join()
+        await discord.bot.disconnect(force=True)
+        timestamp = discord.bot.timestamp
+        with caplog.at_level('DEBUG', logger='discord.voice_client'):
+            discord.bot.send_audio_packet(b'\xfcopus', encode=False)
+        assert 'not connected' in caplog.text
+        assert 'DAVE' not in caplog.text
+        assert discord.bot._dave_frames_dropped == 0
+        assert discord.bot.timestamp == timestamp + 960
