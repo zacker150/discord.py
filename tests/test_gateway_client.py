@@ -182,6 +182,32 @@ async def test_close_while_waiting_for_the_first_hello(gateway):
     assert gateway.history == [DEFAULT]
 
 
+# ResumeWithoutSession: the client sends RESUME with a session ID of null
+
+
+@pytest.mark.asyncio
+async def test_identify_if_the_connection_is_lost_before_ready(gateway):
+    gateway.plans = [refuse_login(4000), refuse_login(4000)]
+    client = gateway.client()
+    task, _ = await gateway.connected(client)
+
+    assert [connection.login for connection in gateway.connections] == [IDENTIFY] * 3
+    await closed(client, task)
+
+
+@pytest.mark.asyncio
+async def test_identify_if_the_first_attempt_after_invalid_session_fails(gateway):
+    client = gateway.client()
+    task, first = await gateway.connected(client)
+
+    gateway.plans = [invalidate, None]
+    await first.send(RECONNECT)
+
+    await until(lambda: len(gateway.live) == 1 and len(gateway.connections) == 3)
+    assert [connection.login for connection in gateway.connections] == [IDENTIFY, RESUME, IDENTIFY]
+    await closed(client, task)
+
+
 # DispatchAfterClose: connect() dies of an AttributeError if it dispatches an event after close()
 
 

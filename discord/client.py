@@ -728,7 +728,8 @@ class Client:
         def next_attempt(resume: bool) -> None:
             if self.ws is None:
                 return
-            # A new session starts at the default gateway.
+            # Without a session there is nothing to resume, and a new session starts at the default gateway.
+            resume = resume and self.ws.session_id is not None
             ws_params.update(
                 sequence=self.ws.sequence,
                 session=self.ws.session_id,
