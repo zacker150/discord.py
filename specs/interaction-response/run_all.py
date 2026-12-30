@@ -1,7 +1,8 @@
 """Runs every config with TLC, one after another, and compares the result with the expected one.
 
 usage: python run_all.py <command that runs TLC> [config names...]
-       python run_all.py --logs <folder>         only compares: the folder has TLC's output for each config, as NAME.log
+       python run_all.py --logs <folder>         only compares: the folder has TLC's output for each config, as NAME.log;
+                                                 a missing log is a failure
 
 A config that should pass also reports the actions that TLC never took.
 """
@@ -98,7 +99,11 @@ if __name__ == '__main__':
         logs = {
             path.stem: path.read_text(encoding='utf-8', errors='replace') for path in pathlib.Path(sys.argv[2]).glob('*.log')
         }
+        missing = [name for name in EXPECTED if name not in logs]
         results = [judge(name, logs[name]) for name in EXPECTED if name in logs]
+        if missing:
+            print(f'{len(missing)} of {len(EXPECTED)} configs have no log: {", ".join(missing)}')
+            results.append(False)
     else:
         results = [judge(name, run(sys.argv[1], name)) for name in sys.argv[2:] or EXPECTED]
     sys.exit(not all(results))
