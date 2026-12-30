@@ -27,6 +27,7 @@ from __future__ import annotations
 import asyncio
 import datetime
 import logging
+import random
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -748,7 +749,14 @@ class Client:
             except ReconnectWebSocket as e:
                 _log.debug('Got a request to %s the websocket.', e.op)
                 self.dispatch('disconnect')
+                if self.is_closed():
+                    return
+                logged_in = ws is not None and ws._logged_in
+                refused = ws_params.get('resume', False) and not e.resume
                 next_attempt(e.resume)
+                if not logged_in:
+                    # Discord is back if it refuses to resume, so this doesn't add to the pauses of an outage
+                    await asyncio.sleep(random.uniform(1.0, 5.0) if refused else backoff.delay())
                 continue
             except (
                 OSError,
@@ -763,6 +771,7 @@ class Client:
                 self.dispatch('disconnect')
                 if self.is_closed():
                     return
+                logged_in = ws is not None and ws._logged_in
                 if not reconnect:
                     await self.close()
                     if isinstance(exc, ConnectionClosed) and exc.code == 1000:
@@ -771,7 +780,7 @@ class Client:
                     raise
 
                 # If we get connection reset by peer then try to RESUME
-                if self.ws is not None and isinstance(exc, OSError) and exc.errno in (54, 10054):
+                if logged_in and isinstance(exc, OSError) and exc.errno in (54, 10054):
                     next_attempt(True)
                     continue
 
