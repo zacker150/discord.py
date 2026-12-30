@@ -1,0 +1,58 @@
+"""Clients that log in to the fake Discord of tests/fakes on 127.0.0.1, and load their guilds."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+
+import pytest
+
+from fakes import clock, http
+from fakes.clock import until
+from state_world import OTHER_SHARD, World
+
+GUILD_GAP = 0.5  # After this long without another guild, the client is ready
+
+
+class Online(World):
+    """The same as World, but in real time, on real sockets, and with a login over HTTP."""
+
+    def __init__(self, *guilds, **options):
+        # The wait for the first guild is long, because a busy machine may take a while from the READY to the guild
+        super().__init__(*guilds, **{'guild_ready_timeout': 60, **options})
+        self.client.before_identify_hook = self.before_identify_hook
+
+    async def before_identify_hook(self, shard_id, *, initial=False):
+        if not initial:
+            clock.skip(5)  # The library's own hook waits that long
+
+    @contextlib.asynccontextmanager
+    async def _run(self):
+        async with self.server, http.server(http.Rest(gateways=[self.gateway])):
+            async with self.server.running(self.client, login=False) as self.task:
+                await self.until(lambda: self.seen['connect'] == (self.shards or 1))
+                yield self
+
+    async def until(self, condition):
+        await asyncio.wait_for(until(condition), 10)
+
+    async def flush(self):
+        for wire in self.server.wires:
+            if not wire.closed:
+                await asyncio.wait_for(wire.seen(), 10)
+
+    async def up(self, *guilds, **options):
+        self.state.guild_ready_timeout = GUILD_GAP  # From the next guild on
+        await super().up(*guilds, **options)
+
+
+@pytest.mark.asyncio
+async def test_shards_become_ready_when_one_starts_over():
+    async with Online(1, OTHER_SHARD, shards=2) as w:
+        await w.new_session(0)
+        assert [session.shard for session in w.gateway.sessions.values()] == [0, 1, 0]
+        await w.up(1)
+        await w.up(OTHER_SHARD)
+        await w.until(w.client.is_ready)
+        assert w.count('shard_ready', 0) == w.count('shard_ready', 1) == 1
+        assert w.count('guild_available', 1) == w.count('guild_available', OTHER_SHARD) == 1
