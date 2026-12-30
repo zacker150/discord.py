@@ -143,6 +143,7 @@ The first two use the real client, state, `DiscordWebSocket` and send limit. Onl
 - `on_guild_join` also comes for a guild that is joined before `on_ready`. That used to be `on_guild_available`.
 - If a guild goes down or is left while its members load, `on_guild_available` doesn't come.
 - With shards, a guild that a new READY doesn't list leaves the cache. As without shards, `on_guild_remove` doesn't come.
+- `chunk()` returns what has arrived so far if the bot is removed from the guild.
 
 ### Known limits
 

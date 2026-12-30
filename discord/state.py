@@ -1336,9 +1336,12 @@ class ConnectionState(Generic[ClientT]):
         request = self._chunk_requests.get(guild.id)
         if request is None:
             request = ChunkRequest(guild.id, guild.shard_id, self.loop, self._get_guild, cache=cache)
-            self._chunk_requests[guild.id] = request
+            if self.is_guild_evicted(guild):
+                request.done()
+            else:
+                self._chunk_requests[guild.id] = request
 
-        starts = request.sending is None
+        starts = request.sending is None and not request.ended
         if starts:
             # It's new, or it failed to send and waits for a RESUMED
             self._send_chunk_request(request)
@@ -1441,6 +1444,8 @@ class ConnectionState(Generic[ClientT]):
             )
 
         self._remove_guild(guild)
+        for key in [key for key, request in self._chunk_requests.items() if request.guild_id == guild.id]:
+            self._chunk_requests.pop(key).done()
         self.dispatch('guild_remove', guild)
 
     def parse_guild_ban_add(self, data: gw.GuildBanAddEvent) -> None:
