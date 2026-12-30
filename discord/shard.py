@@ -515,9 +515,16 @@ class AutoShardedClient(Client):
             try:
                 coro = DiscordWebSocket.from_client(self, initial=initial, gateway=gateway, shard_id=shard_id)
                 ws = await asyncio.wait_for(coro, timeout=self.shard_connect_timeout)
-            except Exception:
+            except Exception as exc:
                 if self._closing.started:
                     return
+
+                error = exc.lost if isinstance(exc, ReconnectWebSocket) else exc
+                if error is not None and not self._reconnect:
+                    await self.close()
+                    if isinstance(error, ConnectionClosed) and error.code == 1000:
+                        return
+                    raise error from None
 
                 _log.exception('Failed to connect for shard_id: %s. Retrying...', shard_id)
                 await self._closing.wait(5.0)

@@ -186,6 +186,8 @@ Shards:
   missed the events in between.
 - Keep trying to launch a shard, however long Discord can't be reached.
   :meth:`Client.start` raised :exc:`RecursionError` after more than an hour.
+- Close the client and raise the error from :meth:`Client.start` if a shard can't be
+  launched and ``reconnect`` is ``False``. The client tried again forever.
 
 .. _vp2p7p1:
 

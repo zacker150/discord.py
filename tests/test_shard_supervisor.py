@@ -1085,6 +1085,55 @@ async def test_identify_if_the_connection_is_lost_before_ready(world):
 # ReconnectFalseIgnored: start(reconnect=False) repeats the launch of a shard forever
 
 
+@pytest.mark.parametrize('shard', [0, 1])
+@pytest.mark.parametrize(
+    'answer, error, attribute, code',
+    [
+        (dict(refuse=503), aiohttp.WSServerHandshakeError, 'status', 503),
+        (dict(first=4000), discord.ConnectionClosed, 'code', 4000),
+    ],
+    ids=['503', 'dropped'],
+)
+@pytest.mark.asyncio
+async def test_failed_launch_ends_start_without_reconnect(world, shard, answer, error, attribute, code):
+    world.server.plans.extend([Plan()] * shard + [Plan(**answer)])
+    client = world.client(Bot, shard_count=2)
+    task = world.start(client, reconnect=False)
+
+    with pytest.raises(error) as caught:
+        await ended(task, 'start() to raise')
+    assert getattr(caught.value, attribute) == code
+    assert client.is_closed()
+    assert client.closes == 1
+    assert world.history == [DEFAULT] * (shard + 1)
+
+
+@pytest.mark.asyncio
+async def test_launch_closed_with_1000_ends_start_quietly_without_reconnect(world):
+    world.server.plans.extend([Plan(), Plan(first=1000)])
+    client = world.client(Bot, shard_count=2)
+    task = world.start(client, reconnect=False)
+
+    await ended(task, 'start() to return')
+    assert client.is_closed()
+    assert client.closes == 1
+
+
+@pytest.mark.parametrize('shard', [0, 1])
+@pytest.mark.asyncio
+async def test_close_during_the_launch_is_no_error_without_reconnect(world, shard):
+    gate = world.gate()
+    world.server.plans.extend([Plan()] * shard + [Plan(hello_gate=gate)])
+    client = world.client(Bot, shard_count=2)
+    task = world.start(client, reconnect=False)
+    await gate.reached()
+
+    await close(client)
+    gate.set()
+    await ended(task, 'start() to return')
+    assert client.closes == 1
+
+
 @pytest.mark.asyncio
 async def test_repeated_launch_is_not_the_first_identify(world):
     # The first IDENTIFY of a client doesn't have to wait. A repeated one does

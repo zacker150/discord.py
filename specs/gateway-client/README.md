@@ -209,8 +209,7 @@ client.clear()
 | `dispatch()` | Works between `clear()` and `start()`, as before (`sharded_dispatch_after_clear`). |
 | `async with` | Cancelling its end doesn't cancel the closing. |
 
-The fixes in `gateway.py` and `http.py`, and `reconnect=False`, cover sharded clients too. The exception is a shard's very first
-connection, see [Known limits](#known-limits).
+The fixes in `gateway.py` and `http.py`, and `reconnect=False`, cover sharded clients too.
 
 ### The upstream fix
 
@@ -339,8 +338,6 @@ These happen with and without the fixes. `repro/limits.py` shows those without a
   its own work, before it calls `super().close()`. Until then the library can't know that the client is closing.
 - **`AutoShardedClient.connect()` and `close()`** still have some of the bugs of `Client.connect()` and `close()`. The
   [shard supervisor model](../shard-supervisor/README.md) lists them.
-- **`AutoShardedClient.launch_shard()` repeats the first connection of a shard** until it logs in, also with
-  `reconnect=False`.
 - With `reconnect=False`, close code 4014 raises `ConnectionClosed`, not `PrivilegedIntentsRequired`, as before.
 
 ## Left out
