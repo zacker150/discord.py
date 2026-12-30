@@ -34,6 +34,7 @@ from typing import (
     Generic,
     List,
     Optional,
+    Tuple,
     Type,
     TypeVar,
     Union,
@@ -181,6 +182,7 @@ class Loop(Generic[LF]):
         self._last_iteration_failed = False
         self._last_iteration: datetime.datetime = MISSING
         self._next_iteration = None
+        self._pending_restart: Optional[Tuple[Any, Any]] = None
 
         if not _iscoroutinefunction(self.coro):
             raise TypeError(f'Expected coroutine function, not {type(self.coro).__name__!r}.')
@@ -195,9 +197,13 @@ class Loop(Generic[LF]):
         else:
             await coro(*args, **kwargs)
 
-    def _try_sleep_until(self, dt: datetime.datetime):
-        self._handle = SleepHandle(dt=dt, loop=asyncio.get_running_loop())
-        return self._handle.wait()
+    async def _try_sleep_until(self, dt: datetime.datetime) -> None:
+        self._handle = handle = SleepHandle(dt=dt, loop=asyncio.get_running_loop())
+        try:
+            await handle.wait()
+        finally:
+            handle.cancel()
+            self._handle = None
 
     def _is_relative_time(self) -> bool:
         return self._time is MISSING
@@ -207,19 +213,26 @@ class Loop(Generic[LF]):
 
     async def _loop(self, *args: Any, **kwargs: Any) -> None:
         backoff = ExponentialBackoff()
-        await self._call_loop_function('before_loop')
-        self._last_iteration_failed = False
-        if self._is_explicit_time():
-            self._next_iteration = self._get_next_sleep_time()
-        else:
-            self._next_iteration = datetime.datetime.now(datetime.timezone.utc)
-            await asyncio.sleep(0)  # allows canceling in before_loop
         try:
+            await self._call_loop_function('before_loop')
+        except Exception as exc:
+            self._has_failed = True
+            await self._call_loop_function('error', exc)
+            raise
+        self._last_iteration_failed = False
+        self._last_iteration = MISSING
+        try:
+            if self._is_explicit_time():
+                self._next_iteration = self._get_next_sleep_time()
+            else:
+                self._next_iteration = datetime.datetime.now(datetime.timezone.utc)
+                await asyncio.sleep(0)  # allows canceling in before_loop
             if self._stop_next_iteration:  # allow calling stop() before first iteration
                 return
             while True:
                 # sleep before the body of the task for explicit time intervals
-                if self._is_explicit_time():
+                # a failed iteration has already slept for its backoff
+                if self._is_explicit_time() and not self._last_iteration_failed:
                     await self._try_sleep_until(self._next_iteration)
                 if not self._last_iteration_failed:
                     self._last_iteration = self._next_iteration
@@ -242,6 +255,10 @@ class Loop(Generic[LF]):
                         )
                         await self._try_sleep_until(self._next_iteration)
                         self._next_iteration = self._get_next_sleep_time()
+
+                # stop() was called during the sleep. A failed iteration is still retried.
+                if self._stop_next_iteration and not self._last_iteration_failed:
+                    return
 
                 try:
                     await self.coro(*args, **kwargs)
@@ -275,15 +292,23 @@ class Loop(Generic[LF]):
             raise
         except Exception as exc:
             self._has_failed = True
-            await self._call_loop_function('error', exc)
+            try:
+                await self._call_loop_function('error', exc)
+            except asyncio.CancelledError:
+                self._is_being_cancelled = True
+                raise
             raise exc
         finally:
-            await self._call_loop_function('after_loop')
-            if self._handle:
-                self._handle.cancel()
-            self._is_being_cancelled = False
-            self._current_loop = 0
-            self._stop_next_iteration = False
+            try:
+                await self._call_loop_function('after_loop')
+            except Exception as exc:
+                self._has_failed = True
+                await self._call_loop_function('error', exc)
+                raise
+            finally:
+                self._is_being_cancelled = False
+                self._current_loop = 0
+                self._stop_next_iteration = False
 
     def __get__(self, obj: T, objtype: Type[T]) -> Loop[LF]:
         if obj is None:
@@ -411,6 +436,8 @@ class Loop(Generic[LF]):
             args = (self._injected, *args)
 
         self._has_failed = False
+        self._stop_next_iteration = False  # the last run may have ended before it could reset this
+        self._pending_restart = None
         self._task = asyncio.create_task(self._loop(*args, **kwargs), name=self._name)
         return self._task
 
@@ -418,7 +445,8 @@ class Loop(Generic[LF]):
         r"""Gracefully stops the task from running.
 
         Unlike :meth:`cancel`\, this allows the task to finish its
-        current iteration before gracefully exiting.
+        current iteration before gracefully exiting. If the task is waiting
+        for its next iteration, it exits after that wait without running it.
 
         .. note::
 
@@ -433,8 +461,15 @@ class Loop(Generic[LF]):
         .. versionchanged:: 2.0
             Calling this method in :meth:`before_loop` will stop the loop before the initial iteration is run.
 
+        .. versionchanged:: 2.8
+            Calling this method while the task waits for its next iteration no longer runs that iteration.
+
+        .. versionchanged:: 2.8
+            This now also drops a :meth:`restart` that has not happened yet.
+
         .. versionadded:: 1.2
         """
+        self._pending_restart = None
         if self._task and not self._task.done():
             self._stop_next_iteration = True
 
@@ -442,9 +477,19 @@ class Loop(Generic[LF]):
         return bool(not self._is_being_cancelled and self._task and not self._task.done())
 
     def cancel(self) -> None:
-        """Cancels the internal task, if it is running."""
+        """Cancels the internal task, if it is running.
+
+        .. versionchanged:: 2.8
+            This now also drops a :meth:`restart` that has not happened yet.
+        """
+        self._pending_restart = None
         if self._can_be_cancelled() and self._task:
             self._task.cancel()
+
+    def _restart_when_over(self, task: asyncio.Task[None]) -> None:
+        if task is self._task and self._pending_restart is not None:
+            args, kwargs = self._pending_restart
+            self.start(*args, **kwargs)
 
     def restart(self, *args: Any, **kwargs: Any) -> None:
         r"""A convenience method to restart the internal task.
@@ -454,6 +499,17 @@ class Loop(Generic[LF]):
             Due to the way this function works, the task is not
             returned like :meth:`start`.
 
+        .. note::
+
+            If the task is already being cancelled, it is started again once :meth:`after_loop`
+            has finished. :meth:`after_loop` itself cannot undo a cancellation this way.
+
+        .. versionchanged:: 2.8
+            If this is called again before the task has restarted, the newest arguments are used.
+
+        .. versionchanged:: 2.8
+            Calling this method while the task is being cancelled is no longer ignored.
+
         Parameters
         ------------
         \*args
@@ -462,13 +518,17 @@ class Loop(Generic[LF]):
             The keyword arguments to use.
         """
 
-        def restart_when_over(fut: Any, *, args: Any = args, kwargs: Any = kwargs) -> None:
-            if self._task:
-                self._task.remove_done_callback(restart_when_over)
-            self.start(*args, **kwargs)
+        if not self._task or self._task.done():
+            return
 
-        if self._can_be_cancelled() and self._task:
-            self._task.add_done_callback(restart_when_over)
+        # An after_loop that keeps its loop alive with restart() must not undo a cancel()
+        if self._is_being_cancelled and asyncio.current_task(self._task.get_loop()) is self._task:
+            return
+
+        self._pending_restart = (args, kwargs)
+        self._task.remove_done_callback(self._restart_when_over)
+        self._task.add_done_callback(self._restart_when_over)
+        if not self._is_being_cancelled:
             self._task.cancel()
 
     def add_exception_type(self, *exceptions: Type[BaseException]) -> None:
@@ -563,6 +623,9 @@ class Loop(Generic[LF]):
         .. versionchanged:: 2.0
             Calling :meth:`stop` in this coroutine will stop the loop before the initial iteration is run.
 
+        .. versionchanged:: 2.8
+            An exception raised in this coroutine is now passed to the :meth:`error` handler.
+
         Parameters
         ------------
         coro: :ref:`coroutine <coroutine>`
@@ -590,6 +653,9 @@ class Loop(Generic[LF]):
             This coroutine is called even during cancellation. If it is desirable
             to tell apart whether something was cancelled or not, check to see
             whether :meth:`is_being_cancelled` is ``True`` or not.
+
+        .. versionchanged:: 2.8
+            An exception raised in this coroutine is now passed to the :meth:`error` handler.
 
         Parameters
         ------------
@@ -737,6 +803,16 @@ class Loop(Generic[LF]):
     ) -> None:
         """Changes the interval for the sleep time.
 
+        If the loop is waiting for its next iteration, the wait is adjusted right away.
+        An iteration that is already due still runs.
+
+        .. versionchanged:: 2.8
+            This now also adjusts the wait for the first iteration.
+
+        .. versionchanged:: 2.8
+            Switching to a shorter interval no longer runs the iterations that the
+            new interval would have had in the past.
+
         .. versionadded:: 1.2
 
         Parameters
@@ -767,6 +843,9 @@ class Loop(Generic[LF]):
             ``time`` parameter was passed in conjunction with relative time parameters.
         """
 
+        running = self.is_running()
+        was_relative = running and self._is_relative_time()
+
         if time is MISSING:
             seconds = seconds or 0
             minutes = minutes or 0
@@ -786,12 +865,30 @@ class Loop(Generic[LF]):
             self._time = self._get_time_parameter(time)
             self._sleep = self._seconds = self._minutes = self._hours = MISSING
 
-        # Only update the interval if we've ran the body at least once
-        if self.is_running() and self._last_iteration is not MISSING:
+        # A timer that has fired is about to wake up the loop for the iteration that is due.
+        # The one after it uses the new interval.
+        if not running or (self._handle and self._handle.done()):
+            return
+
+        now = datetime.datetime.now(datetime.timezone.utc)
+        if self._handle and self._next_iteration is not None and self._next_iteration <= now:
+            pass  # the same, but the timer is late
+        elif self._is_explicit_time():
             self._next_iteration = self._get_next_sleep_time()
-            if self._handle and not self._handle.done():
-                # the loop is sleeping, recalculate based on new interval
-                self._handle.recalculate(self._next_iteration)
+        else:
+            # The new interval must not add iterations in the past. Those that
+            # the loop already had to catch up on are kept.
+            earliest = now
+            if was_relative and self._next_iteration is not None:
+                earliest = min(now, self._next_iteration)
+            if self._last_iteration is MISSING:
+                self._next_iteration = earliest
+            else:
+                self._next_iteration = max(earliest, self._get_next_sleep_time())
+
+        if self._handle:
+            # the loop is sleeping, recalculate based on new interval
+            self._handle.recalculate(self._next_iteration)
 
 
 @overload
