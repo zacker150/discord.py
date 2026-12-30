@@ -149,6 +149,8 @@ Connecting, reconnecting and closing:
 - End a :meth:`Client.start` from before :meth:`Client.clear`. It could open a second
   connection for the reopened client. If it is still logging in, it raises
   :exc:`ClientException`.
+- Don't call :func:`on_disconnect` of a reopened client, or close it, because of a
+  :meth:`Client.start` from before :meth:`Client.clear`.
 
 .. _vp2p7p1:
 

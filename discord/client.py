@@ -786,6 +786,10 @@ class Client:
                 while True:
                     await ws.poll_event()
             except ReconnectWebSocket as e:
+                if closing is not self._closing:
+                    # clear() has reopened the client, which isn't ours any more. Before Python 3.12 that can happen while
+                    # a request to reconnect is on its way here, because wait_for() runs from_client() in its own task
+                    return
                 _log.debug('Got a request to %s the websocket.', e.op)
                 self.dispatch('disconnect')
                 if closing.started:
@@ -812,6 +816,8 @@ class Client:
             ) as exc:
                 if ws is not None:
                     await ws.close()
+                if closing is not self._closing:
+                    return
                 self.dispatch('disconnect')
                 if closing.started:
                     break
