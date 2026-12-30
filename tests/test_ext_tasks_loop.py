@@ -310,3 +310,25 @@ def test_stop_does_not_leak_when_after_loop_raises():
         assert len(ran) == 2, 'the second run ended without running the body'
 
     run(scenario)
+
+
+# RetryWaits
+
+
+def test_a_handled_error_is_retried_after_the_backoff():
+    async def scenario(loop):
+        ran = []
+
+        @tasks.loop(time=at(8))
+        async def job():
+            ran.append(loop.time())
+            if len(ran) == 1:
+                raise OSError('network down')
+
+        job.start()
+        await asyncio.sleep(30 * HOUR)
+        hours = [round(t / HOUR, 2) for t in ran]
+        # first run 1h after the start (08:00), retry within 2 s, next run at 08:00 the day after
+        assert hours == [1.0, 1.0, 25.0], f'the body ran {hours} hours after the start'
+
+    run(scenario)

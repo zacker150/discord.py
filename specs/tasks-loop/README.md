@@ -64,7 +64,7 @@ Lines are those of the original library. Each bug has a config of the same name.
 |---|---|---|---|---|---|---|---|
 | StaleCancelled | The next run ignores `cancel()` and `restart()` | `after_loop` raises while the loop is being cancelled, so the flag is never cleared | 281-284 | high | reset the flags in an inner `finally` | CancelEnds | yes |
 | StaleCount | The next run skips past `count` and never ends (or ends early) | `after_loop` raises or is cancelled, so the iteration number is kept | 281-285 | high | same | CountExact | yes |
-| RetryWaits | The retry happens at the next scheduled time, and then the body runs twice in a row | a handled error (such as `OSError`) in a `time=` loop | 222 | high | skip the scheduled sleep after a failure | RetryAfterBackoff | no |
+| RetryWaits | The retry happens at the next scheduled time, and then the body runs twice in a row | a handled error (such as `OSError`) in a `time=` loop | 222 | high | skip the scheduled sleep after a failure | RetryAfterBackoff | yes |
 | DoubleRestart | The older arguments win, and a `RuntimeError` appears in an asyncio callback | two `restart()` calls in a row, or `start()` just before the restart happens | 465-468 | low | keep one pending restart, the newest | NewestRestartWins | no |
 | RestartOutlivesCancel | The loop runs on | `cancel()` or `stop()` after `restart()`, for example a cog that is unloaded | 417-468 | high | both drop the pending restart | NoRunAfterCancel | no |
 | RestartLost | `restart()` does nothing and the loop stays dead | `restart()` while `after_loop` cleans up after a cancel | 470 | high | register the restart, only skip the second cancel | RestartHappens | no |
@@ -84,6 +84,7 @@ counts as a bug here because the new interval never had those iterations, and th
 ## What users notice
 
 - After an error in `after_loop`, the next run starts fresh: `cancel()`, `restart()`, `stop()` and `count` work.
+- A failed iteration of a `time=` loop is retried within seconds instead of at the next scheduled time.
 
 ## Known limits, also with every fix
 
