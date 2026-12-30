@@ -439,8 +439,12 @@ class Loop(Generic[LF]):
         .. versionchanged:: 2.0
             Calling this method in :meth:`before_loop` will stop the loop before the initial iteration is run.
 
+        .. versionchanged:: 2.8
+            This now also drops a :meth:`restart` that has not happened yet.
+
         .. versionadded:: 1.2
         """
+        self._pending_restart = None
         if self._task and not self._task.done():
             self._stop_next_iteration = True
 
@@ -448,7 +452,12 @@ class Loop(Generic[LF]):
         return bool(not self._is_being_cancelled and self._task and not self._task.done())
 
     def cancel(self) -> None:
-        """Cancels the internal task, if it is running."""
+        """Cancels the internal task, if it is running.
+
+        .. versionchanged:: 2.8
+            This now also drops a :meth:`restart` that has not happened yet.
+        """
+        self._pending_restart = None
         if self._can_be_cancelled() and self._task:
             self._task.cancel()
 
