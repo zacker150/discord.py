@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import json
 import logging
 import sys
 import threading
@@ -19,6 +20,7 @@ import pytest
 from aiohttp.client_reqrep import ConnectionKey
 
 import discord
+from discord import utils
 from discord.webhook import async_ as async_module
 from discord.webhook.async_ import AsyncWebhookAdapter, async_context
 from fake_webhooks import (
@@ -393,6 +395,14 @@ def test_past_times_are_dropped():
     assert set(resets._times) == set(range(995, 1000))
 
 
+def test_an_earlier_time_does_not_replace_a_later_one():
+    """The replies of two threads can arrive in any order."""
+    resets = async_module._ResetTimes()
+    resets.delay_by('bucket', 10, now=0.0)
+    resets.delay_by('bucket', 5, now=1.0)
+    assert resets.remaining('bucket', 1.0) == 9
+
+
 def test_hook_may_wait_for_another_thread():
     """Threads share the limits, but not the lock. So code inside a request can wait for a thread that sends too."""
 
@@ -691,13 +701,19 @@ def no_endless_sleep(delay):
 
 
 @pytest.mark.parametrize('value', ODD_TIMES.values(), ids=ODD_TIMES)
-def test_odd_retry_after_async(value):
-    """The caller gets an HTTPException, and the next request is not held up."""
+@pytest.mark.parametrize('decoder', ['json', 'orjson'])
+def test_odd_retry_after_async(monkeypatch, value, decoder):
+    """The caller gets an error, and the next request is not held up.
+
+    orjson, from the `speed` extra, refuses a body with a number that is not finite.
+    """
+    monkeypatch.setattr(utils, '_from_json', pytest.importorskip(decoder).loads)
+    refused = decoder == 'orjson' and value != 'true'
 
     @run
     async def main():
         session = FakeSession(odd_429(value), OK, OK)
-        with pytest.raises(discord.HTTPException):
+        with pytest.raises(json.JSONDecodeError if refused else discord.HTTPException):
             await asyncio.wait_for(fetch(session), 60)
         await asyncio.wait_for(fetch(session), 60)
 
