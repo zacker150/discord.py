@@ -137,3 +137,22 @@ def test_a_failure_is_reported_if_the_child_is_already_gone(rig):
     source = child('os._exit(1)', 'audio.mp3')
     source._process.wait()
     assert isinstance(after_playing(rig, source), discord.FFmpegProcessError)
+
+
+# ReaderSpins: the thread that copies the messages of ffmpeg to the user's object.
+
+
+def test_the_stderr_reader_ends_with_the_child():
+    class Sink:
+        empty = 0
+
+        def write(self, data):
+            self.empty += not data
+
+    sink = Sink()
+    source = child('pass', 'audio.mp3', stderr=sink)
+    source._process.wait()
+    until(lambda: sink.empty > 100 or not source._pipe_reader_thread.is_alive())
+    alive, empty = source._pipe_reader_thread.is_alive(), sink.empty
+    source.cleanup()
+    assert not alive, f'the child is gone, but the reader thread keeps a CPU busy: {empty} empty writes so far'

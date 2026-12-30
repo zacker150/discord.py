@@ -305,7 +305,7 @@ class FFmpegAudio(AudioSource):
             except Exception:
                 _log.debug('Read error for %s, this is probably not a problem', self, exc_info=True)
                 return
-            if data is None:
+            if not data:
                 return
             try:
                 dest.write(data)
