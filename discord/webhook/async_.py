@@ -170,6 +170,8 @@ class AsyncWebhookAdapter:
         url = route.url
         webhook_id = route.webhook_id
 
+        unclear = False  # whether Discord may have accepted an earlier attempt
+
         async with lock:
             for attempt in range(5):
                 now = None  # one sleep is enough if it does not move the clock, as in tests that freeze time
@@ -232,6 +234,7 @@ class AsyncWebhookAdapter:
                             continue
 
                         if response.status >= 500:
+                            unclear = True
                             await asyncio.sleep(1 + attempt * 2)
                             continue
 
@@ -242,11 +245,15 @@ class AsyncWebhookAdapter:
                         else:
                             raise HTTPException(response, data)
 
+                except HTTPException as e:
+                    e._unclear = unclear
+                    raise
                 except OSError as e:
                     # The number differs by platform. Only repeat what is safe to repeat: the server
                     # may have handled the request before the connection was reset.
                     reset = isinstance(e, ConnectionResetError) or isinstance(e.__cause__, ConnectionResetError)
                     if attempt < 4 and (e.errno in (54, 10054) or (reset and method in ('GET', 'DELETE'))):
+                        unclear = True
                         await asyncio.sleep(1 + attempt * 2)
                         continue
                     raise
@@ -254,7 +261,9 @@ class AsyncWebhookAdapter:
             if response:
                 if response.status >= 500:
                     raise DiscordServerError(response, data)
-                raise HTTPException(response, data)
+                error = HTTPException(response, data)
+                error._unclear = unclear
+                raise error
 
             raise RuntimeError('Unreachable code in HTTP handling.')
 
