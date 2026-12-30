@@ -452,6 +452,30 @@ def fail_next_send(monkeypatch, error):
     monkeypatch.setattr(aiohttp.ClientWebSocketResponse, 'send_str', fail_once)
 
 
+@pytest.mark.asyncio
+async def test_disconnect_event_does_not_wait_for_discord(world, monkeypatch):
+    class Listening(Client):
+        disconnects = 0
+
+        async def on_disconnect(self):
+            self.disconnects += 1
+
+    client = world.client(Listening)
+    task, connection = await world.connected(client)
+    connection.pause()
+    fail_next_send(monkeypatch, ConnectionResetError('the network is gone'))
+    await send(connection, HEARTBEAT)
+
+    await until(lambda: client.disconnects == 1, 'on_disconnect')
+    # The client waits for the answer to its close frame now, and can be cancelled there
+    assert not task.done()
+    task.cancel()
+    await until(task.done, 'start() to end')
+    await settle()
+    assert client.disconnects == 1
+    await connection.abort()
+
+
 @pytest.mark.parametrize('errno', [32, 10054])
 @pytest.mark.asyncio
 async def test_connection_is_closed_if_a_reply_fails(world, monkeypatch, errno):
