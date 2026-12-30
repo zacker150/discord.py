@@ -449,30 +449,34 @@ def test_everything_works_after_threads_came_and_went(server, make_reader, fast_
                 reader.unregister(listener)
 
         threads = [threading.Thread(target=come_and_go) for _ in range(3)]
-        for thread in threads:
-            thread.start()
-        for _ in range(3):
+        try:
+            for thread in threads:
+                thread.start()
+            for _ in range(3):
+                if reader.state.socket:
+                    reader.pause()
+                    reader.state.socket.close()
+                time.sleep(0.002)
+                reader.state.socket = connect(server)
+                reader.resume()
+            if rounds % 2:  # They still come and go when it is stopped.
+                reader.stop()
+                reader.join(3)
+                assert not reader.is_alive()
+            busy.set()
+            for thread in threads:
+                thread.join(5)
+            if not rounds % 2:
+                got = []
+                reader.register(got.append)
+                server.sendto(b'audio', reader.state.socket.getsockname())
+                assert wait_for(lambda: got) == [b'audio']
+                reader.stop()
+                reader.join(3)
+                assert not reader.is_alive()
+        finally:  # A failed round must not leave threads behind.
+            busy.set()
             if reader.state.socket:
-                reader.pause()
                 reader.state.socket.close()
-            time.sleep(0.002)
-            reader.state.socket = connect(server)
-            reader.resume()
-        if rounds % 2:  # They still come and go when it is stopped.
-            reader.stop()
-            reader.join(3)
-            assert not reader.is_alive()
-        busy.set()
-        for thread in threads:
-            thread.join(5)
-        if not rounds % 2:
-            got = []
-            reader.register(got.append)
-            server.sendto(b'audio', reader.state.socket.getsockname())
-            assert wait_for(lambda: got) == [b'audio']
-            reader.stop()
-            reader.join(3)
-            assert not reader.is_alive()
-        reader.state.socket.close()
         rounds += 1
     assert rounds > 3
