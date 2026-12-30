@@ -1211,6 +1211,10 @@ class ConnectionState(Generic[ClientT]):
                 raw.user = member
                 guild._remove_member(member)
                 self.dispatch('member_remove', member)
+
+            request = self._chunk_requests.get(guild.id)
+            if request is not None:
+                request.buffer = [member for member in request.buffer if member.id != user.id]
         else:
             _log.debug('GUILD_MEMBER_REMOVE referencing an unknown guild ID: %s. Discarding.', data['guild_id'])
 
@@ -1243,6 +1247,11 @@ class ConnectionState(Generic[ClientT]):
                     self.dispatch('user_update', user_update[0], user_update[1])
 
                 guild._add_member(member)
+
+            request = self._chunk_requests.get(guild.id)
+            received = utils.get(request.buffer, id=user_id) if request is not None else None
+            if received is not None:
+                received._update(data)  # Guild.chunk(cache=True) can still cache it
             _log.debug('GUILD_MEMBER_UPDATE referencing an unknown member ID: %s. Discarding.', user_id)
 
     def parse_guild_emojis_update(self, data: gw.GuildEmojisUpdateEvent) -> None:

@@ -7,7 +7,7 @@ import asyncio
 import pytest
 
 import discord
-from fake_gateway import World, finishes, run, scenario, settle
+from fake_gateway import World, finishes, member, run, scenario, settle
 
 BIG = 300  # Members. The guild is large, so the library asks for them.
 OTHER_SHARD = 1 << 22  # A guild of shard 1 if there are two shards.
@@ -615,3 +615,41 @@ async def test_chunk_with_cache_joins_one_without():
         await w.answer(request, ids=[3], index=1, count=2)
         await asyncio.gather(first, second)
         assert w.client.get_guild(1).get_member(2) and w.client.get_guild(1).get_member(3)
+
+
+@pytest.mark.parametrize('cache', [False, True])
+@scenario
+async def test_member_leaves_before_the_end_of_the_answer(cache):
+    """`cache` is that of the first call."""
+    async with World(member_cache_flags=discord.MemberCacheFlags.none(), chunk_guilds_at_startup=False) as w:
+        await w.log_in(1)
+        first = w.chunk(cache=cache)
+        await settle()
+        request = w.requests()[0]
+        await w.answer(request, ids=[1, 2], count=2)
+        await w.member_removed(2)
+        await w.member_removed(5)  # It isn't in the answer
+        second = w.chunk(cache=True)
+        await settle()
+        await w.answer(request, ids=[3], index=1, count=2)
+        assert [m.id for m in await first] == [m.id for m in await second] == [1, 3]
+        guild = w.client.get_guild(1)
+        assert guild.get_member(1) and guild.get_member(3) and guild.get_member(2) is None
+
+
+@scenario
+async def test_member_changes_before_it_is_cached():
+    async with World(member_cache_flags=discord.MemberCacheFlags.none(), chunk_guilds_at_startup=False) as w:
+        await w.log_in(1)
+        first = w.chunk(cache=False)
+        await settle()
+        await w.answer(w.requests()[0], ids=[1, 2], count=2)
+        for id in (2, 5):  # The answer doesn't have 5
+            await w.event('GUILD_MEMBER_UPDATE', {'guild_id': '1', **member(id), 'nick': 'new'})
+        w.chunk(cache=True)
+        await settle()
+        guild = w.client.get_guild(1)
+        assert guild.get_member(1).nick is None and guild.get_member(2).nick == 'new' and guild.get_member(5) is None
+        assert w.count('member_update', 2) == 0
+        await w.client.close()
+        await first

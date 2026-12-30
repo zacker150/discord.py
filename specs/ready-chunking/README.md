@@ -152,6 +152,7 @@ The first two use the real client, state, `DiscordWebSocket` and send limit. Onl
 - `chunk()` returns what has arrived so far if the client is closed.
 - `AutoShardedClient.is_ready()` is false after `close()`, like `Client.is_ready()`.
 - No guild event, `on_ready` or `on_shard_ready` comes once `close()` was called.
+- `chunk()` doesn't return members that left while the rest of the answer was still to come.
 
 ### Known limits
 
@@ -164,6 +165,8 @@ The first two use the real client, state, `DiscordWebSocket` and send limit. Onl
 - **`query_members()`** isn't sent again. It keeps its 30 s timeout.
 - **Many guilds.** With shards, each READY goes through the IDs of all cached guilds. It takes about 0.1 s longer for
   400,000 guilds in one process.
+- **Status of cached members.** If `chunk(cache=True)` joins a request without caching, the status and activity of members
+  that arrived before that can be outdated until they change again.
 
 ## Looked like bugs, but aren't
 
