@@ -174,6 +174,7 @@ The tests also cover what the model leaves out:
 - 8 threads that create and drop 200 event loops at the same time
 - ten kinds of odd error bodies, in a 404. The model has one kind, in a 429.
 - the same bodies in a 429
+- every odd time in the table below. The model has only the infinite one.
 
 ### Behavior that differs from `6a4a72e4`
 
@@ -187,6 +188,14 @@ The tests also cover what the model leaves out:
 - After 5 failed tries, `SyncWebhook` raises `DiscordServerError` or `HTTPException`, like `Webhook`.
 - `HTTPException` accepts any JSON body. For bodies that Discord documents, its text and code are the same as before.
 - A 429 without a usable `retry_after` raises `HTTPException`.
+- A time that is not a finite number is not waited for:
+
+  | Value | In `retry_after` | In a reset header |
+  |---|---|---|
+  | infinity, NaN, a number too large for a float | `HTTPException` | ignored |
+  | `true`, `false` | `HTTPException` | - |
+  | text, or missing | `HTTPException` | ignored |
+  | negative | the time has passed: try again at once | the time has passed: no wait |
 
 ## Configs
 

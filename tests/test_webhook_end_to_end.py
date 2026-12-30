@@ -57,6 +57,10 @@ def limited(retry_after, headers={}):
     return 429, {**VIA, **headers}, json.dumps({'retry_after': retry_after, 'message': 'slow down'}).encode()
 
 
+def quota(remaining, reset_after):
+    return {'X-Ratelimit-Remaining': str(remaining), 'X-Ratelimit-Reset-After': str(reset_after)}
+
+
 async def in_thread(func):
     """Runs a client in its own thread, since the server needs this one. Returns its result or exception."""
     loop = asyncio.get_running_loop()
@@ -210,3 +214,17 @@ async def test_429_from_a_proxy(kind):
         error = await send(kind, api, 'hi')
     assert type(error) is discord.HTTPException and error.text == HTML_429[2].decode(), repr(error)
     assert api.statuses == [429]
+
+
+@both
+@pytest.mark.asyncio
+async def test_infinite_times(kind):
+    """The first message is delivered, the second one is refused, and neither holds up the next one."""
+    delivered = Fault((204, quota(0, 'inf'), None), after=True)
+    refused = Fault((429, VIA, b'{"retry_after": 1e999}'))
+    async with running(api := WebhookAPI(delivered, refused, limit=5)):
+        assert await send(kind, api, '1') is None
+        assert type(await send(kind, api, '2')) is discord.HTTPException
+        assert await send(kind, api, '3') is None
+    assert api.texts == ['1', '3']
+    assert api.statuses == [204, 429, 204]
