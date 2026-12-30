@@ -160,15 +160,16 @@ what is ready. Nothing assumes that a user clicks, submits or closes anything, o
 
 ## Configs
 
-Run all of them from this folder, as many at once as the PC has room for:
+From this folder, with Java and `tla2tools.jar`:
 
 ```
-python run_all.py <path to tlc.py> <folder for the logs>
+java -cp tla2tools.jar tlc2.TLC -config ViewStore.cfg ViewStore.tla   # one config
+python run_all.py "java -cp tla2tools.jar tlc2.TLC -workers 4"        # all, compared with the expected results
 ```
 
-`tlc.py` is any script that takes TLC's arguments, and `--all <folder> <config>:<module>...` for several configs.
-One of them: `python <path to tlc.py> -config ViewStore.cfg ViewStore.tla`. The result says which property is violated.
-State counts of failing configs vary between runs, because TLC stops at the first error.
+`run_all.py` runs them one after another, which takes over half an hour. With names of configs at the end, it runs only
+those. The times below are with 4 workers. State counts of failing configs vary between runs, because TLC stops at the
+first error.
 
 | Config | Model | Expected and actual result | Distinct states | Time |
 | --- | --- | --- | --- | --- |

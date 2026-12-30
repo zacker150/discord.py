@@ -1,14 +1,13 @@
-"""Runs every config and compares the result with the expected one.
+"""Runs every config with TLC, one after another, and compares the result with the expected one.
 
-usage: python run_all.py <path to tlc.py> <folder for the logs> [config names...]
-
-tlc.py runs as many configs at once as the PC has room for.
+usage: python run_all.py <command that runs TLC> [config names...]
 
 A config that should pass also reports the actions that TLC never took.
 """
 
 import pathlib
 import re
+import shlex
 import subprocess
 import sys
 
@@ -70,15 +69,17 @@ EXPECTED = {
 }
 
 
-def check(name, text):
+def judge(name, code, text):
+    """Prints what TLC said about a config, and returns whether that was expected."""
     want = EXPECTED[name][1]
     violated = re.search(r'Error: (?:Invariant|Action property|Temporal property) (\w+) (?:is|was) violated', text)
-    found = violated.group(1) if violated else None
-    clean = 'No error has been found' in text
+    # TLC's exit codes: 0 is no error, 12 a violated invariant, 13 a violated action property or temporal property
+    found = violated.group(1) if violated and code in (12, 13) else None
+    clean = code == 0 and 'No error has been found' in text
     good = clean if want is None else bool(found) and want in ('any', found)
     states = re.findall(r'(\d+) distinct states found', text)
     took = re.findall(r'Finished in (.+?) at \(', text)
-    result = 'no error' if clean else (found or 'TLC FAILED')
+    result = 'no error' if clean else (found or f'TLC FAILED ({code})')
     line = f'{"as expected" if good else "UNEXPECTED "}  {name:25} {result:24} {states[-1] if states else "?":>9} states'
     line += f'  {took[-1] if took else "?"}'
     if clean:
@@ -86,18 +87,25 @@ def check(name, text):
         counts = dict(re.findall(r'^<(\w+) line .*>: \d+:(\d+)$', text, re.M))
         never = [action for action, count in counts.items() if count == '0']
         line += f'  never taken: {", ".join(never) or "-"}'
-    return good, line
+    print(line, flush=True)
+    if not good:
+        print(text[-3000:], flush=True)
+    return good
+
+
+def run(command, name):
+    options = ['-noGenerateSpecTE', '-coverage', '1', '-config', f'{name}.cfg', f'{EXPECTED[name][0]}.tla']
+    done = subprocess.run(
+        shlex.split(command) + options,
+        cwd=HERE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        errors='replace',
+    )
+    return done.returncode, done.stdout
 
 
 if __name__ == '__main__':
-    tlc, logs, *names = sys.argv[1:]
-    names = names or list(EXPECTED)
-    pairs = [f'{name}.cfg:{EXPECTED[name][0]}.tla' for name in names]
-    options = ['--', '-noGenerateSpecTE', '-coverage', '1']
-    subprocess.run([sys.executable, tlc, '--all', logs, *pairs, *options], cwd=HERE)
-    ok = True
-    for name in names:
-        good, line = check(name, (pathlib.Path(logs) / f'{name}.log').read_text(errors='replace'))
-        ok &= good
-        print(line)
-    sys.exit(not ok)
+    results = [judge(name, *run(sys.argv[1], name)) for name in sys.argv[2:] or EXPECTED]
+    sys.exit(not all(results))
