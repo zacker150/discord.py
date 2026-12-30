@@ -1,0 +1,349 @@
+"""Generated traces and loopback tests. Set INTERACTIONS_LONG=1 for the long profile."""
+
+import asyncio
+import io
+import json
+import struct
+import sys
+import os
+import time
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import patch
+
+import aiohttp
+from aiohttp import web
+from aiohttp.test_utils import TestServer
+from hypothesis import given, settings, strategies as st
+import pytest
+from yarl import URL
+
+from fakes.interactions import Interactions
+from test_fakes_interactions import CHANNEL, COMMANDS, interaction, paths, replay, schema, send
+
+LONG = os.getenv('INTERACTIONS_LONG') == '1'
+fast = settings(max_examples=500 if LONG else 40, derandomize=True, deadline=None, database=None)
+wire = settings(max_examples=75 if LONG else 6, derandomize=True, deadline=None, database=None)
+scalar = st.none() | st.booleans() | st.integers() | st.text()
+keys = st.sampled_from(
+    ['type', 'data', 'content', 'flags', 'embeds', 'components', 'name', 'id', 'attachments', 'options', 'choices']
+)
+json_data = st.recursive(scalar, lambda s: st.lists(s) | st.dictionaries(keys, s))
+
+
+@fast
+@given(st.floats(0, 2**31), st.sampled_from([3, 900]), st.sampled_from([-1, 0, 1]), st.booleans())
+def test_boundary(start, deadline, offset, inclusive):
+    with Interactions(inclusive=inclusive) as api:
+        callback, hook, _ = paths(api.deliver(lambda: start))
+        at = start + deadline
+        if offset:
+            # Adjacent positive binary64 values, including on Python 3.8.
+            (bits,) = struct.unpack('>Q', struct.pack('>d', at))
+            (at,) = struct.unpack('>d', struct.pack('>Q', bits + offset))
+        # Compare exact represented instants, including a sub-ULP fractional start.
+        from fractions import Fraction
+
+        elapsed = Fraction(at) - Fraction(start)
+        ok = elapsed < deadline or (inclusive and elapsed == deadline)
+        if deadline == 3:
+            send(api, 'POST', callback, dict(type=5), 204 if ok else 404, None if ok else 10062, at)
+        else:
+            send(api, 'POST', callback, dict(type=5), 204, at=start)
+            send(api, 'POST', hook, dict(content='hi'), 200 if ok else 404, None if ok else 10015, at)
+
+
+@fast
+@given(json_data, keys, st.integers(0, 5))
+def test_bad_forms(value, key, route):
+    with Interactions() as api:
+        cb = paths(api.deliver(lambda: 0))[0]
+        field = {key: value}
+        method, path, data = [
+            ('POST', cb, value),
+            ('POST', cb, dict(type=4, data=field)),
+            ('POST', CHANNEL, field),
+            ('PUT', COMMANDS, [field]),
+            ('POST', CHANNEL, dict(components=[field], flags=32768)),
+            ('POST', cb, dict(type=9, data=dict(title='form', custom_id='id', components=[field]))),
+        ][route]
+        status, headers, result = api.handle(method, path, {}, data, lambda: 0)
+        schema(path, status, headers, result)
+        if status >= 400:
+            api.assert_clean(result['code'])
+            assert not api.messages and not api.commands and not api.events
+            assert not next(iter(api.responses.values())).accepted
+
+
+@fast
+@given(st.lists(st.tuples(st.integers(0, 8), st.booleans()), min_size=1, max_size=100), st.booleans())
+def test_many_tokens(actions, only_user):
+    with Interactions() as api:
+        owners = {'1': '1'} if only_user else {'0': '0', '1': '1'}
+        tokens = [paths(api.deliver(lambda: 0, owners=owners)) for _ in range(9)]
+        assert len({c for c, _, _ in tokens}) == len(tokens)
+        history = [[] for _ in tokens]
+        for index, private in actions:
+            cb, hook, original = tokens[index]
+            sent = history[index]
+            if not sent:
+                send(api, 'POST', cb, dict(type=5, data=dict(flags=64 * private)), 204)
+                sent.append(send(api, 'GET', original)['id'])
+            elif only_user and len(sent) == 7:
+                send(api, 'POST', hook, dict(content='full'), 400, 40094)
+            else:
+                result = send(api, 'POST', hook, dict(content=str(index), flags=64 * private))
+                assert (result['id'] == sent[0]) == (len(sent) == 1)
+                if len(sent) > 1:
+                    assert result['flags'] == 64 * private and result['id'] not in sent
+                sent.append(result['id'])
+        assert len({i for h in history for i in h}) == len(api.messages)
+        assert len(api.messages) == sum(max(len(h) - 1, 1) for h in history if h)
+
+
+@fast
+@given(st.sampled_from([1, 2, 3, 4, 5]), st.lists(st.sampled_from([7, 8, 9, 10, 11]), min_size=1, max_size=40))
+def test_graph_histories(initial, suffix):
+    replay([initial, *suffix])
+
+
+class Memory:
+    """Test-only session. The HTTP fake owns general fault plans and transport policy."""
+
+    def __init__(self, api, now):
+        self.api, self.now = api, now
+        self.plan = []
+        self.uploads = []
+        self.closed = False
+
+    async def close(self):
+        self.closed = True
+
+    @asynccontextmanager
+    async def request(self, method, url, *, data=None, params=None, **kwargs):
+        files = {}
+        if isinstance(data, aiohttp.FormData):
+            for part, _, value in data._fields:
+                if part['name'] == 'payload_json':
+                    data = value
+                else:
+                    content = value if isinstance(value, bytes) else value.read()
+                    self.uploads.append(content)
+                    files[part['name'][6:-1]] = (part['filename'], content)
+        assert data is None or isinstance(data, (str, bytes, bytearray))
+        parsed = json.loads(data) if data else None
+        path = URL(url).path
+        status, headers, body = self.api.handle(method, path, params or {}, parsed, self.now, files)
+        schema(path, status, headers, body)
+        if self.plan:
+            fault = self.plan.pop(0)
+            if isinstance(fault, Exception):
+                raise fault
+            await fault
+
+        async def text(**kwargs):
+            return json.dumps(body) if body is not None else ''
+
+        yield SimpleNamespace(status=status, headers={k.lower(): v for k, v in headers.items()}, reason='', text=text)
+
+
+@asynccontextmanager
+async def socket(api, now, uploads):
+    async def handle(request):
+        files = {}
+        if request.content_type == 'multipart/form-data':
+            form = await request.post()
+            data = json.loads(form['payload_json'])
+            for key, field in form.items():
+                if isinstance(field, web.FileField):
+                    content = field.file.read()
+                    uploads.append(content)
+                    files[key[6:-1]] = (field.filename, content)
+        else:
+            data = await request.json() if request.can_read_body else None
+        status, headers, body = api.handle(request.method, request.path, request.query, data, now, files)
+        schema(request.path, status, headers, body)
+        return web.Response(status=status, headers=headers, body=json.dumps(body).encode() if body is not None else None)
+
+    app = web.Application(client_max_size=0)
+    app.router.add_route('*', '/{path:.*}', handle)
+    async with TestServer(app, host='127.0.0.1') as server:
+        yield str(server.make_url('/')).rstrip('/')
+
+
+async def exercise(api, base, private, text, file, count):
+    import discord
+    from discord.ext import commands
+    from discord.http import Route
+
+    with patch.object(Route, 'BASE', base):
+        async with commands.Bot(command_prefix='!', intents=discord.Intents.none()) as bot:
+            await bot.login('fixture')
+
+            @bot.tree.command()
+            async def go(interaction: discord.Interaction):
+                pass
+
+            synced = await bot.tree.sync()
+            assert [cmd.name for cmd in synced] == ['go']
+            events = [api.deliver(lambda: 0, data=dict(name='go', type=1, id=str(synced[0].id))) for _ in range(count)]
+            for event in events:
+                interaction(event)
+
+            async def respond(event: Any):
+                obj = discord.Interaction(data=event, state=bot._connection)
+                reply = await obj.response.defer(ephemeral=private)
+                assert reply and reply.is_thinking() and reply.is_ephemeral() == private
+                original = await obj.original_response()
+                result = await obj.followup.send(text, ephemeral=not private, wait=True)
+                assert result.id == original.id and result.flags.ephemeral == private and result.content == text
+                edited = await obj.edit_original_response(content='edited')
+                assert edited.id == original.id and edited.content == 'edited'
+                await obj.delete_original_response()
+
+            await asyncio.gather(*(respond(event) for event in events))
+            event: Any = api.deliver(lambda: 0)
+            obj = discord.Interaction(data=event, state=bot._connection)
+            await obj.response.send_message('upload', file=discord.File(io.BytesIO(file), filename='test.txt'))
+            last = next(iter(api.messages.values()))
+            assert last['attachments'][0]['size'] == len(file)
+            return sorted((m, p, status) for m, p, _, _, _, status in api.requests)
+
+
+@pytest.mark.skipif(sys.version_info < (3, 10), reason='discord.py requires Python 3.10')
+@pytest.mark.asyncio
+@wire
+@given(st.booleans(), st.text(min_size=1), st.binary(), st.integers(1, 16))
+async def test_real_client_and_transport_parity(private, text, file, count):
+    with Interactions(accept_null_contexts=True) as memory, Interactions(accept_null_contexts=True) as remote:
+        session = Memory(memory, lambda: 0)
+        with patch.object(aiohttp, 'ClientSession', return_value=session):
+            a = await exercise(memory, 'http://memory.invalid', private, text, file, count)
+        assert session.closed
+        uploaded = []
+        async with socket(remote, lambda: 0, uploaded) as base:
+            b = await exercise(remote, base, private, text, file, count)
+        assert a == b and session.uploads == uploaded == [file]
+        assert memory.messages == remote.messages
+
+
+@pytest.mark.asyncio
+async def test_held_and_lost_replies():
+    with Interactions() as api:
+        now = time.time
+        cb, hook, orig = paths(api.deliver(now))
+        session = Memory(api, now)
+        gate = asyncio.get_running_loop().create_future()
+        session.plan = [gate, ConnectionResetError()]
+
+        async def post(path, body):
+            async with session.request('POST', 'http://memory.invalid' + path, data=json.dumps(body)) as response:
+                return response.status
+
+        task = asyncio.create_task(post(cb, dict(type=5)))
+        await asyncio.sleep(0)
+        assert not task.done() and api.requests[-1][-1] == 204
+        with pytest.raises(ConnectionResetError):
+            await post(hook, dict(content='delivered'))
+        assert send(api, 'GET', orig, at=now())['content'] == 'delivered'
+        gate.set_result(None)
+        assert await task == 204 and not session.plan
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.version_info < (3, 10), reason='discord.py requires Python 3.10')
+@pytest.mark.xfail(
+    strict=True, raises=AssertionError, reason='File-only callback sends null for the optional, non-nullable content field'
+)
+async def test_file_only_callback_omits_content():
+    import discord
+    from discord.http import Route
+
+    api = Interactions(accept_null_content=False)
+    session = Memory(api, lambda: 0)
+    with patch.object(aiohttp, 'ClientSession', return_value=session), patch.object(Route, 'BASE', 'http://memory.invalid'):
+        async with discord.Client(intents=discord.Intents.none()) as client:
+            await client.login('fixture')
+            event: Any = api.deliver(lambda: 0)
+            obj = discord.Interaction(data=event, state=client._connection)
+            try:
+                await obj.response.send_message(file=discord.File(io.BytesIO(b'x'), filename='a.txt'))
+            except discord.HTTPException as exc:
+                if exc.code != 50035:
+                    raise
+                data = api.requests[-1][3]['data']
+                if 'content' not in data or data['content'] is not None:
+                    raise
+                assert 'content' not in data
+
+
+@pytest.mark.asyncio
+@wire
+@given(st.lists(st.booleans(), min_size=2, max_size=20), st.integers(0, 1000))
+async def test_competing_clients(flags, delay):
+    """Each request has a separate TCP connection and races for one acknowledgement."""
+
+    with Interactions() as api:
+        at = time.time()
+        event = api.deliver(lambda: at)
+        callback, _, original = paths(event)
+        async with socket(api, lambda: at, []) as base:
+
+            async def submit(index, private):
+                async with aiohttp.ClientSession() as client:
+                    await asyncio.sleep((index * delay % 1000) / 1000000)
+                    data = dict(type=4, data=dict(content=str(index), flags=64 * private))
+                    async with client.post(base + callback + '?with_response=true', json=data) as result:
+                        reply = await result.json()
+                        if result.status == 200:
+                            assert reply['resource']['message']['content'] == str(index)
+                            return index
+                        assert (result.status, reply['code']) == (400, 40060)
+                        return None
+
+            results = await asyncio.gather(*(submit(i, flag) for i, flag in enumerate(flags)))
+        (winner,) = (i for i in results if i is not None)
+        api.assert_clean(*([40060] * (len(flags) - 1)))
+        saved = send(api, 'GET', original, at=at)
+        assert (saved['content'], saved['flags']) == (str(winner), 64 * flags[winner])
+
+
+@pytest.mark.asyncio
+async def test_large_upload():
+    content = bytes(1048577)
+    for memory in (True, False):
+        with Interactions() as api:
+            cb = paths(api.deliver(lambda: 0))[0]
+            async with socket(api, lambda: 0, []) as base:
+                session = Memory(api, lambda: 0) if memory else aiohttp.ClientSession()
+                try:
+                    form = aiohttp.FormData()
+                    form.add_field('payload_json', json.dumps(dict(type=4, data=dict(content=None))))
+                    form.add_field('files[0]', io.BytesIO(content), filename='a')
+                    async with session.request('POST', base + cb, data=form, params={'with_response': 'true'}) as reply:
+                        assert reply.status == 200
+                        payload = json.loads(await reply.text())
+                        assert payload['resource']['message']['attachments'][0]['size'] == len(content)
+                finally:
+                    await session.close()
+
+
+@pytest.mark.skipif(sys.version_info < (3, 10), reason='discord.py requires Python 3.10')
+@pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason='Command lists are optional. The client serializes unset integration_types as null.',
+)
+def test_command_omits_unset_integration_types():
+    import discord
+    from discord.ext import commands
+
+    bot = commands.Bot('!', intents=discord.Intents.none())
+
+    @bot.tree.command()
+    async def go(interaction: discord.Interaction):
+        pass
+
+    data = go.to_dict(bot.tree)
+    assert data.get('integration_types', []) is not None

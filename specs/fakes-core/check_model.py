@@ -13,6 +13,9 @@ def check(runner, scratch):
         args + ['-config', 'Clock.cfg', '-dump', 'dot,actionlabels', str(scratch / 'Clock.dot'), 'Clock.tla'], check=True
     )
     faults = dict(
+        Drop='Timers',
+        Forget='Failure',
+        LostSecond='Preserve',
         back='Monotonic',
         early='Timers',
         cancel='Cancellation',

@@ -39,6 +39,8 @@ def test_all_fields(kind):
             with pytest.raises(ValueError):
                 p.validate(kind, {k: v for k, v in data.items() if k != key})
         changed = dict(data, **{key: None})
+        if key == 'referenced_message':
+            changed['type'] = 19
         if spec.startswith('?'):
             p.validate(kind, changed)
         else:
@@ -46,6 +48,10 @@ def test_all_fields(kind):
                 p.validate(kind, changed)
         with pytest.raises(ValueError):
             p.validate(kind, dict(data, **{key: object()}))
+    for key, value in data.items():
+        if type(value) in (str, int, bool):
+            with pytest.raises(ValueError):
+                p.validate(kind, dict(data, **{key: []}))
     assert data == make('12')
     for value in data.values():
         if isinstance(value, (list, dict)):
@@ -154,6 +160,7 @@ def test_events():
     p.validate('READY', ready)
     for bad in (
         dict(shard=[1]),
+        dict(shard=[0, False]),
         dict(guilds=[{'id': '1', 'unavailable': False}]),
         dict(application={'id': '1', 'flags': 0}),
     ):
@@ -183,8 +190,8 @@ def test_resolved():
         dict(users={}),
         dict(members={'1': p.member(1)}),
         dict(users={'1': p.user(2)}),
-        dict(channels={'2': {'type': 11}}),
-        dict(channels={'2': {'owner_id': '1'}}),
+        dict(channels={'2': {'id': '2', 'type': 11}}),
+        dict(channels={'2': {'id': '2', 'type': 0, 'owner_id': '1'}}),
     ):
         with pytest.raises(ValueError):
             p.validate('resolved_data', {**resolved, **bad})
@@ -266,3 +273,136 @@ def test_application_without_owner():
     del data['owner']
     p.validate('application', data)
     assert discord.AppInfo(state=client._connection, data=json.loads(json.dumps(data))).id == 1
+
+
+def test_wire_rules():
+    assert p.guild(7)['owner_id'] == '1'
+    assert p.message(1, guild_id='7')['guild_id'] == '7'
+    assert p.member(1, nick='ok')['nick'] == 'ok'
+    assert p.thread(1, type=12)['type'] == 12
+    assert p.snowflake(1420070400.0009997) == '0'
+    padded = '0' * 5000 + '1'
+    assert p.message(padded)['id'] == padded
+    with pytest.raises(ValueError):
+        p.message(1, timestamp='2015-01-01T00:00:00.000Z', components=[{'x': float('nan')}])
+    for digits in ('0', '00', '0000', '0000000'):
+        p.message(0, timestamp='2015-01-01T00:00:00.' + digits + 'Z')
+    for timestamp in ('2015-01-01T00:00:00', '20150101T000000Z', '2015-01-01T00:00:00+00:60'):
+        with pytest.raises(ValueError):
+            p.message(0, timestamp=timestamp)
+    with pytest.raises(ValueError):
+        p.message(0, edited_timestamp='2015-01-01T00:00:00')
+    with pytest.raises(ValueError):
+        p.interaction(1, version=2)
+    with pytest.raises(ValueError):
+        p.interaction(1, app_permissions='x')
+    with pytest.raises(ValueError):
+        p.role(1, tags={'premium_subscriber': True})
+    with pytest.raises(ValueError):
+        p.channel(1, permission_overwrites=[dict(id='1', type=2, allow='0', deny='0')])
+    with pytest.raises(ValueError):
+        p.message(1, interaction_metadata={})
+    with pytest.raises(ValueError):
+        p.validate(
+            'resolved',
+            {'members': {'bad': dict(roles=[], joined_at=None, flags=0)}, 'users': {'bad': dict(p.user(1), id='bad')}},
+        )
+    with pytest.raises(ValueError):
+        p.validate('resolved', {'messages': {'bad': {'content': 'x'}}})
+    with pytest.raises(ValueError):
+        p.message(1, components=[{'x': object()}])
+
+
+def test_message_events():
+    for t in (19, 21, 23):
+        p.message(1, type=t, referenced_message=None)
+    p.validate('message', p.message(1, channel_type=0))
+    p.message(1, mentions=[dict(p.user(2), member={'nick': 'ok'})])
+    p.message(1, flags=64, webhook_id='1')
+    p.message(1, message_snapshots=[dict(message=dict(content='ok'))])
+    p.message(1, thread=p.thread(2))
+    for bad in (
+        dict(channel_type=99),
+        dict(mentions=[dict(p.user(2), member=False)]),
+        dict(mentions=[dict(p.user(2), member={'roles': [1]})]),
+        dict(mentions=[dict(p.user(2), member=p.member(2))]),
+        dict(guild_id='1', flags=64),
+        dict(member={}, flags=64),
+        dict(member={}, webhook_id='1'),
+        dict(referenced_message=None),
+        dict(message_snapshots=[dict(message=dict(author=p.user(1)))]),
+        dict(message_snapshots=[dict(message={})] * 2),
+        dict(message_reference={'message_id': '1'}),
+        dict(thread=p.channel(1)),
+    ):
+        with pytest.raises(ValueError):
+            p.message(1, **bad)
+    with pytest.raises(ValueError):
+        p.validate('thread', p.channel(1))
+    with pytest.raises(ValueError):
+        p.guild(1, threads=[p.channel(2)])
+
+
+def test_incoming_activity_and_colors():
+    activity = dict(name='N', type=0, created_at=0, buttons=['Play', 'More'])
+    presence = dict(user={'id': '1'}, guild_id='1', status='online', client_status={}, activities=[activity])
+    p.validate('presence_update', presence)
+    for bad in (
+        dict(status='bad'),
+        dict(client_status=dict(web='offline')),
+        dict(activities=[dict(activity, buttons=['a'] * 3)]),
+        dict(activities=[dict(activity, buttons=[dict(label='a', url='https://example.com')])]),
+    ):
+        with pytest.raises(ValueError):
+            p.validate('presence_update', {**presence, **bad})
+    assert p.role(1, color=4)['colors']['primary_color'] == 4
+    with pytest.raises(ValueError):
+        p.validate('role', dict(p.role(1), color=4))
+    gradient = p.role(1, colors=dict(primary_color=1, secondary_color=2, tertiary_color=None))
+    p.guild(1, roles=[gradient], features=['ENHANCED_ROLE_COLORS'])
+    with pytest.raises(ValueError):
+        p.guild(1, roles=[gradient])
+    assert p.application(1, flags_new=str(2**35 + 7))['flags'] == 7
+    assert p.application(1, flags=8)['flags_new'] == '8'
+    legacy = p.application(1, flags=2**31 - 1)
+    del legacy['flags_new']
+    p.validate('application', legacy)
+    with pytest.raises(ValueError):
+        p.validate('application', dict(legacy, flags=2**31))
+    for bad in (dict(flags=2**31), dict(flags=1, flags_new='2')):
+        with pytest.raises(ValueError):
+            p.application(1, **bad)
+
+
+def test_interaction_details():
+    for kind in (3, 5, 6, 7, 8):
+        data = dict(custom_id='c', component_type=kind)
+        with pytest.raises(ValueError):
+            p.interaction(1, type=3, data=data)
+        p.interaction(1, type=3, data=dict(data, values=['1']))
+    with pytest.raises(ValueError):
+        p.interaction(1, type=3, data=dict(data, values=['bad']))
+    for bad in (
+        dict(type=1, data={}),
+        dict(type=1, locale='en-US'),
+        dict(guild_id='9', authorizing_integration_owners={'0': '8'}),
+        dict(authorizing_integration_owners={'0': '8'}),
+        dict(context=2, authorizing_integration_owners={'0': '0'}),
+    ):
+        with pytest.raises(ValueError):
+            p.interaction(1, **bad)
+    p.interaction(1, authorizing_integration_owners={'0': '0', '1': '2'})
+    with pytest.raises(ValueError):
+        p.validate('resolved', {'channels': {'1': {}}})
+    p.validate(
+        'application_command_interaction_data_option',
+        dict(name='group', type=1, options=[dict(name='arg', type=3, value='abc')]),
+    )
+    for bad in (dict(type=1, value='x'), dict(type=3, options=[]), dict(type=3), dict(type=3, value='v', options=[])):
+        with pytest.raises(ValueError):
+            p.validate('application_command_interaction_data_option', dict(name='x', **bad))
+    meta = dict(id='1', type=5, user=p.user(1), authorizing_integration_owners={})
+    inner = dict(meta, triggering_interaction_metadata=dict(meta, type=2))
+    p.message(1, interaction_metadata=inner)
+    with pytest.raises(ValueError):
+        p.message(1, interaction_metadata=dict(meta, triggering_interaction_metadata=inner))

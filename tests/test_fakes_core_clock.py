@@ -16,9 +16,18 @@ from fakes.clock import FakeClockLoop, Hang, ThreadClock, UnsafeJump, fake_clock
 fuzz = settings(max_examples=1000 if os.getenv('FAKES_LONG') else 40, deadline=None, derandomize=True)
 
 
+@pytest.fixture(scope='module')
+def oracle_loop():
+    loop = asyncio.SelectorEventLoop()
+    try:
+        yield loop
+    finally:
+        loop.close()
+
+
 @fuzz
 @given(st.lists(st.tuples(st.integers(0, 5000), st.booleans()), unique_by=lambda item: item[0]))
-def test_asyncio_order(program):
+def test_asyncio_order(oracle_loop, program):
     async def trace():
         loop = asyncio.get_running_loop()
         base = loop.time()
@@ -32,11 +41,7 @@ def test_asyncio_order(program):
         await done
         return events
 
-    real = asyncio.SelectorEventLoop()
-    try:
-        oracle = real.run_until_complete(trace())
-    finally:
-        real.close()
+    oracle = oracle_loop.run_until_complete(trace())
     assert run(trace()) == oracle == sorted(t for t, c in program if not c)
 
 
@@ -251,3 +256,174 @@ def test_thread_clock():
     with pytest.raises(InterruptedError):
         clock.sleep(1)
     assert clock.monotonic() == sum(range(20))
+
+
+def test_task_lifetime():
+    import gc
+    import weakref
+
+    async def probe():
+        class Owner:
+            pass
+
+        value = Owner()
+        ref = weakref.ref(value)
+        task = asyncio.create_task(asyncio.sleep(0, result=value))
+        await task
+        del task, value
+        await settle()
+        gc.collect()
+        assert ref() is None
+
+    run(probe())
+
+
+def test_direct_task():
+    async def fail():
+        raise RuntimeError('direct')
+
+    async def main():
+        task = asyncio.Task(fail())
+        await asyncio.sleep(0)
+        return task
+
+    with pytest.raises(AssertionError, match='direct'):
+        run(main())
+
+
+def test_cleanup_waves():
+    spawned = []
+    closed = []
+
+    async def cleanup():
+        try:
+            await asyncio.sleep(100)
+        finally:
+            spawned.append(asyncio.create_task(asyncio.sleep(100)))
+
+    async def stream():
+        try:
+            yield 1
+        finally:
+            closed.append(True)
+            spawned.append(asyncio.create_task(asyncio.sleep(100)))
+
+    async def main():
+        gen = stream()
+        await gen.__anext__()
+        asyncio.create_task(cleanup())
+        await asyncio.sleep(0)
+        return gen
+
+    async def task_only():
+        asyncio.create_task(cleanup())
+        await asyncio.sleep(0)
+
+    run(task_only())
+    assert len(spawned) == 1 and spawned.pop().cancelled()
+    gen = run(main())
+    assert getattr(gen, 'ag_frame') is None and closed == [True]
+    assert len(spawned) == 2 and all(t.cancelled() for t in spawned)
+
+
+def test_clock_options():
+    saved = time.monotonic, time.time, time.perf_counter
+
+    async def scenario():
+        assert time.time() == 1234
+        skip(20)
+        assert time.monotonic() == 20 and time.time() == 1254
+        loop = asyncio.get_running_loop()
+        assert isinstance(loop, FakeClockLoop)
+        with loop.external(), pytest.raises(UnsafeJump):
+            skip(1)
+
+    async def real():
+        assert saved == (time.monotonic, time.time, time.perf_counter)
+
+    run(scenario(), wall_start=1234)
+    run(real(), patch_time=False)
+    clock = ThreadClock(lambda seconds: pytest.fail('unexpected hook'))
+    clock.sleep(0)
+
+
+def test_settle_and_context():
+    async def main():
+        loop = asyncio.get_running_loop()
+        var = contextvars.ContextVar('x', default='root')
+        seen = []
+        ctx = contextvars.copy_context()
+        ctx.run(var.set, 'explicit')
+        loop.call_later(0, lambda: seen.append(var.get()), context=ctx)
+        await asyncio.wait_for(asyncio.gather(settle(), settle()), 1)
+        assert seen == ['explicit']
+        var.set('task')
+
+        def check():
+            seen.append(var.get())
+            return len(seen) == 3
+
+        await until(check)
+        assert seen == ['explicit', 'task', 'task']
+
+        def error():
+            if seen:
+                seen.clear()
+                return False
+            raise LookupError
+
+        with pytest.raises(LookupError):
+            await until(error)
+
+    asyncio.run(main())
+    run(main())
+
+
+def test_clock_precision():
+    async def main():
+        loop = asyncio.get_running_loop()
+        original = loop.time
+        with pytest.raises(ValueError, match='resolution'):
+            skip(1e20)
+        assert original == loop.time
+
+    asyncio.run(main())
+
+
+@fake_clock
+async def test_worker_timers_and_cancellation():
+    loop = asyncio.get_running_loop()
+
+    def worker():
+        return asyncio.run_coroutine_threadsafe(asyncio.sleep(0.003, result=42), loop).result(timeout=5)
+
+    assert await loop.run_in_executor(None, worker) == 42
+    started, release = threading.Event(), threading.Event()
+
+    def block():
+        started.set()
+        release.wait()
+
+    future = loop.run_in_executor(None, block)
+    try:
+        assert started.wait(5)
+        future.cancel()
+        await asyncio.sleep(0)
+        with pytest.raises(UnsafeJump):
+            skip(10)
+    finally:
+        release.set()
+
+
+def test_independent_wakeups(monkeypatch):
+    monkeypatch.setattr(socket, 'socketpair', lambda: pytest.fail('unnecessary self-pipe'))
+    a, b = FakeClockLoop(), FakeClockLoop()
+    try:
+        a.call_soon_threadsafe(lambda: None)
+        assert a._wake.is_set() and not b._wake.is_set()
+        a.close()
+        assert not b._wake.is_set()
+        run(asyncio.sleep(1))
+    finally:
+        a.close()
+        b.close()
