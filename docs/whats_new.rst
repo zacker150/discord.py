@@ -76,6 +76,7 @@ Starting up and loading members:
 - End :meth:`Guild.chunk` when the client is removed from the guild.
 - Don't become ready or announce guilds once :meth:`Client.close` was called, and end
   :meth:`Guild.chunk`. :meth:`AutoShardedClient.is_ready` is ``False`` after it.
+- Don't call :func:`on_ready` early if the client gets three sessions in a row.
 
 .. _vp2p7p1:
 

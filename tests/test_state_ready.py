@@ -383,3 +383,17 @@ async def test_reopened_client_works(shards):
         await w.answer(w.requests()[0])
         await asyncio.sleep(10)
         assert w.client.is_ready() and w.count('ready') == 1 and w.count('guild_available', 1) == 1
+
+
+@fake_clock
+async def test_three_readies_in_a_row():
+    """The second ready task is cancelled as well, although the first one ends after it was created."""
+    async with World(1, guild_ready_timeout=8) as w:
+        await settle()
+        await w.new_session()
+        await asyncio.sleep(1.5)
+        await w.new_session()
+        await asyncio.sleep(3)  # 9.5 s after the second READY and 3 s after the third
+        assert w.count('ready') == 0
+        await asyncio.sleep(10)
+        assert w.count('ready') == 1
