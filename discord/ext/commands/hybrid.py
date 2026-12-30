@@ -599,6 +599,10 @@ class HybridCommand(Command[CogT, P, T]):
             HybridAppCommand(self) if self.with_app_command else None
         )
 
+    if TYPE_CHECKING:  # Command.update does it all, but takes more here
+
+        def update(self, **kwargs: Unpack[_HybridCommandDecoratorKwargs]) -> None: ...
+
     @property
     def __discord_app_commands_unwrap__(self) -> Optional[HybridAppCommand[CogT, Any, T]]:
         return self.app_command
@@ -819,6 +823,10 @@ class HybridGroup(Group[CogT, P, T]):
         copy = super()._ensure_assignment_on_copy(other)
         copy.fallback = self.fallback
         return copy
+
+    if TYPE_CHECKING:  # Command.update does it all, but takes more here
+
+        def update(self, **kwargs: Unpack[_HybridGroupDecoratorKwargs]) -> None: ...
 
     def _apply_update(self, kwargs: Mapping[str, Any]) -> None:
         group, fallback_name = self.app_command, self.fallback

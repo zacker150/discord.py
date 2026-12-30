@@ -1764,6 +1764,10 @@ class Group(GroupMixin[CogT], Command[CogT, P, T]):
         self.invoke_without_command: bool = attrs.pop('invoke_without_command', False)
         super().__init__(*args, **attrs)
 
+    if TYPE_CHECKING:  # Command.update does it all, but takes more here
+
+        def update(self, **kwargs: Unpack[_GroupKwargs]) -> None: ...
+
     def _apply_update(self, kwargs: Mapping[str, Any]) -> None:
         old, new = self.all_commands, {}
         case_insensitive = dict(self.__original_kwargs__, **kwargs).get('case_insensitive', False)
