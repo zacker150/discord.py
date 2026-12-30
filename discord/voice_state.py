@@ -236,6 +236,8 @@ class VoiceConnectionState:
         self.dave_pending_transitions: Dict[int, int] = {}
         self.dave_downgraded: bool = False
         self.dave_known_user_ids: Set[int] = set()
+        # The server may send it before there is a session, or while the session can't take it.
+        self.dave_external_sender: Optional[bytes] = None
 
         self._state: ConnectionFlowState = ConnectionFlowState.disconnected
         self._expecting_disconnect: bool = False
@@ -319,6 +321,7 @@ class VoiceConnectionState:
                 self.dave_pending_transitions.clear()
                 self.dave_downgraded = False
                 self.dave_known_user_ids.clear()
+                self.dave_external_sender = None
 
     def _log_dave_ready(self) -> None:
         with self.dave_lock:
@@ -345,6 +348,9 @@ class VoiceConnectionState:
                 else:
                     self.dave_session = davey.DaveSession(self.dave_protocol_version, self.user.id, channel.id)
                 assert self.dave_session is not None
+                if self.dave_external_sender is not None:
+                    # davey refuses a new one while it's in a group, and then keeps the old one.
+                    self.dave_session.set_external_sender(self.dave_external_sender)
                 key_package = self.dave_session.get_serialized_key_package()
             else:
                 if self.dave_session is not None:

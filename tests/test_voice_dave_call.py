@@ -24,6 +24,7 @@ from fakes.voice import (
     WELCOME,
     Call,
     Group,
+    Mls,
     Peer,
     vec,
 )
@@ -332,3 +333,47 @@ async def test_bot_and_server_stop_missing_each_other(commit_time):
         refused = transitions(link, INVALID)
         assert call.bot.dave_epoch == group.epoch, f'{server.welcomes} welcomes, {len(refused)} refused'
         assert server.welcomes == 2 and refused == [1]
+
+
+# --- The external sender ---------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_sender_that_comes_before_the_call_is_encrypted():
+    async with Call(legacy=True, peer_version=0) as call:
+        link = await call.join()
+        group = Group(call.rules)
+        link.push([call.rules.send(SENDER, group.mls.sender)])
+        assert await heard(call, group) == 'plaintext'
+        link.push(call.rules.emit([call.rules.dave.prepare_epoch(1)]))
+        await settled(link)
+        await admit(link, group, 1)
+        assert transitions(link, INVALID) == []
+        assert call.bot.dave_epoch == group.epoch == 1
+        assert await heard(call, group) == 'heard'
+
+
+@pytest.mark.asyncio
+async def test_sender_that_changes_while_the_bot_is_in_a_group():
+    # davey refuses it until the group is gone.
+    async with Call() as call:
+        link, group = await in_group(call)
+        group.mls = Mls(100)
+        link.push([call.rules.send(SENDER, group.mls.sender)])
+        link.push(call.rules.emit([call.rules.dave.prepare_epoch(1)]))
+        await settled(link)
+        await admit(link, group, 2)
+        assert transitions(link, INVALID) == []
+        assert call.bot.dave_epoch == group.epoch == 1
+        assert await heard(call, group) == 'heard'
+
+
+@pytest.mark.asyncio
+async def test_sender_of_the_last_server_is_forgotten():
+    async with Call() as call:
+        link, group = await join(call)
+        link.push([call.rules.send(SENDER, group.mls.sender)])
+        await settled(link)
+        call.queue(call.place.join(101))
+        await wait(lambda: len(call.links) == 2 and call.bot.is_connected())
+        assert call.state.dave_external_sender is None
