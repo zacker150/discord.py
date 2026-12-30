@@ -515,3 +515,26 @@ async def test_new_session_after_a_failed_send():
         await w.answer(w.requests()[0])
         await asyncio.sleep(20)
         assert w.client.is_ready() and w.count('guild_available', 1) == 1 and w.state._chunk_requests == {}
+
+
+@fake_clock
+async def test_bot_is_removed_while_chunk_waits():
+    async with World(1) as w:
+        await w.log_in()
+        task = w.chunk()
+        await settle()
+        await w.gone(1)
+        await w.answer(w.requests()[0])
+        assert await finishes(task) and w.state._chunk_requests == {}
+
+
+@fake_clock
+async def test_no_request_for_a_removed_guild():
+    """The ready task hasn't seen the guild yet when the bot is removed from it."""
+    async with World(1) as w:
+        await settle()
+        w.gateway.available(guild(1, BIG))
+        w.gateway.delete(1, outage=False)
+        w.arrive_now()
+        await asyncio.sleep(10)
+        assert w.requests() == [] and w.state._chunk_requests == {} and w.client.is_ready()
