@@ -310,7 +310,7 @@ class Transitions:
         if type(tid) is not int:
             raise ValueError('unannounced transition')
         if op == INVALID and tid in self.membership_ids:
-            self.membership_ids.remove(tid)
+            self.membership_ids.discard(tid)
             if self.pending == tid:
                 self.pending = None
             self.readd = True
@@ -354,6 +354,7 @@ class VoiceRules:
         reuse_allocation=True,
         zero_ssrc=True,
         immediate_membership=True,
+        bare_packages=True,
         validate_output=True,
         endpoint=None,
     ):
@@ -366,6 +367,7 @@ class VoiceRules:
         self.close_codes = close_codes or {}
         self.reuse_allocation, self.invalidated = reuse_allocation, None
         self.zero_ssrc, self.immediate_membership = zero_ssrc, immediate_membership
+        self.bare_packages = bare_packages
         self.validate_output = validate_output
         self.contiguous_nonce = contiguous_nonce
         self.interval, self.legacy, self.peer_version = interval, legacy, peer_version
@@ -468,7 +470,14 @@ class VoiceRules:
                 return self.reject(4001, 'unknown JSON opcode')
             if not (op == HEARTBEAT and self.version < 8) and not isinstance(data, dict):
                 return self.reject(4002 if op == IDENTIFY else 4020, 'invalid payload')
-        return self._handle(op, data)
+        replies = self._handle(op, data)
+        if self.numbered is None:
+            return replies
+        # The session starts at authentication. Never renumber buffered events.
+        return [
+            self.send(f.op, f.data) if isinstance(f, Frame) and f.seq is None and f.op in self.numbered else f
+            for f in replies
+        ]
 
     def _handle(self, op, data: Any):
         try:
@@ -492,13 +501,10 @@ class VoiceRules:
             if op == SELECT_PROTOCOL:
                 return self._select(data)
             if op == WANTS and self.version >= 5:
-                if any(
-                    (k != 'any' and (not (self.zero_ssrc and k == '0') and (not snowflake(k) or int(k) >= 2**32)))
-                    or type(v) is not int
-                    or not 0 <= v <= 100
-                    for k, v in data.items()
-                ):
-                    raise ValueError('invalid sink map')
+                for key, value in data.items():
+                    valid = key == 'any' or (key == '0' and self.zero_ssrc) or (snowflake(key) and int(key) < 2**32)
+                    if not valid or type(value) is not int or not 0 <= value <= 100:
+                        raise ValueError('invalid sink map')
                 self.wants = data
                 return []
             if self.mode is None:
@@ -517,6 +523,8 @@ class VoiceRules:
                 # The whitepaper specifies MLSMessage. davey sends its KeyPackage body.
                 if data.startswith(b'\0\1\0\5'):
                     data = data[4:]
+                elif not self.bare_packages:
+                    raise ValueError('expected MLSMessage wrapper')
                 if not self.dave.preparing or data in self.used_packages or (self.dave.epoch and not self.dave.readd):
                     raise ValueError('unexpected or reused key package')
                 validate_package(data, int(self.place.user))
@@ -552,12 +560,14 @@ class VoiceRules:
             replay = []
             if self.version >= 8:
                 ack = data.get('seq_ack', -1)
+                previous = self.buffer.acked
                 try:
                     self.buffer.acknowledge(ack)
                 except ValueError:
                     return self.reject(4006, 'invalid resume sequence')
                 replay = self.buffer.replay()
                 if replay is None:
+                    self.buffer.acked = previous
                     return self.close(self.missed)
                 self.buffer.evict(self.buffer.acked)
             self.authenticated = True
@@ -802,6 +812,11 @@ class Link:
         server.owner = self
         self.push(server.rules.open(version))
 
+    @property
+    def authenticated(self):
+        """A placement can disconnect a known member. A network cut can end any socket."""
+        return self.server.owner is self and self.server.rules.authenticated
+
     def push(self, frames):
         for frame in frames:
             if self.ended.is_set():
@@ -931,7 +946,6 @@ class VoiceServer(asyncio.DatagramProtocol):
         self.delayed = collections.deque()
         self.discoveries = []
         self.incoming = asyncio.Queue()
-        self.bind_on_start = place is None or (place.endpoint == HOST and not place.generation)
         self.address = None
         self.asked = asyncio.Event()
         self.errors = []
@@ -963,7 +977,7 @@ class VoiceServer(asyncio.DatagramProtocol):
             self.listener.bind((HOST, 0))
             await web.SockSite(self.runner, self.listener).start()
             self.endpoint = f'{HOST}:{self.listener.getsockname()[1]}'
-            if self.bind_on_start:
+            if self.place.endpoint == HOST and not self.place.generation:
                 self.place.endpoint = self.endpoint
         self.rules = VoiceRules(self.place, loop.time, port=port, endpoint=self.endpoint, **self.options)
         self.session = aiohttp.ClientSession(connector=aiohttp.TCPConnector(limit=0))

@@ -82,6 +82,12 @@ def test_policy():
     with pytest.raises(ValueError):
         r.send(11, dict(user_ids=1))
     assert r.receive('{') == [Close(4002)]
+    r = VoiceRules(p, lambda: 0, hello_first=False, numbered={2, 4, 8}, bare_packages=False)
+    assert r.open() == []
+    assert [f.seq for f in r.receive(login(p))] == [1, 2]
+    assert r.receive(select())[0].seq == 3
+    package = Peer(Group(r).mls, BOT, 2).key_package
+    assert r.receive(b'\x1a' + package) == [Close(4020)] and 'wrapper' in r.violations[-1]
 
 
 def test_transition_history():
@@ -178,7 +184,7 @@ async def test_replacement(memory):
             await old.send_str(select())
         await current.send_str(Frame(3, dict(t=8)).wire())
         assert json.loads((await current.receive()).data) == dict(op=6, d=dict(t=8))
-        assert server.rules.authenticated and server.owner is server.link
+        assert server.link.authenticated and not old.authenticated and server.owner is server.link
         await current.close()
         if memory:
             assert not server.rules.authenticated and server.rules.closed == 1000
@@ -198,7 +204,7 @@ async def test_end_overtakes_hold(memory, gate):
         await ws.receive()
         await ws.send_str(login(server.place))
         await wait(lambda: server.link.received)
-        assert server.rules.authenticated == (gate == 2)
+        assert server.link.authenticated == (gate == 2)
         pending = asyncio.create_task(ws.receive())
         await asyncio.sleep(0)
         server.link.end(4014)
