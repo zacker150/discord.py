@@ -43,11 +43,10 @@ Reply(i) ==
 \* 1 sent, 2 edited). 8 wait, 9 no wait, 10 fetch, 11 patch, 12 delete,
 \* 13 bad token, 14 delete hook, 15 empty, 16/17 lose reply before/after.
 Result(i) ==
-    IF i = 16 THEN <<502,0>>
+    IF i \in {16,17} THEN <<502,0>>
     ELSE IF s[1] = 0 THEN <<404,10015>>
     ELSE CASE i = 13 -> <<401,50027>>
            [] i = 15 -> <<400,50006>>
-           [] i = 17 -> <<502,0>>
            [] i \in 10..12 /\ s[2] = 0 -> <<404,10008>>
            [] OTHER -> IF i \in {9,12,14} THEN <<204,0>> ELSE <<200,IF i = 10 THEN s[2] ELSE IF i = 11 THEN 2 ELSE 1>>
 Effect(i) ==

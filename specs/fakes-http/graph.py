@@ -17,12 +17,14 @@ def pack(path):
         elif re.match(r'-?\d+ \[label=', line):
             label = line.split('"')[1]
             state, output = (re.search(key + r' = <<(.*?)>>', label) for key in ('s', 'out'))
+            op = re.search(r'op = (\d+)', label)
+            assert state and output and op
             nodes[line.split()[0]] = [
                 [int(v) for v in re.findall(r'\d+', state[1])],
-                int(re.search(r'op = (\d+)', label)[1]),
+                int(op[1]),
                 [int(v) for v in re.findall(r'-?\d+', output[1])],
             ]
-    keys = sorted(nodes, key=nodes.get)
+    keys = sorted(nodes, key=nodes.__getitem__)
     index = {key: i for i, key in enumerate(keys)}
     assert nodes and nodes.keys() == edges.keys()
     rows = []
