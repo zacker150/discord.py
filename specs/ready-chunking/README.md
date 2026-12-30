@@ -99,7 +99,7 @@ This is what each name in `Fixed` stands for.
 
 | Bug | Fix |
 | --- | --- |
-| `NoAnswer` | Send the request again when Discord gives a reason to. RATE_LIMITED: after its `retry_after`. RESUMED, or the end of a guild's outage: 30 s after the last send, which is Discord's limit for such requests. An answer that comes before that still counts. Neither of them shortens the wait after a RATE_LIMITED. There is no other timer. |
+| `NoAnswer` | Send the request again when Discord gives a reason to. RATE_LIMITED: after its `retry_after`. RESUMED, or the end of a guild's outage: 30 s after the last send was written, even if it hasn't returned yet. That is Discord's limit for such requests. An answer that comes before that still counts. Neither of them shortens the wait after a RATE_LIMITED. There is no other timer. |
 | `GatherCancel` | `asyncio.wait` instead of `asyncio.gather`. It doesn't cancel the tasks it waits for. |
 | `SendKillsReady`, `SendKillsEvent` | If the library itself needs the members, a request that failed to send stays registered, and the RESUMED sends it again. A later `chunk()` sends it at once. Only callers of `chunk()` get the error. |
 | `LateGuild` | When the 2 s run out, take a guild that is in the queue anyway. If there is none, delete the queue right there, so that later guilds are handled as usual. |
