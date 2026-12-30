@@ -24,23 +24,25 @@ CONSTANTS
   MaxAdds,       \* How often the server adds the client; CapNotHit checks it.
   OldDavey,      \* TRUE: davey before 0.2.0, FALSE: 0.2.0 and later.
   Crossing,      \* TRUE: the server uses a key package that was sent before its opcode 24 arrived.
-  ReadyFlag      \* TRUE: can_encrypt asks session.ready, FALSE: session.can_encrypt.
+  ReadyFlag,     \* TRUE: can_encrypt asks session.ready, FALSE: session.can_encrypt.
+  ResetFirst     \* TRUE: disconnect() can reset the DAVE state while the bot still counts as connected.
 
 Bugs == {"NoDaveyTransitions", "LostSender", "StaleChannel", "PlaintextAfterReset",
          "LateDowngrade", "StuckPassthrough", "IgnoredCommitAcked", "PhantomExecuted", "KeyPackageChase"}
 AllEvents == {"drop", "moveStateFirst", "moveServerFirst", "sendFails", "bad",
-              "churn", "downgrade", "upgrade", "sole"}
+              "churn", "downgrade", "upgrade", "sole", "leave"}
 ASSUME Fixed \subseteq Bugs /\ Events \subseteq AllEvents
 Fix(b) == b \in Fixed
 
 VARIABLES
   \* The client: VoiceConnectionState
-  conn,      \* connected, broken (nobody noticed yet), lost, fresh (after the reset), open (handshake)
+  conn,      \* connected, broken (nobody noticed yet), lost, fresh (after the reset), open (handshake);
+             \* disconnect(): leaving, or closing and emptied (still marked as connected), and in the end gone
   chan,      \* voice_client.channel: ok, late (the event is on its way), stale
   ver,       \* dave_protocol_version
   pend,      \* dave_pending_transitions, as a set of <<id, version>>
   downg,     \* dave_downgraded
-  saved,     \* The proposed fix keeps the external sender for a later session.
+  saved,     \* The fix keeps the external sender for a later session.
   sess,      \* dave_session, a davey.DaveSession
   \* The client's threads
   pc, cur,   \* Where the event loop is in a handler, and the transition it handles.
@@ -75,7 +77,7 @@ OWN == 1     \* the client's own group that nobody joined (davey: PENDING, epoch
 -----------------------------------------------------------------------------
 (* Helpers *)
 
-IsConnected == conn \in {"connected", "broken"}           \* VoiceClient.is_connected
+IsConnected == conn \in {"connected", "broken", "closing", "emptied"}   \* VoiceClient.is_connected
 Idle == pc = "idle"
 May(e) == e \in Events /\ events < MaxEvents
 Used == events' = events + 1
@@ -96,12 +98,12 @@ Cross(q) == [i \in DOMAIN q |-> [q[i] EXCEPT !.x = TRUE]]
 \* davey: DaveSession.apply_transition
 Apply(s, v) == IF v = 0 THEN [s EXCEPT !.group = NONE, !.props = FALSE, !.key = 0, !.pending = {}]
                ELSE [s EXCEPT !.key = IF s.group > OWN THEN s.group ELSE 0]
-\* davey: DaveSession.prepare_transition, since 0.2.0.  The library doesn't call it.
+\* davey: DaveSession.prepare_transition, since 0.2.0.  Without the fix, nobody calls it.
 Prepare(s, t, v) ==
   IF OldDavey \/ ~Fix("NoDaveyTransitions") \/ ~s.has THEN s
   ELSE LET r == [s EXCEPT !.ready = @ \/ (v = 1 /\ s.group > OWN)]
        IN IF t = 0 THEN Apply(r, v) ELSE [r EXCEPT !.pending = @ \cup {<<t, v>>}]
-\* davey: DaveSession.execute_transition.  The library doesn't call it.
+\* davey: DaveSession.execute_transition, since 0.2.0
 Execute(s, t) ==   \* Without prepare_transition, s.pending is empty.
   LET mine == {p \in s.pending : p[1] = t}
   IN IF mine = {} THEN s
@@ -306,13 +308,28 @@ Notice ==
   /\ conn = "broken" /\ Idle /\ conn' = "lost"
   /\ UNCHANGED <<chan, lib, pc, cur, player, lock, net, server, events, told, failed, bad>>
 
+\* VoiceClient.disconnect, for good.  Without ResetFirst the connection state changes before anything else.
+Leave ==
+  /\ May("leave") /\ Used
+  /\ conn \in {"open", "connected", "broken", "lost", "fresh"} /\ pc \in Awaits \cup {"idle"}
+  /\ conn' = (IF ResetFirst /\ IsConnected THEN "closing" ELSE "leaving") /\ pc' = "idle"
+  /\ UNCHANGED <<chan, lib, cur, player, lock, net, server, told, failed, bad>>
+Gone ==
+  /\ conn = "emptied" /\ conn' = "gone"
+  /\ UNCHANGED <<chan, lib, pc, cur, player, lock, net, server, events, told, failed, bad>>
+
+NewServer ==      \* Nothing is left that could refer to the old one.
+  /\ toC' = <<>> /\ toS' = <<>> /\ ann' = 0 /\ exe' = 0 /\ out' = <<>> /\ grp' = OWN /\ est' = FALSE
+  /\ mem' = FALSE /\ kp' = "none" /\ sent' = FALSE /\ asked' = FALSE /\ nextT' = 1 /\ adds' = 0
+
 \* VoiceConnectionState._reset_dave_state
 Reset ==
-  /\ conn = "lost" /\ lock = "free"
-  /\ conn' = "fresh"
+  /\ conn \in {"lost", "leaving", "closing"} /\ lock = "free"
+  /\ conn' = CASE conn = "lost" -> "fresh" [] conn = "leaving" -> "gone" [] conn = "closing" -> "emptied"
   /\ ver' = 0 /\ pend' = {} /\ downg' = FALSE /\ saved' = FALSE /\ sess' = NoSession
   /\ failed' = FALSE
-  /\ UNCHANGED <<chan, pc, cur, player, lock, net, server, events, told, bad>>
+  /\ IF conn = "lost" THEN UNCHANGED <<chan, net, server>> ELSE chan' = "ok" /\ NewServer
+  /\ UNCHANGED <<pc, cur, player, lock, events, told, bad>>
 
 \* _connect_websocket.  The server sends its external sender before or after the session description.
 Greetings(v) ==
@@ -464,11 +481,11 @@ Init ==
 
 Loop == \/ HandleDescription \/ HandleSender \/ HandlePrepare \/ ExecuteNow \/ HandleExecute \/ HandleEpoch
         \/ HandleProposals \/ HandleWelcome \/ HandleCommit \/ Reinit \/ Send \/ SendFailsAgain \/ Connected
-Connection == Notice \/ Reset \/ Open
+Connection == Notice \/ Reset \/ Open \/ Gone
 ServerMust == ServerReceive \/ ServerExecute
 Next == \/ Loop \/ Connection \/ ServerMust \/ ServerAdd \/ ChannelEvent \/ SendFails
         \/ \E why \in {"drop", "moveStateFirst", "moveServerFirst"} : Lose(why)
-        \/ PlayerCheck \/ PlayerSend \/ Lock \/ Unlock
+        \/ Leave \/ PlayerCheck \/ PlayerSend \/ Lock \/ Unlock
         \/ ServerFirstProposals \/ ServerAddBadly \/ ServerChurn
         \/ ServerDowngrade \/ ServerUpgrade \/ ServerSoleMember
 
@@ -484,7 +501,7 @@ SpecWithoutUnlock == Init /\ [][Next]_vars /\ SF_vars(Loop) /\ SF_vars(Connectio
 (* Safety *)
 
 TypeOK ==
-  /\ conn \in {"connected", "broken", "lost", "fresh", "open"} /\ chan \in {"ok", "late", "stale"}
+  /\ conn \in {"connected", "broken", "lost", "fresh", "open", "leaving", "closing", "emptied", "gone"} /\ chan \in {"ok", "late", "stale"}
   /\ ver \in 0..1 /\ told \in 0..1 /\ ann \in 0..1 /\ exe \in 0..1
   /\ pc \in Awaits \cup {"idle", "executeNow", "reinit", "reinitFirst", "described"}
   /\ Cardinality({p[1] : p \in pend}) = Cardinality(pend)
@@ -502,10 +519,11 @@ CapNotHit == adds < MaxAdds
 
 (* Liveness *)
 
-\* When the server stops changing the call, the client ends up in the state of the call and can be heard.
+\* When the server stops changing the call, the client ends up in the state of the call and can be heard,
+\* unless it left for good.
 InStep == /\ conn = "connected" /\ ver = exe /\ ann = exe
           /\ exe = 1 => (sess.has /\ sess.group = grp /\ sess.key = grp /\ mem)
-Converges == <>[]InStep
+Converges == <>[](InStep \/ conn = "gone")
 \* A refused commit or welcome is made good: the client joins again, or the call stops using DAVE.
 Recovers == failed ~> ~failed
 \* An encrypted call stops accepting unencrypted audio.
