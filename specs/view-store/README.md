@@ -247,7 +247,8 @@ python specs/view-store/mutations.py
   checks that ended views and modals can be garbage collected.
 - `tests/test_view_end_to_end.py` logs a `Bot` in to a fake Discord on 127.0.0.1. Buttons are clicked while an edit is on
   its way, a menu is replaced and times out, and a form is opened again and again.
-- `mutations.py` takes one part of the fixes out of a copy of the library at a time. A test notices each.
+- `mutations.py` first runs these tests on an unchanged copy of the library. Then it takes one part of the fixes out at a
+  time, and a test notices each.
 
 ## Known limits
 

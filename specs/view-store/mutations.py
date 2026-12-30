@@ -42,13 +42,15 @@ MUTATIONS = [
     ('TimeoutChange', 'the timer starts again', V,
      '        if self.__is_in_own_loop():\n            self.__restart_timeout()', '        if self.__is_in_own_loop():\n            pass'),
     ('TimeoutChange', 'only if the view listens', V,
-     '        if self.__cancel_callback is None:\n            return\n', ''),
+     '        if self.__store is None:\n            return\n', ''),
     ('TimeoutChange', '0 is no timeout', V,
      '        if self.timeout:\n            self.__timeout_expiry = time.monotonic() + self.timeout\n            self.__timeout_task',
      '        if self.timeout is not None:\n            self.__timeout_expiry = time.monotonic() + self.timeout\n'
      '            self.__timeout_task'),
     ('TimeoutChange', 'the old timer is cancelled', V,
      '        if self.__timeout_task is not None:\n            self.__timeout_task.cancel()\n\n', ''),
+    ('TimeoutChange', 'a view that timed out lets go of the client', V, '            self.__store = None\n', '            pass\n', 0),
+    ('TimeoutChange', 'a stopped view lets go of the client', V, '            self.__store = None\n', '            pass\n', 1),
     ('TimeoutFromAnotherThread', 'the expiry moves', V,
      'self.__timeout_expiry = None if value is None else time.monotonic() + value', 'pass'),
     ('TimeoutFromAnotherThread', 'the timer is left alone without a loop', V,
@@ -60,7 +62,7 @@ MUTATIONS = [
     ('TimeoutFromAnotherThread', "the client's loop, if there was none", V,
      'self.__loop or client_loop or loop', 'self.__loop or loop'),
     ('OneMessageRemembered', 'every message', V,
-     'for message_id, snapshot in view._snapshots.items():', 'for message_id, snapshot in list(view._snapshots.items())[-1:]:'),
+     'in view._snapshots.pop(self, {}).items():', 'in list(view._snapshots.pop(self, {}).items())[-1:]:'),
     ('OneMessageRemembered', 'dropped buttons', V, 'self._remove_items(view, message_id, removed.items)', 'pass'),
     ('EndTakesOthers', 'the owner of a button', V,
      'if key in dispatch_info and dispatch_info[key][0] is view:', 'if key in dispatch_info:'),
@@ -72,6 +74,9 @@ MUTATIONS = [
      '        self._dynamic_item_uses.update(newer.dynamic_items - older.dynamic_items)\n', ''),
     ('SharedDynamic', 'a class leaves after an edit', V, 'self._release_dynamic_items(removed.dynamic_items)', 'pass'),
     ('SharedDynamic', 'a class leaves after the end', V, RELEASE, 'pass'),
+    ('SharedDynamic', 'for each store', V, 'view._snapshots.setdefault(self, {})',
+     'next(iter(view._snapshots.values()), None) or view._snapshots.setdefault(self, {})'),
+    ('SharedDynamic', 'without keeping the store', V, 'self._snapshots = weakref.WeakKeyDictionary()', 'self._snapshots = {}'),
     ('SharedDynamic', 'unless the message has only dynamic items', V,
      f'            if message_id in self._views:\n                {RELEASE}', f'            {RELEASE}'),
     ('ModalCrossUser', 'the user', I, 'store_modal(modal, self._parent.user.id)', 'store_modal(modal, None)'),
@@ -81,9 +86,11 @@ MUTATIONS = [
     ('KeptModals', 'a strong reference', V, '        self._modals[id(modal)] = modal\n', ''),
     ('KeptModals', 'until the end', V, '            self._modals.pop(id(view), None)\n', ''),
     ('KeptModals', 'or until another modal takes the last key', V, '                self._modals.pop(id(older), None)\n', '                pass\n'),
-    ('KeptModals', 'not before the last key', V, '            if not older._sent_count:\n', '            if True:\n'),
-    ('KeptModals', 'a key that is taken counts less', V, '            older._sent_count -= 1\n', '            pass\n'),
-    ('KeptModals', 'keys are counted', V, '        modal._sent_count += 1\n', ''),
+    ('KeptModals', 'not before the last key', V, '            if not older._sent_counts[self]:\n', '            if True:\n'),
+    ('KeptModals', 'a key that is taken counts less', V, '            older._sent_counts[self] -= 1\n', '            pass\n'),
+    ('KeptModals', 'keys are counted', V, 'modal._sent_counts.get(self, 0) + 1', '1'),
+    ('KeptModals', 'for each store', V, 'modal._sent_counts.get(self, 0) + 1', 'sum(modal._sent_counts.values()) + 1'),
+    ('KeptModals', 'without keeping the store', M, '] = weakref.WeakKeyDictionary()', '] = {}'),
     ('KeptModals', 'by the object', V, 'self._modals[id(modal)] = modal', 'self._modals[modal.id] = modal'),
     ('KeptModals', 'weak references', V, '] = weakref.WeakValueDictionary()', '] = {}'),
     ('KeptModals', 'a finished modal for everyone is skipped', V,
@@ -93,15 +100,16 @@ MUTATIONS = [
      "            raw.message_id = int(data.get('interaction', data)['id'])\n"
      '            if self._view_store.is_message_tracked(raw.message_id):\n'),
     ('UnguardedEdit', 'edit_original_response', I,
-     'with self._state.prevent_view_updates_for(message_id):', 'with self._state.prevent_view_updates_for(None):'),
+     'prevent_view_updates_for(None if view is MISSING else self._original_message_id)', 'prevent_view_updates_for(None)'),
     ('UnguardedEdit', 'webhook messages', 'webhook/async_.py',
      'prevent_view_updates_for(None if view is MISSING else message_id)', 'prevent_view_updates_for(None)'),
     ('UnguardedEdit', 'webhooks without a client', 'webhook/async_.py',
      '    def prevent_view_updates_for(', '    def removed('),
-    ('UnguardedEdit', 'the clicked message', I, '                    message_id = self.message.id\n\n        previous', '                    pass\n\n        previous'),
+    ('UnguardedEdit', 'the clicked message', I, 'self._parent._original_message_id = self._parent.message.id', 'pass'),
     ('UnguardedEdit', 'only after a deferred edit', I,
-     'if self.response.type is InteractionResponseType.deferred_message_update:', 'if True:'),
-    ('UnguardedEdit', 'the message in the answer to an edit', I, 'self._original_message_id = message.id', 'pass'),
+     'elif self.type is InteractionResponseType.deferred_message_update and', 'elif'),
+    ('UnguardedEdit', 'the message that was fetched', I, 'self._original_message_id = message.id', 'pass', 0),
+    ('UnguardedEdit', 'the message in the answer to an edit', I, 'self._original_message_id = message.id', 'pass', 1),
     ('UnguardedEdit', 'the message in the answer to a response', I, 'self._parent._original_message_id = self.message_id', 'pass'),
     ('OverlappingEdits', 'an answer waits for the other edits', V, ' and message_id not in self._message_edits:', ':'),
     ('OverlappingEdits', 'edits are counted', V, '            self._message_edits[message_id] -= 1\n', '            self._message_edits[message_id] = 0\n'),
@@ -165,6 +173,12 @@ def main(words):
                 shutil.copytree(ROOT / name, folder / name, ignore=shutil.ignore_patterns('*.dll'))
             (folder / 'conftest.py').write_text(CONFTEST)
             folders.put(folder)
+        unchanged = folders.get()
+        failed = pytest(unchanged, '')
+        folders.put(unchanged)
+        if failed:
+            print(f'{failed} fails without a mutation, so the mutations would prove nothing')
+            return True
         for good, line in pool.map(lambda mutation: check(mutation, folders), chosen):
             results.append(good)
             print('ok ' if good else 'BAD', line, flush=True)
