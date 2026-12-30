@@ -14,6 +14,7 @@ import subprocess
 import sys
 
 BOT, COG, TREE = 'discord/ext/commands/bot.py', 'discord/ext/commands/cog.py', 'discord/app_commands/tree.py'
+HYBRID = 'discord/ext/commands/hybrid.py'
 TESTS = [str(pathlib.Path(__file__).resolve().with_name(n)) for n in ('repro_lifecycle.py', 'after_fixes.py')]
 
 MUTATIONS = {
@@ -40,12 +41,13 @@ MUTATIONS = {
     # command groups
     'groups keep their subcommands': (BOT, 'cmd.recursively_remove_all_commands()', 'pass'),
     'subcommands are not put back': (BOT, 'subcommands.extend(_copy_subcommands(cmd))', 'pass'),
-    'nested groups are not put back': (BOT, 'tables.extend(_copy_subcommands(command))', 'pass'),
-    'the slash half is not put back': (BOT, 'tables.append((children, dict(children)))', 'pass'),
+    'subcommands are put back into the old dictionaries': (BOT, '= [(group, [dict(table)', '= [(_get_tables(group), [dict(table)', 'zip(_get_tables(group), copies)', 'zip(group, copies)'),
+    'nested groups are not put back': (BOT, 'copies.extend(_copy_subcommands(command))', 'pass'),
+    'the slash half is not put back': (BOT, 'tables.append(group.app_command._children)', 'pass'),
     'a name that setup used is taken back': (BOT, 'if key not in current and ', 'if '),
     'aliases of a replaced subcommand come back': (BOT, 'if key not in current and current.get(command.name, command) is command:', 'if key not in current:'),
     'an error in the put-back escapes': (BOT, '            await lib.setup(self)\n            # put', '            await lib.setup(self)\n\n        def put_back() -> None:\n            # put', '        await clean_up.run(setup)\n        if clean_up.error is None:\n', '        await clean_up.run(setup)\n        if clean_up.error is None:\n            put_back()\n'),
-    'a group is emptied before it is removed': (BOT, '                self.remove_command(cmd.name)\n                if isinstance(cmd, GroupMixin):', '                if isinstance(cmd, GroupMixin):', '                    cmd.recursively_remove_all_commands()\n', '                    cmd.recursively_remove_all_commands()\n                self.remove_command(cmd.name)\n'),
+    'a group is emptied before it is removed': (BOT, '                self._remove_exact(cmd)\n                if isinstance(cmd, GroupMixin):', '                if isinstance(cmd, GroupMixin):', '                    cmd.recursively_remove_all_commands()\n', '                    cmd.recursively_remove_all_commands()\n                self._remove_exact(cmd)\n'),
     # modules
     'modules stay after a failed import': (BOT, 'self._restore_modules(key, modules)\n            raise errors.ExtensionFailed(key, e)', 'del sys.modules[key]\n            raise errors.ExtensionFailed(key, e)'),
     'modules stay without a setup': (BOT, 'self._restore_modules(key, modules)\n            raise errors.NoEntry', 'del sys.modules[key]\n            raise errors.NoEntry'),
@@ -56,8 +58,8 @@ MUTATIONS = {
     'extension names stay busy': (BOT, 'self.__busy_extensions.discard(name)', 'pass'),
     'a refusal gives no reason': (BOT, 'errors.ExtensionError.__init__(exc, message, name=name)', 'pass'),
     'a refusal can mention everyone': (BOT, 'errors.ExtensionError.__init__(exc, message, name=name)', 'exc.args = (message,)'),
-    'setup of a reload may load its own name': (BOT, 'token = _reloading.set(None)', 'token = _reloading.set(_reloading.get())'),
-    'a reload does not hand its name over': (BOT, 'token = _reloading.set((self, name))', 'token = _reloading.set(None)'),
+    'setup of a reload may load its own name': (BOT, '_set_variable(_reloading, None)', '_set_variable(_reloading, _reloading.get())'),
+    'a reload does not hand its name over': (BOT, '_set_variable(_reloading, (self, name))', '_set_variable(_reloading, None)'),
     'nested extensions are not owners': (BOT, 'return not any(', 'return True or not any('),
     'nested extensions that are loading are not owners': (BOT, '(*self.__extensions, *self.__busy_extensions)', 'self.__extensions'),
     'cogs are removed by name': (BOT, ' and self.__cogs.get(cogname) is cog', ''),
@@ -65,15 +67,24 @@ MUTATIONS = {
     'cog names stay busy': (BOT, 'self.__busy_cogs.discard(cog_name)', 'pass'),
     # one undo for a cog
     'a failed hybrid command leaves its text half': (BOT, 'super().remove_command(command.name)\n                    raise', 'raise'),
-    'an alias takes the slash command': (BOT, 'if name in cmd.aliases:', 'if False:'),
-    'a hybrid command is removed by name': (BOT, 'self.__tree._remove_exact(cmd.app_command)', 'self.__tree.remove_command(name)'),
+    'an alias takes the slash command': (BOT, 'if gone or key == name:', 'if True:'),
+    'an old alias keeps the slash command': (BOT, 'if gone or key == name:', 'if gone:'),
+    'only the registered name takes the slash command': (BOT, 'if gone or key == name:', 'if key == name:'),
+    'a hybrid command is removed by name': (TREE, "if app_command is command.app_command or getattr(app_command, 'wrapped', None) is command:", 'if name == command.name:'),
+    'only the present slash half is removed': (TREE, "if app_command is command.app_command or getattr(app_command, 'wrapped', None) is command:", 'if app_command is command.app_command:'),
+    'a slash half of the user stays': (TREE, 'if app_command is command.app_command or getattr', 'if getattr'),
+    'a slash group does not know its command': (HYBRID, 'self.app_command.wrapped = self  # type: ignore', 'pass'),
+    'the slash half of a guild command stays': (TREE, 'elif guild_id is not None and guild_id in (guild_ids or ()):', 'elif False:'),
+    'copies in other guilds are removed': (TREE, 'elif guild_id is not None and guild_id in (guild_ids or ()):', 'elif guild_id is not None:'),
+    'a renamed command stays': (BOT, 'for name in (command.name, *self.all_commands):', 'for name in (command.name,):'),
+    'the state of a closed task is reset': (BOT, 'with contextlib.suppress(ValueError):', 'if True:'),
     'add_cog takes both guild arguments': (BOT, "raise TypeError('cogs must derive from Cog')\n        if guild is not MISSING and guilds is not MISSING:", "raise TypeError('cogs must derive from Cog')\n        if False:"),
     'remove_cog takes both guild arguments': (BOT, '        """\n\n        if guild is not MISSING and guilds is not MISSING:', '        """\n\n        if False:'),
     'cog_unload without a finished cog_load': (COG, 'if loaded:', 'if True:'),
     'no cog_unload after a failure': (COG, 'if loaded:', 'if False:'),
     'no undo after a cancellation': (COG, 'except (Exception, asyncio.CancelledError):', 'except Exception:'),
     'no undo': (COG, 'self._remove_from_bot(bot, guild=guild, guilds=guilds)\n            if loaded', 'if loaded'),
-    'text commands are removed by name': (COG, ' and bot.all_commands.get(command.name) is command', ''),
+    'text commands are removed by name': (BOT, 'if self.all_commands.get(name) is command:', 'if name == command.name:'),
     'the group stays': (COG, 'bot.tree._remove_exact(self.__cog_app_commands_group__, guild=guild, guilds=guilds)', 'pass'),
     'the group is removed globally': (COG, '_remove_exact(self.__cog_app_commands_group__, guild=guild, guilds=guilds)', '_remove_exact(self.__cog_app_commands_group__)'),
     'slash commands are removed globally': (COG, '_remove_exact(command, guild=guild, guilds=guilds)', '_remove_exact(command)'),

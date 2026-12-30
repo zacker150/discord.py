@@ -1,5 +1,5 @@
 diff --git a/discord/app_commands/tree.py b/discord/app_commands/tree.py
-index 9350af4d..c6ad8921 100644
+index 9350af4d..0f85f706 100644
 --- a/discord/app_commands/tree.py
 +++ b/discord/app_commands/tree.py
 @@ -62,7 +62,8 @@ from .installs import AppCommandContext, AppInstallationType
@@ -12,7 +12,7 @@ index 9350af4d..c6ad8921 100644
  from .._types import ClientT
  
  
-@@ -766,10 +767,23 @@ class CommandTree(Generic[ClientT]):
+@@ -766,10 +767,37 @@ class CommandTree(Generic[ClientT]):
                  base.extend(cmd for ((_, g, _), cmd) in self._context_menus.items() if g == guild_id)
                  return base
  
@@ -30,6 +30,20 @@ index 9350af4d..c6ad8921 100644
 +            if self.get_command(command.name, guild=target) is command:
 +                self.remove_command(command.name, guild=target)
 +
++    def _find_hybrid(self, command: Any) -> List[Tuple[str, Optional[Object]]]:
++        # Where the slash half of a hybrid command is registered. That can be an older one than command.app_command,
++        # since Command.update makes a new one, and its name can have changed.
++        found: List[Tuple[str, Optional[Object]]] = []
++        for guild_id, mapping in ((None, self._global_commands), *self._guild_commands.items()):
++            for name, app_command in mapping.items():
++                if app_command is command.app_command or getattr(app_command, 'wrapped', None) is command:
++                    guild_ids = app_command._guild_ids
++                    if guild_id is None and guild_ids is None:
++                        found.append((name, None))
++                    elif guild_id is not None and guild_id in (guild_ids or ()):
++                        found.append((name, Object(id=guild_id)))
++        return found
++
 +    def _remove_with_module(self, owns_module: Callable[[Optional[str]], bool]) -> None:
          remove: List[Any] = []
          for key, cmd in self._context_menus.items():
@@ -38,7 +52,7 @@ index 9350af4d..c6ad8921 100644
                  remove.append(key)
  
          for key in remove:
-@@ -777,7 +791,7 @@ class CommandTree(Generic[ClientT]):
+@@ -777,7 +805,7 @@ class CommandTree(Generic[ClientT]):
  
          remove = []
          for key, cmd in self._global_commands.items():
@@ -47,7 +61,7 @@ index 9350af4d..c6ad8921 100644
                  remove.append(key)
  
          for key in remove:
-@@ -786,7 +800,7 @@ class CommandTree(Generic[ClientT]):
+@@ -786,7 +814,7 @@ class CommandTree(Generic[ClientT]):
          for mapping in self._guild_commands.values():
              remove = []
              for key, cmd in mapping.items():
@@ -57,7 +71,7 @@ index 9350af4d..c6ad8921 100644
  
              for key in remove:
 diff --git a/discord/ext/commands/bot.py b/discord/ext/commands/bot.py
-index 46b5f585..9bc52b21 100644
+index 46b5f585..6d293a57 100644
 --- a/discord/ext/commands/bot.py
 +++ b/discord/ext/commands/bot.py
 @@ -25,8 +25,11 @@ DEALINGS IN THE SOFTWARE.
@@ -96,7 +110,7 @@ index 46b5f585..9bc52b21 100644
  from discord.utils import MISSING, _iscoroutinefunction, _is_submodule
  
  from .core import GroupMixin
-@@ -108,6 +113,89 @@ CFT = TypeVar('CFT', bound='CoroFunc')
+@@ -108,6 +113,104 @@ CFT = TypeVar('CFT', bound='CoroFunc')
  
  _log = logging.getLogger(__name__)
  
@@ -112,20 +126,36 @@ index 46b5f585..9bc52b21 100644
 +)
 +
 +
-+# The dictionaries that hold the subcommands of some groups, each with a copy
-+_Subcommands = List[Tuple[Dict[str, Any], Dict[str, Any]]]
++@contextlib.contextmanager
++def _set_variable(variable: contextvars.ContextVar[Any], value: Any) -> Iterator[None]:
++    token = variable.set(value)
++    try:
++        yield
++    finally:
++        # Not possible when Python closes a task that never ended, since that happens in another context
++        with contextlib.suppress(ValueError):
++            variable.reset(token)
++
++
++# Some groups, each with a copy of its _get_tables
++_Subcommands = List[Tuple[GroupMixin[Any], List[Dict[str, Any]]]]
++
++
++def _get_tables(group: GroupMixin[Any]) -> List[Dict[str, Any]]:
++    # The dictionaries with the subcommands, also those of the slash half. Command.update can replace them.
++    tables: List[Dict[str, Any]] = [group.all_commands]
++    if isinstance(group, HybridGroup) and group.app_command:
++        tables.append(group.app_command._children)
++    return tables
 +
 +
 +def _copy_subcommands(group: GroupMixin[Any]) -> _Subcommands:
-+    # Includes the groups inside of the group, and the slash half of hybrid groups
-+    tables: _Subcommands = [(group.all_commands, dict(group.all_commands))]
-+    if isinstance(group, HybridGroup) and group.app_command:
-+        children: Dict[str, Any] = group.app_command._children
-+        tables.append((children, dict(children)))
++    # Includes the groups inside of the group
++    copies: _Subcommands = [(group, [dict(table) for table in _get_tables(group)])]
 +    for command in group.commands:
 +        if isinstance(command, GroupMixin):
-+            tables.extend(_copy_subcommands(command))
-+    return tables
++            copies.extend(_copy_subcommands(command))
++    return copies
 +
 +
 +class _CleanUp:
@@ -158,9 +188,9 @@ index 46b5f585..9bc52b21 100644
 +
 +        # This runs as soon as the step waits, and never if it doesn't
 +        handle = asyncio.get_running_loop().call_soon(interrupt) if cancellations > 1 else None
-+        token = _cancelled_before.set((task, self._cancellations))
 +        try:
-+            await func(*args)
++            with _set_variable(_cancelled_before, (task, self._cancellations)):
++                await func(*args)
 +        except asyncio.CancelledError as e:
 +            self._cancellations += 1
 +            if not self.cancelled:
@@ -169,7 +199,6 @@ index 46b5f585..9bc52b21 100644
 +            if self.error is None and not ignore_errors:
 +                self.error = e
 +        finally:
-+            _cancelled_before.reset(token)
 +            if handle is not None:
 +                handle.cancel()
 +            if interrupted and hasattr(task, 'uncancel'):
@@ -186,7 +215,7 @@ index 46b5f585..9bc52b21 100644
  
  def when_mentioned(bot: _Bot, msg: Message, /) -> List[str]:
      """A callable that implements a command prefix equivalent to being mentioned.
-@@ -193,6 +281,9 @@ class BotBase(GroupMixin[None]):
+@@ -193,6 +296,9 @@ class BotBase(GroupMixin[None]):
  
          self.__cogs: Dict[str, Cog] = {}
          self.__extensions: Dict[str, types.ModuleType] = {}
@@ -196,7 +225,7 @@ index 46b5f585..9bc52b21 100644
          self._checks: List[UserCheck] = []
          self._check_once: List[UserCheck] = []
          self._before_invoke: Optional[CoroFunc] = None
-@@ -267,22 +358,25 @@ class BotBase(GroupMixin[None]):
+@@ -267,25 +373,31 @@ class BotBase(GroupMixin[None]):
              # hybrid commands as slash commands. This check just terminates that recursion
              # from happening
              if command.cog is None or not command.cog.__cog_is_app_commands_group__:
@@ -210,26 +239,37 @@ index 46b5f585..9bc52b21 100644
      @discord.utils.copy_doc(GroupMixin.remove_command)
      def remove_command(self, name: str, /) -> Optional[Command[Any, ..., Any]]:
          cmd: Optional[Command[Any, ..., Any]] = super().remove_command(name)
-         if isinstance(cmd, (HybridCommand, HybridGroup)) and cmd.app_command:
-+            # Only an alias was removed, the command is still there
-+            if name in cmd.aliases:
-+                return cmd
-+
-             # See above
-             if cmd.cog is not None and cmd.cog.__cog_is_app_commands_group__:
-                 return cmd
- 
+-        if isinstance(cmd, (HybridCommand, HybridGroup)) and cmd.app_command:
+-            # See above
+-            if cmd.cog is not None and cmd.cog.__cog_is_app_commands_group__:
+-                return cmd
+-
 -            guild_ids: Optional[List[int]] = cmd.app_command._guild_ids
 -            if guild_ids is None:
 -                self.__tree.remove_command(name)
 -            else:
 -                for guild_id in guild_ids:
 -                    self.__tree.remove_command(name, guild=discord.Object(id=guild_id))
-+            self.__tree._remove_exact(cmd.app_command)
++        if isinstance(cmd, (HybridCommand, HybridGroup)):
++            # If only an alias was removed then the command is still there, and keeps its slash half
++            gone = all(other is not cmd for other in self.all_commands.values())
++            for key, guild in self.__tree._find_hybrid(cmd):
++                if gone or key == name:
++                    self.__tree.remove_command(key, guild=guild)
  
          return cmd
  
-@@ -789,25 +883,31 @@ class BotBase(GroupMixin[None]):
++    def _remove_exact(self, command: Command[Any, ..., Any]) -> None:
++        # Command.update can have changed the name and aliases, but not the keys. The first remove_command
++        # is enough otherwise. Other commands with these names stay.
++        for name in (command.name, *self.all_commands):
++            if self.all_commands.get(name) is command:
++                self.remove_command(name)
++
+     def hybrid_command(
+         self,
+         name: Union[str, app_commands.locale_str] = MISSING,
+@@ -789,25 +901,31 @@ class BotBase(GroupMixin[None]):
          CommandError
              An error happened during loading.
          ClientException
@@ -270,7 +310,7 @@ index 46b5f585..9bc52b21 100644
  
      def get_cog(self, name: str, /) -> Optional[Cog]:
          """Gets the cog instance requested.
-@@ -881,6 +981,9 @@ class BotBase(GroupMixin[None]):
+@@ -881,6 +999,9 @@ class BotBase(GroupMixin[None]):
               The cog that was removed. ``None`` if not found.
          """
  
@@ -280,7 +320,7 @@ index 46b5f585..9bc52b21 100644
          cog = self.__cogs.pop(name, None)
          if cog is None:
              return
-@@ -889,15 +992,7 @@ class BotBase(GroupMixin[None]):
+@@ -889,15 +1010,7 @@ class BotBase(GroupMixin[None]):
          if help_command and help_command.cog is cog:
              help_command.cog = None
  
@@ -297,7 +337,7 @@ index 46b5f585..9bc52b21 100644
  
          return cog
  
-@@ -908,76 +1003,118 @@ class BotBase(GroupMixin[None]):
+@@ -908,76 +1021,118 @@ class BotBase(GroupMixin[None]):
  
      # extensions
  
@@ -350,7 +390,7 @@ index 46b5f585..9bc52b21 100644
          for cmd in self.all_commands.copy().values():
 -            if cmd.module is not None and _is_submodule(name, cmd.module):
 +            if self._owns_module(name, cmd.module):
-+                self.remove_command(cmd.name)
++                self._remove_exact(cmd)
                  if isinstance(cmd, GroupMixin):
 +                    # a roll-back adds the same group again. It has to be empty then, since setup may fill it
 +                    subcommands.extend(_copy_subcommands(cmd))
@@ -442,7 +482,7 @@ index 46b5f585..9bc52b21 100644
  
      def _resolve_name(self, name: str, package: Optional[str]) -> str:
          try:
-@@ -1021,7 +1158,7 @@ class BotBase(GroupMixin[None]):
+@@ -1021,7 +1176,7 @@ class BotBase(GroupMixin[None]):
              This is also raised if the name of the extension could not
              be resolved using the provided ``package`` parameter.
          ExtensionAlreadyLoaded
@@ -451,17 +491,14 @@ index 46b5f585..9bc52b21 100644
          NoEntryPointError
              The extension does not have a setup function.
          ExtensionFailed
-@@ -1029,6 +1166,18 @@ class BotBase(GroupMixin[None]):
+@@ -1029,6 +1184,15 @@ class BotBase(GroupMixin[None]):
          """
  
          name = self._resolve_name(name, package)
 +        if _reloading.get() == (self, name):
 +            # reload_extension has reserved the name for us, but not for what setup does
-+            token = _reloading.set(None)
-+            try:
++            with _set_variable(_reloading, None):
 +                await self._find_and_load(name)
-+            finally:
-+                _reloading.reset(token)
 +        else:
 +            with self._reserve_extension(name, errors.ExtensionAlreadyLoaded):
 +                await self._find_and_load(name)
@@ -470,7 +507,7 @@ index 46b5f585..9bc52b21 100644
          if name in self.__extensions:
              raise errors.ExtensionAlreadyLoaded(name)
  
-@@ -1046,6 +1195,9 @@ class BotBase(GroupMixin[None]):
+@@ -1046,6 +1210,9 @@ class BotBase(GroupMixin[None]):
          When the extension is unloaded, all commands, listeners, and cogs are
          removed from the bot and the module is un-imported.
  
@@ -480,7 +517,7 @@ index 46b5f585..9bc52b21 100644
          The extension can provide an optional global function, ``teardown``,
          to do miscellaneous clean-up if necessary. This function takes a single
          parameter, the ``bot``, similar to ``setup`` from
-@@ -1074,16 +1226,18 @@ class BotBase(GroupMixin[None]):
+@@ -1074,16 +1241,18 @@ class BotBase(GroupMixin[None]):
              The name of the extension could not
              be resolved using the provided ``package`` parameter.
          ExtensionNotLoaded
@@ -505,7 +542,7 @@ index 46b5f585..9bc52b21 100644
  
      async def reload_extension(self, name: str, *, package: Optional[str] = None) -> None:
          """|coro|
-@@ -1095,6 +1249,9 @@ class BotBase(GroupMixin[None]):
+@@ -1095,6 +1264,9 @@ class BotBase(GroupMixin[None]):
          except done in an atomic way. That is, if an operation fails mid-reload then
          the bot will roll-back to the prior working state.
  
@@ -515,7 +552,7 @@ index 46b5f585..9bc52b21 100644
          Parameters
          ------------
          name: :class:`str`
-@@ -1111,7 +1268,7 @@ class BotBase(GroupMixin[None]):
+@@ -1111,7 +1283,7 @@ class BotBase(GroupMixin[None]):
          Raises
          -------
          ExtensionNotLoaded
@@ -524,7 +561,7 @@ index 46b5f585..9bc52b21 100644
          ExtensionNotFound
              The extension could not be imported.
              This is also raised if the name of the extension could not
-@@ -1123,34 +1280,67 @@ class BotBase(GroupMixin[None]):
+@@ -1123,34 +1295,65 @@ class BotBase(GroupMixin[None]):
          """
  
          name = self._resolve_name(name, package)
@@ -560,11 +597,8 @@ index 46b5f585..9bc52b21 100644
 +            clean_up = _CleanUp()
 +            subcommands = await self._unload_module(lib, name, clean_up)
 +            if clean_up.error is None:
-+                token = _reloading.set((self, name))
-+                try:
++                with _set_variable(_reloading, (self, name)):
 +                    await clean_up.run(self.load_extension, name)
-+                finally:
-+                    _reloading.reset(token)
 +                if clean_up.error is None:
 +                    return
 +
@@ -594,10 +628,11 @@ index 46b5f585..9bc52b21 100644
 +        async def setup() -> None:
              await lib.setup(self)
 +            # put back the subcommands that decorators had added, unless setup used their name for another one
-+            for current, before in subcommands:
-+                for key, command in before.items():
-+                    if key not in current and current.get(command.name, command) is command:
-+                        current[key] = command
++            for group, copies in subcommands:
++                for current, before in zip(_get_tables(group), copies):
++                    for key, command in before.items():
++                        if key not in current and current.get(command.name, command) is command:
++                            current[key] = command
 +
 +        clean_up = _CleanUp()
 +        await clean_up.run(setup)
@@ -616,7 +651,7 @@ index 46b5f585..9bc52b21 100644
      @property
      def extensions(self) -> Mapping[str, types.ModuleType]:
 diff --git a/discord/ext/commands/cog.py b/discord/ext/commands/cog.py
-index 56e73902..03bae161 100644
+index 56e73902..d4d0c578 100644
 --- a/discord/ext/commands/cog.py
 +++ b/discord/ext/commands/cog.py
 @@ -24,6 +24,7 @@ DEALINGS IN THE SOFTWARE.
@@ -723,8 +758,8 @@ index 56e73902..03bae161 100644
 -                if command.parent is None:
 -                    bot.remove_command(command.name)
 +        for command in self.__cog_commands__:
-+            if command.parent is None and bot.all_commands.get(command.name) is command:
-+                bot.remove_command(command.name)
++            if command.parent is None:
++                bot._remove_exact(command)
  
 -            if not self.__cog_app_commands_group__:
 -                for command in self.__cog_app_commands__:
@@ -773,21 +808,39 @@ index 56e73902..03bae161 100644
  
  
  class GroupCog(Cog):
+diff --git a/discord/ext/commands/hybrid.py b/discord/ext/commands/hybrid.py
+index 5fe690c5..df92b111 100644
+--- a/discord/ext/commands/hybrid.py
++++ b/discord/ext/commands/hybrid.py
+@@ -745,6 +745,8 @@ class HybridGroup(Group[CogT, P, T]):
+             # This prevents the group from re-adding the command at __init__
+             self.app_command.parent = parent
+             self.app_command.module = self.module
++            # Like HybridAppCommand.wrapped, to find the group in the command tree
++            self.app_command.wrapped = self  # type: ignore
+ 
+             if fallback is not None:
+                 command = HybridAppCommand(self, name=fallback_locale or fallback)
 diff --git a/docs/whats_new.rst b/docs/whats_new.rst
-index ffd96d9d..6c6f25e8 100644
+index 00153b33..3aa22f82 100644
 --- a/docs/whats_new.rst
 +++ b/docs/whats_new.rst
-@@ -38,6 +38,13 @@ validated for DAVE and emits a warning at import.
-   server crash (4015) reconnects from scratch, because the resume never finished.
- - Fail a join at once when the client is kicked meanwhile, or after the voice
-   server rejects it five times. Survive being moved in the middle of one.
-+- Unloading or reloading an extension no longer removes the commands, listeners
-+  and cogs of an extension nested in it, such as ``cogs.admin`` in ``cogs``. If
-+  ``setup`` loads such an extension then ``teardown`` has to unload it.
-+- Refuse to load, unload or reload an extension while another task does so. A
-+  cancelled reload leaves the extension unloaded. A failed one runs the old
-+  ``setup`` again and brings back all subcommands of the old command groups,
-+  no matter if decorators or ``setup`` added them.
- - Retry the first gateway connection if it fails.
+@@ -43,6 +43,18 @@ Limits and cooldowns of commands:
+ - |commands| Return the same class from ``copy`` of a ``CooldownMapping`` subclass, and
+   copy its cooldown too. ``MaxConcurrency.release`` gets the context, like ``acquire``.
  
- Subclass :class:`VoiceClient` to override ``on_dave_transition_prepared``,
++Extensions and cogs:
++
++- |commands| Keep the commands, listeners and cogs of an extension when one that contains
++  it, such as ``cogs`` for ``cogs.admin``, is unloaded or reloaded. If ``setup`` loads the
++  inner extension then ``teardown`` has to unload it.
++- |commands| Refuse to load, unload or reload an extension while another task does so.
++- |commands| Leave an extension unloaded when its reload is cancelled. A failed reload runs
++  the old ``setup`` again and brings back all subcommands of the old command groups, no
++  matter if decorators or ``setup`` added them.
++- |commands| Remove everything a cog has added, and nothing else, when it is removed or
++  can't be added.
++
+ Install the ``voice`` extra for DAVE support. Free-threaded Python is not yet
+ validated for DAVE and emits a warning at import.
+ 
