@@ -6,6 +6,7 @@ import asyncio
 
 import pytest
 
+import discord
 from fake_gateway import World, finishes, run, scenario, settle
 
 BIG = 300  # Members. The guild is large, so the library asks for them.
@@ -567,3 +568,20 @@ async def test_query_members_leaves_no_request():
         with pytest.raises(ConnectionResetError):
             await guild.query_members('a')
         assert w.state._chunk_requests == {}
+
+
+@scenario
+async def test_chunk_with_cache_joins_one_without():
+    """All members are cached, also those that came before the second call."""
+    async with World(member_cache_flags=discord.MemberCacheFlags.none(), chunk_guilds_at_startup=False) as w:
+        await w.log_in(1)
+        first = w.chunk(cache=False)
+        await settle()
+        request = w.requests()[0]
+        await w.answer(request, ids=[1, 2], count=2)
+        assert w.client.get_guild(1).get_member(2) is None
+        second = w.chunk(cache=True)
+        await settle()
+        await w.answer(request, ids=[3], index=1, count=2)
+        await asyncio.gather(first, second)
+        assert w.client.get_guild(1).get_member(2) and w.client.get_guild(1).get_member(3)

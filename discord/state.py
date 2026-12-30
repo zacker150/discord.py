@@ -142,8 +142,16 @@ class ChunkRequest:
         self.buffer = []
         self.ws = ws
 
+    def enable_cache(self) -> None:
+        if not self.cache:
+            self.cache = True
+            self._cache_members(self.buffer)
+
     def add_members(self, members: List[Member]) -> None:
         self.buffer.extend(members)
+        self._cache_members(members)
+
+    def _cache_members(self, members: List[Member]) -> None:
         if self.cache:
             guild = self.resolver(self.guild_id)
             if guild is None:
@@ -1355,6 +1363,8 @@ class ConnectionState(Generic[ClientT]):
                 request.done()
             else:
                 self._chunk_requests[guild.id] = request
+        elif cache:
+            request.enable_cache()
 
         starts = request.sending is None and not request.ended
         if starts:
