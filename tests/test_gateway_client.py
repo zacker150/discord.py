@@ -1264,9 +1264,12 @@ async def test_sharded_close_before_clear(gateway):
     with pytest.raises(discord.ClientException):
         client.clear()
 
+    async def close_and_reopen():
+        await client.close()
+        reopen(client)  # at once, without another await
+
     gate.open()
-    await client.close()
-    reopen(client)
+    await ended(asyncio.create_task(close_and_reopen()), 'close() and clear()')
     await ended(closing, 'the first close()')
     await ended(task, 'start() to return')
     task, _ = await gateway.connected(client)
