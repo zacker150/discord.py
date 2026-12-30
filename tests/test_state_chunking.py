@@ -1,0 +1,1002 @@
+"""Member requests: Guild.chunk, Guild.query_members and the library's own, when sends fail and answers don't come."""
+
+from __future__ import annotations
+
+import asyncio
+
+import pytest
+
+import discord
+from fake_gateway import World, finishes, member, run, scenario, settle
+
+BIG = 300  # Members. The guild is large, so the library asks for them.
+OTHER_SHARD = 1 << 22  # A guild of shard 1 if there are two shards.
+
+
+@scenario
+async def test_new_session_ends_old_requests():
+    """A shard gets a new session after on_ready, while chunk() waits."""
+    async with World(shards=1) as w:
+        await w.log_in(1)
+        task = w.chunk()
+        await settle()
+        w.connect()
+        await w.log_in(1)
+        assert await finishes(task)
+
+
+@scenario
+async def test_new_session_requests_members():
+    """The same. The members of the guild are requested in the new session."""
+    async with World(shards=1) as w:
+        await w.log_in(1)
+        w.chunk()
+        await settle()
+        w.connect()
+        await w.ready(1)
+        await w.guild_create(1, members=BIG)
+        await settle()
+        assert len(w.requests()) == 1
+
+
+@pytest.mark.parametrize('kind', ['chunk', 'query'])
+@scenario
+async def test_request_ends_during_its_send(kind):
+    """A READY ends the request while the rate limiter holds its send."""
+    async with World() as w:
+        await w.log_in(1)
+        guild = w.client.get_guild(1)
+        w.use_up_rate_limit()
+        task = asyncio.create_task(guild.chunk() if kind == 'chunk' else guild.query_members('a'))
+        await settle()
+        await w.log_in(1)
+        assert w.state._chunk_requests == {}
+        await asyncio.sleep(60 - 10 + 29)  # The send is let go after 60 s. query_members then waits for 30 s.
+        assert task.done()
+
+
+@pytest.mark.parametrize('kind', ['chunk', 'query'])
+@scenario
+async def test_answer_comes_before_the_send_returns(kind):
+    """The socket's write buffer is full, so send_str() waits although the message is on its way."""
+    async with World() as w:
+        await w.log_in(1)
+        guild = w.client.get_guild(1)
+        w.ws[0].socket.on_send = lambda message: asyncio.sleep(1)
+        task = asyncio.create_task(guild.chunk() if kind == 'chunk' else guild.query_members('a'))
+        await settle()
+        await w.answer(w.requests()[0])
+        await asyncio.sleep(10)
+        assert len(task.result()) == 3
+
+
+@scenario
+async def test_chunk_after_a_failed_send():
+    async with World() as w:
+        await w.log_in(1)
+        w.ws[0].socket.broken = True
+        first = w.chunk()
+        assert await finishes(first) and isinstance(first.exception(), ConnectionResetError)
+        w.connect()
+        await w.resumed()
+        second = w.chunk()
+        await settle()
+        await w.answer(w.requests()[0])
+        assert await finishes(second) and len(second.result()) == 3
+
+
+@scenario
+async def test_first_caller_gives_up_before_the_send():
+    """The rate limiter holds the send. The second caller still waits for it."""
+    async with World() as w:
+        await w.log_in(1)
+        w.use_up_rate_limit()
+        first = asyncio.create_task(asyncio.wait_for(w.client.get_guild(1).chunk(), 5))
+        await settle()
+        second = w.chunk()
+        await asyncio.sleep(120)
+        assert isinstance(first.exception(), asyncio.TimeoutError)
+        await w.answer(w.requests()[0])
+        assert await finishes(second) and len(second.result()) == 3
+
+
+@pytest.mark.parametrize('drain', [0, 5])
+def test_first_caller_is_cancelled_at_any_moment(drain):
+    async def main(ticks):
+        async with World() as w:
+            await w.log_in(1)
+            w.ws[0].socket.on_send = lambda message: settle(drain)
+            first, second = w.chunk(), w.chunk()
+            await settle(ticks)
+            first.cancel()
+            await settle()
+            for request in w.requests():
+                await w.answer(request)
+            await settle()
+            assert len(second.result()) == 3 and w.state._chunk_requests == {}
+            assert w.client.get_guild(1).get_member(3)
+
+    for ticks in range(15):
+        assert run(main(ticks)) == []
+
+
+def test_caller_is_cancelled_as_the_send_fails():
+    async def main(ticks):
+        async with World() as w:
+            await w.log_in(1)
+            w.ws[0].socket.broken = True
+            task = w.chunk()
+            await settle(ticks)
+            task.cancel()
+            await settle()
+            assert w.state._chunk_requests == {}
+
+    for ticks in range(10):
+        assert run(main(ticks)) == []
+
+
+@scenario
+async def test_every_caller_gets_the_error():
+    async with World() as w:
+        await w.log_in(1)
+        w.ws[0].socket.broken = True
+        tasks = [w.chunk() for _ in range(3)]
+        await settle()
+        assert [type(task.exception()) for task in tasks] == [type(tasks[0].exception())] * 3
+        assert isinstance(tasks[0].exception(), ConnectionResetError)
+
+
+@pytest.mark.parametrize('shards', [None, 1])
+@scenario
+async def test_start_up_waits_for_the_rate_limit(shards):
+    """The 5 seconds for each guild start when its request is sent. They would be over before that."""
+    async with World(shards=shards) as w:
+        await w.ready(1, 2)
+        w.use_up_rate_limit()
+        for guild in (1, 2):
+            await w.guild_create(guild, members=BIG)
+        await asyncio.sleep(58)
+        assert w.requests() == [] and w.count('ready') == 0
+        await asyncio.sleep(3)
+        for request in w.requests():
+            await w.answer(request)
+        assert w.count('guild_available', 1) == 0
+        await asyncio.sleep(3)
+        assert w.count('guild_available', 1) == 1 and w.count('guild_available', 2) == 1 and w.client.is_ready()
+
+
+# Requests without an answer
+
+
+@pytest.mark.parametrize('shards', [None, 1])
+@scenario
+async def test_request_is_lost_and_the_session_resumed(shards):
+    async with World(shards=shards) as w:
+        await w.log_in(1)
+        w.ws[0].socket.blackhole = True
+        task = w.chunk()
+        await settle()
+        w.connect()
+        await w.resumed()
+        await asyncio.sleep(31)
+        assert len(w.requests()) == 1
+        await w.answer(w.requests()[0])
+        assert await finishes(task) and len(task.result()) == 3
+
+
+@scenario
+async def test_request_is_refused():
+    async with World() as w:
+        await w.log_in(1)
+        task = w.chunk()
+        await settle()
+        await w.rate_limited(w.requests()[0], 20.5)
+        await asyncio.sleep(20.4)
+        assert len(w.requests()) == 1
+        await asyncio.sleep(0.2)
+        assert len(w.requests()) == 2
+        await w.answer(w.requests()[1])
+        assert await finishes(task) and len(task.result()) == 3
+
+
+@scenario
+async def test_restart_within_30_seconds():
+    """Discord refuses the requests of the start-up. The members come later."""
+    async with World() as w:
+        await w.ready(1)
+        await w.guild_create(1, members=BIG)
+        await settle()
+        await w.rate_limited(w.requests()[0], 25)
+        await asyncio.sleep(60)
+        assert w.client.is_ready()
+        await w.answer(w.requests()[1])
+        assert w.client.get_guild(1).get_member(3)
+
+
+@pytest.mark.parametrize('retry_after', [20, 50])
+@pytest.mark.parametrize('then', ['resumed', 'outage'])
+@scenario
+async def test_refused_request_waits_as_long_as_discord_says(then, retry_after):
+    """The refusal comes before the send returns. Nothing that happens meanwhile sends the request earlier."""
+    async with World() as w:
+        await w.log_in(1)
+        w.ws[0].socket.on_send = lambda message: asyncio.sleep(1)
+        task = w.chunk()
+        await settle()
+        await w.rate_limited(w.requests()[0], retry_after)
+        await asyncio.sleep(5)
+        if then == 'resumed':
+            w.connect()
+            await w.resumed()
+        else:
+            await w.guild_down(1)
+            await w.guild_create(1, members=1)
+        before = len(w.requests())
+        await asyncio.sleep(retry_after - 5.1)
+        assert len(w.requests()) == before
+        await asyncio.sleep(0.2)
+        assert len(w.requests()) == before + 1
+        await w.answer(w.requests()[-1])
+        assert await finishes(task) and len(task.result()) == 3
+
+
+@scenario
+async def test_guild_was_unavailable():
+    """The guild goes down before it answers."""
+    async with World() as w:
+        await w.log_in(1)
+        task = w.chunk()
+        await settle()
+        await w.guild_down(1)
+        await asyncio.sleep(600)
+        await w.guild_create(1, members=BIG)
+        await asyncio.sleep(60)
+        assert len(w.requests()) == 2
+        await w.answer(w.requests()[1])
+        assert await finishes(task) and len(task.result()) == 3
+
+
+@scenario
+async def test_answer_comes_after_the_resumed():
+    """The request did arrive, so it isn't sent again."""
+    async with World() as w:
+        await w.log_in(1)
+        task = w.chunk()
+        await settle()
+        request = w.requests()[0]
+        w.connect()
+        await w.resumed()
+        await asyncio.sleep(5)
+        await w.answer(request)
+        await asyncio.sleep(60)
+        assert len(task.result()) == 3 and w.requests() == [] and w.state._chunk_requests == {}
+
+
+@scenario
+async def test_half_an_answer_is_forgotten():
+    """The connection is lost between two chunks. No member is listed twice."""
+    async with World() as w:
+        await w.log_in(1)
+        task = w.chunk()
+        await settle()
+        old = w.requests()[0]
+        await w.answer(old, ids=[1, 2], count=2)
+        w.connect()
+        await w.resumed()
+        await asyncio.sleep(31)
+        await w.answer(old, ids=[3], index=1, count=2)  # Too late
+        await settle()
+        assert not task.done()
+        await w.answer(w.requests()[0], ids=[1, 2], count=2)
+        await w.answer(w.requests()[0], ids=[3], index=1, count=2)
+        await settle()
+        assert sorted(m.id for m in task.result()) == [1, 2, 3]
+
+
+@scenario
+async def test_request_on_the_new_connection():
+    """It was sent before the RESUMED, but on the connection that is resumed."""
+    async with World() as w:
+        await w.log_in(1)
+        w.connect()
+        task = w.chunk()
+        await settle()
+        await w.resumed()
+        await asyncio.sleep(60)
+        assert len(w.requests()) == 1
+        await w.answer(w.requests()[0])
+        assert await finishes(task)
+
+
+@scenario
+async def test_at_most_one_request_in_30_seconds():
+    """Discord's limit for each guild holds, however often the connection is lost."""
+    async with World() as w:
+        await w.log_in(1)
+        w.chunk()
+        await settle()
+        for _ in range(20):
+            w.connect()
+            await w.resumed()
+            await asyncio.sleep(1.4)  # 28 s in total
+            assert w.requests() == []
+        await asyncio.sleep(3)
+        assert len(w.requests()) == 1
+
+
+@pytest.mark.parametrize('event', ['guild is back', 'resumed', 'both'])
+@scenario
+async def test_at_most_one_request_in_30_seconds_during_a_send(event):
+    """The write buffer is full, so the send takes long, although Discord may have the request already."""
+    async with World() as w:
+        await w.log_in(1)
+        w.ws[0].socket.on_send = lambda message: asyncio.sleep(25)
+        task = w.chunk()
+        await asyncio.sleep(5)
+        old = w.requests()
+        assert len(old) == 1
+        if event != 'guild is back':
+            w.connect()
+            await w.resumed()
+            old = []
+        if event != 'resumed':
+            await w.guild_down(1)
+            await w.guild_create(1, members=BIG)
+        await asyncio.sleep(24)
+        assert w.requests() == old
+        await asyncio.sleep(2)
+        assert len(w.requests()) == len(old) + 1
+        await w.answer(w.requests()[-1])
+        assert await finishes(task) and len(task.result()) == 3
+
+
+@pytest.mark.parametrize('replaced', [False, True])
+@scenario
+async def test_slow_send_does_not_delay_the_next_one(replaced):
+    """The 30 seconds begin with the write. If somebody has replaced send(), only its end is known."""
+    async with World() as w:
+        await w.log_in(1)
+        w.ws[0].socket.on_send = lambda message: asyncio.sleep(25)
+        if replaced:
+            w.ws[0].send = w.ws[0].socket.send_str
+        w.chunk()
+        await asyncio.sleep(31)
+        w.connect()
+        await w.resumed()
+        await asyncio.sleep(1)
+        assert len(w.requests()) == (0 if replaced else 1)
+        await asyncio.sleep(24)
+        assert len(w.requests()) == 1
+
+
+@scenario
+async def test_send_that_fails_does_not_delay_the_next_one():
+    async with World() as w:
+        await w.log_in(1)
+
+        async def lose_connection(message):
+            raise ConnectionResetError
+
+        w.ws[0].socket.on_send = lose_connection
+        first = w.chunk()
+        assert await finishes(first) and isinstance(first.exception(), ConnectionResetError)
+        w.connect()
+        await w.resumed()
+        w.chunk()
+        await settle()
+        assert len(w.requests()) == 1
+
+
+@scenario
+async def test_other_shards_do_not_ask_again():
+    async with World(shards=2) as w:
+        await w.ready(1, shard=0)
+        await w.ready(OTHER_SHARD, shard=1)
+        await w.guild_create(1, members=1, shard=0)
+        await w.guild_create(OTHER_SHARD, members=1, shard=1)
+        await asyncio.sleep(10)
+        w.chunk(1), w.chunk(OTHER_SHARD)
+        await settle()
+        w.connect(0)
+        await w.resumed(0)
+        await asyncio.sleep(60)
+        assert len(w.requests(0)) == 1 and len(w.requests(1)) == 1
+        w.connect(1)
+        await w.resumed(1)
+        await asyncio.sleep(60)
+        assert len(w.requests(0)) == 1 and len(w.requests(1)) == 1
+
+
+@scenario
+async def test_held_send_moves_to_the_new_connection():
+    """The rate limiter of the old connection held it back when the connection was lost."""
+    async with World() as w:
+        await w.log_in(1)
+        w.use_up_rate_limit()
+        task = w.chunk()
+        await settle()
+        await w.ws[0].close()
+        w.connect()
+        await w.resumed()
+        await settle()
+        assert len(w.requests()) == 1
+        await w.answer(w.requests()[0])
+        assert await finishes(task)
+
+
+@scenario
+async def test_query_members_is_not_sent_again():
+    """It has a timeout instead."""
+    async with World() as w:
+        await w.log_in(1)
+        task = asyncio.create_task(w.client.get_guild(1).query_members('a'))
+        await settle()
+        w.connect()
+        await w.resumed()
+        await asyncio.sleep(60)
+        assert w.requests() == [] and isinstance(task.exception(), asyncio.TimeoutError)
+
+
+@scenario
+async def test_connection_is_down_when_a_request_is_due_again():
+    async with World() as w:
+        await w.log_in(1)
+        task = w.chunk()
+        await settle()
+        await w.rate_limited(w.requests()[0], 10)
+        w.ws[0].socket.broken = True
+        assert await finishes(task) and isinstance(task.exception(), ConnectionResetError)
+        w.connect()
+        task = w.chunk()
+        await settle()
+        await w.answer(w.requests()[0])
+        assert await finishes(task) and len(task.result()) == 3
+
+
+@pytest.mark.parametrize('change', ['opcode', 'nonce', 'no nonce', 'guild', 'twice', 'query'])
+@scenario
+async def test_details_of_rate_limited(change):
+    async with World() as w:
+        await w.log_in(1)
+        guild = w.client.get_guild(1)
+        task = asyncio.create_task(guild.query_members('a') if change == 'query' else guild.chunk())
+        await settle()
+        data = {'opcode': 8, 'retry_after': 5.0, 'meta': {'guild_id': '1', 'nonce': w.requests()[0]['nonce']}}
+        again = change in ('no nonce', 'twice')
+        if change == 'opcode':
+            data.update(opcode=4, meta={})
+        elif change == 'nonce':
+            data['meta']['nonce'] = 'another'
+        elif change == 'no nonce':
+            del data['meta']['nonce']
+        elif change == 'guild':
+            data['meta']['guild_id'] = '7'
+        elif change == 'twice':
+            await w.event('RATE_LIMITED', data)
+        await w.event('RATE_LIMITED', data)
+        await asyncio.sleep(10)
+        assert len(w.requests()) == 1 + again
+        if change == 'query':
+            with pytest.raises(asyncio.TimeoutError):
+                await task
+        else:
+            await w.answer(w.requests()[-1])
+            assert await finishes(task)
+
+
+# Requests of the library itself, which the callers of Guild.chunk can join
+
+
+@scenario
+async def test_only_the_caller_gets_the_error_of_a_failed_send():
+    """The start-up and a caller of chunk() wait for the same members. The start-up needs them after the RESUMED."""
+    async with World() as w:
+        await w.ready(1)
+        await settle()
+        w.ws[0].socket.broken = True
+        await w.guild_create(1, members=BIG)
+        first = w.chunk()
+        await settle()
+        assert isinstance(first.exception(), ConnectionResetError)
+        second = w.chunk()  # While the connection is still down
+        await settle()
+        assert isinstance(second.exception(), ConnectionResetError)
+        w.connect()
+        third = w.chunk()  # Before the RESUMED
+        await settle()
+        assert len(w.requests()) == 1
+        await w.resumed()
+        await asyncio.sleep(1)
+        assert len(w.requests()) == 1 and w.count('ready') == 0
+        await w.answer(w.requests()[0])
+        await asyncio.sleep(10)
+        assert len(third.result()) == 3 and w.client.is_ready() and w.count('guild_available', 1) == 1
+
+
+@scenario
+async def test_new_session_after_a_failed_send():
+    async with World() as w:
+        await w.ready(1)
+        await settle()
+        w.ws[0].socket.broken = True
+        await w.guild_create(1, members=BIG)
+        await settle()
+        w.connect()
+        await w.ready(1)
+        await w.guild_create(1, members=BIG)
+        await settle()
+        assert len(w.requests()) == 1
+        await w.answer(w.requests()[0])
+        await asyncio.sleep(10)
+        assert w.client.is_ready() and w.count('guild_available', 1) == 1 and w.state._chunk_requests == {}
+
+
+@scenario
+async def test_bot_is_removed_while_chunk_waits():
+    async with World() as w:
+        await w.log_in(1)
+        task = w.chunk()
+        await settle()
+        await w.answer(w.requests()[0], ids=[1, 2], count=2)
+        await w.guild_gone(1)
+        await w.answer(w.requests()[0], ids=[3], index=1, count=2)
+        assert await finishes(task) and [m.id for m in task.result()] == [1, 2]
+        assert w.state._chunk_requests == {}
+
+
+@scenario
+async def test_no_request_for_a_removed_guild():
+    """The ready task hasn't seen the guild yet when the bot is removed from it."""
+    async with World() as w:
+        await w.ready(1)
+        await settle()
+        await w.guild_create(1, members=BIG)
+        await w.guild_gone(1)
+        await asyncio.sleep(10)
+        assert w.requests() == [] and w.state._chunk_requests == {} and w.client.is_ready()
+
+
+@scenario
+async def test_close_while_chunk_waits():
+    async with World() as w:
+        await w.log_in(1)
+        task = w.chunk()
+        await settle()
+        await w.answer(w.requests()[0], ids=[1, 2], count=2)
+        await w.client.close()
+        assert await finishes(task) and [m.id for m in task.result()] == [1, 2]
+
+
+@pytest.mark.parametrize('kind', ['close', 'ready', 'removed'])
+def test_requests_end_at_any_moment(kind):
+    """Something ends all requests. Nobody waits forever, and nothing is left."""
+
+    async def main(ticks):
+        async with World() as w:
+            await w.log_in(1)
+            w.ws[0].socket.on_send = lambda message: asyncio.sleep(0.001)
+            guild = w.client.get_guild(1)
+            tasks = [w.chunk(), w.chunk(), asyncio.create_task(guild.query_members('a'))]
+            await settle(ticks)
+            await {'close': w.client.close, 'ready': w.ready, 'removed': lambda: w.guild_gone(1)}[kind]()
+            done, pending = await asyncio.wait(tasks, timeout=29)
+            for task in done:
+                assert isinstance(task.exception(), (type(None), ConnectionResetError))
+            assert not pending
+            assert not [request for request in w.state._chunk_requests.values() if request.waiters]
+
+    for ticks in range(1, 13):
+        assert run(main(ticks)) == []
+
+
+@scenario
+async def test_overridden_close():
+    """A subclass that asks for members in close() before it calls the library's close()."""
+    async with World() as w:
+        await w.log_in(1)
+        close = w.client.close
+
+        async def overridden():
+            waiting = w.chunk()
+            await settle()
+            await close()
+            await waiting
+
+        w.client.close = overridden
+        assert await finishes(asyncio.create_task(w.client.close()), 5)
+
+
+@scenario
+async def test_chunk_after_close():
+    async with World() as w:
+        await w.log_in(1)
+        await w.client.close()
+        task = w.chunk()
+        assert await finishes(task) and isinstance(task.exception(), ConnectionResetError)
+        assert w.state._chunk_requests == {}
+
+
+@scenario
+async def test_guild_loads_as_the_client_closes():
+    """The last event before the end. The library's request fails, and isn't kept for a RESUMED that can't come."""
+    async with World() as w:
+        await w.log_in()
+        close = w.client.http.close
+
+        async def close_http():
+            await close()
+            await w.guild_create(7, members=BIG, available=False)
+
+        w.client.http.close = close_http
+        await w.client.close()
+        await asyncio.sleep(60)
+        assert w.state._chunk_requests == {}
+
+
+@scenario
+async def test_chunk_between_close_and_clear():
+    """The rate limiter holds a request that was made after close()."""
+    async with World() as w:
+        await w.log_in(1)
+        await w.client.close()
+        w.use_up_rate_limit()
+        task = w.chunk()
+        await settle()
+        w.client.clear()
+        assert await finishes(task, 1) and w.state._chunk_requests == {}
+
+
+@scenario
+async def test_query_members_leaves_no_request():
+    async with World() as w:
+        await w.log_in(1)
+        guild = w.client.get_guild(1)
+        with pytest.raises(asyncio.TimeoutError):
+            await guild.query_members('a')
+        cancelled = asyncio.create_task(guild.query_members('a'))
+        await settle()
+        cancelled.cancel()
+        await settle()
+        w.ws[0].socket.broken = True
+        with pytest.raises(ConnectionResetError):
+            await guild.query_members('a')
+        assert w.state._chunk_requests == {}
+
+
+@scenario
+async def test_chunk_with_cache_joins_one_without():
+    """All members are cached, also those that came before the second call."""
+    async with World(member_cache_flags=discord.MemberCacheFlags.none(), chunk_guilds_at_startup=False) as w:
+        await w.log_in(1)
+        first = w.chunk(cache=False)
+        await settle()
+        request = w.requests()[0]
+        await w.answer(request, ids=[1, 2], count=2)
+        assert w.client.get_guild(1).get_member(2) is None
+        second = w.chunk(cache=True)
+        await settle()
+        await w.answer(request, ids=[3], index=1, count=2)
+        await asyncio.gather(first, second)
+        assert w.client.get_guild(1).get_member(2) and w.client.get_guild(1).get_member(3)
+
+
+@pytest.mark.parametrize('cache', [False, True])
+@scenario
+async def test_member_leaves_before_the_end_of_the_answer(cache):
+    """`cache` is that of the first call."""
+    async with World(member_cache_flags=discord.MemberCacheFlags.none(), chunk_guilds_at_startup=False) as w:
+        await w.log_in(1)
+        first = w.chunk(cache=cache)
+        await settle()
+        request = w.requests()[0]
+        await w.answer(request, ids=[1, 2], count=2)
+        await w.member_removed(2)
+        await w.member_removed(5)  # It isn't in the answer
+        second = w.chunk(cache=True)
+        await settle()
+        await w.answer(request, ids=[3], index=1, count=2)
+        assert [m.id for m in await first] == [m.id for m in await second] == [1, 3]
+        guild = w.client.get_guild(1)
+        assert guild.get_member(1) and guild.get_member(3) and guild.get_member(2) is None
+
+
+@scenario
+async def test_member_changes_before_it_is_cached():
+    async with World(member_cache_flags=discord.MemberCacheFlags.none(), chunk_guilds_at_startup=False) as w:
+        await w.log_in(1)
+        first = w.chunk(cache=False)
+        await settle()
+        await w.answer(w.requests()[0], ids=[1, 2], count=2)
+        for id in (2, 5):  # The answer doesn't have 5
+            await w.event('GUILD_MEMBER_UPDATE', {'guild_id': '1', **member(id), 'nick': 'new'})
+        w.chunk(cache=True)
+        await settle()
+        guild = w.client.get_guild(1)
+        assert guild.get_member(1).nick is None and guild.get_member(2).nick == 'new' and guild.get_member(5) is None
+        assert w.count('member_update', 2) == 0
+        await w.client.close()
+        await first
+
+
+@pytest.mark.parametrize('voice', [False, True])  # If False, users aren't cached either
+@scenario
+async def test_user_changes_before_the_member_is_cached(voice):
+    flags = discord.MemberCacheFlags.none()
+    flags.voice = voice
+    changes = {
+        'username': 'new name',
+        'global_name': 'new global name',
+        'avatar': 'new',
+        'avatar_decoration_data': {'asset': 'new', 'sku_id': '7'},
+        'primary_guild': {'identity_guild_id': '1', 'identity_enabled': True, 'tag': 'NEW', 'badge': 'new'},
+    }
+    async with World(member_cache_flags=flags, chunk_guilds_at_startup=False) as w:
+        await w.log_in(1)
+        first = w.chunk(cache=False)
+        await settle()
+        await w.answer(w.requests()[0], ids=[1, 2], count=2)
+        updates = []
+        w.state.dispatch, dispatch = lambda *args: (updates.append(args), dispatch(*args)), w.state.dispatch
+        for _ in range(2):
+            data = member(2)
+            await w.event('GUILD_MEMBER_UPDATE', {'guild_id': '1', **data, 'user': {**data['user'], **changes}})
+        w.chunk(cache=True)
+        await settle()
+        user = w.client.get_guild(1).get_member(2)
+        assert (user.name, user.global_name, user.avatar.key) == ('new name', 'new global name', 'new')
+        assert user.avatar_decoration_sku_id == 7
+        assert user.primary_guild.tag == 'NEW'
+        assert [(args[1].name, args[2].name) for args in updates if args[0] == 'user_update'] == [('u2', 'new name')]
+        await w.client.close()
+        await first
+
+
+NEW_USER = {
+    'username': 'new name',
+    'global_name': 'new global name',
+    'avatar': 'new',
+    'avatar_decoration_data': {'asset': 'new', 'sku_id': '7'},
+    'primary_guild': {'identity_guild_id': '1', 'identity_enabled': True, 'tag': 'NEW', 'badge': 'new'},
+}
+
+
+def voice_state(id, channel):
+    return {'guild_id': '1', 'user_id': str(id), 'channel_id': channel, 'session_id': 'x', 'member': member(id)}
+
+
+def presence(id, **changes):
+    return {
+        'guild_id': '1',
+        'user': {'id': str(id), **changes},
+        'status': 'idle',
+        'client_status': {'desktop': 'idle'},
+        'activities': [{'name': 'a game', 'type': 0, 'created_at': 1}],
+    }
+
+
+@pytest.mark.parametrize('order', ['cached first', 'received first'])
+@pytest.mark.parametrize('event', ['GUILD_MEMBER_UPDATE', 'PRESENCE_UPDATE'])
+@scenario
+async def test_change_reaches_a_received_member_besides_the_cached_one(event, order):
+    """With voice-only caching, the cached member goes away and chunk(cache=True) then caches the received one."""
+    flags = discord.MemberCacheFlags.none()
+    flags.voice = True
+    async with World(member_cache_flags=flags, chunk_guilds_at_startup=False) as w:
+        await w.log_in(1)
+        guild = w.client.get_guild(1)
+        await w.event('CHANNEL_CREATE', {'guild_id': '1', 'id': '7', 'type': 2, 'name': 'v', 'position': 0, 'permission_overwrites': [], 'bitrate': 64000, 'user_limit': 0})  # fmt: skip
+        first = w.chunk(cache=False)
+        await settle()
+        request = w.requests()[0]
+        if order == 'cached first':
+            await w.event('VOICE_STATE_UPDATE', voice_state(2, '7'))
+        await w.answer(request, ids=[1, 2], count=2)
+        if order == 'received first':
+            await w.event('VOICE_STATE_UPDATE', voice_state(2, '7'))
+        cached = guild.get_member(2)
+        assert cached is not None
+
+        if event == 'GUILD_MEMBER_UPDATE':
+            data = member(2)
+            await w.event(event, {'guild_id': '1', **data, 'nick': 'new', 'user': {**data['user'], **NEW_USER}})
+        else:
+            await w.event(event, presence(2, **{'discriminator': '0', **NEW_USER}))
+        # One of each, although there are two members
+        assert w.count('user_update', 2, 2) == 1
+        assert w.count('member_update' if event == 'GUILD_MEMBER_UPDATE' else 'presence_update', 2, 2) == 1
+
+        await w.event('VOICE_STATE_UPDATE', voice_state(2, None))
+        assert guild.get_member(2) is None
+        second = w.chunk(cache=True)
+        await settle()
+        new = guild.get_member(2)
+        assert new is not cached
+        assert (new.name, new.global_name, new.primary_guild.tag) == ('new name', 'new global name', 'NEW')
+        if event == 'GUILD_MEMBER_UPDATE':
+            assert new.nick == 'new'
+        else:
+            assert new.status is discord.Status.idle and new.activity.name == 'a game'
+        await w.answer(request, ids=[3], index=1, count=2)
+        assert new in await first and new in await second
+
+
+@pytest.mark.parametrize('changed', [False, True])
+@scenario
+async def test_presence_of_a_received_member(changed):
+    """Nobody has cached the member yet, nor the user."""
+    async with World(member_cache_flags=discord.MemberCacheFlags.none(), chunk_guilds_at_startup=False) as w:
+        await w.log_in(1)
+        first = w.chunk(cache=False)
+        await settle()
+        await w.answer(w.requests()[0], ids=[1, 2], count=2)
+        for id in (2, 5):  # The answer doesn't have 5
+            await w.event('PRESENCE_UPDATE', presence(id, **({'discriminator': '0', **NEW_USER} if changed else {})))
+        w.chunk(cache=True)
+        await settle()
+        guild = w.client.get_guild(1)
+        new = guild.get_member(2)
+        assert new.status is discord.Status.idle and new.activity.name == 'a game'
+        assert new.name == ('new name' if changed else 'u2')
+        assert guild.get_member(1).status is discord.Status.offline and guild.get_member(5) is None
+        assert w.count('user_update', 2, 2) == changed and w.count('presence_update', 2, 2) == 0
+        await w.client.close()
+        await first
+
+
+@pytest.mark.parametrize('voice', [False, True])
+@pytest.mark.parametrize('cache', [False, True])
+@scenario
+async def test_member_joins_before_the_end_of_the_answer(cache, voice):
+    """2 leaves and joins again. 4 joins, and Discord's answer has it too. `cache` is that of the first call."""
+    flags = discord.MemberCacheFlags.none()
+    flags.voice = voice
+    async with World(member_cache_flags=flags, chunk_guilds_at_startup=False) as w:
+        await w.log_in(1)
+        first = w.chunk(cache=cache)
+        await settle()
+        request = w.requests()[0]
+        await w.answer(request, ids=[1, 2], count=2)
+        await w.member_removed(2)
+        for id in (2, 4):
+            await w.event('GUILD_MEMBER_ADD', {'guild_id': '1', **member(id), 'nick': 'joined'})
+        await w.event('GUILD_MEMBER_UPDATE', {'guild_id': '1', **member(2), 'nick': 'new'})
+        second = w.chunk(cache=True)
+        await settle()
+        await w.answer(request, ids=[3, 4], index=1, count=2)
+        for task in (first, second):
+            assert sorted(m.id for m in await task) == [1, 2, 3, 4]
+        guild = w.client.get_guild(1)
+        assert [guild.get_member(id) is not None for id in (1, 2, 3, 4)] == [True] * 4
+        assert guild.get_member(2).nick == 'new' and guild.get_member(4).nick == 'joined'
+        assert [m.nick for m in await first if m.id == 4] == ['joined']
+        assert w.count('member_join', 2) == w.count('member_join', 4) == 1
+
+
+@scenario
+async def test_known_member_joins_again():
+    """Voice has cached the member before the GUILD_MEMBER_ADD."""
+    flags = discord.MemberCacheFlags.none()
+    flags.voice = True
+    async with World(member_cache_flags=flags, chunk_guilds_at_startup=False) as w:
+        await w.log_in(1)
+        await w.event('CHANNEL_CREATE', {'guild_id': '1', 'id': '7', 'type': 2, 'name': 'v', 'position': 0, 'permission_overwrites': [], 'bitrate': 64000, 'user_limit': 0})  # fmt: skip
+        first = w.chunk(cache=False)
+        await settle()
+        await w.answer(w.requests()[0], ids=[1, 2], count=2)
+        await w.member_removed(2)
+        await w.event('VOICE_STATE_UPDATE', voice_state(2, '7'))
+        await w.event('GUILD_MEMBER_ADD', {'guild_id': '1', **member(2)})
+        await w.event('VOICE_STATE_UPDATE', voice_state(2, None))
+        w.chunk(cache=True)
+        await settle()
+        assert w.client.get_guild(1).get_member(2) is not None
+        await w.client.close()
+        assert [m.id for m in await first] == [1, 2]
+
+
+async def send_answer(w, *members, presences=()):
+    """The whole answer to the last request."""
+    data = {'guild_id': '1', 'members': members, 'presences': presences, 'chunk_index': 0, 'chunk_count': 1}
+    await w.event('GUILD_MEMBERS_CHUNK', {**data, 'nonce': w.requests()[-1]['nonce']})
+
+
+def ask(w, kind, **kwargs):
+    return w.chunk() if kind == 'chunk' else asyncio.create_task(w.client.get_guild(1).query_members('u', **kwargs))
+
+
+@pytest.mark.parametrize('rejoins', [False, True])
+@pytest.mark.parametrize('kind', ['chunk', 'query'])
+@scenario
+async def test_member_leaves_before_the_answer(kind, rejoins):
+    """The answer still has them. Without this, the cache would keep a member who isn't in the guild."""
+    async with World(member_cache_flags=discord.MemberCacheFlags(joined=False), chunk_guilds_at_startup=False) as w:
+        await w.log_in(1)
+        guild = w.client.get_guild(1)
+        task = ask(w, kind)
+        await settle()
+        await w.member_removed(2)
+        if rejoins:
+            await w.event('GUILD_MEMBER_ADD', {'guild_id': '1', **member(2), 'nick': 'joined'})
+        await send_answer(w, {**member(2), 'nick': 'before leaving'}, member(3))
+        # The result of query_members() doesn't get those who join
+        expected = {2: 'joined', 3: None} if rejoins and kind == 'chunk' else {3: None}
+        assert {m.id: m.nick for m in await task} == expected
+        assert {m.id: m.nick for m in guild.members if m.id != 99} == expected
+
+
+@pytest.mark.parametrize('kind', ['chunk', 'query'])
+@scenario
+async def test_cached_member_is_out_of_date(kind):
+    """The events of an unavailable guild are lost. The result has what Discord answered, and the cache keeps its member."""
+    async with World(chunk_guilds_at_startup=False) as w:
+        await w.log_in(1)
+        guild = w.client.get_guild(1)
+        await w.event('GUILD_MEMBER_ADD', {'guild_id': '1', **member(2), 'nick': 'old'})
+        await w.guild_down(1)
+        await w.guild_create(1, members=2)
+        cached = guild.get_member(2)
+        task = ask(w, kind)
+        await settle()
+        await send_answer(w, {**member(2), 'nick': 'new'})
+        assert [m.nick for m in await task] == ['new']
+        assert guild.get_member(2) is cached and cached.nick == 'old'
+
+
+@pytest.mark.parametrize('before', ['offline', 'dnd'])
+@scenario
+async def test_query_with_presences_for_a_cached_member(before):
+    """The result has the presence that Discord answered. The cached member changes only with the event."""
+    async with World(chunk_guilds_at_startup=False) as w:
+        await w.log_in(1)
+        cached = []
+        w.state.dispatch, dispatch = lambda *args: (cached.append(args), dispatch(*args)), w.state.dispatch
+        await w.event('GUILD_MEMBER_ADD', {'guild_id': '1', **member(2)})
+        if before != 'offline':
+            await w.event('PRESENCE_UPDATE', {**presence(2), 'status': before})
+        cached.clear()
+        task = ask(w, 'query', presences=True)
+        await settle()
+        await send_answer(w, member(2), presences=[presence(2)])
+        assert [m.status for m in await task] == [discord.Status.idle]
+        await w.event('PRESENCE_UPDATE', presence(2))
+        updates = [(old.raw_status, new.raw_status) for name, old, new in cached if name == 'presence_update']
+        assert updates == [(before, 'idle')]
+
+
+@pytest.mark.parametrize('kind', [None, 'chunk', 'query'])
+@scenario
+async def test_user_update_does_not_depend_on_an_open_request(kind):
+    """The user is known, but not as a member of the guild."""
+    async with World(member_cache_flags=discord.MemberCacheFlags(joined=False), chunk_guilds_at_startup=False) as w:
+        await w.log_in(1)
+        user = w.state.store_user(member(2)['user'])
+        if kind:
+            ask(w, kind)
+            await settle()
+        await w.event('GUILD_MEMBER_UPDATE', {'guild_id': '1', **member(2), 'user': {**member(2)['user'], **NEW_USER}})
+        await w.event('PRESENCE_UPDATE', presence(2, **{'discriminator': '0', **NEW_USER}))
+        assert w.count('user_update', 2, 2) == 0 and user.name == 'u2'
+        await w.client.close()
+
+
+@scenario
+async def test_request_without_an_answer_keeps_only_who_left():
+    """It can stay open for a long time."""
+    async with World(member_cache_flags=discord.MemberCacheFlags.none(), chunk_guilds_at_startup=False) as w:
+        await w.log_in(1)
+        task = w.chunk()
+        await asyncio.sleep(3600)
+        request = w.state._chunk_requests[1]
+
+        def sizes():
+            return {name: len(value) for name, value in vars(request).items() if hasattr(value, '__len__')}
+
+        before = sizes()
+        for id in range(100, 200):
+            await w.event('PRESENCE_UPDATE', presence(id))
+            await w.event('GUILD_MEMBER_UPDATE', {'guild_id': '1', **member(id)})
+        assert sizes() == before
+        await w.member_removed(100)
+        assert sizes() == {**before, 'left': 1}
+        await w.client.close()
+        assert await task == []

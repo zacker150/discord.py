@@ -11,7 +11,8 @@
 (* `await` that really suspends to the next. The heartbeat thread is a     *)
 (* real OS thread: each of its steps is its own action.                    *)
 (*                                                                         *)
-(* `Fixed` is the set of bugs treated as fixed. {} is the code as written. *)
+(* `Fixed` is the set of bugs treated as fixed. {} is the library at       *)
+(* commit 6a4a72e4, and all of them is the library with the fixes.         *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
@@ -63,7 +64,7 @@ Blank == [
     resume |-> FALSE,   \* log in with RESUME instead of IDENTIFY
     phase  |-> "new",   \* new, identified, resuming, up
     sess   |-> FALSE,   \* .session_id is set
-    gw     |-> "D",     \* .gateway, where to resume
+    gw     |-> "D",     \* .gateway, where the session resumes
     code   |-> 0,       \* ._close_code
     want   |-> 0,       \* the first close code anyone asked for
     sent   |-> 0,       \* the close code Discord was sent
@@ -71,7 +72,8 @@ Blank == [
     thr    |-> "none",  \* heartbeat thread: none, wait, woke, beat, close, dead
     stop   |-> FALSE ]  \* KeepAliveHandler._stop_ev
 
-FirstPar == [gw |-> "D", resume |-> FALSE, sess |-> FALSE]
+(* url is the resume URL that the session keeps, whatever gw dials.        *)
+FirstPar == [gw |-> "D", url |-> "D", resume |-> FALSE, sess |-> FALSE]
 
 (* ---------------------------------------------------------------- helpers *)
 
@@ -138,7 +140,8 @@ NextPar(l, s, wantRes, setGw, ok) ==
              gw0  == IF setGw THEN s[cws].gw ELSE par[l].gw
              gw1  == IF Fix("IdentifyAtResumeUrl") /\ ~res THEN "D" ELSE gw0
              gw2  == IF Fix("DeadResumeUrl") /\ ~ok THEN "D" ELSE gw1
-         IN [gw |-> gw2, resume |-> res, sess |-> sess]
+             url  == IF Fix("ResumeUrlForgotten") THEN s[cws].gw ELSE "D"
+         IN [gw |-> gw2, url |-> url, resume |-> res, sess |-> sess]
 
 (* What may go wrong without a trace in the state. Each has its invariant: *)
 (* "hot"    a new attempt right after a failed one, with no pause          *)
@@ -274,11 +277,11 @@ Dial(l) ==
             IN /\ free # {}
                /\ pc' = [pc EXCEPT ![l] = "dial"]
                /\ bad' = IF failed[l] THEN bad \union {"hot"} ELSE bad
-               \* Only the code as written reads the old 'gateway' again, in NextPar
+               \* Only the library at commit 6a4a72e4 reads the old 'gateway' again, in NextPar
                /\ par' = IF Fix("IdentifyAtResumeUrl") THEN [par EXCEPT ![l] = FirstPar] ELSE par
                /\ Update([ws EXCEPT ![w] = [Blank EXCEPT !.owner = l, !.born = opening, !.at = par[l].gw,
-                                                         !.gw = par[l].gw, !.resume = par[l].resume,
-                                                         !.sess = par[l].sess]],
+                                                         !.gw = IF Fix("ResumeUrlForgotten") THEN par[l].url ELSE par[l].gw,
+                                                         !.resume = par[l].resume, !.sess = par[l].sess]],
                          [cur EXCEPT ![l] = w], cws)
     /\ failed' = [failed EXCEPT ![l] = FALSE]
     /\ UNCHANGED faults /\ UNCHANGED Others
@@ -296,11 +299,13 @@ Connected(l) ==
     /\ UNCHANGED <<par, failed, bad, faults>> /\ UNCHANGED Others
 
 (* The resume host answers 5xx: from_client tries the default gateway in   *)
-(* the same attempt. As written, without the query string.                 *)
+(* the same attempt. As written, without the query string, and the default *)
+(* gateway takes the place of the resume URL.                              *)
 FallBack(l) ==
     LET w == cur[l] IN
     /\ pc[l] = "dial" /\ SessionOpen(l) /\ ws[w].at = "R" /\ host = "5xx"
-    /\ Update([ws EXCEPT ![w].at = "D", ![w].gw = "D", ![w].resume = FALSE,
+    /\ Update([ws EXCEPT ![w].at = "D", ![w].resume = FALSE,
+                         ![w].gw = IF Fix("ResumeUrlForgotten") THEN @ ELSE "D",
                          ![w].fmt = IF Fix("BareFallbackUrl") THEN "asked" ELSE "bare"], cur, cws)
     /\ UNCHANGED <<pc, par, failed, bad, faults>> /\ UNCHANGED Others
 
@@ -793,6 +798,10 @@ ResumeHasSession == \A w \in Sockets : (ws[w].sock = "open" /\ ws[w].phase = "re
 
 (* A new session starts at the default gateway.                            *)
 NewSessionAtDefault == \A w \in Sockets : (ws[w].sock # "none" /\ ~ws[w].resume) => ws[w].at = "D"
+
+(* The client knows the resume URL of its session, wherever it is          *)
+(* connected. Only READY names one.                                        *)
+ResumeUrlKept == (cws # 0 /\ ws[cws].sess) => ws[cws].gw = "R"
 
 (* Every connection asks for the format that the client decodes.           *)
 FormatRequested == \A w \in Sockets : ws[w].sock # "none" => ws[w].fmt = "asked"

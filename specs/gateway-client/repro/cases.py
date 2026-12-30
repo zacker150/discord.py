@@ -527,7 +527,7 @@ async def reopen():
 
 
 def fix_connector():
-    """The proposed fix for ``reopen``, to reach what is behind it."""
+    """The fix for ``reopen``, so that a library without it gets to what is behind it."""
     clear = HTTPClient.clear
 
     def fixed(self):
@@ -629,24 +629,6 @@ async def old_loop_survives_clear():
                 return len(
                     live
                 ) > 1, f'{len(live)} live logged-in connections for one client; old and new connect(): {state}'
-
-
-# Behavior that is meant to stay: `python run.py` expects these to pass
-NOT_BUGS = (
-    'dispatch_after_close_while_polling',
-    'reconnect_false_follows_discord',
-    'fallback_dropped_before_ready',
-    'dispatch_from_thread',
-    'dispatch_from_other_loop',
-    'own_connector_after_reopening',
-    'clear_while_connected',
-    'sharded_close_after_clear',
-    'sharded_dispatch_after_clear',
-    'sharded_restart_loop',
-    'close_from_everywhere',
-    'cancel_while_closing',
-    'cancelled_attempt_with_silent_server',
-)
 
 
 class Sharded(discord.AutoShardedClient):
@@ -875,6 +857,33 @@ async def fallback_dropped_before_ready():
             third = server.connections[2]
             session = third.ops(RESUME)[0]['session_id'] if third.ops(RESUME) else None
             return session != 'session-1', f'after a fallback IDENTIFY without READY, the client resumes {session}'
+
+
+async def resume_url_forgotten():
+    async def on_connection(server, conn):
+        await conn.hello()
+        op = await next_login(conn)
+        if conn.number == 1:
+            await conn.ready(server)
+            server.resume_status = 503
+            await conn.send(RECONNECT)
+        elif conn.number == 2:
+            server.resume_status = None
+            return await conn.ws.close(code=4000)
+        elif op == RESUME:
+            await conn.send(DISPATCH, {}, t='RESUMED', s=2)
+            if conn.number == 3:
+                await conn.send(RECONNECT)
+        await conn.read_forever()
+
+    backoff(0.01)
+    async with FakeDiscord(on_connection) as server:
+        async with running(make_client()):
+            await until(lambda: len(server.connections) >= 4 and server.connections[3].ops(RESUME))
+            fourth = server.connections[3]
+            return bool(fourth.ops(RESUME)) and fourth.path != '/resume', (
+                f'the resume URL answers 503 once, and the fallback is dropped; ws paths: {[c.path for c in server.connections]}'
+            )
 
 
 async def waiter_from_before_close():

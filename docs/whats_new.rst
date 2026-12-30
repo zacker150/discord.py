@@ -47,6 +47,113 @@ including failure paths. These callbacks run synchronously on the event loop.
 Extensions accessing a native session from another thread must use the shared
 lock and release it before awaiting or invoking application callbacks.
 
+Starting up and loading members:
+
+- Keep starting the other shards when one of them gets a new session before
+  :func:`on_ready`.
+- Dispatch the event of a guild that arrives while the members of others load, and
+  load its members. The guild was ignored.
+- End :meth:`Guild.chunk` when a shard gets a new session after :func:`on_ready`,
+  and request the members in the new session.
+- Return from :meth:`Guild.chunk` and :meth:`Guild.query_members` if the request
+  ends before its send returns.
+- Send the request of :meth:`Guild.chunk` even if the first of several callers is
+  cancelled. If the send fails, all of them get the error.
+- Request the members of a guild again if Discord refused the request because of its
+  rate limit, or if it may be lost because the session was resumed or the guild
+  was unavailable.
+- Become ready if the connection is lost while the members of a guild are requested,
+  and request them again after the session is resumed.
+- Dispatch the event of a guild that arrives after :func:`on_ready` if its members
+  can't be requested, and request them again after the session is resumed.
+- Call :func:`on_guild_join` once for each guild that the client joins, also before
+  :func:`on_ready`, or if a new session starts while its members load.
+- Don't call :func:`on_guild_join` for other guilds, or :func:`on_guild_available`
+  for one that became unavailable while its members loaded. Call neither for one
+  that the client left meanwhile.
+- Forget guilds that aren't part of a shard's new session. They stayed in
+  :attr:`AutoShardedClient.guilds`.
+- End :meth:`Guild.chunk` when the client is removed from the guild.
+- Return the members that have arrived, which can be none, from a :meth:`Guild.chunk`
+  that ends early because of a new session, a removal or :meth:`Client.close`. It
+  doesn't raise.
+- Follow the members who join, leave or change while :meth:`Guild.chunk` runs. Its result
+  could have members who left, or old details, which ``cache=True`` then cached.
+- Don't return or cache a member who leaves before the answer to
+  :meth:`Guild.query_members` comes.
+- Don't become ready or announce guilds once :meth:`Client.close` was called, and end
+  :meth:`Guild.chunk`. :meth:`AutoShardedClient.is_ready` is ``False`` after it.
+- Don't call :func:`on_ready` early if the client gets three sessions in a row.
+- Don't call :func:`on_ready` early and twice on Python 3.11 and older if the client
+  gets a new session while guilds or members arrive.
+- Free the memory of :meth:`Guild.query_members` calls that failed.
+- Cache the members if ``Guild.chunk(cache=True)`` is called while a call without
+  ``cache`` runs.
+
+Connecting, reconnecting and closing:
+
+- Tell Discord that the session is over when the client closes. The bot could look
+  online for a while after it.
+- Ask for the same API version and encoding when the client falls back to the default
+  gateway because the address for resuming answers with a server error.
+- Answer Discord's heartbeat requests at once, also when the client has reached its
+  limit on sending. It received no events until it could send again.
+- End the heartbeat thread when its event loop is closed. It could stay forever and
+  log a warning every 10 seconds.
+- Close the client before :exc:`PrivilegedIntentsRequired` is raised, like for other
+  errors that end the connection.
+- Don't call an overridden :meth:`Client.close` again after the bot closed itself with
+  ``reconnect=False``.
+- Close a connection that the client gives up, for example because logging in took too
+  long. It stayed open and kept sending heartbeats.
+- Don't raise :exc:`AttributeError` from :meth:`Client.start` if the client is closed
+  just before it logs in and has an :func:`on_disconnect` handler.
+- Finish closing the client if a task that waits for :meth:`Client.close` is cancelled,
+  for example by :func:`asyncio.wait_for`. A cleanup that runs while the client closes
+  can call :meth:`Client.close`, which returns at once there.
+- Finish closing the client if a cleanup raises, for example
+  :meth:`Translator.unload() <.app_commands.Translator.unload>`. :meth:`Client.close`
+  still raises the error.
+- Keep trying if the first connection is lost before Discord has said hello.
+  :meth:`Client.start` raised :exc:`AttributeError`.
+- Start a new session at the default gateway, not at the address for resuming the old
+  one.
+- Log in again if the connection is lost before the client has a session. It tried to
+  resume a session without an ID.
+- Pause between attempts if Discord accepts the connection but ends it before the
+  client is logged in. The client reconnected as fast as it could. If Discord refuses
+  to resume a session, the pause is 1 to 5 seconds.
+- Keep the address for resuming a session after an outage. Until the next new session,
+  the client resumed at the default gateway, which can disconnect it more often.
+- Try the default gateway if the address for resuming a session can't be reached. The
+  client tried the same address forever.
+- Return from :meth:`Client.start` when the client is closed during a pause between
+  attempts. It could take up to 17 minutes.
+- Start a new session if Discord says that the old one has timed out or its sequence
+  number is invalid (close codes 4009 and 4007). The client tried to resume it forever.
+- Notice Discord's close code if the connection is already going down. The client
+  reconnected after errors such as an invalid token.
+- End :meth:`Client.start` with :exc:`ConnectionClosed` if the connection is lost and
+  ``reconnect`` is ``False``. The client reconnected anyway. It still does when Discord
+  asks for it.
+- Send heartbeats after the client was closed, cleared and started again without
+  ``async with``.
+- Let :class:`AutoShardedClient` start again after a cancelled start. It could end at
+  once.
+- Return from :meth:`Client.start` only when the client has finished closing. It
+  couldn't be cleared safely right after.
+- Raise :exc:`ClientException` from :meth:`Client.clear` while the client is closing.
+  The closing went on in the reopened client and broke it.
+- Start a new session after :meth:`Client.clear`. A reopened client could resume the
+  session from before, and then never became ready.
+- End a :meth:`Client.start` from before :meth:`Client.clear`. It could open a second
+  connection for the reopened client. If it is still logging in, it raises
+  :exc:`ClientException`.
+- Don't call :func:`on_disconnect` of a reopened client, or close it, because of a
+  :meth:`Client.start` from before :meth:`Client.clear`.
+- Let a client start again after :meth:`Client.close` and :meth:`Client.clear`. It
+  raised "Session is closed". If you gave the client a connector, set a new one first.
+
 .. _vp2p7p1:
 
 v2.7.1

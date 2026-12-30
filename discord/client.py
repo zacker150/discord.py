@@ -27,6 +27,7 @@ from __future__ import annotations
 import asyncio
 import datetime
 import logging
+import random
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -183,18 +184,14 @@ class _Closing:
     def start(self) -> None:
         self.started = True
         for waiter in self._waiters:
-            if not waiter.done():
-                waiter.set_result(None)
+            waiter.set_result(None)
 
     async def wait(self, timeout: float) -> None:
-        if self.started:
-            return
         waiter = asyncio.get_running_loop().create_future()
         self._waiters.append(waiter)
-        try:
-            await asyncio.wait([waiter], timeout=timeout)
-        finally:
-            self._waiters.remove(waiter)
+        await asyncio.wait([waiter], timeout=timeout)
+        # A client that stays open can get here any number of times
+        self._waiters.remove(waiter)
 
 
 class Client:
@@ -703,6 +700,7 @@ class Client:
         _log.info('logging in using static token')
         closing = self._closing
 
+        # Only once per opening: another login() while a sharded client is connected must not replace the shards' queue
         if not closing.set_up:
             await self._async_setup_hook()
 
@@ -767,16 +765,18 @@ class Client:
         def next_attempt(logged_in: bool, resume: bool) -> None:
             if self.ws is None:
                 return
-            # Without a session there is nothing to resume, and a new session starts at the default gateway.
-            # The resume URL isn't tried again after it failed to log us in.
+            # Without a session there is nothing to resume.
+            # After an attempt that didn't log us in we go around the resume URL, but the session keeps it.
             resume = resume and self.ws.session_id is not None
             ws_params.update(
                 sequence=self.ws.sequence,
                 session=self.ws.session_id,
                 resume=resume,
-                gateway=self.ws.gateway if resume and logged_in else None,
+                gateway=self.ws.gateway if logged_in else None,
+                resume_url=self.ws.gateway,
             )
 
+        # Not is_closed(): clear() can run before we notice the closing, for example at the end of a pause
         while not closing.started:
             ws = None
             try:
@@ -787,7 +787,8 @@ class Client:
                     await ws.poll_event()
             except ReconnectWebSocket as e:
                 if closing is not self._closing:
-                    # clear() has reopened the client, which isn't ours any more
+                    # clear() has reopened the client, which isn't ours any more. Before Python 3.12 that can happen while
+                    # a request to reconnect is on its way here, because wait_for() runs from_client() in its own task
                     return
                 _log.debug('Got a request to %s the websocket.', e.op)
                 self.dispatch('disconnect')
@@ -799,9 +800,11 @@ class Client:
                         return
                     raise e.lost from None
                 logged_in = ws is not None and ws._logged_in
+                refused = ws_params.get('resume', False) and not e.resume
                 next_attempt(logged_in, e.resume)
                 if not logged_in:
-                    await closing.wait(backoff.delay())
+                    # Discord is back if it refuses to resume, so this doesn't add to the pauses of an outage
+                    await closing.wait(random.uniform(1.0, 5.0) if refused else backoff.delay())
                 continue
             except (
                 OSError,
@@ -850,7 +853,13 @@ class Client:
                 # This is apparently what the official Discord client does.
                 next_attempt(logged_in, True)
 
-        if closing is self._closing and self._closing_task not in (None, asyncio.current_task()):
+        # If clear() came first, the closing task can already be the one of the next opening.
+        # One that is done can belong to an event loop that is closed.
+        if (
+            closing is self._closing
+            and self._closing_task not in (None, asyncio.current_task())
+            and not self._closing_task.done()
+        ):
             # Return once the client is closed, so that clear() can follow. Errors go to whoever called close().
             await asyncio.wait([self._closing_task])
 
@@ -874,6 +883,7 @@ class Client:
 
                 await self.http.close()
 
+                self._connection.stop()
                 if self._ready is not MISSING:
                     self._ready.clear()
 

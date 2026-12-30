@@ -1,4 +1,4 @@
-"""python limits.py: the known limits from the README. They happen with and without the proposed fixes."""
+"""python limits.py: the known limits from the README. They happen with and without the fixes."""
 
 import asyncio
 import os
@@ -6,7 +6,7 @@ import os
 import aiohttp
 from discord import app_commands
 
-from cases import NoWaitClient, client_ready, fix_connector, live_connections, next_login, normal, running
+from cases import NoWaitClient, client_ready, live_connections, next_login, normal
 from fake_discord import FakeDiscord, make_client, outcome, until
 
 
@@ -103,35 +103,9 @@ async def clear_without_close():
         )
 
 
-async def old_ready_task():
-    fix_connector()
-
-    async def peer(server, conn):
-        if conn.number == 1:
-            return await normal(server, conn)
-        await conn.hello()
-        await next_login(conn)
-        await conn.read_forever()  # the second READY never comes
-
-    async with FakeDiscord(peer) as server:
-        client = make_client(guild_ready_timeout=1.0)
-        async with client:
-            old = asyncio.create_task(client.start('token'))
-            await until(lambda: client.ws and client.ws.session_id)
-            await client.close()
-            await asyncio.wait([old])
-        client.clear()
-        async with client:
-            async with running(client):
-                await until(lambda: len(server.connections) == 2)
-                early = await until(client.is_ready, 2)
-                print('reopened client without READY: is_ready() becomes', early)
-
-
 async def main():
     await override()
     await privileged()
-    await old_ready_task()
     await clear_without_close()
     await closed_as_the_handshake_ends()
     await nested()
