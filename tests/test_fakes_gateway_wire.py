@@ -53,7 +53,7 @@ async def test_plans():
         wire = await server.memory()
         assert json.loads(await message(wire))['op'] == 10
         await wire.send_str(identify(intents=1))
-        await wire.send_str('{"op":1,"d":2}')
+        await wire.send_str('{"op":1,"d":null}')
         assert wire.messages.empty() and len(wire.held) == 2
         await wire.release(1)
         await wire.release()
@@ -64,7 +64,7 @@ async def test_plans():
         with pytest.raises(ConnectionResetError):
             await wire.send_str('broken')
         await wire.abort()
-        assert wire.close_code == 1006 and wire.conn.data(1) == [2]
+        assert wire.close_code == 1006 and wire.conn.data(1) == [None]
         async with aiohttp.ClientSession() as http:
             async with http.ws_connect(gw.resume_url) as sock:
                 assert json.loads(await message(sock))['op'] == 7
@@ -184,12 +184,12 @@ def test_real_client(sharded, memory, uid, name):
 @pytest.mark.xfail(
     strict=True,
     raises=AssertionError,
-    reason='DiscordWebSocket.identify sends game instead of the required activities array',
+    reason='IDENTIFY presence.game works but is not documented as an alternative to activities',
 )
 async def test_identify_activity():
     client = discord.Client(intents=discord.Intents.none(), activity=discord.Game('example'), status=discord.Status.online)
     async with client:
-        server = Server(Gateway(lambda: 0))
+        server = Server(Gateway(lambda: 0, policy=Policy(legacy_game=False)))
         wire: Any = await server.memory()
         ws = DiscordWebSocket(wire, loop=client.loop)
         ws.shard_id = None
@@ -225,3 +225,197 @@ async def test_new_session(code):
         await ws.poll_event()
     await server.cleanup()
     assert not exc.value.resume
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'strict',
+    [
+        False,
+        pytest.param(
+            True,
+            marks=pytest.mark.xfail(
+                strict=True,
+                raises=AssertionError,
+                reason='The default since=0.0 works but a float is not documented for Update Presence',
+            ),
+        ),
+    ],
+)
+async def test_change_presence_since(strict):
+    gw = Gateway(lambda: 0, policy=Policy(strict_since=strict))
+    server = Server(gw)
+    wire: Any = await server.memory()
+    await wire.send_str(identify())
+    ws = DiscordWebSocket(wire, loop=asyncio.get_running_loop())
+    ws.shard_id = None
+    await ws.change_presence(status='online')
+    data = wire.conn.data(3)[0]
+    await server.cleanup(check=False)
+    assert not gw.violations, data
+    assert wire.conn.session.presence == data
+
+
+@pytest.mark.asyncio
+async def test_delivered_cursor():
+    gw = Gateway(lambda: 0, [p.guild(1)])
+    async with Server(gw, Plan(hold={'GUILD_CREATE'}, lose={'USER_UPDATE'})) as server:
+        wire = await server.memory()
+        await wire.send_str(identify(intents=1))
+        gw.dispatch('USER_UPDATE', p.user(3))
+        await server.flush()
+        await wire.send_str('{"op":1,"d":1}')
+        await wire.release()
+        await wire.send_str('{"op":1,"d":2}')
+        gw.check()
+        await wire.abort()
+        r = await server.memory(gw.resume_url)
+        await r.send_str('{"op":1,"d":3}')
+        gw.check('heartbeat sequence')
+        await r.send_str('{"op":1,"d":2}')
+        await r.send_str('{"op":6,"d":{"token":"test","seq":2,"session_id":"1"}}')
+        assert r.conn.delivered == 4
+
+
+@pytest.mark.asyncio
+async def test_blocked():
+    gate = asyncio.Event()
+    server = Server(Gateway(lambda: 0), Plan(hold={'READY'}, close_gate=gate))
+    wire = await server.memory()
+    await message(wire)
+    await wire.send_str(identify())
+    readers = [asyncio.create_task(wire.receive()) for _ in range(3)]
+    closing = asyncio.create_task(wire.close())
+    await asyncio.sleep(0)
+    await server.cleanup()
+    await server.cleanup()
+    await wire.release()
+    await wire.flush()
+    await asyncio.wait_for(closing, 5)
+    for reader in readers:
+        assert (await asyncio.wait_for(reader, 5)).type == aiohttp.WSMsgType.CLOSED
+    assert gate.is_set() and (await wire.receive()).type == aiohttp.WSMsgType.CLOSED
+
+
+@pytest.mark.asyncio
+async def test_cleanup_primary():
+    gw = Gateway(lambda: 0)
+    gate = asyncio.Event()
+
+    async def exercise():
+        client = discord.Client(intents=discord.Intents.none(), guild_ready_timeout=0)
+        async with Server(gw, Plan(close_gate=gate)) as server:
+            async with server.running(client, memory=True, reconnect=False):
+                await until(client.is_ready)
+                gw.violations.append('secondary')
+                raise RuntimeError('primary')
+
+    with pytest.raises(RuntimeError, match='primary'):
+        await asyncio.wait_for(exercise(), 5)
+    assert gate.is_set()
+
+
+@pytest.mark.asyncio
+async def test_manual_watchdog():
+    now = 0
+    gw = Gateway(lambda: now, interval=1000)
+    async with Server(gw) as server, aiohttp.ClientSession() as http:
+        async with http.ws_connect(gw.url) as ws:
+            await message(ws)
+            now = 1
+            wire = server.wires[0]
+            await asyncio.wait_for(server.watch(wire), 5)
+            await server.tick()
+            assert wire.conn.open
+            now = 1.1
+            ticking = asyncio.create_task(server.tick())
+            assert (await ws.receive(timeout=5)).data == 4000
+            await ticking
+            gw.check('heartbeat timeout')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('memory', [True, False])
+async def test_faults(memory):
+    gw = Gateway(lambda: 0)
+    hello, pause = asyncio.Event(), asyncio.Event()
+    async with (
+        Server(
+            gw,
+            Plan(first=1006),
+            Plan(first=4000, proxy_close=lambda code: code + 1),
+            Plan(hello_gate=hello, pause_gate=pause, reset_on=2),
+        ) as server,
+        aiohttp.ClientSession() as http,
+    ):
+
+        async def connect():
+            return await (server.memory() if memory else http.ws_connect(gw.url))
+
+        lost = await connect()
+        frame = await lost.receive(timeout=5)
+        assert frame.type == aiohttp.WSMsgType.CLOSED and frame.data is None and lost.close_code == 1006
+        await lost.close()
+        rewritten = await connect()
+        assert (await rewritten.receive(timeout=5)).data == 4001
+        await rewritten.close()
+        opening = asyncio.create_task(connect())
+        await asyncio.wait_for(until(lambda: len(server.wires) == 3), 5)
+        assert not server.wires[-1].conn.received
+        hello.set()
+        ws = await opening
+        await message(ws)
+        sending = asyncio.create_task(ws.send_str(identify()))
+        await asyncio.sleep(0)
+        assert not server.wires[-1].conn.received
+        pause.set()
+        await sending
+        assert (await ws.receive(timeout=5)).type == aiohttp.WSMsgType.CLOSED
+        assert ws.close_code == 1006
+        await ws.close()
+
+
+@pytest.mark.asyncio
+async def test_intercept_failure():
+    async def fail(wire):
+        raise ConnectionResetError('callback')
+
+    with pytest.raises(ConnectionResetError, match='callback'):
+        async with Server(Gateway(lambda: 0), Plan(intercept=fail)) as server, aiohttp.ClientSession() as http:
+            async with http.ws_connect(server.gateway.url) as ws:
+                await message(ws)
+                await ws.send_str(identify())
+                await ws.receive(timeout=5)
+
+
+@pytest.mark.asyncio
+@pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason='AutoShardedClient resumes with a null session and sequence after the replacement fails before HELLO',
+)
+async def test_shard_retry():
+    # A rejected session followed by a replacement that fails before HELLO.
+    now = 0
+    gw = Gateway(lambda: now)
+
+    class Sharded(discord.AutoShardedClient):
+        async def before_identify_hook(self, shard_id, *, initial=False):
+            pass
+
+    async def capture(wire):
+        if wire.conn.received[-1]['op'] in (2, 6):
+            wire.conn.out.clear()
+
+    client = Sharded(intents=discord.Intents.none(), shard_count=1, guild_ready_timeout=0)
+    async with Server(gw, Plan(), Plan(first=4000), Plan(intercept=capture)) as server:
+        async with server.running(client, memory=True):
+            await asyncio.wait_for(until(client.is_ready), 5)
+            now = 5
+            gw.connections[0].signal(9, False)
+            await server.flush()
+            await asyncio.wait_for(until(lambda: len(gw.connections) >= 3 and len(gw.connections[2].received) >= 2), 5)
+            login = gw.connections[2].received[1]
+            if login['op'] == 6:
+                gw.check('resume fields')
+    assert login['op'] == 2, (login['op'], login['d'].get('session_id'), login['d'].get('seq'))
