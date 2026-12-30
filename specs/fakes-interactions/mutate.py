@@ -1,13 +1,14 @@
 """Run the deterministic tests on individual mutations without modifying the checkout."""
 
 import sys
+from importlib import import_module
 from pathlib import Path
 from types import ModuleType
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tests'))
-import test_fakes_interactions as tests  # noqa: E402
+tests = import_module('test_fakes_interactions')
 
 # One targeted source edit per line. A missing or ambiguous site fails the run.
 EDITS = r"""
@@ -33,11 +34,11 @@ F1|del self.messages[message['id']]|pass
 F1|if method == 'GET':\n            return 200, message|if False:\n            return 200, message
 F2|previous=previous if completing else None|previous=None
 F2|msg['flags'] &= ~LOADING|msg['flags'] &= ~(LOADING + EPHEMERAL)
-F3|len(response.followups) < 5|len(response.followups) < 6
-F3|if not completing or self.count_completion:|if True:
+F3|len(response.followups) + response.completions < 5|len(response.followups) + response.completions < 6
+F3|elif self.count_completion:|elif True:
 F3|if set(event['authorizing_integration_owners']) == {'1'}:|if True:
 F4|original or ident in response.followups|True
-F4|and response and response.accepted|and response
+F4|response and response.accepted|response
 F4|return 200, message\n\n    def _existing|return 204, None\n\n    def _existing
 F5|'thread_id' not in query|True
 F5|{'username', 'avatar_url'}|{'username'}
@@ -83,25 +84,25 @@ M1|loading or any(msg.get(k)|True or any(msg.get(k)
 M2|check(not flags & ~mask|check(True
 M2|if v2:\n            check(|if False:\n            check(
 M2|msg['flags'] & ~4|msg['flags'] & ~(4 + V2)
-M2|message.get('flags', 0) & 4|False
+M2|msg['flags'] & 4:|False:
 M3|array(items, 10)|array(items, 11)
 M3|total <= 6000|total <= 6002
 M3|'title', 256|'title', 257
 M3|item.get('fields', []), 25|item.get('fields', []), 26
-M4|['users'] if webhook|[] if webhook
+M4|('users',) if response|() if response
 M4|not (ids and key in parse)|True
-M4|allowed.get(key) or [], 100|allowed.get(key) or [], 101
+M4|allowed.get(key, []), 100|allowed.get(key, []), 101
 M5|not message['flags'] & EPHEMERAL,\n|True,\n
 M5|if not msg['flags'] & EPHEMERAL:|if True:
 M5|message['channel_id'] == channel[1]|True
 M6|len(str(data['nonce'])) <= 25|True
 M6|msg.update(type=19|msg.update(type=0
-M7|array(msg['attachments'], 10)|array(msg['attachments'], 11)
+M7|max(len(meta), len(pending)) <= 10|max(len(meta), len(pending)) <= 11
 M7|if key in existing:|if False:
 M8|not previous['flags'] & VOICE|True
 M8|len(msg['attachments']) == 1|True
 M8|type(item.get('duration_secs')) in (int, float) and isinstance(item.get('waveform'), str)|False
-M8|not any(msg.get(k) for k in ('content', 'embeds', 'components', 'poll'))|True
+M8|not any(msg.get(k) for k in (*other, 'components'))|True
 M9|not previous or not data['poll']|True
 A1|value == value.lower()|True
 A1|localized(data, 'name', 32|localized(data, 'name', 33
@@ -135,13 +136,53 @@ A8|command[1] == self.app|True
 A9|if not boolean(query.get('with_localizations', False)):|if False:
 A9|permissions is None or|True or
 A9|('contexts', 2)|('contexts', 3)
+I4|{'type': code, 'message': message}|{'type': 4, 'message': message}
+F4|return 200, message\n\n    def _existing|return 200, dict(message,id='999') if len(response.followups)==4 and message['content']=='edited' else message\n\n    def _existing
+M5|'MESSAGE_DELETE'|'MESSAGE_UPDATE'
+M5|channel_id=message['channel_id']|channel_id='999'
+M5|'MESSAGE_CREATE', deepcopy(msg)|'MESSAGE_CREATE', {}
+I10|result['interacted_message_id'] = event['message']['id']|result['interacted_message_id'] = '999'
+I10|fields['referenced_message'] = response.event['data']['resolved']['messages'][\n                            meta['target_message_id']\n                        ]|fields['referenced_message'] = None
+R1|dict(query)|{}
+R1|error.code, method, path|error.code, 'GET', '/'
+A8|return 200, current[ident]|return 200, next(iter(current.values()))
+A8|old in current|True
+C4|int(modal and c.get('required', True))|1
+C9|type(answer) is bool|True
+C9|child['value'] = answer\n            elif kind in (21, 28):|child['value'] = False\n            elif kind in (21, 28):
+M3|('provider', 'video')|()
+F4|return 200, message\n\n    def _existing|if len(response.followups)==4 and data.get('content')=='edited' and [m['flags'] for k,m in self.messages.items() if k in response.followups][:3]==[64,0,64]:\n            return 200,dict(message,content='initial')\n        return 200, message\n\n    def _existing
+F1|return 200, self._write(data, at, message['channel_id'], response, previous=message, files=files)|msg = self._write(data, at, message['channel_id'], response, previous=message, files=files)\n        if response and response.followups and response.original == msg['id']:\n            del self.messages[msg['id']]\n            response.original = msg['id'] = str(int(msg['id']) + 1000)\n            self.messages[msg['id']] = msg\n        return 200, msg
+I12|flags_new=str(flags)|flags_new='0'
+I10|context.pop('user_id', 1)|context.pop('user_id', 1) and 1
+F4|self.numeric_original and ident == response.original|False
+C4|default['type'] in types[kind]|True
+C9|type(option.get('default', False)) is bool|True
+C9|'required' not in c and type(c.get('default', False)) is bool|True
+M7|len(content) <= limit|True
+M7|size=len(content)|size=0
+M7|8 if item['is_spoiler'] else 0|0
+M7|check(not pending,|check(True,
+M4|all(map(snowflake, ids)), 'Invalid mention ID'|True, 'Invalid mention ID'
+M4|defaults, context = source.mentions, source.context|context = source.context
+M10|array(data['sticker_ids'], 3)|array(data['sticker_ids'], 4)
+C7|in filenames, 'Missing file attachment'|is not None, 'Missing file attachment'
+A9|key == 'dm_permission' and data[key] is None|False
+A9|ignore_guild_contexts or not GLOBAL_FIELDS.intersection(data)|True
+A9|re.fullmatch(r'[0-9]+', permissions)|permissions.isdigit()
+A9|project_localizations(child, locale)|pass
+A4|value.lower() for value in data['file_types']|value for value in data['file_types']
+A8|self.bulk_change_type or current[old]['type'] == key[0]|True
+A8|if not bulk or self.bulk_match_name else None|if True else None
 """
 
 
 def run(source):
+    messages = ModuleType('fakes.messages')
     module = ModuleType('mutant')
-    with patch.dict(sys.modules, mutant=module):
-        exec(compile(source, 'interactions.py', 'exec'), vars(module))
+    with patch.dict(sys.modules, {'fakes.messages': messages, 'mutant': module}):
+        exec(compile(source['messages'], 'messages.py', 'exec'), vars(messages))
+        exec(compile(source['interactions'], 'interactions.py', 'exec'), vars(module))
         with patch.multiple(tests, Interactions=getattr(module, 'Interactions'), Invalid=getattr(module, 'Invalid')):
             for name, test in vars(tests).items():
                 if not name.startswith('test_') or name == 'test_tlc_graph':
@@ -155,15 +196,17 @@ def run(source):
 
 
 if __name__ == '__main__':
-    original = (ROOT / 'tests/fakes/interactions.py').read_text(encoding='utf-8')
+    original = {
+        name: (ROOT / 'tests/fakes' / f'{name}.py').read_text(encoding='utf-8') for name in ('messages', 'interactions')
+    }
     run(original)
     survivors = []
     edits = EDITS.strip().splitlines()
     for line in edits:
         rule, old, new = line.replace('\\n', '\n').split('|')
-        assert original.count(old) == 1, line
+        assert sum(text.count(old) for text in original.values()) == 1, line
         try:
-            run(original.replace(old, new))
+            run({name: text.replace(old, new) for name, text in original.items()})
         except (AssertionError, KeyError, ValueError, tests.pytest.fail.Exception):
             continue
         survivors.append(line)

@@ -1,13 +1,12 @@
 """Discord's side of interactions. One instance per application, no transport or clock.
 
 Use 'with Interactions() as api' to fail at cleanup on unexpected client errors.
-Pass the same clock to event creation and request(). Send the returned dictionaries
+Pass the same clock to event creation and handle(). Send the returned dictionaries
 through the gateway parser whenever (and as often as) the test wants.
 """
 
 from __future__ import annotations
 
-import datetime
 import re
 import unicodedata
 from copy import deepcopy
@@ -17,170 +16,27 @@ from typing import Any
 
 from fakes import payloads
 
-EPHEMERAL, LOADING, SILENT, VOICE, V2 = 64, 128, 4096, 8192, 32768
-SELECTS = (3, 5, 6, 7, 8)
-LAYOUT = (1, 9, 10, 12, 13, 14)
+from fakes.messages import (
+    ALL_MENTIONS,
+    DEFAULT_UPLOAD,
+    SELECTS,
+    V2,
+    LOADING,
+    EPHEMERAL,
+    SILENT,
+    VOICE,
+    MessageStore,
+    Invalid,
+    array,
+    boolean,
+    check,
+    components,
+    file_types,
+    integer,
+    string,
+)
+
 LIMITS = {1: 100, 2: 15, 3: 15, 4: 1}
-
-
-class Invalid(ValueError):
-    def __init__(self, message, code=50035, status=400):
-        super().__init__(message)
-        self.code = code
-        self.status = status
-
-
-def check(condition, message, code=50035, status=400):
-    if not condition:
-        raise Invalid(message, code, status)
-
-
-def string(value, maximum, minimum=0):
-    check(isinstance(value, str) and minimum <= len(value) <= maximum, f'Expected {minimum} to {maximum} characters')
-    return value
-
-
-def integer(value, low, high):
-    check(type(value) is int and low <= value <= high, f'Expected integer in {low}..{high}')
-    return value
-
-
-def array(value, maximum, minimum=0) -> list:
-    if not isinstance(value, list) or not minimum <= len(value) <= maximum:
-        raise Invalid(f'Expected {minimum} to {maximum} entries')
-    return value
-
-
-def boolean(value):
-    check(str(value) in ('True', 'true', '1', 'False', 'false', '0'), 'Invalid boolean query')
-    return str(value) in ('True', 'true', '1')
-
-
-def file_types(data):
-    for item in array(data.get('file_types', []), 10):
-        check(
-            isinstance(item, str) and (item in ('image', 'video', 'audio') or re.fullmatch(r'\..+', item)), 'Bad file type'
-        )
-
-
-def components(items, *, modal=False, v2=False, legacy_modal=False):
-    """C1-C9. Validate on a private copy and assign IDs after collecting all explicit ones."""
-    nodes = []
-    names = {}
-    total = 0
-
-    def visit(c, allowed):
-        nonlocal total
-        kind = c['type']
-        check(type(kind) is int and kind in allowed, f'Invalid component {kind} at this position')
-        nodes.append(c)
-        check(not modal or 'disabled' not in c, 'Disabled field in modal')
-        for key in ('required', 'disabled', 'spoiler'):
-            check(type(c.get(key, False)) is bool, f'Invalid {key}')
-        interactive = kind in (*SELECTS, 4, 19, 21, 22, 23, 28)
-        if kind == 1:
-            children = array(c['components'], 5, 1)
-            for child in children:
-                if modal:
-                    check(len(children) == 1, 'Expected one legacy input')
-                    visit(child, (4,))
-                else:
-                    choices = (2, 25) if v2 else (2,)
-                    visit(child, choices + SELECTS if len(children) == 1 else choices)
-        elif kind in (2, 26):
-            button = kind == 2
-            style = integer(c['style'] if button else c.get('style', 1), 1, 6 if button else 3)
-            string(c.get('label', ''), 80, 0 if button else 1)
-            if 'description' in c:
-                string(c['description'], 100, 1)
-            link = style == (5 if button else 3)
-            interactive = not link and style != 6
-            check(('url' in c) == link and ('sku_id' in c) == (style == 6), 'Button style conflicts with URL or SKU')
-            if link:
-                string(c['url'], 512, 1)
-            if style == 6:
-                check(not {'label', 'emoji'}.intersection(c) and str(c['sku_id']).isdigit(), 'Invalid premium button')
-        elif kind in (*SELECTS, 19, 21, 22):
-            cap = 25 if kind in SELECTS else 10
-            if kind in (3, 21, 22):
-                for option in array(c['options'], cap, 2 if kind == 21 else 1):
-                    string(option['label'], 100)
-                    string(option['value'], 100)
-                    string(option.get('description', ''), 100)
-            if kind != 21:
-                high = integer(c.get('max_values', len(c.get('options', [])) if kind == 22 else 1), 1, cap)
-                low = integer(c.get('min_values', 1), int(modal and c.get('required', True)), high)
-                if 'default_values' in c:
-                    for default in array(c['default_values'], high, low):
-                        check(default['type'] in ('user', 'role', 'channel') and str(default['id']).isdigit(), 'Bad default')
-            string(c.get('placeholder', ''), 150)
-            if kind == 19:
-                file_types(c)
-        elif kind == 4:
-            integer(c['style'], 1, 2)
-            integer(c.get('min_length', 0), 0, integer(c.get('max_length', 4000), 1, 4000))
-            string(c.get('value', ''), 4000)
-            string(c.get('placeholder', ''), 100)
-        elif kind == 9:
-            for child in array(c['components'], 3, 1):
-                visit(child, (10,))
-            visit(c['accessory'], (2, 11, 25))
-        elif kind == 10:
-            total += len(string(c['content'], 4000))
-        elif kind in (11, 12):
-            for item in array(c['items'], 10, 1) if kind == 12 else [c]:
-                check(isinstance(item['media']['url'], str), 'Invalid media')
-                if item.get('description') is not None:
-                    string(item['description'], 1024)
-        elif kind == 13:
-            check(c['file']['url'].startswith('attachment://'), 'Expected file attachment')
-        elif kind == 14:
-            integer(c.get('spacing', 1), 1, 2)
-        elif kind == 17:
-            if c.get('accent_color') is not None:
-                integer(c['accent_color'], 0, 0xFFFFFF)
-            for child in array(c['components'], 40):
-                visit(child, LAYOUT + (24,))
-        elif kind == 18:
-            string(c['label'], 45)
-            string(c.get('description', ''), 100)
-            visit(c['component'], (*SELECTS, 4, 19, 21, 22, 23, 28))
-        elif kind in (24, 25):
-            menu = kind == 25
-            count = 0
-            for group in array(c['groups'] if menu else c['items'], 8 if menu else 10, 1):
-                if not menu or 'label' in group:
-                    string(group['label'], 80 if menu else 100, 1)
-                if 'description' in group:
-                    string(group['description'], 100, 1)
-                for child in array(group['components'], 8 if menu else 40, 1):
-                    visit(child, (26,) if menu else LAYOUT)
-                    count += 1
-            check(not menu or count <= 8, 'Too many menu actions')
-        elif kind == 28:
-            integer(c.get('default', 0), 0, 0xFFFFFF)
-        check(('custom_id' in c) == interactive, 'Unexpected or missing custom_id')
-        if interactive:
-            key = string(c['custom_id'], 100, 1)
-            check(key not in names, 'Duplicate custom_id')
-            names[key] = c
-
-    allowed = (10, 18) + ((1,) if legacy_modal else ()) if modal else LAYOUT + (17, 24) if v2 else (1,)
-    for index, item in enumerate(array(items, 40 if v2 else 5, int(modal))):
-        items[index] = deepcopy(item)
-        visit(items[index], allowed)
-    check(len(nodes) <= 40 and total <= 4000, 'Component or text budget exceeded')
-    ids = [integer(c.get('id', 0), 0, 2**32 - 1) for c in nodes]
-    used = set(ids) - {0}
-    check(len(used) == sum(bool(i) for i in ids), 'Duplicate component ID')
-    next_id = 1
-    for node in nodes:
-        if not node.get('id'):
-            while next_id in used:
-                next_id += 1
-            node['id'] = next_id
-            next_id += 1
-    return names
 
 
 def choices(items, kind=None):
@@ -198,7 +54,27 @@ def choices(items, kind=None):
     return length
 
 
+LOCALES = set(
+    (
+        'id da de en-GB en-US es-ES es-419 fr hr it lt hu nl no pl pt-BR ro fi sv-SE '
+        'vi tr cs el bg ru uk hi th zh-CN ja zh-TW ko'
+    ).split()
+)
+
+
+def project_localizations(data, locale):
+    for key in ('name', 'description'):
+        translations = data.pop(key + '_localizations', None)
+        if translations and locale in translations:
+            data[key + '_localized'] = translations[locale]
+    for key in ('options', 'choices'):
+        for child in data.get(key, []):
+            project_localizations(child, locale)
+
+
 def localized(data, field, maximum, slash=False):
+    translations = data.get(field + '_localizations')
+    check(translations is None or isinstance(translations, dict) and translations.keys() <= LOCALES, 'Invalid localizations')
     values = [data[field], *(data.get(field + '_localizations') or {}).values()]
     for value in values:
         string(value, maximum, 1)
@@ -206,7 +82,7 @@ def localized(data, field, maximum, slash=False):
             check(
                 value == value.lower()
                 and all(
-                    c in '-_ʼ'
+                    c in '-_ÃŠÂ¼'
                     or unicodedata.category(c)[0] in 'LN'
                     or unicodedata.name(c, '').startswith(('DEVANAGARI ', 'THAI '))
                     for c in value
@@ -247,10 +123,62 @@ def options(items, parent=0):
         if 'min_length' in item or 'max_length' in item:
             check(kind == 3, 'Expected string option')
             integer(item.get('min_length', 0), 0, integer(item.get('max_length', 6000), 1, 6000))
+        if 'channel_types' in item:
+            check(
+                kind == 7
+                and isinstance(item['channel_types'], list)
+                and all(
+                    type(t) is int and t in (0, 1, 2, 3, 4, 5, 10, 11, 12, 13, 14, 15, 16) for t in item['channel_types']
+                ),
+                'Invalid channel types',
+            )
         if 'file_types' in item:
             check(kind == 11, 'Expected attachment option')
             file_types(item)
     return length
+
+
+GLOBAL_FIELDS = {'contexts', 'integration_types', 'dm_permission'}
+COMMAND_FIELDS = GLOBAL_FIELDS | {
+    'name',
+    'name_localizations',
+    'description',
+    'description_localizations',
+    'options',
+    'default_member_permissions',
+    'default_permission',
+    'nsfw',
+    'handler',
+    'type',
+}
+
+
+def command_request(entry, guild, *, bulk, ignore_guild_contexts, accept_null_contexts):
+    check(isinstance(entry, dict), 'Expected a command')
+    allowed = COMMAND_FIELDS | ({'id', 'application_id', 'version', 'guild_id'} if bulk else set())
+    check(entry.keys() <= allowed, 'Unknown command field')
+    data = {key: deepcopy(value) for key, value in entry.items() if key in COMMAND_FIELDS}
+    if guild:
+        check(ignore_guild_contexts or not GLOBAL_FIELDS.intersection(data), 'Global-only command field')
+        for key in GLOBAL_FIELDS:
+            data.pop(key, None)
+    if accept_null_contexts:
+        for key in ('contexts', 'integration_types'):
+            if data.get(key) is None:
+                data.pop(key, None)
+    if 'id' in entry:
+        check(type(entry['id']) in (str, int) and re.fullmatch('[0-9]{1,20}', str(entry['id'])), 'Invalid command ID')
+    return data
+
+
+def command_response(data, ident, application, version, guild):
+    # A request can reset dm_permission with null. An object may omit it but cannot emit null.
+    result = dict(data, id=ident, application_id=application, version=version)
+    if guild:
+        result['guild_id'] = guild
+    if result.get('dm_permission') is None:
+        result.pop('dm_permission', None)
+    return result
 
 
 def validate_command(data, guild, activities):
@@ -265,66 +193,19 @@ def validate_command(data, guild, activities):
         length += localized(data, 'description', 100)
     else:
         check(data.setdefault('description', '') == '', 'Unexpected menu description')
+        check(data.get('description_localizations') is None, 'Menu description localizations')
     for key in ('nsfw', 'dm_permission', 'default_permission'):
         if key in data:
-            check(type(data[key]) is bool or key == 'default_permission' and data[key] is None, 'Invalid command boolean')
+            check(type(data[key]) is bool or key == 'dm_permission' and data[key] is None, 'Invalid command boolean')
     for key, maximum in (('integration_types', 1), ('contexts', 2)):
-        if key in data and data[key] is not None:
+        if key in data:
             check(isinstance(data[key], list), 'Invalid command context')
             for value in data[key]:
                 integer(value, 0, maximum)
     permissions = data.setdefault('default_member_permissions', None)
-    check(permissions is None or isinstance(permissions, str) and permissions.isdigit(), 'Bad permissions')
+    check(permissions is None or isinstance(permissions, str) and re.fullmatch(r'[0-9]+', permissions), 'Bad permissions')
     check(length + options(data.get('options', [])) <= 8000, 'Command too large')
     return kind, data['name']
-
-
-def embeds(items):
-    total = 0
-    for item in array(items, 10):
-        fields = [(item, 'title', 256), (item, 'description', 4096)]
-        for part, key, limit in (('footer', 'text', 2048), ('author', 'name', 256)):
-            if part in item:
-                fields.append((item[part], key, limit))
-        for entry in array(item.get('fields', []), 25):
-            fields.extend([(entry, 'name', 256), (entry, 'value', 1024)])
-        for source, key, limit in fields:
-            if source is not item or key in source:
-                source[key] = string(source[key].strip(), limit)
-                total += len(source[key])
-        item['type'] = 'rich'
-        for key in ('provider', 'video'):
-            item.pop(key, None)
-    check(total <= 6000, 'Embeds too large')
-
-
-def mentions(message, allowed, webhook):
-    text = message['content']
-
-    def collect(value):
-        if isinstance(value, list):
-            return ''.join(map(collect, value))
-        if isinstance(value, dict):
-            if value.get('type') == 10:
-                return value['content']
-            return collect(list(value.values()))
-        return ''
-
-    if message['flags'] & V2:
-        text = collect(message['components'])
-    if allowed is None:
-        allowed = {'parse': ['users'] if webhook else ['users', 'roles', 'everyone']}
-    parse = allowed.get('parse', [])
-    check(isinstance(parse, list) and set(parse) <= {'users', 'roles', 'everyone'}, 'Invalid mentions')
-    for key, pattern in (('users', r'<@!?([0-9]+)>'), ('roles', r'<@&([0-9]+)>')):
-        ids = array(allowed.get(key) or [], 100)
-        check(not (ids and key in parse), 'Conflicting mentions')
-        found = [i for i in dict.fromkeys(re.findall(pattern, text)) if key in parse or i in ids]
-        if key == 'users':
-            message['mentions'] = [payloads.user(i) for i in found]
-        else:
-            message['mention_roles'] = found
-    message['mention_everyone'] = 'everyone' in parse and ('@everyone' in text or '@here' in text)
 
 
 @dataclass
@@ -334,6 +215,7 @@ class Response:
     accepted: int = 0
     original: str = ''
     followups: set = field(default_factory=set)
+    completions: int = 0
     modal: dict = field(default_factory=dict)
     trigger: dict = field(default_factory=dict)
 
@@ -372,7 +254,20 @@ class Interactions:
         modal_updates=True,
         daily_window=0,
         callback_types=None,
-        accept_null_content=False,
+        accept_null_content=True,
+        numeric_original=True,
+        bulk_match_name=True,
+        bulk_change_type=False,
+        global_daily_limit=False,
+        accept_null_contexts=False,
+        ignore_guild_contexts=False,
+        locale=None,
+        error_policy=None,
+        callback_details=True,
+        pre_ack_code=10015,
+        post_after_delete=True,
+        channel_contexts=None,
+        upload_limit=DEFAULT_UPLOAD,
     ):
         check(late_code in (40060, 10062) and expired_code in (10015, 50027), 'Unknown error policy')
         self.app = str(application_id)
@@ -389,11 +284,25 @@ class Interactions:
         self.daily_window = daily_window
         self.callback_types = callback_types or {}
         self.accept_null_content = accept_null_content
-        self.messages: dict[str, dict] = {}
+        self.numeric_original = numeric_original
+        self.bulk_match_name = bulk_match_name
+        self.bulk_change_type = bulk_change_type
+        self.global_daily_limit = global_daily_limit
+        self.accept_null_contexts = accept_null_contexts
+        self.ignore_guild_contexts = ignore_guild_contexts
+        self.locale = locale
+        self.error_policy = error_policy
+        self.callback_details = callback_details
+        self.pre_ack_code = pre_ack_code
+        self.post_after_delete = post_after_delete
+        self.channel_contexts = channel_contexts or {}
+        self.upload_limit = upload_limit
+        self.store = MessageStore()
+        self.messages = self.store.messages
         self.responses: dict[str, Response] = {}
         self.commands: dict[str, dict] = {}
         self.creates: dict[tuple, int] = {}
-        self.events = []
+        self.events = self.store.events
         self.requests = []
         self.violations = []
         self._last = 0
@@ -434,25 +343,25 @@ class Interactions:
         ident = self._id(at)
         guild = guild_id is not None
         channel = payloads.channel(channel_id, type=0 if guild else 1, permissions='0')
-        event: dict = dict(
-            payloads.interaction(
-                ident,
-                type=kind,
-                **({'data': data} if data is not None else {}),
-                application_id=self.app,
-                user=payloads.user(user_id),
-                channel_id=str(channel_id),
-                channel=channel,
-                token=f'interaction-{ident}',
-                authorizing_integration_owners=owners if owners is not None else {'0': str(guild_id) if guild else '0'},
-                app_permissions='0' if guild else str(0x4000 | 0x8000 | 0x20000 | 0x40000),
-                context=0 if guild else 1,
-                attachment_size_limit=20 << 20,
-            )
+        fields: dict = dict(
+            type=kind,
+            **({'data': data} if data is not None else {}),
+            application_id=self.app,
+            channel_id=str(channel_id),
+            channel=channel,
+            token=f'interaction-{ident}',
+            authorizing_integration_owners=owners if owners is not None else {'0': str(guild_id) if guild else '0'},
+            app_permissions='0' if guild else str(0x4000 | 0x8000 | 0x20000 | 0x40000),
+            context=0 if guild else 1,
+            attachment_size_limit=self.upload_limit,
         )
         if guild:
-            event.pop('user', None)
-            event.update(guild_id=str(guild_id), guild_locale='en-US', member=payloads.member(user_id, permissions='0'))
+            member = payloads.member(user_id, permissions='0')
+            member.pop('pending', None)
+            fields.update(guild_id=str(guild_id), guild_locale='en-US', member=member)
+        else:
+            fields['user'] = payloads.user(user_id)
+        event = payloads.interaction(ident, **fields)
         if kind == 1:
             event.pop('data', None)
             event.pop('locale', None)
@@ -471,11 +380,29 @@ class Interactions:
     def replay(self, token):
         return deepcopy(self.responses[token].event)
 
-    def click(self, now, message_id, custom_id, *, values=None, resolved=None, user_id=1, **kwargs):
+    def click(self, now, message_id, custom_id, *, values=None, resolved=None, user_id=None, **kwargs):
         message = self.messages[str(message_id)]
+        context = deepcopy(self.store.sources[str(message_id)].context)
+        actor = context.pop('user_id', 1)
+        if user_id is None:
+            user_id = actor
+        if str(user_id) != str(actor):
+            context.pop('member', None)
+            context.pop('user', None)
+        if 'guild_id' in kwargs and kwargs['guild_id'] != context.get('guild_id'):
+            for key in ('channel', 'member', 'user', 'context', 'guild_locale', 'app_permissions', 'owners'):
+                context.pop(key, None)
+        if 'channel_id' in kwargs:
+            context.pop('channel', None)
+        context.setdefault('channel_id', message['channel_id'])
+        context.update(kwargs)
         if message['flags'] & EPHEMERAL:
             check(message['interaction_metadata']['user']['id'] == str(user_id), 'Private message')
-        node = components(deepcopy(message['components']), v2=bool(message['flags'] & V2))[custom_id]
+        node = components(
+            deepcopy(message['components']),
+            v2=bool(message['flags'] & V2),
+            filenames={a['filename'] for a in message['attachments']},
+        )[custom_id]
         check(not node.get('disabled'), 'Disabled component')
         data: dict = dict(component_type=node['type'], custom_id=custom_id, id=node['id'])
         if node['type'] in SELECTS:
@@ -485,9 +412,7 @@ class Interactions:
             else:
                 check(isinstance(resolved, dict), 'Missing resolved entities')
                 data['resolved'] = resolved
-        return self.deliver(
-            now, kind=3, source=message_id, data=data, user_id=user_id, channel_id=message['channel_id'], **kwargs
-        )
+        return self.deliver(now, kind=3, source=message_id, data=data, user_id=user_id, **context)
 
     def submit(self, now, token, answers, *, resolved=None):
         response = self.responses[token]
@@ -540,35 +465,50 @@ class Interactions:
             data=data,
             source=event.get('message', {}).get('id'),
             trigger=meta,
-            user_id=meta['user']['id'],
-            channel_id=event['channel_id'],
-            guild_id=event.get('guild_id'),
-            owners=event['authorizing_integration_owners'],
+            **self._context(event),
         )
 
-    def request(self, method, path, query, body, now) -> tuple:
+    @staticmethod
+    def _context(event):
+        fields = (
+            'guild_id',
+            'guild_locale',
+            'channel',
+            'channel_id',
+            'user',
+            'member',
+            'locale',
+            'context',
+            'app_permissions',
+            'attachment_size_limit',
+        )
+        result = {key: deepcopy(event[key]) for key in fields if key in event}
+        actor = event['user'] if 'user' in event else event['member']['user']
+        result.update(owners=deepcopy(event['authorizing_integration_owners']), user_id=actor['id'])
+        return result
+
+    def handle(self, method, path, query, body, now, files=None) -> tuple:
         """Return (status, headers, body). The input path starts after the API version."""
         at = now()
         try:
-            status, result = self._route(method, path, query, deepcopy(body), at)
+            status, result = self._route(method, path, query, deepcopy(body), at, files)
         except (Invalid, KeyError, AttributeError, TypeError, IndexError) as exc:
             error = exc if isinstance(exc, Invalid) else Invalid(f'Invalid field: {exc}')
+            if self.error_policy:
+                error = self.error_policy(method, path, error)
             status, result = error.status, {'code': error.code, 'message': str(error)}
             self.violations.append((error.code, method, path, str(error)))
         self.requests.append((method, path, dict(query), deepcopy(body), at, status))
         output: Any = deepcopy(result)
-        if status == 200 and isinstance(output, dict):
-            message = output.get('resource', {}).get('message') if path.endswith('/callback') else output
-            if message and 'embeds' in message and message.get('flags', 0) & 4:
-                message['embeds'] = []
         return status, {} if status == 204 else {'Content-Type': 'application/json'}, output
 
-    def _route(self, method, path, query, body, at):
+    def _route(self, method, path, query, body, at, files):
         if method == 'GET':
             if path == '/users/@me':
                 return 200, self.user
             if path in ('/oauth2/applications/@me', '/applications/@me'):
-                return 200, payloads.application(self.app, bot=self.user, flags=1 << 17 if self.activities else 0)
+                flags = 1 << 17 if self.activities else 0
+                return 200, payloads.application(self.app, bot=self.user, flags=flags, flags_new=str(flags))
         command = re.fullmatch(r'/applications/(\d+)(?:/guilds/(\d+))?/commands(?:/(\d+))?', path)
         if command:
             check(command[1] == self.app, 'Unknown application', 10002, 404)
@@ -576,7 +516,7 @@ class Interactions:
         channel = re.fullmatch(r'/channels/(\d+)/messages(?:/(\d+))?', path)
         if channel:
             if not channel[2] and method == 'POST':
-                return 200, self._write(body, at, channel[1])
+                return 200, self._write(body, at, channel[1], files=files)
             message = self.messages.get(channel[2])
             check(
                 message and message['channel_id'] == channel[1] and not message['flags'] & EPHEMERAL,
@@ -584,17 +524,18 @@ class Interactions:
                 10008,
                 404,
             )
-            return self._existing(method, message, body, at)
+            return self._existing(method, message, body, at, files=files)
         callback = re.fullmatch(r'/interactions/(\d+)/([^/]+)/callback', path)
         if callback and method == 'POST':
             response = self.responses.get(callback[2])
             check(response and response.event['id'] == callback[1], 'Unknown interaction', 10062, 404)
-            return self._callback(response, body, query, at)
+            return self._callback(response, body, query, at, files)
         hook = re.fullmatch(r'/webhooks/(\d+)/([^/]+)(?:/messages/(@original|\d+))?', path)
         if hook:
             response = self.responses.get(hook[2])
-            check(hook[1] == self.app and response and response.accepted, 'Unknown webhook', 10015, 404)
-            return self._webhook(response, method, hook[3], body, query, at)
+            check(hook[1] == self.app and response, 'Unknown webhook', 10015, 404)
+            check(response and response.accepted, 'Unacknowledged interaction', self.pre_ack_code, 404)
+            return self._webhook(response, method, hook[3], body, query, at, files)
         raise Invalid('Unknown route', 0, 404)
 
     def _expired(self, response, at, seconds):
@@ -604,7 +545,7 @@ class Interactions:
             age = Fraction(at) - Fraction(response.started)
         return age > seconds if self.inclusive else age >= seconds
 
-    def _callback(self, response, body, query, at):
+    def _callback(self, response, body, query, at, files):
         late = self._expired(response, at, 3)
         if response.accepted and (not late or self.late_code == 40060):
             raise Invalid('Already acknowledged', 40060)
@@ -625,6 +566,7 @@ class Interactions:
         check(type(code) is int and code in allowed, 'Invalid callback for interaction')
         data = body.get('data', {})
         check(isinstance(data, dict), 'Invalid callback data')
+        check(not files or code in (4, 7), 'Unexpected upload')
         info = {'id': event['id'], 'type': kind}
         result = {'interaction': info}
         if code in (4, 5, 6, 7):
@@ -633,14 +575,14 @@ class Interactions:
                     raise Invalid('Unknown message', 10008, 404)
                 message = self.messages[event['message']['id']]
                 if code == 7:
-                    message = self._write(data, at, event['channel_id'], response, previous=message)
+                    message = self._write(data, at, event['channel_id'], response, previous=message, files=files)
             else:
                 if code == 5:
                     check(
                         set(data) <= {'flags'} and type(data.get('flags', 0)) is int and data.get('flags', 0) in (0, 64),
                         'Defer accepts only ephemeral',
                     )
-                message = self._write(data, at, event['channel_id'], response, loading=code == 5)
+                message = self._write(data, at, event['channel_id'], response, loading=code == 5, files=files)
             response.original = message['id']
             info.update(
                 response_message_id=message['id'],
@@ -659,19 +601,26 @@ class Interactions:
         elif code == 12:
             info['activity_instance_id'] = self._id(at)
             result['resource'] = {'type': 12, 'activity_instance': {'id': info['activity_instance_id']}}
+        if not self.callback_details:
+            result['interaction'] = {'id': event['id'], 'type': kind}
         if include:
             payloads.validate('interaction_callback_response', result)
         response.accepted = code
         return (200, result) if include else (204, None)
 
-    def _webhook(self, response, method, ident, data, query, at):
+    def _webhook(self, response, method, ident, data, query, at, files):
         if self._expired(response, at, 900):
             if self.expired_code == 50027:
                 raise Invalid('Invalid webhook token', 50027, 401)
             raise Invalid('Unknown webhook', 10015, 404)
         if ident:
             original = ident == '@original'
-            check(original or ident in response.followups, 'Unknown message', 10008, 404)
+            check(
+                original or ident in response.followups or (self.numeric_original and ident == response.original),
+                'Unknown message',
+                10008,
+                404,
+            )
             message = self.messages.get(response.original if original else ident)
             check(
                 message and (self.loading_get or method != 'GET' or not message['flags'] & LOADING),
@@ -679,151 +628,74 @@ class Interactions:
                 10008,
                 404,
             )
-            return self._existing(method, message, data, at, response)
+            return self._existing(method, message, data, at, response, files=files)
         check(method == 'POST', 'Expected follow-up POST')
         check('thread_id' not in query and not {'username', 'avatar_url'}.intersection(data), 'Unsupported override')
         previous = self.messages.get(response.original)
+        check(self.post_after_delete or previous or not response.original, 'Unknown message', 10008, 404)
         completing = bool(previous and previous['flags'] & LOADING)
         event = response.event
         if set(event['authorizing_integration_owners']) == {'1'}:
-            check(len(response.followups) < 5, 'Follow-up limit reached', 40094)
-        message = self._write(data, at, event['channel_id'], response, previous=previous if completing else None, post=True)
-        if not completing or self.count_completion:
+            check(len(response.followups) + response.completions < 5, 'Follow-up limit reached', 40094)
+        message = self._write(
+            data, at, event['channel_id'], response, previous=previous if completing else None, post=True, files=files
+        )
+        if not completing:
             response.followups.add(message['id'])
+        elif self.count_completion:
+            response.completions += 1
         return 200, message
 
-    def _existing(self, method, message, data, at, response=None):
+    def _existing(self, method, message, data, at, response=None, *, files=None):
         if method == 'GET':
             return 200, message
         if method == 'DELETE':
-            del self.messages[message['id']]
-            if not message['flags'] & EPHEMERAL:
-                self.events.append(('MESSAGE_DELETE', dict(id=message['id'], channel_id=message['channel_id'])))
+            self.store.delete(message)
             return 204, None
         check(method == 'PATCH', 'Expected GET, PATCH or DELETE')
-        return 200, self._write(data, at, message['channel_id'], response, previous=message)
+        return 200, self._write(data, at, message['channel_id'], response, previous=message, files=files)
 
-    def _write(self, data, at, channel, response=None, *, previous=None, loading=False, post=False):
-        check(isinstance(data, dict), 'Expected a message object')
-        flags = data.get('flags', 0)
-        check(type(flags) is int, 'Invalid flags')
-        if previous:
-            check(not previous['flags'] & VOICE, 'Voice messages cannot be edited', 50162)
-        if not previous or post:
-            mask = 4 | SILENT | V2 | (EPHEMERAL if response else 0) | (0 if post else VOICE)
-            check(not flags & ~mask, 'Invalid message flags')
-        msg: dict
-        if previous:
-            msg = deepcopy(previous)
-            if 'flags' in data:
-                msg['flags'] = (msg['flags'] & ~4) | (flags & (4 | V2))
-            msg['flags'] &= ~LOADING
-            msg['edited_timestamp'] = datetime.datetime.fromtimestamp(
-                at if at >= 1420070400 else 1700000000 + at, datetime.timezone.utc
-            ).isoformat()
-        else:
-            msg = dict(
-                payloads.message(
-                    self._id(at),
-                    author=self.user,
-                    channel_id=channel,
-                    components=[],
-                    flags=flags | (LOADING if loading else 0),
-                )
-            )
-            if response:
+    def _write(self, data, at, channel, response=None, *, previous=None, loading=False, post=False, files=None):
+        fields: dict = {}
+        context = self.channel_contexts.get(channel, {})
+        if response:
+            check('message_reference' not in data, 'Unexpected reference')
+            context = self._context(response.event)
+            if not previous:
                 meta = response.metadata()
-                msg.update(application_id=self.app, webhook_id=self.app, interaction_metadata=meta)
+                fields.update(application_id=self.app, webhook_id=self.app, interaction_metadata=meta)
                 if post and response.original:
                     meta['original_response_message_id'] = response.original
                 if not post and meta['type'] == 2:
-                    msg['type'] = 23 if response.event['data']['type'] in (2, 3) else 20
+                    fields['type'] = 23 if response.event['data']['type'] in (2, 3) else 20
                     if 'target_message_id' in meta:
-                        msg['message_reference'] = dict(channel_id=channel, message_id=meta['target_message_id'])
-                        msg['referenced_message'] = response.event['data']['resolved']['messages'][meta['target_message_id']]
+                        fields['message_reference'] = dict(channel_id=channel, message_id=meta['target_message_id'])
+                        fields['referenced_message'] = response.event['data']['resolved']['messages'][
+                            meta['target_message_id']
+                        ]
                 if meta['type'] == 3:
-                    msg['message_reference'] = dict(channel_id=channel, message_id=meta['interacted_message_id'])
-            if 'message_reference' in data and not response:
-                ref = data['message_reference']
-                target = self.messages.get(str(ref['message_id']))
-                check(
-                    target and target['channel_id'] == channel or not ref.get('fail_if_not_exists', True),
-                    'Unknown message',
-                    10008,
-                    404,
-                )
-                if target:
-                    msg.update(type=19, message_reference=dict(channel_id=channel, message_id=target['id']))
-            if 'nonce' in data:
-                check(type(data['nonce']) in (str, int) and len(str(data['nonce'])) <= 25, 'Bad nonce')
-                msg['nonce'] = data['nonce']
-            check(type(data.get('tts', False)) is bool, 'Invalid tts')
-            msg['tts'] = data.get('tts', False)
-        for key, empty in (('content', ''), ('components', []), ('embeds', []), ('attachments', [])):
-            if key in data:
-                msg[key] = (
-                    empty if data[key] is None and (previous or key == 'content' and self.accept_null_content) else data[key]
-                )
-        if 'poll' in data:
-            check(not previous or not data['poll'] or previous['flags'] & LOADING, 'Only deferred polls can be added')
-            if data['poll'] is None:
-                msg.pop('poll', None)
-            else:
-                check(isinstance(data['poll'], dict), 'Invalid poll')
-                msg['poll'] = data['poll']
-        string(msg['content'], 2000)
-        embeds(msg['embeds'])
-        if 'attachments' in data:
-            existing = {a['id']: a for a in previous['attachments']} if previous else {}
-            attachments = []
-            for item in array(msg['attachments'], 10):
-                key = str(item['id'])
-                if key in existing:
-                    attachment = deepcopy(existing[key])
-                else:
-                    name = item['filename']
-                    check(isinstance(name, str), 'Invalid filename')
-                    ident = self._id(at)
-                    url = f'https://cdn.invalid/{ident}/{name}'
-                    attachment = dict(id=ident, filename=name, size=item.get('size', 0), url=url, proxy_url=url)
-                if 'description' in item:
-                    attachment['description'] = string(item['description'], 1024)
-                if msg['flags'] & VOICE:
-                    check(
-                        type(item.get('duration_secs')) in (int, float) and isinstance(item.get('waveform'), str),
-                        'Missing voice metadata',
-                        50161,
-                    )
-                    attachment.update(duration_secs=item['duration_secs'], waveform=item['waveform'])
-                attachments.append(attachment)
-            msg['attachments'] = attachments
-        if msg['flags'] & VOICE:
-            check(len(msg['attachments']) == 1, 'One audio attachment required', 50160)
-            check(not any(msg.get(k) for k in ('content', 'embeds', 'components', 'poll')), 'Extra voice content', 50159)
-        v2 = bool(msg['flags'] & V2)
-        if v2:
-            check(
-                not any(msg.get(k) for k in ('content', 'embeds', 'poll'))
-                and not data.get('sticker_ids')
-                and not (response and msg['attachments']),
-                'V2 message cannot contain other content',
-            )
-        components(msg['components'], v2=v2)
-        check(
-            loading or any(msg.get(k) for k in ('content', 'embeds', 'components', 'attachments', 'poll')),
-            'Cannot send an empty message',
-            50006,
+                    fields['message_reference'] = dict(channel_id=channel, message_id=meta['interacted_message_id'])
+        mask = 4 | V2
+        if not previous or post:
+            mask |= SILENT | (EPHEMERAL if response else 0) | (0 if post else VOICE)
+        return self.store.write(
+            data,
+            at,
+            channel,
+            self._id,
+            previous=previous,
+            author=self.user,
+            fields=fields,
+            context=context,
+            defaults=('users',) if response else ALL_MENTIONS,
+            files=files,
+            mask=mask,
+            limit=context.get('attachment_size_limit', self.upload_limit),
+            loading=loading,
+            allow_null=self.accept_null_content,
+            allow_stickers=not response,
+            v2_files=not response,
         )
-        if 'content' in data or v2 and 'components' in data:
-            mentions(msg, data.get('allowed_mentions'), response is not None)
-        try:
-            payloads.validate('message', msg)
-        except ValueError as exc:
-            raise Invalid(str(exc)) from exc
-        self.messages[msg['id']] = msg
-        if not msg['flags'] & EPHEMERAL:
-            self.events.append(('MESSAGE_UPDATE' if previous else 'MESSAGE_CREATE', deepcopy(msg)))
-        return msg
 
     def _commands(self, method, guild, ident, body, query, at):
         current = self.commands.get(guild, {})
@@ -835,13 +707,12 @@ class Interactions:
                 del current[ident]
                 return 204, None
             check(method == 'PATCH' and isinstance(body, dict) and 'type' not in body, 'Expected command edit')
-            body = {**current[ident], **body, 'id': ident}
+
         elif method == 'GET':
             result = deepcopy(list(current.values()))
             if not boolean(query.get('with_localizations', False)):
                 for command in result:
-                    command.pop('name_localizations', None)
-                    command.pop('description_localizations', None)
+                    project_localizations(command, self.locale)
             return 200, result
         else:
             check(method in ('POST', 'PUT'), 'Expected command create or overwrite')
@@ -854,22 +725,27 @@ class Interactions:
         created = 0
         for entry in batch:
             # A Python fixture can reuse the same dict for multiple JSON objects.
-            cmd = deepcopy(entry)
+            cmd = command_request(
+                entry,
+                guild,
+                bulk=bulk,
+                ignore_guild_contexts=self.ignore_guild_contexts,
+                accept_null_contexts=self.accept_null_contexts,
+            )
+            if ident:
+                cmd = {**{k: v for k, v in deepcopy(current[ident]).items() if k in COMMAND_FIELDS}, **cmd}
             key = validate_command(cmd, guild, self.activities)
-            old = cmd.get('id') if bulk or ident else None
+            old = entry.get('id') if bulk else ident
             if old is None:
-                old = by_name.get(key)
+                old = by_name.get(key) if not bulk or self.bulk_match_name else None
             else:
                 old = str(old)
                 check(old in current, 'Unknown command', 10063, 404)
+                check(self.bulk_change_type or current[old]['type'] == key[0], 'Command type changed')
             new_id = old or self._id(at)
             check(not bulk or new_id not in pending, 'Duplicate command ID', 40041)
             created += int(not old)
-            cmd.update(id=new_id, application_id=self.app, version=self._id(at))
-            if guild:
-                cmd['guild_id'] = guild
-            else:
-                cmd.pop('guild_id', None)
+            cmd = command_response(cmd, new_id, self.app, self._id(at), guild)
             pending[new_id] = cmd
             result.append(cmd)
         keys = {(c['type'], c['name']) for c in pending.values()}
@@ -878,7 +754,8 @@ class Interactions:
             check(sum(k == kind for k, _ in keys) <= maximum, 'Too many commands', 30032)
         day = (guild, (at - self.daily_window) // 86400)
         total = self.creates.get(day, 0) + created
-        check(total <= 200, 'Daily command create limit', 30034)
+        if guild or self.global_daily_limit:
+            check(total <= 200, 'Daily command create limit', 30034)
         self.creates[day] = total
         self.commands[guild] = pending
         return (200, result) if bulk else (201 if created else 200, result[0])
