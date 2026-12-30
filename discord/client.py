@@ -724,6 +724,14 @@ class Client:
             'initial': True,
             'shard_id': self.shard_id,
         }
+
+        def next_attempt(resume: bool) -> None:
+            if self.ws is None:
+                return
+            ws_params.update(sequence=self.ws.sequence, session=self.ws.session_id, resume=resume)
+            if resume:
+                ws_params['gateway'] = self.ws.gateway
+
         while not self.is_closed():
             ws = None
             try:
@@ -735,9 +743,7 @@ class Client:
             except ReconnectWebSocket as e:
                 _log.debug('Got a request to %s the websocket.', e.op)
                 self.dispatch('disconnect')
-                ws_params.update(sequence=self.ws.sequence, resume=e.resume, session=self.ws.session_id)
-                if e.resume:
-                    ws_params['gateway'] = self.ws.gateway
+                next_attempt(e.resume)
                 continue
             except (
                 OSError,
@@ -762,13 +768,7 @@ class Client:
 
                 # If we get connection reset by peer then try to RESUME
                 if self.ws is not None and isinstance(exc, OSError) and exc.errno in (54, 10054):
-                    ws_params.update(
-                        sequence=self.ws.sequence,
-                        gateway=self.ws.gateway,
-                        initial=False,
-                        resume=True,
-                        session=self.ws.session_id,
-                    )
+                    next_attempt(True)
                     continue
 
                 # We should only get this when an unhandled close code happens,
@@ -785,18 +785,10 @@ class Client:
                 retry = backoff.delay()
                 _log.exception('Attempting a reconnect in %.2fs', retry)
                 await asyncio.sleep(retry)
-                if self.ws is None:
-                    # The first connection failed, so there's nothing to resume.
-                    continue
                 # Always try to RESUME the connection
                 # If the connection is not RESUME-able then the gateway will invalidate the session.
                 # This is apparently what the official Discord client does.
-                ws_params.update(
-                    sequence=self.ws.sequence,
-                    gateway=self.ws.gateway,
-                    resume=True,
-                    session=self.ws.session_id,
-                )
+                next_attempt(True)
 
     async def close(self) -> None:
         """|coro|
