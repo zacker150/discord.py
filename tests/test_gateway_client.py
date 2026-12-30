@@ -10,6 +10,7 @@ import pytest
 import pytest_asyncio
 
 import discord
+from discord import app_commands
 from discord.gateway import KeepAliveHandler
 
 from fake_gateway_server import (
@@ -20,6 +21,7 @@ from fake_gateway_server import (
     RESUME_HOST,
     Client,
     FakeGateway,
+    ShardedClient,
     ended,
     refuse_login,
     settle,
@@ -59,6 +61,22 @@ def held_client(gateway, hook, cls=HeldClient):
     return gateway.client(lambda **options: cls(hook, gate, **options)), gate
 
 
+class Cleanup(app_commands.Translator):
+    def __init__(self, run):
+        self.run = run
+
+    async def translate(self, string, locale, context):
+        return None
+
+    async def unload(self):
+        await self.run()
+
+
+async def clean_up_with(client, run):
+    """Await run() while the client closes, before its connection is closed."""
+    await app_commands.CommandTree(client).set_translator(Cleanup(run))
+
+
 async def closed(client, task):
     await client.close()
     await ended(task, 'start() to return')
@@ -80,6 +98,60 @@ async def test_fallback_after_a_5xx_asks_for_the_same_format(gateway):
     assert first.query.keys() == {'v', 'encoding', 'compress'}
     assert second.query == first.query
     await closed(client, task)
+
+
+# CancelledClose: cancelling one caller of close() cancels the closing itself
+
+
+@pytest.mark.parametrize('cancelled', [0, 1], ids=['the first', 'a later one'])
+@pytest.mark.asyncio
+async def test_closing_goes_on_when_a_caller_is_cancelled(gateway, cancelled):
+    client, gate = gateway.client(), gateway.gate()
+    await clean_up_with(client, gate)
+    task, connection = await gateway.connected(client)
+
+    callers = [asyncio.create_task(client.close())]
+    await gate.reached()
+    callers.append(asyncio.create_task(client.close()))
+    await settle()
+    impatient, patient = callers[cancelled], callers[1 - cancelled]
+    impatient.cancel()
+    await asyncio.wait([impatient])
+    assert impatient.cancelled()
+    await settle()
+    gate.open()
+
+    await ended(patient, 'the other close()')
+    await ended(task, 'start() to return')
+    await until(lambda: not connection.open, 'the connection to close')
+    await client.close()
+
+
+@pytest.mark.parametrize('cls', [Client, ShardedClient])
+@pytest.mark.asyncio
+async def test_closing_goes_on_when_async_with_is_cancelled(gateway, cls):
+    client, gate = gateway.client(cls, shard_count=1), gateway.gate()
+    await clean_up_with(client, gate)
+    leave = asyncio.Event()
+
+    async def use():
+        async with client:
+            await leave.wait()
+
+    using = asyncio.create_task(use())
+    await settle()
+    task, connection = await gateway.connected(client)
+    closing = asyncio.create_task(client.close())
+    await gate.reached()
+    leave.set()
+    await settle()
+    using.cancel()
+    await asyncio.wait([using])
+    gate.open()
+
+    await ended(closing, 'close()')
+    await ended(task, 'start() to return')
+    await until(lambda: not connection.open, 'the connection to close')
 
 
 # DispatchAfterClose: connect() dies of an AttributeError if it dispatches an event after close()
@@ -294,6 +366,21 @@ async def test_privileged_intents_required_closes_the_client(gateway):
     assert [session.closed for session in gateway.http_sessions] == [True]
 
 
+# CloseWaitsForItself: a cleanup that calls close() makes the closing wait for itself. Without the fix for
+# CancelledClose this is a RuntimeError, which is one way to get CloseStepRaises
+
+
+@pytest.mark.asyncio
+async def test_cleanup_calls_close(gateway):
+    client = gateway.client()
+    await clean_up_with(client, lambda: client.close())
+    task, connection = await gateway.connected(client)
+
+    await ended(asyncio.create_task(client.close()), 'close()')
+    await ended(task, 'start() to return')
+    await until(lambda: not connection.open, 'the connection to close')
+
+
 # What works and has to stay that way
 
 
@@ -332,6 +419,27 @@ async def test_dispatch_from_another_thread(gateway, own_loop):
     await until(lambda: not thread.is_alive(), 'the thread')
     assert where == [(threading.current_thread(), asyncio.get_running_loop())]
     await closed(client, task)
+
+
+@pytest.mark.parametrize(
+    ('hook', 'wait'),
+    # before_identify_hook that waits for close() is under OrphanConnection
+    [
+        ('before_identify_hook', False),
+        *((hook, wait) for hook in ('setup_hook', 'on_connect', 'on_ready') for wait in (True, False)),
+    ],
+)
+@pytest.mark.asyncio
+async def test_close_from_a_hook(gateway, hook, wait):
+    async def run(self, *args, **kwargs):
+        if wait:
+            await self.close()
+        else:
+            self.closing = asyncio.create_task(self.close())
+
+    client = gateway.client(type('Closing', (Client,), {hook: run}))
+    await ended(gateway.start(client), 'start() to return')
+    assert client.is_closed()
 
 
 @pytest.mark.filterwarnings('ignore:coroutine .* was never awaited:RuntimeWarning')

@@ -7,7 +7,8 @@ The model finds 27 bugs in the library at commit `6a4a72e4`. Each was reproduced
 described [below](#fixes), TLC finds no error within the limits listed under [Results](#results).
 
 So far, the library here has the fixes for `CloseCodeLost`, `BareFallbackUrl`, `HeartbeatReplyQueued`,
-`ThreadOutlivesLoop`, `PrivilegedLeavesOpen`, `CloseCalledTwice`, `OrphanConnection` and `DispatchAfterClose`.
+`ThreadOutlivesLoop`, `PrivilegedLeavesOpen`, `CloseCalledTwice`, `OrphanConnection`, `DispatchAfterClose`,
+`CancelledClose` and `CloseWaitsForItself`.
 
 ## How it works
 
@@ -112,7 +113,7 @@ next one goes to the default gateway.
 `CloseWaitsForItself` isn't in this table because the library at that commit doesn't have it. The `asyncio.shield` that fixes
 `CancelledClose` would add it: a cleanup such as `Translator.unload` that awaits `client.close()` would make the closing
 wait for itself forever. Without the shield that is a `RuntimeError` that leaves the socket open, one way to get
-`CloseStepRaises` (`cleanup_calls_close`). It has a config and a fix like the others.
+`CloseStepRaises` (`cleanup_calls_close`). It has a config, a fix and tests like the others.
 
 ## Fixes
 
