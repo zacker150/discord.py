@@ -23,6 +23,8 @@ DEALINGS IN THE SOFTWARE.
 """
 
 from __future__ import annotations
+
+import copyreg
 from typing import Dict, List, Optional, TYPE_CHECKING, Any, Tuple, Union
 
 if TYPE_CHECKING:
@@ -133,6 +135,9 @@ class HTTPException(DiscordException):
     code: :class:`int`
         The Discord specific error code for the failure.
     """
+
+    # An earlier attempt of the same request ended without a clear answer, so Discord may have done it already.
+    _unclear: bool = False
 
     def __init__(self, response: _ResponseType, message: Optional[Union[str, Dict[str, Any]]]):
         self.response: _ResponseType = response
@@ -293,6 +298,9 @@ class InteractionResponded(ClientException):
 
     An interaction can only respond once.
 
+    If Discord refused the response because another one was accepted while the request was under way,
+    the exception is also an :exc:`HTTPException` with the details of the refusal.
+
     .. versionadded:: 2.0
 
     Attributes
@@ -304,6 +312,19 @@ class InteractionResponded(ClientException):
     def __init__(self, interaction: Interaction):
         self.interaction: Interaction = interaction
         super().__init__('This interaction has already been responded to before')
+
+
+class _InteractionRespondedHTTPException(InteractionResponded, HTTPException):
+    # Private: users catch either base class.
+
+    def __init__(self, interaction: Interaction, error: HTTPException):
+        self.__dict__.update(error.__dict__)
+        self.interaction = interaction
+        Exception.__init__(self, *error.args)
+
+    def __reduce__(self) -> Tuple[Any, ...]:
+        # The arguments of __init__ are not in args, so the default would call it with the wrong ones
+        return copyreg.__newobj__, (type(self), *self.args), self.__dict__  # type: ignore
 
 
 class MissingApplicationID(ClientException):

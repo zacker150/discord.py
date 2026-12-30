@@ -33,6 +33,28 @@ Webhooks:
 - Allow a logging handler or response hook to send to the :class:`SyncWebhook` that is in
   use. It waited forever.
 
+Answering interactions:
+
+- Ignore every error of a deletion with ``delete_after`` or ``delay``, as documented,
+  not only an :exc:`HTTPException`. A lost connection left an error in the log.
+- Set :attr:`Interaction.command_failed` for a failed context menu command, and for a
+  hybrid command whose error handler raises.
+- Run each error handler of an application command once, even if it raises the error
+  again. It ran twice.
+- Call :meth:`app_commands.CommandTree.on_error` and :func:`.on_command_error` even if
+  the command's own error handler raises.
+- Raise :exc:`InteractionResponded` if a message or modal of another task is accepted
+  while the request is under way. It is an :exc:`HTTPException` too, as before.
+- |commands| Send a public :meth:`Context.send <.ext.commands.Context.send>` as a
+  follow-up if another task responds to the interaction first. The message was lost.
+- |commands| Run the block of :meth:`Context.typing <.ext.commands.Context.typing>` even
+  if another task responds to the interaction first.
+- |commands| Send a public :meth:`Context.send <.ext.commands.Context.send>` even if a
+  timeout or a lost connection hid that Discord had accepted a response. The user saw
+  "thinking..." and never got a message.
+- |commands| Don't raise from a public :meth:`Context.defer <.ext.commands.Context.defer>`
+  if Discord accepted it but the reply was lost, or if another task responds first.
+
 The fork requires Python 3.10 or newer and validates CI on Python 3.14.
 
 Limits and cooldowns of commands:

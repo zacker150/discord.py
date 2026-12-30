@@ -531,6 +531,7 @@ class HybridAppCommand(discord.app_commands.Command[CogT, P, T]):
         finally:
             await invocation.release()
 
+            interaction.command_failed = ctx.command_failed
             if callback_completed:
                 await command.call_after_hooks(ctx)
 
