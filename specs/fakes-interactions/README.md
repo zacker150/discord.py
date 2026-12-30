@@ -15,14 +15,51 @@ with Interactions() as api:
     token = event['token']
     callback = f"/interactions/{event['id']}/{token}/callback"
     defer = {'type': 5, 'data': {'flags': 64}}
-    assert api.request('POST', callback, {}, defer, now)[0] == 204
+    assert api.handle('POST', callback, {}, defer, now)[0] == 204
     hook = f"/webhooks/{event['application_id']}/{token}"
-    status, _, answer = api.request('POST', hook, {}, {'content': 'ready'}, now)
+    status, _, answer = api.handle('POST', hook, {}, {'content': 'ready'}, now)
     assert status == 200 and answer['flags'] == 64
     assert answer['id'] == api.responses[token].original
 ```
 
 `deliver`, `replay`, `click` and `submit` return snapshots for a gateway driver. Deliver a snapshot any number of times. The `events` list holds public message dispatches for the test to release in any order. Use the transport to gate a request before calling the handler, or to hold, replace or lose its returned reply after the write. The test adapters cover delayed replies, resets, JSON and multipart on loopback and in memory. General fault scripts, connection handling and rate limits belong to the HTTP fake.
+
+### Real client and wall-clock time
+
+A relative clock produces fixture snowflakes dated from November 2023. Real hybrid command contexts compare those timestamps against wall time and can send a channel message after deciding the interaction has expired. Use the same Unix clock for delivery and the transport. Run from the repository root with tests on PYTHONPATH. This example uses the in-memory adapter from the tests.
+
+```python
+import asyncio
+import time
+from unittest.mock import patch
+import aiohttp
+import discord
+from discord.http import Route
+from fakes.interactions import Interactions
+from test_fakes_interactions_fuzz import Memory
+
+async def example():
+    with Interactions() as api:
+        session = Memory(api, time.time)
+        with patch.object(aiohttp, 'ClientSession', return_value=session), patch.object(Route, 'BASE', 'http://memory.invalid'):
+            async with discord.Client(intents=discord.Intents.none()) as client:
+                await client.login('fixture')
+                event = api.deliver(time.time)
+                interaction = discord.Interaction(data=event, state=client._connection)
+                assert not interaction.is_expired()
+                await interaction.response.send_message('hello')
+                assert (await interaction.original_response()).content == 'hello'
+
+asyncio.run(example())
+```
+
+### Transport and message ownership
+
+The mount calls `handle(method, path, query, body, now, files=None)`. Each key in `files` is the string index from a multipart field such as `files[0]`. The value is a pair of filename and bytes. Metadata may be omitted on a file-only create. When supplied, each attachment ID must refer to one part or a retained attachment. The byte length determines size. The parser owns wire limits, including the 25 MiB channel POST request limit. Message rules enforce each file's limit, default 20 MiB, with `upload_limit` or the event's `attachment_size_limit` taking precedence. The test loopback server disables the framework's 1 MiB default.
+
+`fakes.messages.MessageStore` owns serialized messages, source context, default mention categories, hidden embeds and dispatch snapshots. Call `write(data, at, channel, new_id, author=..., fields=..., files=...)` for creation. Pass the same store's `previous` message for an edit. The ID allocator takes seconds. The caller supplies the effective author after any username and avatar overrides, resolved channel or thread ID, extra response fields, allowed flag mask and mention defaults. The caller also handles authentication, nonce reuse, component eligibility and whether `wait` returns the message or a 204. The store never reads the clock, resolves a URL or chooses a transport. Use `delete(message)` to remove both the message and its private source information.
+
+A JSON mount works with HTTP commit `739bb097`. Its dispatcher passes only five arguments. Multipart integration requires forwarding `req.files` as the sixth argument. A local dispatcher with that change accepts file-only callbacks with or without metadata, preserves all three test bytes and rejects an index that has no matching part.
 
 ## Sources
 
@@ -39,30 +76,36 @@ Retrieved 2026-12-30. SHA-256 covers the downloaded Markdown bytes.
 | M | [resources/message](https://docs.discord.com/developers/resources/message.md) | `2b6d151ae653c495801b1df76b14abbf305d19bfa38747a5ea6406b979a1a29c` |
 | E | [topics/opcodes-and-status-codes](https://docs.discord.com/developers/topics/opcodes-and-status-codes.md) | `24486ec8a97af32d8b90364c4798ad3d8166e7afe83f3c34f2cf95ab58629acb` |
 | R | [reference](https://docs.discord.com/developers/reference.md) | `b23f32afb8845839d574390451820d5bdf185699fd2262c006ca40bff84e97ac` |
+| P | [resources/application](https://docs.discord.com/developers/resources/application.md) | `d82459bd061fd3a5c74132144dd516dfa53bf6c695a0414febfc21d5eb5d5ecf` |
 
 ## Rule table
 
-Checks overlap. TLC covers the stated abstraction. Conformance includes graph replay and direct request examples. Schema checks use the shared field tables plus assertions specific to these routes. Fuzz denotes generated inputs. Each row describes the part checked. X rows and the limits below identify omissions.
+Each row groups related observations. Counts overlap. TLC applies only to the input types and fields called out below. Conformance includes graph replay and direct request examples. Schema checks use the shared field tables plus assertions specific to these routes. Fuzz denotes generated inputs. Each row describes the part checked. X rows and the limits below identify omissions.
 
 | ID | Observable rule | Page and section | Check |
 |---|---|---|---|
-| I1 | One acknowledgement per interaction, including simultaneous attempts. A retry can get 40060. | E JSON Error Codes “already been acknowledged” | TLC, conformance, fuzz |
-| I2 | The first answer must arrive within three seconds. Missing the deadline invalidates the token. | I Interaction Callback “3 seconds” | TLC, conformance, fuzz |
-| I3 | The webhook token lasts 900 seconds. With advancing time every execution reaches expiry. | I Followup Messages “15 minutes” | TLC, conformance, fuzz |
-| I4 | POST to the matching callback returns 204 by default or 200 with interaction ID and type. Only 4 and 7 carry messages. Only 12 carries an activity. | I Create Interaction Response and Interaction Callback Resource Object “204” | TLC, conformance, schema |
+| I1 | One acknowledgement per interaction. TLC checks serialized retries. Loopback races check simultaneous attempts. A retry can get 40060. | E JSON Error Codes “already been acknowledged” | TLC, conformance, fuzz |
+| I2 | The first answer must arrive within three seconds. Missing the deadline invalidates the token. TLC uses age buckets and fuzz checks the endpoints. | I Interaction Callback “3 seconds” | TLC, conformance, fuzz |
+| I3 | The webhook token lasts 900 seconds. TLC checks eventual expiry under clock fairness. Fuzz checks exact boundaries. | I Followup Messages “15 minutes” | TLC, conformance, fuzz |
+| I4 | For type 4 or 5, the callback returns 204 without a body or 200 with response metadata when requested. A type 4 result includes the message. TLC uses the 204 variant only for a public type 4. | I Create Interaction Response and Interaction Callback Resource “204” | TLC, conformance, schema |
 | I5 | Ping takes 1, autocomplete takes 8. Commands and components can open 9. Source edits 6 and 7 need a component or a submission with its message. 10 requires monetization, 12 Activities. | I Interaction Callback Type “Only valid” and O Modals “commands or message components” | conformance, schema |
 | I6 | Autocomplete allows at most 25 choices. | I Autocomplete “choices” | conformance |
-| I7 | A deferred channel response shows loading and only accepts ephemeral as a client flag. A deferred update has no loading message. | I Messages and Interaction Callback Type “loading state” | TLC, conformance |
+| I7 | A type 5 defer creates a loading message. TLC distinguishes public and ephemeral defers. Direct checks reject other client flags. | I Messages “only valid” | TLC, conformance |
 | I8 | Callback path pairs an interaction ID and its token. Each event supplies version 1, permissions, owners, size limit, locale and typed data as applicable. Guild events use member, DMs use user. | I Interaction Structure and Interaction Callback “unique token” | schema, conformance |
 | I9 | The caller can omit, repeat or reorder deliveries. Replaying an event preserves its ID and original deadline. | R Consistency “up to N times” | conformance |
 | I10 | Clicks and the resulting modal submissions carry the source message. A modal opened by a command has none. Reply metadata identifies the triggering interaction. | I Interaction Structure “triggered by components”, M Message Interaction Metadata “triggering_interaction_metadata” | schema, conformance |
 | I11 | Disabled controls cannot be clicked. Buttons and selections report their custom ID, with values on selects. Modal answers preserve the control hierarchy. | C Button and String Select Interaction Response Structure “values”, U Displaying a Modal “Labels” | schema, conformance |
-| I12 | The fixture serves a bot user and an application for login, with distinct generated IDs for new resources. | R Snowflakes “returned as strings”, core User and Application tables | schema, fuzz |
+| I12 | Login returns a bot user and an application. The numeric activity bit also appears in the string form. | P Application Flags “full set of flag bits”, R Snowflakes “strings” | schema, conformance |
+| I13 | A component update can acknowledge without loading or return an edited message with resource type 7. Activity replies use type 12 and identify the instance. | I Interaction Callback Resource “activity_instance” | schema, conformance |
+| I14 | Clicks inherit source channel, guild, actor and installation unless overridden. The installation determines quota. A private message restricts its actor. | I Interaction Structure and Authorizing Integration Owners “installation context”, M Message Flags “only visible” | conformance |
+| I15 | Command replies for a target message contain the reference and resolved target. Click replies identify the interacted message. | M Message Interaction Metadata “interacted_message_id” | schema, conformance |
+| I16 | Generated multi-token traces check distinct callback paths, distinct stored message IDs and reuse of the loading ID for completion. | R Snowflakes “unique” | fuzz |
 | F1 | Read, replace fields of and delete the original. Deletion returns 204 and later lookups fail. | I Get, Edit and Delete Original Interaction Response “@original”, E JSON Error Codes “Unknown message” | TLC, conformance |
-| F2 | The first POST after a type 5 defer edits its loading message in place. The original visibility wins. Later sends are independent. | I Create Followup Message “ephemeral flag will be ignored” | TLC, conformance, fuzz |
-| F3 | Only a sole user installation has a maximum of five follow-ups. The next fails with 40094. | I Create Followup Message “5 followup messages”, E JSON Error Codes “maximum number of follow up messages” | TLC, conformance, fuzz |
-| F4 | Follow-ups require acknowledgement, always return the message, and support GET, PATCH and DELETE using the same token. Deleting does not replenish quota. | I Followup Messages “always true”, W Get, Edit and Delete Webhook Message “same token” | TLC, conformance, fuzz |
+| F2 | The first POST after a type 5 defer edits a still-loading message in place. The original visibility wins. Later sends are independent. | I Create Followup Message “ephemeral flag will be ignored” | TLC, conformance, fuzz |
+| F3 | A sole user installation has a maximum of five follow-ups. The next fails with 40094. Only this installation is modeled. Direct tests also check other installations. | I Create Followup Message “5 followup messages”, E JSON Error Codes “maximum number of follow up messages” | TLC, conformance, fuzz |
+| F4 | The acknowledged webhook accepts follow-up POST and returns a message even for wait=false. The graph covers POST before and after acknowledgement for types 4 and 5. | I Create Followup Message “always true” | TLC, conformance, fuzz |
 | F5 | Follow-ups disallow thread, username and avatar overrides. | I Create Followup Message “not supported” | conformance |
+| F6 | Numeric GET, PATCH and DELETE operate on messages owned by the token. Deleting a follow-up does not replenish the counter under the quota convention. | W Get, Edit and Delete Webhook Message “same token”, I Followup Messages “5 followup messages” | conformance |
 | C1 | Custom IDs are unique, length 1–100. Component IDs are unique 32-bit integers, generated sequentially around explicit IDs, including for zero. | C Anatomy of a Component “generated sequentially” | conformance |
 | C2 | Legacy messages have up to five rows. Each row contains up to five buttons or one select. V2 rows also support overflow menus. | C Action Row and Legacy Message Component Behavior “5 action rows” | conformance |
 | C3 | Button style determines custom ID, URL or SKU. Link and premium buttons send no event. Labels allow 80 characters and URLs 512. | C Button “Premium buttons” | conformance |
@@ -72,6 +115,7 @@ Checks overlap. TLC covers the stated abstraction. Conformance includes graph re
 | C7 | V2 permits 40 total components, 4000 text characters, sections with 1–3 text children plus accessory, galleries of 1–10, attachment references, separators and non-nested containers. | C Component Reference, Section through Container “40 total components” | conformance |
 | C8 | Collapsibles have 1–10 nonempty items, cannot nest, and their item wrappers do not count. Overflow groups allow 1–8 actions in total. | C Collapsible and Overflow Menu “across all groups” | conformance |
 | C9 | Upload controls allow up to 10 files and filters. Radio groups take 2–10 options, checkbox groups 1–10. Single checkbox answers are boolean, color values 24-bit. | C File Upload through Color Picker “RGB integer”, R File Type Filtering “dot-prefixed” | schema, conformance |
+| C10 | Select defaults must match the entity kind. Optional controls allow zero minimum. Checkbox and choice defaults are boolean and a single checkbox cannot be required. | C User Select, Role Select, Radio Group and Checkbox “selected by default” | conformance |
 | M1 | Message create needs a body, with at most 2000 content characters. Empty sends fail with 50006. Required message fields include nullable edit time. | M Create Message and Message Structure “2000 characters”, W Execute Webhook “at least one” | schema, conformance, fuzz |
 | M2 | Creation flags depend on route. Updates can toggle embed suppression and set V2 permanently. V2 excludes text, embeds, polls and stickers. Webhook V2 excludes files. | M Message Flags and Edit Message “can only be set”, W Edit Webhook Message “only be set” | conformance |
 | M3 | Up to ten rich embeds. Trimmed field caps are 256/4096 for title/description, 25 fields with 256/1024 names/values, footer 2048, author 256, total 6000. | M Embed Limits “6000 characters” | conformance |
@@ -81,25 +125,35 @@ Checks overlap. TLC covers the stated abstraction. Conformance includes graph re
 | M7 | Up to ten attachments, 1024 characters of description. Retain by ID on edit. The adapter records multipart bytes and parses payload_json. | E JSON Error Codes “attachments”, M Attachment Structure “1024 characters”, R Editing Message Attachments “included” | schema, conformance, fuzz |
 | M8 | Voice messages have one attachment, waveform and duration, no other content and no edits. | M Voice Messages “cannot be edited”, E JSON Error Codes “supporting metadata” | conformance |
 | M9 | Adding a poll by editing a webhook message needs a deferred response. | W Edit Webhook Message “deferred interaction response” | conformance |
+| M10 | One to three sticker IDs can supply message content. Voice and V2 messages exclude stickers. Sticker items have placeholder names and format. | M Create Message “up to 3”, Voice Messages “stickers” | conformance |
+| M11 | New attachment IDs match multipart indices. Byte count determines size. A spoiler sets bit 3. More than ten attachments gives 30015. File components require an uploaded filename. | M Attachment Request Structure “is_spoiler”, R Uploading Files “20 MiB”, E JSON Error Codes “30015”, C File “attachment://” | conformance, schema |
+| M12 | Mention defaults follow the stored message across edit routes. Validate explicit ID lists even when no text changes. Suppression hides rich embeds on both dispatch and HTTP while preserving them for later edits. | M Allowed Mentions “default”, Message Flags “serializing” | conformance |
 | A1 | Names are 1–32 characters. Slash and option names require lowercase where available. Menu names allow case and spaces. Descriptions are 1–100 or empty for menus. | A Application Command Naming and Structure “lowercase variant” | conformance, schema |
 | A2 | Only slash commands have options. Entry points are global and handler selection requires Activities. | A Registering a Command and Application Command Structure “PRIMARY_ENTRY_POINT” | conformance |
 | A3 | Each level has at most 25 distinct option names. Required arguments precede optional ones. Groups can contain subcommands with parameters. | A Application Command Option Structure and Subcommands “Required options” | conformance |
 | A4 | Choices and autocomplete are exclusive. Check 25 choices, 100-character strings, number bounds, string lengths through 6000 and up to ten attachment filters. | A Application Command Option Type and Choice Structure “max 25” | conformance |
 | A5 | Limit the combined name, description and string values to 8000, counting the longest supplied localization per field. | A Slash Commands “longest localization” | conformance |
 | A6 | Names unique by app, scope and type. Each scope allows 100 slash commands and 15 each of user and message menus. One global entry point. | A Registering a Command “within each scope” | conformance |
-| A7 | Only new registrations consume the 200 daily creates, including bulk registration. | A Registering a Command and Bulk Overwrite “per day” | conformance |
-| A8 | PUT replaces all command types in the scope. POST upserts with 201 or 200. GET lists or retrieves, PATCH changes provided fields, DELETE returns 204. | A Endpoints and Updating and Deleting a Command “upserts” | schema, conformance, fuzz |
-| A9 | Permissions are decimal strings or null. Check context values and boolean switches. Batch GET omits top-level dictionaries unless requested. | A Application Command Structure and Retrieving Localized Commands “with_localizations” | conformance |
+| A7 | New registrations consume the 200 daily creates per guild, including bulk registration. A global allowance is optional. | A Registering a Command and Bulk Overwrite “per day, per guild” | conformance |
+| A8 | PUT replaces all command types in the scope. POST upserts with 201 or 200. GET lists or retrieves, PATCH changes provided fields, DELETE returns 204. Wire fuzz exercises a single-command PUT. | A Endpoints and Updating and Deleting a Command “upserts” | schema, conformance, fuzz |
+| A9 | Member permissions are ASCII decimal strings or null. Global create and edit accept nullable dm_permission and require boolean default_permission when present. An unset dm_permission is omitted from results. | A Create and Edit Global Application Command “?boolean”, Application Command Structure “boolean” | schema, conformance |
+| A10 | Options restrict channel filters to CHANNEL. Attachment filters normalize dot extensions to lowercase. | A Application Command Option Structure “channel_types”, R File Type Filtering “lowercase” | conformance |
+| A11 | Command localization maps accept supported locales or null. List requests remove dictionaries recursively unless requested, selecting a matching locale for options and choices. | A Retrieving Localized Commands “with_localizations”, R Locales “Locale” | conformance |
+| A12 | Guild results exclude DM, installation and context settings. Context arrays are checked on requests. Scope and type matching on overwrite are configurable. | A Application Command Structure “globally-scoped”, Bulk Overwrite Guild Application Commands “if known” | schema, conformance |
 | R1 | Boolean queries accept true, True and 1 or false, False and 0. JSON errors include numeric code and text. | R Boolean Query Strings “True”, E JSON “message key” | schema, conformance |
-| R2 | Malformed parsed forms should produce a client error without accepting the event or publishing partial state. | E JSON Error Codes “Invalid form body”, R Error Messages “form error responses” | fuzz |
+| R2 | Generated parsed forms check reply shape. When a request is rejected, the token remains unacknowledged and no message, command or event is published. Generated cases do not independently decide validity. | E JSON Error Codes “Invalid form body”, R Error Messages “form error responses” | fuzz |
 | X1 | Outgoing webhook registration, ping verification, inline HTTP responses and endpoint removal need a public endpoint. Only gateway-style delivery is emulated. | O Setting Up an Endpoint “PING”, I Receiving an Interaction “mutually exclusive” | not checked |
 | X2 | TLS, request headers, authentication, general rate limits, webhook management and third-party webhook formats belong to the HTTP transport or external services. | R HTTP API “User Agent”, W Create Webhook “MANAGE_WEBHOOKS” | not checked |
 | X3 | Real authorization, command permission endpoints, permission inheritance, age restrictions, app discovery and installation eligibility need guild and account policy. | A Permissions and Age-Restricted Commands “Administrator” | not checked |
 | X4 | Client command picker, locale negotiation and fallback, localized name collisions, focus and partial input validation, stale global command refresh and automatic activity launch require a client UI. | A Autocomplete, Localization and Making a Global Command “read-repair” | not checked |
 | X5 | History pagination, search, crossposting, reactions, pins, forwards, bulk deletion, thread and system events are separate routes outside the replaced fakes. | M Get Channel Messages through Unpin Message “newest to oldest” | not checked |
 | X6 | Permissions and intent redaction, actual notifications, rich previews, URL deduplication, moderation, Unicode stripping and nonce replay windows require server or client policy. | M Message Structure, Create Message and Embed Limits “enforce_nonce” | not checked |
-| X7 | Sticker and theme creation, poll internals, audio inspection, attachment size accounting, media rendering and signed URLs need storage or media services. | R Uploading Files “each file”, M Create Message “25 MiB” | not checked |
+| X7 | Sticker assets and themes, poll contents, audio inspection, total encoded request size, media rendering and signed URLs require a parser, storage or media services. | R Uploading Files “each file”, M Create Message “25 MiB” | not checked |
 | X8 | Automatic select resolution, file extension matching, visual layout recommendations and generated premium labels require client resources. Select fixtures supply resolved data. | C Button Design Guidelines “SKU price”, R File Type Filtering “extension” | not checked |
+| X9 | Unknown component keys, emoji, optional accessory and media fields, all client-side default combinations and resolved-entity cross checks lack complete validators. | C Component Reference “optional”, I Resolved Data “partial” | not checked |
+| X10 | Command localization fallback and collisions, arbitrary script properties, all subcommand mixtures and library translation behavior need client or Unicode rules outside the implemented checks. | A Localization and Application Command Naming “localized”, R Locales “Language Name” | not checked |
+| X11 | Many message options are outside the tested routes, including forwarding snapshots, shared themes, exact edit nullability for every field, author permissions and attachment media properties. | M Message Reference and Attachment Structure “media”, W Execute Webhook “avatar_url” | not checked |
+| X12 | The full combination of simultaneous validation errors, optional response fields, message subtype metadata, selection results and malformed query bodies is outside the finite examples. | I Interaction Callback Object “optional”, E JSON Error Codes “Invalid Form Body” | not checked |
 
 ### Undocumented choices and limits
 
@@ -113,20 +167,37 @@ Checks overlap. TLC covers the stated abstraction. Conformance includes graph re
 | `modal_updates` | Forms opened by components accept 6 and 7 by default. False disallows these updates. Forms without source messages have nothing to edit. |
 | `callback_types` | Override the allowed list per event type. The default matrix is ping → 1, command → 4/5/9, component → 4/5/6/7/9, autocomplete → 8, submission → 4/5 plus source updates. Feature flags `activities` and `monetized` add 12 and 10 for commands, components and submissions. The docs give restrictions and uses, without a complete cross-product. |
 | `legacy_modal` | False requires modern label wrappers for inputs. True also allows one text input in a legacy action row. The overview's older text-only description conflicts with the current component tables and modal guide. |
-| `accept_null_content` | False follows the non-nullable string on create. True treats explicit null as omitted. The strict expected failure records discord.py sending null on file-only callbacks. Live acceptance is unknown. |
-| `daily_window` | Seconds offset for the start of each accounting day, default zero. Global registrations use a separate scope. Discord does not specify a reset epoch here. |
+| `accept_null_content` | True treats explicit null as absent on create. False enforces the optional string field. Edits can clear content. |
+| `numeric_original` | True allows access by original message number, including a completed defer. False requires `@original`. This is independent of quota. |
+| `pre_ack_code` and `post_after_delete` | A pre-acknowledgement webhook returns 404 with code 10015 by default, or another configured code. POST after deletion creates a new follow-up by default. False returns unknown message. |
+| `bulk_match_name` and `bulk_change_type` | PUT matches missing IDs by type and name by default. False allocates new IDs. Supplied IDs must exist in the scope. Reusing one for a different type is rejected by default. True permits a type change. |
+| `daily_window` and `global_daily_limit` | Day boundaries start at Unix seconds offset zero by default. The extra 200-create allowance for the global command scope is off by default. True applies it separately. |
+| `accept_null_contexts` | False enforces request lists. True drops explicit null contexts and integration_types, as needed for default discord.py sync. |
+| `ignore_guild_contexts` | False rejects global-only request keys on guild commands. True discards them. The guild bulk parameter table lists fields that the object table scopes to global commands. |
+| `locale` | None omits localized projections. A matching locale chooses translated fields on list requests. No locale negotiation is simulated. |
+| `callback_details` | True includes optional message details in callback metadata. False returns only interaction ID and type there. |
+| `error_policy` | By default the first failed check provides status, code and text. Supply a function of method, path and Invalid returning a replacement Invalid to model a different status, error precedence or message. |
+| `channel_contexts` | Ordinary channel posts default to a bot DM when clicked. Supply a mapping from string channel IDs to delivery keywords for guilds and installation owners. Click overrides take precedence. |
 
-Duplicate delivery is explicitly documented under Consistency. A test chooses the number and order of deliveries. There is no random duplication. Relative fixture clocks use Unix time 1700000000 as a base for generated IDs. Tests needing wall-clock snowflakes pass Unix seconds. Status and code combinations on malformed inputs, precedence of concurrent errors, textual error details, command ID reuse on upsert, and the presence of optional callback fields are fixture conventions. Do not infer server guarantees from them.
+Duplicate delivery is documented under Consistency. The fixture chooses when to deliver or replay an event. Relative fixture clocks use Unix time 1700000000 as the base for generated IDs. Character limits count Python code points, with Unicode names approximating Thai and Devanagari script properties. The error and fixture options describe test behavior. They cannot establish how a live server handles undocumented requests.
 
-The command-name check approximates Thai and Devanagari script properties using Unicode names. Character counts use Python code points. The fake checks common option and component fields, without exhaustively rejecting unknown keys or checking every optional media field, localization, emoji or nested resolved entity. It treats metadata supplied by a multipart parser as the attachment description, with a placeholder URL and a default size of zero. It cannot verify a binary upload from parsed JSON alone. Poll bodies are opaque. Message contents and component tokens are snapshots, without subsequent client rendering, network delivery guarantees, or external account state. The route handler accepts pre-authorized calls. A negative test can examine recorded violations or replace a transport response.
+Two strict expected failures compare serialization to field tables. `test_file_only_callback_omits_content` observes explicit null for optional string content. `test_command_omits_unset_integration_types` observes explicit null for an optional installation list. Neither test establishes production rejection. No requests go to live Discord.
+
+### Incompatible changes for callers
+
+* Replace `request` with `handle` and pass file parts separately. Attachment metadata alone cannot invent a file. Sizes come from bytes and excess attachments return 30015.
+* Use `MessageStore.write` to seed clickable messages. Code that inserts a dictionary directly into `messages` omits the source and hidden embed data. Public events and stored dictionaries now hide suppressed embeds. Component clicks inherit source context and actor.
+* Strict null-content checks require `accept_null_content=False`. Numeric original routes default to enabled, independently of `count_completion`. `Response.followups` contains only distinct follow-ups.
+* Invalid edit flags, mention IDs, sticker counts, voice stickers, unbound file components, invalid select defaults and required single checkboxes are rejected. Global-only guild fields, invalid command request nulls, invalid localization maps, unsupported filters and bulk type changes have stricter checks. Default sync can opt into `accept_null_contexts=True`.
+* Global daily accounting is opt-in. List responses project nested localizations, extension filters are lowercase and login reports matching flag fields. Graph rows include a request phase.
 
 ### Model and evidence
 
-`Interactions.tla` models one application command and a user-only installation. The client chooses freely among immediate public and private messages, both defers, a bodyless HTTP success variant, a forbidden update, original GET/PATCH/DELETE, and public or private POST. Each request remains available before acknowledgement and after expiry. The three age classes are separated by the two documented deadlines. Content distinguishes absent, loading, initial text and edited text. Five distinct follow-ups suffice to reach the real quota and repeatedly attempt a sixth. The model retains the count, abstracting away follow-up IDs and their bodies after creation. The stored original and each output distinguish identity, visibility and text. Other callback families, command sync and components have example and schema checks outside this model.
+`Interactions.tla` models one application command and a user-only installation. The client chooses freely among immediate public and private messages, both defers, a bodyless HTTP success variant, a forbidden update, original GET/PATCH/DELETE, and public or private POST. Each request remains available before acknowledgement and after expiry. The three age classes are separated by the two documented deadlines. Content distinguishes absent, loading, initial text and edited text. Five distinct follow-ups suffice to reach the real quota and repeatedly attempt a sixth. The model retains the count, abstracting away follow-up IDs and their bodies after creation. The model distinguishes original versus new resources, visibility and text. It has no numeric identities. The replay independently remembers observed IDs and checks them across edits, deletes and later sends. Other callback families, command sync and components have example and schema checks outside this model.
 
 | Property | Meaning | Breaking mutation |
 |---|---|---|
-| Once (I1) | Acknowledged interactions reject all later callbacks | Admit retries |
+| Once (I1) | Acknowledged interactions reject all later callbacks | Admit retries or permit one identical success immediately after itself |
 | Prompt (I2) | No change of acknowledgement after the deadline | Accept late answers |
 | Valid (I3) | No webhook success before acknowledgement or after expiry | Keep expired tokens valid |
 | Body (I4) | Successful callback without the query flag returns 204 | Return 200 |
@@ -135,14 +206,16 @@ The command-name check approximates Thai and Devanagari script properties using 
 | Limit (F3) | At most five new follow-ups | Permit six |
 | Expires (I3) | Every execution reaches expiry under weak fairness of time only | Drop clock fairness |
 
-TLC 2026.12.27 checks 19,861 generated states, 1,706 distinct states, depth 11, in 2 seconds. All eight independent mutations violate their target properties. No client fairness is assumed. The model cannot establish that a client eventually answers.
+TLC 2026.12.27 generates 39,709 states and finds 3,411 distinct states at depth 12 in 2 seconds. The request phase toggles on each non-clock input. An identical successful retry therefore differs from temporal stuttering. Each of nine mutations violates the intended property, including both retry mutations. Weak fairness applies only to the clock. No eventual answer by a client follows.
 
-`model.py` checks the complete set of enabled inputs at every node. It factors identical successor rows only after comparing every edge. The text graph has an output dictionary and 153 rows. Each row gives age, acknowledgement, original, privacy, count, possible previous outputs, then output/target pairs. The previous output remains part of the node. The pytest replay traverses from the initial state, compares the entire projected store and result on each of 19,860 edges, and requires exact input-set equality and reachability of every recorded node. Each numbered input occurs. This is two-way agreement for a deterministic abstraction. It is not an unbounded refinement proof.
+The export compares enabled inputs and successor sets at every node before sharing rows. Each of 306 rows records age, acknowledgement, original, privacy, quota count, request phase, possible previous outputs and output/target pairs. The previous output remains part of the node. Replay covers all 39,708 edges. It runs the initial node once and every other node from two distinct histories, for 79,404 comparisons. It retains request and event logs and checks the phase against actual request count. Each compares the projected state and result, request alphabet, independent message IDs, returned and stored message dictionaries where present, and public dispatch snapshots. Further traces exercise different combinations of private and public sends. These checks cover the selected histories. They cannot establish equal successors for every concrete history reaching the same abstract node.
 
-The long Hypothesis profile passes 500 adjacent-float deadline cases, 500 parsed-form cases, 500 multi-token traces, 75 real discord.py memory/loopback comparisons with concurrent replies and file uploads, and 75 races between separate HTTP clients. The short profile uses 40/40/40/6/6 examples. The adapters compare requests by method, route and status, check payload shapes, compare stored messages and uploaded bytes, and check results returned to the library. `mutate.py` changes one source site per run in an isolated module. The deterministic tests kill 124 of 124 selected changes. This measures those changes only.
+The long Hypothesis profile passes 500 adjacent-float deadline examples, 500 parsed forms, 500 traces across nine tokens, 500 alternate graph histories, 75 concurrent real-client transport comparisons and 75 races on separate connections. Short counts are 40 per generated rule test and six per wire test. Generated traces need not reach quota. Direct tests check the sixth send and deletion accounting. Transport comparisons cover method, path, status, library observations, uploaded bytes, and the residual store after originals have been deleted. They do not compare all intermediate wire bodies. Each asynchronous generated test shares a pytest event loop across its examples. Races freeze protocol time during scheduling. Tests use actual loopback sockets without a guarantee against OS-level setup stalls.
+
+The deterministic mutation script runs changes to both Python modules. All 162 selected changes are detected. These include returning a fourth follow-up under an unknown ID or with the wrong content after alternating privacy, and changing the original ID on a later edit. Mutation counts describe these particular changes only.
 
 ## Running the checks
 
 From the repository root with the test and voice extras installed, run `python -m pytest tests/test_fakes_interactions.py tests/test_fakes_interactions_fuzz.py`. Set `INTERACTIONS_LONG=1` and add `--hypothesis-show-statistics` for the long profile. Real library tests require Python 3.10 or newer.
 
-From `specs/fakes-interactions`, run `python model.py /path/to/tlc.py` to regenerate the graph, then repeat with `--mutate` to check the eight counterexamples. The runner must support `--heap` and `--all`. Run `python mutate.py` for Python mutations. The committed graph keeps Java out of pytest.
+From `specs/fakes-interactions`, run `python model.py /path/to/tlc.py` to regenerate the graph, then repeat with `--mutate` to check the nine counterexamples. The runner must support `--heap` and `--all`. Run `python mutate.py` for Python mutations. The committed graph keeps Java out of pytest.

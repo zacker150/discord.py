@@ -15,7 +15,6 @@ from fractions import Fraction
 from typing import Any
 
 from fakes import payloads
-
 from fakes.messages import (
     ALL_MENTIONS,
     DEFAULT_UPLOAD,

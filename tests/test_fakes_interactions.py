@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from fakes import payloads
 from fakes.interactions import Interactions, Invalid
 
 CHANNEL = '/channels/1/messages'
@@ -251,8 +252,8 @@ def branch(api):
     other.store = copy(api.store)
     other.messages = other.store.messages = api.messages.copy()
     other.store.sources = api.store.sources.copy()
-    other.events = other.store.events = []
-    other.requests, other.violations = [], []
+    other.events = other.store.events = api.events.copy()
+    other.requests, other.violations = api.requests.copy(), []
     return other
 
 
@@ -288,7 +289,9 @@ def advance(history, op):
     other = branch(api)
     new_age, actual = step(other, age, op)
     assert actual == expected, (node, op)
-    assert store(other, new_age, phase ^ int(op != 12)) == states[target], (node, op)
+    assert len(other.requests) == len(api.requests) + int(op != 12)
+    assert len(api.requests) % 2 == phase
+    assert store(other, new_age, len(other.requests) % 2) == states[target], (node, op)
     status = expected[1]
     event = []
     before, after = api.messages, other.messages
@@ -312,7 +315,7 @@ def advance(history, op):
             assert msg['id'] == ident and msg['channel_id'] == '1'
             if not msg['flags'] & 64:
                 event = [('MESSAGE_CREATE' if creating else 'MESSAGE_UPDATE', msg)]
-    assert other.events == event
+    assert other.events == api.events + event
     (response,) = other.responses.values()
     assert response.original == original and response.followups == follows
     assert set(after) == follows | ({original} if states[target][2] else set())
@@ -969,3 +972,28 @@ def test_daily_scope_and_optional_policies():
                 send(api, 'PUT', scope, [dict(COMMAND, name=prefix + str(i)) for i in range(100)])
         send(api, 'PUT', GUILD, [COMMAND], 400, 30034)
         send(api, 'PUT', COMMANDS, [COMMAND])
+
+
+def test_store_author_thread_and_source():
+    with Interactions() as api:
+        # A transport selects the effective author and thread before storage.
+        author = payloads.user(2, username='override', avatar='avatar', bot=True)
+        context = {'guild_id': '4', 'owners': {'0': '4'}}
+        msg = api.store.write(
+            dict(content='@everyone', components=[ROW]),
+            0,
+            '9',
+            api._id,
+            author=author,
+            fields={'webhook_id': '2'},
+            defaults=('users',),
+            context=context,
+        )
+        assert msg['author'] == author and msg['channel_id'] == '9' and msg['webhook_id'] == '2'
+        context.clear()
+        assert api.click(lambda: 0, msg['id'], 'ok')['guild_id'] == '4'
+        edited = api.store.write(dict(content='@everyone'), 1, '9', api._id, previous=msg)
+        assert edited['author'] == author and not edited['mention_everyone']
+        assert api.events[-1] == ('MESSAGE_UPDATE', edited)
+        api.store.delete(edited)
+        assert msg['id'] not in api.store.sources

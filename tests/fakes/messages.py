@@ -350,6 +350,8 @@ class MessageStore:
         # The caller supplies the effective author, channel and route-specific capabilities.
         check(isinstance(data, dict), 'Expected a message object')
         data = deepcopy(data)
+        if previous:
+            check(channel == previous['channel_id'], 'Unknown message', 10008, 404)
         flags = data.get('flags', 0)
         check(type(flags) is int, 'Invalid flags')
         if mask is None:
@@ -369,7 +371,11 @@ class MessageStore:
             ).isoformat()
         else:
             msg = payloads.message(
-                new_id(at), author=author, channel_id=channel, components=[], flags=flags | (LOADING if loading else 0)
+                new_id(at),
+                author=deepcopy(author),
+                channel_id=channel,
+                components=[],
+                flags=flags | (LOADING if loading else 0),
             )
             msg.update(deepcopy(fields or {}))
             if 'message_reference' in data:
