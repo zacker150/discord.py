@@ -10,12 +10,12 @@ import types
 import pytest
 
 import discord
-from discord import player as player_module
+from discord import opus, player as player_module
 from discord.player import AudioPlayer
 from discord.voice_client import VoiceClient
 from discord.voice_state import ConnectionFlowState
 
-from audio_rig import HANG, PATIENCE, PCM_FRAME, GatedEvent, Source, WatchedLock, given, rig, until
+from audio_rig import HANG, PATIENCE, PCM_FRAME, Encoder, GatedEvent, Source, WatchedLock, given, rig, until
 
 
 def test_audio_plays_pauses_and_stops(rig):
@@ -643,7 +643,8 @@ def test_a_source_set_as_the_old_one_ends_is_played(rig):
     assert second.reads, 'the new source was accepted, and cleaned up without being played'
 
 
-def test_a_source_set_while_the_player_ends_is_played_or_refused(rig):
+@pytest.mark.parametrize('through', ['client', 'player'])
+def test_a_source_set_while_the_player_ends_is_played_or_refused(rig, through):
     """The setter has seen that the player isn't stopped, and is about to store the new source."""
     rig.vc._player_lock = lock = WatchedLock()
     first, second = Source(frames=5), Source()
@@ -655,7 +656,10 @@ def test_a_source_set_while_the_player_ends_is_played_or_refused(rig):
 
     def replace():
         try:
-            rig.vc.source = second
+            if through == 'client':
+                rig.vc.source = second
+            else:
+                player.set_source(second)
         except ValueError as exc:
             refused.append(exc)
 
@@ -678,6 +682,8 @@ def test_setting_a_source_after_the_end_is_refused(rig):
     given(rig.vc.source is not None)
     with pytest.raises(ValueError, match='Not playing anything'):
         rig.vc.source = Source()
+    with pytest.raises(ValueError, match='Not playing anything'):
+        rig.vc._player.set_source(Source())
 
 
 @pytest.mark.parametrize('where', ['player thread', 'loop'])
@@ -749,6 +755,49 @@ def test_a_frame_is_sent_in_its_own_format(rig, opus):
 # NoEncoder: the first PCM audio of a voice client comes in through the source setter.
 
 
+def test_setting_a_source_does_not_replace_the_encoder_of_the_next_audio(rig, monkeypatch):
+    """The setter is making its encoder while another thread stops the audio and plays the next."""
+    rig.vc._player_lock = lock = WatchedLock()
+    making, go = threading.Event(), threading.Event()
+
+    class SlowEncoder(Encoder):
+        def __init__(self, **settings):
+            self.settings = settings
+            if threading.current_thread() is setter:
+                making.set()
+                go.wait(PATIENCE)
+
+    def replace():
+        with contextlib.suppress(ValueError):  # not playing anything
+            rig.vc.source = Source(opus=False)
+
+    def play_next():
+        rig.vc.stop()
+        rig.vc.play(Source(opus=False), bitrate=64)
+
+    monkeypatch.setattr(opus, 'Encoder', SlowEncoder)
+    rig.play(Source())
+    given(until(lambda: rig.sent))
+    setter, other = threading.Thread(target=replace), threading.Thread(target=play_next)
+    setter.start()
+    given(making.wait(PATIENCE))
+    waits = lock.from_now(other)
+    other.start()
+    given(until(lambda: waits() or not other.is_alive()))
+    go.set()
+    setter.join()
+    other.join()
+    assert rig.vc.encoder.settings.get('bitrate') == 64, 'the next audio lost the encoder settings given to play()'
+
+
+def test_a_refused_pcm_source_makes_no_encoder(rig):
+    rig.play(Source(frames=1))
+    given(until(lambda: rig.ended))
+    with pytest.raises(ValueError):
+        rig.vc.source = Source(opus=False)
+    assert rig.vc.encoder is discord.utils.MISSING
+
+
 def test_an_opus_source_can_be_replaced_by_pcm(rig):
     player = rig.play(Source())
     given(until(lambda: rig.sent))
@@ -760,6 +809,44 @@ def test_an_opus_source_can_be_replaced_by_pcm(rig):
 
 
 # SwapUnpauses: the source is replaced during a pause.
+
+
+class Clock:
+    """Stands in for the time module in discord/player.py. sleep() moves it on, and notes for how long."""
+
+    def __init__(self):
+        self.now = 0.0
+        self.sleeps = []
+
+    def perf_counter(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.now += seconds
+        time.sleep(0.0005)
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    clock = Clock()
+    monkeypatch.setattr(player_module, 'time', types.SimpleNamespace(perf_counter=clock.perf_counter, sleep=clock.sleep))
+    return clock
+
+
+def test_a_new_source_does_not_catch_up_what_the_old_one_lost(rig, clock):
+    """The old source stalls for a minute, and is replaced during that read()."""
+    first = Source()
+    rig.play(first)
+    given(until(lambda: len(clock.sleeps) > 10))
+    first.hold_read()
+    clock.now += 60
+    rig.vc.source = Source()
+    mark = len(clock.sleeps)
+    first.let_go()
+    given(until(lambda: len(clock.sleeps) >= mark + 40))
+    burst = sum(seconds == 0 for seconds in clock.sleeps[mark : mark + 40])
+    assert not burst, f'{burst} of 40 packets were sent without a gap after the source was replaced'
 
 
 def test_changing_the_source_keeps_the_player_paused(rig):
@@ -805,29 +892,6 @@ def test_a_player_paused_or_stopped_during_its_first_read_does_not_announce_spea
 
 
 # PaceRace: the pace of the player after a pause or an outage.
-
-
-class Clock:
-    """Stands in for the time module in discord/player.py. sleep() moves it on, and notes for how long."""
-
-    def __init__(self):
-        self.now = 0.0
-        self.sleeps = []
-
-    def perf_counter(self):
-        return self.now
-
-    def sleep(self, seconds):
-        self.sleeps.append(seconds)
-        self.now += seconds
-        time.sleep(0.0005)
-
-
-@pytest.fixture
-def clock(monkeypatch):
-    clock = Clock()
-    monkeypatch.setattr(player_module, 'time', types.SimpleNamespace(perf_counter=clock.perf_counter, sleep=clock.sleep))
-    return clock
 
 
 def test_resuming_does_not_freeze_playback(rig, clock):
