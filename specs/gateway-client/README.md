@@ -243,10 +243,10 @@ a way that is neither the bug nor the correct behavior. The exit code is 0 only 
 | `GatewayClient.cfg` | all fixed, one opening, 2 faults | no error | 21,393 (all) | 1 min 35 s |
 | `NoReconnect.cfg` | the same with `reconnect=False` | no error | 15,564 (all) | 1 min 30 s |
 | `MoreFaults.cfg` | all fixed, one opening, 3 faults, 4 sockets | no error | 270,127 (all) | 34 min 8 s |
-| `Reopen.cfg` | all fixed, close, clear and start again, 2 faults | no error | 936,970 (all) | 1 h 4 min |
-| `ReopenNoReconnect.cfg` | the same with `reconnect=False` | no error | 773,938 (all) | 50 min 43 s |
+| `Reopen.cfg` | all fixed, close, clear and start again, 2 faults | no error | 904,770 (all) | 2 h 12 min |
+| `ReopenNoReconnect.cfg` | the same with `reconnect=False` | no error | 753,264 (all) | 1 h 58 min |
 | `AsWritten.cfg` | nothing fixed | `ReturnMeansClosed` fails | 42 | 6 s |
-| `Coverage.cfg` | nothing fixed but `ReopenClosedConnector` and `ClearDuringClose`, checks only `TypeOK` | no error | 28,739,874 (all) | 1 h 57 min |
+| `Coverage.cfg` | nothing fixed but `ReopenClosedConnector` and `ClearDuringClose`, checks only `TypeOK` | no error | 28,739,874 (all) | 2 h 2 min |
 | `DeadResumeUrl.cfg` | all but this one | `Connects` fails | 23,193 | 39 s |
 | `ResumeUrlForgotten.cfg` | all but this one | `ResumeUrlKept` fails | 2,308 | 6 s |
 | `BareFallbackUrl.cfg` | all but this one | `FormatRequested` fails | 1,752 | 12 s |
@@ -278,9 +278,6 @@ a way that is neither the bug nor the correct behavior. The exit code is 0 only 
 
 "(all)" means that TLC visited every state the model can reach. A run that breaks an invariant stops there, so its number of
 states varies a little between runs. Liveness is checked at the end. The times are with four workers on a busy PC.
-
-The numbers for `Reopen.cfg`, `ReopenNoReconnect.cfg` and `Coverage.cfg` are from the model without
-`ResumeUrlForgotten`, its property and its fix. They have not been run yet with the present model.
 
 **Every action is taken.** `Coverage.cfg` takes all of them except `ThreadGivesUp` and `ClosingSeen`, which only exist as
 fixes and are taken in `GatewayClient.cfg`. It counts states that differ only in the model's records of what happened as
