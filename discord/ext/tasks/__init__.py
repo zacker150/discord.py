@@ -416,6 +416,7 @@ class Loop(Generic[LF]):
             args = (self._injected, *args)
 
         self._has_failed = False
+        self._stop_next_iteration = False  # the last run may have ended before it could reset this
         self._pending_restart = None
         self._task = asyncio.create_task(self._loop(*args, **kwargs), name=self._name)
         return self._task

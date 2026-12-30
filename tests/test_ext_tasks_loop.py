@@ -456,3 +456,27 @@ def test_restart_from_another_thread_while_being_cancelled_does_not_raise():
         assert not errors
 
     run(scenario)
+
+
+# StaleStop
+
+
+def test_stop_does_not_leak_when_cancelled_before_the_first_step():
+    async def scenario(loop):
+        ran = []
+
+        @tasks.loop(seconds=5)
+        async def job():
+            ran.append(loop.time())
+
+        job.start()
+        job.stop()
+        job.cancel()
+        await settle()
+        assert not job.is_running() and not ran
+
+        job.start()
+        await settle()
+        assert ran, 'the second run ended without running the body, though nobody stopped it'
+
+    run(scenario)
