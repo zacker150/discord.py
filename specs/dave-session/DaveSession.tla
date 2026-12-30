@@ -500,12 +500,36 @@ SpecWithoutUnlock == Init /\ [][Next]_vars /\ SF_vars(Loop) /\ SF_vars(Connectio
 -----------------------------------------------------------------------------
 (* Safety *)
 
+Versions == 0..1
+LastId == MaxAdds + MaxEvents      \* Each add and each optional event uses up at most one number.
+Ids == 0..LastId
+Groups == OWN..(OWN + LastId)
+KeyPackages == {"new", "old"}
+Session == [has : BOOLEAN, sender : BOOLEAN, group : {NONE} \cup Groups, props : BOOLEAN, key : {0} \cup (Groups \ {OWN}),
+            ready : BOOLEAN, gid : BOOLEAN, pending : SUBSET (Ids \X Versions), pass : BOOLEAN]
+ToClient ==
+  UNION {[t : {"desc"}, v : Versions], [t : {"sender", "epoch"}], [t : {"prepare", "execute"}, id : Ids, v : Versions],
+         [t : {"proposals"}, g : Groups, good : BOOLEAN],
+         [t : {"welcome"}, id : Ids, g : Groups, good : BOOLEAN, kp : KeyPackages],
+         [t : {"commit"}, id : Ids, g : Groups, good : {TRUE}, own : {TRUE}, kp : KeyPackages],
+         [t : {"commit"}, id : Ids, g : Groups, good : BOOLEAN, own : {FALSE}]}
+FromClient == [t : {"invalid"}, x : BOOLEAN] \cup [t : {"key", "commit"}, x : BOOLEAN, kp : KeyPackages]
+OneEach(transitions) == Cardinality({p[1] : p \in transitions}) = Cardinality(transitions)
+
 TypeOK ==
-  /\ conn \in {"connected", "broken", "lost", "fresh", "open", "leaving", "closing", "emptied", "gone"} /\ chan \in {"ok", "late", "stale"}
-  /\ ver \in 0..1 /\ told \in 0..1 /\ ann \in 0..1 /\ exe \in 0..1
-  /\ pc \in Awaits \cup {"idle", "executeNow", "reinit", "reinitFirst", "described"}
-  /\ Cardinality({p[1] : p \in pend}) = Cardinality(pend)
-  /\ Len(toC) <= 3
+  /\ conn \in {"connected", "broken", "lost", "fresh", "open", "leaving", "closing", "emptied", "gone"}
+  /\ chan \in {"ok", "late", "stale"}
+  /\ ver \in Versions /\ pend \in SUBSET (Ids \X Versions) /\ OneEach(pend) /\ downg \in BOOLEAN /\ saved \in BOOLEAN
+  /\ sess \in Session /\ OneEach(sess.pending) /\ (~sess.has => sess = NoSession)
+  /\ pc \in Awaits \cup {"idle", "executeNow", "reinit", "reinitFirst", "described"} /\ cur \in Ids
+  /\ player \in {"idle", "go"} /\ lock \in {"free", "receiver"}
+  /\ toC \in Seq(ToClient) /\ Len(toC) <= 3 /\ toS \in Seq(FromClient)
+  /\ ann \in Versions /\ exe \in Versions /\ grp \in Groups /\ est \in BOOLEAN /\ mem \in BOOLEAN
+  /\ kp \in {"none"} \cup KeyPackages /\ sent \in BOOLEAN /\ asked \in BOOLEAN
+  /\ nextT \in 1..(LastId + 1) /\ out \in Seq((1..(nextT - 1)) \X Versions)
+  /\ adds \in 0..MaxAdds /\ events \in 0..MaxEvents
+  /\ told \in Versions /\ failed \in BOOLEAN
+  /\ bad \subseteq {"Plaintext", "ReadyWithoutGroup", "ExecutedCallback", "PlayerStopped"}
 \* No audio leaves unencrypted while the version the server told us is 1.
 NoPlaintext == "Plaintext" \notin bad
 \* We report ready only for a transition we prepared.
