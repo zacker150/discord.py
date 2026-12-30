@@ -939,12 +939,27 @@ def test_lost_time_is_not_caught_up_by_a_burst(rig, clock, what):
     assert not burst, f'{burst} of 40 packets were sent without a gap after the {what}'
 
 
+def test_a_pause_during_a_slow_read_is_not_caught_up_by_a_burst(rig, clock):
+    """The player is inside read() all the time, so it doesn't see that it was paused."""
+    first = Source()
+    rig.play(first)
+    given(until(lambda: len(clock.sleeps) > 10))
+    first.hold_read()
+    clock.now += 60
+    rig.vc.pause()
+    rig.vc.resume()
+    mark = len(clock.sleeps)
+    first.let_go()
+    given(until(lambda: len(clock.sleeps) >= mark + 40))
+    burst = sum(seconds == 0 for seconds in clock.sleeps[mark : mark + 40])
+    assert not burst, f'{burst} of 40 packets were sent without a gap after the pause'
+
+
 # All of it together.
 
 
 def test_random_calls_from_three_threads_during_outages(rig):
     everything, failures = [], []
-    deadline = time.monotonic() + 3
     allowed = (discord.ClientException, ValueError)  # already playing, not connected, not playing anything
 
     def make():
@@ -974,30 +989,32 @@ def test_random_calls_from_three_threads_during_outages(rig):
         except Exception as exc:
             failures.append(exc)
 
-    def user():
+    def user(deadline):
         while time.monotonic() < deadline:
             attempt(random.choice([play, play, swap, rig.vc.stop, rig.vc.pause, rig.vc.resume]))
             time.sleep(random.random() / 100)
-
-    threads = [threading.Thread(target=user) for _ in range(3)]
-    for thread in threads:
-        thread.start()
-    while time.monotonic() < deadline:
-        rig.lose_connection()
-        time.sleep(random.random() / 20)
-        rig.connect()
-        time.sleep(random.random() / 5)
-    for thread in threads:
-        thread.join()
 
     def players():
         rig.vc.stop()  # Again and again, because `after` may have played one more source. It must reach them all.
         return [t for t in threading.enumerate() if isinstance(t, AudioPlayer)]
 
-    assert until(lambda: not players(), HANG), f'{len(players())} players are left behind'
+    # Several short rounds, because each end can go wrong in another way.
+    for _ in range(6):
+        deadline = time.monotonic() + 0.5
+        threads = [threading.Thread(target=user, args=(deadline,)) for _ in range(3)]
+        for thread in threads:
+            thread.start()
+        while time.monotonic() < deadline:
+            rig.lose_connection()
+            time.sleep(random.random() / 20)
+            rig.connect()
+            time.sleep(random.random() / 5)
+        for thread in threads:
+            thread.join()
+        assert until(lambda: not players(), HANG), f'{len(players())} players are left behind'
+        assert rig.speaking == 'none', 'nothing plays, but the bot shows as speaking'
+
     assert not failures, failures[:3]
     assert everything and all(len(afters) == 1 for afters in everything)
     nonces = [bytes(packet[-4:]) for _, packet in rig.sent]
     assert len(set(nonces)) == len(nonces)
-    rig.connect()
-    assert rig.speaking == 'none'
