@@ -69,6 +69,7 @@ from .role import Role
 from .enums import ChannelType, try_enum, Status
 from . import utils
 from .flags import ApplicationFlags, Intents, MemberCacheFlags
+from .gateway import before_write
 from .invite import Invite
 from .integrations import _integration_factory
 from .interactions import Interaction
@@ -371,15 +372,21 @@ class ConnectionState(Generic[ClientT]):
         # An answer to the last send still counts until then
         delay = max(0.0, request.due - self.loop.time())
 
+        def written() -> None:
+            # Discord takes one request for all members of a guild every 30 seconds
+            request.due = self.loop.time() + 30.0
+
         # The send belongs to the request and not to one of its callers, who may be cancelled.
         async def send() -> None:
+            due = request.due
             try:
                 await asyncio.sleep(delay)
                 request.start_over(self._get_websocket(request.guild_id))
+                before_write.set(written)
                 await self.chunker(request.guild_id, nonce=request.nonce)
-                # Discord takes one request for all members of a guild every 30 seconds
-                request.due = self.loop.time() + 30.0
+                written()
             except Exception as exc:
+                request.due = due  # The connection was lost, most likely before Discord got it
                 request.fail(exc)
                 if request.needed:
                     _log.warning(
