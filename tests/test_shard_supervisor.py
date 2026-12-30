@@ -12,12 +12,14 @@ from discord import app_commands
 
 from fake_gateway_server import (
     IDENTIFY,
+    INVALID_SESSION,
     RECONNECT,
     RESUME,
     FakeGateway,
     ShardedClient,
     drop,
     ended,
+    settle,
     until,
 )
 
@@ -149,6 +151,59 @@ async def test_user_call_that_is_dropped_before_hello_is_repeated(gateway, call)
     await gateway.connection(4, login=True)
     await up(gateway, client, 0, 1, task=task)
     await closed(client, task)
+
+
+# BackoffInSupervisor: the pause of one shard holds up all others, and the end of start()
+
+
+async def with_a_shard_in_a_pause(gateway):
+    """Shard 1 waits before its next attempt."""
+    client, task = await started(gateway)
+    gateway.delay = 1000.0
+    gateway.plans = [None]
+    gateway.connections[1].abort()
+    await until(lambda: 'pause' in gateway.history, 'a pause')
+    await settle()
+    return client, task
+
+
+@pytest.mark.asyncio
+async def test_pause_of_one_shard_does_not_delay_another(gateway):
+    client, task = await with_a_shard_in_a_pause(gateway)
+    await gateway.connections[0].send(RECONNECT)
+    await gateway.connection(3, login=True)
+    await up(gateway, client, 0, task=task)
+    assert gateway.history.count('pause') == 1
+    assert client.get_shard(1).is_closed()
+    await closed(client, task)
+
+
+@pytest.mark.asyncio
+async def test_close_ends_the_pause_of_a_shard(gateway):
+    client, task = await with_a_shard_in_a_pause(gateway)
+    await closed(client, task)
+
+
+@pytest.mark.parametrize('error', [None, OSError('no network')], ids=['cut off', 'raises'])
+@pytest.mark.asyncio
+async def test_attempt_that_fails_after_close_leaves_no_pause_behind(gateway, error):
+    client, task = await started(gateway)
+    gate = client.held[0] = gateway.gate()
+
+    async def hook(shard_id, *, initial=False):
+        await gate()
+        if error is not None:
+            raise error
+
+    client.before_identify_hook = hook
+    gateway.delay = 1000.0
+    await gateway.connections[0].send(INVALID_SESSION, False)
+    await gate.reached()
+    await close(client)
+    gate.open()
+    await ended(task, 'start() to return')
+    await settle()
+    assert 'pause' not in gateway.history
 
 
 # ResumeUrlForgotten: a session that was resumed at the default gateway never goes back to its resume URL
