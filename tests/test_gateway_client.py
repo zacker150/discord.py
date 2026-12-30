@@ -18,7 +18,7 @@ import discord
 from discord.backoff import ExponentialBackoff
 from fakes import clock, http
 from fakes.clock import settle
-from fakes.gateway import Gateway, Server
+from fakes.gateway import Gateway, Plan, Server
 
 HEARTBEAT, IDENTIFY, RESUME, RECONNECT, INVALID_SESSION = 1, 2, 6, 7, 9
 
@@ -39,6 +39,16 @@ async def ended(task, what='the task to end'):
     """Wait until a task ends by itself. Returns its result, or raises its exception."""
     await until(task.done, what)
     return task.result()
+
+
+async def send(wire, op, data=None):
+    """Discord asks for a heartbeat or a reconnect, or ends the session."""
+    wire.conn.signal(op, data)
+    await wire.flush()
+
+
+def path(wire):
+    return wire.conn.url.path
 
 
 def login(wire):
@@ -268,6 +278,25 @@ async def close(client):
 async def closed(client, task):
     await close(client)
     await ended(task, 'start() to return')
+
+
+# BareFallbackUrl: the fallback after a 5xx doesn't ask for the version, encoding and compression that the client decodes
+
+
+@pytest.mark.asyncio
+async def test_fallback_after_a_5xx_asks_for_the_same_format(world):
+    client = world.client()
+    task, first = await world.connected(client)
+
+    world.server.hosts[RESUME_HOST] = Plan(refuse=503)
+    await send(first, RECONNECT)
+
+    second = await world.connection(2, logged_in=True)
+    assert path(second) == DEFAULT
+    queries = [yarl.URL(step).query for step in world.server.history]
+    assert queries[0].keys() == {'v', 'encoding', 'compress'}
+    assert queries == [queries[0]] * 3
+    await closed(client, task)
 
 
 # CloseCodeLost: Discord receives 4000 instead of 1000, so the session stays alive and the bot can look online
