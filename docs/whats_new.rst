@@ -140,6 +140,8 @@ Connecting, reconnecting and closing:
   ``async with``.
 - Let :class:`AutoShardedClient` start again after a cancelled start. It could end at
   once.
+- Return from :meth:`Client.start` only when the client has finished closing. It
+  couldn't be cleared safely right after.
 
 .. _vp2p7p1:
 
