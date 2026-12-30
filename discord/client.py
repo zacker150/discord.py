@@ -693,6 +693,8 @@ class Client:
             An unknown HTTP related error occurred,
             usually when it isn't 200 or the known incorrect credentials
             passing status code.
+        ClientException
+            The client was closed and cleared before this finished.
         """
 
         _log.info('logging in using static token')
@@ -721,6 +723,10 @@ class Client:
             self._connection.application_flags = self._application.flags
 
         await self.setup_hook()
+
+        if closing is not self._closing:
+            # connect() would open a second connection for the reopened client
+            raise ClientException('The client was closed and cleared before it finished logging in')
 
     async def connect(self, *, reconnect: bool = True) -> None:
         """|coro|
@@ -770,7 +776,8 @@ class Client:
                 resume_url=self.ws.gateway,
             )
 
-        while not self.is_closed():
+        # Not is_closed(): clear() can run before we notice the closing, for example at the end of a pause
+        while not closing.started:
             ws = None
             try:
                 coro = DiscordWebSocket.from_client(self, **ws_params)
@@ -781,7 +788,7 @@ class Client:
             except ReconnectWebSocket as e:
                 _log.debug('Got a request to %s the websocket.', e.op)
                 self.dispatch('disconnect')
-                if self.is_closed():
+                if closing.started:
                     break
                 if e.lost is not None and not reconnect:
                     await self.close()
@@ -806,7 +813,7 @@ class Client:
                 if ws is not None:
                     await ws.close()
                 self.dispatch('disconnect')
-                if self.is_closed():
+                if closing.started:
                     break
                 logged_in = ws is not None and ws._logged_in
                 if not reconnect:
