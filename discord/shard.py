@@ -97,6 +97,7 @@ class Shard:
         self._closing = client._closing
         self._dispatch: Callable[..., None] = client.dispatch
         self._queue_put: Callable[[EventItem], None] = queue_put
+        self._disconnect: bool = False
         self._reconnect = client._reconnect
         self._backoff: ExponentialBackoff = ExponentialBackoff()
         # Reads the connection, or waits before the next attempt
@@ -141,8 +142,10 @@ class Shard:
     async def disconnect(self) -> None:
         # Discord ends the session when we close the connection with 1000
         self.ws.session_id = None
-        await self.close()
-        self._dispatch('shard_disconnect', self.id)
+        try:
+            await self.close()
+        finally:
+            self._dispatch('shard_disconnect', self.id)
 
     async def _handle_reconnect(self, e: ReconnectWebSocket, *, resuming: bool = False) -> None:
         if e.lost is not None and not self._reconnect:
@@ -158,19 +161,21 @@ class Shard:
             if resuming and not e.resume:
                 # Discord answered, but the session is gone. That happens once per session, so it needs no backoff.
                 # A new session that is refused does, because Discord limits how many a bot can start per day
-                await asyncio.sleep(random.uniform(1.0, 5.0))
+                retry = random.uniform(1.0, 5.0)
             else:
-                await asyncio.sleep(self._backoff.delay())
+                retry = self._backoff.delay()
+            _log.info('Attempting a reconnect for shard ID %s in %.2fs', self.id, retry)
+            await asyncio.sleep(retry)
 
         self._request(EventType.resume if e.resume else EventType.identify, e)
 
     async def _handle_disconnect(self, e: Exception) -> None:
-        if self._closing is not self._client._closing:
-            # clear() has reopened the client, which isn't ours any more
-            return
+        # First, because closing waits for Discord and can be cancelled. After clear() the client isn't ours any more
+        if self._closing is self._client._closing:
+            self._dispatch('disconnect')
+            self._dispatch('shard_disconnect', self.id)
 
-        self._dispatch('disconnect')
-        self._dispatch('shard_disconnect', self.id)
+        await self.ws.close()
         if self._closing.started:
             return
 
@@ -205,7 +210,6 @@ class Shard:
                 await self._handle_reconnect(e, resuming=resuming)
                 break
             except self._handled_exceptions as e:
-                await self.ws.close()
                 await self._handle_disconnect(e)
                 break
             except asyncio.CancelledError:
@@ -635,18 +639,21 @@ class AutoShardedClient(Client):
             try:
                 await self._connection.close()
             finally:
-                to_close = [asyncio.create_task(shard.close()) for shard in self.__shards.values()]
-                if to_close:
-                    await asyncio.wait(to_close)
+                # Each of these can be cancelled, for example when asyncio.run() ends
+                try:
+                    to_close = [asyncio.create_task(shard.close()) for shard in self.__shards.values()]
+                    if to_close:
+                        await asyncio.wait(to_close)
+                finally:
+                    try:
+                        await self.http.close()
+                    finally:
+                        self._connection.stop()
+                        if self._ready is not MISSING:
+                            self._ready.clear()
 
-                await self.http.close()
-
-                self._connection.stop()
-                if self._ready is not MISSING:
-                    self._ready.clear()
-
-                if self.__queue is not MISSING:
-                    self.__queue.put_nowait(EventItem(EventType.clean_close, None, None))
+                        if self.__queue is not MISSING:
+                            self.__queue.put_nowait(EventItem(EventType.clean_close, None, None))
 
         self._closing.start()
         self._closing_task = asyncio.create_task(_close())

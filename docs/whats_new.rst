@@ -154,6 +154,63 @@ Connecting, reconnecting and closing:
 - Let a client start again after :meth:`Client.close` and :meth:`Client.clear`. It
   raised "Session is closed". If you gave the client a connector, set a new one first.
 
+Shards:
+
+- Try again if Discord drops the new connection of a shard before it has said hello.
+  :meth:`Client.start` raised an internal error, and the client stopped.
+- Let each shard pause on its own between attempts to connect. The pause of one shard
+  held up all others, and :meth:`Client.start` after the client was closed.
+- Open only one connection if :meth:`ShardInfo.connect` or :meth:`ShardInfo.reconnect`
+  is called for a shard that is already connecting. A second one stopped the client.
+- Don't replace the connection of a shard that :meth:`ShardInfo.connect` connected again
+  because of an earlier loss, or connect it after :meth:`ShardInfo.disconnect`.
+- End :meth:`Client.start` when it is cancelled while a shard connects. The client went
+  on, for example after the first Ctrl+C.
+- Connect a shard in the background if a call of :meth:`ShardInfo.connect` or
+  :meth:`ShardInfo.reconnect` is cancelled. It stayed down.
+- End :meth:`Client.start` if the client is closed before all shards are launched. It
+  tried to launch them forever.
+- Finish closing an :class:`AutoShardedClient` if a task that waits for
+  :meth:`Client.close` is cancelled. A cleanup can call :meth:`Client.close`, too.
+- Keep a shard's address for resuming if it answered with a server error. Until the next
+  new session, the shard resumed at the default gateway.
+- Try the default gateway if a shard's address for resuming ends each connection before
+  the shard is logged in. The shard tried the same address forever.
+- Pause between the attempts of a shard if Discord accepts the connection but ends it
+  before the shard is logged in. If Discord refuses to resume a session, the pause is 1
+  to 5 seconds.
+- Connect lost shards in the order in which they were lost. One that kept failing could
+  keep others from getting a turn.
+- Log a shard in again if its connection is lost before it has a session. It tried to
+  resume a session without an ID.
+- Resume the session of a shard after a network error, a failed attempt, or
+  :meth:`ShardInfo.connect` on a shard that was lost. It started a new session, and
+  missed the events in between.
+- Keep trying to launch a shard, however long Discord can't be reached.
+  :meth:`Client.start` raised :exc:`RecursionError` after more than an hour.
+- Close the client and raise the error from :meth:`Client.start` if a shard can't be
+  launched and ``reconnect`` is ``False``. The client tried again forever.
+- Close the connection of a shard if an answer to Discord can't be sent. It stayed open
+  and kept sending heartbeats, next to the new one.
+- Raise every error that ends a sharded client with ``reconnect=False``.
+  :meth:`Client.start` returned as if the client had been closed on purpose.
+- Don't raise from :meth:`Client.start`, or call an overridden :meth:`Client.close`
+  again, because of what happens to a shard while the client closes.
+- Finish closing an :class:`AutoShardedClient` if a cleanup raises.
+  :meth:`Client.close` still raises the error.
+- Close a shard properly if it connects while the client closes. Its connection was only
+  cut off.
+- Close a shard if its :meth:`ShardInfo.disconnect` is cancelled. The connection stayed
+  open, and nothing read it.
+- Forget the shards when :meth:`Client.clear` reopens a closed client. A
+  :class:`ShardInfo` from before could open a connection that nothing closed.
+- End a :meth:`Client.start` of an :class:`AutoShardedClient` from before
+  :meth:`Client.clear`. It went on in the reopened client.
+- Return from :meth:`Client.start` only when an :class:`AutoShardedClient` has finished
+  closing. :meth:`Client.clear` can follow at once.
+- Don't raise :exc:`RuntimeError` from :meth:`AutoShardedClient.change_presence` if a
+  shard is launched meanwhile.
+
 .. _vp2p7p1:
 
 v2.7.1

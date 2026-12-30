@@ -38,7 +38,7 @@ VARIABLES
     queue,        \* For each opening, AutoShardedClient.__queue
     want,         \* FALSE while the user wants the shard to be down.
     user,         \* The user tasks.
-    lock,         \* The proposed lock of each shard: is it held?
+    lock,         \* The lock of each shard, which is a fix: is it held?
     closing,      \* For each opening, AutoShardedClient._closing_task
     closer,       \* Is a user task waiting in close()?
     cancelled     \* The opening whose connect() was cancelled, or 0.

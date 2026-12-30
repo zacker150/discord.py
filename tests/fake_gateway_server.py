@@ -185,7 +185,7 @@ class Connection:
             'v': 10,
             'user': BOT,
             'guilds': [],
-            'shard': [0, 1],
+            'shard': self.data(IDENTIFY)[0].get('shard', [0, 1]),
             'session_id': self.session.id,
             'resume_gateway_url': self.gateway.url(RESUME_HOST),
             'application': {'id': '1', 'flags': 0},

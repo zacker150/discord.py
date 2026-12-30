@@ -174,8 +174,8 @@ The fixes leave these as they were:
 For a client that stays open, these are different:
 
 - After 4007 and 4009 the client starts a new session, so READY comes instead of RESUMED.
-- Without sharding, after an attempt that didn't log in there is a pause (up to 2 s at first), and the next attempt goes to
-  the default gateway. After a refused RESUME the pause is 1 to 5 s.
+- After an attempt that didn't log in there is a pause (up to 2 s at first), and the next attempt goes to the default
+  gateway. After a refused RESUME the pause is 1 to 5 s.
 - An attempt that is cancelled or times out after the connection opened now closes that connection. It sends the close
   frame and doesn't wait for the answer (`cancelled_attempt_with_silent_server`).
 - With `reconnect=False`, a lost connection ends `connect()`.
@@ -190,27 +190,19 @@ And for a client that is closed or reopened:
 
 ### Sharded clients
 
-`AutoShardedClient` has its own `connect()` and `close()`, so the fixes in those two methods don't reach it. So a sharded
-`start()` can return while the closing still runs, for example if a shard is asked to reconnect meanwhile. A `clear()` right
-after it then raises `ClientException`. Calling `await client.close()` first avoids that, because it waits for the closing:
-
-```python
-await client.start(token)
-await client.close()
-client.clear()
-```
+`AutoShardedClient` has its own `connect()` and `close()`, so the fixes in those two methods don't reach it. Its own fixes are
+those of the [shard supervisor model](../shard-supervisor/README.md).
 
 `AutoShardedClient` inherits these from `Client`, with their changes:
 
 | Inherited | With sharding |
 | --- | --- |
-| `clear()` | Raises while closing. It leaves the event loop, the shards and their queue alone, so a `close()` after it works (`sharded_close_after_clear`, `sharded_restart_loop`). |
+| `clear()` | Raises while closing. If the client was closed, it forgets the shards. It leaves the event loop and the queue of the shards alone, so a `close()` after it works (`sharded_close_after_clear`, `sharded_restart_loop`). |
 | `login()` | Makes a new shard queue for each opening. After a cancelled `start()`, the "clean close" item in the old queue used to end the next `start()` at once (`sharded_restart_after_cancelled_start`). |
 | `dispatch()` | Works between `clear()` and `start()`, as before (`sharded_dispatch_after_clear`). |
 | `async with` | Cancelling its end doesn't cancel the closing. |
 
-The fixes in `gateway.py` and `http.py`, and `reconnect=False`, cover sharded clients too. The exception is a shard's very first
-connection, see [Known limits](#known-limits).
+The fixes in `gateway.py` and `http.py`, and `reconnect=False`, cover sharded clients too.
 
 ### The upstream fix
 
@@ -336,10 +328,6 @@ These happen with and without the fixes. `repro/limits.py` shows those without a
   `start()` waits for the closing. Without the fixes that hangs only while the client is connected.
 - **An overridden `close()` can still run twice** if the connection is lost with `reconnect=False` while the override does
   its own work, before it calls `super().close()`. Until then the library can't know that the client is closing.
-- **`AutoShardedClient.connect()` and `close()`** still have the bugs of `Client.connect()` and `close()` that aren't in
-  `gateway.py` or `http.py`. So does `Shard`, for example `ResumeUrlForgotten`.
-- **`AutoShardedClient.launch_shard()` repeats the first connection of a shard** until it logs in, also with
-  `reconnect=False`.
 - With `reconnect=False`, close code 4014 raises `ConnectionClosed`, not `PrivilegedIntentsRequired`, as before.
 
 ## Left out
