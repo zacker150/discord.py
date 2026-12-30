@@ -117,7 +117,8 @@ ENUMS = {
     'application.integration_types_config': 'Application Integration Types',
     'interaction.type': 'Interaction Type',
     'interaction.context': 'Interaction Context Types',
-    'interaction_callback.type': 'Interaction Callback Type',
+    'interaction_callback.type': 'Interaction Type',
+    'interaction_callback_resource.type': 'Interaction Callback Type',
     'message.type': 'Message Types',
     'message_reference.type': 'Message Reference Types',
     'message_activity.type': 'Message Activity Types',
@@ -176,7 +177,6 @@ def extract(pages):
         'modal_submit_interaction_metadata',
     ):
         values[kind + '.type'] = values['interaction.type']
-    values['interaction_callback_resource.type'] = values['interaction_callback.type']
     values['interaction.version'] = [1]
     values['thread_metadata.auto_archive_duration'] = [60, 1440, 4320, 10080]
     values['channel.default_auto_archive_duration'] = values['thread_metadata.auto_archive_duration']

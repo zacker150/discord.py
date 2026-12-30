@@ -222,3 +222,47 @@ def test_real_client():
     for payload, actor in [(p.interaction(9), discord.User), (p.interaction(9, guild_id='10'), discord.Member)]:
         interaction = discord.Interaction(state=state, data=wire(payload))
         assert interaction.id == 9 and isinstance(interaction.user, actor)
+
+
+def test_dispatch_details():
+    with pytest.raises(ValueError):
+        p.validate('user', dict(p.user(1), extension=True))
+    p.validate('user', p.user(1, extension=True, allow_extra=True), allow_extra=True)
+    member = p.member(1)
+    del member['pending']
+    with pytest.raises(ValueError):
+        p.guild(1, members=[member])
+    with pytest.raises(ValueError):
+        p.message(1, member=member)
+    with pytest.raises(ValueError):
+        p.validate('emoji', dict(id='1', name=None))
+    p.validate(
+        'reaction',
+        dict(
+            emoji=dict(id='1', name=None),
+            me=False,
+            me_burst=False,
+            count=1,
+            count_details=dict(normal=1, burst=0),
+            burst_colors=[],
+        ),
+    )
+    p.validate(
+        'interaction_callback_response', dict(interaction=dict(id='1', type=2), resource=dict(type=4, message=p.message(2)))
+    )
+    with pytest.raises(ValueError):
+        p.validate('interaction_callback_resource', dict(type=4, activity_instance=dict(id='a')))
+    with pytest.raises(ValueError):
+        p.validate('interaction_callback_resource', dict(type=12, message=p.message(1)))
+
+
+@pytest.mark.skipif(sys.version_info < (3, 10), reason='discord.py requires Python 3.10')
+@pytest.mark.xfail(strict=True, raises=KeyError, reason='AppInfo requires owner, optional in Application Structure')
+def test_application_without_owner():
+    import discord
+
+    client = discord.Client(intents=discord.Intents.none())
+    data = p.application(1)
+    del data['owner']
+    p.validate('application', data)
+    assert discord.AppInfo(state=client._connection, data=json.loads(json.dumps(data))).id == 1
