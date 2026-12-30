@@ -39,6 +39,20 @@ validated for DAVE and emits a warning at import.
 - Fail a join at once when the client is kicked meanwhile, or after the voice
   server rejects it five times. Survive being moved in the middle of one.
 - Retry the first gateway connection if it fails.
+- Connect to voice on Linux and macOS when the process has more than a thousand
+  open files and connections. The thread that reads voice packets could not watch
+  such a socket, and kept a CPU core busy.
+- Allow receive extensions to add and remove socket listeners on any thread while
+  the client moves or disconnects. A listener could stay without packets, or the
+  thread that reads them could take a full CPU core or never end.
+- Give a voice packet to every socket listener, also when another one removes
+  itself while it handles that packet.
+- Drop packets of the previous voice server after a move. An old answer to IP
+  discovery could be taken for the new server's.
+- End the thread that reads voice packets when connecting fails before it has
+  started, and don't miss a socket that is opened before that.
+- End the thread that reads voice packets when a socket listener is removed right
+  after a disconnect.
 
 Subclass :class:`VoiceClient` to override ``on_dave_transition_prepared``,
 ``on_dave_transition_executed`` and ``on_dave_epoch_prepared``. The

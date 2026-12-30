@@ -86,8 +86,9 @@ _log = logging.getLogger(__name__)
 
 
 def _wait_readable(sock: socket.socket, timeout: float) -> bool:
-    # select() can't watch a descriptor of 1024 or more. Windows has no poll(), and no such limit either.
-    if sys.platform != 'win32':
+    # select() can't watch a descriptor of 1024 or more. Windows has no such limit, and no poll().
+    # Elsewhere, a library that patches the select module can have removed poll().
+    if sys.platform != 'win32' and hasattr(select, 'poll'):
         poller = select.poll()
         poller.register(sock, select.POLLIN)
         return bool(poller.poll(timeout * 1000))
@@ -193,7 +194,7 @@ class SocketReader(threading.Thread):
             else:
                 self._deliver(data, sender)
 
-    def _deliver(self, data: bytes, sender: Any) -> None:
+    def _deliver(self, data: bytes, sender: Tuple[Any, ...]) -> None:
         # A copy, because callbacks come and go while we call them. It's taken before looking at the server,
         # so a callback for a new server can't get a packet from the old one.
         callbacks = list(self._callbacks)
@@ -201,10 +202,14 @@ class SocketReader(threading.Thread):
             server = self.state.socket.getpeername()
         except OSError:
             server = sender  # Not connected.
-        if sender != server:
+        # Only host and port: IPv6 addresses have more fields, which can differ for the same server.
+        if sender[:2] != server[:2]:
             # It has been waiting since before the socket was connected to another server.
             return
         for cb in callbacks:
+            # Another callback or another thread may have removed it meanwhile.
+            if cb not in self._callbacks:
+                continue
             try:
                 cb(data)
             except Exception:
