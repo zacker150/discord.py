@@ -84,6 +84,7 @@ class Connection:
                 await self.send(11)
             elif data['op'] == 2:
                 self.shard = data['d']['shard'][0]
+                self.server.identifies.append(self.shard)
                 await self.send(
                     0,
                     {
@@ -100,6 +101,9 @@ class Connection:
                 self.is_ready()
             elif data['op'] == 6:
                 self.server.resumes.append(data['d']['session_id'])
+                if self.server.forget_sessions:
+                    await self.send(9, False)
+                    continue
                 if data['d']['session_id'] is not None:
                     self.shard = int(data['d']['session_id'].split('-')[1])
                 await self.send(0, {}, 'RESUMED', 2)
@@ -130,7 +134,10 @@ class Discord:
         self.drop_resumes_of = set()  # Shards whose resume host closes the socket before HELLO.
         self.drop_logins = 0  # How many of the next logins to answer by closing the socket.
         self.resumes = []  # The session ID of every RESUME.
+        self.identifies = []  # The shard of every IDENTIFY.
+        self.forget_sessions = False  # Answer every RESUME with INVALID_SESSION.
         self.drop_before_hello = 0  # How many of the next sockets to close before HELLO.
+        self.drop_code = 4000  # The close code for that.
         self.greeting = asyncio.Event()  # HELLO is only sent while this is set.
         self.greeting.set()
         self.waiting_for_hello = 0
@@ -146,7 +153,7 @@ class Discord:
         connection = Connection(self, ws, None if shard is None else int(shard))
         if self.drop_before_hello or connection.shard in self.drop_resumes_of:
             self.drop_before_hello = max(0, self.drop_before_hello - 1)
-            await ws.close(code=4000)
+            await ws.close(code=self.drop_code)
             return ws
         self.connections.append(connection)
         try:
@@ -240,14 +247,14 @@ async def ends(task, message, patience=PATIENCE, error=AssertionError):
 
 
 @contextlib.asynccontextmanager
-async def running(monkeypatch, shards=2, wait=True, reconnect=True, connector=None, **options):
-    """Yields (discord, bot, clock, task), where the task is `bot.start()`."""
+async def running(monkeypatch, shards=2, wait=True, reconnect=True, connector=None, own_wait=False, **options):
+    """Yields (discord, bot, clock, task), where the task is `bot.start()`. `own_wait` keeps the library's _Closing.wait."""
     logging.disable(logging.CRITICAL)
     server, clock = Discord(), Clock()
     vars(server).update(options)
     await server.start()
     monkeypatch.setattr(Route, 'BASE', f'http://127.0.0.1:{server.port}')
-    if hasattr(discord.client, '_Closing'):  # Only with the proposed fixes.
+    if hasattr(discord.client, '_Closing') and not own_wait:  # Only with the proposed fixes.
         monkeypatch.setattr(
             discord.client._Closing, 'wait', lambda closing, timeout: clock.wait_for_closing(closing, timeout)
         )
