@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sys
 import threading
 import time
 
@@ -162,3 +163,26 @@ def test_429_with_a_later_time_in_the_headers(kind):
         assert send(kind, server, 'hi') is None
     (_, _, first), (_, _, second) = server.requests
     assert second - first >= 0.6
+
+
+def test_get_is_repeated_after_a_reset():
+    """aiohttp itself sends a GET twice, so the library sees one reset after two connections."""
+
+    async def main():
+        async with aiohttp.ClientSession() as session:
+            return await discord.Webhook.partial(server.webhook_id, TOKEN, session=session).fetch()
+
+    with WebhookServer(None, None) as server:
+        result = in_thread(lambda: asyncio.run(main()))
+    assert isinstance(result, discord.Webhook), repr(result)
+    assert server.statuses == [None, None, 200]
+
+
+@both
+@pytest.mark.skipif(sys.platform == 'darwin', reason='on macOS, Webhook repeats a POST after a reset')
+def test_post_is_not_repeated_after_a_reset(kind):
+    """The server handled the POST, then the connection was reset. A retry would post the message twice."""
+    with WebhookServer(None) as server:
+        error = send(kind, server, 'hi')
+    assert isinstance(error, aiohttp.ClientError if kind == 'async' else requests.ConnectionError), repr(error)
+    assert server.statuses == [None]

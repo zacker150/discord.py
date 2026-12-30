@@ -14,7 +14,9 @@ import time
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 
+import aiohttp
 import pytest
+from aiohttp.client_reqrep import ConnectionKey
 
 import discord
 from discord.webhook import async_ as async_module
@@ -811,3 +813,49 @@ def test_429_with_an_odd_header_is_retried(monkeypatch, headers):
     main()
     fake_time(monkeypatch, no_endless_sleep)
     assert isinstance(in_thread(sync_webhook(FakeSyncSession(reply, OK)).fetch), discord.SyncWebhook)
+
+
+# -- ResetErrno
+
+
+def connection_reset(number):
+    """What aiohttp raises. The number is 104 on Linux, 54 on macOS, and 22 or 10054 on Windows."""
+    error = aiohttp.ClientOSError(number, 'Connection reset by peer')
+    error.__cause__ = ConnectionResetError(number, 'Connection reset by peer')
+    return error
+
+
+@pytest.mark.parametrize('number', [22, 54, 104, 10054])
+def test_get_is_repeated_after_a_reset(number):
+    @run
+    async def main():
+        session = FakeSession(*[connection_reset(number)] * 4, OK)
+        await fetch(session)
+        assert session.sent == [0, 1, 4, 9, 16]
+        with pytest.raises(aiohttp.ClientOSError):
+            await fetch(FakeSession(*[connection_reset(number)] * 5))
+
+    main()
+
+
+@run
+async def test_failed_connect_of_a_post_is_not_repeated():
+    """The POST may have been handled: the server can answer with a redirect, and the new address can't be reached."""
+    key = ConnectionKey('discord.com', 443, True, True, None, None, None)
+    error = aiohttp.ClientConnectorError(key, ConnectionResetError(104, 'Connection reset by peer'))
+    error.__cause__ = ConnectionResetError(104, 'Connection reset by peer')
+    session = FakeSession(error, OK)
+    with pytest.raises(aiohttp.ClientConnectorError):
+        await async_context.get().execute_webhook(1, TOKEN, session=session, payload={'content': 'hi'})
+
+
+@run
+async def test_unrelated_error_is_not_repeated():
+    """An error that is only raised near a reset is not a reset, and a cause may be the error itself."""
+    unrelated = FileNotFoundError(2, 'certificate file unavailable')
+    unrelated.__context__ = ConnectionResetError(104, 'Connection reset by peer')
+    circular = aiohttp.ClientOSError(1, 'unreachable')
+    circular.__cause__ = circular
+    for error in (unrelated, circular):
+        with pytest.raises(type(error)):
+            await fetch(FakeSession(error, OK))

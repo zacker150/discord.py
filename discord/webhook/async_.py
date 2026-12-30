@@ -234,7 +234,10 @@ class AsyncWebhookAdapter:
                             raise HTTPException(response, data)
 
                 except OSError as e:
-                    if attempt < 4 and e.errno in (54, 10054):
+                    # The number differs by platform. Only repeat what is safe to repeat: the server
+                    # may have handled the request before the connection was reset.
+                    reset = isinstance(e, ConnectionResetError) or isinstance(e.__cause__, ConnectionResetError)
+                    if attempt < 4 and (e.errno in (54, 10054) or (reset and method in ('GET', 'DELETE'))):
                         await asyncio.sleep(1 + attempt * 2)
                         continue
                     raise
