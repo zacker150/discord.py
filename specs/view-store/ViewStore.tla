@@ -44,7 +44,8 @@ VARIABLES
     listening,  \* listening[v]: `__cancel_callback` is set.
     cacheKey,   \* cacheKey[v]: `_cache_key`.
     kept,       \* kept[v][p]: the buttons that the view remembers having stored for p: `__snapshot`.
-    op,         \* op[m]: the request in flight for m, seen from the Python that awaits it.
+    op,         \* op[m]: the requests in flight for m, seen from the Python that awaits them. Each one is
+                \* known by its `look`, which no two share. Edits of one message may overlap.
     \* The world.
     appReg,     \* The app called `Client.add_dynamic_items` for the class.
     ended,      \* ended[v]: the view was stopped or timed out.
@@ -53,21 +54,22 @@ VARIABLES
     updates,    \* updates[m]: the MESSAGE_UPDATE events on their way.
     \* Bookkeeping for the properties.
     latest,     \* latest[k]: the last view added without a message for k, until it ends or drops k.
-    last,       \* last[m]: how the last request for m ended: "ok", "refused", or "unknown": it raised
-                \* although Discord applied it, so the bot can't know.
+    last,       \* last[m]: how the last request for m to end did so: "ok" or "failed".
+    newest,     \* newest[m], applied[m], answered[m]: the last request for m that started, that Discord
+    applied,    \* applied, and whose answer arrived. A request can raise although Discord applied it, and
+    answered,   \* overlapping requests can be applied or answered in another order.
     shared,     \* shared[v]: the view was on several messages, which may differ.
     n, faults
 
 lib   == <<items, look, store, synced, dynOn, pinned, listening, cacheKey, kept, op>>
 world == <<appReg, ended, shown, reply, updates>>
 vars  == <<items, look, store, synced, dynOn, pinned, listening, cacheKey, kept, op,
-           appReg, ended, shown, reply, updates, latest, last, shared, n, faults>>
+           appReg, ended, shown, reply, updates, latest, last, newest, applied, answered, shared, n, faults>>
 
-Idle    == [phase |-> "idle"]
 Nothing == [view |-> None, keys |-> {}, look |-> 0]
-Busy(m) == op[m] # Idle
+Busy(m) == op[m] # {}
 Exists(m) == m \in OldMsgs \/ shown[m] # Nothing
-InFlight(v) == \E m \in Msgs : Busy(m) /\ op[m].view = v
+InFlight(v) == \E m \in Msgs : \E o \in op[m] : o.view = v
 
 Init ==
     /\ items = [v \in Views |-> {}]
@@ -80,13 +82,14 @@ Init ==
     /\ listening = [v \in Views |-> FALSE]
     /\ cacheKey = [v \in Views |-> NoMsg]
     /\ kept = [v \in Views |-> [p \in Places |-> {}]]
-    /\ op = [m \in Msgs |-> Idle]
+    /\ op = [m \in Msgs |-> {}]
     /\ ended = [v \in Views |-> FALSE]
     /\ shown = [m \in Msgs |-> IF m \in OldMsgs THEN [view |-> None, keys |-> Ids, look |-> 0] ELSE Nothing]
     /\ reply = [m \in Msgs |-> FALSE]
     /\ updates = [m \in Msgs |-> <<>>]
     /\ latest = [k \in Ids |-> None]
     /\ last = [m \in Msgs |-> "ok"]
+    /\ newest = [m \in Msgs |-> 0] /\ applied = [m \in Msgs |-> 0] /\ answered = [m \in Msgs |-> 0]
     /\ shared = [v \in Views |-> FALSE]
     /\ n = 0
     /\ faults = 0
@@ -101,8 +104,9 @@ DynNeeded(k, without, pin) ==
     \/ appReg \/ pin
     \/ \E v \in Views \ {without}, p \in Places : ~ended[v] /\ Dyn \in k[v][p]
 
-\* ViewStore.add_view, for a view that isn't a modal. `buttons` is what the view has now.
-AddView(v, p, buttons) ==
+\* ViewStore.add_view, for a view that isn't a modal. `buttons` is what the view has now. `track`:
+\* the view may follow the message's updates.
+AddView(v, p, buttons, track) ==
     LET ids  == buttons \ {Dyn}
         \* `_get_snapshot_diff` compares with the last call, whichever message that was for.
         old  == IF Fix("OneMessageRemembered") THEN kept[v][p] ELSE UNION {kept[v][q] : q \in Places}
@@ -122,7 +126,7 @@ AddView(v, p, buttons) ==
         /\ cacheKey' = IF Fix("OneMessageRemembered") THEN cacheKey ELSE [cacheKey EXCEPT ![v] = p]
         /\ pinned' = pinned
         /\ listening' = [listening EXCEPT ![v] = TRUE]   \* _start_listening_from_store
-        /\ synced' = IF p \in Msgs /\ ids # {} THEN [synced EXCEPT ![p] = v] ELSE synced
+        /\ synced' = IF p \in Msgs /\ ids # {} /\ track THEN [synced EXCEPT ![p] = v] ELSE synced
 
 \* ViewStore.remove_view, for a view that isn't a modal.
 RemoveView(v) ==
@@ -162,7 +166,7 @@ Give(v, buttons) ==
     /\ look' = [look EXCEPT ![v] = n + 1]
 
 \* The view is on another message as well, or on its way there.
-UsedElsewhere(v, m) == \E o \in Msgs \ {m} : shown[o].view = v \/ (Busy(o) /\ op[o].view = v)
+UsedElsewhere(v, m) == \E o \in Msgs \ {m} : shown[o].view = v \/ \E x \in op[o] : x.view = v
 NoteUse(v, m) == shared' = [shared EXCEPT ![v] = @ \/ UsedElsewhere(v, m)]
 
 \* Messageable.send, ForumChannel.create_thread, Webhook.send, InteractionResponse.send_message.
@@ -170,57 +174,65 @@ StartSend(m, v, buttons, isReply) ==
     /\ n < MaxSteps /\ n' = n + 1
     /\ ~Exists(m) /\ ~Busy(m) /\ ~ended[v]
     /\ Give(v, buttons)
-    /\ op' = [op EXCEPT ![m] = [phase |-> "sent", kind |-> "send", view |-> v, keys |-> buttons,
-                                look |-> n + 1]]
+    /\ op' = [op EXCEPT ![m] = {[phase |-> "sent", kind |-> "send", view |-> v, keys |-> buttons,
+                                 look |-> n + 1, guard |-> FALSE]}]
+    /\ newest' = [newest EXCEPT ![m] = n + 1]
     /\ reply' = [reply EXCEPT ![m] = isReply]
     /\ NoteUse(v, m)
     /\ UNCHANGED <<store, synced, dynOn, pinned, listening, cacheKey, kept, appReg, ended, shown, updates,
-                   latest, last, faults>>
+                   latest, last, applied, answered, faults>>
 
 \* "guarded" is Message.edit, PartialMessage.edit and InteractionResponse.edit_message, which call
 \* `prevent_view_updates_for` first. "unguarded" is Interaction.edit_original_response and
-\* Webhook.edit_message, which don't. v = None is `view=None`.
+\* Webhook.edit_message, which don't. v = None is `view=None`. Another edit may be in flight, for example
+\* because two users clicked at almost the same time. The fix counts the guarded edits in flight.
 StartEdit(m, v, buttons, route) ==
     /\ n < MaxSteps /\ n' = n + 1
-    /\ Exists(m) /\ ~Busy(m)
+    /\ Exists(m) /\ \A o \in op[m] : o.kind = "edit"
     /\ IF v = None THEN buttons = {} /\ UNCHANGED <<items, look, shared>>
                    ELSE ~ended[v] /\ Give(v, buttons) /\ NoteUse(v, m)
-    /\ synced' = IF route = "guarded" \/ Fix("UnguardedEdit") THEN [synced EXCEPT ![m] = None] ELSE synced
-    /\ op' = [op EXCEPT ![m] = [phase |-> "sent", kind |-> "edit", view |-> v, keys |-> buttons,
-                                look |-> n + 1]]
+    /\ LET guard == route = "guarded" \/ Fix("UnguardedEdit")
+       IN  /\ synced' = IF guard THEN [synced EXCEPT ![m] = None] ELSE synced
+           /\ op' = [op EXCEPT ![m] = @ \cup {[phase |-> "sent", kind |-> "edit", view |-> v, keys |-> buttons,
+                                               look |-> n + 1, guard |-> guard]}]
+    /\ newest' = [newest EXCEPT ![m] = n + 1]
     /\ UNCHANGED <<store, dynOn, pinned, listening, cacheKey, kept, appReg, ended, shown, reply, updates,
-                   latest, last, faults>>
+                   latest, last, applied, answered, faults>>
 
 \* Discord does what the request asks, and tells the gateway about an edit.
-Apply(m) ==
-    /\ op[m] # Idle /\ op[m].phase = "sent"
-    /\ LET now == [view |-> op[m].view, keys |-> op[m].keys, look |-> op[m].look]
+Apply(m, o) ==
+    /\ o \in op[m] /\ o.phase = "sent"
+    /\ LET now == [view |-> o.view, keys |-> o.keys, look |-> o.look]
        IN  /\ shown' = [shown EXCEPT ![m] = now]
-           /\ updates' = IF op[m].kind = "edit" THEN [updates EXCEPT ![m] = Append(@, now)] ELSE updates
-    /\ op' = [op EXCEPT ![m].phase = "applied"]
+           /\ updates' = IF o.kind = "edit" THEN [updates EXCEPT ![m] = Append(@, now)] ELSE updates
+    /\ op' = [op EXCEPT ![m] = (@ \ {o}) \cup {[o EXCEPT !.phase = "applied"]}]
+    /\ applied' = [applied EXCEPT ![m] = o.look]
     /\ UNCHANGED <<items, look, store, synced, dynOn, pinned, listening, cacheKey, kept, appReg, ended,
-                   reply, latest, last, shared, n, faults>>
+                   reply, latest, last, newest, answered, shared, n, faults>>
 
 \* The answer arrives: `if view and not view.is_finished() and view.is_dispatchable(): store_view(...)`.
-Answer(m) ==
-    /\ op[m] # Idle /\ op[m].phase = "applied"
-    /\ LET v == op[m].view
+Answer(m, o) ==
+    /\ o \in op[m] /\ o.phase = "applied"
+    /\ LET v == o.view
+           others == \E x \in op[m] \ {o} : x.guard
        IN  IF v # None /\ ~ended[v] /\ items[v] # {}
-           THEN AddView(v, m, items[v])
+           THEN AddView(v, m, items[v], ~others \/ ~Fix("OverlappingEdits"))
            ELSE UNCHANGED <<store, synced, dynOn, pinned, listening, cacheKey, kept>>
-    /\ op' = [op EXCEPT ![m] = Idle]
+    /\ op' = [op EXCEPT ![m] = @ \ {o}]
     /\ last' = [last EXCEPT ![m] = "ok"]
-    /\ UNCHANGED <<items, look, appReg, ended, shown, reply, updates, latest, shared, n, faults>>
+    /\ answered' = [answered EXCEPT ![m] = o.look]
+    /\ UNCHANGED <<items, look, appReg, ended, shown, reply, updates, latest, newest, applied, shared,
+                   n, faults>>
 
 \* The awaited request raises: refused by Discord ("sent"), or cancelled or cut off after Discord
 \* had applied it ("applied"). Nothing follows the message's updates then.
-Raise(m) ==
+Raise(m, o) ==
     /\ faults < MaxFaults /\ faults' = faults + 1
-    /\ op[m] # Idle
-    /\ op' = [op EXCEPT ![m] = Idle]
-    /\ last' = [last EXCEPT ![m] = IF op[m].phase = "applied" THEN "unknown" ELSE "refused"]
+    /\ o \in op[m]
+    /\ op' = [op EXCEPT ![m] = @ \ {o}]
+    /\ last' = [last EXCEPT ![m] = "failed"]
     /\ UNCHANGED <<items, look, store, synced, dynOn, pinned, listening, cacheKey, kept, appReg, ended,
-                   shown, reply, updates, latest, shared, n>>
+                   shown, reply, updates, latest, newest, applied, answered, shared, n>>
 
 \* Client.add_view(view, message_id=...): for all messages, or for one sent before the bot started.
 AddPersistent(v, p, buttons) ==
@@ -229,12 +241,12 @@ AddPersistent(v, p, buttons) ==
     /\ p = NoMsg \/ (p \in OldMsgs /\ shown[p].view = None /\ shown[p].keys \subseteq buttons /\ ~Busy(p))
     /\ buttons = items[v] \/ ~InFlight(v)
     /\ items' = [items EXCEPT ![v] = buttons]
-    /\ AddView(v, p, buttons)
+    /\ AddView(v, p, buttons, TRUE)
     /\ shown' = IF p = NoMsg THEN shown ELSE [shown EXCEPT ![p].view = v, ![p].look = look[v]]
     /\ latest' = IF p # NoMsg THEN latest
                  ELSE [k \in Ids |-> IF k \in buttons THEN v ELSE IF latest[k] = v THEN None ELSE latest[k]]
     /\ IF p = NoMsg THEN shared' = shared ELSE NoteUse(v, p)
-    /\ UNCHANGED <<look, op, appReg, ended, reply, updates, last, faults>>
+    /\ UNCHANGED <<look, op, appReg, ended, reply, updates, last, newest, applied, answered, faults>>
 
 \* BaseView.stop or BaseView._dispatch_timeout, at any time, also while a request is in flight. The end
 \* of a view that was never used changes nothing, so it's left out.
@@ -244,7 +256,8 @@ End(v) ==
     /\ IF listening[v] THEN RemoveView(v)
                        ELSE UNCHANGED <<store, synced, dynOn, pinned, kept, listening>>
     /\ latest' = [k \in Ids |-> IF latest[k] = v THEN None ELSE latest[k]]
-    /\ UNCHANGED <<items, look, cacheKey, op, appReg, shown, reply, updates, last, shared, n, faults>>
+    /\ UNCHANGED <<items, look, cacheKey, op, appReg, shown, reply, updates, last, newest, applied, answered,
+                   shared, n, faults>>
 
 \* ConnectionState.parse_message_update, ViewStore.update_from_message and BaseView._refresh. For a
 \* reply to an interaction, the tables are searched for the interaction's id, which is never in them.
@@ -257,7 +270,7 @@ Update(m) ==
            THEN look' = [look EXCEPT ![v] = new.look]
            ELSE look' = look
     /\ UNCHANGED <<items, store, synced, dynOn, pinned, listening, cacheKey, kept, op, appReg, ended,
-                   shown, reply, latest, last, shared, n, faults>>
+                   shown, reply, latest, last, newest, applied, answered, shared, n, faults>>
 
 \* Another program that uses the same bot account changes the look of the message's buttons.
 OutsideEdit(m) ==
@@ -265,20 +278,23 @@ OutsideEdit(m) ==
     /\ ~Busy(m) /\ shown[m].view # None /\ shown[m].keys # {}
     /\ shown' = [shown EXCEPT ![m].look = n + 1]
     /\ updates' = [updates EXCEPT ![m] = Append(@, shown'[m])]
-    /\ UNCHANGED <<lib, appReg, ended, reply, latest, last, shared, faults>>
+    /\ UNCHANGED <<lib, appReg, ended, reply, latest, last, newest, applied, answered, shared, faults>>
 
 Next ==
     \/ \E m \in Msgs :
           \/ \E b \in Contents, v \in Views, r \in BOOLEAN : StartSend(m, v, b, r)
           \/ \E b \in Contents \cup {{}}, v \in Views \cup {None}, r \in {"guarded", "unguarded"} :
                 StartEdit(m, v, b, r)
-          \/ Apply(m) \/ Answer(m) \/ Raise(m) \/ Update(m) \/ OutsideEdit(m)
+          \/ \E o \in op[m] : Apply(m, o) \/ Answer(m, o) \/ Raise(m, o)
+          \/ Update(m) \/ OutsideEdit(m)
     \/ \E v \in Views :
           \/ End(v)
           \/ \E p \in OldMsgs \cup {NoMsg}, b \in Contents : AddPersistent(v, p, b)
 
 \* Discord answers requests and delivers updates in the end. Nothing else has to happen.
-Fairness == \A m \in Msgs : WF_vars(Apply(m)) /\ WF_vars(Answer(m)) /\ WF_vars(Update(m))
+Fairness == \A m \in Msgs :
+    /\ WF_vars(\E o \in op[m] : Apply(m, o)) /\ WF_vars(\E o \in op[m] : Answer(m, o))
+    /\ WF_vars(Update(m))
 
 Spec == Init /\ [][Next]_vars /\ Fairness
 
@@ -301,8 +317,8 @@ TypeOK ==
     /\ \A m \in Msgs : shown[m].view \in Views \cup {None}
     /\ latest \in [Ids -> Views \cup {None}]
 
-\* m shows a view that is still going, and the bot has heard so.
-Live(m) == LET v == shown[m].view IN v # None /\ ~ended[v] /\ ~Busy(m) /\ last[m] # "unknown"
+\* m shows a view that is still going, and that was the last thing the bot heard about m.
+Live(m) == LET v == shown[m].view IN v # None /\ ~ended[v] /\ ~Busy(m) /\ answered[m] = applied[m]
 
 \* The ordinary buttons that m shows and that are still in the view.
 Buttons(m) == shown[m].keys \cap items[shown[m].view] \cap Ids
@@ -337,16 +353,20 @@ Handles(m) == Len(updates'[m]) < Len(updates[m])
 
 \* While a message is being edited, its earlier updates don't undo what the app did to the view.
 EditNotUndone ==
-    [][\A m \in Msgs : Busy(m) /\ op[m].view # None /\ Handles(m) => look'[op[m].view] = look[op[m].view]]_vars
+    [][\A m \in Msgs : \A o \in op[m] : o.view # None /\ Handles(m) => look'[o.view] = look[o.view]]_vars
+
+\* The answers to overlapping edits arrived in another order than Discord applied them. A known limit.
+Crossed(m) == ~Busy(m) /\ last[m] = "ok" /\ answered[m] # applied[m]
 
 \* An update of a message only changes the view that the message shows.
 UpdateHitsShownView ==
-    [][\A m \in Msgs, v \in Views : Handles(m) /\ look'[v] # look[v] => shown[m].view = v]_vars
+    [][\A m \in Msgs, v \in Views :
+        Handles(m) /\ look'[v] # look[v] => shown[m].view = v \/ Crossed(m)]_vars
 
 \* Once things settle, a view that was only ever on one message looks like that message, unless the
-\* last request for the message failed.
+\* last request for the message failed, or overlapping requests were applied in another order.
 LookSettles ==
-    <>[](\A m \in Msgs : Live(m) /\ last[m] = "ok" /\ ~shared[shown[m].view] /\ Buttons(m) # {}
+    <>[](\A m \in Msgs : Live(m) /\ last[m] = "ok" /\ newest[m] = answered[m] /\ ~shared[shown[m].view] /\ Buttons(m) # {}
             => look[shown[m].view] = shown[m].look)
 
 (***************************************************************************)
@@ -358,4 +378,9 @@ LimitDynamicEnds == dynOn => DynNeeded(kept, None, FALSE)
 
 \* A view follows its message also after an edit that Discord refused.
 LimitFollowsAfterRefusal == \A m \in Msgs : Live(m) /\ Buttons(m) # {} => synced[m] = shown[m].view
+
+\* Clicks reach the view that a message shows, whatever the order of the answers.
+LimitAnyOrder == \A m \in Msgs :
+    LET v == shown[m].view
+    IN  v # None /\ ~Busy(m) /\ last[m] = "ok" => ended[v] \/ \A k \in Buttons(m) : Lookup(m, k) = v
 =============================================================================

@@ -18,7 +18,7 @@ Three models in TLA+ describe this. TLC, their checker, tries every possible ord
 | --- | --- | --- |
 | `ViewStore.tla` | Which view answers a click on which message. Sends, edits by all routes, failed requests, updates from Discord, persistent views, dynamic items. | `ViewStore` and `_ViewCacheSnapshot` in `ui/view.py`; the callers in `abc.py`, `channel.py`, `client.py`, `message.py`, `interactions.py`, `webhook/async_.py`; `parse_message_update` in `state.py` |
 | `ViewLife.tla` | How one view starts, times out, is stopped and is waited for. | `BaseView` in `ui/view.py` |
-| `ModalStore.tla` | Which modal gets a submission, if several have the same `custom_id`. | `ViewStore._modals`, `ui/modal.py`, `send_modal` in `interactions.py` |
+| `ModalStore.tla` | Which modal gets a submission, if several have the same `custom_id`. Modals made at import time that are sent again and again, and `wait()` after each send. | `ViewStore._modals`, `ui/modal.py`, `send_modal` in `interactions.py` |
 
 In `ViewStore.tla` and `ModalStore.tla` a view may end at any moment. `ViewLife.tla` shows how that happens. In the code
 an end is one step without an `await`, so it can be split like this.
@@ -36,23 +36,28 @@ are in `discord/ui/view.py`.
 | `EndTakesOthers` | A view that ends removes the buttons of a newer view with the same `custom_id`. Clicks on the newer one fail. It also stops the newer view from following its message. The same happens to modals. | `:970`, `:977`, `:984`, `:957` | Replace a view by a new one of the same class with fixed `custom_id`s; the old one times out later | `ClickReachesView`, `ViewFollowsMessage`, `PersistentViewKept`, `SubmissionReachesModal`, `SubmissionHandled` | `EndTakesOthers*` |
 | `SharedDynamic` | When one view with a dynamic item ends or drops the item, the class is unregistered for all views, even if the app registered it with `add_dynamic_items`. | `:979`, `:959` | Any view with a dynamic item and an ordinary button times out | `DynamicClickAnswered` | `SharedDynamic` |
 | `ModalCrossUser` | Modals with the same `custom_id` share one entry. One user's text goes to the modal of another user. The second submission is lost. | `:941`, `:1085` | Two users have the same form open, and its `custom_id` is fixed | `OnlyOwnUser`, `OldFormReachesEveryone` | `ModalCrossUser*` |
-| `MadeOutsideLoop` | A view made while no event loop runs drops all clicks and never times out. `stop()` is forgotten, so a later `wait()` never returns. | `:612`, `:623`, `:669` | Make a view at import time. Allowed since 2.7 | `ClickHandled`, `OverMeansGone`, `WaitReturns` | `MadeOutsideLoop*` |
+| `MadeOutsideLoop` | A view made while no event loop runs drops all clicks and never times out. `stop()` is forgotten, so a later `wait()` never returns. A modal made like that works, until the app calls `wait()` once: after the next submission it is never stored again, and later `wait()` calls return at once. | `:612`, `:623`, `:669` | Make a view or modal at import time. Allowed since 2.7 | `ClickHandled`, `OverMeansGone`, `WaitReturns`, `WaitForThisSend` | `MadeOutsideLoop*` |
 | `UnguardedEdit` | An update from Discord that arrives during an edit is written to the wrong state. The view that is being replaced gets the labels of its replacement, for good. Or the view being sent gets its old labels back. | `interactions.py:603`, `webhook/async_.py:2126` | Flip between ready-made pages with `edit_original_response` or `followup.edit_message`; the event is faster than the reply | `UpdateHitsShownView`, `EditNotUndone` | `UnguardedEdit*` |
+| `OverlappingEdits` | While a second edit of a message is in flight, the update of the first one writes the old labels back into the view. | `:966`, reached from the answer to the first edit | Two users click at almost the same time, and both handlers edit the message | `EditNotUndone` | `OverlappingEdits` |
 | `OneMessageRemembered` | A view on several messages is removed only from the last one when it ends. The rest stays in memory, and hides a persistent view with the same `custom_id`. | `:961`, `:352` | Send one view twice, then stop it | `NothingLeft` | `OneMessageRemembered` |
-| `TimeoutChange` | A new `view.timeout` on a view that is listening takes effect too late, or never. | `:334` | Shorten the timeout, or set one after `None` | `OnTime`, `TimesOut` | `TimeoutChange*` |
+| `TimeoutChange` | A new `view.timeout` on a view that is listening takes effect too late, or never. A new timeout of 0 doesn't switch off a running one. | `:334` | Shorten the timeout, or set one after `None` | `OnTime`, `TimesOut` | `TimeoutChange*` |
 | `CommandReplyUntracked` | A view in the reply to a command or click never follows updates of its message. | `state.py:737` searches for the interaction's id, but views are stored by message id | Every reply through `interaction.response` | `LookSettles` | `CommandReplyUntracked` |
 
-`CommandReplyUntracked` hides `UnguardedEdit` in such replies. Fixing only the first would spread the second.
+`CommandReplyUntracked` hides `UnguardedEdit` and `OverlappingEdits` in such replies. Fixing only the first would spread
+the other two.
 
 ## Proposed fixes
 
 `proposed/fixes.patch` applies to commit 6a4a72e4. It is not applied to the library here. With it, all of `bugs.py`
-passes, all 416 existing tests pass, `ruff format --check` passes, and pyright 1.1.394 prints the same 19 warnings and
-0 errors as before.
+passes, all 416 existing tests pass, `ruff format --check` passes, and pyright 1.1.394 prints the same messages as before,
+with 0 errors.
 
 - `CancelledWait`: await `asyncio.shield(future)`.
-- `MadeOutsideLoop`: remember the result in a field. Only `wait()` makes a future.
-- `TimeoutChange`: setting `timeout` restarts the timer of a view that is listening.
+- `MadeOutsideLoop`: remember the result in a field. Only `wait()` makes a future. A modal made while no event loop runs
+  can be used again: `send_modal` and `Client.add_view` start it again, with a new future. It then also answers other
+  users who still have it open. Views, and modals made inside a loop, end for good.
+- `TimeoutChange`: setting `timeout` restarts the timer of a view that is listening. In another thread that isn't possible.
+  There the new timeout counts when the old one runs out, as today.
 - `EndTakesOthers`: store the owner next to each button, and remove only what the view owns. A check of `item.view` is
   not enough: `remove_item` and `clear_items` set it to `None`, and those buttons would stay forever.
 - `OneMessageRemembered`: remember the stored buttons per message instead of for the last one.
@@ -60,23 +65,32 @@ passes, all 416 existing tests pass, `ruff format --check` passes, and pyright 1
   registered it. The count doesn't hold the views, so they can be freed.
 - `UnguardedEdit`: call `prevent_view_updates_for` in the two routes that don't. `edit_original_response` doesn't know
   the message's id, so the interaction remembers it from Discord's replies.
+- `OverlappingEdits`: `prevent_view_updates_for` becomes a context manager around the request. It counts the edits in
+  flight, and the message is followed again only after the last one.
 - `CommandReplyUntracked`: look up the message's id.
 - `ModalCrossUser`: store a modal under its `custom_id` and the user it was sent to. A modal added with
   `Client.add_view` is stored for anyone. It answers only users who have no modal of their own with that `custom_id`.
+  This table holds weak references, and the lookup skips modals that have finished. The library keeps a modal alive only
+  while it is listening.
 
 `repro/callbacks.py` runs user code at awkward moments: `stop`, `edit`, `send`, `add_item`, `remove_item`, `clear_items`
 and a new `timeout`, each from the callback, `interaction_check`, `on_error` and `on_timeout`. It also checks that ended
-views and modals can be garbage collected. It passes with and without the patch.
+views and modals can be garbage collected, also modals made in a thread. It passes with and without the patch.
 
 ### What users of the library would notice
 
 - After the end of one view, dynamic buttons of other views keep answering.
-- `view.timeout = x` counts from the assignment. Setting it on a listening view needs a running event loop.
+- `view.timeout = x` counts from the assignment. `view.timeout = 0` means no timeout, like `View(timeout=0)`. Today a timer
+  that is already running still ends the view.
+- A modal made at import time can still be sent and submitted any number of times. `is_finished()` returns `True` between a
+  submission and the next send; today it returns `False` unless the app calls `wait()`. If it was made with a `timeout`, it now
+  times out. Today it never does.
 - Views in replies to commands and clicks follow their messages again. That was so before 2.7.1.
 - After a failed `edit_original_response` or `followup.edit_message` with a view, the old view no longer follows updates.
-  `Message.edit` already behaves like that.
+  `Message.edit` already behaves like that. With overlapping edits, a failure of the last one to end has this effect too.
 - A form that a user closes without submitting stays in memory until it times out, per user and `custom_id`. Today a
   fixed `custom_id` keeps only the last one. A generated `custom_id`, the default, keeps every one, today and after.
+  A modal made at import time is one object. It costs one table entry per user who ever opened it.
 
 ### Where the dynamic item rule can stop a button that answers today
 
@@ -84,17 +98,26 @@ The rule removes a class only where today's code also means to: a view ends, and
 `EndTakesOthers` sometimes prevents that by accident. Example: view A (`ok` and a dynamic button) is on a message. View B,
 with its own `ok`, was on that message before. B stops and wrongly removes A's `ok`. Then A stops. Today A's message seems
 to have no ordinary buttons, so the class stays, and the dynamic button of the stopped view A goes on answering. With the
-patch it stops, as it does today without B. A comparison of 1500 random histories with and without the patch found one
-such case, and no other button that stopped answering.
+patch it stops, as it does today without B. It takes a rare order of events.
+
+A comparison of 1000 random histories with and without the patch, with modals of both kinds, overlapping edits and held
+answers, found no click or submission that reached the right view or modal today and misses it with the patch. Not counted:
+clicks after answers in another order (see the known limits), and forms whose modal is over because, unlike today, it got
+its own earlier submission.
 
 Never removing a class would avoid even this, with less code. But then the dynamic buttons of every stopped or timed out
 view would go on answering, which contradicts the documentation of `stop()`.
 
 ### Overlap with `tla/interaction-response`
 
-Both patches change `InteractionResponse.send_modal` (`interactions.py:1295-1310`). Git reports one conflict there: take
-`_respond` from that patch and `store_modal(modal, self._parent.user.id)` from this one. All other parts merge cleanly,
-also in `webhook/async_.py`. With both, the 416 existing tests and the tests in `repro/` pass. `edit_original_response`
+That patch (028a8507, on top of the webhook limiter's fix) and this one conflict in two places of `interactions.py`:
+
+- `InteractionResponse.edit_message`: keep `with state.prevent_view_updates_for(...)` from this patch, with
+  `data = await self._respond(...)` from that one inside it.
+- `InteractionResponse.send_modal`: take `_respond` from that patch, and the condition with `_reusable` and
+  `store_modal(modal, self._parent.user.id)` from this one.
+
+All other parts merge cleanly. With both, the 416 existing tests and the tests in `repro/` pass. `edit_original_response`
 reads `response.type`. If that patch leaves it `None` because the accepted response isn't known, and no reply named the
 message, the edit is unguarded, as today.
 
@@ -105,19 +128,20 @@ message, the edit is unguarded, as today.
 | `ClickReachesView` | A click on a button of a view that is still going reaches that view, unless the app has taken the button out. |
 | `DynamicClickAnswered` | The same for a dynamic button. A class that the app registered always answers. |
 | `PersistentViewKept` | A view added without a message keeps its buttons until it ends or another such view takes them. |
-| `NothingLeft` | Nothing of a view or modal is in the store once it has ended. |
+| `NothingLeft` | Nothing of a view is in the store once it has ended. No submission reaches a modal that has ended. |
 | `ClassGoesWithLastView` | A dynamic class stays only while something needs it. Exception: see the known limits. |
 | `ViewFollowsMessage` | The view that a message shows is the one that follows its updates, unless the last request failed. |
 | `EditNotUndone` | While a message is edited, its earlier updates don't undo what the app did to the view. |
 | `UpdateHitsShownView` | An update of a message only changes the view that the message shows. |
-| `LookSettles` (liveness) | In the end a view on one message looks like that message, unless its last request failed. |
+| `LookSettles` (liveness) | In the end a view on one message looks like that message, unless its last request failed or overlapping edits changed places. |
 | `ClickHandled` | A click on a view that isn't over is never thrown away. |
 | `OverMeansGone` | A view that is over isn't in the store, and says that it's finished. |
 | `WaitTellsTruth` | `wait()` returns how the view ended. It raises `CancelledError` only in a task that was cancelled. |
-| `OnTime`, `NotEarly` | A view times out exactly when its timeout has run out since the last click. |
-| `TimesOut` (liveness) | A view that was sent with buttons and has a timeout ends. |
+| `OnTime`, `NotEarly` | A view times out exactly when its timeout has run out since the last click. 0 never runs out. A timeout set in another thread may count late. |
+| `TimesOut` (liveness) | A view that was sent with buttons and has a timeout ends. Exception: it had none, and another thread set it. |
 | `WaitReturns` (liveness) | Nobody waits forever for a view that is over. |
-| `SubmissionReachesModal` | A submitted form reaches its own modal, if that is still going. |
+| `SubmissionReachesModal` | A submitted form reaches its own modal, if that is still going. A modal made at import time is going again once it was sent again. |
+| `WaitForThisSend` | `wait()` after a `send_modal` returns only if the modal ended after that send. |
 | `OldFormReachesEveryone` | A form from before a restart reaches the modal that was added for everyone. |
 | `OnlyOwnUser` | A modal gets text only from users it was sent to, unless it was added for everyone. |
 | `SubmissionHandled` (liveness) | A submission is handled in the end, unless its modal ended. |
@@ -129,10 +153,10 @@ what is ready. Nothing assumes that a user clicks, submits or closes anything, o
 
 ## Configs
 
-Run all of them, one after another, from this folder:
+Run all of them from this folder, as many at once as the PC has room for:
 
 ```
-python run_all.py <path to tlc.py>
+python run_all.py <path to tlc.py> <folder for the logs>
 ```
 
 One of them: `python <path to tlc.py> -config ViewStore.cfg ViewStore.tla`. The result says which property is violated.
@@ -140,58 +164,69 @@ State counts of failing configs vary between runs, because TLC stops at the firs
 
 | Config | Model | Expected and actual result | Distinct states | Time |
 | --- | --- | --- | --- | --- |
-| `ViewStore` | `ViewStore` | no error | 108,782 | 13 s |
-| `TwoMessages` | `ViewStore` | no error | 60,680 | 10 s |
-| `Wide` | `ViewStore` | no error | 775,898 | 1 min 0 s |
-| `OldMessages` | `ViewStore` | no error | 79,788 | 6 s |
-| `Deep` | `ViewStore` | no error | 603,216 | 36 s |
-| `MoreViews` | `ViewStore` | no error | 2,027,778 | 2 min 15 s |
-| `ViewLife` | `ViewLife` | no error | 19,494 | 5 s |
-| `ModalStore` | `ModalStore` | no error | 707,298 | 3 min 36 s |
-| `MoreModals` | `ModalStore` | no error | 167,600 | 32 s |
-| `AsWritten` | `ViewStore` | `DynamicClickAnswered` violated | 923 | 2 s |
-| `ViewLifeAsWritten` | `ViewLife` | `OverMeansGone` violated | 16 | 1 s |
-| `ModalStoreAsWritten` | `ModalStore` | `OldFormReachesEveryone` violated | 291 | 1 s |
-| `EndTakesOthers` | `ViewStore` | `ClickReachesView` violated | 75,277 | 4 s |
-| `EndTakesOthersUpdates` | `ViewStore` | `ViewFollowsMessage` violated | 26,137 | 3 s |
-| `EndTakesOthersPersistent` | `ViewStore` | `PersistentViewKept` violated | 1,547 | 2 s |
-| `EndTakesOthersModal` | `ModalStore` | `SubmissionReachesModal` violated | 12,957 | 2 s |
-| `EndTakesOthersModalLost` | `ModalStore` | `SubmissionHandled` violated | 464,210 | 1 min 8 s |
-| `OneMessageRemembered` | `ViewStore` | `NothingLeft` violated | 70,799 | 4 s |
-| `SharedDynamic` | `ViewStore` | `DynamicClickAnswered` violated | 895 | 1 s |
-| `UnguardedEdit` | `ViewStore` | `EditNotUndone` violated | 14,548 | 3 s |
-| `UnguardedEditOldView` | `ViewStore` | `UpdateHitsShownView` violated | 13,657 | 2 s |
-| `CommandReplyUntracked` | `ViewStore` | `LookSettles` violated | 29,246 | 3 s |
-| `CancelledWait` | `ViewLife` | `ClickHandled` violated | 1,159 | 1 s |
-| `CancelledWaitOthers` | `ViewLife` | `WaitTellsTruth` violated | 650 | 1 s |
-| `CancelledWaitTimeout` | `ViewLife` | `TimesOut` violated | 28,386 | 3 s |
-| `MadeOutsideLoop` | `ViewLife` | `ClickHandled` violated | 344 | 1 s |
-| `MadeOutsideLoopStop` | `ViewLife` | `OverMeansGone` violated | 16 | 1 s |
-| `MadeOutsideLoopWait` | `ViewLife` | `WaitReturns` violated | 43,341 | 4 s |
-| `TimeoutChange` | `ViewLife` | `OnTime` violated | 2,987 | 1 s |
-| `TimeoutChangeNever` | `ViewLife` | `TimesOut` violated | 34,418 | 4 s |
-| `ModalCrossUser` | `ModalStore` | `OnlyOwnUser` violated | 1,786 | 1 s |
-| `ModalCrossUserEveryone` | `ModalStore` | `OldFormReachesEveryone` violated | 597 | 1 s |
-| `LimitDynamicOnly` | `ViewStore` | `LimitDynamicEnds` violated | 319 | 2 s |
-| `LimitFailedEdit` | `ViewStore` | `LimitFollowsAfterRefusal` violated | 11,118 | 2 s |
-| `LimitLinkOnly` | `ViewLife` | `LimitLinksTimeOut` violated | 19,494 | 3 s |
-| `MutantNoRecheck` | `ViewLife` | `NotEarly` violated | 3,780 | 1 s |
-| `MutantKeepClass` | `ViewStore` | `ClassGoesWithLastView` violated | 383 | 1 s |
-| `MutantOneEntry` | `ModalStore` | `NothingLeft` violated | 1,095 | 1 s |
+| `ViewStore` | `ViewStore` | no error | 239,230 | 24 s |
+| `TwoMessages` | `ViewStore` | no error | 60,840 | 9 s |
+| `Wide` | `ViewStore` | no error | 942,918 | 53 s |
+| `OldMessages` | `ViewStore` | no error | 636,792 | 51 s |
+| `Deep` | `ViewStore` | no error | 4,484,716 | 3 min 21 s |
+| `MoreViews` | `ViewStore` | no error | 5,365,178 | 6 min 13 s |
+| `ViewLife` | `ViewLife` | no error | 53,466 | 23 s |
+| `ModalStore` | `ModalStore` | no error | 1,015,272 | 4 min 49 s |
+| `MoreModals` | `ModalStore` | no error | 6,793,961 | 5 min 53 s |
+| `ImportedModal` | `ModalStore` | no error | 922,091 | 3 min 25 s |
+| `ImportedModalWaits` | `ModalStore` | no error | 153,931 | 25 s |
+| `ImportedAndOwn` | `ModalStore` | no error | 3,311,182 | 2 min 54 s |
+| `AsWritten` | `ViewStore` | `DynamicClickAnswered` violated | 1,164 | 2 s |
+| `ViewLifeAsWritten` | `ViewLife` | `OverMeansGone` violated | 24 | 2 s |
+| `ModalStoreAsWritten` | `ModalStore` | `OldFormReachesEveryone` violated | 385 | 2 s |
+| `EndTakesOthers` | `ViewStore` | `ClickReachesView` violated | 68,719 | 5 s |
+| `EndTakesOthersUpdates` | `ViewStore` | `ViewFollowsMessage` violated | 22,863 | 4 s |
+| `EndTakesOthersPersistent` | `ViewStore` | `PersistentViewKept` violated | 5,683 | 2 s |
+| `EndTakesOthersModal` | `ModalStore` | `SubmissionReachesModal` violated | 16,805 | 3 s |
+| `EndTakesOthersModalLost` | `ModalStore` | `SubmissionHandled` violated | 470,270 | 1 min 8 s |
+| `OneMessageRemembered` | `ViewStore` | `NothingLeft` violated | 44,919 | 7 s |
+| `SharedDynamic` | `ViewStore` | `DynamicClickAnswered` violated | 1,455 | 2 s |
+| `UnguardedEdit` | `ViewStore` | `EditNotUndone` violated | 12,165 | 3 s |
+| `UnguardedEditOldView` | `ViewStore` | `UpdateHitsShownView` violated | 15,706 | 3 s |
+| `OverlappingEdits` | `ViewStore` | `EditNotUndone` violated | 47,288 | 5 s |
+| `CommandReplyUntracked` | `ViewStore` | `LookSettles` violated | 40,384 | 5 s |
+| `CancelledWait` | `ViewLife` | `ClickHandled` violated | 2,252 | 2 s |
+| `CancelledWaitOthers` | `ViewLife` | `WaitTellsTruth` violated | 1,125 | 2 s |
+| `CancelledWaitTimeout` | `ViewLife` | `TimesOut` violated | 66,208 | 5 s |
+| `MadeOutsideLoop` | `ViewLife` | `ClickHandled` violated | 553 | 2 s |
+| `MadeOutsideLoopStop` | `ViewLife` | `OverMeansGone` violated | 24 | 1 s |
+| `MadeOutsideLoopWait` | `ViewLife` | `WaitReturns` violated | 54,534 | 5 s |
+| `MadeOutsideLoopModal` | `ModalStore` | `WaitForThisSend` violated | 4,348 | 2 s |
+| `MadeOutsideLoopModalWait` | `ModalStore` | `WaitReturns` violated | 475 | 2 s |
+| `TimeoutChange` | `ViewLife` | `OnTime` violated | 6,667 | 2 s |
+| `TimeoutChangeNever` | `ViewLife` | `TimesOut` violated | 71,063 | 5 s |
+| `ModalCrossUser` | `ModalStore` | `OnlyOwnUser` violated | 1,911 | 2 s |
+| `ModalCrossUserEveryone` | `ModalStore` | `OldFormReachesEveryone` violated | 807 | 2 s |
+| `LimitDynamicOnly` | `ViewStore` | `LimitDynamicEnds` violated | 382 | 2 s |
+| `LimitFailedEdit` | `ViewStore` | `LimitFollowsAfterRefusal` violated | 7,720 | 3 s |
+| `LimitReverseAnswers` | `ViewStore` | `LimitAnyOrder` violated | 86,250 | 6 s |
+| `LimitLinkOnly` | `ViewLife` | `LimitLinksTimeOut` violated | 53,466 | 5 s |
+| `MutantNoRecheck` | `ViewLife` | `NotEarly` violated | 4,883 | 2 s |
+| `MutantKeepClass` | `ViewStore` | `ClassGoesWithLastView` violated | 542 | 2 s |
+| `MutantThreadCancels` | `ViewLife` | `TimesOut` violated | 39,654 | 5 s |
+| `MutantNoReuse` | `ModalStore` | `SubmissionReachesModal` violated | 230 | 2 s |
+| `MutantForgetUsers` | `ModalStore` | `SubmissionReachesModal` violated | 1,983 | 2 s |
+| `MutantNoFinishedCheck` | `ModalStore` | `NothingLeft` violated | 103 | 3 s |
 
 `Limit*` shows a known limit in the fixed design. `Mutant*` is the fixed design with a mistake made on purpose, for
 properties that no bug here violates. In the configs that pass, every action is taken, with one exception:
-`OldMessages` never sends, because its only message exists from the start.
+`OldMessages` never sends, because its only message exists from the start. `ModalStore` has no `wait()`; the other modal
+configs do.
 
 The bounds: every bug needs at most two views or modals, two messages, three requests and one failure. The configs `Deep`,
-`MoreViews` and `MoreModals` go one step further and find nothing new.
+`MoreViews`, `MoreModals` and `ImportedModal` go one step further and find nothing new.
 
 Tests, from the repository root:
 
 ```
-python -m pytest -q specs/view-store/repro/bugs.py        # 29 fail: the bugs
-python -m pytest -q specs/view-store/repro/not_bugs.py    # 13 pass
-python -m pytest -q specs/view-store/repro/callbacks.py   # 37 pass
+python -m pytest -q specs/view-store/repro/bugs.py        # 39 fail: the bugs
+python -m pytest -q specs/view-store/repro/not_bugs.py    # 24 pass
+python -m pytest -q specs/view-store/repro/callbacks.py   # 57 pass
 ```
 
 To test the patch, apply it to a checkout and start the same commands inside that checkout.
@@ -202,11 +237,13 @@ These stay as they are. `repro/not_bugs.py` shows each one that has a test.
 
 | Limit | Why no fix |
 | --- | --- |
-| Two edits of one message at once, answered in reverse order: clicks go to the view whose answer came last, not to the one that users see. | Edits of one message should take turns. |
+| Two edits of one message at once, answered in reverse order: clicks go to the view whose answer came last, not to the one that users see. | Edits with different views should take turns. |
+| A modal made at import time that several users have open ends with the first submission. The others are answered again only after the next send. | As today. A modal is one form with one result, and `wait()` can't tell whose submission it was. |
+| A new timeout for a view that has none, set in another thread, never starts. | As today. Only the event loop's thread can start a timer. |
 | Dynamic buttons on a message without ordinary buttons go on answering after their view has ended. | Existing bots may rely on it. It costs one table entry per dynamic class, not per view or message. |
 | After a failed edit, the old view no longer follows updates of its message. Clicks still work. | Only changes made by other programs are missed. Following the message again would be wrong if Discord had applied the edit. |
-| A view with only links or text never times out, so `wait()` never returns. | The code leaves out such views on purpose. With a fix, `on_timeout` would start to run for every text-only layout. |
-| `View(timeout=0)` never times out. | The code treats 0 like `None`. |
+| A view with only links or text never times out, so `wait()` never returns. Only `interaction.response.send_message` starts its timeout. | The other routes leave out such views on purpose. With a fix, `on_timeout` would start to run for every text-only layout. |
+| A timeout of 0 never runs out. | The code treats 0 like `None`. |
 | A click before the reply to the send or edit has arrived is lost. | The message's id isn't known yet. The gap is one network round trip. |
 | A view on several messages has one set of buttons. Updates of any of the messages write to it. | That is what sharing a view means. |
 | An older update that arrives after the reply to an edit changes the view until the edit's own update arrives. | It corrects itself. |
@@ -223,12 +260,13 @@ These stay as they are. `repro/not_bugs.py` shows each one that has a test.
 
 ## Assumptions that TLC doesn't check
 
-- Edits of one message take turns. A view's buttons don't change while a request with that view is under way.
+- A view's buttons aren't added or removed while a request with that view is under way. Their labels may change.
+- Another program doesn't edit a message while the bot is editing it. The update would be missed.
 - While a form is on a user's screen, that user doesn't click anything else. Discord delivers a user's events in order.
 - Users are slower than the reply to the request that shows a button or form.
 - Updates of replies to commands and clicks carry the deprecated field `interaction`. Discord's documentation says so;
   it wasn't checked with recorded traffic. If they don't, `CommandReplyUntracked` has no effect today, and its fix does no harm.
-- Everything runs on one event-loop thread.
+- Everything runs on one event-loop thread, except that another thread may set `timeout`.
 
 ## Left out
 

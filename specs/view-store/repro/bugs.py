@@ -12,7 +12,7 @@ import discord
 import pytest
 
 sys.path.insert(0, os.path.dirname(__file__))
-from fake import Clicks, fake_discord, settle  # noqa: E402
+from fake import Clicks, fake_discord, settle, until  # noqa: E402
 
 pytestmark = pytest.mark.asyncio
 
@@ -52,7 +52,7 @@ async def test_EndTakesOthers_clicks_when_the_old_view_times_out():
         old, new = Clicks('ok', timeout=0.05), Clicks('ok')
         message = await d.channel.send(view=old)
         await message.edit(view=new)
-        await asyncio.sleep(0.2)
+        await until(old.is_finished)
         d.click(message.id, 'ok')
         await settle()
         assert new.clicks == ['ok']
@@ -128,6 +128,32 @@ async def test_SharedDynamic_registered_class():
         assert Counter.clicks == ['counter:1']
 
 
+async def test_SharedDynamic_registered_class_without_a_view():
+    """Only the registered class can answer the old message. Its view has ended."""
+    async with fake_discord() as d:
+        old_view = Clicks('ok', dynamic=[Counter(1)])
+        old = await d.channel.send(view=old_view)
+        old_view.stop()
+        d.client.add_dynamic_items(Counter)
+        other = Clicks('ok', dynamic=[Counter(2)])
+        await d.channel.send(view=other)
+        other.stop()
+        d.click(old.id, 'counter:1')
+        await settle()
+        assert Counter.clicks == ['counter:1']
+
+
+async def test_SharedDynamic_class_leaves_with_its_last_view():
+    async with fake_discord() as d:
+        one, two = Clicks('ok', dynamic=[Counter(1)]), Clicks('ok', dynamic=[Counter(2)])
+        await d.channel.send(view=one)
+        await d.channel.send(view=two)
+        one.stop()
+        assert 'dynamic' in d.anything_stored()
+        two.stop()
+        assert d.anything_stored() == {}
+
+
 async def test_SharedDynamic_two_views():
     async with fake_discord() as d:
         one, two = Clicks('ok', dynamic=[Counter(1)]), Clicks('ok', dynamic=[Counter(2)])
@@ -192,6 +218,26 @@ async def test_UnguardedEdit_later_edit_of_a_reply():
         assert label == 'new'
 
 
+async def test_UnguardedEdit_after_a_deferred_command():
+    """Only the answer to the first edit names the message."""
+    async with fake_discord() as d:
+        view = Clicks('ok')
+        interaction = d.as_object(d.interaction(2, {'id': '5', 'name': 'x', 'type': 1}))
+        await interaction.response.defer()
+        first = await interaction.edit_original_response(view=view)
+        d.responding_to = first.id
+        earlier = json.loads(json.dumps(d.messages[first.id]))
+        view.buttons['ok'].label = 'new'
+        d.gate = gate = asyncio.get_running_loop().create_future()
+        edit = asyncio.create_task(interaction.edit_original_response(view=view))
+        await settle()
+        d.message_update(earlier)
+        label = view.buttons['ok'].label
+        gate.set_result(None)
+        await edit
+        assert label == 'new'
+
+
 async def test_UnguardedEdit():
     """The update of an earlier edit must not overwrite the view while a later edit is being sent."""
     async with fake_discord() as d:
@@ -230,6 +276,34 @@ async def test_UnguardedEdit_webhook():
         assert label == 'new'
 
 
+async def test_OverlappingEdits():
+    """The first edit's answer arrives while the second edit is being sent, and then the first edit's update."""
+    async with fake_discord() as d:
+        view = Clicks('ok')
+        message = await d.channel.send(view=view)
+        loop = asyncio.get_running_loop()
+        view.buttons['ok'].label = '1'
+        d.gate = first_gate = loop.create_future()
+        first = asyncio.create_task(message.edit(view=view))
+        await settle()
+        update = json.loads(json.dumps(d.messages[message.id]))
+        view.buttons['ok'].label = '2'
+        d.gate = second_gate = loop.create_future()
+        second = asyncio.create_task(message.edit(view=view))
+        await settle()
+        first_gate.set_result(None)
+        await first
+        d.message_update(update)
+        label = view.buttons['ok'].label
+        second_gate.set_result(None)
+        await second
+        assert label == '2'
+        payload = d.messages[message.id]
+        payload['components'][0]['components'][0]['disabled'] = True
+        d.message_update(payload)
+        assert view.buttons['ok'].disabled  # The view follows its message again.
+
+
 async def test_CommandReplyUntracked():
     """Discord's updates for a reply to a command carry an `interaction` field."""
     async with fake_discord() as d:
@@ -259,7 +333,7 @@ async def test_CancelledWait_timeout():
         await d.channel.send(view=view)
         with pytest.raises(asyncio.TimeoutError):
             await asyncio.wait_for(view.wait(), 0.01)
-        await asyncio.sleep(0.3)
+        await until(lambda: view.timed_out)
         assert view.timed_out
         assert d.anything_stored() == {}
 
@@ -274,7 +348,7 @@ async def test_CancelledWait_other_waiter():
         await settle()
         assert not two.done()
         view.stop()
-        assert await two is False
+        assert await asyncio.wait_for(two, 5) is False
 
 
 def outside_a_loop(make):
@@ -295,7 +369,7 @@ async def test_MadeOutsideLoop_timeout():
     async with fake_discord() as d:
         view = await outside_a_loop(lambda: Clicks('ok', timeout=0.05))
         await d.channel.send(view=view)
-        await asyncio.sleep(0.2)
+        await until(lambda: view.timed_out)
         assert view.timed_out
         assert d.anything_stored() == {}
 
@@ -309,13 +383,82 @@ async def test_MadeOutsideLoop_stop_then_wait():
         assert await asyncio.wait_for(view.wait(), 1) is False
 
 
+async def test_MadeOutsideLoop_modal_wait_after_the_submission():
+    async with fake_discord() as d:
+        form = await outside_a_loop(Form)
+        await command(d, 1).response.send_modal(form)
+        d.submit('form', user_id=1)
+        await settle()
+        assert await asyncio.wait_for(form.wait(), 1) is False
+
+
+async def test_MadeOutsideLoop_modal_wait_for_each_send():
+    """FORM = Form() at import time. Every command sends it and waits for the submission."""
+    async with fake_discord() as d:
+        form = await outside_a_loop(Form)
+        for user_id in (1, 2, 1):
+            await command(d, user_id).response.send_modal(form)
+            waiter = asyncio.create_task(form.wait())
+            await settle()
+            assert not waiter.done()
+            d.submit('form', user_id=user_id)
+            await settle()
+            assert waiter.done() and waiter.result() is False
+        assert form.submitted_by == [1, 2, 1]
+
+
+async def test_MadeOutsideLoop_modal_with_several_users_who_wait():
+    async with fake_discord() as d:
+        form = await outside_a_loop(Form)
+
+        async def send(user_id):
+            await command(d, user_id).response.send_modal(form)
+            waiter = asyncio.create_task(form.wait())
+            await settle()
+            return waiter
+
+        waiters = [await send(1), await send(2)]
+        d.submit('form', user_id=1)
+        await settle()
+        assert [w.done() for w in waiters] == [True, True]  # Nobody can tell whose submission it was.
+        third = await send(3)
+        d.submit('form', user_id=2)
+        await settle()
+        assert third.done()
+        await send(4)
+        d.submit('form', user_id=3)
+        await settle()
+        assert form.submitted_by == [1, 2, 3]
+
+
+async def test_MadeOutsideLoop_modal_timeout():
+    async with fake_discord() as d:
+        form = await outside_a_loop(lambda: Form(timeout=0.05))
+        for _ in range(2):
+            await command(d, 1).response.send_modal(form)
+            assert not form.is_finished()
+            assert await asyncio.wait_for(form.wait(), 1) is True
+            assert d.anything_stored() == {}
+
+
+async def test_TimeoutChange_to_zero():
+    """0 means no timeout, as in View(timeout=0)."""
+    async with fake_discord() as d:
+        view = Clicks('ok', timeout=0.05)
+        await d.channel.send(view=view)
+        await settle()
+        view.timeout = 0
+        await asyncio.sleep(0.2)
+        assert not view.is_finished()
+
+
 async def test_TimeoutChange_shorter():
     async with fake_discord() as d:
         view = Clicks('ok', timeout=60)
         await d.channel.send(view=view)
         await settle()
         view.timeout = 0.05
-        await asyncio.sleep(0.3)
+        await until(lambda: view.timed_out)
         assert view.timed_out
 
 
@@ -324,7 +467,7 @@ async def test_TimeoutChange_from_none():
         view = Clicks('ok', timeout=None)
         await d.channel.send(view=view)
         view.timeout = 0.05
-        await asyncio.sleep(0.3)
+        await until(lambda: view.timed_out)
         assert view.timed_out
 
 
@@ -336,7 +479,7 @@ async def test_TimeoutChange_none_and_back():
         view.timeout = None
         await asyncio.sleep(0.1)
         view.timeout = 0.05
-        await asyncio.sleep(0.3)
+        await until(lambda: view.timed_out)
         assert view.timed_out
 
 
@@ -359,7 +502,7 @@ async def test_EndTakesOthers_modal():
         old, new = Form(timeout=0.05), Form()
         await command(d, 1).response.send_modal(old)
         await command(d, 1).response.send_modal(new)
-        await asyncio.sleep(0.2)
+        await until(old.is_finished)
         d.submit('form', user_id=1)
         await settle()
         assert new.submitted_by == [1]
@@ -383,7 +526,7 @@ async def test_ModalCrossUser_ended_form():
     async with fake_discord() as d:
         one, two = Form(timeout=0.05), Form()
         await command(d, 1).response.send_modal(one)
-        await asyncio.sleep(0.2)
+        await until(one.is_finished)
         await command(d, 2).response.send_modal(two)
         d.submit('form', user_id=1)
         await settle()
@@ -401,3 +544,15 @@ async def test_EndTakesOthers_persistent_modal():
         d.submit('form', user_id=2)
         await settle()
         assert (own.submitted_by, everyone.submitted_by) == ([1], [2])
+
+
+async def test_EndTakesOthers_persistent_modal_after_the_own_form():
+    """The user has submitted their own form, and then an old one that was on another screen since before the restart."""
+    async with fake_discord() as d:
+        everyone, own = Form(), Form()
+        d.client.add_view(everyone)
+        await command(d, 1).response.send_modal(own)
+        for _ in range(2):
+            d.submit('form', user_id=1)
+            await settle()
+        assert (own.submitted_by, everyone.submitted_by) == ([1], [1])

@@ -1,6 +1,8 @@
-"""Runs every config, one after another, and compares the result with the expected one.
+"""Runs every config and compares the result with the expected one.
 
-usage: python run_all.py <path to tlc.py> [config names...]
+usage: python run_all.py <path to tlc.py> <folder for the logs> [config names...]
+
+tlc.py runs as many configs at once as the PC has room for.
 
 A config that should pass also reports the actions that TLC never took.
 """
@@ -23,6 +25,9 @@ EXPECTED = {
     'ViewLife': ('ViewLife', None),
     'ModalStore': ('ModalStore', None),
     'MoreModals': ('ModalStore', None),
+    'ImportedModal': ('ModalStore', None),
+    'ImportedModalWaits': ('ModalStore', None),
+    'ImportedAndOwn': ('ModalStore', None),
     'AsWritten': ('ViewStore', 'any'),
     'ViewLifeAsWritten': ('ViewLife', 'any'),
     'ModalStoreAsWritten': ('ModalStore', 'any'),
@@ -35,6 +40,7 @@ EXPECTED = {
     'SharedDynamic': ('ViewStore', 'DynamicClickAnswered'),
     'UnguardedEdit': ('ViewStore', 'EditNotUndone'),
     'UnguardedEditOldView': ('ViewStore', 'UpdateHitsShownView'),
+    'OverlappingEdits': ('ViewStore', 'EditNotUndone'),
     'CommandReplyUntracked': ('ViewStore', 'LookSettles'),
     'CancelledWait': ('ViewLife', 'ClickHandled'),
     'CancelledWaitOthers': ('ViewLife', 'WaitTellsTruth'),
@@ -42,24 +48,27 @@ EXPECTED = {
     'MadeOutsideLoop': ('ViewLife', 'ClickHandled'),
     'MadeOutsideLoopStop': ('ViewLife', 'OverMeansGone'),
     'MadeOutsideLoopWait': ('ViewLife', 'WaitReturns'),
+    'MadeOutsideLoopModal': ('ModalStore', 'WaitForThisSend'),
+    'MadeOutsideLoopModalWait': ('ModalStore', 'WaitReturns'),
     'TimeoutChange': ('ViewLife', 'OnTime'),
     'TimeoutChangeNever': ('ViewLife', 'TimesOut'),
     'ModalCrossUser': ('ModalStore', 'OnlyOwnUser'),
     'ModalCrossUserEveryone': ('ModalStore', 'OldFormReachesEveryone'),
     'LimitDynamicOnly': ('ViewStore', 'LimitDynamicEnds'),
     'LimitFailedEdit': ('ViewStore', 'LimitFollowsAfterRefusal'),
+    'LimitReverseAnswers': ('ViewStore', 'LimitAnyOrder'),
     'LimitLinkOnly': ('ViewLife', 'LimitLinksTimeOut'),
     'MutantNoRecheck': ('ViewLife', 'NotEarly'),
     'MutantKeepClass': ('ViewStore', 'ClassGoesWithLastView'),
-    'MutantOneEntry': ('ModalStore', 'NothingLeft'),
+    'MutantThreadCancels': ('ViewLife', 'TimesOut'),
+    'MutantNoReuse': ('ModalStore', 'SubmissionReachesModal'),
+    'MutantForgetUsers': ('ModalStore', 'SubmissionReachesModal'),
+    'MutantNoFinishedCheck': ('ModalStore', 'NothingLeft'),
 }
 
 
-def run(tlc, name):
-    module, want = EXPECTED[name]
-    options = ['-coverage', '1'] if want is None else []
-    cmd = [sys.executable, tlc, '-noGenerateSpecTE', *options, '-config', f'{name}.cfg', f'{module}.tla']
-    text = subprocess.run(cmd, cwd=HERE, capture_output=True, text=True).stdout
+def check(name, text):
+    want = EXPECTED[name][1]
     violated = re.search(r'Error: (?:Invariant|Action property|Temporal property) (\w+) (?:is|was) violated', text)
     found = violated.group(1) if violated else None
     clean = 'No error has been found' in text
@@ -74,15 +83,18 @@ def run(tlc, name):
         counts = dict(re.findall(r'^<(\w+) line .*>: \d+:(\d+)$', text, re.M))
         never = [action for action, count in counts.items() if count == '0']
         line += f'  never taken: {", ".join(never) or "-"}'
-    return good, line, text
+    return good, line
 
 
 if __name__ == '__main__':
+    tlc, logs, *names = sys.argv[1:]
+    names = names or list(EXPECTED)
+    pairs = [f'{name}.cfg:{EXPECTED[name][0]}.tla' for name in names]
+    options = ['--', '-noGenerateSpecTE', '-coverage', '1']
+    subprocess.run([sys.executable, tlc, '--all', logs, *pairs, *options], cwd=HERE)
     ok = True
-    for name in sys.argv[2:] or EXPECTED:
-        good, line, text = run(sys.argv[1], name)
+    for name in names:
+        good, line = check(name, (pathlib.Path(logs) / f'{name}.log').read_text(errors='replace'))
         ok &= good
-        print(line, flush=True)
-        if not good:
-            print(text[-3000:])
+        print(line)
     sys.exit(not ok)
