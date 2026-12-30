@@ -357,3 +357,18 @@ async def test_reopened_client_works(shards):
         await w.answer(w.requests()[0])
         await asyncio.sleep(10)
         assert w.client.is_ready() and w.count('ready') == 1 and w.count('guild_available', 1) == 1
+
+
+@scenario
+async def test_three_readies_in_a_row():
+    """The second ready task is cancelled as well, although the first one ends after it was created."""
+    async with World() as w:
+        await w.ready(1)
+        await settle()
+        await w.ready(1)
+        await asyncio.sleep(1.5)
+        await w.ready(1)
+        await asyncio.sleep(1)  # 2.5 s after the second READY and 1 s after the third
+        assert w.count('ready') == 0
+        await asyncio.sleep(10)
+        assert w.count('ready') == 1
