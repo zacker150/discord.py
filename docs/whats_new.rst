@@ -42,6 +42,9 @@ validated for DAVE and emits a warning at import.
 - Connect to voice on Linux and macOS when the process has more than a thousand
   open files and connections. The thread that reads voice packets could not watch
   such a socket, and kept a CPU core busy.
+- Allow receive extensions to add and remove socket listeners on any thread while
+  the client moves or disconnects. A listener could stay without packets, or the
+  thread that reads them could take a full CPU core or never end.
 
 Subclass :class:`VoiceClient` to override ``on_dave_transition_prepared``,
 ``on_dave_transition_executed`` and ``on_dave_epoch_prepared``. The

@@ -101,6 +101,8 @@ class SocketReader(threading.Thread):
         super().__init__(daemon=True, name=f'voice-socket-reader:{id(self):#x}')
         self.state: VoiceConnectionState = state
         self.start_paused = start_paused
+        # Any thread can call the methods below. Never held while calling a callback.
+        self._lock = threading.RLock()
         self._callbacks: List[SocketReaderCallback] = []
         self._running = threading.Event()
         self._end = threading.Event()
@@ -108,17 +110,18 @@ class SocketReader(threading.Thread):
         self._idle_paused: bool = True
 
     def register(self, callback: SocketReaderCallback) -> None:
-        self._callbacks.append(callback)
-        if self._idle_paused:
-            self._idle_paused = False
-            self._running.set()
+        with self._lock:
+            self._callbacks.append(callback)
+            if self._idle_paused:
+                self._idle_paused = False
+                self._running.set()
 
     def unregister(self, callback: SocketReaderCallback) -> None:
-        try:
-            self._callbacks.remove(callback)
-        except ValueError:
-            pass
-        else:
+        with self._lock:
+            try:
+                self._callbacks.remove(callback)
+            except ValueError:
+                return
             if not self._callbacks and self._running.is_set():
                 # If running is not set, we are either explicitly paused and
                 # should be explicitly resumed, or we are already idle paused
@@ -126,23 +129,26 @@ class SocketReader(threading.Thread):
                 self._running.clear()
 
     def pause(self) -> None:
-        self._idle_paused = False
-        self._running.clear()
+        with self._lock:
+            self._idle_paused = False
+            self._running.clear()
 
     def resume(self, *, force: bool = False) -> None:
-        if self._running.is_set():
-            return
-        # Don't resume if there are no callbacks registered
-        if not force and not self._callbacks:
-            # We tried to resume but there was nothing to do, so resume when ready
-            self._idle_paused = True
-            return
-        self._idle_paused = False
-        self._running.set()
+        with self._lock:
+            if self._running.is_set():
+                return
+            # Don't resume if there are no callbacks registered
+            if not force and not self._callbacks:
+                # We tried to resume but there was nothing to do, so resume when ready
+                self._idle_paused = True
+                return
+            self._idle_paused = False
+            self._running.set()
 
     def stop(self) -> None:
-        self._end.set()
-        self._running.set()
+        with self._lock:
+            self._end.set()
+            self._running.set()
 
     def run(self) -> None:
         self._end.clear()
