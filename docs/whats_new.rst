@@ -204,6 +204,8 @@ Shards:
   :class:`ShardInfo` from before could open a connection that nothing closed.
 - Keep receiving events until :meth:`Client.close` closes the shards. If a cleanup takes
   long, each shard stopped after its next event.
+- End a :meth:`Client.start` of an :class:`AutoShardedClient` from before
+  :meth:`Client.clear`. It went on in the reopened client.
 
 .. _vp2p7p1:
 

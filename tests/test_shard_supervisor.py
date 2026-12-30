@@ -1461,6 +1461,68 @@ async def test_cancelled_disconnect_closes_the_shard(world):
     await closed(client, task)
 
 
+# OldOpeningSurvives: a start() from before clear() goes on in the reopened client
+
+
+async def reopened_while_held(world, launch, run=None):
+    """close(), clear() and start() while an attempt of the first start() is in before_identify_hook.
+
+    The attempt then goes on, or does run(). Returns the client, the old start(), the new one and the gate of the attempt.
+    """
+    gate, client = world.gate(), world.client(Bot, shard_count=2)
+
+    async def held(shard_id, *, initial=False):
+        await gate.wait()
+        if run is not None:
+            await run()
+        clock.skip(5)
+
+    if launch:
+        client.before_identify_hook = held
+        old = world.start(client)
+    else:
+        old = await world.connected(client)
+        await up(world, client, 0, 1)
+        client.before_identify_hook = held
+        await send(world.connections[0], INVALID_SESSION, False)
+    await gate.reached()
+    await close(client)
+    assert not old.done()
+
+    del client.before_identify_hook
+    client.seen.clear()
+    new = reopen(world, client)
+    await up(world, client, 0, 1, task=new)
+    await forget_connects(client, 0, 1)
+    return client, old, new, gate
+
+
+@pytest.mark.parametrize('launch', [True, False], ids=['launch', 'reconnect'])
+@pytest.mark.asyncio
+async def test_start_from_before_clear_ends(world, launch):
+    client, old, new, gate = await reopened_while_held(world, launch)
+    count = len(world.connections)
+    gate.set()
+    await ended(old, 'the old start() to end')
+    await settle()
+    assert len(world.connections) == count
+    await up(world, client, 0, 1, task=new)
+    await closed(client, new)
+
+
+@pytest.mark.asyncio
+async def test_attempt_from_before_clear_is_quiet(world):
+    async def fail():
+        raise OSError('no network')
+
+    client, old, new, gate = await reopened_while_held(world, False, fail)
+    gate.set()
+    await ended(old, 'the old start() to end')
+    await settle()
+    assert client.seen == []
+    await closed(client, new)
+
+
 # OldShardSurvives: a shard from before clear() connects in the reopened client
 
 

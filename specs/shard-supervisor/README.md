@@ -11,7 +11,7 @@ So far, the library here has the fixes for `ClearDuringClose`, `ResumeWithoutSes
 `CancelledCallLosesShard`, `PauseCutShort`, `LaunchIgnoresClose`, `CancelledCloseStopsHalfway`, `CloseWaitsForItself`,
 `ResumeUrlForgotten`, `DeadResumeUrl`, `NoBackoff`, `QueueStarvation`, `SessionGivenUp`, `LaunchRecursion`,
 `ReconnectFalseIgnored`, `OrphanConnection`, `HiddenError`, `ErrorAfterClose`, `CloseStopsOnError`,
-`SocketOpenedDuringClose`, `CancelledDisconnect` and `OldShardSurvives`.
+`SocketOpenedDuringClose`, `CancelledDisconnect`, `OldShardSurvives` and `OldOpeningSurvives`.
 
 The fixes build on those of the [gateway client model](#the-gateway-fixes).
 
