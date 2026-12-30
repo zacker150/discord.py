@@ -1241,11 +1241,16 @@ class CommandTree(Generic[ClientT]):
             await ctx_menu._invoke(interaction, value)
         except AppCommandError as e:
             interaction.command_failed = True
+            error = e
             try:
                 if ctx_menu.on_error is not None:
                     await ctx_menu.on_error(interaction, e)
-            finally:
+            except AppCommandError as exc:
+                error = exc
+            except Exception:
                 await self.on_error(interaction, e)
+                raise
+            await self.on_error(interaction, error)
         else:
             self.client.dispatch('app_command_completion', interaction, ctx_menu)
 
@@ -1309,8 +1314,10 @@ class CommandTree(Generic[ClientT]):
             interaction.command_failed = True
             try:
                 await command._invoke_error_handlers(interaction, e)
-            finally:
+            except Exception:
                 await self.on_error(interaction, e)
+                raise
+            await self.on_error(interaction, e)
         else:
             if not interaction.command_failed:
                 self.client.dispatch('app_command_completion', interaction, command)
