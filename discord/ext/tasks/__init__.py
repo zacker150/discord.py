@@ -197,9 +197,13 @@ class Loop(Generic[LF]):
         else:
             await coro(*args, **kwargs)
 
-    def _try_sleep_until(self, dt: datetime.datetime):
-        self._handle = SleepHandle(dt=dt, loop=asyncio.get_running_loop())
-        return self._handle.wait()
+    async def _try_sleep_until(self, dt: datetime.datetime) -> None:
+        self._handle = handle = SleepHandle(dt=dt, loop=asyncio.get_running_loop())
+        try:
+            await handle.wait()
+        finally:
+            handle.cancel()
+            self._handle = None
 
     def _is_relative_time(self) -> bool:
         return self._time is MISSING
@@ -288,8 +292,6 @@ class Loop(Generic[LF]):
             try:
                 await self._call_loop_function('after_loop')
             finally:
-                if self._handle:
-                    self._handle.cancel()
                 self._is_being_cancelled = False
                 self._current_loop = 0
                 self._stop_next_iteration = False
@@ -781,6 +783,9 @@ class Loop(Generic[LF]):
     ) -> None:
         """Changes the interval for the sleep time.
 
+        If the loop is waiting for its next iteration, the wait is adjusted right away.
+        An iteration that is already due still runs.
+
         .. versionadded:: 1.2
 
         Parameters
@@ -830,12 +835,23 @@ class Loop(Generic[LF]):
             self._time = self._get_time_parameter(time)
             self._sleep = self._seconds = self._minutes = self._hours = MISSING
 
-        # Only update the interval if we've ran the body at least once
-        if self.is_running() and self._last_iteration is not MISSING:
+        # A timer that has fired is about to wake up the loop for the iteration that is due.
+        # The one after it uses the new interval.
+        if not self.is_running() or (self._handle and self._handle.done()):
+            return
+
+        now = datetime.datetime.now(datetime.timezone.utc)
+        if self._handle and self._next_iteration is not None and self._next_iteration <= now:
+            pass  # the same, but the timer is late
+        elif self._last_iteration is not MISSING:
             self._next_iteration = self._get_next_sleep_time()
-            if self._handle and not self._handle.done():
-                # the loop is sleeping, recalculate based on new interval
-                self._handle.recalculate(self._next_iteration)
+        else:
+            # Only update the interval if we've ran the body at least once
+            return
+
+        if self._handle:
+            # the loop is sleeping, recalculate based on new interval
+            self._handle.recalculate(self._next_iteration)
 
 
 @overload

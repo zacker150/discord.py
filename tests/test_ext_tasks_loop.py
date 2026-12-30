@@ -530,3 +530,73 @@ def test_stop_during_the_backoff_still_retries_the_failed_iteration(kwargs):
         assert not job.is_running()
 
     run(scenario)
+
+
+# ChangeSkipsIteration
+
+
+def test_change_interval_from_another_loop_with_the_same_time():
+    async def scenario(loop):
+        ran = []
+
+        @tasks.loop(time=at(8))
+        async def worker():
+            ran.append(round(loop.time() / HOUR, 2))
+
+        @tasks.loop(time=at(8))
+        async def controller():
+            worker.change_interval(time=at(8))
+
+        controller.start()
+        worker.start()
+        await asyncio.sleep(95 * HOUR)  # 08:00 comes four times
+        assert ran == [1.0, 25.0, 49.0, 73.0], f'the worker ran {ran} hours after the start'
+
+    run(scenario)
+
+
+@pytest.mark.parametrize('offset', [-1e-7, 5e-6], ids=['before the timer', 'after the timer'])
+@pytest.mark.parametrize('kind', ['relative', 'explicit', 'explicit, first iteration'])
+def test_change_interval_at_the_moment_of_an_iteration_does_not_skip_it(kind, offset):
+    # The clock has reached the time of the iteration, but the loop has not woken up yet.
+    async def scenario(loop):
+        ran = []
+
+        @tasks.loop(**({'hours': 1} if kind == 'relative' else {'time': at(8)}))
+        async def job():
+            ran.append(round(loop.time() / HOUR, 2))
+
+        def change():
+            if kind == 'relative':
+                job.change_interval(hours=6)
+            else:
+                job.change_interval(time=[at(8), at(14)])
+
+        job.start()
+        when = 25 if kind == 'explicit' else 1
+        loop.call_at(when * HOUR + offset, change)
+        await asyncio.sleep((when + 7) * HOUR)
+        expected = [when, when + 6] if kind == 'explicit, first iteration' else [when - 24, when, when + 6]
+        if kind == 'relative':
+            expected[0] = 0
+        assert ran == expected, f'the body ran {ran} hours after the start'
+
+    run(scenario)
+
+
+def test_change_interval_after_a_timer_that_fired_early_does_not_skip_the_iteration():
+    async def scenario(loop):
+        ran = []
+
+        @tasks.loop(hours=1)
+        async def job():
+            ran.append(round(loop.time() / HOUR, 2))
+
+        job.start()
+        await settle()
+        loop.wall_offset = -0.001  # the date falls behind a little
+        loop.call_at(HOUR + 5e-6, lambda: job.change_interval(hours=6))
+        await asyncio.sleep(8 * HOUR)
+        assert ran == [0.0, 1.0, 7.0], f'the body ran {ran} hours after the start'
+
+    run(scenario)
