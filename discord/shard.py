@@ -111,6 +111,8 @@ class Shard:
         self._backoff: ExponentialBackoff = ExponentialBackoff()
         # Reads the connection, or waits before the next attempt
         self._task: Optional[asyncio.Task] = None
+        # Asks for the next attempt. Any older event is out of date
+        self._event: Optional[EventItem] = None
         # Held while connecting, so that a shard never gets two connections
         self._lock: asyncio.Lock = asyncio.Lock()
         self._handled_exceptions: Tuple[Type[Exception], ...] = (
@@ -133,6 +135,10 @@ class Shard:
     def launch(self) -> None:
         self._start_task(self.worker())
 
+    def _request(self, etype: int, error: Optional[Exception]) -> None:
+        self._event = EventItem(etype, self, error)
+        self._queue_put(self._event)
+
     def _cancel_task(self) -> None:
         if self._task is not None and not self._task.done():
             self._task.cancel()
@@ -149,7 +155,7 @@ class Shard:
         if e.lost is not None and not self._reconnect:
             return await self._handle_disconnect(e.lost)
 
-        self._queue_put(EventItem(EventType.resume if e.resume else EventType.identify, self, e))
+        self._request(EventType.resume if e.resume else EventType.identify, e)
 
     async def _handle_disconnect(self, e: Exception) -> None:
         self._dispatch('disconnect')
@@ -164,7 +170,7 @@ class Shard:
         if isinstance(e, OSError) and e.errno in (54, 10054):
             # If we get Connection reset by peer then always try to RESUME the connection.
             exc = ReconnectWebSocket(self.id, resume=True)
-            self._queue_put(EventItem(EventType.resume, self, exc))
+            self._request(EventType.resume, exc)
             return
 
         if isinstance(e, ConnectionClosed):
@@ -178,7 +184,7 @@ class Shard:
         retry = self._backoff.delay()
         _log.error('Attempting a reconnect for shard ID %s in %.2fs', self.id, retry, exc_info=e)
         await asyncio.sleep(retry)
-        self._queue_put(EventItem(EventType.reconnect, self, e))
+        self._request(EventType.reconnect, e)
 
     async def worker(self) -> None:
         while not self._client.is_closed():
@@ -198,6 +204,7 @@ class Shard:
 
     async def reconnect(self, *, resume: bool = False) -> None:
         self._cancel_task()
+        self._event = None
         params: Dict[str, Any] = {}
         if resume and self.ws.session_id is not None:
             params.update(
@@ -558,6 +565,9 @@ class AutoShardedClient(Client):
             if not await self._lock_shard(item.shard):
                 break
             try:
+                if item is not item.shard._event:
+                    # Somebody else has connected this shard since, or tried to
+                    continue
                 if item.type == EventType.reconnect:
                     await item.shard.reconnect()
                 else:
