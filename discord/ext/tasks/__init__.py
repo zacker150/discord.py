@@ -34,6 +34,7 @@ from typing import (
     Generic,
     List,
     Optional,
+    Tuple,
     Type,
     TypeVar,
     Union,
@@ -181,6 +182,7 @@ class Loop(Generic[LF]):
         self._last_iteration_failed = False
         self._last_iteration: datetime.datetime = MISSING
         self._next_iteration = None
+        self._pending_restart: Optional[Tuple[Any, Any]] = None
 
         if not _iscoroutinefunction(self.coro):
             raise TypeError(f'Expected coroutine function, not {type(self.coro).__name__!r}.')
@@ -414,6 +416,7 @@ class Loop(Generic[LF]):
             args = (self._injected, *args)
 
         self._has_failed = False
+        self._pending_restart = None
         self._task = asyncio.create_task(self._loop(*args, **kwargs), name=self._name)
         return self._task
 
@@ -449,6 +452,11 @@ class Loop(Generic[LF]):
         if self._can_be_cancelled() and self._task:
             self._task.cancel()
 
+    def _restart_when_over(self, task: asyncio.Task[None]) -> None:
+        if task is self._task and self._pending_restart is not None:
+            args, kwargs = self._pending_restart
+            self.start(*args, **kwargs)
+
     def restart(self, *args: Any, **kwargs: Any) -> None:
         r"""A convenience method to restart the internal task.
 
@@ -456,6 +464,9 @@ class Loop(Generic[LF]):
 
             Due to the way this function works, the task is not
             returned like :meth:`start`.
+
+        .. versionchanged:: 2.8
+            If this is called again before the task has restarted, the newest arguments are used.
 
         Parameters
         ------------
@@ -465,13 +476,10 @@ class Loop(Generic[LF]):
             The keyword arguments to use.
         """
 
-        def restart_when_over(fut: Any, *, args: Any = args, kwargs: Any = kwargs) -> None:
-            if self._task:
-                self._task.remove_done_callback(restart_when_over)
-            self.start(*args, **kwargs)
-
         if self._can_be_cancelled() and self._task:
-            self._task.add_done_callback(restart_when_over)
+            self._pending_restart = (args, kwargs)
+            self._task.remove_done_callback(self._restart_when_over)
+            self._task.add_done_callback(self._restart_when_over)
             self._task.cancel()
 
     def add_exception_type(self, *exceptions: Type[BaseException]) -> None:
