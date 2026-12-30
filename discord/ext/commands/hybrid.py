@@ -32,6 +32,7 @@ from typing import (
     Dict,
     Generic,
     List,
+    Mapping,
     Tuple,
     Type,
     TypeVar,
@@ -700,6 +701,8 @@ class HybridGroup(Group[CogT, P, T]):
     """
 
     __commands_is_hybrid__: ClassVar[bool] = True
+    _was_added: bool = False
+    _new_name_waits: bool = False  # Then app_command still has the old name
 
     def __init__(
         self,
@@ -817,22 +820,14 @@ class HybridGroup(Group[CogT, P, T]):
         copy.fallback = self.fallback
         return copy
 
-    def update(self, **kwargs: Unpack[_HybridGroupDecoratorKwargs]) -> None:
-        before = self.__dict__.copy()
-        try:
-            super().update(**kwargs)  # type: ignore # description
-            self._update_app_command(before['app_command'], before['fallback'], 'guild_ids' in kwargs)
-        except Exception:
-            # Some errors only come from __init__, for example for a name that slash commands can't have
-            self.__dict__ = before
-            raise
-
-    def _update_app_command(self, group: app_commands.Group, fallback_name: Optional[str], new_guilds: bool) -> None:
+    def _apply_update(self, kwargs: Mapping[str, Any]) -> None:
+        group, fallback_name = self.app_command, self.fallback
+        super()._apply_update(kwargs)
         updated, fallback = self.app_command, self._fallback_command
+        self._new_name_waits = False
         if not updated:
             return
 
-        # Nothing outside of this command may change before the last check
         children: Dict[str, Union[app_commands.Command[Any, ..., Any], app_commands.Group]] = {}
         if fallback:
             children[fallback.name] = fallback
@@ -855,27 +850,47 @@ class HybridGroup(Group[CogT, P, T]):
         if len(children) > 25:
             raise ValueError('maximum number of child commands exceeded')
 
+        # Nothing can fail from here on
         if fallback and old_fallback:
             # It has what was set on it after it was made
             _copy_texts(fallback, old_fallback)
             children[fallback.name] = old_fallback
         if group:
-            # The command tree, the parent and the cog have the old group, so keep it and change its texts. But they
-            # know it by its name. If that changes, they keep the old group with its old name, like the name by which
-            # the text command is invoked. The new name is for the next time that this command is added.
-            target = group if group.name == updated.name else shallow_copy(group)
-            _copy_texts(updated, target)
-            if new_guilds:
-                target._guild_ids = updated._guild_ids
-            # Both of them have the same subcommands, also later
-            target._children.clear()
+            # The command tree, the parent and the cog have this group, so keep it. But they know it by its name. A new
+            # one has to wait until the group is added again, like the name by which the text command is invoked.
+            old_name = group.name, group._locale_name
+            _copy_texts(updated, group)
+            if group.name != old_name[0]:
+                group.name, group._locale_name = old_name
+                self._new_name_waits = True
+            if 'guild_ids' in kwargs:
+                group._guild_ids = updated._guild_ids
+            self.app_command = group
         else:
-            target = updated
-            target.parent = (isinstance(self.parent, HybridGroup) and self.parent.app_command) or None
-        target._children.update(children)
+            updated.parent = (isinstance(self.parent, HybridGroup) and self.parent.app_command) or None
+        # In place, since _use_new_name shares it
+        self.app_command._children.clear()
+        self.app_command._children.update(children)
         for child in children.values():
-            child.parent = target
-        self.app_command = target
+            child.parent = self.app_command
+        if not self._was_added:
+            self._use_new_name()
+
+    def _on_added(self) -> None:
+        self._was_added = True
+        self._use_new_name()
+
+    def _use_new_name(self) -> None:
+        old = self.app_command
+        # A GroupCog still has the group when the bot gets the text command
+        if not self._new_name_waits or (old.parent and old.parent.get_command(old.name) is old):
+            return
+        # The tree can still have the old one for some guild, so that has to keep its name
+        self.app_command = new = shallow_copy(old)
+        new.name, new._locale_name = self.name, self._locale_name
+        for child in new._children.values():
+            child.parent = new
+        self._new_name_waits = False
 
     def _update_copy(self, kwargs: Dict[str, Any]) -> Self:
         copy = super()._update_copy(kwargs)
@@ -956,6 +971,7 @@ class HybridGroup(Group[CogT, P, T]):
         if isinstance(command, HybridGroup) and self.parent is not None:
             raise ValueError(f'{command.qualified_name!r} is too nested, groups can only be nested at most one level')
 
+        command._on_added()
         if command.app_command and self.app_command:
             self.app_command.add_command(command.app_command)
 

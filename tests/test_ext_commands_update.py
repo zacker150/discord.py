@@ -598,9 +598,14 @@ def test_renamed_group_works_under_its_old_name_until_it_is_added_again(name, gu
     old = {'group get', 'group child', 'group nested show', 'group nested leaf'}
     kwargs = {'guild_ids': [guild]} if guild and name == 'group' else {}
 
-    renamed.update(name='new', **kwargs)
-    assert renamed.name == renamed.app_command.name == 'new'
+    slash = renamed.app_command
+    renamed.update(name='new', description='first', **kwargs)
+    assert renamed.name == 'new' and slash.name == name and slash.description == 'first'
     assert parent.get_command(name) is renamed and parent.get_command('new') is None
+    renamed.update(name=app_commands.locale_str('new'), description='second', fallback='other', **kwargs)
+    assert renamed.app_command is slash and slash.description == 'second'
+    assert slash.name == slash._locale_name.message == name
+    old = {path.replace('get' if name == 'group' else 'show', 'other') for path in old}
 
     # Later changes of its subcommands are for both names
     @renamed.command()
@@ -616,6 +621,7 @@ def test_renamed_group_works_under_its_old_name_until_it_is_added_again(name, gu
     assert parent.remove_command(name) is renamed
     parent.add_command(renamed)
     assert parent.get_command('new') is renamed and parent.get_command(name) is None
+    assert renamed.app_command._locale_name.message == 'new'
     new = {path.replace(name, 'new') for path in old}
     assert slash_paths(bot.tree, guild) == new
     assert {find_slash_command(bot, path, guild).qualified_name for path in new} == new
@@ -635,6 +641,34 @@ def test_rename_before_the_group_is_added(name):
     paths = {path.replace(name, 'new') for path in ('group get', 'group child', 'group nested show', 'group nested leaf')}
     assert slash_paths(bot.tree) == paths
     assert {find_slash_command(bot, path).qualified_name for path in paths} == paths
+
+
+def test_new_name_can_be_taken_back_before_the_group_is_added_again():
+    bot = commands.Bot('!', intents=discord.Intents.none(), help_command=None)
+    group = make_hybrid_group()
+    bot.add_command(group)
+    slash = group.app_command
+    group.update(name='new')
+    group.update(name='group', description='changed')
+    bot.remove_command('group')
+    bot.add_command(group)
+    assert bot.tree.get_command('group') is group.app_command is slash
+    assert slash.description == 'changed'
+
+
+def test_group_that_is_added_again_leaves_the_copies_in_the_tree_alone():
+    """remove_command() doesn't remove what copy_global_to() has copied."""
+    bot = commands.Bot('!', intents=discord.Intents.none(), help_command=None)
+    group = make_hybrid_group()
+    bot.add_command(group)
+    bot.tree.copy_global_to(guild=discord.Object(7))
+    group.update(name='new')
+    bot.remove_command('group')
+    bot.add_command(group)
+    for path in slash_paths(bot.tree, 7) | slash_paths(bot.tree):
+        assert find_slash_command(bot, path, 7)
+    assert {path.split()[0] for path in slash_paths(bot.tree, 7)} == {'group'}
+    assert {path.split()[0] for path in slash_paths(bot.tree)} == {'new'}
 
 
 def test_rename_to_the_name_of_another_command():
@@ -674,6 +708,30 @@ async def test_renamed_group_in_a_cog_works_under_its_old_name():
     assert slash_paths(bot.tree) == {'group get', 'group child'}
     assert find_slash_command(bot, 'group get').binding is cog
     assert find_slash_command(bot, 'group child') is cog.child.app_command
+
+
+@pytest.mark.parametrize('loaded', ['before', 'after'])
+@pytest.mark.asyncio
+async def test_renamed_group_in_a_group_cog_works_under_its_old_name(loaded):
+    class Cog(commands.GroupCog, name='cog'):
+        @commands.hybrid_group()
+        async def group(self, ctx):
+            ...
+
+        @group.command()
+        async def child(self, ctx):
+            ...
+
+    cog = Cog()
+    bot = commands.Bot('!', intents=discord.Intents.none(), help_command=None)
+    if loaded == 'before':
+        await bot.add_cog(cog)
+    cog.group.update(name='new', description='changed')
+    if loaded == 'after':
+        await bot.add_cog(cog)
+    assert slash_paths(bot.tree) == {'cog group child'}
+    assert find_slash_command(bot, 'cog group child') is cog.child.app_command
+    assert bot.tree.get_command('cog').get_command('group').description == 'changed'
 
 
 def state_of(group) -> list:
@@ -763,3 +821,90 @@ def test_refused_update_changes_nothing(with_app_command, kwargs):
     with pytest.raises((TypeError, ValueError)):
         group.update(with_app_command=True, help='new', **kwargs)
     assert state_of(group) == before
+
+
+def first(ctx):
+    return True
+
+
+def second(ctx):
+    return True
+
+
+KINDS = [commands.command, commands.group, commands.hybrid_command, commands.hybrid_group]
+
+
+@pytest.mark.parametrize('kind', KINDS)
+def test_refused_update_of_any_command_changes_nothing(kind):
+    @kind()
+    @commands.check(first)
+    @commands.check(second)
+    async def command(ctx):
+        ...
+
+    command.add_check(refuse)
+    refused = [{'help': 'new', 'cooldown': 'not a cooldown'}, {'aliases': 'not a list'}]
+    if kind in (commands.hybrid_command, commands.hybrid_group):
+        refused.append({'name': 'Not Valid', 'help': 'new'})
+    before = dict(command.__dict__)
+    for kwargs in refused:
+        with pytest.raises((TypeError, ValueError)):
+            command.update(**kwargs)
+        assert command.__dict__ == before
+        assert command.checks == [first, second, refuse]
+
+
+def test_refused_slash_group_keeps_the_order_of_checks():
+    @commands.hybrid_group(with_app_command=False)
+    @commands.check(first)
+    @commands.check(second)
+    async def group(ctx):
+        ...
+
+    @group.command()
+    async def get(ctx):
+        ...
+
+    with pytest.raises(commands.CommandRegistrationError):
+        group.update(with_app_command=True, fallback='get')
+    assert group.checks == [first, second]
+
+
+@pytest.mark.parametrize('kind', KINDS)
+def test_commands_with_the_same_callback_have_their_own_checks(kind):
+    @commands.check(first)
+    @commands.check(second)
+    async def callback(ctx):
+        ...
+
+    one, two = kind(name='one')(callback), kind(name='two')(callback)
+    copy = one.copy()
+    assert one.checks == two.checks == copy.checks == [first, second]
+    two.add_check(refuse)
+    assert one.checks == copy.checks == [first, second]
+
+
+def test_commands_with_the_same_kwargs_have_their_own_checks():
+    async def callback(ctx):
+        ...
+
+    checks = [first]
+    one, two = (commands.command(name=name, checks=checks)(callback) for name in ('one', 'two'))
+    one.add_check(second)
+    assert one.checks == [first, second]
+    assert two.checks == checks == [first]
+
+
+def test_cog_instances_have_their_own_checks():
+    class Cog(commands.Cog):
+        @commands.command()
+        @commands.check(first)
+        @commands.check(second)
+        async def command(self, ctx):
+            ...
+
+    one = Cog()
+    assert one.command.checks == [first, second]
+    two = Cog()
+    two.command.add_check(refuse)
+    assert one.command.checks == [first, second]
