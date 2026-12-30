@@ -190,10 +190,7 @@ class VoiceProtocol:
         connections to report that it's still connected.
         """
         key_id, _ = self.channel._get_voice_client_key()
-        state = self.client._connection
-        # Another client may have taken our place.
-        if state._get_voice_client(key_id) is self:
-            state._remove_voice_client(key_id)
+        self.client._connection._remove_voice_client(key_id)
 
 
 class VoiceClient(VoiceProtocol):
@@ -458,13 +455,7 @@ class VoiceClient(VoiceProtocol):
     async def disconnect(self, *, force: bool = False) -> None:
         """|coro|
 
-        Disconnects this voice client from voice, also while it's still connecting or reconnecting.
-        Afterwards, connecting to the channel again needs a new voice client.
-
-        Parameters
-        -----------
-        force: :class:`bool`
-            This has no effect.
+        Disconnects this voice client from voice.
         """
         self.stop()
         await self._connection.disconnect(force=force, wait=True)
@@ -488,8 +479,6 @@ class VoiceClient(VoiceProtocol):
         -------
         asyncio.TimeoutError
             The move did not complete in time, but may still be ongoing.
-        ~discord.ClientException
-            The client isn't connected to voice anymore.
         """
         await self._connection.move_to(channel, timeout)
 
@@ -502,6 +491,9 @@ class VoiceClient(VoiceProtocol):
     def _get_voice_packet(self, data: bytes) -> Optional[bytes]:
         with self.dave_lock:
             state = self._connection
+            if not state.is_connected():
+                # We may have been moved since the caller looked. A reset state looks like an unencrypted call.
+                return None
             if state.dave_protocol_version > 0:
                 session = state.dave_session
                 if session is None or not state.can_encrypt:
@@ -727,10 +719,13 @@ class VoiceClient(VoiceProtocol):
             encoded_data = data
         packet = self._get_voice_packet(encoded_data)
         if packet is None:
-            self._dave_frames_dropped += 1
-            if not self._dave_waiting_for_ready:
-                _log.warning('Dropping voice frames while waiting for the DAVE group to become ready')
-                self._dave_waiting_for_ready = True
+            if not self.is_connected():
+                _log.debug('Dropping a voice frame while not connected (seq: %s)', self.sequence)
+            else:
+                self._dave_frames_dropped += 1
+                if not self._dave_waiting_for_ready:
+                    _log.warning('Dropping voice frames while waiting for the DAVE group to become ready')
+                    self._dave_waiting_for_ready = True
             self.checked_add('timestamp', opus.Encoder.SAMPLES_PER_FRAME, 4294967295)
             return
         self._dave_waiting_for_ready = False
