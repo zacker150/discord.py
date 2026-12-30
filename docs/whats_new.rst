@@ -190,6 +190,8 @@ Shards:
   launched and ``reconnect`` is ``False``. The client tried again forever.
 - Close the connection of a shard if an answer to Discord can't be sent. It stayed open
   and kept sending heartbeats, next to the new one.
+- Raise every error that ends a sharded client with ``reconnect=False``.
+  :meth:`Client.start` returned as if the client had been closed on purpose.
 
 .. _vp2p7p1:
 
