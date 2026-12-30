@@ -589,6 +589,47 @@ async def test_connection_is_closed_if_a_reply_fails(world, monkeypatch, errno):
     await closed(client, task)
 
 
+# CloseStepRaises: closing stops halfway if a cleanup raises
+
+
+@pytest.mark.asyncio
+async def test_closing_goes_on_if_a_cleanup_raises(world):
+    async def fail():
+        raise ValueError('unload failed')
+
+    client = world.client()
+    await clean_up_with(client, fail)
+    task, connection = await world.connected(client)
+
+    with pytest.raises(ValueError, match='unload failed'):
+        await close(client)
+
+    await ended(task, 'start() to return')  # the error was for the caller of close()
+    await until(lambda: connection.closed, 'the connection to close')
+    assert connection.conn.client_code == 1000
+    assert all(session.closed for session in world.http_sessions)
+    assert not client.is_ready()
+
+
+@pytest.mark.asyncio
+async def test_start_up_ends_if_a_cleanup_raises(world):
+    async def fail():
+        raise ValueError('unload failed')
+
+    client = world.client(guild_ready_timeout=1000.0)
+    await clean_up_with(client, fail)
+    task = world.start(client)
+    await until(lambda: client._connection._ready_task, 'READY')
+    ready = client._connection._ready_task
+
+    with pytest.raises(ValueError, match='unload failed'):
+        await close(client)
+
+    await until(ready.done, 'the ready task to end')
+    assert not client.is_ready()
+    await ended(task, 'start() to return')
+
+
 # ThreadOutlivesLoop: the heartbeat thread waits forever for an event loop that is closed
 
 
