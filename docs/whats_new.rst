@@ -56,6 +56,17 @@ validated for DAVE and emits a warning at import.
 - Call ``on_dave_transition_executed`` only for transitions that were executed.
 - Update :attr:`VoiceClient.channel` when the voice server event of a move comes
   before the voice state event. The client couldn't join the encrypted call there.
+- :meth:`VoiceClient.move_to` raises :exc:`asyncio.TimeoutError` when the move
+  times out, as documented, and :exc:`ClientException` when the client gets
+  disconnected. The client stays connected until Discord has moved it.
+- :meth:`VoiceClient.disconnect` also stops a client that is connecting or
+  reconnecting, and passes on a cancellation.
+- Cancelling ``channel.connect()`` disconnects the client. Being moved in the
+  middle of it no longer raises :exc:`asyncio.CancelledError`.
+- An old voice client no longer unregisters the one that replaced it.
+- Keep working after being moved to a channel that isn't cached. The client
+  couldn't disconnect there, and stayed registered.
+- :meth:`Client.close` no longer waits for voice events that nobody reads.
 
 Subclass :class:`VoiceClient` to override ``on_dave_transition_prepared``,
 ``on_dave_transition_executed`` and ``on_dave_epoch_prepared``. The

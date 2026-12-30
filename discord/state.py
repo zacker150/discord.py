@@ -377,6 +377,12 @@ class ConnectionState(Generic[ClientT]):
     def _remove_voice_client(self, guild_id: int) -> None:
         self._voice_clients.pop(guild_id, None)
 
+    def _forget_voice_client(self, voice: VoiceProtocol) -> None:
+        # Not by its channel, which may be unknown by now. Another client may have taken its place, and stays.
+        for key_id, other in list(self._voice_clients.items()):
+            if other is voice:
+                self._remove_voice_client(key_id)
+
     def _update_references(self, ws: DiscordWebSocket) -> None:
         for vc in self.voice_clients:
             vc.main_ws = ws  # type: ignore # Silencing the unknown attribute (ok at runtime).

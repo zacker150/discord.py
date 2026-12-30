@@ -262,7 +262,9 @@ class FakeDiscord:
         guild.get_channel = self.channel
         self.guild = guild
         connection = Mock(loop=loop, user=types.SimpleNamespace(id=BOT), http=self.http)
-        self.bot = VoiceClient(Mock(_connection=connection, loop=loop), self.channel(100))
+        client = Mock(_connection=connection, loop=loop)
+        client.is_closed.return_value = False
+        self.bot = VoiceClient(client, self.channel(100))
         self.state = self.bot._connection
         # The socket reader's thread begins by pausing itself. After the join, that would leave the bot deaf.
         assert await until(lambda: not self.state._socket_reader._idle_paused)

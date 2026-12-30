@@ -53,6 +53,7 @@ class FakeDiscord:
         channel.guild.voice_client = None  # Not registered, so there's no leave to wait for.
         self.answer_joins = True
         self.voice_client = Mock(loop=asyncio.get_running_loop(), channel=channel, guild=channel.guild)
+        self.voice_client.client.is_closed.return_value = False
         self.state = VoiceConnectionState(self.voice_client)
         monkeypatch.setattr(DiscordVoiceWebSocket, 'from_connection_state', self.open_socket)
         monkeypatch.setattr('discord.voice_state.ExponentialBackoff.delay', lambda _: 0.01)
@@ -120,11 +121,14 @@ async def test_a_closed_connection_is_replaced(monkeypatch, code):
 )
 async def test_reconnecting_goes_on_until_it_works(monkeypatch, failures):
     async with running(monkeypatch) as discord:
+
+        async def recovered():
+            while discord.failures or not discord.served:
+                await asyncio.sleep(0.01)
+
         discord.failures = list(failures)
         await discord.state.ws.close(1006)
-        await asyncio.sleep(0.5)
-        assert not discord.failures
-        assert discord.served
+        await asyncio.wait_for(recovered(), timeout=10)
         discord.voice_client.cleanup.assert_not_called()
 
 
@@ -303,8 +307,7 @@ async def test_a_move_while_joining_starts_over(monkeypatch):
         monkeypatch.setattr(discord.state, '_handshake_websocket', handshake)
         discord.answer_joins = False
         discord.moved_to(11)
-        with pytest.raises(asyncio.CancelledError):
-            await joining
+        await joining  # It follows the move, and nobody cancelled it.
         await discord.settle()
         assert discord.served
         assert discord.voice_client.channel.id == 11
