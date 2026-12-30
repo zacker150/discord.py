@@ -63,7 +63,7 @@ wrong.
 | `AbortedStillPlaying` | `is_playing()` stays true after the thread has ended, so every `play()` raises, also in `after`. | The reconnect timeout passes | player.py:819 | high | Stop the player on that path too | `FinishedIsNotPlaying` | yes |
 | `StuckRead` | `stop()` can't end the player: no `after`, and ffmpeg stays. | ffmpeg stalls, for example on a dead network stream | player.py:801, 857 | high | `stop()` kills the ffmpeg process of the source | `StopEnds`, `CloseEnds` | yes |
 | `CleanupBeforeSpawn` | "Exception ignored in `__del__`" is printed. Not modeled. | `FFmpegPCMAudio('file', pipe=True)`, which rightly raises TypeError | player.py:219, 244 | low | `cleanup()` no longer checks the exit code, whose result it ignored | none | yes |
-| `ExitRace` | `after` gets None although ffmpeg failed. | Nearly always: 50 of 50 runs with a real ffmpeg and a missing file, on Windows and on Linux | player.py:222 | high | Wait for the exit once the output has ended | `FailureReported` | no |
+| `ExitRace` | `after` gets None although ffmpeg failed. | Nearly always: 50 of 50 runs with a real ffmpeg and a missing file, on Windows and on Linux | player.py:222 | high | Wait for the exit once the output has ended | `FailureReported` | yes |
 | `ReaderSpins` | The thread that copies stderr uses a whole CPU: 66,554 empty writes in half a second. | From the end of ffmpeg until `cleanup()`, which is long during a pause | player.py:309 | medium | Stop at the end of stderr | `HelpersEnd` | no |
 | `HelperOwnsSource` | A source that nobody uses any more keeps its ffmpeg process and thread forever. | It has a helper thread and was replaced through `source`, or never played | player.py:195, 201 | high | The helper threads don't refer to the source | `NothingLeft` | no |
 | `WriterCrash` | An unhandled exception is printed from the writer thread. | `cleanup()` before the stream ends, or ffmpeg quits early | player.py:289, 297 | low | Ignore errors when closing | `NoCrash` | no |
@@ -86,6 +86,8 @@ wrong.
 - Playback goes on after a reconnect that takes several attempts, and `stop()` works during an outage.
 - After an outage that lasts too long, `play()` works again.
 - `stop()` ends ffmpeg at once, also when it stalls.
+- `after` gets the failures of ffmpeg.
+- `after` waits for ffmpeg to exit once its output has ended. See the known limits.
 
 ## Tests
 
@@ -102,6 +104,10 @@ reconnects, stops and plays the next source, with a real child process in place 
 - `LostStderr`: with a `stderr` object, `FFmpegProcessError` says `<no stderr>`, because the reader thread took the text. The
   text is in the user's object. A fix would have to keep a copy and wait for the reader, which can block in the user's `write()`.
   `FFmpeg-LostStderr.cfg` shows it.
+- `after` waits without a limit for the ffmpeg process to exit once its output has ended, because only the exit code tells
+  a failure from a normal end. Until then `is_playing()` is true. `stop()` ends the wait. In 30 measured runs, ffmpeg exited
+  within 15 ms: 10 each for a normal end, a missing file and `-t` with input left. A program in its place that closes its
+  output and lives on delays `after` for as long as it lives.
 - A custom source whose `read()` never returns keeps its player after `stop()`. The same goes for a custom source that wraps
   an FFmpeg source, because `stop()` can't see the inner one. `PCMVolumeTransformer` is handled.
 - If the user's stream blocks in `read()`, the writer thread stays until that returns. The ffmpeg process does end.
