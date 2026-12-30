@@ -268,7 +268,10 @@ Changing commands:
   become the same.
 - |commands| Keep the slash subcommands when a
   :class:`HybridGroup <.ext.commands.HybridGroup>` is updated, and update the slash group
-  that is in the command tree.
+  that is in the command tree. If the group gets a new name, both its text and its slash
+  command keep the old one until the group is removed and added again.
+- |commands| Change nothing if the update of a
+  :class:`HybridGroup <.ext.commands.HybridGroup>` raises an error.
 
 Voice:
 
