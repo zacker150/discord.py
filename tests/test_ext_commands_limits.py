@@ -343,6 +343,42 @@ async def test_prepare_for_somebody_else_takes_a_slot_of_its_own(kind, place):
 
 
 @pytest.mark.parametrize('same_context', [False, True])
+@pytest.mark.asyncio
+async def test_prepare_during_after_hooks_takes_a_slot_of_its_own(same_context):
+    bot = await FakeBot.create()
+    after_hooks_run = asyncio.Event()
+    tasks = []
+
+    @bot.command()
+    @commands.max_concurrency(1, BucketType.user)
+    async def work(ctx):
+        await bot.body(ctx)
+
+    async def prepare_later(ctx):
+        await after_hooks_run.wait()
+        await work.prepare(ctx)
+
+    @work.before_invoke
+    async def before(ctx):
+        if not tasks:
+            other = ctx if same_context else await make_context(bot, 'work', 2)
+            tasks.append(asyncio.create_task(prepare_later(other)))
+            tasks.append(other)
+
+    @work.after_invoke
+    async def after(ctx):
+        after_hooks_run.set()
+        await tasks[0]
+
+    await invoke(bot, 'text', 'work', 1)
+    await end(bot, 1)
+    # The task holds a slot although the command has ended
+    assert list(slots(work)) == [1 if same_context else 2]
+    await work._max_concurrency.release(tasks[1])
+    assert slots(work) == {}
+
+
+@pytest.mark.parametrize('same_context', [False, True])
 @text_and_slash
 @pytest.mark.asyncio
 async def test_failed_prepare_inside_prepare_keeps_the_outer_slot(kind, same_context):
