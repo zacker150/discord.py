@@ -350,3 +350,74 @@ def test_a_replaced_source_is_cleaned_up_without_our_lock(rig):
         rig.vc.source = Last()
         assert until(lambda: gc.collect() or len(free) >= count)
     assert all(free)
+
+
+# ReconnectWait: the connection is lost during playback.
+
+
+def test_playback_goes_on_after_a_second_attempt_to_reconnect(rig):
+    player = rig.play(Source())
+    given(until(lambda: rig.sent))
+    rig.lose_connection()
+    given(until(rig.waits_for_connection))
+    rig.refuse_connection()
+    given(until(lambda: rig.ended or rig.waits_for_connection()))
+    rig.connect()
+    assert rig.is_sending(player), f'trying again to reconnect ended playback: after got {rig.ended}'
+
+
+def test_stop_works_while_reconnecting(rig):
+    rig.play(Source())
+    given(until(lambda: rig.sent))
+    rig.lose_connection()
+    given(until(rig.waits_for_connection))
+    rig.vc.stop()
+    assert until(lambda: rig.ended, HANG), 'stop() has no effect until the reconnect timeout, 30 s'
+
+
+def test_playback_survives_a_connection_that_is_gone_before_the_player_wakes(rig):
+    player = rig.play(Source())
+    given(until(lambda: rig.sent))
+    rig.lose_connection()
+    given(until(rig.waits_for_connection))
+    real, answers = rig.vc.is_connected, []
+
+    def is_connected():
+        connected = real()
+        if threading.current_thread() is player:
+            answers.append(connected)
+        return connected
+
+    async def up_and_down():
+        with getattr(rig.vc, '_player_lock', contextlib.nullcontext()):  # So the player can't run in between.
+            before, rig.state.state = rig.state.state, ConnectionFlowState.connected
+            rig.state.state = before
+
+    rig.vc.is_connected = is_connected
+    rig.run(up_and_down())
+    given(until(lambda: rig.ended or answers))
+    given(until(lambda: rig.ended or rig.waits_for_connection()))
+    rig.connect()
+    assert rig.is_sending(player), f'playback ended although the bot is still reconnecting: {rig.ended}'
+
+
+def test_playback_survives_a_connection_that_is_lost_again_at_once(rig):
+    player = rig.play(Source())
+    given(until(lambda: rig.sent))
+    rig.lose_connection()
+    given(until(rig.waits_for_connection))
+    real, armed = rig.vc.is_connected, [True]
+
+    def is_connected():
+        connected = real()
+        if connected and armed and threading.current_thread() is player:
+            armed.clear()
+            rig.lose_connection()  # Right after the player saw the connection come up.
+        return connected
+
+    rig.vc.is_connected = is_connected
+    rig.connect()
+    given(until(lambda: not armed))
+    given(until(lambda: rig.ended or rig.waits_for_connection()))
+    rig.connect()
+    assert rig.is_sending(player), f'playback ended although the bot is still reconnecting: {rig.ended}'
