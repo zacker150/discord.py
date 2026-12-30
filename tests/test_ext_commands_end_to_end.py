@@ -1,0 +1,70 @@
+"""max_concurrency and cooldowns of a bot that is connected to a fake Discord on 127.0.0.1."""
+
+from __future__ import annotations
+
+import asyncio
+import collections
+
+import discord
+from discord.ext import commands
+import pytest
+
+from fake_discord import FakeDiscord
+
+
+class Bot(commands.Bot):
+    """Commands reply when they start, and end when the test sets their user's gate. Errors are replies too."""
+
+    def __init__(self):
+        intents = discord.Intents.default()
+        intents.message_content = intents.members = True
+        super().__init__('!', intents=intents, help_command=None, chunk_guilds_at_startup=False, guild_ready_timeout=0)
+        self.gates = collections.defaultdict(asyncio.Event)
+        self.add_command(ping)
+        self.tree.error(self.on_tree_error)
+
+    async def setup_hook(self):
+        await self.tree.sync()
+
+    async def work(self, ctx):
+        await ctx.send(f'start {ctx.author.id}')
+        await self.gates[ctx.author.id].wait()
+
+    async def on_command_error(self, ctx, error):
+        await ctx.send(f'{type(error).__name__} {ctx.author.id}')
+
+    async def on_tree_error(self, interaction, error):
+        await interaction.response.send_message(f'{type(error).__name__} {interaction.user.id}')
+
+
+@commands.command()
+async def ping(ctx):
+    # The bot handles messages in the order it got them. So after the reply, it has seen all earlier ones
+    await ctx.send('pong')
+
+
+@pytest.mark.parametrize('kind', ['text', 'slash'])
+@pytest.mark.asyncio
+async def test_waiting_invocations_run_one_by_one_in_order(monkeypatch, kind):
+    bot = Bot()
+
+    @bot.hybrid_command()
+    @commands.max_concurrency(1, wait=True)
+    async def work(ctx):
+        await bot.work(ctx)
+
+    async with FakeDiscord.run(monkeypatch) as server, server.connected(bot) as discord_:
+
+        async def invoke(user):
+            await (discord_.slash('work', user) if kind == 'slash' else discord_.message('!work', user))
+
+        await invoke(1)
+        await discord_.replied('start 1')
+        for user in range(2, 6):
+            await invoke(user)
+            await discord_.message('!ping', 9)
+            await discord_.replied('pong')
+            # The next one gets the slot, and the one after that waits
+            bot.gates[user - 1].set()
+            await discord_.replied(f'start {user}')
+        bot.gates[5].set()
