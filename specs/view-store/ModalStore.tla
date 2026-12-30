@@ -12,6 +12,10 @@
 (* sent any number of times: sending it again starts it again. Other       *)
 (* modals end for good.                                                    *)
 (*                                                                         *)
+(* In the library, `_sent_modals` is the table. It holds weak references.  *)
+(* `_modals` keeps the modals alive that are going and that a submission   *)
+(* can still reach.                                                        *)
+(*                                                                         *)
 (* One event-loop thread. An action is one run of Python code without a    *)
 (* suspending `await`.                                                     *)
 (***************************************************************************)
@@ -31,12 +35,14 @@ CONSTANTS
     Old         \* A form from before the bot started, or from another copy of the modal.
 
 Fix(b) == b \in Fixed
-Entries == Users \cup {Anyone}
+\* The entry "imported" belongs to a mistake: one entry for all users who got an imported modal.
+Entries == Users \cup {Anyone} \cup (IF Mutant = "OneEntry" THEN {"imported"} ELSE {})
 
 VARIABLES
     table,      \* table[e]: the modal last stored for e. `_modals` today, `_sent_modals` in the fix.
                 \* Today there is one entry, so all of these are equal.
     storedAt,   \* storedAt[f]: the entries that f was stored at since it last ended.
+    kept,       \* The modals that `_modals` keeps alive in the fix. Today, `table` does that.
     finished,   \* finished[f]: what `is_finished()` returns.
     future,     \* future[f]: `__stopped` exists. Today it is needed to finish.
     request,    \* request[f][u]: f's last send_modal to u: "none", "sent", "applied", "done", "failed".
@@ -53,7 +59,7 @@ VARIABLES
     n
 
 ghosts == <<since, handled, added, everyone>>
-vars == <<table, storedAt, finished, future, request, open, inbox, running, waiter, ended, ghosts, n>>
+vars == <<table, storedAt, kept, finished, future, request, open, inbox, running, waiter, ended, ghosts, n>>
 
 \* The entries that change when a modal is stored for e.
 Shared(e) == IF Fix("ModalCrossUser") THEN {e} ELSE Entries
@@ -61,6 +67,7 @@ Shared(e) == IF Fix("ModalCrossUser") THEN {e} ELSE Entries
 Init ==
     /\ table = [e \in Entries |-> None]
     /\ storedAt = [f \in Modals |-> {}]
+    /\ kept = {}
     /\ finished = [f \in Modals |-> FALSE]
     /\ future = [f \in Modals |-> f \notin Imported]
     /\ request = [f \in Modals |-> [u \in Users |-> "none"]]
@@ -78,9 +85,14 @@ Init ==
 InFlight(f, u) == request[f][u] \in {"sent", "applied"}
 
 \* ViewStore.add_modal in the fix, the modal part of ViewStore.add_view today. In the fix, a finished
-\* modal that is stored starts again, with a new future.
+\* modal that is stored starts again, with a new future. A modal that loses its last entry isn't kept.
 Store(f, e) ==
-    /\ table' = [x \in Entries |-> IF x \in Shared(e) THEN f ELSE table[x]]
+    /\ table' = IF Mutant = "OneEntry" /\ f \in Imported /\ e # Anyone
+                THEN [table EXCEPT ![e] = None, !["imported"] = f]
+                ELSE [x \in Entries |-> IF x \in Shared(e) THEN f ELSE table[x]]
+    /\ kept' = {f} \cup CASE Mutant = "KeepReplaced" -> kept
+                          [] Mutant = "DropTooEarly" -> {g \in kept : table[e] # g}
+                          [] OTHER -> {g \in kept : \E x \in Entries : table'[x] = g}
     /\ storedAt' = [storedAt EXCEPT ![f] = @ \cup Shared(e)]
     /\ finished' = [finished EXCEPT ![f] = FALSE]
     /\ ended' = [ended EXCEPT ![f] = FALSE]
@@ -105,20 +117,20 @@ Send(f, u) ==
     /\ open[u] = None /\ inbox[u] = None
     /\ \A g \in Modals : ~InFlight(g, u)
     /\ request' = [request EXCEPT ![f][u] = "sent"]
-    /\ UNCHANGED <<table, storedAt, finished, future, open, inbox, running, waiter, ended, ghosts>>
+    /\ UNCHANGED <<table, storedAt, kept, finished, future, open, inbox, running, waiter, ended, ghosts>>
 
 \* Discord opens the form on the user's screen.
 Apply(f, u) ==
     /\ request[f][u] = "sent" /\ request' = [request EXCEPT ![f][u] = "applied"]
     /\ open' = [open EXCEPT ![u] = f]
-    /\ UNCHANGED <<table, storedAt, finished, future, inbox, running, waiter, ended, ghosts, n>>
+    /\ UNCHANGED <<table, storedAt, kept, finished, future, inbox, running, waiter, ended, ghosts, n>>
 
 \* The answer: store the modal, unless it has finished and can't start again.
 Answer(f, u) ==
     /\ request[f][u] = "applied" /\ request' = [request EXCEPT ![f][u] = "done"]
     /\ IF ~finished[f] \/ Reusable(f)
        THEN Store(f, u)
-       ELSE /\ UNCHANGED <<table, storedAt, finished>>
+       ELSE /\ UNCHANGED <<table, storedAt, kept, finished>>
             /\ ended' = [ended EXCEPT ![f] = @ /\ f \notin Imported]
     /\ since' = [since EXCEPT ![f][u] = ended[f] /\ f \notin Imported]
     /\ waiter' = [waiter EXCEPT ![f][u] = IF @ = "returned" THEN "no" ELSE @]
@@ -127,19 +139,19 @@ Answer(f, u) ==
 \* The request raises. The bot can't know whether the form opened.
 Raise(f, u) ==
     /\ InFlight(f, u) /\ request' = [request EXCEPT ![f][u] = "failed"]
-    /\ UNCHANGED <<table, storedAt, finished, future, open, inbox, running, waiter, ended, ghosts, n>>
+    /\ UNCHANGED <<table, storedAt, kept, finished, future, open, inbox, running, waiter, ended, ghosts, n>>
 
 \* `await modal.wait()`, after the answer.
 Wait(f, u) ==
     /\ u \in Waiting /\ request[f][u] = "done" /\ waiter[f][u] = "no"
     /\ waiter' = [waiter EXCEPT ![f][u] = IF finished[f] THEN "returned" ELSE "waiting"]
     /\ future' = [future EXCEPT ![f] = TRUE]
-    /\ UNCHANGED <<table, storedAt, finished, request, open, inbox, running, ended, ghosts, n>>
+    /\ UNCHANGED <<table, storedAt, kept, finished, request, open, inbox, running, ended, ghosts, n>>
 
 \* The user closes the form. Discord doesn't tell the bot.
 Close(u) ==
     /\ open[u] # None /\ open' = [open EXCEPT ![u] = None]
-    /\ UNCHANGED <<table, storedAt, finished, future, request, inbox, running, waiter, ended, ghosts, n>>
+    /\ UNCHANGED <<table, storedAt, kept, finished, future, request, inbox, running, waiter, ended, ghosts, n>>
 
 \* The user submits the form. People are slower than the answer to the request.
 Submit(u) ==
@@ -147,11 +159,16 @@ Submit(u) ==
     /\ inbox' = [inbox EXCEPT ![u] = open[u]]
     /\ open' = [open EXCEPT ![u] = None]
     /\ handled' = [f \in Modals |-> IF f = open[u] THEN handled[f] \ {u} ELSE handled[f]]
-    /\ UNCHANGED <<table, storedAt, finished, future, request, running, waiter, ended, since, added, everyone, n>>
+    /\ UNCHANGED <<table, storedAt, kept, finished, future, request, running, waiter, ended, since, added, everyone, n>>
 
 \* The table lookup in ViewStore.dispatch_modal. The fix skips finished modals. Today, they are removed.
-Going(f) == f # None /\ (Fix("EndTakesOthers") /\ Mutant # "NoFinishedCheck" => ~finished[f])
-Lookup(u) == IF Going(table[u]) THEN table[u] ELSE IF Going(table[Anyone]) THEN table[Anyone] ELSE None
+\* The app keeps imported modals. Another one is gone from the table if the library doesn't keep it.
+Going(f) == f # None /\ (Fix("EndTakesOthers") /\ Mutant # "NoFinishedCheck" =>
+    ~finished[f] /\ (f \in Imported \/ f \in kept))
+Lookup(u) ==
+    IF Going(table[u]) THEN table[u]
+    ELSE IF Mutant = "OneEntry" /\ Going(table["imported"]) THEN table["imported"]
+    ELSE IF Going(table[Anyone]) THEN table[Anyone] ELSE None
 
 \* ViewStore.dispatch_modal and Modal._dispatch_submit.
 Dispatch(u) ==
@@ -160,7 +177,7 @@ Dispatch(u) ==
        IN  IF f = None THEN UNCHANGED <<handled, running>>
            ELSE /\ handled' = [handled EXCEPT ![f] = @ \cup {u}]
                 /\ running' = [running EXCEPT ![f] = TRUE]
-    /\ UNCHANGED <<table, storedAt, finished, future, request, open, waiter, ended, since, added, everyone, n>>
+    /\ UNCHANGED <<table, storedAt, kept, finished, future, request, open, waiter, ended, since, added, everyone, n>>
 
 \* BaseView.stop or _dispatch_timeout, and ViewStore.remove_view.
 Finish(f) ==
@@ -170,6 +187,7 @@ Finish(f) ==
                 ELSE [e \in Entries |->
                         IF e \in storedAt[f] /\ (table[e] = f \/ ~Fix("EndTakesOthers")) THEN None ELSE table[e]]
     /\ storedAt' = [storedAt EXCEPT ![f] = {}]
+    /\ kept' = kept \ {f}
     /\ ended' = [ended EXCEPT ![f] = TRUE]
     /\ since' = [since EXCEPT ![f] = [u \in Users |-> TRUE]]
     /\ everyone' = IF everyone = f THEN None ELSE everyone
@@ -205,6 +223,7 @@ Spec == Init /\ [][Next]_vars /\ Fairness
 TypeOK ==
     /\ table \in [Entries -> Modals \cup {None}]
     /\ storedAt \in [Modals -> SUBSET Entries]
+    /\ kept \subseteq Modals
     /\ finished \in [Modals -> BOOLEAN] /\ future \in [Modals -> BOOLEAN] /\ ended \in [Modals -> BOOLEAN]
     /\ open \in [Users -> Modals \cup {None, Old}] /\ inbox \in [Users -> Modals \cup {None, Old}]
     /\ waiter \in [Modals -> [Users -> {"no", "waiting", "returned"}]]
@@ -229,6 +248,9 @@ OnlyOwnUser == \A f \in Modals : handled[f] \subseteq
 
 \* No submission reaches a modal once it has ended.
 NothingLeft == \A f \in Modals, u \in Users : ended[f] => Lookup(u) # f
+
+\* The library keeps a modal exactly as long as it is going and a submission can find it.
+KeptWhileReachable == \A f \in Modals : f \in kept <=> ~ended[f] /\ \E e \in Entries : table[e] = f
 
 \* `wait` after a send returns only if the modal ended after that send.
 WaitForThisSend == \A f \in Modals, u \in Users : waiter[f][u] = "returned" => since[f][u]

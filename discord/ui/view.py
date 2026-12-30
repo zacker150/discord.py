@@ -240,6 +240,10 @@ class BaseView:
         # What the view store holds for this view, by message ID
         self._snapshots: Dict[Optional[int], _ViewCacheSnapshot] = {}
         self.__cancel_callback: Optional[Callable[[BaseView], None]] = None
+        # Where the view listens. Before the client runs there is no loop yet, and a client that only
+        # uses the HTTP API may not know its own.
+        self.__state: Optional[ConnectionState] = None
+        self.__loop: Optional[asyncio.AbstractEventLoop] = None
         self.__timeout_expiry: Optional[float] = None
         self.__timeout_task: Optional[asyncio.Task[None]] = None
         # What wait() returns, once the view has finished
@@ -337,13 +341,21 @@ class BaseView:
         if self.__cancel_callback is None:
             return
 
-        try:
-            asyncio.get_running_loop()
-        except RuntimeError:
+        if self.__is_in_own_loop():
+            self.__restart_timeout()
+        else:
             # Another thread can't restart the timeout task, so this takes effect when the task wakes up
             self.__timeout_expiry = None if value is None else time.monotonic() + value
-        else:
-            self.__restart_timeout()
+
+    def __is_in_own_loop(self) -> bool:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+
+        # Another thread may run a loop of its own
+        client_loop = self.__state.loop if self.__state is not None else None
+        return loop is (self.__loop or client_loop or loop)
 
     def _add_count(self, value: int) -> None:
         self._total_children = max(0, self._total_children + value)
@@ -594,6 +606,13 @@ class BaseView:
             self.__stopped = None
 
         self.__cancel_callback = partial(store.remove_view)  # type: ignore
+        self.__state = store._state
+        try:
+            self.__loop = asyncio.get_running_loop()
+        except RuntimeError:
+            # Client.add_view may be used before the client runs
+            self.__loop = None
+
         self.__restart_timeout()
 
     def __restart_timeout(self) -> None:
@@ -903,8 +922,8 @@ class ViewStore:
         self._synced_message_views: Dict[int, BaseView] = {}
         # message_id: how many edits with a view are in flight
         self._message_edits: Counter[Optional[int]] = Counter()
-        # view_id: Modal, for the modals that are listening
-        self._modals: Dict[str, Modal] = {}
+        # id(modal): Modal, for the modals that are listening and that a submission can still reach
+        self._modals: Dict[int, Modal] = {}
         # (custom_id, user_id): the last Modal sent to that user, where a user_id of None is for anyone.
         # Finished modals stay here as long as the app keeps them, since a reusable one may be sent again
         # while other users still have it open.
@@ -970,8 +989,17 @@ class ViewStore:
 
     def add_modal(self, modal: Modal, user_id: Optional[int] = None) -> None:
         modal._start_listening_from_store(self)
-        self._modals[modal.id] = modal
-        self._sent_modals[(modal.custom_id, user_id)] = modal
+        self._modals[id(modal)] = modal
+
+        key = (modal.custom_id, user_id)
+        older = self._sent_modals.get(key)
+        self._sent_modals[key] = modal
+        modal._sent_count += 1
+        if older is not None:
+            older._sent_count -= 1
+            if not older._sent_count:
+                # No submission can reach it any more, so only the app or its timeout keeps it alive
+                self._modals.pop(id(older), None)
 
     def add_view(self, view: BaseView, message_id: Optional[int] = None) -> None:
         if view.__discord_ui_modal__:
@@ -1004,7 +1032,7 @@ class ViewStore:
 
     def remove_view(self, view: BaseView) -> None:
         if view.__discord_ui_modal__:
-            self._modals.pop(view.id, None)
+            self._modals.pop(id(view), None)
             return
 
         for message_id, snapshot in view._snapshots.items():

@@ -64,6 +64,9 @@ EXPECTED = {
     'MutantNoReuse': ('ModalStore', 'SubmissionReachesModal'),
     'MutantForgetUsers': ('ModalStore', 'SubmissionReachesModal'),
     'MutantNoFinishedCheck': ('ModalStore', 'NothingLeft'),
+    'MutantDropTooEarly': ('ModalStore', 'SubmissionReachesModal'),
+    'MutantKeepReplaced': ('ModalStore', 'KeptWhileReachable'),
+    'MutantOneEntry': ('ModalStore', 'SubmissionReachesModal'),
 }
 
 

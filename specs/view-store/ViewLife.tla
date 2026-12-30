@@ -111,7 +111,8 @@ SetTimeout(t) ==
     /\ UNCHANGED <<fut, listening, stored, buttons, sending, clicked, waiter,
                    over, sent, overdue, dropped, sends, clicks>>
 
-\* The same from another thread. No event loop runs there, so the timer can't be restarted.
+\* The same from another thread, with or without an event loop of its own. The timer runs in the loop where the
+\* view listens, so it can't be restarted from there.
 SetTimeoutInThread(t) ==
     /\ sets < MaxSets /\ sets' = sets + 1
     /\ t # timeout /\ timeout' = t
