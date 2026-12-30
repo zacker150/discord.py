@@ -296,6 +296,8 @@ class FFmpegAudio(AudioSource):
                     audio = owner()
                     if audio is not None:
                         audio._current_error = exc
+                    # The traceback of the error keeps this frame, and the user may keep the error.
+                    del audio
                     return
                 if not data:
                     return
