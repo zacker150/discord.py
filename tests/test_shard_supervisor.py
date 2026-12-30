@@ -885,9 +885,86 @@ async def test_session_keeps_its_resume_url_after_a_fallback_was_dropped(world):
     await closed(client, task)
 
 
+# NoBackoff: a shard reconnects with no pause if Discord accepts connections but drops each one
+
+
 def steps(world):
     """What the shards did, without the addresses that they dialled."""
     return [step if 'pause' in step else 'attempt' for step in world.history]
+
+
+@pytest.mark.parametrize(
+    'answer, first_pause',
+    [
+        (dict(first=4000), 'pause'),
+        (dict(login=4000), 'pause'),
+        # Discord has given the session up. A new one can follow soon, but has to back off if it is refused too
+        (dict(login=9), 'short pause'),
+        (dict(first=4009), 'short pause'),
+    ],
+    ids=['drops', 'refuses', 'invalidates', 'has no session'],
+)
+@pytest.mark.asyncio
+async def test_pause_after_each_attempt_that_did_not_log_in(world, answer, first_pause, caplog):
+    caplog.set_level('INFO', logger='discord.shard')
+    client, task = await started(world)
+    world.server.plans.extend(Plan(**answer) for _ in range(3))
+    world.server.history.clear()
+    await send(world.connections[1], RECONNECT)
+
+    await world.connection(6, login=True)
+    await up(world, client, 0, 1, task=task)
+    assert steps(world) == ['attempt', first_pause, 'attempt', 'pause', 'attempt', 'pause', 'attempt']
+    messages = [message for message in caplog.messages if message.startswith('Attempting a reconnect for shard ID 1 in')]
+    assert len(messages) == 3
+    await closed(client, task)
+
+
+@pytest.mark.asyncio
+async def test_pause_when_the_network_resets_each_attempt(world, monkeypatch):
+    client, task = await started(world, 1)
+    dial, failures = client.http.ws_connect, [ConnectionResetError(54, 'reset')] * 3
+
+    async def flaky(*args, **kwargs):
+        if failures:
+            raise failures.pop()
+        return await dial(*args, **kwargs)
+
+    monkeypatch.setattr(client.http, 'ws_connect', flaky)
+    world.server.history.clear()
+    await send(world.connections[0], RECONNECT)
+    await world.connection(2, login=True)
+    await up(world, client, 0, task=task)
+    assert steps(world) == ['pause', 'pause', 'pause', 'attempt']
+    await closed(client, task)
+
+
+@pytest.mark.parametrize('request_', [(RECONNECT, None), (INVALID_SESSION, False)], ids=['RECONNECT', 'INVALID_SESSION'])
+@pytest.mark.asyncio
+async def test_connection_that_worked_is_replaced_without_a_pause(world, request_):
+    client, task = await started(world, 1)
+    connection = await reconnected(world, client, world.connections[0], task)
+    assert login_of(connection) == RESUME
+    await send(connection, *request_)
+    connection = await world.connection(3, login=True)
+    await up(world, client, 0, task=task)
+    assert login_of(connection) == (RESUME if request_[0] == RECONNECT else IDENTIFY)
+    assert 'pause' not in world.history and 'short pause' not in world.history
+    await closed(client, task)
+
+
+@pytest.mark.asyncio
+async def test_attempt_that_close_cuts_off_leaves_no_pause_behind(world):
+    client, task = await started(world)
+    gate = world.gate()
+    world.delay = 1000.0
+    world.server.plans.extend([Plan(hello_gate=gate)])
+    await send(world.connections[0], RECONNECT)
+    await gate.reached()
+    await closed(client, task)
+    await settle()
+    assert 'pause' not in world.history
+    gate.set()
 
 
 # ClearDuringClose: the closing goes on in a client that was cleared meanwhile. The gateway client's fixes cover it

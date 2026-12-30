@@ -780,7 +780,7 @@ async def test_rejected_session_of_a_shard_leaves_its_resume_url(world):
     await hang_up(first, 4009)
 
     await world.connection(3, logged_in=True)
-    assert world.history == [DEFAULT] * 3
+    assert world.history == [DEFAULT, DEFAULT, 'pause', DEFAULT]
     await until(lambda: len(world.gateway.sessions) == 2, 'a new session')
     await closed(client, task)
 
