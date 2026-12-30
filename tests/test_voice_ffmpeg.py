@@ -197,3 +197,46 @@ def test_a_dropped_source_takes_its_child_with_it(helper):
     gone = until(lambda: process.poll() is not None and not any(t.is_alive() for t in threads), HANG)
     process.kill()
     assert gone, 'nobody can reach the source any more, but its child process and thread go on'
+
+
+# WriterCrash: the thread that copies the user's stream to ffmpeg, when ffmpeg is gone.
+
+
+@pytest.fixture
+def crashes(monkeypatch):
+    """The unhandled exceptions of threads."""
+    crashes = []
+    monkeypatch.setattr(threading, 'excepthook', lambda args: crashes.append(repr(args.exc_value)))
+    return crashes
+
+
+def test_a_child_that_quits_early_does_not_crash_the_writer(crashes):
+    """The last small block is still in the BufferedWriter; close() flushes it into a broken pipe."""
+    spawned = threading.Event()
+
+    class Last:
+        blocks = [b'x']
+
+        def read(self, size):
+            spawned.wait(PATIENCE)
+            if self.blocks:
+                return self.blocks.pop()
+            source._process.wait()
+            return b''
+
+    source = child('os._exit(0)', Last(), pipe=True)
+    spawned.set()
+    source._pipe_writer_thread.join(PATIENCE)
+    source.cleanup()
+    assert not crashes, f'unhandled in the writer thread: {crashes[0]}'
+
+
+def test_cleanup_does_not_crash_the_writer(crashes):
+    stream = Stream()
+    source = child('time.sleep(60)', stream, pipe=True)
+    writer = source._pipe_writer_thread
+    given(stream.reading.wait(PATIENCE))
+    source.cleanup()
+    stream.release.set()
+    writer.join(PATIENCE)
+    assert not crashes, f'unhandled in the writer thread: {crashes[0]}'
