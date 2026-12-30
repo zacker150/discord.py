@@ -121,6 +121,12 @@ async def closed(client, task):
     await ended(task, 'start() to return')
 
 
+def reopen(gateway, client, **options):
+    """clear() a closed client and start it again."""
+    client.clear()
+    return gateway.start(client, **options)
+
+
 def held_until(gate, then=accept):
     """Say nothing until the gate opens."""
 
@@ -1080,6 +1086,35 @@ async def test_cancelled_disconnect_closes_the_shard(gateway):
     await closed(client, task)
 
 
+# OldShardSurvives: a shard from before clear() connects in the reopened client
+
+
+@pytest.mark.asyncio
+async def test_clear_forgets_the_shards_of_a_closed_client(gateway):
+    client, task = await started(gateway)
+    await closed(client, task)
+    assert sorted(client.shards) == [0, 1]
+    client.clear()
+    assert client.shards == {}
+    await close(client)
+
+
+@pytest.mark.parametrize('call', ['connect', 'reconnect'])
+@pytest.mark.asyncio
+async def test_shard_from_before_clear_stays_closed(gateway, call):
+    client, task = await started(gateway)
+    old = client.get_shard(0)
+    await closed(client, task)
+    task = reopen(gateway, client)
+    await up(gateway, client, 0, 1, task=task)
+
+    await getattr(old, call)()
+    await settle()
+    assert old.is_closed()
+    assert len(gateway.connections) == 4
+    await closed(client, task)
+
+
 # ClearDuringClose: the closing goes on in a client that was cleared meanwhile. The gateway client's fixes cover it
 
 
@@ -1194,4 +1229,81 @@ async def test_connector_of_the_user_is_kept(gateway):
     task = gateway.start(client)
     await up(gateway, client, 0, 1, task=task)
     assert client.http.connector is connectors[1]
+    await closed(client, task)
+
+
+# All of it together
+
+
+@pytest.mark.asyncio
+async def test_from_the_first_launch_to_the_last(gateway):
+    async def saw(*events):
+        """These events, in any order. Each shard goes its own way."""
+        await until(lambda: len(client.seen) >= len(events), f'{events}, there was {client.seen}')
+        await settle()
+        assert sorted(client.seen) == sorted(events)
+        client.seen.clear()
+
+    async def everyone_is_back(first):
+        await gateway.connection(first + 3, login=True)
+        await up(gateway, client, 0, 1, 2, task=task)
+
+    client = gateway.client(Bot, shard_count=3)
+    task, _ = await gateway.connected(client)
+    await up(gateway, client, 0, 1, 2, task=task)
+    assert logins(gateway) == [(IDENTIFY, 0), (IDENTIFY, 1), (IDENTIFY, 2)]
+    await saw(('connect', 0), ('connect', 1), ('connect', 2))
+
+    # Discord drops one shard. It resumes, and the others don't notice
+    others = [gateway.connections[0], gateway.connections[2]]
+    await gateway.connections[1].close(4000)
+    connection = await gateway.connection(4, login=True)
+    await up(gateway, client, 0, 1, 2, task=task)
+    assert (connection.path, connection.login, shard_of(gateway, connection)) == (RESUME_HOST, RESUME, 1)
+    assert all(other.open for other in others)
+    assert gateway.history == [DEFAULT] * 3 + [RESUME_HOST]
+    await saw(('disconnect', 1), ('resumed', 1))
+
+    # An outage. Everyone is lost, and resumes when Discord is back
+    gateway.hosts[DEFAULT] = gateway.hosts[RESUME_HOST] = None
+    for connection in list(gateway.live):
+        connection.abort()
+    await until(lambda: gateway.history.count('pause') >= 9, 'failed attempts')
+    gateway.hosts[DEFAULT] = gateway.hosts[RESUME_HOST] = accept
+    await everyone_is_back(4)
+    assert sorted(logins(gateway, 4)) == [(RESUME, 0), (RESUME, 1), (RESUME, 2)]
+    assert len(gateway.sessions) == 3
+    await until(lambda: [event for event, _ in client.seen].count('resumed') == 3, 'every shard to resume')
+    client.seen.clear()  # each failed attempt is a disconnect, too
+
+    # Discord has forgotten a session. That shard starts a new one after a short pause
+    gateway.history.clear()
+    gateway.sessions[2].alive = False
+    connection = live(gateway, 2)[0]
+    await connection.send(RECONNECT)
+    connection = await gateway.connection(9, login=True)
+    await up(gateway, client, 0, 1, 2, task=task)
+    assert logins(gateway, 7) == [(RESUME, 2), (IDENTIFY, 2)]
+    assert gateway.history == [RESUME_HOST, 'short pause', DEFAULT]
+    assert connection.session is gateway.sessions[3]
+    await until(lambda: ('connect', 2) in client.seen, 'on_shard_connect')
+    client.seen.clear()
+
+    last = list(gateway.live)
+    await closed(client, task)
+    await until(lambda: not any(c.open for c in gateway.connections), 'the shards to close')
+    assert [c.close_code for c in last] == [1000] * 3
+    assert client.is_closed()
+    assert not client.is_ready()
+
+    # The same client once more. It starts from nothing
+    client.clear()
+    assert not client.is_closed()
+    assert client.shards == {}
+    task, _ = await gateway.connected(client)
+    await up(gateway, client, 0, 1, 2, task=task)
+    assert logins(gateway, 9) == [(IDENTIFY, 0), (IDENTIFY, 1), (IDENTIFY, 2)]
+    await saw(('connect', 0), ('connect', 1), ('connect', 2))
+    await reconnected(gateway, client, live(gateway, 1)[0], task)
+    await saw(('disconnect', 1), ('resumed', 1))
     await closed(client, task)

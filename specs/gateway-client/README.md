@@ -204,7 +204,7 @@ client.clear()
 
 | Inherited | With sharding |
 | --- | --- |
-| `clear()` | Raises while closing. It leaves the event loop, the shards and their queue alone, so a `close()` after it works (`sharded_close_after_clear`, `sharded_restart_loop`). |
+| `clear()` | Raises while closing. If the client was closed, it forgets the shards. It leaves the event loop and the queue of the shards alone, so a `close()` after it works (`sharded_close_after_clear`, `sharded_restart_loop`). |
 | `login()` | Makes a new shard queue for each opening. After a cancelled `start()`, the "clean close" item in the old queue used to end the next `start()` at once (`sharded_restart_after_cancelled_start`). |
 | `dispatch()` | Works between `clear()` and `start()`, as before (`sharded_dispatch_after_clear`). |
 | `async with` | Cancelling its end doesn't cancel the closing. |

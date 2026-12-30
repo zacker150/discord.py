@@ -93,6 +93,8 @@ class Shard:
     def __init__(self, ws: DiscordWebSocket, client: AutoShardedClient, queue_put: Callable[[EventItem], None]) -> None:
         self.ws: DiscordWebSocket = ws
         self._client: Client = client
+        # A shard belongs to one opening of the client, and stays closed after it
+        self._closing = client._closing
         self._dispatch: Callable[..., None] = client.dispatch
         self._queue_put: Callable[[EventItem], None] = queue_put
         self._disconnect: bool = False
@@ -149,7 +151,7 @@ class Shard:
         if e.lost is not None and not self._reconnect:
             return await self._handle_disconnect(e.lost)
 
-        if self._client.is_closed():
+        if self._closing.started:
             return
 
         if not e.resume:
@@ -168,12 +170,13 @@ class Shard:
         self._request(EventType.resume if e.resume else EventType.identify, e)
 
     async def _handle_disconnect(self, e: Exception) -> None:
-        # First, because closing waits for Discord and can be cancelled
-        self._dispatch('disconnect')
-        self._dispatch('shard_disconnect', self.id)
+        # First, because closing waits for Discord and can be cancelled. After clear() the client isn't ours any more
+        if self._closing is self._client._closing:
+            self._dispatch('disconnect')
+            self._dispatch('shard_disconnect', self.id)
 
         await self.ws.close()
-        if self._client.is_closed():
+        if self._closing.started:
             return
 
         if not self._reconnect:
@@ -200,7 +203,7 @@ class Shard:
 
     async def worker(self) -> None:
         resuming = self.ws.session_id is not None
-        while not self._client.is_closed():
+        while not self._closing.started:
             try:
                 await self.ws.poll_event()
             except ReconnectWebSocket as e:
@@ -218,7 +221,7 @@ class Shard:
     async def reconnect(self) -> None:
         self._cancel_task()
         self._event = None
-        if self._client.is_closed():
+        if self._closing.started:
             return
 
         params: Dict[str, Any] = {}
@@ -247,7 +250,7 @@ class Shard:
             self._queue_put(EventItem(EventType.terminate, self, e))
             return
         else:
-            if self._client.is_closed():
+            if self._closing.started:
                 await ws.close(code=1000)
                 return
             self.ws = ws
@@ -639,6 +642,13 @@ class AutoShardedClient(Client):
         self._closing.start()
         self._closing_task = asyncio.create_task(_close())
         await asyncio.shield(self._closing_task)
+
+    def clear(self) -> None:
+        """Clears the internal state of the bot and forgets its shards if it was closed. See :meth:`Client.clear`."""
+        closed = self._closing_task is not None
+        super().clear()  # Raises if the client is still closing
+        if closed:
+            self.__shards = {}
 
     async def change_presence(
         self,

@@ -202,6 +202,8 @@ Shards:
   cut off.
 - Close a shard if its :meth:`ShardInfo.disconnect` is cancelled. The connection stayed
   open, and nothing read it.
+- Forget the shards when :meth:`Client.clear` reopens a closed client. A
+  :class:`ShardInfo` from before could open a connection that nothing closed.
 
 .. _vp2p7p1:
 
