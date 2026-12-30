@@ -22,6 +22,8 @@ class _JumpingSelector(selectors.DefaultSelector):
     def select(self, timeout: Optional[float] = None) -> List[Any]:
         if timeout is None:
             raise RuntimeError('every task is stuck: no timer is left that could wake one')
+        if timeout > 0 and self.now > 1e7:
+            raise RuntimeError('every task has been stuck for months')
         self.now += max(1e-9, timeout)  # a real clock never stands still
         return super().select(0)
 

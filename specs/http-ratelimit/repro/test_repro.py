@@ -382,8 +382,9 @@ def test_LimitHeaderLost_429():
     run(main)
 
 
-def test_LimitHeaderLost_later_deadline():
-    """A 429 for a hidden limit names 1 s, but its headers say that the bucket is empty for 5 s. Wait for both."""
+@pytest.mark.parametrize('is_global', [False, True])
+def test_LimitHeaderLost_later_deadline(is_global):
+    """A 429 for another limit names 1 s, but its headers say that the bucket is empty for 5 s. Wait for both."""
 
     async def main():
         sent: List[float] = []
@@ -391,7 +392,7 @@ def test_LimitHeaderLost_later_deadline():
         async def handler(url):
             sent.append(now())
             if len(sent) == 1:
-                return too_many(1, bucket_headers(5, 0, 5))
+                return too_many(1, bucket_headers(5, 0, 5), is_global=is_global)
             return ok(5, 4, 5)
 
         await client(handler).request(send())

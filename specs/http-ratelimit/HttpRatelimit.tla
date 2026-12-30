@@ -27,6 +27,7 @@ CONSTANTS
     Cancels,      \* how many cancellations may happen
     Failures,     \* how many replies may be lost or be a 5xx or a sub-limit 429
     Globals,      \* how many times the global limit may be hit
+    Wrongs,       \* how many replies may name a wrong X-RateLimit-Reset, far too late
     Starts,       \* which initial states to use, see Init
     Careless,     \* mistakes a fix could make, see AllMistakes; {} is the proposed design
     Fixed
@@ -36,7 +37,7 @@ AllBugs == {"GlobalCancel", "GlobalOverlap", "GlobalIgnored", "GlobalRaises",
             "SleeperOwnsReset", "CancelSleeps",
             "LimitHeaderLost", "RetryBeforeReset", "EndlessDelay", "ResetErrno"}
 AllMistakes == {"RetryAnyReset", "KeepToken", "KeepLock", "OneLongWindow", "RoundedIsLate",
-                "WakeJudgesDelay"}
+                "WakeJudgesDelay", "KeepLateToken", "RetryAnyWindow", "EdgeForgotten", "TrustForGood"}
 ASSUME Fixed \subseteq AllBugs /\ Careless \subseteq AllMistakes
 
 None == -1
@@ -55,13 +56,15 @@ VARIABLES
               \* win = the window's number, glob = ticks to the end of the global limit,
               \* edge = a window ended in this tick
     budget,   \* faults that may still happen
+    misled,   \* 2: a wrong time arrived.  1: so did a right one that was sent after it, but tokens
+              \* used in this window may be forgotten.  0: neither
     excused,  \* something happened that the client can't know about
     seen      \* names of bad events that happened
 
-vars == <<b, task, gate, known, until, srv, budget, excused, seen>>
+vars == <<b, task, gate, known, until, srv, budget, misled, excused, seen>>
 
 Idle == [pc |-> "new", tm |-> None, resp |-> <<"none">>, tries |-> 0,
-         err |-> FALSE, cancelled |-> FALSE]
+         err |-> FALSE, cancelled |-> FALSE, late |-> FALSE, reset |-> None, news |-> FALSE]
 
 (* Task states (pc)
    new      not called yet
@@ -79,6 +82,12 @@ Idle == [pc |-> "new", tm |-> None, resp |-> <<"none">>, tries |-> 0,
    xref     in `__aexit__` > `_refresh`, sleeps, holds the lock
    xsleep   in `__aexit__`, sleeps (SleeperOwnsReset fixed, CancelSleeps not)
    done     finished
+
+   late     the last reply was about a window that is over, so Discord didn't count the
+            request in this one
+   reset    ticks until the window ends that the last reply calls empty.  A retry waits for that.
+   news     sent after everything that the client knows about the window arrived.  Only wrong
+            replies make a difference here, so it is FALSE in the configs without them.
 
    Replies (resp)
    none                      not there yet
@@ -101,7 +110,7 @@ Suspended  == {"gate", "gateOpen"} \cup HoldsToken \cup Waiting \cup Exiting
 (* The Ratelimit object: pure functions on the record b *)
 
 \* Ratelimit.reset
-Reset(x) == [x EXCEPT !.rem = x.limit - x.out, !.exp = None, !.ra = 0, !.dirty = FALSE]
+Reset(x) == [x EXCEPT !.rem = x.limit - x.out, !.left = x.limit, !.exp = None, !.ra = 0, !.dirty = FALSE]
 
 \* Ratelimit._wake: set the futures of the first `count` waiters.  It looks at the
 \* count after the first one, so it always wakes one.
@@ -138,48 +147,79 @@ Numbers == Fx("InFlight") /\ Fx("StaleReset")
 \* last window also count in the next one.
 Compares == Numbers /\ "OneLongWindow" \notin Careless
 
-\* Ratelimit.update.  w0: the window that the reply is about, see `win` above
-Update(x, hrem, hreset, w0) ==
+\* A wrong time: the reply seems to be about a window far in the future
+Far == 50
+
+\* Ratelimit._judge: what is a reply about, compared with the last known window?
+\* w0: the window of the reply, see `win` above.  news: see the task states.
+Judge(x, w0, news) ==
+    LET w == IF w0 < 0 THEN -w0 ELSE w0
+        \* the times say that the reply's window began after the known one ended
+        after == IF w0 < 0 THEN w > x.win + 1 ELSE w > x.win
+        \* Mistakes: believe a stored time although a later reply contradicts it.
+        \* Without the timer, a window that seems to begin too early is late.
+        trusts == news /\ "TrustForGood" \notin Careless
+        older == w < x.win \/ (x.exp = None /\ (w = x.win \/ ("RoundedIsLate" \in Careless /\ ~after)))
+    IN IF ~Compares \/ w = 0 \/ x.win = 0 THEN "unknown"
+       ELSE IF "EdgeForgotten" \in Careless /\ x.edge /\ x.exp # None /\ w = x.win - 1 THEN "same"
+       ELSE IF older /\ ~trusts THEN "late"
+       ELSE IF x.exp = None THEN "next"
+       ELSE IF w < x.win THEN "unknown"     \* sent after the known one and answered before it: one is wrong
+       ELSE IF after THEN "next"
+       ELSE IF w = x.win THEN "same"
+       ELSE "unnoticed"    \* the next window, but rounded times hide that
+
+\* Ratelimit.update
+Update(x, hrem, hreset, w0, news) ==
     LET w == IF w0 < 0 THEN -w0 ELSE w0
         reset == IF Fx("EndlessDelay") /\ hreset = Inf THEN 0 ELSE hreset
         own == x.rem + Limit - x.limit
-        knows == Compares /\ w # 0 /\ x.win # 0
-        \* the times say that the reply's window began after the known one ended
-        after == IF w0 < 0 THEN w > x.win + 1 ELSE w > x.win
-        \* The reply's window is over: our timer ended it, or a later one is known.
-        \* Mistake: without the timer, a window that seems to begin too early is late.
-        over == knows /\ (w < x.win \/ (x.exp = None /\ (w = x.win \/ ("RoundedIsLate" \in Careless /\ ~after))))
-        newer == knows /\ (after \/ (x.exp = None /\ w > x.win))
-        rem == IF newer THEN Min(hrem, Limit - x.out)
+        what == Judge(x, w0, news)
+        rem == IF what = "next" THEN Min(hrem, Limit - x.out)
                ELSE IF Fx("InFlight") THEN Min(hrem, own)
                ELSE IF x.dirty THEN Min(hrem, Limit - x.out)
                ELSE hrem
         \* The same window: the fastest reply knows its end best.  If the reply names a
         \* later end, then so much is added to the known one.  That is never less than `reset`.
-        exp == IF newer \/ (knows /\ w > x.win) THEN reset
-               ELSE IF knows THEN Min(x.exp, reset)
+        exp == IF what \in {"next", "unnoticed"} THEN reset
+               ELSE IF what = "same" THEN Min(x.exp, reset)
+               ELSE IF news /\ reset > 0 THEN reset
                ELSE IF Fx("StaleReset") THEN Max(x.exp, reset) ELSE reset
         \* If the new window wasn't noticed, the client holds back tokens for once
-        kept == IF w = x.win THEN x.kept ELSE IF newer \/ ~Compares THEN 0 ELSE Limit
+        kept == IF what = "same" \/ (w = x.win /\ x.exp # None) THEN x.kept
+                ELSE IF what = "next" \/ ~Compares THEN 0 ELSE Limit
         y == [x EXCEPT !.limit = Limit, !.rem = rem, !.dirty = TRUE, !.exp = exp, !.ra = exp,
-                       !.win = w, !.kept = kept]
-    IN IF over THEN [x EXCEPT !.kept = Min(@ + 1, Limit)]
+                       !.left = Min(hrem, IF what = "next" THEN Limit ELSE @),
+                       !.win = IF what = "same" \/ (w = 0 /\ Compares /\ x.exp # None) THEN @ ELSE w, !.kept = kept,
+                       !.edge = "EdgeForgotten" \in Careless /\ (IF what = "same" THEN @ ELSE w0 < 0 /\ x.exp = None)]
+    IN IF what = "late" THEN x
        ELSE IF Fx("SleeperOwnsReset") THEN WakeUp(y) ELSE y
 
 \* The headers of a reply, as HTTPClient.request uses them.  The code as it is
 \* skips those of a 429, although they can say that the bucket is empty.
-Record(x, resp) ==
-    CASE resp[1] = "ok" -> Update(x, resp[2], resp[3], resp[4])
-      [] resp[1] = "5xx" /\ resp[2] # None -> Update(x, resp[2], resp[3], resp[4])
-      [] resp[1] = "429" /\ resp[3] = 0 /\ Fx("LimitHeaderLost") -> Update(x, 0, resp[4], resp[5])
-      [] OTHER -> x
+\* <<tokens left, reset, window>>, or <<>> if they aren't used
+Used(resp) ==
+    CASE resp[1] = "ok" -> <<resp[2], resp[3], resp[4]>>
+      [] resp[1] = "5xx" /\ resp[2] # None -> <<resp[2], resp[3], resp[4]>>
+      [] resp[1] = "429" /\ resp[3] = 0 /\ Fx("LimitHeaderLost") -> <<0, resp[4], resp[5]>>
+      [] OTHER -> <<>>
+
+\* Uses them: the new bucket, and what the request remembers about the reply
+Record(x, k) ==
+    LET h == Used(k.resp)
+        late == h # <<>> /\ Judge(x, h[3], k.news) = "late"
+        y == IF h = <<>> THEN x ELSE Update(x, h[1], h[2], h[3], k.news)
+    IN [b |-> y,
+        k |-> [k EXCEPT !.late = late,
+                        !.reset = IF h # <<>> /\ h[1] = 0 /\ ~late /\ k.tries + 1 < MaxTries THEN y.exp ELSE None]]
 
 -----------------------------------------------------------------------------
 (* What one step of a task produces: the new bucket, the task's new local state, *)
 (* and bad events.                                                               *)
 
 R(x, k, e) == [b |-> x, k |-> k, e |-> e]
-Done(x, k, e) == R(x, [k EXCEPT !.pc = "done", !.tm = None, !.resp = <<"none">>, !.tries = 0, !.err = FALSE], e)
+Done(x, k, e) == R(x, [k EXCEPT !.pc = "done", !.tm = None, !.resp = <<"none">>, !.tries = 0, !.err = FALSE,
+                                !.late = FALSE, !.reset = None, !.news = FALSE], e)
 
 \* Is the global limit over, as far as the client knows?  With GlobalCancel fixed it
 \* compares the time.  Whoever has to wait sleeps, and then looks again.
@@ -191,7 +231,8 @@ GateSleep == IF Fx("GlobalCancel") THEN until ELSE None
 Attempt(x, k, open) ==
     IF Fx("GlobalIgnored") /\ ~open
     THEN R(x, [k EXCEPT !.pc = "gate2", !.tm = GateSleep], {})
-    ELSE R(x, [k EXCEPT !.pc = "flight", !.tm = None, !.resp = <<"none">>],
+    ELSE R(x, [k EXCEPT !.pc = "flight", !.tm = None, !.resp = <<"none">>, !.late = FALSE, !.reset = None,
+                        !.news = Wrongs > 0],
            IF known > 0 /\ srv.glob > 0 THEN {"sent during a known global limit"} ELSE {})
 
 \* The timeout of asyncio.wait in Ratelimit.acquire.  With SleeperOwnsReset fixed there is none.
@@ -200,7 +241,7 @@ WaitTime(x) == IF Fx("SleeperOwnsReset") THEN None ELSE IF x.exp # None THEN x.e
 \* The `while self.remaining <= 0` loop of Ratelimit.acquire, from its top
 TryTake(t, x, k) ==
     IF x.rem > 0
-    THEN Attempt([x EXCEPT !.rem = @ - 1, !.out = @ + 1, !.fut[t] = "none"], k, IsOpen)
+    THEN Attempt([x EXCEPT !.rem = @ - 1, !.left = @ - 1, !.out = @ + 1, !.fut[t] = "none"], k, IsOpen)
     ELSE IF Fx("TokensRefused") /\ x.exp # None /\ TooLong(x.exp)
     THEN Done([x EXCEPT !.fut[t] = "none"], k, {})
     ELSE R([x EXCEPT !.pend = Append(@, t), !.fut[t] = "pending"],
@@ -251,7 +292,11 @@ Exit(t, x0, k0, cancel, ev) ==
     LET y == IF cancel /\ "KeepToken" \in Careless THEN x0 ELSE [x0 EXCEPT !.out = @ - 1]
         \* the client knows that Discord counted this request in the current window
         told == k0.resp[1] = "ok" /\ k0.pc = "body" /\ k0.resp[4] \in {x0.win, -x0.win}
-        x == IF told \/ ~Numbers THEN y ELSE [y EXCEPT !.kept = Min(@ + 1, Limit)]
+        \* the proposed design: it kept a token for this request, and Discord didn't take one
+        back == k0.late /\ "KeepLateToken" \notin Careless
+        x == IF back THEN (IF y.rem < y.left THEN WakeUp([y EXCEPT !.rem = @ + 1]) ELSE y)
+             ELSE IF told \/ k0.late \/ ~Numbers THEN y
+             ELSE [y EXCEPT !.kept = Min(@ + 1, Limit)]
         k == [k0 EXCEPT !.resp = <<"none">>, !.tm = None, !.cancelled = cancel]
         tokens == IF Fx("InFlight") THEN x.rem ELSE x.rem - x.out
         E(r) == [r EXCEPT !.e = @ \cup ev]
@@ -270,8 +315,12 @@ Exit(t, x0, k0, cancel, ev) ==
             ELSE Done(Wake(x, tokens), k, ev)
 
 -----------------------------------------------------------------------------
+\* If the client learned something about the window, then requests that are on their way were
+\* sent before that
 Put(t, r) == /\ b' = r.b
-             /\ task' = [task EXCEPT ![t] = r.k]
+             /\ task' = LET old == r.b.win # b.win \/ r.b.exp # b.exp
+                        IN [u \in Tasks |-> IF u = t THEN r.k
+                                            ELSE [task[u] EXCEPT !.news = @ /\ ~old]]
              /\ seen' = seen \cup r.e
 
 \* asyncio.Event.set wakes everybody who waits for the gate
@@ -286,7 +335,7 @@ Start(t) ==
     /\ IF ~IsOpen /\ ~Fx("GlobalIgnored")
        THEN Put(t, R(b, [task[t] EXCEPT !.pc = "gate", !.tm = GateSleep], {}))
        ELSE Put(t, Acquire(t, b, task[t]))
-    /\ UNCHANGED <<gate, known, until, srv, budget, excused>>
+    /\ UNCHANGED <<gate, known, until, srv, budget, misled, excused>>
 
 \* `await self._global_over.wait()` returns, or the sleep that replaces it.
 \* The code as it is doesn't look again.
@@ -297,74 +346,85 @@ PassGate(t) ==
           /\ IF IsOpen THEN Put(t, Acquire(t, b, [task[t] EXCEPT !.tm = None]))
              ELSE Put(t, R(b, [task[t] EXCEPT !.tm = GateSleep], {}))
        \/ task[t].pc = "gate2" /\ task[t].tm = 0 /\ Put(t, Attempt(b, task[t], IsOpen))
-    /\ UNCHANGED <<gate, known, until, srv, budget, excused>>
+    /\ UNCHANGED <<gate, known, until, srv, budget, misled, excused>>
 
 \* Ratelimit.acquire: the future was set
 Woken(t) ==
     /\ task[t].pc = "wait" /\ b.fut[t] # "pending"
     /\ Put(t, AfterWait(t, b, task[t]))
-    /\ UNCHANGED <<gate, known, until, srv, budget, excused>>
+    /\ UNCHANGED <<gate, known, until, srv, budget, misled, excused>>
 
 \* Ratelimit.acquire: asyncio.wait timed out, so call _refresh
 WaitTimeout(t) ==
     /\ task[t].pc = "wait" /\ b.fut[t] = "pending" /\ task[t].tm = 0
     /\ Put(t, Refresh(t, b, task[t], "w"))
-    /\ UNCHANGED <<gate, known, until, srv, budget, excused>>
+    /\ UNCHANGED <<gate, known, until, srv, budget, misled, excused>>
 
 \* asyncio.Lock hands _sleeping to the first in its queue
 GetLock(t) ==
     /\ b.lock = "free" /\ b.lockq # <<>> /\ Head(b.lockq) = t
     /\ Put(t, HaveLock(t, [b EXCEPT !.lockq = Tail(@)], task[t],
                        IF task[t].pc = "wlock" THEN "w" ELSE "x", task[t].err))
-    /\ UNCHANGED <<gate, known, until, srv, budget, excused>>
+    /\ UNCHANGED <<gate, known, until, srv, budget, misled, excused>>
 
 \* Ratelimit._refresh: its sleep is over
 SleepDone(t) ==
     /\ task[t].pc \in {"wref", "xref", "xsleep"} /\ task[t].tm = 0
     /\ Put(t, IF task[t].pc = "xsleep" THEN Done(b, task[t], {})
               ELSE FinishRefresh(t, b, task[t], IF task[t].pc = "wref" THEN "w" ELSE "x", FALSE))
-    /\ UNCHANGED <<gate, known, until, srv, budget, excused>>
+    /\ UNCHANGED <<gate, known, until, srv, budget, misled, excused>>
 
 \* The proposed design: loop.call_at(self.expires, ...), armed by `update`
 WindowTimer ==
     /\ Fx("SleeperOwnsReset") /\ b.exp = 0
     /\ b' = WindowOver(b)
-    /\ UNCHANGED <<task, gate, known, until, srv, budget, excused, seen>>
+    /\ task' = [t \in Tasks |-> [task[t] EXCEPT !.news = FALSE]]
+    /\ UNCHANGED <<gate, known, until, srv, budget, misled, excused, seen>>
 
 \* HTTPClient.request: the headers of a reply arrive.  Reading the body suspends.
 \* With LimitHeaderLost fixed the headers are used before that.
 Headers(t) ==
     /\ task[t].pc = "flight" /\ task[t].resp[1] \in {"ok", "429", "global", "5xx"}
-    /\ Put(t, R(IF Fx("LimitHeaderLost") THEN Record(b, task[t].resp) ELSE b,
-                [task[t] EXCEPT !.pc = "body"], {}))
+    /\ LET r == IF Fx("LimitHeaderLost") THEN Record(b, task[t]) ELSE [b |-> b, k |-> task[t]]
+           h == Used(task[t].resp)
+       IN /\ Put(t, R(r.b, [r.k EXCEPT !.pc = "body"], {}))
+          /\ misled' = IF h = <<>> \/ h[3] = 0 THEN misled
+                       ELSE IF h[3] > Far THEN 2
+                       ELSE IF misled = 2 /\ task[t].news THEN 1 ELSE misled
     /\ UNCHANGED <<gate, known, until, srv, budget, excused>>
 
 \* Sleep before the next try.  `d`: how long; `empty`: the headers said "0 left".
-\* With a fix, the request also waits for its bucket, unless that takes too long or
-\* there is no next try.
-Backoff(t, x, d, empty) ==
-    LET wait == IF empty /\ x.rem <= 0 /\ task[t].tries + 1 < MaxTries THEN Max(d, x.exp) ELSE d
-        k == [task[t] EXCEPT !.resp = <<"none">>, !.tries = @ + 1]
-    IN IF wait # Inf /\ TooLong(wait) THEN Exit(t, x, k, FALSE, {})
-       ELSE R(x, [k EXCEPT !.pc = "backoff", !.tm = wait], {})
+\* With a fix, the request also waits until the window ends that they are about, unless that
+\* takes too long or there is no next try.  Mistake: wait whenever the bucket is empty.
+Backoff(t, x, k0, d, empty) ==
+    LET reset == IF ~empty THEN None
+                 ELSE IF "RetryAnyWindow" \in Careless
+                 THEN (IF x.rem <= 0 /\ k0.tries + 1 < MaxTries THEN x.exp ELSE None)
+                 ELSE k0.reset
+        wait == Max(d, reset)
+        k == [k0 EXCEPT !.resp = <<"none">>, !.tries = @ + 1, !.reset = None]
+        ev == IF wait > Max(d, k0.reset) THEN {"a retry waited for a window that its reply doesn't name"} ELSE {}
+    IN IF wait # Inf /\ TooLong(wait) THEN Exit(t, x, k, FALSE, ev)
+       ELSE R(x, [k EXCEPT !.pc = "backoff", !.tm = wait], ev)
 
 \* HTTPClient.request: the body arrived too
 Body(t) ==
     /\ task[t].pc = "body"
-    /\ LET k == task[t]
+    /\ LET r == IF Fx("LimitHeaderLost") THEN [b |-> b, k |-> task[t]] ELSE Record(b, task[t])
+           k == r.k
+           x == r.b
            what == k.resp[1]
-           x == IF Fx("LimitHeaderLost") THEN b ELSE Record(b, k.resp)
        IN
        CASE what = "ok" ->
               /\ Put(t, Exit(t, x, k, FALSE, {}))
               /\ UNCHANGED <<gate, known, until>>
          [] what = "5xx" ->
-              /\ Put(t, Backoff(t, x, 1, k.resp[2] = 0 /\ Fx("RetryBeforeReset")))
+              /\ Put(t, Backoff(t, x, k, 1, k.resp[2] = 0 /\ Fx("RetryBeforeReset")))
               /\ UNCHANGED <<gate, known, until>>
          [] what = "429" ->
               /\ IF k.resp[2] = Inf /\ Fx("EndlessDelay")
                  THEN Put(t, Exit(t, x, k, FALSE, {}))
-                 ELSE Put(t, Backoff(t, x, k.resp[2], k.resp[3] = 0 /\ Fx("LimitHeaderLost")))
+                 ELSE Put(t, Backoff(t, x, k, k.resp[2], k.resp[3] = 0 /\ Fx("LimitHeaderLost")))
               /\ UNCHANGED <<gate, known, until>>
          [] what = "global" ->
               IF TooLong(k.resp[2]) /\ ~Fx("GlobalRaises")
@@ -372,12 +432,12 @@ Body(t) ==
                    /\ known' = Max(known, k.resp[2])
                    /\ UNCHANGED <<gate, until>>
               ELSE /\ Put(t, R(x, [k EXCEPT !.resp = <<"none">>, !.tries = @ + 1,
-                                            !.pc = "gback", !.tm = k.resp[2]], {}))
+                                            !.reset = None, !.pc = "gback", !.tm = k.resp[2]], {}))
                    /\ gate' = Fx("GlobalCancel")    \* the event is used only without the fix
                    /\ known' = Max(known, k.resp[2])
                    /\ until' = IF ~Fx("GlobalCancel") THEN until
                                ELSE IF Fx("GlobalOverlap") THEN Max(until, k.resp[2]) ELSE k.resp[2]
-    /\ UNCHANGED <<srv, budget, excused>>
+    /\ UNCHANGED <<srv, budget, misled, excused>>
 
 \* HTTPClient.request: the attempt raises an exception.  A reset connection is
 \* retried if the errno is known and it isn't the last try.
@@ -393,9 +453,9 @@ Raises(t) ==
                   THEN {"harmless reset not retried"} ELSE {})
                  \cup (IF retry /\ ~k.resp[2] /\ ~k.resp[3]
                        THEN {"repeated a request that may have worked"} ELSE {})
-           next == IF retry THEN Backoff(t, b, 1, FALSE) ELSE Exit(t, b, k, FALSE, {})
+           next == IF retry THEN Backoff(t, b, k, 1, FALSE) ELSE Exit(t, b, k, FALSE, {})
        IN Put(t, [next EXCEPT !.e = @ \cup ev])
-    /\ UNCHANGED <<gate, known, until, srv, budget, excused>>
+    /\ UNCHANGED <<gate, known, until, srv, budget, misled, excused>>
 
 \* HTTPClient.request: the sleep after a 429 or 5xx is over.
 \* After the last attempt the error is raised.
@@ -410,7 +470,7 @@ BackoffDone(t) ==
           /\ seen' = seen \cup r.e
           /\ gate' = (gate \/ opens)
           /\ task' = IF opens THEN OpenGate(tk) ELSE tk
-    /\ UNCHANGED <<known, until, srv, budget, excused>>
+    /\ UNCHANGED <<known, until, srv, budget, misled, excused>>
 
 -----------------------------------------------------------------------------
 (* Discord and the network *)
@@ -425,6 +485,9 @@ Win(s) == IF srv.edge THEN -s.win ELSE s.win
 
 Reply(t, r) == task' = [task EXCEPT ![t].resp = r]
 
+\* With Discord's next window, nothing is left of a wrong time that a later reply corrected
+Settles == misled' = IF misled = 1 /\ srv'.win # srv.win THEN 0 ELSE misled
+
 \* Discord handles a request.  The reply may arrive much later and out of order.
 Handle(t) ==
     /\ task[t].pc = "flight" /\ task[t].resp[1] = "none"
@@ -435,8 +498,9 @@ Handle(t) ==
             /\ Reply(t, <<"ok", Limit - Counted.used, Counted.left, Win(Counted)>>)
             /\ UNCHANGED seen
        ELSE /\ Reply(t, <<"429", srv.left, 0, srv.left, Win(srv)>>)
-            /\ seen' = IF excused THEN seen ELSE seen \cup {"429 the client could foresee"}
+            /\ seen' = IF excused \/ misled # 0 THEN seen ELSE seen \cup {"429 the client could foresee"}
             /\ UNCHANGED srv
+    /\ Settles
     /\ UNCHANGED <<b, gate, known, until, budget, excused>>
 
 \* If Discord counts a request but its headers never arrive, the client can't
@@ -470,7 +534,18 @@ Fail(t) ==
        \/ /\ HasRoom /\ srv' = Counted
           /\ Reply(t, <<"ok", Limit - Counted.used, Inf, 0>>)
           /\ excused' = TRUE
+    /\ Settles
     /\ UNCHANGED <<b, gate, known, until, seen>>
+
+\* A normal reply, but its X-RateLimit-Reset is wrong
+Wrong(t) ==
+    /\ task[t].pc = "flight" /\ task[t].resp[1] = "none"
+    /\ budget.wrongs > 0 /\ srv.glob = 0 /\ HasRoom
+    /\ budget' = [budget EXCEPT !.wrongs = @ - 1]
+    /\ srv' = Counted
+    /\ Reply(t, <<"ok", Limit - Counted.used, Counted.left, Far + Counted.win>>)
+    /\ Settles
+    /\ UNCHANGED <<b, gate, known, until, excused, seen>>
 
 \* The bot as a whole hits the global limit
 GlobalHit(t) ==
@@ -481,7 +556,7 @@ GlobalHit(t) ==
         /\ d > srv.glob
         /\ srv' = [srv EXCEPT !.glob = d]
         /\ Reply(t, <<"global", d>>)
-    /\ UNCHANGED <<b, gate, known, until, excused, seen>>
+    /\ UNCHANGED <<b, gate, known, until, misled, excused, seen>>
 
 \* task.cancel(), for example by asyncio.wait_for, at any await that suspends
 Cancel(t) ==
@@ -504,6 +579,7 @@ Cancel(t) ==
           /\ HasRoom /\ srv.glob = 0
           /\ srv' = Counted
           /\ excused' = (excused \/ Blind(srv'))
+    /\ Settles
     /\ UNCHANGED <<gate, known, until>>
 
 -----------------------------------------------------------------------------
@@ -535,7 +611,7 @@ Tick ==
     /\ \/ \E t \in Tasks : Runs(task[t].tm)
        \/ Runs(b.exp) \/ known > 0 \/ srv.left > 0 \/ srv.glob > 0
     /\ b' = [b EXCEPT !.exp = Dec(@)]
-    /\ task' = [t \in Tasks |-> [task[t] EXCEPT !.tm = Dec(@)]]
+    /\ task' = [t \in Tasks |-> [task[t] EXCEPT !.tm = Dec(@), !.reset = Dec(@)]]
     /\ known' = Dec(known)
     /\ until' = Dec(until)
     /\ srv' = [used |-> IF srv.left <= 1 THEN 0 ELSE srv.used,
@@ -548,13 +624,13 @@ Tick ==
                THEN {"slept after it was cancelled"} ELSE {})
          \cup (IF MaxTimeout > 0 /\ b.exp > MaxTimeout /\ \E t \in Tasks : task[t].pc \in Waiting
                THEN {"waited for longer than the maximum"} ELSE {})
-    /\ UNCHANGED <<gate, budget, excused>>
+    /\ UNCHANGED <<gate, budget, misled, excused>>
 
 -----------------------------------------------------------------------------
 Bucket(limit, rem, exp, win) ==
-    [limit |-> limit, rem |-> rem, out |-> 0, ra |-> Max(exp, 0), exp |-> exp,
+    [limit |-> limit, rem |-> rem, left |-> rem, out |-> 0, ra |-> Max(exp, 0), exp |-> exp,
      dirty |-> exp # None, pend |-> <<>>, fut |-> [t \in Tasks |-> "none"],
-     lock |-> "free", lockq |-> <<>>, win |-> win, kept |-> 0]
+     lock |-> "free", lockq |-> <<>>, win |-> win, kept |-> 0, edge |-> FALSE]
 
 (* cold  the first request ever: the limit isn't known yet
    warm  the limit is known, no window is open
@@ -565,15 +641,15 @@ Init ==
        \/ "mid" \in Starts /\ b = Bucket(Limit, Limit - 1, 1, 1) /\ srv = [used |-> 1, left |-> 1, win |-> 1, glob |-> 0, edge |-> FALSE]
     /\ task = [t \in Tasks |-> Idle]
     /\ gate = TRUE /\ known = 0 /\ until = 0
-    /\ budget = [cancels |-> Cancels, failures |-> Failures, globals |-> Globals]
-    /\ excused = FALSE /\ seen = {}
+    /\ budget = [cancels |-> Cancels, failures |-> Failures, globals |-> Globals, wrongs |-> Wrongs]
+    /\ misled = 0 /\ excused = FALSE /\ seen = {}
 
 \* What the event loop does for task t
 Run(t) == \/ PassGate(t) \/ Woken(t) \/ WaitTimeout(t) \/ GetLock(t)
           \/ SleepDone(t) \/ BackoffDone(t)
 
 Next == \/ \E t \in Tasks : \/ Start(t) \/ Run(t) \/ Headers(t) \/ Body(t) \/ Raises(t)
-                            \/ Handle(t) \/ Fail(t) \/ GlobalHit(t) \/ Cancel(t)
+                            \/ Handle(t) \/ Fail(t) \/ Wrong(t) \/ GlobalHit(t) \/ Cancel(t)
         \/ WindowTimer \/ Tick
 
 \* The event loop runs what is due, time passes, and every request sent is
@@ -589,7 +665,7 @@ Spec == Init /\ [][Next]_vars /\ Fairness
 (* Properties *)
 
 TypeOK ==
-    /\ b.limit \in {1, Limit} /\ b.rem \in -Cardinality(Tasks)..Limit
+    /\ b.limit \in {1, Limit} /\ b.rem \in -Cardinality(Tasks)..Limit /\ b.left \in -Cardinality(Tasks)..Limit
     /\ b.out \in 0..Cardinality(Tasks)
     /\ b.exp \in (None..Window) \cup {Inf} /\ b.ra \in (0..Window) \cup {Inf}
     /\ \A i \in 1..Len(b.pend) : b.fut[b.pend[i]] \in {"pending", "cancelled"}
@@ -610,6 +686,7 @@ GlobalNeverRaises      == "RateLimited raised for a global limit" \notin seen
 RefusedOnlyWhenEmpty   == "refused although tokens were left" \notin seen
 HarmlessResetsAreRetried == "harmless reset not retried" \notin seen
 NoAddedDuplicates      == "repeated a request that may have worked" \notin seen
+RetryWaitsForItsWindow == "a retry waited for a window that its reply doesn't name" \notin seen
 NoWaitBeyondMaximum    == "waited for longer than the maximum" \notin seen
 
 \* when nobody uses the bucket and its window is over, its queue is empty, so
