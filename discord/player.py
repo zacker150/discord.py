@@ -777,7 +777,7 @@ class AudioPlayer(threading.Thread):
         self._resumed.set()  # we are not paused
         self._current_error: Optional[Exception] = None
         # Guards the source and the events. Never held while running the user's code, such as the source's.
-        self._lock: threading.RLock = client._player_lock
+        self._lock: threading.Condition = client._player_lock
 
         if after is not None and not callable(after):
             raise TypeError('Expected a callable for the "after" parameter.')
@@ -816,7 +816,8 @@ class AudioPlayer(threading.Thread):
             if not client.is_connected():
                 _log.debug('Not connected, waiting for %ss...', client.timeout)
                 # wait until we are connected, but not forever
-                connected = client.wait_until_connected(client.timeout)
+                with self._lock:
+                    connected = self._lock.wait_for(lambda: self._end.is_set() or client.is_connected(), client.timeout)
                 if self._end.is_set() or not connected:
                     _log.debug('Aborting playback')
                     return
@@ -867,6 +868,7 @@ class AudioPlayer(threading.Thread):
             self._speak(SpeakingState.none)
             self._end.set()
             self._resumed.set()
+            self._lock.notify_all()
 
     def pause(self, *, update_speaking: bool = True) -> None:
         with self._lock:
