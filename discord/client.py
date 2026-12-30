@@ -747,9 +747,10 @@ class Client:
                 aiohttp.ClientError,
                 asyncio.TimeoutError,
             ) as exc:
+                # First, because closing waits for Discord and can be cancelled
+                self.dispatch('disconnect')
                 if ws is not None:
                     await ws.close()
-                self.dispatch('disconnect')
                 if self.is_closed():
                     return
                 if not reconnect:
