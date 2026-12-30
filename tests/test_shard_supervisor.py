@@ -1,6 +1,7 @@
 """How AutoShardedClient keeps its shards connected, against a fake Discord. Grouped by the bug that a test is for."""
 
 import asyncio
+import sys
 import threading
 
 import aiohttp
@@ -755,6 +756,60 @@ async def test_identify_if_the_connection_is_lost_before_ready(gateway):
     await gateway.connection(4, login=True)
     await up(gateway, client, 0, 1, task=task)
     assert [connection.login for connection in gateway.connections[2:]] == [IDENTIFY, IDENTIFY]
+    await closed(client, task)
+
+
+# ReconnectFalseIgnored: start(reconnect=False) repeats the launch of a shard forever
+
+
+@pytest.mark.asyncio
+async def test_repeated_launch_is_not_the_first_identify(gateway):
+    # The first IDENTIFY of a client doesn't have to wait. A repeated one does
+    class Hooked(ShardedClient):
+        calls = []
+
+        async def before_identify_hook(self, shard_id, *, initial=False):
+            self.calls.append((shard_id, initial))
+
+    gateway.plans = [drop(4000)]
+    client = gateway.client(Hooked, shard_count=2)
+    task = gateway.start(client)
+    await until(lambda: forget_launch_errors(gateway), 'a failed attempt')
+    await settle()
+    gateway.skip(5)
+    await up(gateway, client, 0, 1, task=task)
+    assert client.calls == [(0, False), (1, False)]
+    await closed(client, task)
+
+
+# LaunchRecursion: start() raises RecursionError after a long outage
+
+
+@pytest.mark.asyncio
+async def test_launch_survives_a_long_outage(gateway, monkeypatch):
+    class Offline(aiohttp.TCPConnector):
+        attempts = 0
+
+        async def connect(self, req, *args, **kwargs):
+            if req.url.path != DEFAULT:
+                return await super().connect(req, *args, **kwargs)
+            self.attempts += 1
+            raise OSError('no network')
+
+    connector, limit = Offline(limit=0), sys.getrecursionlimit()
+    client = gateway.client(Bot, shard_count=1, connector=connector)
+    task = gateway.start(client)
+    await until(lambda: connector.attempts, 'an attempt')
+    monkeypatch.setattr('discord.shard._log.exception', lambda *args: None)
+    sys.setrecursionlimit(400)
+    try:
+        while connector.attempts < 500 and not task.done():
+            gateway.skip(5)
+            await settle()
+    finally:
+        sys.setrecursionlimit(limit)
+    forget_launch_errors(gateway)
+    assert not task.done(), f'start() ended after {connector.attempts} attempts'
     await closed(client, task)
 
 
