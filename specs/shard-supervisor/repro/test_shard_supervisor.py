@@ -162,6 +162,41 @@ async def test_close_does_not_wait_for_a_backoff(monkeypatch):
         await ends(task, 'close() is done but connect() is still sleeping through a backoff')
 
 
+async def check_no_pause_after_close(monkeypatch, hook_raises):
+    async with running(monkeypatch) as (server, bot, clock, task):
+        gate = asyncio.Event()
+
+        async def hook(*_, **__):
+            await gate.wait()
+            raise OSError('no network')
+
+        connection = server.live(0)[0]
+        if hook_raises:
+            bot.before_identify_hook = hook
+            await connection.send(9, False)
+        else:
+            server.greeting.clear()
+            await connection.send(7)
+        await setup(lambda: len(server.connections) == 3, 'shard 0 is not reconnecting')
+        await asyncio.sleep(0.1)
+        clock.frozen = True
+        await bot.close()  # The attempt can only fail now.
+        gate.set()
+        await ends(task, 'connect() did not end', error=SetupError)
+        await asyncio.sleep(0.05)
+        assert clock.asleep == 0, 'the client is closed, and shard 0 waits for its next attempt'
+
+
+@works
+async def test_an_attempt_cut_off_by_close_leaves_no_pause_behind(monkeypatch):
+    await check_no_pause_after_close(monkeypatch, hook_raises=False)
+
+
+@works
+async def test_an_attempt_that_raises_after_close_leaves_no_pause_behind(monkeypatch):
+    await check_no_pause_after_close(monkeypatch, hook_raises=True)
+
+
 @bug('SwallowedCancel')
 async def test_connect_can_be_cancelled_while_a_shard_reconnects(monkeypatch):
     async with running(monkeypatch) as (server, bot, _, task):
@@ -363,6 +398,15 @@ async def test_a_cleanup_can_call_close(monkeypatch):
         await ends(closing, 'unload() called close(), and close() never ends')
 
 
+@works
+async def test_a_cleanup_can_call_connect(monkeypatch):
+    async with running(monkeypatch) as (server, bot, _, task):
+        await app_commands.CommandTree(bot).set_translator(Translator(bot.connect))
+        closing = asyncio.create_task(bot.close())
+        await ends(closing, 'unload() called connect(), and close() never ends')
+        await ends(task, 'unload() called connect(), and the first connect() never ends')
+
+
 async def check_pace(monkeypatch, before_hello):
     async with running(monkeypatch) as (server, bot, clock, task):
         clock.frozen = True
@@ -443,7 +487,7 @@ async def test_a_refused_session_is_given_up(monkeypatch):
         assert (server.resumes, server.identifies) == (['session-0'], [0])
 
 
-@bug('RefusedSessionLoop')  # The gateway patch fixes this one. These fixes must not undo it.
+@bug('RefusedSessionLoop')  # The gateway fixes cover this one. These must not undo it.
 async def test_a_session_refused_before_hello_is_given_up(monkeypatch):
     async with running(monkeypatch) as (server, bot, _, task):
         server.identifies.clear()
@@ -587,6 +631,53 @@ async def test_an_old_connect_ends_when_the_client_is_reopened(monkeypatch):
             await ends(task, 'two connect() loops run for one client')
         finally:
             await bot.close()
+            await asyncio.wait([new], timeout=1)
+
+
+@bug('OldOpeningSurvives')
+async def test_an_old_launch_does_not_go_on_in_the_reopened_client(monkeypatch):
+    async with running(monkeypatch, wait=False) as (server, bot, _, task):
+        gate = asyncio.Event()
+        bot.before_identify_hook = lambda *_, **__: gate.wait()
+        await setup(lambda: any(c.live for c in server.connections), 'no launch')
+        await asyncio.sleep(0.1)
+        await bot.close()
+        del bot.before_identify_hook
+        new = await reopen(bot)
+        try:
+            await setup(lambda: is_up(server, bot, 0) and is_up(server, bot, 1), 'the client did not reopen')
+            gate.set()
+            await asyncio.wait([task], timeout=0.5)
+            await asyncio.sleep(0.2)  # a socket that it opened needs a moment to log in
+            assert server.most_live == {0: 1, 1: 1}, f'the most live sockets that each shard had: {server.most_live}'
+        finally:
+            await bot.close()
+            await asyncio.wait([new], timeout=1)
+
+
+@works
+async def test_an_old_connect_does_not_wait_for_the_next_closing(monkeypatch):
+    async with running(monkeypatch) as (server, bot, _, task):
+        gate, voice = asyncio.Event(), asyncio.Event()
+        bot.before_identify_hook = lambda *_, **__: gate.wait()
+        connection = server.live(0)[0]
+        await connection.send(9, False)
+        await setup(lambda: not connection.live, 'shard 0 did not drop')
+        await asyncio.sleep(0.1)
+        await bot.close()
+        del bot.before_identify_hook
+        new = await reopen(bot)
+        await setup(lambda: is_up(server, bot, 0) and is_up(server, bot, 1), 'the client did not reopen')
+        bot._connection._voice_clients[1] = SimpleNamespace(disconnect=lambda *, force: voice.wait())
+        closing = asyncio.create_task(bot.close())
+        try:
+            await asyncio.sleep(0.05)
+            gate.set()
+            await ends(task, 'the connect() of the first opening waits for the closing of the second')
+            assert not closing.done()
+        finally:
+            voice.set()
+            await closing
             await asyncio.wait([new], timeout=1)
 
 

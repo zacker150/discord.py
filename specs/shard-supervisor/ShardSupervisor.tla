@@ -107,9 +107,19 @@ SupGets == [SupNone EXCEPT !.pc = "get", !.net = cur]
 UserNone == [pc |-> "idle", op |-> "", shard |-> 0, net |-> 0, then |-> ""]
 UserDone == [UserNone EXCEPT !.pc = "done"]
 
+(***************************************************************************)
+(* `logged` is DiscordWebSocket._logged_in, `session` whether it has a     *)
+(* session ID, and `gate` is its `gateway`: the address it dialled, until  *)
+(* READY names the resume URL. It only matters while there is a session.   *)
+(***************************************************************************)
 NewConn(dial) == [logged  |-> FALSE,
                   session |-> dial # "identify",
                   gate    |-> IF dial = "url" THEN "url" ELSE "default"]
+
+\* Where the next RESUME goes. Proposed: after a connection that didn't log in,
+\* around the resume URL, but without forgetting it.
+Gate(c) == IF Is("DeadResumeUrl") /\ Is("ResumeUrlForgotten") /\ ~c.logged
+           THEN "default" ELSE c.gate
 
 ClientClosed == closing[cur] # "no"         \* Client.is_closed()
 \* "late": the closing of opening g closed the HTTP session of the next one.
@@ -206,7 +216,7 @@ CallerNet(a) == IF IsSup(a) THEN sup[a[2]].net ELSE user[a[2]].net
 \* As written, a user's attempt always starts a new session.
 Dial(a) == IF IsSup(a) THEN sup[a[2]].dial
            ELSE LET c == conn[CallerShard(a)]
-                IN IF Is("SessionGivenUp") /\ c.session THEN c.gate ELSE "identify"
+                IN IF Is("SessionGivenUp") /\ c.session THEN Gate(c) ELSE "identify"
 Kind(a) == IF IsSup(a) THEN sup[a[2]].kind ELSE "reconnect"
 
 \* The caller gets control back, and gives up the lock.
@@ -221,7 +231,7 @@ Return(a, o) ==
 
 LaunchNext(g) ==
     LET o == sup[g].shard
-    IN  IF o = Last(g) THEN SupContinue(g)
+    IN  IF o = Last(g) \/ (SupSees(g) /\ Is("LaunchIgnoresClose")) THEN SupContinue(g)
         ELSE sup' = [sup EXCEPT ![g] = SupLaunch(o + 1, cur)]
 
 \* DiscordWebSocket.from_client() returned: store it and start the worker.
@@ -288,7 +298,10 @@ AttemptOk(a, o) ==
            THEN UNCHANGED <<ws, sock, conn, work, task>>
            ELSE /\ ws' = [ws EXCEPT ![o] = i]
                 /\ sock' = [sock EXCEPT ![o][i] = "open"]
-                /\ conn' = [conn EXCEPT ![o] = NewConn(Dial(a))]
+                /\ conn' = [conn EXCEPT ![o] =
+                              IF Is("ResumeUrlForgotten") /\ Dial(a) # "identify"
+                              THEN [NewConn(Dial(a)) EXCEPT !.gate = conn[o].gate]
+                              ELSE NewConn(Dial(a))]
                 /\ IF ShardSees(o)
                    THEN task' = [task EXCEPT ![o] = 0] /\ UNCHANGED work
                    ELSE /\ work' = [work EXCEPT ![o][w] = Reading(i)]
@@ -296,9 +309,14 @@ AttemptOk(a, o) ==
         /\ Return(a, o)
         /\ UNCHANGED <<cur, queue, want, closing, closer, cancelled>>
 
-\* An attempt that failed was no use at the resume URL.
-GiveUpUrl(o) == conn' = IF Is("DeadResumeUrl")
-                        THEN [conn EXCEPT ![o].gate = "default"] ELSE conn
+\* A connection that failed before it logged in was no use at the resume URL, so
+\* the next attempt goes to the default gateway. The simplest way to do that is
+\* to write the default gateway over the URL, and loses it.
+AvoidUrl(o) == CASE ~Is("DeadResumeUrl") -> conn
+                 [] Is("DeadResumeUrl") /\ ~Is("ResumeUrlForgotten") ->
+                      [conn EXCEPT ![o].gate = "default"]
+                 [] OTHER -> [conn EXCEPT ![o].logged = FALSE]
+GiveUpUrl(o) == conn' = AvoidUrl(o)
 
 \* Back off, then put this event. As written, the caller sleeps right here.
 PauseThen(a, o, then) ==
@@ -376,13 +394,15 @@ AttemptAfterClose(a, o) ==
 -----------------------------------------------------------------------------
 (* Shard.worker() *)
 
-\* READY or RESUMED arrives.
+\* READY or RESUMED arrives. Only READY names a resume URL. After RESUMED the
+\* connection keeps the address that it has.
 LogsIn(o) ==
     /\ ws[o] # 0
     /\ ~conn[o].logged
     /\ sock[o][ws[o]] = "open"
     /\ \E w \in Slots : work[o][w] = Reading(ws[o])
-    /\ conn' = [conn EXCEPT ![o] = [logged |-> TRUE, session |-> TRUE, gate |-> "url"]]
+    /\ conn' = [conn EXCEPT ![o] = [logged |-> TRUE, session |-> TRUE,
+                                    gate |-> IF conn[o].session THEN conn[o].gate ELSE "url"]]
     /\ UNCHANGED <<cur, sup, ws, sock, task, work, queue, want, user, lock,
                    closing, closer, cancelled>>
 
@@ -410,8 +430,7 @@ SocketFails(o, w, type, left) ==
         /\ sock' = IF left THEN sock ELSE [sock EXCEPT ![o][id] = "closed"]
         /\ conn' = CASE type = "invalid" /\ current ->
                           [conn EXCEPT ![o] = NewConn("identify")]
-                     [] rushed /\ type # "invalid" /\ Is("DeadResumeUrl") ->
-                          [conn EXCEPT ![o].gate = "default"]
+                     [] rushed /\ type # "invalid" -> AvoidUrl(o)
                      [] OTHER -> conn
         /\ CASE type = "fatal" ->
                   end(Event("terminate", o, id, "fatal"))
@@ -484,7 +503,7 @@ HeartbeatTimeout(o, i) ==
 DialFor(type, o) ==
     IF \/ type = "resume" /\ (conn[o].session \/ ~Is("ResumeWithoutSession"))
        \/ Is("SessionGivenUp") /\ conn[o].session
-    THEN conn[o].gate ELSE "identify"
+    THEN Gate(conn[o]) ELSE "identify"
 
 SupAttempts(g, type, o, id) ==
     /\ CancelTask(o)
@@ -532,14 +551,21 @@ SupTakesEvent(g) ==
         /\ UNCHANGED <<cur, ws, sock, conn, want, user, lock, closer, cancelled>>
 
 \* Proposed: one attempt per shard at a time, and only if the event is about
-\* the socket that the shard still has.
+\* the socket that the shard still has. Shard.reconnect() returns at once if
+\* the shard belongs to a closed client.
 SupLocks(g) ==
     LET o == sup[g].shard
     IN  /\ sup[g].pc = "lock"
         /\ ~lock[o]
-        /\ IF SupSees(g) \/ (Is("StaleEvent") /\ sup[g].sid # ws[o])
-           THEN SupContinue(g) /\ UNCHANGED <<task, work, lock, queue>>
-           ELSE /\ SupAttempts(g, sup[g].kind, o, sup[g].sid)
+        /\ CASE Is("StaleEvent") /\ sup[g].sid # ws[o] ->
+                  SupContinue(g) /\ UNCHANGED <<task, work, lock, queue>>
+             [] ~(Is("StaleEvent") /\ sup[g].sid # ws[o]) /\ ShardSees(o) ->
+                  /\ SupContinue(g)
+                  /\ CancelTask(o)
+                  /\ queue' = [queue EXCEPT ![Gen(o)] = Outdated(@, o)]
+                  /\ UNCHANGED lock
+             [] OTHER ->
+                /\ SupAttempts(g, sup[g].kind, o, sup[g].sid)
                 /\ queue' = [queue EXCEPT ![Gen(o)] = Outdated(@, o)]
                 /\ lock' = [lock EXCEPT ![o] = TRUE]
         /\ UNCHANGED <<cur, ws, sock, conn, want, user, closing, closer, cancelled>>
@@ -843,6 +869,11 @@ Symmetry == Permutations(Users)
 -----------------------------------------------------------------------------
 (* Safety *)
 
+\* The shard is connected and logged in, and its worker reads the connection.
+Up(o) == /\ IsOpen(o)
+         /\ conn[o].logged
+         /\ \E w \in Slots : work[o][w] = Reading(ws[o])
+
 TypeOK ==
     /\ cur \in Gens
     /\ \A g \in Gens :
@@ -903,6 +934,9 @@ SessionsAreKept ==
     \A a \in Callers : CallerPc(a) = "attempt" /\ Dial(a) = "identify"
                       => ~conn[CallerShard(a)].session
 
+\* A shard that is up knows its resume URL, so its next RESUME goes there.
+ResumeUrlIsKept == \A o \in Objs : Up(o) => Gate(conn[o]) = "url"
+
 ResumeHasSession ==
     \A g \in Gens : sup[g].dial \in {"url", "default"} => conn[sup[g].shard].session
 
@@ -932,9 +966,6 @@ NothingLeftOpen ==
 
 (* Liveness *)
 
-Up(o) == /\ IsOpen(o)
-         /\ conn[o].logged
-         /\ \E w \in Slots : work[o][w] = Reading(ws[o])
 Stopping(g) == closing[g] # "no" \/ sup[g].pc = "done"
 
 LaunchFinishes == <>(Stopping(1) \/ \A o \in Objs : Gen(o) = 1 => ws[o] # 0)
