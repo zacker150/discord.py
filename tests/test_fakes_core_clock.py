@@ -1,4 +1,5 @@
 import asyncio
+import concurrent.futures
 import contextvars
 import datetime
 import math
@@ -427,3 +428,211 @@ def test_independent_wakeups(monkeypatch):
     finally:
         a.close()
         b.close()
+
+
+@fake_clock
+async def test_executor_delivery(monkeypatch):
+    loop = asyncio.get_running_loop()
+    assert isinstance(loop, FakeClockLoop)
+    gate, release = threading.Event(), threading.Event()
+    post = loop.call_soon_threadsafe
+
+    def intercept(callback, *args, **kwargs):
+        handle = post(callback, *args, **kwargs)
+        if callback == loop._workers.discard:
+            release.wait(5)
+        return handle
+
+    monkeypatch.setattr(loop, 'call_soon_threadsafe', intercept)
+    with concurrent.futures.ThreadPoolExecutor() as pool:
+        future = loop.run_in_executor(pool, lambda *args: gate.wait())
+        gate.set()
+        try:
+            assert await future
+        finally:
+            release.set()
+
+
+@fake_clock
+async def test_job_finishes_during_registration(monkeypatch):
+    loop = asyncio.get_running_loop()
+    assert isinstance(loop, FakeClockLoop)
+    gate, posting, release = threading.Event(), threading.Event(), threading.Event()
+    wrap, post, select = asyncio.wrap_future, loop.call_soon_threadsafe, loop._select
+    owner = threading.current_thread()
+
+    def register(job, **kwargs):
+        wrapped = wrap(job, **kwargs)
+        gate.set()
+        assert posting.wait(5)
+        return wrapped
+
+    def intercept(callback, *args, **kwargs):
+        if threading.current_thread() is not owner:
+            posting.set()
+            release.wait(5)
+        return post(callback, *args, **kwargs)
+
+    def wait(timeout):
+        if timeout is None:
+            release.set()
+        return select(timeout)
+
+    monkeypatch.setattr(asyncio, 'wrap_future', register)
+    monkeypatch.setattr(loop, 'call_soon_threadsafe', intercept)
+    monkeypatch.setattr(loop, '_select', wait)
+    try:
+        assert await loop.run_in_executor(None, lambda *args: gate.wait(5))
+    finally:
+        release.set()
+
+
+@pytest.mark.parametrize('turns', range(4))
+def test_running_finalizers(turns):
+    seen = []
+    spawned = []
+
+    async def stream(label):
+        try:
+            yield 1
+        finally:
+            seen.append(label)
+            await asyncio.create_task(asyncio.sleep(0.001))
+            if label == 'outer':
+                nested = stream('inner')
+                await nested.__anext__()
+                del nested
+            spawned.append(asyncio.create_task(asyncio.sleep(100)))
+            seen.append(label + ' closed')
+
+    async def main():
+        gen = stream('outer')
+        await gen.__anext__()
+        del gen
+        for _ in range(turns):
+            await asyncio.sleep(0)
+
+    run(main())
+    assert seen == ['outer', 'outer closed', 'inner', 'inner closed']
+    assert len(spawned) == 2 and all(task.cancelled() for task in spawned)
+
+
+@pytest.mark.parametrize('keep', [False, True])
+def test_stalled_finalizer(keep):
+    async def stream():
+        try:
+            yield 1
+        finally:
+            await asyncio.Event().wait()
+
+    async def main():
+        gen = stream()
+        await gen.__anext__()
+        return gen if keep else None
+
+    with pytest.raises(Hang, match='cleanup'):
+        run(main())
+
+
+@fake_clock
+async def test_predicate_context():
+    var = contextvars.ContextVar('var', default='caller')
+
+    def immediate():
+        var.set('changed')
+        return True
+
+    await until(immediate)
+    assert var.get() == 'caller'
+
+    def later():
+        if var.get() == 'caller':
+            var.set('private')
+            return False
+        return var.get() == 'private'
+
+    await until(later)
+    assert var.get() == 'caller'
+
+
+def test_pipe_registration(monkeypatch):
+    reader, writer = socket.socketpair()
+    loop = FakeClockLoop()
+    with reader, writer:
+        try:
+            loop.add_reader(reader, lambda: None)
+            with monkeypatch.context() as patch:
+
+                def fail(*args):
+                    raise OSError('registration failed')
+
+                patch.setattr(loop, '_add_reader', fail)
+                with pytest.raises(OSError, match='registration failed'):
+                    loop._select(0.001)
+            assert getattr(loop, '_ssock').fileno() == getattr(loop, '_csock').fileno() == -1
+            writer.send(b'x')
+            assert loop._select(0.1)
+            assert loop._pipe
+        finally:
+            loop.close()
+
+
+def test_sticky_errors():
+    async def main():
+        loop = asyncio.get_running_loop()
+        loop.call_exception_handler({'message': 'first error'})
+        await asyncio.create_task(asyncio.sleep(0))
+
+    with pytest.raises(AssertionError, match='first error'):
+        run(main())
+
+
+def test_initial_state_and_nested_promises():
+    async def main():
+        loop = asyncio.get_running_loop()
+        assert isinstance(loop, FakeClockLoop)
+        assert not loop._scheduled
+        with loop.external():
+            with loop.external():
+                pass
+            with pytest.raises(UnsafeJump):
+                skip(10)
+
+    run(main(), start=2)
+
+
+@fake_clock
+async def test_due_and_ready():
+    loop = asyncio.get_running_loop()
+    var = contextvars.ContextVar('test', default='missing')
+    context = contextvars.copy_context()
+    context.run(var.set, 'explicit')
+    seen = []
+    loop.call_soon(lambda: seen.append(var.get()), context=context)
+    await settle()
+    assert seen == ['explicit']
+    loop.call_later(0, seen.append, 'due')
+    await settle()
+    assert seen == ['explicit', 'due']
+
+
+def test_real_drain_and_offset():
+    async def main():
+        loop = asyncio.get_running_loop()
+        seen = []
+
+        def chain(n):
+            if n:
+                loop.call_soon(chain, n - 1)
+            else:
+                seen.append(True)
+
+        loop.call_soon(chain, 10)
+        await settle()
+        assert seen == [True]
+        before = time.monotonic()
+        skip(10)
+        now = loop.time()
+        assert before + 10 <= now <= time.monotonic() + 10
+
+    asyncio.run(main())

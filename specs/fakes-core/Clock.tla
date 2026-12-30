@@ -42,6 +42,36 @@ Next == Done \/ Error \/ Close \/ SetFirst \/ SetSecond \/ CancelFirst \/ Cancel
         \/ Arrive("Soon") \/ Arrive("IO") \/ Arrive("Thread")
         \/ Arrive("Wait") \/ Arrive("Socket") \/ Poll
 Spec == Init /\ [][Next]_s /\ (Fault = "starve" \/ WF_s(Poll))
+\* C1-C9. Check the whole successor relation per input, including self-loops
+\* (which a temporal action property would allow as stuttering). EXCEPT
+\* preserves every field outside the action's write set.
+Matches(step, allowed, expected) ==
+    /\ (ENABLED step) = allowed
+    /\ ~ENABLED (step /\ s' # expected)
+
+Running == ~(out = "Fail" \/ out = "Clean")
+Silent == [s EXCEPT ![5] = "None"]
+AfterPoll ==
+    IF source \in {"Soon", "IO", "Thread"} THEN [s EXCEPT ![4] = "Idle", ![5] = source]
+    ELSE IF source \in {"Wait", "Socket"} THEN [s EXCEPT ![5] = source]
+    ELSE IF first # 0 THEN [s EXCEPT ![1] = 1, ![2] = 0, ![5] = "One"]
+    ELSE IF second # 0 THEN [s EXCEPT ![1] = 2, ![3] = 0, ![5] = "Two"]
+    ELSE [s EXCEPT ![5] = "Hang"]
+
+Contracts ==
+    /\ Matches(SetFirst, Running /\ first # 1 /\ now = 0, [Silent EXCEPT ![2] = 1])
+    /\ Matches(SetSecond, Running /\ second # 1 /\ now \in {0,1}, [Silent EXCEPT ![3] = 1])
+    /\ Matches(CancelFirst, Running, [s EXCEPT ![2] = 0, ![5] = "Cancelled1"])
+    /\ Matches(CancelSecond, Running, [s EXCEPT ![3] = 0, ![5] = "Cancelled2"])
+    /\ \A k \in {"Soon", "IO", "Thread", "Wait", "Socket"} :
+          Matches(Arrive(k), Running /\ source \in (IF k = "Thread" THEN {"Idle","Wait"} ELSE {"Idle"}),
+                  [Silent EXCEPT ![4] = k])
+    /\ Matches(Release, Running /\ (source = "Wait" \/ source = "Socket"), [Silent EXCEPT ![4] = "Idle"])
+    /\ Matches(Poll, Running, AfterPoll)
+    /\ Matches(Error, Running, [Silent EXCEPT ![6] = TRUE])
+    /\ Matches(Close, Running, <<now, 0, 0, "Idle", IF failed THEN "Fail" ELSE "Clean", FALSE>>)
+    /\ Matches(Done, ~Running, s)
+
 \* C1 monotonic, C2 ordered exact deadlines, C3 cancellation, C4-C5 wake, C6 deadlock.
 Monotonic == [][now' >= now]_s
 Timers == [][Poll /\ source = "Idle" =>
