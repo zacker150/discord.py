@@ -51,7 +51,6 @@ from .reaction import Reaction
 from .emoji import Emoji
 from .partial_emoji import PartialEmoji
 from .enums import InteractionType, MessageReferenceType, MessageType, ChannelType, try_enum
-from .errors import HTTPException
 from .components import _component_factory
 from .embeds import Embed
 from .member import Member
@@ -1300,7 +1299,7 @@ class PartialMessage(Hashable):
                 await asyncio.sleep(delay)
                 try:
                     await self._state.http.delete_message(self.channel.id, self.id)
-                except HTTPException:
+                except Exception:
                     pass
 
             asyncio.create_task(delete(delay))
