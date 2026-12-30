@@ -818,6 +818,21 @@ async def reconnected(world, client, connection, task):
     return connection
 
 
+@pytest.mark.asyncio
+async def test_session_keeps_its_resume_url_after_a_fallback_was_dropped(world):
+    client, task = await started(world, 1)
+    # The resume URL answers 503, and the new session that the shard then asks for doesn't start
+    world.server.plans.extend([Plan(refuse=503), Plan(login=4000)])
+    await send(world.connections[0], RECONNECT)
+    connection = await world.connection(3, login=True)
+    await up(world, client, 0, task=task)
+    assert login_of(connection) == RESUME
+
+    connection = await reconnected(world, client, connection, task)
+    assert (connection.conn.url.path, login_of(connection)) == (RESUME_URL, RESUME)
+    await closed(client, task)
+
+
 def steps(world):
     """What the shards did, without the addresses that they dialled."""
     return [step if 'pause' in step else 'attempt' for step in world.history]

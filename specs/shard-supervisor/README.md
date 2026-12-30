@@ -8,8 +8,8 @@ With the fixes described [below](#fixes), TLC finds no error within the limits l
 
 So far, the library here has the fixes for `ClearDuringClose`, `ResumeWithoutSession`, `ReconnectErrorKillsBot`,
 `BackoffInSupervisor`, `ConcurrentConnects`, `LockWaitIgnoresClose`, `StaleEvent`, `SwallowedCancel`,
-`CancelledCallLosesShard`, `PauseCutShort`, `LaunchIgnoresClose`, `CancelledCloseStopsHalfway` and `CloseWaitsForItself`. Of
-the one for `ReconnectFalseIgnored`, it has the part about lost connections.
+`CancelledCallLosesShard`, `PauseCutShort`, `LaunchIgnoresClose`, `CancelledCloseStopsHalfway`, `CloseWaitsForItself` and
+`ResumeUrlForgotten`. Of the one for `ReconnectFalseIgnored`, it has the part about lost connections.
 
 The fixes build on those of the [gateway client model](#the-gateway-fixes).
 
