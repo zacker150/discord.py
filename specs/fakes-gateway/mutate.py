@@ -16,6 +16,7 @@ sys.path[:0] = [str(ROOT), str(TESTS)]
 
 # rule, witness, original, replacement. One mutation per execution.
 CASES = [
+    ('S3', 'bad_resume_policy', 'self.gateway.sessions[sid].expire()', 'pass'),
     ('H1', 'heartbeat', 'heartbeat_interval=self.interval', 'heartbeat_interval=0'),
     ('H2', 'heartbeat', 'packet(11)', 'packet(1)'),
     ('H2', 'heartbeat', 'self.owed = True', 'self.owed = False'),

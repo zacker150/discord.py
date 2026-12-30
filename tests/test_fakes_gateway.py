@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+from typing import Optional
 import pytest
 
 from fakes import payloads as p
@@ -23,7 +24,7 @@ def login(gw, **options):
     return c
 
 
-def resume(gw, url=None, seq=1):
+def resume(gw, url=None, seq: Optional[int] = 1):
     c = gw.connect(url or gw.resume_url)
     send(c, 6, dict(token='test', session_id='1', seq=seq))
     return c
@@ -464,6 +465,8 @@ def test_bad_heartbeat():
 
 
 def test_legacy():
+    status = login(Gateway(lambda: 0), presence=dict(game=None, status='idle'))
+    assert status.session and status.session.presence['activities'] == []
     for game in (None, dict(name='a', type=0)):
         gw = Gateway(lambda: 0)
         c = login(
@@ -639,3 +642,12 @@ def test_resume_negotiation():
     gw.policy.check_compression = False
     assert resume(gw, gw.resume_url + '?compress=zlib-stream').session
     gw.check()
+
+
+def test_bad_resume_policy():
+    gw = Gateway(lambda: 0, policy=Policy(malformed_resume=None))
+    c = login(gw)
+    c.close()
+    assert resume(gw, seq=None).out[-1] == dict(op=9, d=False, s=None, t=None)
+    assert c.session and not c.session.alive and not resume(gw).session
+    gw.check('resume fields')

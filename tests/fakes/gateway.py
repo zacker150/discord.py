@@ -624,6 +624,8 @@ class Connection:
         activity = d.get('presence')
         if self.policy.legacy_game and isinstance(activity, dict) and 'game' in activity and 'activities' not in activity:
             game = activity['game']
+            if game is None:
+                activity = {'since': None, 'afk': False, **activity}
             d = dict(d, presence=dict(activity, activities=[] if game is None else [game]))
         threshold = d.get('large_threshold', 50)
         if (
@@ -703,6 +705,8 @@ class Connection:
         if not isinstance(sid, str) or type(seq) is not int:
             if self.policy.malformed_resume is None:
                 self.gateway.violations.append('resume fields')
+                if isinstance(sid, str) and sid in self.gateway.sessions:
+                    self.gateway.sessions[sid].expire()
                 return self.signal(9, False)
             return self.reject(self.policy.malformed_resume, 'resume fields')
         session = self.gateway.sessions.get(sid)
