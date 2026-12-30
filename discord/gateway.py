@@ -702,6 +702,13 @@ class DiscordWebSocket:
                 raise ReconnectWebSocket(self.shard_id) from None
 
             code = self._close_code or self.socket.close_code
+            if code in (4007, 4009):
+                # Discord won't resume this session (invalid sequence, or timed out), so start a new one
+                self.sequence = None
+                self.session_id = None
+                # The next attempt reads this. With sharding also the one after it, if the next one fails
+                self.gateway = self.DEFAULT_GATEWAY
+                raise ReconnectWebSocket(self.shard_id, resume=False) from None
             if self._can_handle_close():
                 _log.debug('Websocket closed with %s, attempting a reconnect.', code)
                 raise ReconnectWebSocket(self.shard_id) from None

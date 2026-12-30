@@ -414,6 +414,59 @@ async def test_identify_if_the_first_attempt_after_invalid_session_fails(gateway
     await closed(client, task)
 
 
+# RefusedSessionLoop: the client repeats the RESUME that Discord rejects with 4007 or 4009
+
+
+@pytest.mark.parametrize('cls', [Client, ShardedClient])
+@pytest.mark.parametrize('code', [4007, 4009])
+@pytest.mark.asyncio
+async def test_new_session_after_discord_rejects_the_old_one(gateway, code, cls):
+    client = gateway.client(cls, shard_count=1)
+    task, first = await gateway.connected(client)
+
+    gateway.hosts[RESUME_HOST] = refuse_login(code)
+    await first.close(4000)
+
+    second, third = await gateway.connection(2, login=True), await gateway.connection(3, login=True)
+    assert (second.path, second.login) == (RESUME_HOST, RESUME)
+    assert (third.path, third.login) == (DEFAULT, IDENTIFY)
+    await until(lambda: len(gateway.sessions) == 2, 'a new session')
+    await closed(client, task)
+
+
+@pytest.mark.parametrize('code', [4007, 4009])
+@pytest.mark.asyncio
+async def test_rejected_session_is_not_tried_again_later(gateway, code):
+    client = gateway.client()
+    task, first = await gateway.connected(client)
+
+    gateway.plans = [refuse_login(4000)]
+    await first.close(code)
+
+    await gateway.connection(3, login=True)
+    assert [connection.login for connection in gateway.connections] == [IDENTIFY] * 3
+    await closed(client, task)
+
+
+@pytest.mark.asyncio
+async def test_rejected_session_does_not_add_to_the_pauses_of_an_outage(gateway):
+    await refused_after_an_outage(gateway, refuse_login(4009))
+
+
+@pytest.mark.asyncio
+async def test_rejected_session_of_a_shard_leaves_its_resume_url(gateway):
+    client = gateway.client(ShardedClient, shard_count=1)
+    task, first = await gateway.connected(client)
+
+    gateway.plans = [drop(4000)]
+    await first.close(4009)
+
+    await gateway.connection(3, login=True)
+    assert gateway.history == [DEFAULT] * 3
+    await until(lambda: len(gateway.sessions) == 2, 'a new session')
+    await closed(client, task)
+
+
 # DispatchAfterClose: connect() dies of an AttributeError if it dispatches an event after close()
 
 
