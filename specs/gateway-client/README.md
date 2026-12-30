@@ -229,7 +229,7 @@ python repro/limits.py                                         (the known limits
 | `Reopen.cfg` | all fixed, close, clear and start again, 2 faults | no error | 936,970 (all) | 1 h 4 min |
 | `ReopenNoReconnect.cfg` | the same with `reconnect=False` | no error | 773,938 (all) | 50 min 43 s |
 | `AsWritten.cfg` | nothing fixed | `ReturnMeansClosed` fails | 38 | 2 s |
-| `Coverage.cfg` | nothing fixed but `ReopenClosedConnector` and `ClearDuringClose`, checks only `TypeOK` | no error | 28,739,874 (all) | 54 min 18 s |
+| `Coverage.cfg` | nothing fixed but `ReopenClosedConnector` and `ClearDuringClose`, checks only `TypeOK` | no error | 28,739,874 (all) | 1 h 57 min |
 | `DeadResumeUrl.cfg` | all but this one | `Connects` fails | 10,717 | 5 s |
 | `BareFallbackUrl.cfg` | all but this one | `FormatRequested` fails | 1,835 | 2 s |
 | `BackoffIgnoresClose.cfg` | all but this one | `CloseEndsBackoff` fails | 269 | 1 s |
