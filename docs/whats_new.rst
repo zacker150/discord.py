@@ -47,6 +47,8 @@ validated for DAVE and emits a warning at import.
   thread that reads them could take a full CPU core or never end.
 - Give a voice packet to every socket listener, also when another one removes
   itself while it handles that packet.
+- Drop packets of the previous voice server after a move. An old answer to IP
+  discovery could be taken for the new server's.
 
 Subclass :class:`VoiceClient` to override ``on_dave_transition_prepared``,
 ``on_dave_transition_executed`` and ``on_dave_epoch_prepared``. The

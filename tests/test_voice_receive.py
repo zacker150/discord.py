@@ -1,5 +1,7 @@
 """A bot that joins a voice channel and hears something, against the voice server of fake_voice.py."""
 
+import asyncio
+
 import pytest
 
 from fake_voice import FakeCall, VoiceServer, limit_select, until
@@ -38,3 +40,18 @@ async def test_a_listener_for_one_packet_hides_it_from_nobody():  # SkippedListe
             server.say(packet)
         assert await until(lambda: b'audio 2' in heard)
         assert heard == [b'audio 1', b'audio 2']
+
+
+@pytest.mark.asyncio
+async def test_a_moved_bot_tells_the_new_server_its_own_answer():  # StaleAnswer
+    async with VoiceServer(sees_port=1111) as old, VoiceServer(sees_port=2222) as new, FakeCall(old) as call:
+        await call.join()
+        assert old.chosen['port'] == 1111
+        await asyncio.sleep(0.4)  # The reader finishes its last look at the socket. Nobody listens now.
+        # A slow answer makes the bot ask twice, and this is the answer to the second question.
+        old.answer()
+        await asyncio.sleep(0.1)
+        await call.use(new)
+        assert await until(lambda: new.chosen)
+        assert new.chosen['port'] == 2222
+        assert await until(call.bot.is_connected)

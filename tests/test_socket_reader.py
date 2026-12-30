@@ -342,3 +342,32 @@ def test_a_removed_listener_is_freed(server, client, start_reader):
     gone = weakref.ref(listener)
     del listener
     assert wait_for(lambda: gc.collect() is not None and gone() is None)
+
+
+def test_a_packet_of_the_previous_server_is_dropped(server, client, start_reader):  # StaleAnswer
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as new:
+        new.bind(('127.0.0.1', 0))
+        server.sendto(b'old', client.getsockname())
+        assert select.select([client], [], [], 5)[0]
+        client.connect(new.getsockname())
+        got = []
+        start_reader(client, got.append)
+        new.sendto(b'new', client.getsockname())
+        assert wait_for(lambda: b'new' in got)
+        assert got == [b'new']
+
+
+@pytest.mark.parametrize(
+    ('sender', 'arrives'),
+    [
+        (('fe80::1', 5000, 0, 9), True),  # recvfrom() doesn't tell the flow label.
+        (('fe80::1', 5001, 0x12345, 9), False),
+        (('fe80::2', 5000, 0x12345, 9), False),
+    ],
+)
+def test_only_host_and_port_tell_servers_apart(make_reader, sender, arrives):
+    reader = make_reader(types.SimpleNamespace(getpeername=lambda: ('fe80::1', 5000, 0x12345, 9)))
+    got = []
+    reader.register(got.append)
+    reader._deliver(b'audio', sender)
+    assert bool(got) == arrives

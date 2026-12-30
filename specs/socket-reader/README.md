@@ -74,12 +74,14 @@ a real `VoiceClient` against a fake voice server.
 | `SelectLimit` | `test_socket_reader.py`: `test_a_socket_that_select_cannot_watch`, `test_a_descriptor_over_1024` (not on Windows), `test_a_platform_without_poll_uses_select`, `test_waiting_gives_what_select_gives`. `test_voice_receive.py`: `test_a_bot_joins_hears_and_leaves` |
 | `NoLock` | `test_socket_reader.py`: `test_a_listener_that_joins_while_the_last_one_leaves_is_served`, `test_a_listener_that_joins_during_a_disconnect_does_not_wake_the_reader`, `test_a_listener_that_leaves_during_a_disconnect_does_not_undo_the_stop`, `test_a_reader_whose_last_listener_leaves_while_it_resumes_sleeps`, `test_a_listener_can_call_the_reader_and_holds_up_nobody` |
 | `SkippedListener` | `test_socket_reader.py`: `test_a_listener_that_leaves_does_not_hide_the_packet_from_the_next`, `test_a_listener_is_not_called_after_it_was_removed`, `test_a_listener_added_during_a_packet_gets_the_next_one`, `test_a_removed_listener_is_freed`. `test_voice_receive.py`: `test_a_listener_for_one_packet_hides_it_from_nobody` |
+| `StaleAnswer` | `test_socket_reader.py`: `test_a_packet_of_the_previous_server_is_dropped`, `test_only_host_and_port_tell_servers_apart`. `test_voice_receive.py`: `test_a_moved_bot_tells_the_new_server_its_own_answer` |
 
 ### Behavior that differs from `6a4a72e4`
 
 - An extension's listener that was skipped now gets every packet.
 - A listener added while a packet is handed out gets the next packet, not this one. Before, it could get this one.
 - A removed listener can be deleted at once. Before, a sleeping reader could keep the last one it called.
+- After a move to another voice server, extensions don't get packets of the old server that were still waiting.
 
 The method names and arguments are the same.
 
