@@ -292,4 +292,4 @@ These stay as they are, also with all ten fixes. The last section of `tests/test
 
 - `Client.remove_dynamic_items`, classes that share a pattern, and custom `asyncio` task factories.
 - What a button's callback does, and whether an interaction was answered. See `specs/interaction-response`.
-- `Client.clear`, which makes a new store. A test sends a modal again after it.
+- `Client.clear`, which makes a new store. Tests use a modal and a view again after it.

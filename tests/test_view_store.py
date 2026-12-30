@@ -458,6 +458,22 @@ async def test_shared_dynamic_a_class_leaves_with_its_last_view(d):
     assert d.anything_stored() == {}
 
 
+@pytest.mark.parametrize('before', ['Client.clear', 'another client'])
+@on_fake_clock
+async def test_shared_dynamic_a_class_leaves_with_a_view_that_another_view_store_had(d, before):
+    view = Clicks('ok', dynamic=[Counter(1)])
+    other = World() if before == 'another client' else d
+    other.client.add_view(view)
+    older_store = weakref.ref(other.store)
+    if other is d:
+        await d.restart()
+    d.client.add_view(view)
+    gc.collect()
+    assert (older_store() is None) == (other is d)
+    view.stop()
+    assert d.anything_stored() == {}
+
+
 @pytest.mark.parametrize('how', ['stop', 'edit'])
 @on_fake_clock
 async def test_shared_dynamic_the_other_view_keeps_its_dynamic_button(d, how):
