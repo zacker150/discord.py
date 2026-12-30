@@ -10,7 +10,7 @@ So far, the library here has the fixes for `ClearDuringClose`, `ReconnectErrorKi
 `ConcurrentConnects`, `StaleEvent`, `SwallowedCancel`, `CancelledCallLosesShard`, `PauseCutShort`, `LaunchIgnoresClose`,
 `CancelledCloseStopsHalfway`, `CloseWaitsForItself`, `ResumeUrlForgotten`, `DeadResumeUrl`, `NoBackoff`, `QueueStarvation`,
 `ResumeWithoutSession`, `SessionGivenUp`, `LaunchRecursion`, `ReconnectFalseIgnored`, `OrphanConnection`, `HiddenError`,
-`ErrorAfterClose` and `CloseStopsOnError`.
+`ErrorAfterClose`, `CloseStopsOnError` and `SocketOpenedDuringClose`.
 
 The fixes build on those of the [gateway client model](#the-gateway-fixes).
 

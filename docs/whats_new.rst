@@ -198,6 +198,8 @@ Shards:
   again, because of what happens to a shard while the client closes.
 - Finish closing an :class:`AutoShardedClient` if a cleanup raises.
   :meth:`Client.close` still raises the error.
+- Close a shard properly if it connects while the client closes. Its connection was only
+  cut off.
 
 .. _vp2p7p1:
 

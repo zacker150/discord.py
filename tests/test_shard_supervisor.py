@@ -1020,6 +1020,45 @@ async def test_closing_goes_on_if_it_is_cancelled(gateway, monkeypatch):
     first.abort()
 
 
+# SocketOpenedDuringClose: a connection that opens while the client closes is only cut off
+
+
+@pytest.mark.parametrize('launch', [False, True], ids=['connect', 'launch'])
+@pytest.mark.asyncio
+async def test_connection_that_opens_while_closing_is_closed(gateway, monkeypatch, launch):
+    client = gateway.client(Bot, shard_count=2)
+    gate = gateway.gate()
+    if launch:
+        client.held[1] = gate
+        task = gateway.start(client)
+        await gate.reached()
+        await up(gateway, client, 0)
+    else:
+        task, _ = await gateway.connected(client)
+        await up(gateway, client, 0, 1)
+        await client.get_shard(1).disconnect()
+        client.held[1] = gate
+        call = asyncio.create_task(client.get_shard(1).connect())
+        await gate.reached()
+
+    # Shard 0 waits for Discord's close frame, so the closing is over the list of shards and before the HTTP session
+    first = await wait_for_close_frame(gateway, monkeypatch, client, 0)
+    last = gateway.connections[-1]
+    closing = asyncio.create_task(client.close())
+    await settle()
+    assert not closing.done()
+    gate.open()
+    await until(lambda: not last.open, 'the new connection to close')
+    assert last.close_code == 1000
+    assert not closing.done()
+
+    first.abort()
+    await ended(closing, 'close()')
+    await ended(task, 'start() to return')
+    if not launch:
+        await ended(call, 'connect()')
+
+
 # ClearDuringClose: the closing goes on in a client that was cleared meanwhile. The gateway client's fixes cover it
 
 
