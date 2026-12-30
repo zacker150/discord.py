@@ -73,7 +73,11 @@ async def test_waiting_commands_run_in_order_although_new_ones_arrive():
         bot.finish(user - 3)
         await invoke(bot, 'text', 'work', user)
     assert bot.order == list(range(1, 18))
+    for user in (17, 18, 19):
+        await end(bot, user)
+    assert bot.order == list(range(1, 20))
     assert bot.most == 1
+    assert slots(work) == {}
 
 
 @pytest.mark.parametrize('reason', ['refused', 'check', 'before_invoke'])
@@ -207,6 +211,8 @@ async def test_waiter_that_is_cancelled_after_its_turn_came_passes_the_slot_on(k
     asyncio.get_running_loop().call_soon(bot.tasks[2].cancel)
     await settle()
     assert bot.running == {3}
+    await end(bot, 3)
+    assert slots(work) == {}
 
 
 @pytest.mark.asyncio
