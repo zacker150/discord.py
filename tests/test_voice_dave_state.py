@@ -258,6 +258,30 @@ async def test_binary_native_calls_exclude_workers_and_release_for_hooks(binary_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'op, payload, name, value',
+    [
+        (27, b'\x00proposals', 'epoch', 0),
+        (29, b'\x00\x07commit', 'status', 'inactive'),
+    ],
+)
+async def test_membership_is_read_under_the_lock(binary_harness, monkeypatch, op, payload, name, value):
+    # A receive extension may be using the session.
+    harness, session = binary_harness
+    state, ws, _, _, _ = harness
+    reads = []
+
+    def read(session):
+        reads.append(available_to_worker(state.dave_lock))
+        return value
+
+    monkeypatch.setattr(ScriptedDaveSession, name, property(read, lambda session, value: None), raising=False)
+    session.process_proposals.side_effect = ValueError('for another group')
+    await ws.received_binary_message(binary_frame(1, op, payload))
+    assert reads == [False]
+
+
+@pytest.mark.asyncio
 async def test_json_passthrough_locked_and_callbacks_unlocked(harness, caplog):
     state, ws, _, _, vc = harness
     session = seed(state)

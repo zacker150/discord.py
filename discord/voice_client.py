@@ -719,10 +719,13 @@ class VoiceClient(VoiceProtocol):
             encoded_data = data
         packet = self._get_voice_packet(encoded_data)
         if packet is None:
-            self._dave_frames_dropped += 1
-            if not self._dave_waiting_for_ready:
-                _log.warning('Dropping voice frames while waiting for the DAVE group to become ready')
-                self._dave_waiting_for_ready = True
+            if not self.is_connected():
+                _log.debug('Dropping a voice frame while not connected (seq: %s)', self.sequence)
+            else:
+                self._dave_frames_dropped += 1
+                if not self._dave_waiting_for_ready:
+                    _log.warning('Dropping voice frames while waiting for the DAVE group to become ready')
+                    self._dave_waiting_for_ready = True
             self.checked_add('timestamp', opus.Encoder.SAMPLES_PER_FRAME, 4294967295)
             return
         self._dave_waiting_for_ready = False

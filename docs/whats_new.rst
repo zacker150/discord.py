@@ -39,6 +39,23 @@ validated for DAVE and emits a warning at import.
 - Fail a join at once when the client is kicked meanwhile, or after the voice
   server rejects it five times. Survive being moved in the middle of one.
 - Retry the first gateway connection if it fails.
+- Support ``davey`` 0.2. Joining an encrypted call with it left the client silent,
+  because it takes new keys into use only when it's told to.
+- Rejoin an encrypted call after a damaged welcome while somebody else joins,
+  instead of asking for another welcome every time one is on its way.
+- Join an encrypted call when the voice server sent its external sender before the
+  call was encrypted, or a new one while the client was in the group.
+- Never send a frame without DAVE when the client is moved or disconnected while
+  playing. Frames sent while not connected are dropped.
+- Forget announced transitions when a new DAVE group is created. An old downgrade
+  executed after that turned off encryption for a call that needs it.
+- Stop accepting unencrypted audio when a call is encrypted again after a
+  downgrade that was never executed, or by a transition that takes effect at once.
+- Don't report being ready for a commit that ``davey`` ignored, or ask for a new
+  welcome because of it.
+- Call ``on_dave_transition_executed`` only for transitions that were executed.
+- Update :attr:`VoiceClient.channel` when the voice server event of a move comes
+  before the voice state event. The client couldn't join the encrypted call there.
 
 Subclass :class:`VoiceClient` to override ``on_dave_transition_prepared``,
 ``on_dave_transition_executed`` and ``on_dave_epoch_prepared``. The

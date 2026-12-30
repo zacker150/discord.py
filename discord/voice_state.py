@@ -236,7 +236,7 @@ class VoiceConnectionState:
         self.dave_pending_transitions: Dict[int, int] = {}
         self.dave_downgraded: bool = False
         self.dave_known_user_ids: Set[int] = set()
-        # The server may send it before there is a session, and won't send it again.
+        # The server may send it before there is a session, or while the session can't take it.
         self.dave_external_sender: Optional[bytes] = None
 
         self._state: ConnectionFlowState = ConnectionFlowState.disconnected
@@ -346,11 +346,11 @@ class VoiceConnectionState:
                 if self.dave_session is not None:
                     self.dave_session.reinit(self.dave_protocol_version, self.user.id, channel.id)
                 else:
-                    session = davey.DaveSession(self.dave_protocol_version, self.user.id, channel.id)
-                    if self.dave_external_sender is not None:
-                        session.set_external_sender(self.dave_external_sender)
-                    self.dave_session = session
+                    self.dave_session = davey.DaveSession(self.dave_protocol_version, self.user.id, channel.id)
                 assert self.dave_session is not None
+                if self.dave_external_sender is not None:
+                    # davey refuses a new one while it's in a group, and then keeps the old one.
+                    self.dave_session.set_external_sender(self.dave_external_sender)
                 key_package = self.dave_session.get_serialized_key_package()
             else:
                 if self.dave_session is not None:
@@ -617,9 +617,10 @@ class VoiceConnectionState:
             # Discord can't confirm a leave it never got.
             wait = False
         finally:
+            # Before the reset: a reset state looks like an unencrypted call to the player.
+            self.state = ConnectionFlowState.disconnected
             if cleanup:
                 self._reset_dave_state()
-            self.state = ConnectionFlowState.disconnected
             self._socket_reader.pause()
 
             # Stop threads before we unlock waiters so they end properly

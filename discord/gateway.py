@@ -1179,7 +1179,9 @@ class DiscordVoiceWebSocket:
                         expected_user_ids=expected_user_ids,
                     )
             except ValueError:
-                if not state.dave_session.epoch:
+                with state.dave_lock:
+                    in_group = bool(state.dave_session.epoch)
+                if not in_group:
                     # We aren't in the group, so these are for the one we just left. A new key package now would
                     # make the one on its way useless.
                     _log.debug('Ignoring MLS proposals while waiting to join the group', exc_info=True)
@@ -1199,10 +1201,10 @@ class DiscordVoiceWebSocket:
                 if len(msg) < 5:
                     raise ValueError('Missing MLS commit transition ID')
                 transition_id = struct.unpack_from('>H', msg, 3)[0]
-                if state.dave_session.status in (davey.SessionStatus.inactive, davey.SessionStatus.pending):
-                    _log.debug('Ignoring MLS commit for transition id %d while waiting to join the group', transition_id)
-                    return
                 with state.dave_lock:
+                    if state.dave_session.status in (davey.SessionStatus.inactive, davey.SessionStatus.pending):
+                        _log.debug('Ignoring MLS commit for transition id %d while waiting to join the group', transition_id)
+                        return
                     started = time.perf_counter()
                     try:
                         state.dave_session.process_commit(msg[5:])
