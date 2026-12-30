@@ -462,6 +462,7 @@ class Interactions:
             (kind == 3 or kind == 5 and bool(trigger) and trigger['type'] == 3) == (source is not None),
             'Missing or unexpected source message',
         )
+        check(kind != 5 or trigger, 'Use submit() or supply the triggering interaction metadata')
         event.update(overrides)
         payloads.validate('interaction', event)
         self.responses[event['token']] = Response(deepcopy(event), at, trigger=deepcopy(trigger or {}))
@@ -658,6 +659,8 @@ class Interactions:
         elif code == 12:
             info['activity_instance_id'] = self._id(at)
             result['resource'] = {'type': 12, 'activity_instance': {'id': info['activity_instance_id']}}
+        if include:
+            payloads.validate('interaction_callback_response', result)
         response.accepted = code
         return (200, result) if include else (204, None)
 
