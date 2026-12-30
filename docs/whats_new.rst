@@ -188,6 +188,8 @@ Shards:
   :meth:`Client.start` raised :exc:`RecursionError` after more than an hour.
 - Close the client and raise the error from :meth:`Client.start` if a shard can't be
   launched and ``reconnect`` is ``False``. The client tried again forever.
+- Close the connection of a shard if an answer to Discord can't be sent. It stayed open
+  and kept sending heartbeats, next to the new one.
 
 .. _vp2p7p1:
 

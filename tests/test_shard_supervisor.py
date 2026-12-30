@@ -385,6 +385,15 @@ async def clean_up_with(client, run):
     await app_commands.CommandTree(client).set_translator(Cleanup(run))
 
 
+def fail_sends_of(monkeypatch, client, shard, error):
+    """Raise this error when the shard sends something on the connection that it has now."""
+
+    async def fail(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(client.get_shard(shard)._parent.ws.socket, 'send_str', fail)
+
+
 async def wait_for_close_frame(world, monkeypatch, client, shard):
     """Make the closing of this shard last until Discord's end is aborted. Returns that connection.
 
@@ -1046,6 +1055,18 @@ async def test_outage_costs_no_session(world):
 
 
 @pytest.mark.asyncio
+async def test_network_error_costs_no_session(world, monkeypatch):
+    client, task = await started(world)
+    fail_sends_of(monkeypatch, client, 0, ConnectionResetError('the network is gone'))
+    await send(world.connections[0], HEARTBEAT)
+
+    await world.connection(3, login=True)
+    await up(world, client, 0, 1, task=task)
+    assert logins(world, 2) == [(RESUME, 0)]
+    await closed(client, task)
+
+
+@pytest.mark.asyncio
 async def test_connect_on_a_lost_shard_costs_no_session(world):
     client, task, gate = await with_a_stale_event(world)
     assert logins(world, 3) == [(RESUME, 0)]
@@ -1183,6 +1204,37 @@ async def test_launch_survives_a_long_outage(world, monkeypatch):
         sys.setrecursionlimit(limit)
     forget_launch_errors(world)
     assert not task.done(), f'start() ended after {connector.attempts} attempts'
+    await closed(client, task)
+
+
+# OrphanConnection: a connection stays open after an error, and nobody reads it
+
+
+@pytest.mark.asyncio
+async def test_connection_is_closed_if_a_reply_fails(world, monkeypatch):
+    client, task = await started(world)
+    first = world.connections[0]
+    fail_sends_of(monkeypatch, client, 0, ConnectionResetError('the network is gone'))
+    await send(first, HEARTBEAT)
+
+    await world.connection(3, login=True)
+    await until(lambda: first.closed, 'the connection to close')
+    await up(world, client, 0, 1, task=task)
+    await closed(client, task)
+
+
+@pytest.mark.asyncio
+async def test_disconnect_event_does_not_wait_for_discord(world, monkeypatch):
+    client, task = await started(world)
+    first = world.connections[0]
+    first.pause()
+    fail_sends_of(monkeypatch, client, 0, ConnectionResetError('the network is gone'))
+    await send(first, HEARTBEAT)
+
+    # The shard waits for the answer to its close frame after that, and can be cancelled there
+    await until(lambda: client.seen, 'on_shard_disconnect')
+    assert client.seen == [('disconnect', 0)]
+    await first.abort()
     await closed(client, task)
 
 
