@@ -52,19 +52,53 @@ def mutations(runner, folder):
         ('Served', 'Global(i) == i # 5', 'Global(i) == TRUE'),
         ('Deleted', 'i = 14 -> <<0,s[2]>>', 'i = 14 -> s'),
     ]
+    # Check the whole action relation in isolation, without borrowing
+    # another invariant or changing the independent specification.
+    contracts = [
+        (r'i = 11 /\ s[2] # 0 -> <<1,2>>', r'i = 11 /\ s[2] # 0 -> s'),
+        ('i = 12 -> <<1,0>>', 'i = 12 -> s'),
+        ('[] OTHER -> s\nRequest', '[] i = 13 -> <<1,1>>\n           [] OTHER -> s\nRequest'),
+        ('404,10008', '404,10015'),
+        (r'i \in {8,9,17}', r'i \in {9,17}'),
+        ('ELSE g+1', 'ELSE g'),
+        ('Dec(s[5]),0,s[6]', 'Dec(s[5]),0,0'),
+        (r'i = 4 /\ s[4] = 1', 'FALSE'),
+        ('IF hdr THEN Timer(i,Used(i)) ELSE 0', '0'),
+        ('THEN s[j]+1 ELSE', 'THEN s[j] ELSE'),
+        ('i = 14 -> <<0,s[2]>>', 'i = 14 -> <<0,0>>'),
+        ('401,50027', '200,1'),
+        (r'IF i \in {16,17} THEN <<502,0>>', 'IF i = 17 THEN <<502,0>>'),
+        ('Blocked == s[6]+s[7] >= 2', 'Blocked == s[6]+s[7] >= 3'),
+        ('s[6]+Count(i),s[7]', 's[6]+Count(i),0'),
+        (r'IF i = 5 \/ Blocked', r'IF i \in {5,7} \/ Blocked'),
+        ('1..7 ELSE 8..17', '1..6 ELSE 8..17'),
+        ('1..7 ELSE 8..17', '1..7 ELSE 7..17'),
+        ("op' = i", "op' = IF i = 3 THEN 2 ELSE i"),
+        ('THEN 401 ELSE', 'THEN 403 ELSE'),
+        ('IF i = 10 THEN s[2]', 'IF i = 10 THEN 1'),
+        ('400,50006', '400,50035'),
+        ('i = 12 -> <<1,0>>', 'i = 12 -> <<0,0>>'),
+        ('i = 14 -> <<0,s[2]>>', 'i = 14 -> <<0,2>>'),
+        ('g >= 3', 'g >= 2'),
+        ('THEN 2 ELSE s[j+1]', 'THEN 1 ELSE s[j+1]'),
+        ('Dec(s[3])', '0'),
+        ('IF i = 7 THEN 403', 'IF i = 7 THEN 200'),
+    ]
+    cases.extend(('Contracts', old, new) for old, new in contracts)
+    implementation, properties = source.split('Matches(i, state, answer) ==')
     names = ['Limited', 'Exempt', 'Invalid', 'Quiet', 'Refill', 'Before']
     configs = []
     for n, prop in enumerate(names + [case[0] for case in cases], 1):
         model = source
         # Isolate a property so a different failure cannot mask a survivor.
-        directive = 'INVARIANT' if prop in ('Limited', 'Quiet', 'Capacity', 'Retry') else 'PROPERTY'
+        directive = 'INVARIANT' if prop in ('Limited', 'Quiet', 'Capacity', 'Retry', 'Contracts') else 'PROPERTY'
         cfg = config.split('INVARIANTS')[0] + f'{directive} {prop}\n'
         if n <= len(names):
             cfg = cfg.replace('Fault = 0', f'Fault = {n}')
         else:
             _, old, new = cases[n - len(names) - 1]
-            assert source.count(old) == 1
-            model = source.replace(old, new)
+            assert implementation.count(old) == 1
+            model = implementation.replace(old, new) + 'Matches(i, state, answer) ==' + properties
         name = f'Fault{n}'
         (folder / f'{name}.tla').write_text(model.replace('MODULE Rest', 'MODULE ' + name))
         (folder / f'{name}.cfg').write_text(cfg)

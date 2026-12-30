@@ -57,6 +57,7 @@ Effect(i) ==
            [] i = 12 -> <<1,0>>
            [] OTHER -> s
 Request(i) ==
+    /\ i \in Inputs
     /\ op' = i
     /\ IF Quota THEN
           IF i = 1 THEN s' = Tick /\ out' = <<>>
@@ -65,9 +66,70 @@ Request(i) ==
                        ELSE IF Fault = 3 /\ i = 6 THEN [Step(i) EXCEPT ![6] = 0] ELSE Step(i)
        ELSE /\ out' = IF Fault = 4 /\ i = 9 THEN <<200,1>> ELSE Result(i)
             /\ s' = IF Fault = 6 /\ i = 16 THEN <<1,1>> ELSE Effect(i)
-Next == \E i \in Inputs : Request(i)
+Next == \E i \in 1..17 : Request(i)
 \* Time must advance, but the client need never retry.
 Spec == Init /\ [][Next]_vars /\ WF_vars(Quota /\ Request(1))
+
+\* R1-R6, W1-W5, D1. Check each input separately, even if it stutters.
+\* A contract gives the entire successor and observation. Fields omitted
+\* from EXCEPT stay unchanged, including the other channel and older errors.
+Matches(i, state, answer) ==
+    /\ ENABLED Request(i)
+    /\ ~ENABLED (Request(i) /\ <<s',op',out'>> # <<state,i,answer>>)
+
+\* R2, R4, R5. One second releases the global budget, moves the invalid
+\* log by one slot and retains only routes opened this second.
+Advance ==
+    Matches(1, <<0, IF s[3] = 2 THEN s[2] ELSE 0, IF s[3] = 2 THEN 1 ELSE 0,
+                    IF s[5] = 2 THEN s[4] ELSE 0, IF s[5] = 2 THEN 1 ELSE 0,
+                    0, s[6]>>, <<>>)
+
+\* R1-R3, R6. A and B both allow two spends. Only the first on B
+\* can succeed. The second spends personal capacity but is shared-limited.
+Channel(i, j) ==
+    LET paid == [s EXCEPT ![1] = @+1]
+        until == s[j+1]
+    IN CASE s[j] = 0 -> Matches(i, [paid EXCEPT ![j] = 1, ![j+1] = 2], <<200,0,1,2,0>>)
+         [] s[j] = 2 -> Matches(i, [paid EXCEPT ![6] = @+1], <<429,1,0,until,until>>)
+         [] OTHER -> Matches(i, [paid EXCEPT ![j] = 2],
+                            IF j = 2 THEN <<200,0,0,until,0>> ELSE <<429,2,0,until,until>>)
+
+\* R4-R6. IP restriction precedes the callback exemption. Global denials
+\* add one invalid request. Authentication failures spend global capacity.
+Budget(i) ==
+    IF s[7]+s[6] >= 2 THEN Matches(i, s, <<429,4,-1,0,0>>)
+    ELSE IF i = 5 THEN Matches(i, s, <<200,0,-1,0,0>>)
+    ELSE IF s[1] = 3 THEN Matches(i, [s EXCEPT ![6] = @+1], <<429,3,-1,0,1>>)
+    ELSE CASE i \in {2,3} -> Channel(i, 2)
+           [] i = 4 -> Channel(i, 4)
+           [] i = 6 -> Matches(i, [s EXCEPT ![1] = @+1, ![6] = @+1], <<401,0,-1,0,0>>)
+           [] i = 7 -> Matches(i, [s EXCEPT ![1] = @+1, ![6] = @+1], <<403,0,-1,0,0>>)
+
+\* W1-W5, D1. A lost confirmation hides the endpoint result, including
+\* an unknown webhook. It can only create a message on a live webhook.
+Webhook(i) ==
+    IF i = 16 THEN Matches(i, s, <<502,0>>)
+    ELSE IF i = 17 THEN Matches(i, IF s[1] = 1 THEN [s EXCEPT ![2] = 1] ELSE s, <<502,0>>)
+    ELSE IF s[1] = 0 THEN Matches(i, s, <<404,10015>>)
+    ELSE IF i \in {10,11,12} /\ s[2] = 0 THEN Matches(i, s, <<404,10008>>)
+    ELSE CASE i = 8  -> Matches(i, [s EXCEPT ![2] = 1], <<200,1>>)
+           [] i = 9  -> Matches(i, [s EXCEPT ![2] = 1], <<204,0>>)
+           [] i = 10 -> Matches(i, s, <<200,s[2]>>)
+           [] i = 11 -> Matches(i, [s EXCEPT ![2] = 2], <<200,2>>)
+           [] i = 12 -> Matches(i, [s EXCEPT ![2] = 0], <<204,0>>)
+           [] i = 13 -> Matches(i, s, <<401,50027>>)
+           [] i = 14 -> Matches(i, [s EXCEPT ![1] = 0], <<204,0>>)
+           [] i = 15 -> Matches(i, s, <<400,50006>>)
+
+Contracts ==
+    IF Len(s) = 7 THEN
+        /\ Advance
+        /\ \A i \in 2..7 : Budget(i)
+        /\ \A i \in 8..17 : ~ENABLED Request(i)
+    ELSE
+        /\ \A i \in 1..7 : ~ENABLED Request(i)
+        /\ \A i \in 8..17 : Webhook(i)
+
 \* R2,R3: denied requests never report success. R4: callbacks don't spend global budget.
 Limited == Quota /\ op \in 2..7 => (out[2] # 0 <=> out[1] = 429)
 Exempt == [][Quota /\ op' = 5 => s'[1] = g]_vars
