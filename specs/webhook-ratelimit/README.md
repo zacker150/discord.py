@@ -169,6 +169,7 @@ The tests also cover what the model leaves out:
 
 - a clock that stands still, two threads that store a time at the same moment, times that are too long for `time.sleep`,
   and webhooks that differ only in the id or the token
+- 8 threads that create and drop 200 event loops at the same time
 
 ### Behavior that differs from `6a4a72e4`
 
@@ -176,6 +177,7 @@ The tests also cover what the model leaves out:
 - The last request of a **process** does not wait for the reset, so a new process does not know the limit. If a script
   sends one message and is started again at once, the first try can get a 429. It is retried after `retry_after`.
 - After the fifth 429 the error comes at once, not after another wait.
+- Several event loops can use one webhook at the same time.
 
 ## Configs
 

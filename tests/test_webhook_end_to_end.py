@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
 
 import aiohttp
@@ -78,3 +79,15 @@ def test_timeout_of_a_delivered_message():
     with WebhookServer(window=2) as server:
         assert in_thread(lambda: asyncio.run(main())) is None
     assert server.messages == ['1', '2']
+
+
+def test_threads_with_event_loops_share_a_webhook():
+    results = []
+    with WebhookServer(limit=2, window=0.3, latency=0.1) as server:
+        threads = [threading.Thread(target=lambda: results.append(send('async', server, *'123'))) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+    assert results == [None, None]
+    assert sorted(server.messages) == list('112233')

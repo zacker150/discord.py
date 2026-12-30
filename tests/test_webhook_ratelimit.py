@@ -6,13 +6,18 @@ The sections have the names of the bugs in specs/webhook-ratelimit/README.md.
 from __future__ import annotations
 
 import asyncio
+import gc
+import sys
 import threading
+import time
+import weakref
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
 import discord
 from discord.webhook import async_ as async_module
-from discord.webhook.async_ import async_context
+from discord.webhook.async_ import AsyncWebhookAdapter, async_context
 from fake_webhooks import (
     BODY,
     OK,
@@ -28,6 +33,7 @@ from fake_webhooks import (
     quota,
     run,
     sync_webhook,
+    webhook_ids,
 )
 
 native_sleep = asyncio.sleep
@@ -395,3 +401,86 @@ def test_hook_may_wait_for_another_thread():
 
     webhook = sync_webhook(Session(OK, OK))
     assert isinstance(in_thread(webhook.fetch), discord.SyncWebhook)
+
+
+# -- CrossLoopLock: threads, each with its own event loop and session, and one webhook
+
+
+@pytest.mark.parametrize('loops', [2, 3])
+def test_event_loops_share_a_webhook(loops):
+    """The first loop holds the lock for 1 s while the others start."""
+    webhook_id = next(webhook_ids)
+    results = ['HANG'] * loops
+    # The reply takes 1 s of real time: these loops have the real clock.
+    sessions = [FakeSession((200, quota(4), BODY, 1.0)) for _ in range(loops)]
+
+    def loop_thread(n):
+        try:
+            results[n] = asyncio.run(fetch(sessions[n], webhook_id))['type']
+        except Exception as exc:
+            results[n] = exc
+
+    threads = [threading.Thread(target=loop_thread, args=(n,), daemon=True) for n in range(loops)]
+    for thread in threads:
+        thread.start()
+        time.sleep(0.2)
+    for thread in threads:
+        thread.join(10)
+    assert results == [1] * loops
+
+
+@pytest.mark.parametrize('close', [True, False])
+def test_abandoned_loop_is_freed(close):
+    """The adapter lives as long as the process. It must not keep a loop alive, not even an unclosed one."""
+    token = async_context.set(AsyncWebhookAdapter())
+    loop = asyncio.new_event_loop()
+    ref = weakref.ref(loop)
+    try:
+        # Two calls: the second one has to wait, which ties the lock to the loop.
+        async def main():
+            await asyncio.gather(*(fetch(FakeSession((200, quota(4), BODY))) for _ in range(2)))
+            task = asyncio.ensure_future(fetch(FakeSession((200, quota(0, 60), BODY))))
+            await asyncio.sleep(0.1)
+            return task.done()
+
+        loop.run_until_complete(main())
+        if close:
+            loop.close()
+        del loop
+        gc.collect()
+        assert ref() is None
+    finally:
+        async_context.reset(token)
+
+
+def test_loops_in_many_threads():
+    """Threads add loops to the shared dictionary, and drop them, all at the same time."""
+    adapter, loops = AsyncWebhookAdapter(), []
+
+    async def main(webhook_id):
+        async_context.set(adapter)
+        await asyncio.gather(*(fetch(FakeSession((200, {}, BODY)), webhook_id) for _ in range(3)))
+        await fetch(FakeSession((200, quota(0, 60), BODY)), webhook_id)
+
+    def worker(n):
+        for i in range(25):
+            loop = asyncio.new_event_loop()
+            loops.append(weakref.ref(loop))
+            loop.run_until_complete(main(1000 * n + i))
+            if i % 2:
+                loop.close()
+            del loop
+            if i % 5 == n % 5:
+                gc.collect()
+
+    interval = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    try:
+        with ThreadPoolExecutor(8) as pool:
+            list(pool.map(worker, range(8)))
+    finally:
+        sys.setswitchinterval(interval)
+    gc.collect()
+    assert len(loops) == 200 and not any(ref() for ref in loops)
+    assert not len(adapter._locks)
+    assert len(adapter._resets._times) == 200
