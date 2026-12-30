@@ -788,6 +788,10 @@ class Client:
                 while True:
                     await ws.poll_event()
             except ReconnectWebSocket as e:
+                if closing is not self._closing:
+                    # clear() has reopened the client, which isn't ours any more. Before Python 3.12 that can happen while
+                    # a request to reconnect is on its way here, because wait_for() runs from_client() in its own task
+                    return
                 _log.debug('Got a request to %s the websocket.', e.op)
                 self.dispatch('disconnect')
                 if closing.started:
@@ -815,9 +819,12 @@ class Client:
                 asyncio.TimeoutError,
             ) as exc:
                 # First, because closing waits for Discord and can be cancelled
-                self.dispatch('disconnect')
+                if closing is self._closing:
+                    self.dispatch('disconnect')
                 if ws is not None:
                     await ws.close()
+                if closing is not self._closing:
+                    return
                 if closing.started:
                     break
                 logged_in = ws is not None and ws._logged_in
