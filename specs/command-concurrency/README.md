@@ -12,7 +12,9 @@ They are separate because they share no state. The cooldown code only runs while
 The first model has that failure.
 
 TLC, the model checker, tries every order in which the steps can happen and checks the properties below in every state.
-`Fixed` in a config is the set of bugs that are treated as fixed. With `Fixed = {}` a model describes the code as written.
+`Fixed` in a config is the set of bugs that are treated as fixed. With all of them, a model describes the library as it is
+now. With `Fixed = {}` it describes the library at commit `6a4a72e4`, which had them all. "As written" in the models and in
+config names means that commit.
 `Wrong` is a set of mistakes in a fix. Two configs use it to show that the properties notice them.
 
 ## What is modeled
@@ -65,7 +67,8 @@ close together. That is not counted as a bug.
 
 ## Bugs
 
-All are in the current code, and each has a script in `repro/` that shows it with the real library.
+Commit `6a4a72e4` had these bugs. They are fixed now. Places and line numbers are those of that commit.
+`tests/test_ext_commands_limits.py` has a test for each one, which fails without its fix.
 
 | Name | What happens | Where (in `discord/`) | Trigger | Property | Config |
 | --- | --- | --- | --- | --- | --- |
@@ -88,41 +91,41 @@ All are in the current code, and each has a script in `repro/` that shows it wit
 Nothing says so, and the history points the other way.
 
 - Until 2021 each copy of a command made its own `CooldownMapping`, also with the decorator below `@command`. Commit
-  `f2d5ab6f` ("Provide a dynamic cooldown system") put the mapping on the function instead. Since then the copies share it.
-  The commit does not mention this.
+  `f2d5ab6f` ("Provide a dynamic cooldown system") put the mapping on the function instead. Since then the copies share
+  it. The commit does not mention this.
 - `bf84c633` added `max_concurrency` together with code that copies it for each copy of the command. The code does nothing
   if the decorator is below `@command`, because both copies then have the same object.
 - `9827d6ee` is called "Fix issue with decorator order with checks and cooldowns". So the order was not meant to matter.
-- The docs call `BucketType.default` "global", but do not say what happens with several bots. No test covers it.
+- The docs call `BucketType.default` "global", but do not say what happens with several bots. No test covered it.
 
-### Fixes, as modeled
-
-`fixes.patch` has all of them as Python. It is a prototype, not a change to the library.
+### Fixes
 
 - `DeletedWhileWoken`: keep the entry while anybody is inside `_Semaphore.acquire`, woken waiters included. The
   `WaiterStarves` fix does this as well, so it is enough to do that one.
 - `WaiterStarves`: `release` hands the slot to the first pending waiter and leaves `value` alone. `value` grows only if
   nobody waits. A waiter that is cancelled after it got the slot calls `release`.
-- `CancelledWaiterLeaks`: a waiter that is cancelled before it got a slot removes its future from the queue, and gives back
-  nothing. When `_Semaphore.acquire` raises, `MaxConcurrency` deletes the entry if all slots are free and the entry is still
-  this semaphore.
+- `CancelledWaiterLeaks`: a waiter that is cancelled before it got a slot removes its future from the queue, and gives
+  back nothing. When `_Semaphore.acquire` raises, `MaxConcurrency` deletes the entry if all slots are free and the entry
+  is still this semaphore.
 - `KeyRecomputed`: the built-in `MaxConcurrency.acquire(ctx)` remembers the limiter and the key in the context, and
-  `release(ctx)` takes them from there. With a plain message, `release` computes the key, as it does today.
-- `ExtraRelease` and `OverrideLeaks` have one fix. Each invocation has its own record (`_Invocation`) of the slots it holds.
-  `Command.invoke`, `Group.invoke` and `_invoke_with_namespace` create it before `prepare` and release what it still holds
-  in the end, whatever happened in between. Releasing twice does nothing. `Command.prepare` finds the record in a context
-  variable, not in the `Context`: a hook, callback or override of `prepare` can invoke other commands with the same
-  `Context`. The record only calls `limiter.acquire(ctx)` and `limiter.release(ctx)`, so subclasses of `MaxConcurrency` can
-  override them.
+  `release(ctx)` takes them from there. With a plain message, `release` computes the key.
+- `ExtraRelease` and `OverrideLeaks` have one fix. Each invocation has its own record (`_Invocation`) of the slots it
+  holds. `Command.invoke`, `Group.invoke` and `_invoke_with_namespace` create it before `prepare` and release what it
+  still holds in the end, whatever happened in between. Releasing twice does nothing. `Command.prepare` finds the record
+  in a context variable, not in the `Context`: a hook, callback or override of `prepare` can invoke other commands with
+  the same `Context`. Only one call of `prepare` can use a record at a time. A further call inside of it gets its own, so
+  if that one fails, it only gives back what it acquired itself. The record only calls `limiter.acquire(ctx)` and
+  `limiter.release(ctx)`, so subclasses of `MaxConcurrency` can override them.
 - `UpdateDropsLimiter`: `update` keeps the limiter and the cooldown, unless it gets a new one as an argument. After a
   replacement, whoever holds a slot of the old limiter gives it back there. The `SharedLimiter` fix needs this as well:
   otherwise `update` would bring back the limiter below `@command`, which all instances share.
 - `SharedLimiter`: copying a command always copies its limiter and its cooldown, with their class. The copies share no
-  `Cooldown`. Commands that were given one limiter object as an argument, or with `command_attrs`, share one copy of it in
-  each cog instance. For `app_commands.checks`, each cog instance has a dictionary with the state of each decorator. Commands
-  get it when they are copied into the cog. So one decorator object on several commands is one cooldown, within a cog
-  instance or outside of cogs, and a removed cog can be freed. Text and slash use of a hybrid command go through one command
-  object, so they still share.
+  `Cooldown`. A subclass of `MaxConcurrency` or `CooldownMapping` is copied by calling its constructor with the arguments
+  of the base class. If that raises, the copy is a shallow one. Commands that were given one limiter object as an
+  argument, or with `command_attrs`, share one copy of it in each cog instance. For `app_commands.checks`, each cog
+  instance has a dictionary with the state of each decorator. Commands get it when they are copied into the cog. So one
+  decorator object on several commands is one cooldown, within a cog instance or outside of cogs, and a removed cog can be
+  freed. Text and slash use of a hybrid command go through one command object, so they still share.
 - `LastGoesBack`: `self._last = max(self._last, current)`.
 - `QueryClock`: pass the message's time to `get_bucket` in all three methods.
 - `ExpiryBoundary`: `>=` instead of `>` in all three comparisons, and `if retry_after is not None:`.
@@ -139,37 +142,38 @@ Three simpler fixes are wrong:
 - `mapping.setdefault` after the factory. It can keep an entry that expired while the factory was awaited. `mutations.py`
   shows it.
 
-With the patch, none of the bug scripts shows its bug, `after_fixes.py`, `must_hold.py` and `not_bugs.py` pass, and so do the
-416 tests of the library.
+## Behavior that differs from before the fixes
 
-Effects of the patch that users can see:
-
-- Cog instances no longer share limits and cooldowns. Two bots in one process each have their own. If a cog is removed and a
+- Cog instances do not share limits and cooldowns. Two bots in one process each have their own. If a cog is removed and a
   new instance of the same class is added, its cooldowns start from zero.
-- Waiting commands run in the order they came. A new one no longer gets a free slot before them.
+- Waiting commands run in the order they came. A new one does not get a free slot before them.
 - A message sent exactly at the end of a cooldown is accepted, once per `rate`.
-- `Command.update` no longer resets or removes a limiter that is not among its arguments.
+- `Command.update` does not reset or remove a limiter that is not among its arguments.
 - `MaxConcurrency.release` gets the `Context` instead of its message, like `acquire`.
-- `hooked_wrapped_callback`, which is not documented, needs a fourth argument. An extension that calls it gets a
-  `TypeError`, not a slot that is lost silently.
 
-Known limits of the patch:
+## Known limits
 
-- A subclass whose `acquire` fails after `super().acquire()` succeeded has to release that slot itself. The library cannot
-  know that there is one.
-- Code that calls `Command.prepare` directly has to release the slot itself, as today.
-- `app_commands` groups that are not in a cog share a cooldown between their instances, as today: the decorator does not
-  belong to any cog.
+- A subclass of `MaxConcurrency` whose `acquire` fails after `super().acquire()` succeeded has to release that slot
+  itself. The library cannot know that there is one.
+- Code that calls `Command.prepare` directly has to release the slot itself. An override of `Command.invoke` that calls
+  `prepare` and then `hooked_wrapped_callback` without a record gets the slot released when the callback ends. If it fails
+  between the two, the slot is lost.
+- If a subclass of `MaxConcurrency` or `CooldownMapping` has further constructor arguments with default values, copies get
+  the default values. If its constructor cannot be called like that of the base class, copies share its own mutable
+  attributes. Such a class can override `copy`.
+- `app_commands` groups that are not in a cog share a cooldown between their instances: the decorator does not belong to
+  any cog.
 
 ## Looked like bugs, but aren't
 
-`repro/not_bugs.py` shows the first three. `repro/must_hold.py` shows other things that work today and that a fix can break:
-nested invocations, overrides of `prepare` and of `MaxConcurrency`, cooldowns shared on purpose, and removed cogs.
+`tests/test_ext_commands_limits.py` has tests for the first three. It also tests other things that a fix can break: nested
+invocations, overrides of `prepare`, `invoke` and `MaxConcurrency`, cooldowns shared on purpose, and removed cogs.
 
 - **Cancelling a woken waiter** does not lose the wake-up. The `except` block in `_Semaphore.acquire` wakes the next one.
 - **Text and slash use of a hybrid command** in a cog, also in groups, share one limit. The copies are linked correctly.
-- **A message sent during a cooldown is refused, even if the cooldown is over when its turn comes** (`wait=True`). Cooldowns
-  are measured with message times on purpose. The reported `retry_after` counts from the time the message was sent.
+- **A message sent during a cooldown is refused, even if the cooldown is over when its turn comes** (`wait=True`).
+  Cooldowns are measured with message times on purpose. The reported `retry_after` counts from the time the message was
+  sent.
 - **Waiters that do not run in the order they came.** The docs only say that the command waits "for the queue to be over".
   The bug is that a waiter can wait forever.
 - **A group and its subcommand** never hold slots at the same time. `Group.invoke` releases the group's slot before it
@@ -231,26 +235,28 @@ java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC -lncheck final -coverage 1 -c
 
 python run_all.py "java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC"      # all configs, one after another
 python mutations.py "java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC"    # can the properties fail?
-python repro/run_all.py                                                     # with the library installed; no network
 ```
 
-To see the fixes: apply `fixes.patch` to a copy of the repository, and run `repro/run_all.py` and `repro/after_fixes.py`
-with that copy in `PYTHONPATH`. The bug scripts then print `NOT REPRODUCED`. `after_fixes.py` checks what happens instead, and
-fails without the patch.
+The tests of the library, from the root of the repository:
+
+```
+python -m pytest tests/test_ext_commands_limits.py          # one or more tests for each bug, with a real Bot and fake events
+python -m pytest tests/test_ext_commands_end_to_end.py      # a Bot that is logged in to a fake Discord on 127.0.0.1
+```
 
 ### Is the model empty or too small?
 
 - `-coverage 1` shows that every action is taken, in both models, except two. `Update` does nothing once
-  `UpdateDropsLimiter` is fixed, and `NestedInvoke` only does something with one shared record. So they are only enabled in
-  the configs that show those mistakes.
+  `UpdateDropsLimiter` is fixed, and `NestedInvoke` only does something with one shared record. So they are only enabled
+  in the configs that show those mistakes.
 - `mutations.py` breaks a model in one place and checks that the right property notices. It covers `SlotsAccounted`,
-  `NoLostWakeup`, `NoDeadFutures`, `EveryInvocationEnds`, `CooldownRespected` with `rate` 2, `RefusedForAReason`, and the plain `setdefault`.
-  `EveryMessageDecided` and `WokenWaiterRuns` are not covered.
+  `NoLostWakeup`, `NoDeadFutures`, `EveryInvocationEnds`, `CooldownRespected` with `rate` 2, `RefusedForAReason`, and the
+  plain `setdefault`. `EveryMessageDecided` and `WokenWaiterRuns` are not covered.
 - Three tasks are one that holds a slot, one that waits and one that arrives. Every bug found needs at most three. With
   `number` 2, two holders and two waiters need four tasks. `FourTasks.cfg` has them and finds nothing new. Tasks repeat
   without end, so runs are not bounded in length.
-- Two keys are enough for "release under another key", and two instances for "limited by another instance". Once the limiters
-  are separate, an instance is like a further key. That is why `TwoInstances.cfg` has as many states as
+- Two keys are enough for "release under another key", and two instances for "limited by another instance". Once the
+  limiters are separate, an instance is like a further key. That is why `TwoInstances.cfg` has as many states as
   `CommandConcurrency.cfg`.
 - Three messages show each cooldown bug with `rate` 1. With `rate` 2, `LastGoesBack` needs four: two uses, a late older
   message, and one more use. `CooldownRateTwo.cfg` has them.
@@ -266,24 +272,22 @@ fails without the patch.
 - Everything runs on one event loop thread. An action is the code between two awaits that really suspend.
   `MaxConcurrency.release` is a coroutine, but never suspends.
 - The model allows any number of steps between waking a waiter and running it. In asyncio it is at most about one loop
-  iteration. So the model has more orders than reality. That is why each bug was also reproduced in the library.
+  iteration. So the model has more orders than reality. That is why each bug also has a test with the real library.
 - Discord's clock never goes back.
 
 ## Left out
 
 - `after_invoke` hooks and error handlers do nothing in the model except take time.
 - Nested invocations as invocations of their own. The model has one per task, and `NestedInvoke` is only what a nested one
-  can do to the outer one. `repro/must_hold.py` and `repro/after_fixes.py` run real ones.
+  can do to the outer one. `tests/test_ext_commands_limits.py` has real ones, also of the same command.
 - Cooldown keys that change: each use computes its key once, so nothing has to match later.
 - A local clock that is behind. The cleanup then only keeps buckets longer.
 - One limiter object or decorator object that the user gives to several commands. They share it on purpose, which
-  `repro/must_hold.py` checks. For the models, they are one command.
-- `Command.update` with a new limiter while the command runs. `repro/after_fixes.py` checks it. For a moment, holders of the
+  the tests check. For the models, they are one command.
+- `Command.update` with a new limiter while the command runs. A test checks it. For a moment, holders of the
   old and the new limiter run together.
-- `Command.update` also removes checks that were added with a decorator above `@command`, for example `is_owner()`. That is
-  not about limits, so neither the models nor `fixes.patch` have it.
 - Rounding. With a `per` that a float cannot hold exactly, such as 0.1, a window can end a fraction of a microsecond early
   or late.
-- A callback that invokes its own command with `Command.invoke` while it holds the slot. With `wait=True` and `number=1` it
-  waits for itself, like any lock that is not reentrant.
+- A callback that invokes its own command with `Command.invoke` while it holds the slot. With `wait=True` and `number=1`
+  it waits for itself, like any lock that is not reentrant.
 - Buckets that no later use cleans up. The cache is cleaned only when the command is used, so entries stay until then.

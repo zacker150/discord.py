@@ -260,12 +260,12 @@ def wrap_callback(coro: Callable[P, Coro[T]], /) -> Callable[P, Coro[Optional[T]
 
 
 class _Invocation:
-    """Owns the max_concurrency slots of one invocation of a command, from prepare to the end of the callback.
+    """Owns the max_concurrency slot of one invocation of a command, from prepare to the end of the callback.
 
-    Leaving the context manager releases what is left, whatever happened since prepare acquired it.
+    Leaving the context manager releases it if that has not happened yet, whatever happened since prepare acquired it.
     """
 
-    __slots__ = ('command', 'ctx', '_held')
+    __slots__ = ('command', 'ctx', '_claimed', '_held')
 
     # The invocation whose Command.prepare runs in this task. Not kept in the Context, since
     # hooks, callbacks and overrides of prepare can invoke other commands with the same one.
@@ -276,15 +276,18 @@ class _Invocation:
     def __init__(self, command: Command[Any, ..., Any], ctx: Context[Any]) -> None:
         self.command: Command[Any, ..., Any] = command
         self.ctx: Context[Any] = ctx
-        self._held: List[Tuple[MaxConcurrency, Context[Any]]] = []
+        self._claimed: bool = False
+        self._held: Optional[Tuple[MaxConcurrency, Context[Any]]] = None
 
     @classmethod
-    def current(cls, command: Command[Any, ..., Any], ctx: Context[Any]) -> _Invocation:
+    def claim(cls, command: Command[Any, ..., Any], ctx: Context[Any]) -> _Invocation:
+        """The invocation that a call of Command.prepare acquires for."""
         invocation = cls._preparing.get()
-        if invocation is not None and invocation.command is command:
-            return invocation
-        # prepare was called directly, then the caller has to release
-        return cls(command, ctx)
+        if invocation is None or invocation.command is not command or invocation._claimed:
+            # prepare was called directly, maybe inside of the command's own prepare. Then the caller has to release
+            invocation = cls(command, ctx)
+        invocation._claimed = True
+        return invocation
 
     async def __aenter__(self) -> Self:
         return self
@@ -303,16 +306,21 @@ class _Invocation:
     async def acquire(self, limiter: MaxConcurrency, ctx: Context[Any]) -> None:
         # For this application, context can be duck-typed as a Message
         await limiter.acquire(ctx)
-        self._held.append((limiter, ctx))
+        self._held = (limiter, ctx)
 
     async def release(self) -> None:
-        while self._held:
-            limiter, ctx = self._held.pop()
+        held, self._held, self._claimed = self._held, None, False
+        if held is not None:
+            limiter, ctx = held
             await limiter.release(ctx)
 
 
 def hooked_wrapped_callback(
-    command: Command[Any, ..., Any], ctx: Context[BotT], coro: Callable[P, Coro[T]], invocation: _Invocation, /
+    command: Command[Any, ..., Any],
+    ctx: Context[BotT],
+    coro: Callable[P, Coro[T]],
+    invocation: Optional[_Invocation] = None,
+    /,
 ) -> Callable[P, Coro[Optional[T]]]:
     @functools.wraps(coro)
     async def wrapped(*args: P.args, **kwargs: P.kwargs) -> Optional[T]:
@@ -328,7 +336,12 @@ def hooked_wrapped_callback(
             ctx.command_failed = True
             raise CommandInvokeError(exc) from exc
         finally:
-            await invocation.release()
+            if invocation is not None:
+                await invocation.release()
+            elif command._max_concurrency is not None:
+                # An override of invoke that called prepare directly
+                await command._max_concurrency.release(ctx)
+
             await command.call_after_hooks(ctx)
         return ret
 
@@ -1021,11 +1034,11 @@ class Command(_BaseCommand, Generic[CogT, P, T]):
         if not await self.can_run(ctx):
             raise CheckFailure(f'The check functions for command {self.qualified_name} failed.')
 
-        invocation = _Invocation.current(self, ctx)
-        if self._max_concurrency is not None:
-            await invocation.acquire(self._max_concurrency, ctx)
-
+        invocation = _Invocation.claim(self, ctx)
         try:
+            if self._max_concurrency is not None:
+                await invocation.acquire(self._max_concurrency, ctx)
+
             if self.cooldown_after_parsing:
                 await self._parse_arguments(ctx)
                 self._prepare_cooldowns(ctx)

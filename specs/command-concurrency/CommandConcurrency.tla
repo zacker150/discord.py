@@ -14,7 +14,8 @@
 (* of Python between two awaits that really suspend.  Awaiting             *)
 (* MaxConcurrency.release never suspends.                                  *)
 (*                                                                         *)
-(* Fixed is the set of bugs treated as fixed.  {} is the code as written.  *)
+(* Fixed is the set of bugs treated as fixed.  All of them: the library as *)
+(* it is now.  {}: the code "as written" at commit 6a4a72e4.               *)
 (***************************************************************************)
 EXTENDS Integers, Sequences, FiniteSets
 
