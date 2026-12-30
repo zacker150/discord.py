@@ -420,6 +420,59 @@ async def test_one_message_remembered_a_persistent_view_takes_over_all_messages(
     assert persistent.clicks == ['ok']
 
 
+# SharedDynamic
+
+
+@on_fake_clock
+async def test_shared_dynamic_a_registered_class_stays_for_another_view(d):
+    d.client.add_dynamic_items(Counter)
+    message = await d.send(Clicks(dynamic=[Counter(1)]))
+    other = Clicks('ok', dynamic=[Counter(2)])
+    await d.send(other)
+    other.stop()
+    await d.click(message.id, 'counter:1')
+    assert Counter.clicks == ['counter:1']
+
+
+@on_fake_clock
+async def test_shared_dynamic_a_registered_class_stays_without_a_view(d):
+    old_view = Clicks('ok', dynamic=[Counter(1)])
+    old = await d.send(old_view)
+    old_view.stop()
+    d.client.add_dynamic_items(Counter)
+    other = Clicks('ok', dynamic=[Counter(2)])
+    await d.send(other)
+    other.stop()
+    await d.click(old.id, 'counter:1')
+    assert Counter.clicks == ['counter:1']
+
+
+@on_fake_clock
+async def test_shared_dynamic_a_class_leaves_with_its_last_view(d):
+    one, two = Clicks('ok', dynamic=[Counter(1)]), Clicks('ok', dynamic=[Counter(2)])
+    await d.send(one)
+    await d.send(two)
+    one.stop()
+    assert '_dynamic_items' in d.anything_stored()
+    two.stop()
+    assert d.anything_stored() == {}
+
+
+@pytest.mark.parametrize('how', ['stop', 'edit'])
+@on_fake_clock
+async def test_shared_dynamic_the_other_view_keeps_its_dynamic_button(d, how):
+    one, two = Clicks('ok', dynamic=[Counter(1)]), Clicks('ok', dynamic=[Counter(2)])
+    message = await d.send(one)
+    other = await d.send(two)
+    if how == 'stop':
+        two.stop()
+    else:
+        two.remove_item(two.children[1])
+        await other.edit(view=two)
+    await d.click(message.id, 'counter:1')
+    assert Counter.clicks == ['counter:1']
+
+
 # Known limits, and behavior that looks like a bug
 
 
