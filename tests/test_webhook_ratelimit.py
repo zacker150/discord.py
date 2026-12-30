@@ -21,6 +21,7 @@ from discord.webhook import async_ as async_module
 from discord.webhook.async_ import AsyncWebhookAdapter, async_context
 from fake_webhooks import (
     BODY,
+    HTML_429,
     JSON,
     OK,
     TOKEN,
@@ -640,3 +641,29 @@ def test_text_of_normal_errors(body, text):
     code = body.get('code', 0) if isinstance(body, dict) else 0
     assert (error.text, error.code) == (text, code)
     assert str(error) == f'400 fake (error code: {code})' + (f': {text}' if text else '')
+
+
+# -- Bad429Body
+
+
+BAD_429 = [
+    HTML_429,
+    *((429, HTML_429[1] | JSON, body) for body in ('{"retry_after": null}', '{"retry_after": "1"}', '{}', *ODD_BODIES)),
+]
+
+
+@pytest.mark.parametrize('reply', BAD_429, ids=lambda reply: reply[2])
+def test_429_without_a_time_async(reply):
+    @run
+    async def main():
+        with pytest.raises(discord.HTTPException):
+            await fetch(FakeSession(reply))
+
+    main()
+
+
+@pytest.mark.parametrize('reply', BAD_429, ids=lambda reply: reply[2])
+def test_429_without_a_time_sync(monkeypatch, reply):
+    fake_time(monkeypatch)
+    result = in_thread(sync_webhook(FakeSyncSession(reply)).fetch)
+    assert isinstance(result, discord.HTTPException), repr(result)

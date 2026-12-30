@@ -684,6 +684,12 @@ def _parse_ratelimit_header(request: Any, *, use_clock: bool = False) -> float:
         return float(reset_after)
 
 
+def _parse_retry_after(data: Any) -> Optional[float]:
+    """The ``retry_after`` in the body of a 429, or ``None`` if there is no number."""
+    retry_after = data.get('retry_after') if isinstance(data, dict) else None
+    return retry_after if isinstance(retry_after, (int, float)) else None
+
+
 async def maybe_coroutine(f: MaybeAwaitableFunc[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
     r"""|coro|
 

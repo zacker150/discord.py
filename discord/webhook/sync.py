@@ -181,11 +181,11 @@ class WebhookAdapter:
                             return data
 
                         if response.status_code == 429:
-                            if not response.headers.get('Via'):
+                            retry_after = utils._parse_retry_after(data)
+                            if not response.headers.get('Via') or retry_after is None:
                                 raise HTTPException(response, data)
                             fmt = 'Webhook ID %s is rate limited. Retrying in %.2f seconds.'
 
-                            retry_after: float = data['retry_after']  # type: ignore
                             self._resets.delay_by(bucket, retry_after, time.monotonic())
                             # A logging handler may send to this webhook from here, and be limited too.
                             if not self._logging:

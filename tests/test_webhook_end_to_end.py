@@ -12,7 +12,7 @@ import pytest
 import requests
 
 import discord
-from fake_webhooks import JSON, TOKEN, WebhookServer, in_thread, limited, sync_webhook
+from fake_webhooks import HTML_429, JSON, TOKEN, WebhookServer, in_thread, limited, sync_webhook
 
 both = pytest.mark.parametrize('kind', ['async', 'sync'])
 
@@ -136,3 +136,10 @@ def test_error_with_an_odd_body(kind, body):
     with WebhookServer((404, JSON, body)) as server:
         error = send(kind, server, 'hi')
     assert type(error) is discord.NotFound, repr(error)
+
+
+@both
+def test_429_from_a_proxy(kind):
+    with WebhookServer(HTML_429) as server:
+        error = send(kind, server, 'hi')
+    assert type(error) is discord.HTTPException and error.text == HTML_429[2], repr(error)
