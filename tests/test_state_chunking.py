@@ -9,6 +9,7 @@ import pytest
 from fake_gateway import World, finishes, run, scenario, settle
 
 BIG = 300  # Members. The guild is large, so the library asks for them.
+OTHER_SHARD = 1 << 22  # A guild of shard 1 if there are two shards.
 
 
 @scenario
@@ -161,3 +162,232 @@ async def test_start_up_waits_for_the_rate_limit(shards):
         assert w.count('guild_available', 1) == 0
         await asyncio.sleep(3)
         assert w.count('guild_available', 1) == 1 and w.count('guild_available', 2) == 1 and w.client.is_ready()
+
+
+# Requests without an answer
+
+
+@pytest.mark.parametrize('shards', [None, 1])
+@scenario
+async def test_request_is_lost_and_the_session_resumed(shards):
+    async with World(shards=shards) as w:
+        await w.log_in(1)
+        w.ws[0].socket.blackhole = True
+        task = w.chunk()
+        await settle()
+        w.connect()
+        await w.resumed()
+        await asyncio.sleep(31)
+        assert len(w.requests()) == 1
+        await w.answer(w.requests()[0])
+        assert await finishes(task) and len(task.result()) == 3
+
+
+@scenario
+async def test_request_is_refused():
+    async with World() as w:
+        await w.log_in(1)
+        task = w.chunk()
+        await settle()
+        await w.rate_limited(w.requests()[0], 20.5)
+        await asyncio.sleep(20.4)
+        assert len(w.requests()) == 1
+        await asyncio.sleep(0.2)
+        assert len(w.requests()) == 2
+        await w.answer(w.requests()[1])
+        assert await finishes(task) and len(task.result()) == 3
+
+
+@scenario
+async def test_restart_within_30_seconds():
+    """Discord refuses the requests of the start-up. The members come later."""
+    async with World() as w:
+        await w.ready(1)
+        await w.guild_create(1, members=BIG)
+        await settle()
+        await w.rate_limited(w.requests()[0], 25)
+        await asyncio.sleep(60)
+        assert w.client.is_ready()
+        await w.answer(w.requests()[1])
+        assert w.client.get_guild(1).get_member(3)
+
+
+@scenario
+async def test_guild_was_unavailable():
+    """The guild goes down before it answers."""
+    async with World() as w:
+        await w.log_in(1)
+        task = w.chunk()
+        await settle()
+        await w.guild_down(1)
+        await asyncio.sleep(600)
+        await w.guild_create(1, members=BIG)
+        await asyncio.sleep(60)
+        assert len(w.requests()) == 2
+        await w.answer(w.requests()[1])
+        assert await finishes(task) and len(task.result()) == 3
+
+
+@scenario
+async def test_answer_comes_after_the_resumed():
+    """The request did arrive, so it isn't sent again."""
+    async with World() as w:
+        await w.log_in(1)
+        task = w.chunk()
+        await settle()
+        request = w.requests()[0]
+        w.connect()
+        await w.resumed()
+        await asyncio.sleep(5)
+        await w.answer(request)
+        await asyncio.sleep(60)
+        assert len(task.result()) == 3 and w.requests() == [] and w.state._chunk_requests == {}
+
+
+@scenario
+async def test_half_an_answer_is_forgotten():
+    """The connection is lost between two chunks. No member is listed twice."""
+    async with World() as w:
+        await w.log_in(1)
+        task = w.chunk()
+        await settle()
+        old = w.requests()[0]
+        await w.answer(old, ids=[1, 2], count=2)
+        w.connect()
+        await w.resumed()
+        await asyncio.sleep(31)
+        await w.answer(old, ids=[3], index=1, count=2)  # Too late
+        await settle()
+        assert not task.done()
+        await w.answer(w.requests()[0], ids=[1, 2], count=2)
+        await w.answer(w.requests()[0], ids=[3], index=1, count=2)
+        await settle()
+        assert sorted(member.id for member in task.result()) == [1, 2, 3]
+
+
+@scenario
+async def test_request_on_the_new_connection():
+    """It was sent before the RESUMED, but on the connection that is resumed."""
+    async with World() as w:
+        await w.log_in(1)
+        w.connect()
+        task = w.chunk()
+        await settle()
+        await w.resumed()
+        await asyncio.sleep(60)
+        assert len(w.requests()) == 1
+        await w.answer(w.requests()[0])
+        assert await finishes(task)
+
+
+@scenario
+async def test_at_most_one_request_in_30_seconds():
+    """Discord's limit for each guild holds, however often the connection is lost."""
+    async with World() as w:
+        await w.log_in(1)
+        w.chunk()
+        await settle()
+        for _ in range(20):
+            w.connect()
+            await w.resumed()
+            await asyncio.sleep(1.4)  # 28 s in total
+            assert w.requests() == []
+        await asyncio.sleep(3)
+        assert len(w.requests()) == 1
+
+
+@scenario
+async def test_other_shards_do_not_ask_again():
+    async with World(shards=2) as w:
+        await w.ready(1, shard=0)
+        await w.ready(OTHER_SHARD, shard=1)
+        await w.guild_create(1, members=1, shard=0)
+        await w.guild_create(OTHER_SHARD, members=1, shard=1)
+        await asyncio.sleep(10)
+        w.chunk(1), w.chunk(OTHER_SHARD)
+        await settle()
+        w.connect(0)
+        await w.resumed(0)
+        await asyncio.sleep(60)
+        assert len(w.requests(0)) == 1 and len(w.requests(1)) == 1
+        w.connect(1)
+        await w.resumed(1)
+        await asyncio.sleep(60)
+        assert len(w.requests(0)) == 1 and len(w.requests(1)) == 1
+
+
+@scenario
+async def test_held_send_moves_to_the_new_connection():
+    """The rate limiter of the old connection held it back when the connection was lost."""
+    async with World() as w:
+        await w.log_in(1)
+        w.use_up_rate_limit()
+        task = w.chunk()
+        await settle()
+        await w.ws[0].close()
+        w.connect()
+        await w.resumed()
+        await settle()
+        assert len(w.requests()) == 1
+        await w.answer(w.requests()[0])
+        assert await finishes(task)
+
+
+@scenario
+async def test_query_members_is_not_sent_again():
+    """It has a timeout instead."""
+    async with World() as w:
+        await w.log_in(1)
+        task = asyncio.create_task(w.client.get_guild(1).query_members('a'))
+        await settle()
+        w.connect()
+        await w.resumed()
+        await asyncio.sleep(60)
+        assert w.requests() == [] and isinstance(task.exception(), asyncio.TimeoutError)
+
+
+@scenario
+async def test_connection_is_down_when_a_request_is_due_again():
+    async with World() as w:
+        await w.log_in(1)
+        task = w.chunk()
+        await settle()
+        await w.rate_limited(w.requests()[0], 10)
+        w.ws[0].socket.broken = True
+        assert await finishes(task) and isinstance(task.exception(), ConnectionResetError)
+        w.connect()
+        task = w.chunk()
+        await settle()
+        await w.answer(w.requests()[0])
+        assert await finishes(task) and len(task.result()) == 3
+
+
+@pytest.mark.parametrize('change', ['opcode', 'nonce', 'no nonce', 'guild', 'twice', 'query'])
+@scenario
+async def test_details_of_rate_limited(change):
+    async with World() as w:
+        await w.log_in(1)
+        guild = w.client.get_guild(1)
+        task = asyncio.create_task(guild.query_members('a') if change == 'query' else guild.chunk())
+        await settle()
+        data = {'opcode': 8, 'retry_after': 5.0, 'meta': {'guild_id': '1', 'nonce': w.requests()[0]['nonce']}}
+        again = change in ('no nonce', 'twice')
+        if change == 'opcode':
+            data.update(opcode=4, meta={})
+        elif change == 'nonce':
+            data['meta']['nonce'] = 'another'
+        elif change == 'no nonce':
+            del data['meta']['nonce']
+        elif change == 'guild':
+            data['meta']['guild_id'] = '7'
+        elif change == 'twice':
+            await w.event('RATE_LIMITED', data)
+        await w.event('RATE_LIMITED', data)
+        await asyncio.sleep(10)
+        assert len(w.requests()) == 1 + again
+        if change == 'query':
+            with pytest.raises(asyncio.TimeoutError):
+                await task
+        else:
+            await w.answer(w.requests()[-1])
+            assert await finishes(task)

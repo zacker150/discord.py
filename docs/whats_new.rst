@@ -59,6 +59,9 @@ Starting up and loading members:
   ends before its send returns.
 - Send the request of :meth:`Guild.chunk` even if the first of several callers is
   cancelled. If the send fails, all of them get the error.
+- Request the members of a guild again if Discord refused the request because of its
+  rate limit, or if it may be lost because the session was resumed or the guild
+  was unavailable.
 
 .. _vp2p7p1:
 

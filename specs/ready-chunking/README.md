@@ -137,6 +137,17 @@ The first two use the real client, state, `DiscordWebSocket` and send limit. Onl
 - With shards, `on_ready` comes even if a shard's ready task failed.
 - A guild that arrives while others load their members is announced at once, so possibly before `on_ready`.
 - `chunk()` raises the error of a failed send for every caller, not only the first. The others used to wait forever.
+- `chunk()` can take up to 30 s longer after a RESUMED, and `retry_after` longer after a RATE_LIMITED. It used to never end.
+
+### Known limits
+
+- **No signal, no retry.** If Discord drops a request on a healthy connection, for a guild that is up, without
+  RATE_LIMITED, nothing tells the library. `chunk()` then waits until the session, the guild or the client changes. Nobody
+  has observed this. A caller can use `asyncio.wait_for`.
+- **An unavailable guild.** `chunk()` for a guild in an outage may wait until the guild is back.
+- **A connection that is down.** `chunk()` raises the connection's error if its request is due while no connection is open.
+- **Slow answers.** If an answer takes longer than 30 s and the session is resumed meanwhile, the request starts over.
+- **`query_members()`** isn't sent again. It keeps its 30 s timeout.
 
 ## Looked like bugs, but aren't
 

@@ -137,3 +137,39 @@ async def test_guild_that_arrives_late(monkeypatch):
             await server.members(server.requests[0])
             await server.until(client.is_ready)
             assert ('guild_available', 1) in client.events and ('guild_available', 2) in client.events
+
+
+@pytest.mark.asyncio
+async def test_member_request_is_refused_once(monkeypatch):
+    """As for a bot that restarts within 30 seconds."""
+    async with GuildServer.run(monkeypatch) as server:
+        server.listed[0] = [1]
+        client = discord.Client(**OPTIONS)
+        async with server.started(client):
+            await server.guild(1, members=300)
+            await server.until(lambda: server.requests)
+            meta = {'guild_id': '1', 'nonce': server.requests[0]['nonce']}
+            await server.event('RATE_LIMITED', {'opcode': 8, 'retry_after': 0.2, 'meta': meta})
+            await server.until(lambda: len(server.requests) == 2)
+            await server.members(server.requests[1])
+            await server.until(client.is_ready)
+            assert client.get_guild(1).get_member(2)
+
+
+@pytest.mark.asyncio
+async def test_connection_is_lost_with_the_member_request(monkeypatch):
+    async with GuildServer.run(monkeypatch) as server:
+        server.listed[0] = [1]
+        client = discord.Client(**OPTIONS)
+        async with server.started(client):
+            await server.guild(1, members=300)
+            await server.until(lambda: server.requests)
+            for request in client._connection._chunk_requests.values():
+                await server.until(lambda: request.sent_at is not None)
+                request.sent_at -= 30  # As if it had been sent 30 seconds ago
+            await server.sockets[0].close(code=4000)
+            await server.until(lambda: len(server.requests) == 2)
+            assert ('resumed',) in client.events and server.identified == [0]
+            await server.members(server.requests[1])
+            await server.until(client.is_ready)
+            assert client.get_guild(1).get_member(2)
