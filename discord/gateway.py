@@ -258,8 +258,13 @@ class VoiceKeepAliveHandler(KeepAliveHandler):
 
 
 class DiscordClientWebSocketResponse(aiohttp.ClientWebSocketResponse):
+    # The first code asked for. Whoever sends the close frame uses it
+    _requested_code: Optional[int] = None
+
     async def close(self, *, code: int = 4000, message: bytes = b'') -> bool:
-        return await super().close(code=code, message=message)
+        if self._requested_code is None:
+            self._requested_code = code
+        return await super().close(code=self._requested_code, message=message)
 
 
 DWS = TypeVar('DWS', bound='DiscordWebSocket')

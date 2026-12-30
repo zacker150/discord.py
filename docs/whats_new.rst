@@ -90,6 +90,11 @@ Starting up and loading members:
 - Cache the members if ``Guild.chunk(cache=True)`` is called while a call without
   ``cache`` runs.
 
+Connecting, reconnecting and closing:
+
+- Tell Discord that the session is over when the client closes. The bot could look
+  online for a while after it.
+
 .. _vp2p7p1:
 
 v2.7.1
