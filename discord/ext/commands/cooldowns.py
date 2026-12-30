@@ -225,6 +225,8 @@ class _Semaphore:
             if not future.cancelled():
                 # release gave us the slot, so pass it on
                 self.release()
+            elif future in self._waiters:
+                self._waiters.remove(future)
             raise
         return True
 
@@ -276,7 +278,11 @@ class MaxConcurrency:
         except KeyError:
             self._mapping[key] = sem = _Semaphore(self.number)
 
-        acquired = await sem.acquire(wait=self.wait)
+        try:
+            acquired = await sem.acquire(wait=self.wait)
+        except:
+            self._forget_unused(key, sem)
+            raise
         if not acquired:
             raise MaxConcurrencyReached(self.number, self.per)
 
@@ -297,8 +303,7 @@ class MaxConcurrency:
         else:
             sem.release()
 
-        if sem.value >= self.number:
-            del self._mapping[key]
+        self._forget_unused(key, sem)
 
     def _take_key(self, message: Union[Message, Context[Any]]) -> Any:
         if isinstance(message, Context):
@@ -309,3 +314,7 @@ class MaxConcurrency:
                     message._concurrency_keys = keys[:index] + keys[index + 1 :]
                     return key
         return self.get_key(message)
+
+    def _forget_unused(self, key: Any, sem: _Semaphore) -> None:
+        if sem.value >= self.number and self._mapping.get(key) is sem:
+            del self._mapping[key]

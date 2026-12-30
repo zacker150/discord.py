@@ -13,7 +13,17 @@ from discord.ext import commands
 from discord.ext.commands.core import hooked_wrapped_callback
 import pytest
 
-from fake_discord import CATEGORY_B, HIGH_ROLE, LOW_ROLE, NOW, THREAD, FakeBot, seconds, settle
+from fake_discord import (
+    CATEGORY_B,
+    GUILD,
+    HIGH_ROLE,
+    LOW_ROLE,
+    NOW,
+    THREAD,
+    FakeBot,
+    seconds,
+    settle,
+)
 
 BucketType = commands.BucketType
 
@@ -368,6 +378,32 @@ async def test_waiter_that_is_cancelled_after_its_turn_came_passes_the_slot_on(k
     asyncio.get_running_loop().call_soon(bot.tasks[2].cancel)
     await settle()
     assert bot.running == {3}
+
+
+@pytest.mark.asyncio
+async def test_cancelled_waiters_leave_nothing_behind():
+    bot = await FakeBot.create()
+
+    @bot.command()
+    @commands.max_concurrency(1, BucketType.guild, wait=True)
+    async def work(ctx):
+        await bot.body(ctx)
+
+    bot.remember_tasks(work)
+    for user in (1, 2, 3):
+        await invoke(bot, 'text', 'work', user)
+    bot.finish(1)
+    asyncio.get_running_loop().call_soon(lambda: [bot.tasks[user].cancel() for user in (2, 3)])
+    await settle()
+    assert bot.order == [1]
+    assert slots(work) == {}
+
+    await invoke(bot, 'text', 'work', 1)
+    for user in range(2, 12):
+        await invoke(bot, 'text', 'work', user)
+        bot.tasks[user].cancel()
+        await settle()
+    assert len(slots(work)[GUILD]._waiters) == 0
 
 
 @pytest.mark.asyncio
