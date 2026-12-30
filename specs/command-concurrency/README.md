@@ -151,11 +151,15 @@ repository with `python -m pytest tests`.
 ### Behavior that differs from `6a4a72e4`
 
 - Waiting commands run in the order they came. A new one does not get a free slot before them.
+- `MaxConcurrency.release` gets the `Context` instead of its message, like `acquire`.
 
 ### Known limits
 
 - A subclass of `MaxConcurrency` whose `acquire` fails after `super().acquire()` succeeded has to release that slot
   itself. The library cannot know that there is one.
+- Code that calls `Command.prepare` directly has to release the slot itself. An override of `Command.invoke` that calls
+  `prepare` and then `hooked_wrapped_callback` without a record gets the slot released when the callback ends. If it fails
+  between the two, the slot is lost.
 
 ## Looked like bugs, but aren't
 

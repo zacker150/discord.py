@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 
 from discord.ext import commands
+from discord.ext.commands.core import hooked_wrapped_callback
 import pytest
 
 from fake_discord import FakeBot, settle
@@ -31,6 +32,17 @@ async def end(bot, user):
 
 
 text_and_slash = pytest.mark.parametrize('kind', ['text', 'slash'])
+
+
+class OldInvoke(commands.Command):
+    """Overrides invoke in the way the library itself used to do it."""
+
+    async def invoke(self, ctx):
+        await self.prepare(ctx)
+        ctx.invoked_subcommand = None
+        ctx.subcommand_passed = None
+        injected = hooked_wrapped_callback(self, ctx, self.callback)
+        await injected(*ctx.args, **ctx.kwargs)
 
 
 # max_concurrency
@@ -105,6 +117,86 @@ async def test_failed_invocation_does_not_free_a_slot(kind, reason):
     assert slots(work) == {}
 
 
+@text_and_slash
+@pytest.mark.asyncio
+async def test_prepare_override_that_fails_gives_the_slot_back(kind):
+    class Late(commands.HybridCommand):
+        async def prepare(self, ctx):
+            await super().prepare(ctx)
+            await inner.invoke(ctx)
+            if ctx.author.id == 2:
+                raise commands.CommandError
+            if ctx.author.id == 3:
+                asyncio.current_task().cancel()
+                await asyncio.sleep(0)
+
+    bot = await FakeBot.create()
+
+    @bot.command()
+    @commands.max_concurrency(1)
+    async def inner(ctx):
+        ...
+
+    @commands.max_concurrency(2)
+    async def work(ctx):
+        await bot.body(ctx)
+
+    command = Late(work, name='work')
+    bot.add_command(command)
+    # 1 runs all the time, so it would be noticed if a slot were given back twice
+    for user in (1, 2, 3, 4, 5):
+        await invoke(bot, kind, 'work', user)
+    assert bot.running == {1, 4}
+    for user in (1, 4):
+        await end(bot, user)
+    assert slots(command) == slots(inner) == {}
+
+
+@pytest.mark.asyncio
+async def test_prepare_override_may_use_another_task():
+    class Nested(commands.Command):
+        async def prepare(self, ctx):
+            await asyncio.wait_for(super().prepare(ctx), 5)
+
+    bot = await FakeBot.create()
+
+    @bot.command(cls=Nested)
+    @commands.max_concurrency(1)
+    async def work(ctx):
+        bot.order.append(ctx.author.id)
+
+    for user in (1, 2):
+        await invoke(bot, 'text', 'work', user)
+    assert bot.order == [1, 2]
+    assert slots(work) == {}
+
+
+@pytest.mark.asyncio
+async def test_prepare_override_may_try_again():
+    class Patient(commands.Command):
+        async def prepare(self, ctx):
+            try:
+                await super().prepare(ctx)
+            except commands.MaxConcurrencyReached:
+                await end(bot, 1)
+                await super().prepare(ctx)
+
+    bot = await FakeBot.create()
+
+    @bot.command(cls=Patient)
+    @commands.max_concurrency(1)
+    async def work(ctx):
+        await bot.body(ctx)
+
+    await invoke(bot, 'text', 'work', 1)
+    bot.message('!work', 2)
+    for _ in range(3):
+        await settle()
+    assert bot.running == {2}
+    await end(bot, 2)
+    assert slots(work) == {}
+
+
 @pytest.mark.asyncio
 async def test_hooks_and_callbacks_may_invoke_other_commands():
     bot = await FakeBot.create()
@@ -165,6 +257,25 @@ async def test_failed_prepare_inside_prepare_keeps_the_outer_slot(kind, same_con
     assert slots(work) == {}
 
 
+@pytest.mark.asyncio
+async def test_invoke_override_that_does_not_know_about_invocations():
+    bot = await FakeBot.create()
+
+    @bot.command(cls=OldInvoke)
+    @commands.max_concurrency(1)
+    async def work(ctx):
+        await bot.body(ctx)
+
+    for user in (1, 2):
+        await invoke(bot, 'text', 'work', user)
+    assert bot.running == {1}
+    assert bot.error_types == [commands.MaxConcurrencyReached]
+    await end(bot, 1)
+    assert slots(work) == {}
+    await invoke(bot, 'text', 'work', 3)
+    assert bot.running == {3}
+
+
 @text_and_slash
 @pytest.mark.asyncio
 async def test_cancelled_waiter_gives_no_slot_away(kind):
@@ -220,3 +331,30 @@ async def test_limiter_accepts_messages():
         await limiter.acquire(message)
     await limiter.release(message)
     await limiter.acquire(message)
+
+
+@pytest.mark.asyncio
+async def test_limiter_subclass_can_override_acquire_and_release():
+    calls = []
+
+    class Limiter(commands.MaxConcurrency):
+        async def acquire(self, message):
+            calls.append('acquire')
+            if message.author.id == 2:
+                raise commands.MaxConcurrencyReached(self.number, self.per)
+            await super().acquire(message)
+
+        async def release(self, message):
+            calls.append('release')
+            await super().release(message)
+
+    bot = await FakeBot.create()
+
+    @bot.command(max_concurrency=Limiter(1, per=BucketType.default, wait=False))
+    async def work(ctx):
+        calls.append('body')
+
+    for user in (1, 2):
+        await invoke(bot, 'text', 'work', user)
+    assert calls == ['acquire', 'body', 'release', 'acquire']
+    assert slots(work) == {}
