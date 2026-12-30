@@ -43,6 +43,8 @@ Answering interactions:
   again. It ran twice.
 - Call :meth:`app_commands.CommandTree.on_error` and :func:`.on_command_error` even if
   the command's own error handler raises.
+- Raise :exc:`InteractionResponded` if a message or modal of another task is accepted
+  while the request is under way. It is an :exc:`HTTPException` too, as before.
 
 The fork requires Python 3.10 or newer and validates CI on Python 3.14.
 Install the ``voice`` extra for DAVE support. Free-threaded Python is not yet

@@ -8,9 +8,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
 import functools
 import gc
 import logging
+import pickle
 import time
 
 import discord
@@ -153,6 +155,135 @@ async def dispatch(bot, interaction, raises=()):
         errors += [r for r in await asyncio.gather(*tasks, return_exceptions=True) if isinstance(r, BaseException)]
     assert [type(error) for error in errors] == list(raises), errors
     return errors
+
+
+def is_plain_refusal(result):
+    """The HTTPException for "already acknowledged", and not an InteractionResponded."""
+    return isinstance(result, discord.HTTPException) and result.code == 40060 and not is_responded(result)
+
+
+def is_responded(result):
+    return isinstance(result, discord.InteractionResponded)
+
+
+class Modal(discord.ui.Modal, title='modal'):
+    name = discord.ui.TextInput(label='name')
+
+
+# ---- a response that loses to another one (InFlight) ----
+
+RESPONSES = {
+    'message': lambda response: response.send_message('hi'),
+    'private message': lambda response: response.send_message('hi', ephemeral=True),
+    'edit': lambda response: response.edit_message(content='hi'),
+    'modal': lambda response: response.send_modal(Modal()),
+    'activity': lambda response: response.launch_activity(),
+    'defer': lambda response: response.defer(),
+    'thinking defer': lambda response: response.defer(thinking=True),
+}
+
+
+@pytest.mark.parametrize('loser', RESPONSES)
+@pytest.mark.parametrize('winner', ['message', 'private message', 'edit', 'modal', 'activity'])
+@fake_clock
+async def test_response_that_loses_to_a_message_raises_interaction_responded(winner, loser):
+    async with World(refused=[40060]) as w:
+        interaction = w.interaction('component')
+        won, error = await asyncio.gather(
+            outcome(RESPONSES[winner](interaction.response)), outcome(RESPONSES[loser](interaction.response))
+        )
+        assert won == 'returned'
+        assert is_responded(error)
+        assert error.interaction is interaction
+
+
+@fake_clock
+async def test_autocomplete_that_loses_raises_interaction_responded():
+    async with World(refused=[40060]) as w:
+        response = w.interaction('autocomplete').response
+        won, error = await asyncio.gather(outcome(response.autocomplete([])), outcome(response.autocomplete([])))
+        assert won == 'returned'
+        assert is_responded(error)
+
+
+async def lost_race():
+    async with World(refused=[40060]) as w:
+        response = w.interaction().response
+        _, error = await asyncio.gather(outcome(response.send_message('hi')), outcome(response.defer()))
+        return error
+
+
+@pytest.mark.parametrize('clause', [discord.InteractionResponded, discord.HTTPException, discord.ClientException])
+@fake_clock
+async def test_exception_of_a_lost_race_is_caught_by_either_clause(clause):
+    with pytest.raises(clause) as info:
+        raise await lost_race()
+    error = info.value
+    assert (error.status, error.code, error.text) == (400, 40060, 'Already acknowledged')
+    assert error.response.status == 400
+    assert str(error) == str(error.__cause__)
+    assert repr(error)
+
+
+class Reply:
+    def __init__(self, status):
+        self.status = status
+
+
+@pytest.mark.parametrize('duplicate', [copy.copy, copy.deepcopy, lambda error: pickle.loads(pickle.dumps(error))])
+@fake_clock
+async def test_exception_of_a_lost_race_can_be_copied(duplicate):
+    error = await lost_race()
+    error.interaction = None  # an Interaction cannot be pickled
+    error.response = Reply(error.response.status)  # neither can the reply of a client
+    copied = duplicate(error)
+    assert type(copied) is type(error)
+    assert is_responded(copied)
+    assert (str(copied), copied.code, copied.response.status) == (str(error), 40060, 400)
+
+
+@pytest.mark.parametrize('private', [False, True])
+@pytest.mark.parametrize('winner', ['defer', 'thinking defer'])
+@fake_clock
+async def test_response_that_loses_to_a_defer_raises_http_exception(winner, private):
+    """Guard. A follow-up in an `except InteractionResponded` could have the wrong visibility after a defer."""
+    async with World(refused=[40060]) as w:
+        response = w.interaction('component').response
+        _, error = await asyncio.gather(
+            outcome(RESPONSES[winner](response)), outcome(response.send_message('hi', ephemeral=private))
+        )
+        assert is_plain_refusal(error)
+
+
+@fake_clock
+async def test_private_defer_that_loses_raises_http_exception():
+    """Guard. The follow-ups would not be private."""
+    async with World(refused=[40060]) as w:
+        response = w.interaction().response
+        _, error = await asyncio.gather(outcome(response.send_message('hi')), outcome(response.defer(ephemeral=True)))
+        assert is_plain_refusal(error)
+
+
+@fake_clock
+async def test_refusal_after_the_response_time_stays_not_found():
+    """Guard."""
+    async with World(refused=[10062], late_code=10062) as w:
+        response = w.interaction().response
+        await asyncio.sleep(4)
+        assert isinstance(await outcome(response.send_message('hi')), discord.NotFound)
+
+
+# ---- one event that is delivered twice ----
+
+
+@fake_clock
+async def test_second_delivery_does_not_raise_interaction_responded():
+    """Guard. User code answers that with a follow-up."""
+    async with World(refused=[40060]) as w:
+        interaction = w.interaction()
+        twin = w.again(interaction)
+        await interaction.response.send_message('the answer')
+        assert is_plain_refusal(await outcome(twin.response.send_message('the answer')))
 
 
 # ---- commands that fail ----
@@ -472,3 +603,20 @@ async def test_cancelled_followup_does_not_block_the_deletion(timeout):
         await outcome(asyncio.wait_for(ctx.send('more'), timeout))
         await asyncio.sleep(60)
         assert ('delete', 204) in w.requests()
+
+
+@fake_clock
+async def test_translator_that_answers_does_not_hang():
+    """Guard. A lock in InteractionResponse would wait for itself here."""
+    async with World(refused=[40060]) as w:
+        interaction = w.interaction('autocomplete')
+
+        class Translator(app_commands.Translator):
+            async def translate(self, string, locale, context):
+                await interaction.response.autocomplete([])
+                return 'x'
+
+        await w.bot.tree.set_translator(Translator())
+        choice = app_commands.Choice(name=app_commands.locale_str('x'), value='x')
+        error = await outcome(asyncio.wait_for(interaction.response.autocomplete([choice]), 60))
+        assert isinstance(error, discord.HTTPException) and error.code == 40060

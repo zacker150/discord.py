@@ -130,6 +130,28 @@ async def connect(bot, *, raises=(), refused=0, limits=None):
 
 
 @pytest.mark.asyncio
+async def test_two_answers_to_a_click():
+    """The usual code for this: respond, or follow up after InteractionResponded."""
+    bot = Bot()
+
+    class Panel(discord.ui.View):
+        @discord.ui.button(custom_id='button')
+        async def button(self, interaction, button):
+            async def note(text):
+                try:
+                    await interaction.response.send_message(text)
+                except discord.InteractionResponded:
+                    await interaction.followup.send(text, ephemeral=True)
+
+            await asyncio.gather(interaction.response.edit_message(content='edited'), note('noted'))
+
+    async with connect(bot, refused=1) as w:
+        message = await bot.get_channel(CHANNEL).send('panel', view=Panel(timeout=None))
+        w.interact(w.api.click(time.time, message.id, 'button', guild_id=GUILD, channel_id=CHANNEL))
+        await w.shows('edited', '(private) noted')
+
+
+@pytest.mark.asyncio
 async def test_event_that_is_delivered_twice_is_answered_once():
     bot = Bot()
 
