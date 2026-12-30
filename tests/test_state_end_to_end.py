@@ -109,3 +109,13 @@ async def test_guild_that_a_new_session_does_not_list():
         del w.gateway.guilds['1']  # The event is lost
         await w.new_session()
         assert [guild.id for guild in w.client.guilds] == [2]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('shards', [None, 1])
+async def test_close_during_the_start_up(shards):
+    async with Online(1, shards=shards, guild_ready_timeout=GUILD_GAP) as w:
+        await w.client.close()
+        await w.task
+        await asyncio.sleep(1)
+        assert not w.client.is_ready() and w.count('ready') == 0

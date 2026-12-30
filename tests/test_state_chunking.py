@@ -540,3 +540,110 @@ async def test_no_request_for_a_removed_guild():
         w.arrive_now()
         await asyncio.sleep(10)
         assert w.requests() == [] and w.state._chunk_requests == {} and w.client.is_ready()
+
+
+@fake_clock
+async def test_close_while_chunk_waits():
+    async with World(1) as w:
+        await w.log_in()
+        task = w.chunk()
+        await settle()
+        await w.client.close()
+        assert await finishes(task)
+
+
+@pytest.mark.parametrize('kind', ['close', 'ready', 'removed'])
+def test_requests_end_at_any_moment(kind):
+    """Something ends all requests. Nobody waits forever, and nothing is left."""
+
+    async def main(ticks):
+        async with World(1) as w:
+            await w.log_in()
+            if kind == 'ready':  # The client has logged in again, but its READY isn't there yet
+                w.next(hold={'READY'})
+                w.wire().conn.signal(9, False)
+                await w.server.flush()
+                await until(lambda: w.server.wires[-1].held)
+                await settle()
+            w.slow_sends(lambda: asyncio.sleep(0.001))
+            guild = w.client.get_guild(1)
+            tasks = [w.chunk(), w.chunk(), asyncio.create_task(guild.query_members('a'))]
+            await turns(ticks)
+            if kind == 'close':
+                await w.client.close()
+            elif kind == 'ready':
+                await w.wire().release()
+            else:
+                w.gateway.delete(1, outage=False)
+                await w.server.flush()
+            done, pending = await asyncio.wait(tasks, timeout=29)
+            for task in done:
+                assert isinstance(task.exception(), (type(None), ConnectionResetError))
+            assert not pending
+            assert not [request for request in w.state._chunk_requests.values() if request.waiters]
+
+    for ticks in range(1, 13):
+        clock.run(main(ticks))
+
+
+@fake_clock
+async def test_overridden_close():
+    """A subclass that asks for members in close() before it calls the library's close()."""
+    async with World(1) as w:
+        await w.log_in()
+        close = w.client.close
+
+        async def overridden():
+            waiting = w.chunk()
+            await settle()
+            await close()
+            await waiting
+
+        w.client.close = overridden
+        assert await finishes(asyncio.create_task(w.client.close()), 5)
+        w.client.close = close
+
+
+@fake_clock
+async def test_chunk_after_close():
+    async with World(1) as w:
+        await w.log_in()
+        await w.client.close()
+        task = w.chunk()
+        assert await finishes(task) and isinstance(task.exception(), ConnectionResetError)
+        assert w.state._chunk_requests == {}
+
+
+@fake_clock
+async def test_guild_loads_as_the_client_closes():
+    """The last event before the end. The library's request fails, and isn't kept for a RESUMED that can't come."""
+    async with World() as w:
+        await w.log_in()
+        w.behave(hold={'GUILD_CREATE'})
+        await w.join(7, BIG)
+        (event,) = w.wire().held
+        close = w.client.http.close
+
+        async def close_http():
+            await close()
+            w.handle(event)
+
+        w.client.http.close = close_http
+        await w.client.close()
+        w.client.http.close = close
+        assert w.client.get_guild(7)
+        await asyncio.sleep(60)
+        assert w.state._chunk_requests == {}
+
+
+@fake_clock
+async def test_chunk_between_close_and_clear():
+    """The rate limiter holds a request that was made after close()."""
+    async with World(1) as w:
+        await w.log_in()
+        await w.client.close()
+        w.use_up_rate_limit()
+        task = w.chunk()
+        await settle()
+        w.client.clear()
+        assert await finishes(task, 1) and w.state._chunk_requests == {}

@@ -276,3 +276,110 @@ async def test_guild_that_a_new_session_does_not_list():
         assert sorted(guild.id for guild in w.client.guilds) == [2, OTHER_SHARD]
         assert not w.client.get_guild(OTHER_SHARD).unavailable
         assert w.count('guild_remove', 1) == 0
+
+
+@either_client
+@fake_clock
+async def test_close_before_ready(shards):
+    async with World(1, shards=shards) as w:
+        await settle()
+        w.events.clear()
+        await w.client.close()
+        await asyncio.sleep(60)
+        assert not w.client.is_ready() and {*w.events} <= {('disconnect',), ('shard_disconnect', 0)}
+
+
+@pytest.mark.parametrize('shards', [None, 1, 2])
+@fake_clock
+async def test_no_ready_while_closing(shards):
+    """Closing the socket takes a while. The client would become ready in that time."""
+    async with World(shards=shards, guild_ready_timeout=8) as w:
+        gate = asyncio.Event()
+        for shard in range(shards or 1):
+            w.behave(shard, close_gate=gate)
+        await asyncio.sleep(1)  # Shard 0 got its READY 5 seconds before shard 1
+        asyncio.get_running_loop().call_later(10, gate.set)
+        await w.client.close()
+        assert gate.is_set()
+        await asyncio.sleep(60)
+        assert w.count('ready') == 0 and not [event for event in w.events if event[0] == 'shard_ready']
+        assert not w.client.is_ready()
+
+
+@either_client
+@fake_clock
+async def test_not_ready_after_close(shards):
+    async with World(1, shards=shards) as w:
+        await w.log_in()
+        await w.client.close()
+        assert not w.client.is_ready()
+
+
+@pytest.mark.parametrize('available', [True, False])
+@fake_clock
+async def test_no_guild_event_after_close(available):
+    async with World() as w:
+        await w.log_in()
+        if available:
+            await w.up(7, members=BIG)
+        else:
+            await w.join(7, BIG)
+        w.events.clear()
+        await w.client.close()
+        await asyncio.sleep(60)
+        assert {*w.events} <= {('disconnect',)}
+
+
+@pytest.mark.parametrize('members', [1, BIG])
+@fake_clock
+async def test_no_guild_event_while_closing(members):
+    """A guild arrives before the socket is closed."""
+    async with World() as w:
+        await w.log_in()
+        gate = asyncio.Event()
+        w.behave(close_gate=gate)
+        closing = asyncio.create_task(w.client.close())
+        await settle()
+        await w.join(7, members)
+        assert w.client.get_guild(7)
+        await asyncio.sleep(10)
+        gate.set()
+        await closing
+        assert w.count('guild_join', 7) == 0
+
+
+@either_client
+@fake_clock
+async def test_reopened_client_waits_for_its_own_ready(shards):
+    """close(), clear() and a new login, before the first ready task would have ended."""
+    async with World(1, shards=shards, guild_ready_timeout=10) as w:
+        await settle()
+        await w.reopen(hold={'READY'})
+        await asyncio.sleep(60)
+        assert not w.client.is_ready() and w.events == []
+
+
+@fake_clock
+async def test_reopened_client_waits_for_all_shards():
+    """Shard 0 once got a second READY after on_ready. That doesn't count for the reopened client."""
+    async with World(1, OTHER_SHARD, shards=2) as w:
+        await w.log_in()
+        await w.new_session(0)
+        await w.log_in()
+        await w.reopen(hold={'READY'})
+        await w.up(OTHER_SHARD)
+        await asyncio.sleep(10)
+        assert w.count('shard_ready', 1) == 1 and not w.client.is_ready()
+
+
+@either_client
+@fake_clock
+async def test_reopened_client_works(shards):
+    async with World(1, shards=shards) as w:
+        await w.log_in()
+        await w.new_session()
+        await w.reopen()
+        await w.up(1, members=BIG)
+        await w.answer(w.requests()[0])
+        await asyncio.sleep(10)
+        assert w.client.is_ready() and w.count('ready') == 1 and w.count('guild_available', 1) == 1
