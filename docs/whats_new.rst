@@ -106,6 +106,8 @@ Connecting, reconnecting and closing:
   ``reconnect=False``.
 - Close a connection that the client gives up, for example because logging in took too
   long. It stayed open and kept sending heartbeats.
+- Don't raise :exc:`AttributeError` from :meth:`Client.start` if the client is closed
+  just before it logs in and has an :func:`on_disconnect` handler.
 
 .. _vp2p7p1:
 
