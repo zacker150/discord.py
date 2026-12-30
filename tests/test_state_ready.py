@@ -101,3 +101,18 @@ async def test_members_arrive_after_a_long_outage(shards):
         assert all(guild.get_member(3) for guild in w.client.guilds)
         await asyncio.sleep(600)
         assert len(w.requests()) == 5 and w.state._chunk_requests == {}
+
+
+@fake_clock
+async def test_joined_guild_whose_request_fails():
+    """The bot joins a guild after on_ready, and the member request can't be sent."""
+    async with World() as w:
+        await w.log_in()
+        w.behave(broken=True)
+        await w.join(7, BIG)
+        await asyncio.sleep(600)
+        assert w.count('guild_join', 7) == 1
+        await w.reconnect()
+        await settle()
+        await w.answer(w.requests()[0])
+        assert w.client.get_guild(7).get_member(3)

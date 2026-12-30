@@ -1370,8 +1370,11 @@ class ConnectionState(Generic[ClientT]):
     async def _chunk_and_dispatch(self, guild, unavailable):
         timeout = self._chunk_timeout(guild)
 
+        async def load() -> None:
+            await (await self.chunk_guild(guild, wait=False))
+
         try:
-            await asyncio.wait_for(self.chunk_guild(guild), timeout=timeout)
+            await asyncio.wait_for(load(), timeout=timeout)
         except asyncio.TimeoutError:
             _log.warning('Somehow timed out waiting for chunks for guild ID %s.', guild.id)
 

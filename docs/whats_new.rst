@@ -64,6 +64,8 @@ Starting up and loading members:
   was unavailable.
 - Become ready if the connection is lost while the members of a guild are requested,
   and request them again after the session is resumed.
+- Dispatch the event of a guild that arrives after :func:`on_ready` if its members
+  can't be requested, and request them again after the session is resumed.
 
 .. _vp2p7p1:
 
