@@ -5,7 +5,6 @@ The gateway has two paths: ``/gw`` is the default gateway, ``/resume`` is the re
 """
 
 import asyncio
-import contextlib
 import json
 import logging
 
@@ -68,6 +67,7 @@ class FakeDiscord:
     def __init__(self, on_connection):
         self.on_connection = on_connection
         self.connections = []
+        self.errors = []  # what on_connection raised
         self.resume_status = None  # an HTTP status to refuse /resume with; 0 hangs up without an answer
 
     def ready_payload(self):
@@ -111,8 +111,13 @@ class FakeDiscord:
         await ws.prepare(request)
         connection = Connection(len(self.connections) + 1, request, ws)
         self.connections.append(connection)
-        with contextlib.suppress(ConnectionError, asyncio.CancelledError):
+        try:
             await self.on_connection(self, connection)
+        except (ConnectionError, asyncio.CancelledError):
+            pass
+        except Exception as exc:
+            self.errors.append(exc)
+            raise
         return ws
 
     async def __aenter__(self):
@@ -130,8 +135,10 @@ class FakeDiscord:
         DiscordWebSocket.DEFAULT_GATEWAY = yarl.URL(self.url('/gw'))
         return self
 
-    async def __aexit__(self, *_):
+    async def __aexit__(self, exc_type, *_):
         await self.runner.cleanup()
+        if self.errors and exc_type is None:
+            raise self.errors[0]
 
 
 class NoWaitClient(discord.Client):
@@ -163,6 +170,19 @@ async def until(condition, timeout=5.0):
             return False
         await asyncio.sleep(0.01)
     return True
+
+
+async def reached(condition, what, timeout=5.0):
+    """Like ``until``, for what a case needs to happen before it can say anything."""
+    if not await until(condition, timeout):
+        raise AssertionError(f'The client was never {what}')
+
+
+def verdict(bug, correct, evidence):
+    """What a case returns. If neither or both of the two are true, something else went wrong."""
+    if bool(bug) == bool(correct):
+        raise AssertionError(f'Neither the bug nor the correct behavior: {evidence}')
+    return bool(bug), evidence
 
 
 async def outcome(task, timeout=3.0):
