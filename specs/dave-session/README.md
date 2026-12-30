@@ -110,7 +110,7 @@ decrypt with.
 | `NoDaveyTransitions` | Call `prepare_transition` for opcode 21 and after each commit or welcome, and `execute_transition` for opcode 22. `can_encrypt` must ask `session.can_encrypt`, not `session.ready`. |
 | `KeyPackageChase` | While the client isn't in the group, ignore proposals it can't use. In the group, invalid proposals still re-key. |
 | `LostSender` | Remember the external sender, give it to a new or restarted session, forget it on reset. |
-| `StaleChannel` | Call `_update_voice_channel` in the `got_voice_server_update` branch too. |
+| `StaleChannel` | Call `_update_voice_channel` in the `got_voice_server_update` branch too, if the channel changed. |
 | `PlaintextAfterReset` | In `_get_voice_packet`, under the lock, drop the frame if not connected. `disconnect()` changes the state before the reset. Then every reset happens while not connected, so the lock makes this safe. |
 | `LateDowngrade` | Forget pending transitions when opcode 24 announces a new group. |
 | `StuckPassthrough` | Close passthrough whenever version 1 takes effect, also for transition 0. Closing never extends it, in either davey line. |
