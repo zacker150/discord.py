@@ -653,3 +653,36 @@ async def test_member_changes_before_it_is_cached():
         assert w.count('member_update', 2) == 0
         await w.client.close()
         await first
+
+
+@pytest.mark.parametrize('voice', [False, True])  # If False, users aren't cached either
+@scenario
+async def test_user_changes_before_the_member_is_cached(voice):
+    flags = discord.MemberCacheFlags.none()
+    flags.voice = voice
+    changes = {
+        'username': 'new name',
+        'global_name': 'new global name',
+        'avatar': 'new',
+        'avatar_decoration_data': {'asset': 'new', 'sku_id': '7'},
+        'primary_guild': {'identity_guild_id': '1', 'identity_enabled': True, 'tag': 'NEW', 'badge': 'new'},
+    }
+    async with World(member_cache_flags=flags, chunk_guilds_at_startup=False) as w:
+        await w.log_in(1)
+        first = w.chunk(cache=False)
+        await settle()
+        await w.answer(w.requests()[0], ids=[1, 2], count=2)
+        updates = []
+        w.state.dispatch, dispatch = lambda *args: (updates.append(args), dispatch(*args)), w.state.dispatch
+        for _ in range(2):
+            data = member(2)
+            await w.event('GUILD_MEMBER_UPDATE', {'guild_id': '1', **data, 'user': {**data['user'], **changes}})
+        w.chunk(cache=True)
+        await settle()
+        user = w.client.get_guild(1).get_member(2)
+        assert (user.name, user.global_name, user.avatar.key) == ('new name', 'new global name', 'new')
+        assert user.avatar_decoration_sku_id == 7
+        assert user.primary_guild.tag == 'NEW'
+        assert [(args[1].name, args[2].name) for args in updates if args[0] == 'user_update'] == [('u2', 'new name')]
+        await w.client.close()
+        await first
