@@ -1,0 +1,1152 @@
+{
+  "enums": {
+    "activity.status_display_type": [
+      0,
+      1,
+      2
+    ],
+    "activity.type": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5
+    ],
+    "application.event_webhooks_status": [
+      1,
+      2,
+      3
+    ],
+    "application.integration_types_config": [
+      0,
+      1
+    ],
+    "application_command_interaction_metadata.type": [
+      1,
+      2,
+      3,
+      4,
+      5
+    ],
+    "channel.default_auto_archive_duration": [
+      60,
+      1440,
+      4320,
+      10080
+    ],
+    "channel.default_forum_layout": [
+      0,
+      1,
+      2
+    ],
+    "channel.default_sort_order": [
+      0,
+      1
+    ],
+    "channel.type": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16
+    ],
+    "channel.video_quality_mode": [
+      1,
+      2
+    ],
+    "channel_mention.type": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16
+    ],
+    "embed.type": [
+      "rich",
+      "image",
+      "video",
+      "audio",
+      "gifv",
+      "article",
+      "link",
+      "poll_result",
+      "components"
+    ],
+    "guild.default_message_notifications": [
+      0,
+      1
+    ],
+    "guild.explicit_content_filter": [
+      0,
+      1,
+      2
+    ],
+    "guild.features": [
+      "ANIMATED_BANNER",
+      "ANIMATED_ICON",
+      "APPLICATION_COMMAND_PERMISSIONS_V2",
+      "AUTO_MODERATION",
+      "BANNER",
+      "COMMUNITY",
+      "CREATOR_MONETIZABLE_PROVISIONAL",
+      "CREATOR_STORE_PAGE",
+      "DEVELOPER_SUPPORT_SERVER",
+      "DISCOVERABLE",
+      "ENHANCED_ROLE_COLORS",
+      "FEATURABLE",
+      "GUILD_TAGS",
+      "GUESTS_ENABLED",
+      "INVITES_DISABLED",
+      "INVITE_SPLASH",
+      "MEMBER_VERIFICATION_GATE_ENABLED",
+      "MORE_SOUNDBOARD",
+      "MORE_STICKERS",
+      "NEWS",
+      "PARTNERED",
+      "PREVIEW_ENABLED",
+      "PRUNE_REQUIRES_ADMIN",
+      "RAID_ALERTS_DISABLED",
+      "ROLE_ICONS",
+      "ROLE_SUBSCRIPTIONS_AVAILABLE_FOR_PURCHASE",
+      "ROLE_SUBSCRIPTIONS_ENABLED",
+      "SOUNDBOARD",
+      "TICKETED_EVENTS_ENABLED",
+      "VANITY_URL",
+      "VERIFIED",
+      "VIP_REGIONS",
+      "WELCOME_SCREEN_ENABLED"
+    ],
+    "guild.mfa_level": [
+      0,
+      1
+    ],
+    "guild.nsfw_level": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "guild.premium_tier": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "guild.verification_level": [
+      0,
+      1,
+      2,
+      3,
+      4
+    ],
+    "interaction.context": [
+      0,
+      1,
+      2
+    ],
+    "interaction.type": [
+      1,
+      2,
+      3,
+      4,
+      5
+    ],
+    "interaction.version": [
+      1
+    ],
+    "interaction_callback.type": [
+      1,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      12
+    ],
+    "interaction_callback_resource.type": [
+      1,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      12
+    ],
+    "message.type": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21,
+      22,
+      23,
+      24,
+      25,
+      26,
+      27,
+      28,
+      29,
+      31,
+      32,
+      36,
+      37,
+      38,
+      39,
+      44,
+      46
+    ],
+    "message_activity.type": [
+      1,
+      2,
+      3,
+      5,
+      6
+    ],
+    "message_component_interaction_metadata.type": [
+      1,
+      2,
+      3,
+      4,
+      5
+    ],
+    "message_interaction.type": [
+      1,
+      2,
+      3,
+      4,
+      5
+    ],
+    "message_reference.type": [
+      0,
+      1
+    ],
+    "modal_submit_interaction_metadata.type": [
+      1,
+      2,
+      3,
+      4,
+      5
+    ],
+    "overwrite.type": [
+      0,
+      1
+    ],
+    "shared_client_theme.base_theme": [
+      0,
+      1,
+      2,
+      3,
+      4
+    ],
+    "sticker.format_type": [
+      1,
+      2,
+      3,
+      4
+    ],
+    "sticker.type": [
+      1,
+      2
+    ],
+    "sticker_item.format_type": [
+      1,
+      2,
+      3,
+      4
+    ],
+    "thread_metadata.auto_archive_duration": [
+      60,
+      1440,
+      4320,
+      10080
+    ],
+    "user.premium_type": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "webhook.type": [
+      1,
+      2,
+      3
+    ]
+  },
+  "objects": {
+    "activity": {
+      "application_id?": "snowflake",
+      "assets?": "assets object",
+      "buttons?": "array of buttons",
+      "created_at": "integer",
+      "details?": "?string",
+      "details_url?": "?string",
+      "emoji?": "?emoji object",
+      "flags?": "integer",
+      "instance?": "boolean",
+      "name": "string",
+      "party?": "party object",
+      "secrets?": "secrets object",
+      "state?": "?string",
+      "state_url?": "?string",
+      "status_display_type?": "?integer",
+      "timestamps?": "timestamps object",
+      "type": "integer",
+      "url?": "?string"
+    },
+    "activity_assets": {
+      "invite_cover_image?": "string",
+      "large_image?": "string",
+      "large_text?": "string",
+      "large_url?": "string",
+      "small_image?": "string",
+      "small_text?": "string",
+      "small_url?": "string"
+    },
+    "activity_buttons": {
+      "label": "string",
+      "url": "string"
+    },
+    "activity_emoji": {
+      "animated?": "boolean",
+      "id?": "snowflake",
+      "name": "string"
+    },
+    "activity_party": {
+      "id?": "string",
+      "size?": "array of two integers (current_size, max_size)"
+    },
+    "activity_secrets": {
+      "join?": "string",
+      "match?": "string",
+      "spectate?": "string"
+    },
+    "activity_timestamps": {
+      "end?": "integer",
+      "start?": "integer"
+    },
+    "application": {
+      "approximate_guild_count?": "integer",
+      "approximate_user_authorization_count?": "integer",
+      "approximate_user_install_count?": "integer",
+      "bot?": "partial user object",
+      "bot_public": "boolean",
+      "bot_require_code_grant": "boolean",
+      "cover_image?": "string",
+      "custom_install_url?": "string",
+      "description": "string",
+      "event_webhooks_status?": "application event webhook status",
+      "event_webhooks_types?": "array of strings",
+      "event_webhooks_url?": "?string",
+      "flags?": "integer",
+      "flags_new?": "string",
+      "guild?": "partial guild object",
+      "guild_id?": "snowflake",
+      "icon": "?string",
+      "id": "snowflake",
+      "install_params?": "install params object",
+      "integration_types_config?": "dictionary with keys of application integration types",
+      "interactions_endpoint_url?": "?string",
+      "name": "string",
+      "owner?": "partial user object",
+      "primary_sku_id?": "snowflake",
+      "privacy_policy_url?": "string",
+      "redirect_uris?": "array of strings",
+      "role_connections_verification_url?": "?string",
+      "rpc_origins?": "array of strings",
+      "slug?": "string",
+      "tags?": "array of strings",
+      "team": "?team object",
+      "terms_of_service_url?": "string",
+      "verify_key": "string"
+    },
+    "application_command_data": {
+      "guild_id?": "snowflake",
+      "id": "snowflake",
+      "name": "string",
+      "options?": "array of application command interaction data option",
+      "resolved?": "resolved data",
+      "target_id?": "snowflake",
+      "type": "integer"
+    },
+    "application_command_interaction_data_option": {
+      "focused?": "boolean",
+      "name": "string",
+      "options?": "array of application command interaction data option",
+      "type": "integer",
+      "value?": "string, integer, double, or boolean"
+    },
+    "application_command_interaction_metadata": {
+      "authorizing_integration_owners": "dictionary with keys of application integration types",
+      "id": "snowflake",
+      "original_response_message_id?": "snowflake",
+      "target_message_id?": "snowflake",
+      "target_user?": "user object",
+      "type": "interaction type",
+      "user": "user object"
+    },
+    "application_integration_type_configuration": {
+      "oauth2_install_params?": "install params object"
+    },
+    "attachment": {
+      "application?": "?application",
+      "clip_created_at?": "iso8601 timestamp",
+      "clip_participants?": "array of user objects",
+      "content_type?": "string",
+      "description?": "string",
+      "duration_secs?": "float",
+      "ephemeral?": "boolean",
+      "filename": "string",
+      "flags?": "integer",
+      "height?": "?integer",
+      "id": "snowflake",
+      "placeholder?": "string",
+      "placeholder_version?": "integer",
+      "proxy_url": "string",
+      "size": "integer",
+      "title?": "string",
+      "url": "string",
+      "waveform?": "string",
+      "width?": "?integer"
+    },
+    "avatar_decoration_data": {
+      "asset": "string",
+      "sku_id": "snowflake"
+    },
+    "channel": {
+      "app_permissions?": "string",
+      "application_id?": "?snowflake",
+      "applied_tags?": "array of snowflakes",
+      "available_tags?": "array of tag objects",
+      "bitrate?": "integer",
+      "default_auto_archive_duration?": "integer",
+      "default_forum_layout?": "integer",
+      "default_reaction_emoji?": "?default reaction object",
+      "default_sort_order?": "?integer",
+      "default_thread_rate_limit_per_user?": "integer",
+      "flags?": "integer",
+      "guild_id?": "snowflake",
+      "icon?": "?string",
+      "id": "snowflake",
+      "last_message_id?": "?snowflake",
+      "last_pin_timestamp?": "?iso8601 timestamp",
+      "managed?": "boolean",
+      "member?": "a thread member object",
+      "member_count?": "integer",
+      "message_count?": "integer",
+      "name?": "?string",
+      "nsfw?": "boolean",
+      "owner_id?": "snowflake",
+      "parent_id?": "?snowflake",
+      "permission_overwrites?": "array of overwrite objects",
+      "permissions?": "string",
+      "position?": "integer",
+      "rate_limit_per_user?": "integer",
+      "recipients?": "array of user objects",
+      "rtc_region?": "?string",
+      "thread_metadata?": "a thread metadata object",
+      "topic?": "?string",
+      "total_message_sent?": "integer",
+      "type": "integer",
+      "user_limit?": "integer",
+      "video_quality_mode?": "integer"
+    },
+    "channel_mention": {
+      "guild_id": "snowflake",
+      "id": "snowflake",
+      "name": "string",
+      "type": "integer"
+    },
+    "client_status": {
+      "desktop?": "string",
+      "mobile?": "string",
+      "vr?": "string",
+      "web?": "string"
+    },
+    "collectible": {
+      "nameplate?": "object"
+    },
+    "default_reaction": {
+      "emoji_id": "?snowflake",
+      "emoji_name": "?string"
+    },
+    "embed": {
+      "audio?": "embed audio object",
+      "author?": "embed author object",
+      "color?": "integer",
+      "components?": "array of component objects",
+      "description?": "string",
+      "fields?": "array of embed field objects",
+      "flags?": "integer",
+      "footer?": "embed footer object",
+      "image?": "embed image object",
+      "provider?": "embed provider object",
+      "thumbnail?": "embed image object",
+      "timestamp?": "iso8601 timestamp",
+      "title?": "string",
+      "type?": "string",
+      "url?": "string",
+      "video?": "embed video object"
+    },
+    "embed_audio": {
+      "content_type?": "string",
+      "description?": "string",
+      "proxy_url?": "string",
+      "url?": "string"
+    },
+    "embed_author": {
+      "icon_url?": "string",
+      "name": "string",
+      "proxy_icon_url?": "string",
+      "url?": "string"
+    },
+    "embed_field": {
+      "inline?": "boolean",
+      "name": "string",
+      "value": "string"
+    },
+    "embed_footer": {
+      "icon_url?": "string",
+      "proxy_icon_url?": "string",
+      "text": "string"
+    },
+    "embed_image": {
+      "content_type?": "string",
+      "description?": "string",
+      "flags?": "integer",
+      "height?": "integer",
+      "placeholder?": "string",
+      "placeholder_version?": "integer",
+      "proxy_url?": "string",
+      "url": "string",
+      "width?": "integer"
+    },
+    "embed_provider": {
+      "name?": "string",
+      "url?": "string"
+    },
+    "embed_video": {
+      "content_type?": "string",
+      "description?": "string",
+      "flags?": "integer",
+      "height?": "integer",
+      "placeholder?": "string",
+      "placeholder_version?": "integer",
+      "proxy_url?": "string",
+      "url?": "string",
+      "width?": "integer"
+    },
+    "emoji": {
+      "animated?": "boolean",
+      "available?": "boolean",
+      "id": "?snowflake",
+      "managed?": "boolean",
+      "name": "?string (can be null only in reaction emoji objects)",
+      "require_colons?": "boolean",
+      "roles?": "array of role object ids",
+      "user?": "user object"
+    },
+    "forum_tag": {
+      "emoji_id": "?snowflake",
+      "emoji_name": "?string",
+      "id": "snowflake",
+      "moderated": "boolean",
+      "name": "string"
+    },
+    "gateway_voice_state_update": {
+      "channel_id": "?snowflake",
+      "guild_id": "snowflake",
+      "self_deaf": "boolean",
+      "self_mute": "boolean"
+    },
+    "guild": {
+      "afk_channel_id": "?snowflake",
+      "afk_timeout": "integer",
+      "application_id": "?snowflake",
+      "approximate_member_count?": "integer",
+      "approximate_presence_count?": "integer",
+      "banner": "?string",
+      "default_message_notifications": "integer",
+      "description": "?string",
+      "discovery_splash": "?string",
+      "emojis": "array of emoji objects",
+      "explicit_content_filter": "integer",
+      "features": "array of guild feature strings",
+      "icon": "?string",
+      "icon_hash?": "?string",
+      "id": "snowflake",
+      "incidents_data": "?incidents data object",
+      "max_members?": "integer",
+      "max_presences?": "?integer",
+      "max_stage_video_channel_users?": "integer",
+      "max_video_channel_users?": "integer",
+      "mfa_level": "integer",
+      "name": "string",
+      "nsfw_level": "integer",
+      "owner?": "boolean",
+      "owner_id": "snowflake",
+      "permissions?": "string",
+      "preferred_locale": "string",
+      "premium_progress_bar_enabled": "boolean",
+      "premium_subscription_count?": "integer",
+      "premium_tier": "integer",
+      "public_updates_channel_id": "?snowflake",
+      "region?": "?string",
+      "roles": "array of role objects",
+      "rules_channel_id": "?snowflake",
+      "safety_alerts_channel_id": "?snowflake",
+      "splash": "?string",
+      "stickers?": "array of sticker objects",
+      "system_channel_flags": "integer",
+      "system_channel_id": "?snowflake",
+      "vanity_url_code": "?string",
+      "verification_level": "integer",
+      "welcome_screen?": "welcome screen object",
+      "widget_channel_id?": "?snowflake",
+      "widget_enabled?": "boolean"
+    },
+    "guild_create": {
+      "afk_channel_id": "?snowflake",
+      "afk_timeout": "integer",
+      "application_id": "?snowflake",
+      "approximate_member_count?": "integer",
+      "approximate_presence_count?": "integer",
+      "banner": "?string",
+      "channels": "array of channel objects",
+      "default_message_notifications": "integer",
+      "description": "?string",
+      "discovery_splash": "?string",
+      "emojis": "array of emoji objects",
+      "explicit_content_filter": "integer",
+      "features": "array of guild feature strings",
+      "guild_scheduled_events": "array of guild scheduled event objects",
+      "icon": "?string",
+      "icon_hash?": "?string",
+      "id": "snowflake",
+      "incidents_data": "?incidents data object",
+      "joined_at": "iso8601 timestamp",
+      "large": "boolean",
+      "max_members?": "integer",
+      "max_presences?": "?integer",
+      "max_stage_video_channel_users?": "integer",
+      "max_video_channel_users?": "integer",
+      "member_count": "integer",
+      "members": "array of guild member objects",
+      "mfa_level": "integer",
+      "name": "string",
+      "nsfw_level": "integer",
+      "owner?": "boolean",
+      "owner_id": "snowflake",
+      "permissions?": "string",
+      "preferred_locale": "string",
+      "premium_progress_bar_enabled": "boolean",
+      "premium_subscription_count?": "integer",
+      "premium_tier": "integer",
+      "presences": "array of partial presence update objects",
+      "public_updates_channel_id": "?snowflake",
+      "region?": "?string",
+      "roles": "array of role objects",
+      "rules_channel_id": "?snowflake",
+      "safety_alerts_channel_id": "?snowflake",
+      "soundboard_sounds": "array of soundboard sound objects",
+      "splash": "?string",
+      "stage_instances": "array of stage instance objects",
+      "stickers?": "array of sticker objects",
+      "system_channel_flags": "integer",
+      "system_channel_id": "?snowflake",
+      "threads": "array of channel objects",
+      "unavailable?": "boolean",
+      "vanity_url_code": "?string",
+      "verification_level": "integer",
+      "voice_states": "array of partial voice state objects",
+      "welcome_screen?": "welcome screen object",
+      "widget_channel_id?": "?snowflake",
+      "widget_enabled?": "boolean"
+    },
+    "guild_delete": {
+      "id": "snowflake",
+      "unavailable?": "boolean"
+    },
+    "guild_member": {
+      "avatar?": "?string",
+      "avatar_decoration_data?": "?avatar decoration data object",
+      "banner?": "?string",
+      "collectibles?": "?collectibles object",
+      "communication_disabled_until?": "?iso8601 timestamp",
+      "deaf": "boolean",
+      "flags": "integer",
+      "joined_at": "?iso8601 timestamp",
+      "mute": "boolean",
+      "nick?": "?string",
+      "pending?": "boolean",
+      "permissions?": "string",
+      "premium_since?": "?iso8601 timestamp",
+      "roles": "array of snowflakes",
+      "user?": "user object"
+    },
+    "guild_members_chunk": {
+      "chunk_count": "integer",
+      "chunk_index": "integer",
+      "guild_id": "snowflake",
+      "members": "array of guild member objects",
+      "nonce?": "string",
+      "not_found?": "array",
+      "presences?": "array of presence objects"
+    },
+    "hello": {
+      "heartbeat_interval": "integer"
+    },
+    "incidents_data": {
+      "dm_spam_detected_at?": "?iso8601 timestamp",
+      "dms_disabled_until": "?iso8601 timestamp",
+      "invites_disabled_until": "?iso8601 timestamp",
+      "raid_detected_at?": "?iso8601 timestamp"
+    },
+    "install_params": {
+      "permissions": "string",
+      "scopes": "array of strings"
+    },
+    "interaction": {
+      "app_permissions": "string",
+      "application_id": "snowflake",
+      "attachment_size_limit": "integer",
+      "authorizing_integration_owners": "dictionary with keys of application integration types",
+      "channel?": "partial channel object",
+      "channel_id?": "snowflake",
+      "context?": "interaction context type",
+      "data?": "interaction data",
+      "entitlements": "array of entitlement objects",
+      "guild?": "partial guild object",
+      "guild_id?": "snowflake",
+      "guild_locale?": "string",
+      "id": "snowflake",
+      "locale?": "string",
+      "member?": "guild member object",
+      "message?": "message object",
+      "token": "string",
+      "type": "interaction type",
+      "user?": "user object",
+      "version": "integer"
+    },
+    "interaction_callback": {
+      "activity_instance_id?": "string",
+      "id": "snowflake",
+      "response_message_ephemeral?": "boolean",
+      "response_message_id?": "snowflake",
+      "response_message_loading?": "boolean",
+      "type": "integer"
+    },
+    "interaction_callback_activity_instance_resource": {
+      "id": "string"
+    },
+    "interaction_callback_resource": {
+      "activity_instance?": "activity instance resource",
+      "message?": "message object",
+      "type": "integer"
+    },
+    "interaction_callback_response": {
+      "interaction": "interaction callback object",
+      "resource?": "interaction resource object"
+    },
+    "message": {
+      "activity?": "message activity object",
+      "actor?": "user object",
+      "application?": "partial application object",
+      "application_id?": "snowflake",
+      "attachments": "array of attachment objects",
+      "author": "user object",
+      "call?": "message call object",
+      "channel_id": "snowflake",
+      "components?": "array of message components",
+      "content": "string",
+      "edited_timestamp": "?iso8601 timestamp",
+      "embeds": "array of embed objects",
+      "flags?": "integer",
+      "id": "snowflake",
+      "interaction?": "message interaction object",
+      "interaction_metadata?": "message interaction metadata object",
+      "mention_channels?": "array of channel mention objects",
+      "mention_everyone": "boolean",
+      "mention_roles": "array of role object ids",
+      "mentions": "array of user objects",
+      "message_reference?": "message reference object",
+      "message_snapshots?": "array of message snapshot objects",
+      "nonce?": "integer or string",
+      "pinned": "boolean",
+      "poll?": "poll object",
+      "position?": "integer",
+      "reactions?": "array of reaction objects",
+      "referenced_message?": "?message object",
+      "resolved?": "resolved data",
+      "role_subscription_data?": "role subscription data object",
+      "shared_client_theme?": "shared client theme object",
+      "sticker_items?": "array of message sticker item objects",
+      "stickers?": "array of sticker objects",
+      "thread?": "channel object",
+      "timestamp": "iso8601 timestamp",
+      "tts": "boolean",
+      "type": "integer",
+      "webhook_id?": "snowflake"
+    },
+    "message_activity": {
+      "party_id?": "string",
+      "type": "integer"
+    },
+    "message_call": {
+      "ended_timestamp?": "?iso8601 timestamp",
+      "participants": "array of snowflakes"
+    },
+    "message_component_data": {
+      "component_type": "integer",
+      "custom_id": "string",
+      "resolved?": "resolved data",
+      "values?": "array of select option values"
+    },
+    "message_component_interaction_metadata": {
+      "authorizing_integration_owners": "dictionary with keys of application integration types",
+      "id": "snowflake",
+      "interacted_message_id": "snowflake",
+      "original_response_message_id?": "snowflake",
+      "type": "interaction type",
+      "user": "user object"
+    },
+    "message_create": {
+      "activity?": "message activity object",
+      "actor?": "user object",
+      "application?": "partial application object",
+      "application_id?": "snowflake",
+      "attachments": "array of attachment objects",
+      "author": "user object",
+      "call?": "message call object",
+      "channel_id": "snowflake",
+      "channel_type?": "integer",
+      "components?": "array of message components",
+      "content": "string",
+      "edited_timestamp": "?iso8601 timestamp",
+      "embeds": "array of embed objects",
+      "flags?": "integer",
+      "guild_id?": "snowflake",
+      "id": "snowflake",
+      "interaction?": "message interaction object",
+      "interaction_metadata?": "message interaction metadata object",
+      "member?": "partial guild member object",
+      "mention_channels?": "array of channel mention objects",
+      "mention_everyone": "boolean",
+      "mention_roles": "array of role object ids",
+      "mentions": "array of user objects, optionally with an additional partial member field",
+      "message_reference?": "message reference object",
+      "message_snapshots?": "array of message snapshot objects",
+      "nonce?": "integer or string",
+      "pinned": "boolean",
+      "poll?": "poll object",
+      "position?": "integer",
+      "reactions?": "array of reaction objects",
+      "referenced_message?": "?message object",
+      "resolved?": "resolved data",
+      "role_subscription_data?": "role subscription data object",
+      "shared_client_theme?": "shared client theme object",
+      "sticker_items?": "array of message sticker item objects",
+      "stickers?": "array of sticker objects",
+      "thread?": "channel object",
+      "timestamp": "iso8601 timestamp",
+      "tts": "boolean",
+      "type": "integer",
+      "webhook_id?": "snowflake"
+    },
+    "message_interaction": {
+      "id": "snowflake",
+      "member?": "partial member object",
+      "name": "string",
+      "type": "interaction type",
+      "user": "user object"
+    },
+    "message_reference": {
+      "channel_id?": "snowflake",
+      "fail_if_not_exists?": "boolean",
+      "guild_id?": "snowflake",
+      "message_id?": "snowflake",
+      "type?": "integer"
+    },
+    "message_snapshot": {
+      "message": "partial message object"
+    },
+    "modal_submit_data": {
+      "components": "array of component interaction response",
+      "custom_id": "string",
+      "resolved?": "resolved data"
+    },
+    "modal_submit_interaction_metadata": {
+      "authorizing_integration_owners": "dictionary with keys of application integration types",
+      "id": "snowflake",
+      "original_response_message_id?": "snowflake",
+      "triggering_interaction_metadata": "application command interaction metadata or message component interaction metadata object",
+      "type": "interaction type",
+      "user": "user object"
+    },
+    "nameplate": {
+      "asset": "string",
+      "label": "string",
+      "palette": "string",
+      "sku_id": "snowflake"
+    },
+    "overwrite": {
+      "allow": "string",
+      "deny": "string",
+      "id": "snowflake",
+      "type": "int"
+    },
+    "presence_update": {
+      "activities": "array of activity objects",
+      "client_status": "client_status object",
+      "guild_id": "snowflake",
+      "status": "string",
+      "user": "user object"
+    },
+    "reaction": {
+      "burst_colors": "array",
+      "count": "integer",
+      "count_details": "object",
+      "emoji": "partial emoji object",
+      "me": "boolean",
+      "me_burst": "boolean"
+    },
+    "reaction_count_details": {
+      "burst": "integer",
+      "normal": "integer"
+    },
+    "ready": {
+      "application": "ready application object",
+      "guilds": "array of unavailable guild objects",
+      "resume_gateway_url": "string",
+      "session_id": "string",
+      "shard?": "array of two integers (shard_id, num_shards)",
+      "user": "user object",
+      "v": "integer"
+    },
+    "ready_application": {
+      "flags": "integer",
+      "flags_new": "string",
+      "id": "snowflake"
+    },
+    "resolved_data": {
+      "attachments?": "map of snowflakes to attachment objects",
+      "channels?": "map of snowflakes to partial channel objects",
+      "members?": "map of snowflakes to partial member objects",
+      "messages?": "map of snowflakes to partial messages objects",
+      "roles?": "map of snowflakes to role objects",
+      "users?": "map of snowflakes to user objects"
+    },
+    "role": {
+      "color": "integer",
+      "colors": "role colors object",
+      "flags": "integer",
+      "hoist": "boolean",
+      "icon?": "?string",
+      "id": "snowflake",
+      "managed": "boolean",
+      "mentionable": "boolean",
+      "name": "string",
+      "permissions": "string",
+      "position": "integer",
+      "tags?": "role tags object",
+      "unicode_emoji?": "?string"
+    },
+    "role_colors": {
+      "primary_color": "integer",
+      "secondary_color": "?integer",
+      "tertiary_color": "?integer"
+    },
+    "role_subscription_data": {
+      "is_renewal": "boolean",
+      "role_subscription_listing_id": "snowflake",
+      "tier_name": "string",
+      "total_months_subscribed": "integer"
+    },
+    "role_tags": {
+      "available_for_purchase?": "null",
+      "bot_id?": "snowflake",
+      "guild_connections?": "null",
+      "integration_id?": "snowflake",
+      "premium_subscriber?": "null",
+      "subscription_listing_id?": "snowflake"
+    },
+    "shared_client_theme": {
+      "base_mix": "integer",
+      "base_theme?": "?base theme",
+      "colors": "array of strings",
+      "gradient_angle": "integer"
+    },
+    "sticker": {
+      "available?": "boolean",
+      "description": "?string",
+      "format_type": "integer",
+      "guild_id?": "snowflake",
+      "id": "snowflake",
+      "name": "string",
+      "pack_id?": "snowflake",
+      "sort_value?": "integer",
+      "tags": "string",
+      "type": "integer",
+      "user?": "user object"
+    },
+    "sticker_item": {
+      "format_type": "integer",
+      "id": "snowflake",
+      "name": "string"
+    },
+    "sticker_pack": {
+      "banner_asset_id?": "snowflake",
+      "cover_sticker_id?": "snowflake",
+      "description": "string",
+      "id": "snowflake",
+      "name": "string",
+      "sku_id": "snowflake",
+      "stickers": "array of sticker objects"
+    },
+    "thread_member": {
+      "flags": "integer",
+      "id?": "snowflake",
+      "join_timestamp": "iso8601 timestamp",
+      "member?": "guild member object",
+      "user_id?": "snowflake"
+    },
+    "thread_metadata": {
+      "archive_timestamp": "iso8601 timestamp",
+      "archived": "boolean",
+      "auto_archive_duration": "integer",
+      "create_timestamp?": "?iso8601 timestamp",
+      "invitable?": "boolean",
+      "locked": "boolean"
+    },
+    "unavailable_guild": {
+      "id": "snowflake",
+      "unavailable": "boolean"
+    },
+    "user": {
+      "accent_color?": "?integer",
+      "avatar": "?string",
+      "avatar_decoration_data?": "?avatar decoration data object",
+      "banner?": "?string",
+      "bot?": "boolean",
+      "collectibles?": "?collectibles object",
+      "discriminator": "string",
+      "email?": "?string",
+      "flags?": "integer",
+      "global_name": "?string",
+      "id": "snowflake",
+      "locale?": "string",
+      "mfa_enabled?": "boolean",
+      "premium_type?": "integer",
+      "primary_guild?": "?user primary guild object",
+      "public_flags?": "integer",
+      "system?": "boolean",
+      "username": "string",
+      "verified?": "boolean"
+    },
+    "user_primary_guild": {
+      "badge": "?string",
+      "identity_enabled": "?boolean",
+      "identity_guild_id": "?snowflake",
+      "tag": "?string"
+    },
+    "voice_server_update": {
+      "endpoint": "?string",
+      "guild_id": "snowflake",
+      "token": "string"
+    },
+    "voice_state": {
+      "channel_id": "?snowflake",
+      "deaf": "boolean",
+      "guild_id?": "snowflake",
+      "member?": "guild member object",
+      "mute": "boolean",
+      "request_to_speak_timestamp": "?iso8601 timestamp",
+      "self_deaf": "boolean",
+      "self_mute": "boolean",
+      "self_stream?": "boolean",
+      "self_video": "boolean",
+      "session_id": "string",
+      "suppress": "boolean",
+      "user_id": "snowflake"
+    },
+    "webhook": {
+      "application_id": "?snowflake",
+      "avatar": "?string",
+      "channel_id": "?snowflake",
+      "guild_id?": "?snowflake",
+      "id": "snowflake",
+      "name": "?string",
+      "source_channel?": "partial channel object",
+      "source_guild?": "partial guild object",
+      "token?": "string",
+      "type": "integer",
+      "url?": "string",
+      "user?": "user object"
+    },
+    "welcome_screen": {
+      "description": "?string",
+      "welcome_channels": "array of welcome screen channel objects"
+    },
+    "welcome_screen_channel": {
+      "channel_id": "snowflake",
+      "description": "string",
+      "emoji_id": "?snowflake",
+      "emoji_name": "?string"
+    }
+  },
+  "sources": {
+    "https://docs.discord.com/developers/events/gateway-events.md": "e9a2faeaec7e808751063b707a474c75aee9a1ae3192472f71f3dc7d7628ab3d",
+    "https://docs.discord.com/developers/interactions/receiving-and-responding.md": "362139cd3c105a37ff5d01b6fc5227f170e7bf39eab1dab315b58b4b86cb1d27",
+    "https://docs.discord.com/developers/reference.md": "b23f32afb8845839d574390451820d5bdf185699fd2262c006ca40bff84e97ac",
+    "https://docs.discord.com/developers/resources/application.md": "d82459bd061fd3a5c74132144dd516dfa53bf6c695a0414febfc21d5eb5d5ecf",
+    "https://docs.discord.com/developers/resources/channel.md": "2228e28c487773801ffa827ccc7838f2758e15b7e990c17af938c31e07719778",
+    "https://docs.discord.com/developers/resources/emoji.md": "059cce1109a17a7792fff1cddf3c5c941e818411f48f92de68d079320692ec79",
+    "https://docs.discord.com/developers/resources/guild.md": "31a7e099e03a99832c00e35d1824d9f1071e2ca757e277e88819f77b15bd164e",
+    "https://docs.discord.com/developers/resources/message.md": "2b6d151ae653c495801b1df76b14abbf305d19bfa38747a5ea6406b979a1a29c",
+    "https://docs.discord.com/developers/resources/sticker.md": "b67c364fe74cee2dbf6a67dfc90a3e931f32abe833ca2ed35ba3e2adc5f8d7f0",
+    "https://docs.discord.com/developers/resources/user.md": "4b772c07abbab97406d9dcfe83cca18b3b591eb3cadeb9fce6b4c97ae6ad07ac",
+    "https://docs.discord.com/developers/resources/voice.md": "19efc1f09903d6848d93be5793f5d6e16473dde1527ef7d71f98b06210e7228d",
+    "https://docs.discord.com/developers/resources/webhook.md": "2e22a677824f0f1be935c98a9123d9d8ef768ad71153917639bcf29cd371ecfc",
+    "https://docs.discord.com/developers/topics/permissions.md": "4f731407fd09b746db4809a88b52b65500ef147bcba72d7f4ca0804ba0f9c7d1",
+    "https://docs.python.org/3.14/library/asyncio-dev.html": "84aea9a901ff60b1db6761ba3079d61a3676a63a74457e5063f2229a1b8d0284",
+    "https://docs.python.org/3.14/library/asyncio-eventloop.html": "dc2e95302b9ea156472d40ac06e5510386cb9edb2a35d751ba4081e5d206e69b",
+    "https://docs.python.org/3.14/library/asyncio-runner.html": "932e214d6bacaf4cd460e8aec6a3efa83f337e4381fe689ee9d6367f72a6a6d2",
+    "https://docs.python.org/3.14/library/asyncio-task.html": "47a9de9eb2d91b63855c8eb2a0158976964cf591c452dedb396d36e49677dd87"
+  }
+}
