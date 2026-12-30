@@ -548,8 +548,9 @@ async def test_close_while_chunk_waits():
         await w.log_in()
         task = w.chunk()
         await settle()
+        await w.answer(w.requests()[0], ids=[1, 2], count=2)
         await w.client.close()
-        assert await finishes(task)
+        assert await finishes(task) and [m.id for m in task.result()] == [1, 2]
 
 
 @pytest.mark.parametrize('kind', ['close', 'ready', 'removed'])
