@@ -65,6 +65,7 @@ speed = [
 ]
 test = [
     "coverage[toml]",
+    "hypothesis",
     "pytest",
     "pytest-asyncio",
     "pytest-cov",
