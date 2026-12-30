@@ -594,3 +594,30 @@ async def test_bot_that_encrypts_the_call_stops_accepting_plaintext(grace, trans
         assert await heard(call, group) == 'heard'
         assert len(call.rules.commits) == 1
         assert not call.state.dave_session.can_passthrough(ALICE)
+
+
+@pytest.mark.asyncio
+async def test_late_plaintext_is_accepted_for_ten_seconds(grace):
+    async with Call(legacy=True) as call:
+        link, group = await join(call)
+        session = call.state.dave_session
+        link.push([call.rules.send(SENDER, group.mls.sender)])
+        script(
+            call,
+            (PREPARE, {'transition_id': 3, 'protocol_version': 0}),
+            (EXECUTE, {'transition_id': 3}),
+            (EPOCH, {'epoch': 1, 'protocol_version': 1}),
+        )
+        await settled(link)
+        await admit(link, group, 4)
+        assert grace.asked == [10]
+        # davey before 0.2.0 forgets it in a new group.
+        assert session.can_passthrough(ALICE) is NEW_DAVEY
+
+        # The ten seconds are over. Later transitions don't start them again.
+        session.dave.set_passthrough_mode(False, 0)
+        send_bob(call, group, 5)
+        await settled(link)
+        assert call.bot.dave_epoch == group.epoch == 2
+        assert transitions(link, TRANSITION_READY)[-1] == 5 and call.rules.dave.pending is None
+        assert not session.can_passthrough(ALICE)
