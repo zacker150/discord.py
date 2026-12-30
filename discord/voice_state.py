@@ -382,8 +382,6 @@ class VoiceConnectionState:
             protocol_version = self.dave_pending_transitions.pop(transition_id)
             if self.dave_session is not None and hasattr(self.dave_session, 'execute_transition'):
                 self.dave_session.execute_transition(transition_id)
-                if protocol_version == 0:
-                    self.dave_session_generation += 1  # davey dropped the group
             self._transition_executed(protocol_version)
             _log.debug('Transition id %d executed', transition_id)
             return True
@@ -392,6 +390,8 @@ class VoiceConnectionState:
         with self.dave_lock:
             old_version = self.dave_protocol_version
             self.dave_protocol_version = protocol_version
+            if protocol_version == 0 and hasattr(self.dave_session, 'execute_transition'):
+                self.dave_session_generation += 1  # davey dropped the group.
 
             if old_version != self.dave_protocol_version and self.dave_protocol_version == 0:
                 self.dave_downgraded = True

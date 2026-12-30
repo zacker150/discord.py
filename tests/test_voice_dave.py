@@ -575,6 +575,21 @@ async def test_transition_zero_needs_no_execution(binary_harness, op):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('transition_id', [0, 3])
+async def test_downgrade_starts_another_session_generation(harness, transition_id):
+    # davey drops the group, so a receive extension must not retry with it.
+    state, ws, sent_json, sent_binary, vc = harness
+    state.dave_protocol_version = 1
+    state.dave_session = ScriptedDaveSession(1, 42, 999)
+    data = {'transition_id': transition_id, 'protocol_version': 0}
+    await ws.received_message(frame(ws.DAVE_PREPARE_TRANSITION, data))
+    if transition_id:
+        assert state.dave_session_generation == 0
+        await ws.received_message(frame(ws.DAVE_EXECUTE_TRANSITION, data))
+    assert state.dave_session_generation == 1
+
+
+@pytest.mark.asyncio
 async def test_davey_that_changes_keys_by_itself(harness):
     # davey before 0.2.0 has neither the transitions nor `can_encrypt`.
     state, ws, sent_json, sent_binary, vc = harness
