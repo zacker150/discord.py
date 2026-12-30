@@ -107,8 +107,8 @@ This is what each name in `Fixed` stands for.
 - `CancelledWaiterLeaks`: a waiter that is cancelled before it got a slot removes its future from the queue, and gives
   back nothing. When `_Semaphore.acquire` raises, `MaxConcurrency` deletes the entry if all slots are free and the entry
   is still this semaphore.
-- `KeyRecomputed`: the built-in `MaxConcurrency.acquire(ctx)` remembers the limiter and the key in the context, and
-  `release(ctx)` takes them from there. With a plain message, `release` computes the key.
+- `KeyRecomputed`: the record of an acquired slot, see below, has its key and its semaphore, and `release` uses them. It
+  computes the key only for a message without a slot, to find one that was acquired by hand.
 - `ExtraRelease` and `OverrideLeaks` have one fix: each acquired slot has one record (`_Slot`), and each invocation owns
   at most one of them. `MaxConcurrency.acquire` makes the record, and `release` takes it away.
   `Command.invoke`, `Group.invoke` and `_invoke_with_namespace` run as an `_Invocation`. A context variable says which
@@ -187,7 +187,7 @@ repository with `python -m pytest tests`.
   `prepare` and then `hooked_wrapped_callback` without an invocation gets the slot released when the callback ends. If it
   fails between the two, the slot is lost. If `Command.update` replaces the limiter between the two, the slot of
   the old one is lost. Such an override also releases the latest slot of its message, so two invocations that run at
-  once with one `Context` can mix up theirs.
+  once with one `Context` can mix up theirs if their keys differ.
 - An override of `prepare` that calls `super().prepare` with another `Context`, or in a task with an empty
   `contextvars.Context`, has to release the slot itself. The invocation only gives back what was acquired for its own
   `Context`, and finds it with a context variable.

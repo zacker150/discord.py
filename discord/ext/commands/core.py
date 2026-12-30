@@ -329,7 +329,7 @@ class _Invocation:
             with _run_as(self):
                 await limiter.acquire(ctx)
             if self.acquiring and self.slot is None:
-                self.slot = _Slot(limiter, MISSING, None, self)
+                self.slot = _Slot(limiter, MISSING, None, None, self)
         finally:
             self.acquiring = False
         if self.ctx is None:

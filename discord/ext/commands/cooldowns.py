@@ -210,11 +210,13 @@ class _Semaphore:
     overkill for what is basically a counter.
     """
 
-    __slots__ = ('value', 'loop', '_waiters')
+    __slots__ = ('value', 'loop', 'slots', '_waiters')
 
     def __init__(self, number: int) -> None:
         self.value: int = number
         self.loop: asyncio.AbstractEventLoop = asyncio.get_running_loop()
+        # An ordered set, since a list would be slow with many of them
+        self.slots: Dict[_Slot, None] = {}
         self._waiters: Deque[asyncio.Future] = deque()
 
     def __repr__(self) -> str:
@@ -258,13 +260,15 @@ class _Semaphore:
 class _Slot:
     """One slot of a MaxConcurrency, from acquire to release."""
 
-    __slots__ = ('limiter', 'message', 'key', 'invocation', 'ctx')
+    __slots__ = ('limiter', 'message', 'key', 'semaphore', 'invocation', 'ctx')
 
-    def __init__(self, limiter: MaxConcurrency, message: Any, key: Any, invocation: Any) -> None:
+    def __init__(self, limiter: MaxConcurrency, message: Any, key: Any, semaphore: Any, invocation: Any) -> None:
         self.limiter: MaxConcurrency = limiter
         # MISSING if a subclass took it without this class or for something else. Then release has to find it
         self.message: Any = message
+        # The key can change until release, for example if the member gets another top role
         self.key: Any = key
+        self.semaphore: _Semaphore = semaphore
         # The one during which it was acquired
         self.invocation: Optional[_Invocation] = invocation
         # The one whose Command.prepare called acquire, if a subclass acquired this for something else then
@@ -324,11 +328,12 @@ class MaxConcurrency:
         if not acquired:
             raise MaxConcurrencyReached(self.number, self.per)
 
-        slot = _Slot(self, message.message if isinstance(message, Context) else message, key, invocation)
+        slot = _Slot(self, message.message if isinstance(message, Context) else message, key, sem, invocation)
         self._slots.setdefault(id(slot.message), []).append(slot)
+        sem.slots[slot] = None
         if own and invocation.ctx is None and not invocation.acquiring:  # type: ignore
             # It ended while a task that an override started waited here
-            self._free(slot, key)
+            self._free(slot)
         elif own:
             invocation.slot, invocation.acquiring = slot, False  # type: ignore
         elif invocation is not None and invocation.acquiring:
@@ -339,7 +344,7 @@ class MaxConcurrency:
         # But it might be more useful in the future
         slot = self._find_slot(message)
         if slot is not None:
-            self._free(slot, self.get_key(message))
+            self._free(slot)
 
     def _find_slot(self, message: Union[Message, Context[Any]]) -> Optional[_Slot]:
         invocation = _invocation.get()
@@ -373,7 +378,8 @@ class MaxConcurrency:
                 if own is None and limited:
                     return None
                 raise
-            same_key = [slot for slots in self._slots.values() for slot in slots if slot.key == key and usable(slot)]
+            semaphore = self._mapping.get(key)
+            same_key = [slot for slot in semaphore.slots if usable(slot)] if semaphore else []
             # For example a message that was fetched again
             slots = [slot for slot in same_key if slot.message == source]
         if not slots:
@@ -391,16 +397,17 @@ class MaxConcurrency:
         order = lambda slot: (slot.invocation not in (None, invocation), slot.automatic)
         return min(reversed(slots), key=order, default=None)
 
-    def _free(self, slot: _Slot, key: Any) -> None:
+    def _free(self, slot: _Slot) -> None:
         slots = self._slots[id(slot.message)]
         slots.remove(slot)
         if not slots:
             del self._slots[id(slot.message)]
         if slot.automatic:
             slot.invocation.slot = None  # type: ignore
+        del slot.semaphore.slots[slot]
+        slot.semaphore.release()
+        self._forget_unused(slot.key, slot.semaphore)
 
-        sem = self._mapping.get(key)
-        if sem is not None:
-            sem.release()
-            if sem.value >= self.number:
-                del self._mapping[key]
+    def _forget_unused(self, key: Any, sem: _Semaphore) -> None:
+        if sem.value >= self.number and self._mapping.get(key) is sem:
+            del self._mapping[key]

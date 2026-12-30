@@ -87,6 +87,7 @@ async def say(source, text):
         await source.followup.send(f'{text} {source.user.id}')
     else:
         await source.response.send_message(f'{text} {source.user.id}')
+from fake_discord import HIGH_ROLE, LOW_ROLE, FakeDiscord
 
 
 class Bot(commands.Bot):
@@ -254,3 +255,43 @@ async def test_failed_prepare_override_gives_the_slot_back(cls):
         app.message('!work', 2)
         await app.replied('start 2')
         await app.finish(2)
+    async with FakeDiscord.run(monkeypatch) as server, server.connected(bot) as discord_:
+
+        async def invoke(user):
+            await (discord_.slash('work', user) if kind == 'slash' else discord_.message('!work', user))
+
+        await invoke(1)
+        await discord_.replied('start 1')
+        for user in range(2, 6):
+            await invoke(user)
+            await discord_.message('!ping', 9)
+            await discord_.replied('pong')
+            # The next one gets the slot, and the one after that waits
+            bot.gates[user - 1].set()
+            await discord_.replied(f'start {user}')
+        bot.gates[5].set()
+
+
+@pytest.mark.asyncio
+async def test_member_gets_another_top_role_while_the_command_runs(monkeypatch):
+    bot = Bot()
+
+    @bot.command()
+    @commands.max_concurrency(1, commands.BucketType.role)
+    async def work(ctx):
+        await bot.work(ctx)
+
+    async with FakeDiscord.run(monkeypatch) as server, server.connected(bot) as discord_:
+        await discord_.change_roles(1, [LOW_ROLE])
+        await discord_.change_roles(2, [LOW_ROLE])
+        await discord_.message('!work', 1)
+        await discord_.replied('start 1')
+        await discord_.change_roles(1, [LOW_ROLE, HIGH_ROLE])
+        await discord_.message('!work', 2)
+        await discord_.replied('MaxConcurrencyReached 2')
+        bot.gates[1].set()
+        await discord_.message('!ping', 1)
+        await discord_.replied('pong')
+        await discord_.message('!work', 2)
+        await discord_.replied('start 2')
+        bot.gates[2].set()
