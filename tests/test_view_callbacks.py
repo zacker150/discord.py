@@ -323,7 +323,7 @@ def edit_by(route, d, message, **changes):
 ROUTES = ['Message.edit', 'PartialMessage.edit', 'response.edit_message', 'followup.edit_message', 'edit_original_response']
 
 
-@pytest.mark.parametrize('route', ROUTES[:3])
+@pytest.mark.parametrize('route', ROUTES)
 @on_fake_clock
 async def test_an_earlier_update_during_an_edit_is_ignored(d, route):
     view = Clicks('ok')

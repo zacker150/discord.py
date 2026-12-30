@@ -798,6 +798,10 @@ class _WebhookState:
 
         return PartialEmoji(animated=data.get('animated', False), id=emoji_id, name=data['name'])  # type: ignore
 
+    def prevent_view_updates_for(self, message_id: int) -> None:
+        # Webhook uses this state only without a client, and then no view follows a message
+        pass
+
     @property
     def http(self) -> Union[HTTPClient, _FriendlyHttpAttributeErrorHelper]:
         if self._parent is not None:
@@ -2143,6 +2147,9 @@ class Webhook(BaseWebhook):
                 thread_id = thread.id
 
             adapter = async_context.get()
+            if view is not MISSING:
+                self._state.prevent_view_updates_for(message_id)
+
             data = await adapter.edit_webhook_message(
                 self.id,
                 self.token,

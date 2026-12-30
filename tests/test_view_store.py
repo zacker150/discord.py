@@ -631,6 +631,84 @@ async def test_timeout_from_another_thread_view_that_was_added_before_the_client
     assert view.timed_out
 
 
+# UnguardedEdit
+
+
+@pytest.mark.parametrize('route', ['edit_original_response', 'followup'])
+@on_fake_clock
+async def test_unguarded_edit_the_view_that_is_replaced_keeps_its_labels(d, route):
+    """Two pages of a menu, whose buttons have the same custom_id. The gateway is faster than the answer."""
+    one, two = Clicks('next'), Clicks('next')
+    one.buttons['next'].label, two.buttons['next'].label = 'to page 2', 'to page 1'
+    message = await d.channel.send(view=one)
+    interaction = d.clicked(message.id, 'next')
+    await interaction.response.defer()
+    if route == 'followup':
+        edit, gate = await d.held(interaction.followup.edit_message(message.id, view=two))
+    else:
+        edit, gate = await d.held(interaction.edit_original_response(view=two))
+    d.message_update(d.messages[message.id])
+    gate.set_result(None)
+    await edit
+    assert one.buttons['next'].label == 'to page 2'
+
+
+async def update_during(d, view, message_id, make_edit):
+    """What the button says if the update of an earlier edit arrives while a new label is on its way."""
+    d.responding_to = message_id
+    earlier = copy(d.messages[message_id])
+    view.buttons['ok'].label = 'new'
+    edit, gate = await d.held(make_edit())
+    d.message_update(earlier)
+    label = view.buttons['ok'].label
+    gate.set_result(None)
+    await edit
+    return label
+
+
+@on_fake_clock
+async def test_unguarded_edit_edit_after_a_deferred_click(d):
+    view = Clicks('ok')
+    message = await d.channel.send(view=view)
+    interaction = d.clicked(message.id)
+    await interaction.response.defer()
+    edit = lambda: interaction.edit_original_response(view=view)  # noqa: E731
+    assert await update_during(d, view, message.id, edit) == 'new'
+    assert await update_during(d, view, message.id, edit) == 'new'
+
+
+@on_fake_clock
+async def test_unguarded_edit_edit_of_a_reply_to_a_click(d):
+    """Only the answer to `send_message` names the message."""
+    view = Clicks('ok')
+    other = await d.channel.send(view=Clicks('open'))
+    interaction = d.clicked(other.id, 'open')
+    reply = await interaction.response.send_message(view=view)
+    edit = lambda: interaction.edit_original_response(view=view)  # noqa: E731
+    assert await update_during(d, view, reply.message_id, edit) == 'new'
+
+
+@on_fake_clock
+async def test_unguarded_edit_second_edit_after_a_deferred_command(d):
+    """Only the answer to the first edit names the message."""
+    view = Clicks('ok')
+    interaction = d.command()
+    await interaction.response.defer()
+    reply = await interaction.edit_original_response(view=view)
+    edit = lambda: interaction.edit_original_response(view=view)  # noqa: E731
+    assert await update_during(d, view, reply.id, edit) == 'new'
+
+
+@on_fake_clock
+async def test_unguarded_edit_edit_of_a_webhook_message(d):
+    """Such as `interaction.followup.send` returns."""
+    view = Clicks('ok')
+    message = await d.channel.send(view=view)
+    interaction = d.clicked(message.id)
+    edit = lambda: interaction.followup.edit_message(message.id, view=view)  # noqa: E731
+    assert await update_during(d, view, message.id, edit) == 'new'
+
+
 # Known limits, and behavior that looks like a bug
 
 
