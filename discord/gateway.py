@@ -1207,9 +1207,10 @@ class DiscordVoiceWebSocket:
                 _log.exception('Failed to process MLS commit for transition id %d', transition_id)
                 await state._recover_from_invalid_commit(transition_id)
             else:
-                state._log_dave_ready()
                 # A transport failure must not invalidate an already applied commit.
-                if transition_id != 0:
+                if transition_id == 0:
+                    state._log_dave_ready()
+                else:
                     await self.send_transition_ready(transition_id)
                 _log.debug('MLS commit processed for transition id %d', transition_id)
         elif op == self.MLS_WELCOME:
@@ -1229,9 +1230,10 @@ class DiscordVoiceWebSocket:
                 _log.exception('Failed to process MLS welcome for transition id %d', transition_id)
                 await state._recover_from_invalid_commit(transition_id)
             else:
-                state._log_dave_ready()
                 # A transport failure must not invalidate an already applied welcome.
-                if transition_id != 0:
+                if transition_id == 0:
+                    state._log_dave_ready()
+                else:
                     await self.send_transition_ready(transition_id)
                 _log.debug('MLS welcome processed for transition id %d', transition_id)
 
