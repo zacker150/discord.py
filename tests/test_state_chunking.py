@@ -8,7 +8,7 @@ import pytest
 
 from fakes import clock
 from fakes.clock import fake_clock, settle, until
-from state_world import BIG, OTHER_SHARD, World, finishes, turns
+from state_world import BIG, OTHER_SHARD, World, finishes, guild, turns
 
 
 @fake_clock
@@ -467,3 +467,51 @@ async def test_details_of_rate_limited(change):
         else:
             await w.answer(w.requests()[-1])
             assert await finishes(task)
+
+
+# Requests of the library itself, which the callers of Guild.chunk can join
+
+
+@fake_clock
+async def test_only_the_caller_gets_the_error_of_a_failed_send():
+    """The start-up and a caller of chunk() wait for the same members. The start-up needs them after the RESUMED."""
+    async with World(1) as w:
+        await settle()
+        w.behave(broken=True)
+        w.gateway.available(guild(1, BIG))
+        w.arrive_now()
+        first = w.chunk()
+        await settle()
+        assert isinstance(first.exception(), ConnectionResetError)
+        w.next(hello_gate=asyncio.Event(), hold={'RESUMED'})
+        await w.wire().abort()
+        await settle()
+        second = w.chunk()  # While the connection is down
+        await settle()
+        assert isinstance(second.exception(), ConnectionResetError)
+        wire = w.server.wires[-1]
+        wire.plan.hello_gate.set()
+        await until(lambda: wire.held)
+        await settle()
+        third = w.chunk()  # Before the RESUMED
+        await settle()
+        assert len(w.requests()) == 1
+        await wire.release()
+        await asyncio.sleep(1)
+        assert w.seen['resumed'] == 1 and len(w.requests()) == 1 and w.count('ready') == 0
+        await w.answer(w.requests()[0])
+        await asyncio.sleep(10)
+        assert len(third.result()) == 3 and w.client.is_ready() and w.count('guild_available', 1) == 1
+
+
+@fake_clock
+async def test_new_session_after_a_failed_send():
+    async with World(1, guild_ready_timeout=8) as w:  # The new session comes before the client waits for the members
+        w.behave(broken=True)
+        await w.up(1, members=BIG)
+        await w.new_session()
+        await w.up(1, members=BIG)
+        assert len(w.requests()) == 1
+        await w.answer(w.requests()[0])
+        await asyncio.sleep(20)
+        assert w.client.is_ready() and w.count('guild_available', 1) == 1 and w.state._chunk_requests == {}

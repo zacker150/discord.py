@@ -62,3 +62,42 @@ async def test_guild_ready_timeout_of_zero(shards):
     async with World(1, 2, shards=shards, manual=False, guild_ready_timeout=0) as w:
         await asyncio.sleep(1)
         assert w.count('guild_available', 1) == 1 and w.count('guild_available', 2) == 1 and w.client.is_ready()
+
+
+@either_client
+@fake_clock
+async def test_ready_although_requests_fail(shards):
+    """The connection breaks as members are requested, then the session is resumed: no new READY comes."""
+    async with World(1, 2, 3, shards=shards) as w:
+        w.behave(broken=True)
+        await w.up(1, 3, members=BIG)
+        await asyncio.sleep(1)
+        await w.reconnect()
+        await w.up(2)
+        for request in w.requests():
+            await w.answer(request)
+        await asyncio.sleep(60)
+        assert w.client.is_ready() and w.count('ready') == 1
+        for id in (1, 2, 3):
+            assert w.count('guild_available', id) == 1
+        assert w.client.get_guild(1).get_member(3) and w.client.get_guild(3).get_member(3)
+        assert w.state._chunk_requests == {}
+
+
+@either_client
+@fake_clock
+async def test_members_arrive_after_a_long_outage(shards):
+    """Nearly the same, but the client is ready before the connection is back."""
+    async with World(*range(1, 6), shards=shards) as w:
+        w.behave(broken=True)
+        await w.up(*range(1, 6), members=BIG)
+        await asyncio.sleep(600)
+        assert w.client.is_ready() and w.count('guild_available', 5) == 1
+        await w.reconnect()
+        await settle()
+        assert len(w.requests()) == 5
+        for request in w.requests():
+            await w.answer(request)
+        assert all(guild.get_member(3) for guild in w.client.guilds)
+        await asyncio.sleep(600)
+        assert len(w.requests()) == 5 and w.state._chunk_requests == {}

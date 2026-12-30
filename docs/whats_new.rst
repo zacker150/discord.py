@@ -62,6 +62,8 @@ Starting up and loading members:
 - Request the members of a guild again if Discord refused the request because of its
   rate limit, or if it may be lost because the session was resumed or the guild
   was unavailable.
+- Become ready if the connection is lost while the members of a guild are requested,
+  and request them again after the session is resumed.
 
 .. _vp2p7p1:
 
