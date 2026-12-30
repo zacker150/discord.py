@@ -266,10 +266,14 @@ class MaxConcurrency:
         if not acquired:
             raise MaxConcurrencyReached(self.number, self.per)
 
+        # The key can change until release, for example if the member gets another top role
+        if isinstance(message, Context):
+            message._concurrency_keys += ((self, key),)
+
     async def release(self, message: Union[Message, Context[Any]]) -> None:
         # Technically there's no reason for this function to be async
         # But it might be more useful in the future
-        key = self.get_key(message)
+        key = self._take_key(message)
 
         try:
             sem = self._mapping[key]
@@ -281,3 +285,13 @@ class MaxConcurrency:
 
         if sem.value >= self.number:
             del self._mapping[key]
+
+    def _take_key(self, message: Union[Message, Context[Any]]) -> Any:
+        if isinstance(message, Context):
+            keys = message._concurrency_keys
+            for index in reversed(range(len(keys))):
+                limiter, key = keys[index]
+                if limiter is self:
+                    message._concurrency_keys = keys[:index] + keys[index + 1 :]
+                    return key
+        return self.get_key(message)

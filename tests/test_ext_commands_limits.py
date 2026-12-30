@@ -8,7 +8,7 @@ from discord.ext import commands
 from discord.ext.commands.core import hooked_wrapped_callback
 import pytest
 
-from fake_discord import FakeBot, settle
+from fake_discord import CATEGORY_B, HIGH_ROLE, LOW_ROLE, THREAD, FakeBot, settle
 
 BucketType = commands.BucketType
 
@@ -114,6 +114,51 @@ async def test_failed_invocation_does_not_free_a_slot(kind, reason):
     assert bot.errors[0][0] == 3
     for user in list(bot.running):
         await end(bot, user)
+    assert slots(work) == {}
+
+
+@pytest.mark.parametrize('cls', [commands.Command, OldInvoke])
+@pytest.mark.parametrize('wait', [False, True])
+@pytest.mark.asyncio
+async def test_slot_is_given_back_after_the_top_role_changed(wait, cls):
+    bot = await FakeBot.create({1: [LOW_ROLE], 2: [LOW_ROLE], 3: [HIGH_ROLE], 4: [HIGH_ROLE]})
+
+    @bot.command(cls=cls)
+    @commands.max_concurrency(1, BucketType.role, wait=wait)
+    async def work(ctx):
+        await bot.body(ctx)
+
+    await invoke(bot, 'text', 'work', 1)
+    await invoke(bot, 'text', 'work', 3)
+    if wait:
+        await invoke(bot, 'text', 'work', 2)
+    bot.change_roles(1, [LOW_ROLE, HIGH_ROLE])
+    await end(bot, 1)
+    if not wait:
+        await invoke(bot, 'text', 'work', 2)
+    # The slot of 3, who has the new role of 1, is still taken
+    await invoke(bot, 'text', 'work', 4)
+    assert bot.running == {2, 3}
+
+
+@pytest.mark.parametrize('change', ['moved', 'deleted'])
+@pytest.mark.asyncio
+async def test_slot_is_given_back_after_the_channel_changed(change):
+    bot = await FakeBot.create()
+
+    @bot.command()
+    @commands.max_concurrency(1, BucketType.category)
+    async def work(ctx):
+        await bot.body(ctx)
+
+    if change == 'moved':
+        await invoke(bot, 'text', 'work', 1)
+        bot.move_channel(CATEGORY_B)
+    else:
+        # A thread has no category without its parent
+        await invoke(bot, 'text', 'work', 1, channel=THREAD)
+        bot.delete_channel()
+    await end(bot, 1)
     assert slots(work) == {}
 
 

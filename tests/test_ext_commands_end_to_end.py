@@ -9,7 +9,7 @@ import discord
 from discord.ext import commands
 import pytest
 
-from fake_discord import FakeDiscord
+from fake_discord import HIGH_ROLE, LOW_ROLE, FakeDiscord
 
 
 class Bot(commands.Bot):
@@ -98,3 +98,28 @@ async def test_waiting_invocations_run_one_by_one_in_order(monkeypatch, kind):
             bot.gates[user - 1].set()
             await discord_.replied(f'start {user}')
         bot.gates[5].set()
+
+
+@pytest.mark.asyncio
+async def test_member_gets_another_top_role_while_the_command_runs(monkeypatch):
+    bot = Bot()
+
+    @bot.command()
+    @commands.max_concurrency(1, commands.BucketType.role)
+    async def work(ctx):
+        await bot.work(ctx)
+
+    async with FakeDiscord.run(monkeypatch) as server, server.connected(bot) as discord_:
+        await discord_.change_roles(1, [LOW_ROLE])
+        await discord_.change_roles(2, [LOW_ROLE])
+        await discord_.message('!work', 1)
+        await discord_.replied('start 1')
+        await discord_.change_roles(1, [LOW_ROLE, HIGH_ROLE])
+        await discord_.message('!work', 2)
+        await discord_.replied('MaxConcurrencyReached 2')
+        bot.gates[1].set()
+        await discord_.message('!ping', 1)
+        await discord_.replied('pong')
+        await discord_.message('!work', 2)
+        await discord_.replied('start 2')
+        bot.gates[2].set()
