@@ -598,9 +598,16 @@ class Command(_BaseCommand, Generic[CogT, P, T]):
         of parameters in that they are passed to the :class:`Command` or
         subclass constructors, sans the name and callback.
         """
+        # Decorators above the command and its methods can have changed these, which __init__ knows nothing about
+        checks, before_invoke, after_invoke = self.checks.copy(), self._before_invoke, self._after_invoke
         cog = self.cog
         self.__init__(self.callback, **dict(self.__original_kwargs__, **kwargs))
         self.cog = cog
+        self._before_invoke = before_invoke
+        self._after_invoke = after_invoke
+        # Checks of decorators below the command take precedence over kwargs
+        if 'checks' not in kwargs or hasattr(self.callback, '__commands_checks__'):
+            self.checks = checks
 
     async def __call__(self, context: Context[BotT], /, *args: P.args, **kwargs: P.kwargs) -> T:
         """|coro|
@@ -1607,6 +1614,12 @@ class Group(GroupMixin[CogT], Command[CogT, P, T]):
     def __init__(self, *args: Any, **attrs: Unpack[_GroupKwargs]) -> None:
         self.invoke_without_command: bool = attrs.pop('invoke_without_command', False)
         super().__init__(*args, **attrs)
+
+    def update(self, **kwargs: Unpack[_GroupKwargs]) -> None:
+        all_commands = self.all_commands
+        super().update(**kwargs)
+        for name, command in all_commands.items():
+            self.all_commands[name] = command
 
     def copy(self) -> Self:
         """Creates a copy of this :class:`Group`.
