@@ -595,3 +595,231 @@ class Connection:
 
 def reject_constant(value):
     raise ValueError(value)
+
+
+@dataclass
+class Plan:
+    """One connection attempt. Select replies by event name, or by control opcode."""
+
+    refuse: Optional[int] = None
+    first: Optional[int] = 10
+    hold: set = field(default_factory=set)
+    lose: set = field(default_factory=set)
+    intercept: Optional[Callable] = None
+    blackhole: bool = False
+    broken: bool = False
+    close_gate: Optional[asyncio.Event] = None
+
+
+class Wire:
+    """Shared delivery and fault injection. A held packet hasn't entered the compressor yet."""
+
+    def __init__(self, conn: Connection, plan: Plan, socket=None):
+        self.conn = conn
+        self.plan = plan
+        self.socket = socket
+        self.held: list[dict] = []
+        self.messages: asyncio.Queue = asyncio.Queue()
+        self.closed = False
+        self.close_code: Optional[int] = None
+        self.encoder: Any = None
+        self.lock = asyncio.Lock()
+        if conn.compression == 'zlib-stream':
+            self.encoder = zlib.compressobj()
+            self.mode = zlib.Z_SYNC_FLUSH
+        elif conn.compression == 'zstd-stream':
+            if sys.version_info >= (3, 14):
+                self.encoder = import_module('compression.zstd').ZstdCompressor()
+                self.mode = self.encoder.FLUSH_BLOCK
+            else:
+                zstd = import_module('zstandard')
+                self.encoder = zstd.ZstdCompressor().compressobj()
+                self.mode = zstd.COMPRESSOBJ_FLUSH_BLOCK
+
+    async def flush(self):
+        async with self.lock:
+            while self.conn.out:
+                item = self.conn.out.pop(0)
+                if isinstance(item, int):
+                    self.closed = True
+                    self.close_code = item
+                    if self.socket is None:
+                        self.messages.put_nowait(aiohttp.WSMessage(aiohttp.WSMsgType.CLOSE, item, ''))
+                    elif item == 1006:
+                        self.transport.abort()
+                    else:
+                        await self.socket.close(code=item)
+                    break
+                key = item['t'] or item['op']
+                if key in self.plan.hold:
+                    self.held.append(item)
+                elif key not in self.plan.lose:
+                    await self.deliver(item)
+
+    async def release(self, index=0):
+        async with self.lock:
+            await self.deliver(self.held.pop(index))
+
+    async def deliver(self, item):
+        raw = json.dumps(item, separators=(',', ':'))
+        if self.encoder:
+            data = self.encoder.compress(raw.encode()) + self.encoder.flush(self.mode)
+        elif self.conn.compress and item['op'] == 0:
+            data = zlib.compress(raw.encode())
+        else:
+            data = raw
+        if self.socket is None:
+            kind = aiohttp.WSMsgType.TEXT if isinstance(data, str) else aiohttp.WSMsgType.BINARY
+            self.messages.put_nowait(aiohttp.WSMessage(kind, data, ''))
+        elif isinstance(data, str):
+            await self.socket.send_str(data)
+        else:
+            await self.socket.send_bytes(data)
+
+    async def send_str(self, data):
+        if self.closed or self.plan.broken:
+            raise ConnectionResetError
+        if self.plan.blackhole:
+            return
+        self.conn.receive(data)
+        if self.plan.intercept:
+            await self.plan.intercept(self)
+        await self.flush()
+
+    async def receive(self, timeout=None):
+        if self.closed and self.messages.empty():
+            return aiohttp.WSMessage(aiohttp.WSMsgType.CLOSED, None, '')
+        return await asyncio.wait_for(self.messages.get(), timeout)
+
+    async def close(self, code=1000):
+        if self.plan.close_gate:
+            await self.plan.close_gate.wait()
+        if not self.closed:
+            self.conn.close(code, client=True)
+            self.closed = True
+            self.close_code = code
+            self.messages.put_nowait(aiohttp.WSMessage(aiohttp.WSMsgType.CLOSED, None, ''))
+
+    async def abort(self):
+        self.conn.close(1006)
+        await self.flush()
+
+
+class Server:
+    """Use memory() as ws_connect, mount handle on an app, or use async with for loopback."""
+
+    def __init__(self, gateway: Gateway, *plans):
+        self.gateway = gateway
+        self.plans = deque(plans)
+        self.hosts: dict[str, Plan] = {}
+        self.history: list[str] = []
+        self.wires: list[Wire] = []
+        self.errors: list[Exception] = []
+        self.tasks: set[asyncio.Task] = set()
+        self.runner: Optional[web.AppRunner] = None
+
+    def attempt(self, url):
+        self.history.append(str(url))
+        return self.plans.popleft() if self.plans else self.hosts.get(URL(url).path, Plan())
+
+    async def attach(self, url, plan, socket=None, transport=None):
+        wire = Wire(self.gateway.connect(url, first=plan.first), plan, socket)
+        wire.transport = transport
+        self.wires.append(wire)
+        await wire.flush()
+        return wire
+
+    async def memory(self, url=None, **kwargs):
+        url = url or self.gateway.url
+        plan = self.attempt(url)
+        if plan.refuse == 0:
+            raise ConnectionResetError
+        if plan.refuse:
+            info = aiohttp.RequestInfo(URL(url), 'GET', {}, URL(url))
+            raise aiohttp.WSServerHandshakeError(info, (), status=plan.refuse)
+        return await self.attach(url, plan)
+
+    async def flush(self):
+        for wire in self.wires:
+            if not wire.closed:
+                await wire.flush()
+
+    async def tick(self):
+        self.gateway.tick()
+        await self.flush()
+
+    async def watch(self, wire):
+        while wire.conn.open:
+            await asyncio.sleep(max(0, wire.conn.deadline - self.gateway.now()))
+            await self.tick()
+
+    async def handle(self, request):
+        plan = self.attempt(request.url)
+        if plan.refuse == 0:
+            request.transport.abort()
+            return web.Response()
+        if plan.refuse:
+            return web.Response(status=plan.refuse)
+        socket = web.WebSocketResponse(max_msg_size=0, autoclose=False)
+        await socket.prepare(request)
+        task = asyncio.current_task()
+        assert task
+        self.tasks.add(task)
+        wire = watch = None
+        try:
+            wire = await self.attach(request.url.with_scheme('ws'), plan, socket, request.transport)
+            watch = asyncio.create_task(self.watch(wire))
+            while wire.conn.open:
+                msg = await socket.receive()
+                if msg.type in (aiohttp.WSMsgType.TEXT, aiohttp.WSMsgType.BINARY):
+                    await wire.send_str(msg.data)
+                elif msg.type == aiohttp.WSMsgType.CLOSE:
+                    await wire.close(msg.data)
+                    break
+                else:
+                    break
+        except ConnectionError:
+            pass
+        except Exception as exc:
+            self.errors.append(exc)
+        finally:
+            if wire:
+                wire.conn.close(1006, client=True)
+                wire.closed = True
+            if watch:
+                watch.cancel()
+                for result in await asyncio.gather(watch, return_exceptions=True):
+                    if isinstance(result, Exception) and not isinstance(result, ConnectionError):
+                        self.errors.append(result)
+            self.tasks.discard(task)
+        return socket
+
+    async def __aenter__(self):
+        app = web.Application()
+        app.router.add_get('/gw', self.handle)
+        app.router.add_get('/resume', self.handle)
+        self.runner = web.AppRunner(app)
+        await self.runner.setup()
+        await web.TCPSite(self.runner, '127.0.0.1', 0).start()
+        root = f'ws://127.0.0.1:{self.runner.addresses[0][1]}'
+        self.gateway.url = root + '/gw'
+        self.gateway.resume_url = root + '/resume'
+        return self
+
+    async def __aexit__(self, kind, *args):
+        await self.cleanup(check=kind is None)
+
+    async def cleanup(self, *, check=True):
+        for task in self.tasks:
+            task.cancel()
+        await asyncio.gather(*self.tasks, return_exceptions=True)
+        for wire in self.wires:
+            if wire.conn.open:
+                wire.conn.close(1006, client=True)
+                wire.closed = True
+        if self.runner:
+            await self.runner.cleanup()
+        if check:
+            assert not self.tasks and not self.errors, self.errors
+            assert all(w.closed for w in self.wires)
+            self.gateway.check()
