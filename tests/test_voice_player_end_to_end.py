@@ -215,3 +215,28 @@ async def test_a_bot_plays_pauses_reconnects_stops_and_plays_the_next_source():
         assert await until(lambda: call.ended == [None, None, None])
         assert await until(lambda: all(process.poll() is not None for process in processes))
         assert not call.bot.is_playing()
+
+
+# StuckRead: ffmpeg stalls.
+
+
+@pytest.mark.asyncio
+async def test_a_bot_goes_on_after_a_stream_that_stalled():
+    async with VoiceServer() as server, Call(server) as call:
+        stalled = ffmpeg('out.write(bytes([1])*3840*5);out.flush();time.sleep(60)')
+        process, read, reads = stalled._process, stalled.read, []
+
+        def count():
+            reads.append(1)
+            return read()
+
+        stalled.read = count
+        call.play(stalled, then=endless(2))
+        assert await server.hears(1)
+        assert await until(lambda: len(reads) == 6)  # The player waits for a frame that doesn't come.
+        call.bot.stop()
+        heard = await server.hears(2)
+        gone = process.poll() is not None
+        process.kill()
+        assert heard and gone, 'the stalled stream blocks the bot'
+        assert call.ended == [None]

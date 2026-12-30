@@ -445,3 +445,64 @@ def test_after_can_play_the_next_source_when_the_reconnect_timed_out(rig):
     given(until(lambda: not old.is_alive()))
     assert not errors, f'the player is gone, but play() says: {errors[0]}'
     assert rig.is_sending(rig.vc._player)
+
+
+# StuckRead: stop() during a read() that doesn't return. test_voice_ffmpeg.py has the tests with a child process.
+
+
+def test_stop_reaches_a_source_that_is_replaced_as_its_read_begins(rig):
+    """The player has loaded the source, and has yet to note it as the one that stop() must interrupt."""
+    rig.vc._player_lock = lock = WatchedLock()
+    loaded, go = threading.Event(), threading.Event()
+
+    class Stalling(Source):
+        def _interrupt(self):
+            self.release.set()
+
+    class Player(AudioPlayer):
+        @property
+        def source(self):
+            source = self.__dict__['source']
+            if threading.current_thread() is self and not loaded.is_set():
+                loaded.set()
+                go.wait(PATIENCE)
+            return source
+
+        @source.setter
+        def source(self, value):
+            self.__dict__['source'] = value
+
+    first = Stalling()
+    first.hold = True
+    player = Player(first, rig.vc, after=lambda error: rig.ended.append(error))
+    rig.vc._player = player
+    player.start()
+    given(loaded.wait(PATIENCE))
+
+    def replace_and_stop():
+        rig.vc.source = Source()
+        rig.vc.stop()
+
+    other = threading.Thread(target=replace_and_stop)
+    other.start()
+    given(until(lambda: not other.is_alive() or other in lock.waited))
+    go.set()
+    other.join()
+    ended = until(lambda: rig.ended, HANG)
+    first.let_go()
+    assert ended, 'stop() interrupted the new source, and the player is stuck in the old one'
+
+
+def test_a_source_replaced_during_a_pause_is_cleaned_up_at_once(rig):
+    cleaned = threading.Event()
+
+    class Last(Source):
+        def cleanup(self):
+            cleaned.set()
+
+    rig.play(Last())
+    given(until(lambda: rig.sent))
+    rig.pause()
+    rig.vc.source = Source()
+    gc.collect()
+    assert cleaned.wait(HANG)
