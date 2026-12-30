@@ -412,7 +412,7 @@ async def test_second_delivery_does_not_raise_interaction_responded():
     assert is_plain_refusal(await outcome(twin.response.send_message('the answer')))
 
 
-# ---- commands that fail, for the next three sections ----
+# ---- commands that fail ----
 
 
 async def fail(interaction):
