@@ -265,10 +265,11 @@ class _Invocation:
     Leaving the context manager releases it if that has not happened yet, whatever happened since prepare acquired it.
     """
 
-    __slots__ = ('command', 'ctx', '_claimed', '_held')
+    __slots__ = ('command', 'ctx', '_active', '_claimed', '_held')
 
     # The invocation whose Command.prepare runs in this task. Not kept in the Context, since
     # hooks, callbacks and overrides of prepare can invoke other commands with the same one.
+    # Tasks that are started meanwhile inherit it, and can outlive that prepare.
     _preparing: ClassVar[contextvars.ContextVar[Optional[_Invocation]]] = contextvars.ContextVar(
         'discord_ext_commands_preparing', default=None
     )
@@ -276,6 +277,7 @@ class _Invocation:
     def __init__(self, command: Command[Any, ..., Any], ctx: Context[Any]) -> None:
         self.command: Command[Any, ..., Any] = command
         self.ctx: Context[Any] = ctx
+        self._active: bool = False  # while prepare runs
         self._claimed: bool = False
         self._held: Optional[Tuple[MaxConcurrency, Context[Any]]] = None
 
@@ -283,7 +285,13 @@ class _Invocation:
     def claim(cls, command: Command[Any, ..., Any], ctx: Context[Any]) -> _Invocation:
         """The invocation that a call of Command.prepare acquires for."""
         invocation = cls._preparing.get()
-        if invocation is None or invocation.command is not command or invocation._claimed:
+        if (
+            invocation is None
+            or invocation.command is not command
+            or invocation.ctx is not ctx
+            or invocation._claimed
+            or not invocation._active
+        ):
             # prepare was called directly, maybe inside of the command's own prepare. Then the caller has to release
             invocation = cls(command, ctx)
         invocation._claimed = True
@@ -298,9 +306,11 @@ class _Invocation:
     async def prepare(self) -> None:
         previous = self._preparing.get()
         self._preparing.set(self)
+        self._active = True
         try:
             await self.command.prepare(self.ctx)
         finally:
+            self._active = False
             self._preparing.set(previous)
 
     async def acquire(self, limiter: MaxConcurrency, ctx: Context[Any]) -> None:
@@ -1040,11 +1050,12 @@ class Command(_BaseCommand, Generic[CogT, P, T]):
     async def prepare(self, ctx: Context[BotT], /) -> None:
         ctx.command = self
 
-        if not await self.can_run(ctx):
-            raise CheckFailure(f'The check functions for command {self.qualified_name} failed.')
-
+        # Before the checks, since they can call prepare too
         invocation = _Invocation.claim(self, ctx)
         try:
+            if not await self.can_run(ctx):
+                raise CheckFailure(f'The check functions for command {self.qualified_name} failed.')
+
             if self._max_concurrency is not None:
                 await invocation.acquire(self._max_concurrency, ctx)
 

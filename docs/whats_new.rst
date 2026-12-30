@@ -19,6 +19,34 @@ next call to that :class:`Webhook` or :class:`SyncWebhook` waits until the rate
 limit resets, not the call that used the last one.
 
 The fork requires Python 3.10 or newer and validates CI on Python 3.14.
+
+Limits and cooldowns of commands:
+
+- |commands| Give each instance of a cog its own cooldowns and
+  :func:`~ext.commands.max_concurrency` limits. Instances of one cog, for example in
+  two bots, limited each other. Commands with one limiter in ``command_attrs`` still
+  share it within an instance.
+- Keep the state of :func:`app_commands.checks.cooldown` in the cog instance. A new
+  instance of the cog starts without cooldowns.
+- |commands| Keep the cooldown and the ``max_concurrency`` limit of a command in
+  :meth:`Command.update <.ext.commands.Command.update>`, with their state, unless it
+  gets new ones.
+- |commands| Run commands that wait for a ``max_concurrency`` slot in the order they
+  came. New ones could pass them, or run in excess of the limit.
+- |commands| Give a slot back for the role or category it was taken for, also if that
+  changed while the command ran. The slot was lost, or another one was freed.
+- |commands| Don't free the slot of another user when a slash use of a hybrid command
+  fails, and give the slot back when an overridden ``prepare`` fails.
+- End a cooldown exactly ``per`` seconds after its first use. At that moment, app
+  commands were still refused, and any number of text commands was accepted.
+- |commands| Don't end cooldowns early when a message is handled after a newer one, or
+  when :meth:`Command.is_on_cooldown <.ext.commands.Command.is_on_cooldown>` or a
+  similar method is called while the local clock is ahead.
+- Give simultaneous uses of :func:`app_commands.checks.dynamic_cooldown` one cooldown
+  when its factory or ``key`` is a coroutine.
+- |commands| Return the same class from ``copy`` of a ``CooldownMapping`` subclass, and
+  copy its cooldown too. ``MaxConcurrency.release`` gets the context, like ``acquire``.
+
 Install the ``voice`` extra for DAVE support. Free-threaded Python is not yet
 validated for DAVE and emits a warning at import.
 
