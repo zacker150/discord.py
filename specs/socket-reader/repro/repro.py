@@ -345,12 +345,17 @@ async def high_descriptor():
     import resource
 
     hard = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
-    resource.setrlimit(resource.RLIMIT_NOFILE, (min(hard, 4096), hard))
+    if hard != resource.RLIM_INFINITY and hard < 1200:
+        print(f'  skipped: this process may open only {hard} files')
+        return None
+    resource.setrlimit(resource.RLIMIT_NOFILE, (4096 if hard == resource.RLIM_INFINITY else min(hard, 4096), hard))
     with voice_server() as server:
         state = make_state()
         await settle()
-        others = [os.open(os.devnull, os.O_RDONLY) for _ in range(1100)]
+        others = []
         try:
+            for _ in range(1100):
+                others.append(os.open(os.devnull, os.O_RDONLY))
             client = open_socket(state, server)
             got = []
             state.add_socket_listener(got.append)
