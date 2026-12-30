@@ -346,9 +346,10 @@ class VoiceConnectionState:
                 if self.dave_session is not None:
                     self.dave_session.reinit(self.dave_protocol_version, self.user.id, channel.id)
                 else:
-                    self.dave_session = davey.DaveSession(self.dave_protocol_version, self.user.id, channel.id)
+                    session = davey.DaveSession(self.dave_protocol_version, self.user.id, channel.id)
                     if self.dave_external_sender is not None:
-                        self.dave_session.set_external_sender(self.dave_external_sender)
+                        session.set_external_sender(self.dave_external_sender)
+                    self.dave_session = session
                 assert self.dave_session is not None
                 key_package = self.dave_session.get_serialized_key_package()
             else:
