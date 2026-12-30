@@ -1,13 +1,25 @@
-"""python limits.py: the known limits from the README. They happen with and without the fixes."""
+"""python limits.py: the known limits from the README. They happen with and without the fixes.
+
+Exits with 1 if one of them ends in another way than described there.
+"""
 
 import asyncio
 import os
+import sys
 
 import aiohttp
 from discord import app_commands
 
 from cases import NoWaitClient, client_ready, live_connections, next_login, normal
-from fake_discord import FakeDiscord, make_client, outcome, until
+from fake_discord import FakeDiscord, make_client, outcome, reached
+
+
+as_described = []
+
+
+def show(expected, text):
+    as_described.append(bool(expected))
+    print(text if expected else f'NOT AS DESCRIBED: {text}', flush=True)
 
 
 async def nested():
@@ -24,11 +36,8 @@ async def nested():
         _task = asyncio.create_task(client.start('token'))
         await client_ready(client)
         await tree.set_translator(T())
-        print(
-            'close() whose cleanup waits for a task that awaits close():',
-            await outcome(asyncio.ensure_future(client.close()), 2),
-            flush=True,
-        )
+        ended = await outcome(asyncio.ensure_future(client.close()), 2)
+        show(ended == 'running', f'close() whose cleanup waits for a task that awaits close(): {ended}')
 
 
 async def override():
@@ -54,7 +63,7 @@ async def override():
         mine = asyncio.create_task(client.close())
         await outcome(task, 3)
         await mine
-        print('overridden close() calls, one of them ours:', client.calls, flush=True)
+        show(client.calls == 2, f'overridden close() calls, one of them ours: {client.calls}')
 
 
 async def privileged():
@@ -65,12 +74,9 @@ async def privileged():
 
     async with FakeDiscord(peer):
         client = make_client()
-        print(
-            '4014, reconnect=False:',
-            (await outcome(asyncio.create_task(client.start('token', reconnect=False))))[:40],
-            client.is_closed(),
-            flush=True,
-        )
+        ended = await outcome(asyncio.create_task(client.start('token', reconnect=False)))
+        closed = client.is_closed()
+        show(ended.startswith('ConnectionClosed') and closed, f'4014, reconnect=False: {ended[:40]} {closed}')
 
 
 async def closed_as_the_handshake_ends():
@@ -84,7 +90,7 @@ async def closed_as_the_handshake_ends():
     async with FakeDiscord(normal):
         client = make_client(http_trace=trace)
         ended = await outcome(asyncio.create_task(client.start('token')), 5)
-        print(f'close() as the handshake ends: start() ended with {ended!r}', flush=True)
+        show(ended.startswith('AssertionError'), f'close() as the handshake ends: start() ended with {ended!r}')
 
 
 async def clear_without_close():
@@ -94,12 +100,12 @@ async def clear_without_close():
         await client_ready(client)
         client.clear()
         new = asyncio.create_task(client.start('token'))
-        await until(lambda: len(server.connections) == 2)
+        await reached(lambda: len(live_connections(server)) == 2, 'connected twice')
         await client_ready(client)
-        print(
-            f'clear() and start() without close(): {len(live_connections(server))} live connections, '
-            f'old start(): {await outcome(old, 0.1)}, new start(): {await outcome(new, 0.1)}',
-            flush=True,
+        live, states = len(live_connections(server)), (await outcome(old, 0.1), await outcome(new, 0.1))
+        show(
+            live == 2 and states == ('running', 'running'),
+            f'clear() and start() without close(): {live} live connections, old start(): {states[0]}, new start(): {states[1]}',
         )
 
 
@@ -109,7 +115,8 @@ async def main():
     await clear_without_close()
     await closed_as_the_handshake_ends()
     await nested()
-    os._exit(0)
+    sys.stdout.flush()
+    os._exit(not all(as_described))
 
 
-asyncio.run(main())
+asyncio.run(asyncio.wait_for(main(), 90))
