@@ -56,6 +56,10 @@ async def edit(view):
     await view.message.edit(view=view)
 
 
+async def send(view):
+    await view.message.channel.send(view=view)
+
+
 async def add_and_edit(view):
     view.add_item(discord.ui.Button(label='more', custom_id='more'))
     await view.message.edit(view=view)
@@ -77,7 +81,7 @@ async def new_timeout(view):
     view.timeout = 5
 
 
-ACTS = [stop, edit, add_and_edit, remove_and_edit, clear_edit_and_stop, new_timeout]
+ACTS = [stop, edit, send, add_and_edit, remove_and_edit, clear_edit_and_stop, new_timeout]
 
 
 @pytest.mark.parametrize('act', ACTS)

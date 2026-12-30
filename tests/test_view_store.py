@@ -383,6 +383,42 @@ async def test_kept_modals_a_form_that_was_let_go_can_be_sent_again(d):
     assert submitted == [2]
 
 
+# OneMessageRemembered
+
+
+@on_fake_clock
+async def test_one_message_remembered_nothing_stays_after_the_end(d):
+    view = Clicks('ok')
+    for _ in range(3):
+        await d.channel.send(view=view)
+    view.stop()
+    assert d.anything_stored() == {}
+
+
+@on_fake_clock
+async def test_one_message_remembered_nothing_stays_of_a_removed_button(d):
+    view = Clicks('a', 'b')
+    first = await d.channel.send(view=view)
+    second = await d.channel.send(view=view)
+    view.remove_item(view.buttons['b'])
+    await first.edit(view=view)
+    await second.edit(view=view)
+    view.stop()
+    assert d.anything_stored() == {}
+
+
+@on_fake_clock
+async def test_one_message_remembered_a_persistent_view_takes_over_all_messages(d):
+    view, persistent = Clicks('ok'), Clicks('ok')
+    d.client.add_view(persistent)
+    first = await d.channel.send(view=view)
+    await d.channel.send(view=view)
+    view.stop()
+    d.click(first.id, 'ok')
+    await settle()
+    assert persistent.clicks == ['ok']
+
+
 # Known limits, and behavior that looks like a bug
 
 

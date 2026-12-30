@@ -235,11 +235,11 @@ class BaseView:
         self.__timeout = timeout
         self._children: List[Item[Self]] = self._init_children()
         self.id: str = os.urandom(16).hex()
-        self._cache_key: Optional[int] = None
+        # What the view store holds for this view, by message ID
+        self._snapshots: Dict[Optional[int], _ViewCacheSnapshot] = {}
         self.__cancel_callback: Optional[Callable[[BaseView], None]] = None
         self.__timeout_expiry: Optional[float] = None
         self.__timeout_task: Optional[asyncio.Task[None]] = None
-        self.__snapshot: Optional[_ViewCacheSnapshot] = None
         # What wait() returns, once the view has finished
         self.__result: Optional[bool] = None
         # Only created by wait(), because the view may be made without a running event loop
@@ -343,21 +343,6 @@ class BaseView:
 
     def _add_count(self, value: int) -> None:
         self._total_children = max(0, self._total_children + value)
-
-    @property
-    def _snapshot(self) -> Optional[_ViewCacheSnapshot]:
-        return self.__snapshot
-
-    def _get_snapshot_diff(self) -> Optional[_ViewCacheSnapshot]:
-        if self.__snapshot is None:
-            self.__snapshot = self._get_snapshot()
-            return None
-
-        newer = self._get_snapshot()
-        diff = _ViewCacheSnapshot.diff(older=self.__snapshot, newer=newer)
-        # Update our snapshot to the newer version after diffing it
-        self.__snapshot = newer
-        return diff
 
     def _get_snapshot(self) -> _ViewCacheSnapshot:
         snapshot = _ViewCacheSnapshot()
@@ -981,7 +966,8 @@ class ViewStore:
         view._start_listening_from_store(self)
         dispatch_info = self._views.get(message_id, {})
         is_fully_dynamic = True
-        removed = view._get_snapshot_diff()
+        older = view._snapshots.get(message_id, _ViewCacheSnapshot())
+        newer = view._snapshots[message_id] = view._get_snapshot()
         for item in view.walk_children():
             if isinstance(item, DynamicItem):
                 pattern = item.__discord_ui_compiled_template__
@@ -990,14 +976,13 @@ class ViewStore:
                 dispatch_info[(item.type.value, item.custom_id)] = (view, item)  # type: ignore
                 is_fully_dynamic = False
 
-        view._cache_key = message_id
         if dispatch_info:
             self._views[message_id] = dispatch_info
 
-        if removed is not None:
-            self._remove_items(view, message_id, removed.items)
-            for pattern in removed.dynamic_items:
-                self._dynamic_items.pop(pattern, None)
+        removed = _ViewCacheSnapshot.diff(older=older, newer=newer)
+        self._remove_items(view, message_id, removed.items)
+        for pattern in removed.dynamic_items:
+            self._dynamic_items.pop(pattern, None)
 
         if message_id is not None and not is_fully_dynamic:
             self._synced_message_views[message_id] = view
@@ -1007,17 +992,15 @@ class ViewStore:
             self._modals.pop(id(view), None)
             return
 
-        message_id = view._cache_key
-        snapshot = view._snapshot
-        if snapshot is not None:
+        for message_id, snapshot in view._snapshots.items():
+            # Dynamic items on a message with no other items keep working after the view has finished
             if message_id in self._views:
                 for pattern in snapshot.dynamic_items:
                     self._dynamic_items.pop(pattern, None)
 
             self._remove_items(view, message_id, snapshot.items)
-
-        if message_id is not None and self._synced_message_views.get(message_id) is view:
-            del self._synced_message_views[message_id]
+            if message_id is not None and self._synced_message_views.get(message_id) is view:
+                del self._synced_message_views[message_id]
 
     async def schedule_dynamic_item_call(
         self,
