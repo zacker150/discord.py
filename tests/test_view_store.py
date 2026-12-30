@@ -552,6 +552,25 @@ async def test_timeout_change_view_that_was_added_before_the_client_ran(d):
         assert started.anything_stored() == {}
 
 
+@pytest.mark.parametrize('end', ['stop', 'timeout'])
+@on_fake_clock
+async def test_timeout_change_a_finished_view_does_not_keep_the_client(d, end):
+    other = World()
+    view = Clicks('ok', timeout=10)
+    async with other.only_http():
+        await other.send(view)
+        if end == 'stop':
+            view.stop()
+        else:
+            await asyncio.sleep(11)
+    assert view.is_finished()
+    gone = weakref.ref(other.state)
+    del other
+    await settle()
+    gc.collect()
+    assert gone() is None
+
+
 # TimeoutFromAnotherThread. `view.timeout = x` can't restart the timer there. The new timeout counts when the old one runs out.
 
 
