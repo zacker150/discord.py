@@ -74,3 +74,51 @@ async def test_guild_ready_timeout_of_zero(shards):
         await w.guild_create(2, members=1)
         await asyncio.sleep(1)
         assert w.count('guild_available', 1) == 1 and w.count('guild_available', 2) == 1 and w.client.is_ready()
+
+
+@either_client
+@scenario
+async def test_ready_although_requests_fail(shards):
+    """The connection breaks as members are requested, then the session is resumed: no new READY comes."""
+    async with World(shards=shards) as w:
+        await w.ready(1, 2, 3)
+        await settle()
+        w.ws[0].socket.broken = True
+        await w.guild_create(1, members=BIG)
+        await w.guild_create(3, members=BIG)
+        await asyncio.sleep(1)
+        w.connect()
+        await w.resumed()
+        await w.guild_create(2, members=1)
+        await settle()
+        for request in w.requests():
+            await w.answer(request)
+        await asyncio.sleep(60)
+        assert w.client.is_ready() and w.count('ready') == 1
+        for guild in (1, 2, 3):
+            assert w.count('guild_available', guild) == 1
+        assert w.client.get_guild(1).get_member(3) and w.client.get_guild(3).get_member(3)
+        assert w.state._chunk_requests == {}
+
+
+@either_client
+@scenario
+async def test_members_arrive_after_a_long_outage(shards):
+    """Nearly the same, but the client is ready before the connection is back."""
+    async with World(shards=shards) as w:
+        await w.ready(*range(1, 6))
+        await settle()
+        w.ws[0].socket.broken = True
+        for guild in range(1, 6):
+            await w.guild_create(guild, members=BIG)
+        await asyncio.sleep(600)
+        assert w.client.is_ready() and w.count('guild_available', 5) == 1
+        w.connect()
+        await w.resumed()
+        await settle()
+        assert len(w.requests()) == 5
+        for request in w.requests():
+            await w.answer(request)
+        assert all(guild.get_member(3) for guild in w.client.guilds)
+        await asyncio.sleep(600)
+        assert len(w.requests()) == 5 and w.state._chunk_requests == {}

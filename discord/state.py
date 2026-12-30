@@ -134,6 +134,8 @@ class ChunkRequest:
         self.sending: Optional[asyncio.Task[None]] = None
         self.ws: Optional[DiscordWebSocket] = None  # What it was last sent on
         self.sent_at: Optional[float] = None
+        self.needed: bool = False  # by the library itself, and not only by the callers of Guild.chunk
+        self.callers: List[asyncio.Future[List[Member]]] = []
 
     def start_over(self, ws: DiscordWebSocket) -> None:
         self.nonce = os.urandom(16).hex()
@@ -154,10 +156,12 @@ class ChunkRequest:
 
     async def wait(self) -> List[Member]:
         future = self.get_future()
+        self.callers.append(future)
         try:
             return await future
         finally:
             self.waiters.remove(future)
+            self.callers.remove(future)
 
     def get_future(self) -> asyncio.Future[List[Member]]:
         future = self.loop.create_future()
@@ -178,8 +182,9 @@ class ChunkRequest:
             self._resolve(future)
 
     def fail(self, error: Exception) -> None:
+        # Only for those who called Guild.chunk. The library itself waits until the request is sent again.
         self.sending = None
-        for future in self.waiters:
+        for future in self.callers:
             if not future.done():
                 future.set_exception(error)
 
@@ -369,7 +374,14 @@ class ConnectionState(Generic[ClientT]):
                 request.sent_at = self.loop.time()
             except Exception as exc:
                 request.fail(exc)
-                self._chunk_requests.pop(request.guild_id, None)
+                if request.needed:
+                    _log.warning(
+                        'Failed to request the members of guild ID %s. Trying again when the session is resumed.',
+                        request.guild_id,
+                        exc_info=exc,
+                    )
+                else:
+                    self._chunk_requests.pop(request.guild_id, None)
 
         if request.sending is not None:
             request.sending.cancel()
@@ -1328,14 +1340,18 @@ class ConnectionState(Generic[ClientT]):
     ) -> Union[List[Member], asyncio.Future[List[Member]]]:
         cache = cache or self.member_cache_flags.joined
         request = self._chunk_requests.get(guild.id)
-        starts = request is None
         if request is None:
             request = ChunkRequest(guild.id, guild.shard_id, self.loop, self._get_guild, cache=cache)
             self._chunk_requests[guild.id] = request
+
+        starts = request.sending is None
+        if starts:
+            # It's new, or it failed to send and waits for a RESUMED
             self._send_chunk_request(request)
 
         if wait:
             return await request.wait()
+        request.needed = True
         future = request.get_future()
         if starts and request.sending is not None:
             # The ready task goes no faster than the rate limit of the gateway allows

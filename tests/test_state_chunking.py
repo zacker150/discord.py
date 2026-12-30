@@ -391,3 +391,50 @@ async def test_details_of_rate_limited(change):
         else:
             await w.answer(w.requests()[-1])
             assert await finishes(task)
+
+
+# Requests of the library itself, which the callers of Guild.chunk can join
+
+
+@scenario
+async def test_only_the_caller_gets_the_error_of_a_failed_send():
+    """The start-up and a caller of chunk() wait for the same members. The start-up needs them after the RESUMED."""
+    async with World() as w:
+        await w.ready(1)
+        await settle()
+        w.ws[0].socket.broken = True
+        await w.guild_create(1, members=BIG)
+        first = w.chunk()
+        await settle()
+        assert isinstance(first.exception(), ConnectionResetError)
+        second = w.chunk()  # While the connection is still down
+        await settle()
+        assert isinstance(second.exception(), ConnectionResetError)
+        w.connect()
+        third = w.chunk()  # Before the RESUMED
+        await settle()
+        assert len(w.requests()) == 1
+        await w.resumed()
+        await asyncio.sleep(1)
+        assert len(w.requests()) == 1 and w.count('ready') == 0
+        await w.answer(w.requests()[0])
+        await asyncio.sleep(10)
+        assert len(third.result()) == 3 and w.client.is_ready() and w.count('guild_available', 1) == 1
+
+
+@scenario
+async def test_new_session_after_a_failed_send():
+    async with World() as w:
+        await w.ready(1)
+        await settle()
+        w.ws[0].socket.broken = True
+        await w.guild_create(1, members=BIG)
+        await settle()
+        w.connect()
+        await w.ready(1)
+        await w.guild_create(1, members=BIG)
+        await settle()
+        assert len(w.requests()) == 1
+        await w.answer(w.requests()[0])
+        await asyncio.sleep(10)
+        assert w.client.is_ready() and w.count('guild_available', 1) == 1 and w.state._chunk_requests == {}

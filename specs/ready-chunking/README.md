@@ -138,6 +138,8 @@ The first two use the real client, state, `DiscordWebSocket` and send limit. Onl
 - A guild that arrives while others load their members is announced at once, so possibly before `on_ready`.
 - `chunk()` raises the error of a failed send for every caller, not only the first. The others used to wait forever.
 - `chunk()` can take up to 30 s longer after a RESUMED, and `retry_after` longer after a RATE_LIMITED. It used to never end.
+- If the connection is lost as the library requests the members of a guild, they come after the RESUMED. If that takes
+  too long (5 s or more, as for any answer), the guild is announced before that.
 
 ### Known limits
 
