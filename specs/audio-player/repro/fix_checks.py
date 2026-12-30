@@ -13,8 +13,9 @@ import pytest
 
 import discord
 from discord.voice_client import VoiceClient
+from discord.voice_state import ConnectionFlowState
 
-from harness import HANG, OPUS_FRAME, PATIENCE, Rig, Source, child, until
+from harness import HANG, OPUS_FRAME, PATIENCE, Rig, Source, WatchedLock, child, until
 
 
 @pytest.fixture
@@ -149,7 +150,7 @@ def test_playback_survives_a_connection_that_is_lost_again_at_once(rig):
     player = rig.play(Source())
     assert until(lambda: rig.sent)
     rig.lose_connection()
-    time.sleep(0.2)
+    assert until(lambda: rig.vc._player_lock._waiters)
 
     real, armed = rig.vc.is_connected, [True]
 
@@ -166,6 +167,136 @@ def test_playback_survives_a_connection_that_is_lost_again_at_once(rig):
     assert not until(lambda: rig.ended, 0.3)
     rig.connect()
     assert rig.is_sending(player)
+
+
+def test_playback_survives_a_connection_that_is_gone_before_the_player_wakes(rig):
+    player = rig.play(Source())
+    assert until(lambda: rig.sent)
+    rig.lose_connection()
+    assert until(lambda: rig.vc._player_lock._waiters)
+
+    real, answers = rig.vc.is_connected, []
+
+    def is_connected():
+        connected = real()
+        if threading.current_thread() is player:
+            answers.append(connected)
+        return connected
+
+    async def up_and_down():
+        with rig.vc._player_lock:  # So the player can't run in between.
+            rig.state.state = ConnectionFlowState.connected
+            rig.state.state = ConnectionFlowState.disconnected
+
+    rig.vc.is_connected = is_connected
+    rig.run(up_and_down())
+    assert until(lambda: answers) and answers[0] is False
+    rig.connect()
+    assert rig.is_sending(player), f'playback ended although the bot is still reconnecting: {rig.ended}'
+
+
+@pytest.mark.parametrize('what', ['pause', 'outage'])
+def test_lost_time_is_not_caught_up_by_a_burst(rig, what):
+    stamps = []
+    rig.on_send = lambda packet: stamps.append(time.perf_counter())
+    rig.play(Source())
+    assert until(lambda: len(stamps) > 10)
+    if what == 'pause':
+        rig.vc.pause()
+    else:
+        rig.lose_connection()
+    time.sleep(1.2)  # 60 packets.
+    mark, start = len(stamps), time.perf_counter()
+    if what == 'pause':
+        rig.vc.resume()
+    else:
+        rig.connect()
+    assert until(lambda: len(stamps) >= mark + 40)
+    # 40 packets are 800 ms of audio. A busy machine can only make this longer.
+    took = stamps[mark + 39] - start
+    assert took > 0.5, f'40 packets were sent within {took * 1000:.0f} ms of the end of the {what}'
+
+
+@pytest.mark.parametrize('call', ['pause', 'stop'])
+def test_a_player_paused_or_stopped_during_its_first_read_does_not_announce_speaking(rig, call):
+    source = Source()
+    source.hold = True
+    rig.play(source)
+    assert source.held.wait(PATIENCE)
+    getattr(rig.vc, call)()
+    source.let_go()
+    if call == 'stop':
+        assert until(lambda: rig.ended)
+    else:
+        assert until(lambda: len(rig.sent) >= 6)  # The frame it had read, and the silence at the start of the pause.
+        assert rig.vc.is_paused()
+    assert rig.speaking == 'none', f'nothing plays after {call}(), but the bot shows as speaking'
+
+
+def test_stop_reaches_a_song_that_play_is_just_starting(rig, monkeypatch):
+    rig.vc._player_lock = lock = WatchedLock()
+    started, go = threading.Event(), threading.Event()
+    real = discord.player.AudioPlayer.start
+
+    def start(self):
+        real(self)
+        started.set()
+        go.wait(PATIENCE)
+
+    monkeypatch.setattr(discord.player.AudioPlayer, 'start', start)
+    starter = threading.Thread(target=rig.play, args=(Source(),))
+    starter.start()
+    assert started.wait(PATIENCE)
+    stopper = threading.Thread(target=rig.vc.stop)
+    stopper.start()
+    assert until(lambda: not stopper.is_alive() or stopper in lock.waited)
+    go.set()
+    starter.join()
+    stopper.join()
+    assert until(lambda: rig.ended, HANG), 'the song had started when stop() was called, and plays on'
+
+
+def test_stop_reaches_a_source_that_is_replaced_as_its_read_begins(rig):
+    """The player has loaded the source, and has yet to note it as the one that stop() must interrupt."""
+    rig.vc._player_lock = lock = WatchedLock()
+    loaded, go = threading.Event(), threading.Event()
+
+    class Stalling(Source):
+        def _interrupt(self):
+            self.release.set()
+
+    class Player(discord.player.AudioPlayer):
+        @property
+        def source(self):
+            source = self.__dict__['source']
+            if threading.current_thread() is self and not loaded.is_set():
+                loaded.set()
+                go.wait(PATIENCE)
+            return source
+
+        @source.setter
+        def source(self, value):
+            self.__dict__['source'] = value
+
+    first = Stalling()
+    first.hold = True
+    player = Player(first, rig.vc, after=lambda error: rig.ended.append(error))
+    rig.vc._player = player
+    player.start()
+    assert loaded.wait(PATIENCE)
+
+    def replace_and_stop():
+        rig.vc.source = Source()
+        rig.vc.stop()
+
+    other = threading.Thread(target=replace_and_stop)
+    other.start()
+    assert until(lambda: not other.is_alive() or other in lock.waited)
+    go.set()
+    other.join()
+    ended = until(lambda: rig.ended, HANG)
+    first.let_go()
+    assert ended, 'stop() interrupted the new source, and the player is stuck in the old one'
 
 
 def test_play_fails_cleanly_when_no_thread_can_start(rig, monkeypatch):

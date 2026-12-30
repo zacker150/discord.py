@@ -28,6 +28,23 @@ def until(condition, timeout=PATIENCE):
     return True
 
 
+class WatchedLock(threading.Condition):
+    """Stands in for a lock of the patched VoiceClient, and notes which threads found it taken.
+
+    A test can then wait for "this thread has finished, or is waiting for the lock" instead of for some time.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.waited = []
+
+    def __enter__(self):
+        if not self.acquire(blocking=False):
+            self.waited.append(threading.current_thread())
+            self.acquire()
+        return True
+
+
 class FakeWebSocket:
     def __init__(self, rig):
         self.rig = rig
