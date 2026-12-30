@@ -188,3 +188,17 @@ async def test_guild_that_a_new_session_does_not_list(monkeypatch):
             await server.send(server.sockets[0], 9, False)
             await server.until(lambda: client.events.count(('shard_connect', 0)) == 2)
             assert [guild.id for guild in client.guilds] == [2]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('sharded', [False, True])
+async def test_close_during_the_start_up(sharded, monkeypatch):
+    async with GuildServer.run(monkeypatch) as server:
+        server.listed[0] = [1]
+        client = ShardedClient(shard_count=1, **OPTIONS) if sharded else discord.Client(**OPTIONS)
+        async with server.started(client) as running:
+            await server.until(lambda: ('connect',) in client.events)
+            await client.close()
+            await running
+            await asyncio.sleep(1)
+            assert not client.is_ready() and ('ready',) not in client.events

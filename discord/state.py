@@ -342,6 +342,8 @@ class ConnectionState(Generic[ClientT]):
         else:
             self._messages: Optional[Deque[Message]] = None
 
+        self.clear_chunk_requests(None)
+
     def process_chunk_requests(self, guild_id: int, nonce: Optional[str], members: List[Member], complete: bool) -> None:
         removed = []
         for key, request in self._chunk_requests.items():
@@ -374,7 +376,7 @@ class ConnectionState(Generic[ClientT]):
                 request.sent_at = self.loop.time()
             except Exception as exc:
                 request.fail(exc)
-                if request.needed:
+                if request.needed and not self._get_client().is_closed():
                     _log.warning(
                         'Failed to request the members of guild ID %s. Trying again when the session is resumed.',
                         request.guild_id,
@@ -399,6 +401,13 @@ class ConnectionState(Generic[ClientT]):
             # It's None for query_members, which has a timeout instead
             if request.ws is not None and request.ws is not self._get_websocket(request.guild_id):
                 self._resend_chunk_request(request)
+
+    def stop(self) -> None:
+        """Ends everything that waits for the gateway, once it's closed."""
+        if self._ready_task is not None:
+            self._ready_task.cancel()
+            self._ready_task = None
+        self.clear_chunk_requests(None)
 
     def call_handlers(self, key: str, *args: Any, **kwargs: Any) -> None:
         try:
@@ -703,8 +712,9 @@ class ConnectionState(Generic[ClientT]):
             pass
         else:
             # dispatch the event
-            self.call_handlers('ready')
-            self.dispatch('ready')
+            if not self._get_client().is_closed():
+                self.call_handlers('ready')
+                self.dispatch('ready')
         finally:
             self._ready_task = None
 
@@ -714,7 +724,6 @@ class ConnectionState(Generic[ClientT]):
 
         self._ready_state: asyncio.Queue[Tuple[Guild, bool]] = asyncio.Queue()
         self.clear(views=False)
-        self.clear_chunk_requests(None)
         self.user = user = ClientUser(state=self, data=data['user'])
         self._users[user.id] = user  # type: ignore
 
@@ -1361,7 +1370,7 @@ class ConnectionState(Generic[ClientT]):
     def _announce_guild(self, guild: Guild, joined: bool) -> None:
         # The guild may have changed while its members were loading.
         current = self._get_guild(guild.id)
-        if current is None:
+        if current is None or self._get_client().is_closed():
             return
         if joined:
             self.dispatch('guild_join', guild)
@@ -1989,8 +1998,9 @@ class AutoShardedConnectionState(ConnectionState[ClientT]):
         self._ready_tasks = {}
 
         # dispatch the event
-        self.call_handlers('ready')
-        self.dispatch('ready')
+        if not self._get_client().is_closed():
+            self.call_handlers('ready')
+            self.dispatch('ready')
 
     async def _delay_shard_ready(self, shard_id: int) -> None:
         try:
@@ -2030,7 +2040,8 @@ class AutoShardedConnectionState(ConnectionState[ClientT]):
             pass
         else:
             # dispatch the event
-            self.dispatch('shard_ready', shard_id)
+            if not self._get_client().is_closed():
+                self.dispatch('shard_ready', shard_id)
 
     def parse_ready(self, data: gw.ReadyEvent) -> None:
         if self._ready_task is not None:
@@ -2077,6 +2088,12 @@ class AutoShardedConnectionState(ConnectionState[ClientT]):
         # The delay task for every shard has been started
         if len(self._ready_tasks) == len(self.shard_ids):
             self._ready_task = asyncio.create_task(self._delay_ready())
+
+    def stop(self) -> None:
+        super().stop()
+        for task in self._ready_tasks.values():
+            task.cancel()
+        self._ready_tasks = {}
 
     def parse_resumed(self, data: gw.ResumedEvent) -> None:
         self._resend_lost_chunk_requests()

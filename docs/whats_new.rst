@@ -72,6 +72,8 @@ Starting up and loading members:
 - Forget guilds that aren't part of a shard's new session. They stayed in
   :attr:`AutoShardedClient.guilds`.
 - End :meth:`Guild.chunk` when the client is removed from the guild.
+- Don't become ready or announce guilds once :meth:`Client.close` was called, and end
+  :meth:`Guild.chunk`. :meth:`AutoShardedClient.is_ready` is ``False`` after it.
 
 .. _vp2p7p1:
 

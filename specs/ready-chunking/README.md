@@ -144,6 +144,9 @@ The first two use the real client, state, `DiscordWebSocket` and send limit. Onl
 - If a guild goes down or is left while its members load, `on_guild_available` doesn't come.
 - With shards, a guild that a new READY doesn't list leaves the cache. As without shards, `on_guild_remove` doesn't come.
 - `chunk()` returns what has arrived so far if the bot is removed from the guild.
+- `chunk()` returns what has arrived so far if the client is closed.
+- `AutoShardedClient.is_ready()` is false after `close()`, like `Client.is_ready()`.
+- No guild event, `on_ready` or `on_shard_ready` comes once `close()` was called.
 
 ### Known limits
 
