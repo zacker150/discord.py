@@ -14,9 +14,24 @@ in specific versions.
 Fork
 ----
 
-A webhook call returns as soon as it has its result. If no requests are left, the
-next call to that :class:`Webhook` or :class:`SyncWebhook` waits until the rate
-limit resets, not the call that used the last one.
+Webhooks:
+
+- Return from a webhook call as soon as it has its result. If no requests are left, the
+  next call to that :class:`Webhook` or :class:`SyncWebhook` waits until the rate limit
+  resets, not the call that used the last one.
+- Apply the rate limit of a webhook to all threads and event loops. Several event loops
+  can use one :class:`Webhook`.
+- Raise :exc:`HTTPException` for a 429 without a usable ``retry_after``, for example from
+  a proxy, instead of a :exc:`KeyError` or :exc:`TypeError`.
+- Retry fetches and deletions of a :class:`Webhook` on every platform if the connection
+  was reset. Discord may have handled other requests, so they aren't repeated in any new
+  case.
+- Accept any JSON body in :exc:`HTTPException`. :attr:`HTTPException.code` is 0 if the
+  body has no integer there, and :attr:`HTTPException.text` is always a string.
+- Raise :exc:`HTTPException` when a :class:`SyncWebhook` gives up after five tries,
+  instead of a :exc:`RuntimeError`.
+- Allow a logging handler or response hook to send to the :class:`SyncWebhook` that is in
+  use. It waited forever.
 
 The fork requires Python 3.10 or newer and validates CI on Python 3.14.
 Install the ``voice`` extra for DAVE support. Free-threaded Python is not yet
