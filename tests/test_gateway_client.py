@@ -700,6 +700,23 @@ async def test_start_up_ends_if_a_cleanup_raises(world):
     await ended(task, 'start() to return')
 
 
+# IdentifyAtResumeUrl: a new session starts at the resume URL of the old one
+
+
+@pytest.mark.asyncio
+async def test_new_session_starts_at_the_default_gateway(world):
+    client = world.client()
+    task, first = await world.connected(client)
+
+    world.server.plans.append(Plan(login=INVALID_SESSION))
+    await send(first, RECONNECT)
+
+    second, third = await world.connection(2, logged_in=True), await world.connection(3, logged_in=True)
+    assert (path(second), login(second)) == (RESUME_HOST, RESUME)
+    assert (path(third), login(third)) == (DEFAULT, IDENTIFY)
+    await closed(client, task)
+
+
 # ThreadOutlivesLoop: the heartbeat thread waits forever for an event loop that is closed
 
 

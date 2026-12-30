@@ -728,9 +728,13 @@ class Client:
         def next_attempt(resume: bool) -> None:
             if self.ws is None:
                 return
-            ws_params.update(sequence=self.ws.sequence, session=self.ws.session_id, resume=resume)
-            if resume:
-                ws_params['gateway'] = self.ws.gateway
+            # A new session starts at the default gateway.
+            ws_params.update(
+                sequence=self.ws.sequence,
+                session=self.ws.session_id,
+                resume=resume,
+                gateway=self.ws.gateway if resume else None,
+            )
 
         while not self.is_closed():
             ws = None
