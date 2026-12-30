@@ -457,7 +457,6 @@ class DiscordWebSocket:
                 await asyncio.sleep(0)
             finally:
                 closing.cancel()
-            await asyncio.wait([closing])
             raise
         return ws
 
@@ -707,6 +706,7 @@ class DiscordWebSocket:
                 # Discord won't resume this session (invalid sequence, or timed out), so start a new one
                 self.sequence = None
                 self.session_id = None
+                # The next attempt reads this. With sharding also the one after it, if the next one fails
                 self.gateway = self.DEFAULT_GATEWAY
                 raise ReconnectWebSocket(self.shard_id, resume=False, lost=closed) from None
             if can_handle_close:

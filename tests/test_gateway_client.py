@@ -3,6 +3,7 @@
 import asyncio
 import concurrent.futures
 import contextlib
+import gc
 import threading
 import types
 
@@ -14,7 +15,7 @@ import discord
 from discord import app_commands
 from discord.gateway import KeepAliveHandler
 
-from fake_gateway import (
+from fake_gateway_server import (
     DEFAULT,
     HEARTBEAT,
     IDENTIFY,
@@ -97,6 +98,15 @@ class Cleanup(app_commands.Translator):
 async def clean_up_with(client, run):
     """Await run() while the client closes, before its connection is closed."""
     await app_commands.CommandTree(client).set_translator(Cleanup(run))
+
+
+async def clear_at_once(client):
+    """clear() in the very first turn of the event loop in which it works. The old connect() may still be waking up."""
+    while True:
+        try:
+            return client.clear()
+        except discord.ClientException:
+            await asyncio.sleep(0)
 
 
 def reopen(client):
@@ -353,6 +363,20 @@ async def test_rejected_session_is_not_tried_again_later(gateway, code):
 
     await gateway.connection(3, login=True)
     assert [connection.login for connection in gateway.connections] == [IDENTIFY] * 3
+    await closed(client, task)
+
+
+@pytest.mark.asyncio
+async def test_rejected_session_of_a_shard_leaves_its_resume_url(gateway):
+    client = gateway.client(ShardedClient, shard_count=1)
+    task, first = await gateway.connected(client)
+
+    gateway.plans = [drop(4000)]
+    await first.close(4009)
+
+    await gateway.connection(3, login=True)
+    assert gateway.history == [DEFAULT] * 3
+    await until(lambda: len(gateway.sessions) == 2, 'a new session')
     await closed(client, task)
 
 
@@ -714,23 +738,65 @@ async def reopened_while_held(gateway, hook, *, cls=HeldClient, reconnect=True):
 
 @pytest.mark.parametrize('answer', [None, silent], ids=['in a pause', 'waiting for HELLO'])
 @pytest.mark.asyncio
-async def test_clear_right_after_close(gateway, answer):
+async def test_clear_before_the_old_connect_notices(gateway, answer):
     gateway.delay = 1000.0
     gateway.plans = [answer]
-    client = gateway.client()
+    connector = aiohttp.TCPConnector(limit=0)
+    client = gateway.client(connector=connector)
     old = gateway.start(client)
     if answer is None:
         await until(lambda: 'pause' in gateway.history, 'a pause')
+        await connector.close()  # so that there is nothing left to wait for in close()
     else:
+        # Before Python 3.12, wait_for() runs the attempt in a task of its own, so connect() hears of its end later
         await (await gateway.connection(1)).client_reads()
-    await client.close()
-    reopen(client)  # without another await, so the old start() may not have ended yet
+    await settle()
+    closing = asyncio.create_task(client.close())
+    await asyncio.sleep(0)
+    await clear_at_once(client)
+    assert not old.done()
+    client.http.connector = aiohttp.TCPConnector(limit=0)
 
     new, _ = await gateway.connected(client)
+    await ended(closing, 'close()')
     await ended(old, 'the old start() to end')
     assert [step for step in gateway.history if step != 'pause'] == [DEFAULT, DEFAULT]
     assert len(gateway.live) == 1
     await closed(client, new)
+
+
+@pytest.mark.asyncio
+async def test_old_connect_does_not_wait_for_the_next_closing(gateway):
+    gateway.delay = 1000.0
+    gateway.hosts[DEFAULT] = None
+    connector = aiohttp.TCPConnector(limit=0)
+    client, gate, cleanups = gateway.client(connector=connector), gateway.gate(), []
+
+    async def hold_the_second_time():
+        cleanups.append(1)
+        if len(cleanups) == 2:
+            await gate()
+
+    await clean_up_with(client, hold_the_second_time)
+    old = gateway.start(client)
+    await until(lambda: 'pause' in gateway.history, 'a pause')
+    await connector.close()  # so that there is nothing left to wait for in close()
+    await settle()
+    first = asyncio.create_task(client.close())
+    await asyncio.sleep(0)
+
+    async def clear_and_close():
+        await clear_at_once(client)
+        assert not old.done()
+        await client.close()
+
+    second = asyncio.create_task(clear_and_close())
+    await gate.reached()
+    await ended(old, 'the old start() to end')
+    assert not second.done()
+    gate.open()
+    await ended(first, 'the first close()')
+    await ended(second, 'the second close()')
 
 
 class TwoSteps(HeldClient):
@@ -778,6 +844,40 @@ async def test_connect_from_before_clear_is_quiet(gateway, reconnect):
         assert not client.is_closed()
         assert not new.done()
         assert len(gateway.live) == 1
+
+
+@pytest.mark.asyncio
+async def test_request_to_reconnect_from_before_clear_is_quiet(gateway, caplog):
+    caplog.set_level('DEBUG', logger='discord.gateway')
+
+    class Recorder(Client):
+        def __init__(self, **options):
+            super().__init__(**options)
+            self.events = []
+
+        def dispatch(self, event, /, *args, **kwargs):
+            self.events.append(event)
+            super().dispatch(event, *args, **kwargs)
+
+    gateway.plans = [silent]
+    client = gateway.client(Recorder)
+    old = gateway.start(client)
+    connection = await gateway.connection(1)
+    await connection.client_reads()
+    # The client answers RECONNECT with a close frame and waits for ours. Its close() ends that wait.
+    connection.stop_reading()
+    await connection.send(RECONNECT)
+    await until(lambda: 'Received RECONNECT opcode.' in caplog.messages, 'the client to read it')
+    closing = asyncio.create_task(client.close())
+    await asyncio.sleep(0)
+    await clear_at_once(client)
+    # Before Python 3.12, connect() hears of the request only now
+    client.events.clear()
+
+    await ended(closing, 'close()')
+    await ended(old, 'the old start() to end')
+    assert client.events == []
+    connection.abort()
 
 
 # ClearDuringClose: clear() while the client is closing lets the old closing end the reopened client
@@ -1164,6 +1264,29 @@ async def test_sharded_restart_loop(gateway, enter):
             reopen(client)
 
 
+@pytest.mark.asyncio
+async def test_sharded_close_before_clear(gateway):
+    # A sharded start() doesn't always wait for the closing. close() does, also if start() has returned
+    client, gate = gateway.client(ShardedClient, shard_count=1), gateway.gate()
+    await clean_up_with(client, gate)
+    task, connection = await gateway.connected(client)
+    closing = asyncio.create_task(client.close())
+    await gate.reached()
+    await connection.send(RECONNECT)
+    await until(lambda: not connection.open, 'the shard to leave')
+    await settle()
+    with pytest.raises(discord.ClientException):
+        client.clear()
+
+    gate.open()
+    await client.close()
+    reopen(client)
+    await ended(closing, 'the first close()')
+    await ended(task, 'start() to return')
+    task, _ = await gateway.connected(client)
+    await closed(client, task)
+
+
 @pytest.mark.parametrize(
     ('hook', 'wait'),
     # before_identify_hook that waits for close() is under OrphanConnection
@@ -1205,6 +1328,39 @@ async def test_start_can_be_cancelled_while_closing(gateway):
 
 
 @pytest.mark.asyncio
+async def test_pauses_leave_nothing_behind(gateway, caplog):
+    # pytest would keep the logged exceptions with all that their tracebacks refer to
+    caplog.set_level('CRITICAL', logger='discord')
+    gateway.hosts[DEFAULT] = None
+    client = gateway.client()
+    task = gateway.start(client)
+
+    async def futures_after(pauses):
+        await until(lambda: gateway.history.count('pause') >= pauses, f'{pauses} pauses')
+        gc.collect()
+        return sum(type(thing) is asyncio.Future for thing in gc.get_objects())
+
+    before = await futures_after(5)
+    assert await futures_after(55) < before + 25
+    await closed(client, task)
+
+
+@pytest.mark.asyncio
+async def test_login_again_while_a_sharded_client_is_connected(gateway):
+    client = gateway.client(ShardedClient, shard_count=1)
+    task, first = await gateway.connected(client)
+    await client.login('token')
+
+    # connect() already waits for the shards' queue, so a new queue would only show the second time
+    await first.send(RECONNECT)
+    second = await gateway.connection(2, login=True)
+    await second.client_reads()
+    await second.send(RECONNECT)
+    await gateway.connection(3, login=True)
+    await closed(client, task)
+
+
+@pytest.mark.asyncio
 async def test_cleanup_calls_connect(gateway):
     client = gateway.client()
     await clean_up_with(client, lambda: client.connect())
@@ -1222,6 +1378,30 @@ async def test_start_after_close_without_clear(gateway):
 
     with pytest.raises(RuntimeError, match='Session is closed'):
         await ended(gateway.start(client))
+
+
+@pytest.mark.parametrize('method', ['connect', 'start'])
+def test_closed_client_in_a_second_event_loop(monkeypatch, method):
+    client = Client(intents=discord.Intents.none(), guild_ready_timeout=0.01)
+
+    async def use():
+        async with FakeGateway.run(monkeypatch) as gateway:
+            task, _ = await gateway.connected(client)
+            await closed(client, task)
+
+    async def use_again():
+        # There was no clear(), so the client is closed and there is nothing to do
+        async with FakeGateway.run(monkeypatch) as gateway:
+            if method == 'connect':
+                await client.connect()
+            else:
+                client.http.connector = aiohttp.TCPConnector(limit=0)
+                await client.start('token')
+                await client.http.close()
+            assert gateway.history == []
+
+    asyncio.run(use())
+    asyncio.run(use_again())
 
 
 def test_client_in_a_second_event_loop(monkeypatch):
@@ -1326,3 +1506,26 @@ async def test_from_the_first_connection_to_the_last(gateway):
     await until(lambda: not third.open, 'the connection to close')
     assert third.close_code == 1000
     assert client.is_closed()
+    assert not client.is_ready()
+    await saw('disconnect')
+
+    # The same client once more. It starts from nothing, also after a lost connection
+    client.clear()
+    assert not client.is_closed()
+    task, fourth = await gateway.connected(client)
+    assert (fourth.path, fourth.login) == (DEFAULT, IDENTIFY)
+    await saw('ready')
+    session = gateway.sessions[2]
+    fourth.abort()
+    await session.dispatch('MESSAGE_CREATE', message_data('six'))
+    fifth = await gateway.connection(5, login=True)
+    assert (fifth.path, fifth.login) == (RESUME_HOST, RESUME)
+    assert fifth.data(RESUME)[0]['session_id'] == session.id
+    await saw('disconnect', 'six', 'resumed')
+    assert gateway.live == [fifth]
+
+    await closed(client, task)
+    await until(lambda: not fifth.open, 'the connection to close')
+    assert fifth.close_code == 1000
+    assert client.is_closed()
+    await saw('disconnect')
