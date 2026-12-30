@@ -151,6 +151,8 @@ Connecting, reconnecting and closing:
   :exc:`ClientException`.
 - Don't call :func:`on_disconnect` of a reopened client, or close it, because of a
   :meth:`Client.start` from before :meth:`Client.clear`.
+- Let a client start again after :meth:`Client.close` and :meth:`Client.clear`. It
+  raised "Session is closed". If you gave the client a connector, set a new one first.
 
 .. _vp2p7p1:
 

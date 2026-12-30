@@ -31,6 +31,7 @@ from fake_gateway_server import (
     drop,
     ended,
     invalidate,
+    message_data,
     refuse_login,
     settle,
     silent,
@@ -737,6 +738,33 @@ def test_heartbeat_thread_ends_with_the_loop(monkeypatch, heartbeat_timeout):
         thread.join(10)
 
 
+# ReopenClosedConnector: start() after close() and clear() raises "Session is closed"
+
+
+@pytest.mark.parametrize('cls', [Client, ShardedClient])
+@pytest.mark.asyncio
+async def test_start_after_close_and_clear(gateway, cls):
+    client = gateway.client(cls, shard_count=1)
+    for number in (1, 2, 3):
+        task, _ = await gateway.connected(client)
+        await closed(client, task)
+        client.clear()
+        assert not client.is_closed()
+        assert not client.is_ready()
+        assert len(gateway.sessions) == number
+
+
+@pytest.mark.asyncio
+async def test_reopening_with_the_users_own_closed_connector_says_so(gateway):
+    client = gateway.client(connector=aiohttp.TCPConnector())
+    task, _ = await gateway.connected(client)
+    await closed(client, task)
+    client.clear()
+
+    with pytest.raises(RuntimeError, match='connector'):
+        await ended(gateway.start(client))
+
+
 # ReopenWithoutLoop: the heartbeat thread of a client that was reopened without `async with` dies at once
 
 
@@ -1297,6 +1325,21 @@ async def test_dispatch_from_another_thread(gateway, own_loop):
 
 
 @pytest.mark.asyncio
+async def test_connector_of_the_user_is_kept(gateway):
+    first, second = aiohttp.TCPConnector(limit=7), aiohttp.TCPConnector(limit=8)
+    client = gateway.client(connector=first)
+    task, _ = await gateway.connected(client)
+    assert client.http.connector is first
+    await closed(client, task)
+    client.clear()
+
+    client.http.connector = second
+    task, _ = await gateway.connected(client)
+    assert client.http.connector is second
+    await closed(client, task)
+
+
+@pytest.mark.asyncio
 async def test_clear_while_connected_keeps_the_connection(gateway):
     client = gateway.client()
     task, first = await gateway.connected(client)
@@ -1526,3 +1569,89 @@ async def test_heartbeat_thread_ends_if_closing_times_out():
     thread = KeepAliveHandler(ws=ws, interval=0.001, shard_id=None)
     thread.start()
     await until(lambda: not thread.is_alive(), 'the thread to end')
+
+
+# All of it together
+
+
+@pytest.mark.asyncio
+async def test_from_the_first_connection_to_the_last(gateway):
+    class Recorder(Client):
+        def __init__(self, **options):
+            super().__init__(**options)
+            self.seen = []
+
+        async def on_ready(self):
+            self.seen.append('ready')
+
+        async def on_disconnect(self):
+            self.seen.append('disconnect')
+
+        async def on_resumed(self):
+            self.seen.append('resumed')
+
+        async def on_message(self, message):
+            self.seen.append(message.content)
+
+    async def saw(*events):
+        await until(lambda: len(client.seen) >= len(events), f'{events}, there was {client.seen}')
+        assert client.seen == list(events)
+        client.seen.clear()
+
+    client = gateway.client(Recorder)
+    gateway.hosts[DEFAULT] = gateway.hosts[RESUME_HOST] = beating(0.05)
+    task, first = await gateway.connected(client)
+    await saw('ready')
+    session = gateway.sessions[0]
+    await session.dispatch('MESSAGE_CREATE', message_data('one'))
+    await saw('one')
+
+    # The network fails, and something happens before the client is back
+    first.abort()
+    await session.dispatch('MESSAGE_CREATE', message_data('two'))
+    await session.dispatch('MESSAGE_CREATE', message_data('three'))
+    second = await gateway.connection(2, login=True)
+    assert (second.path, second.login) == (RESUME_HOST, RESUME)
+    await saw('disconnect', 'two', 'three', 'resumed')
+    await session.dispatch('MESSAGE_CREATE', message_data('four'))
+    await saw('four')
+    await until(lambda: second.heartbeats >= 3, 'heartbeats')
+
+    # Discord ends the session
+    session.alive = False
+    await second.send(INVALID_SESSION, False)
+    third = await gateway.connection(3, login=True)
+    assert (third.path, third.login) == (DEFAULT, IDENTIFY)
+    await saw('disconnect', 'ready')
+    await gateway.sessions[1].dispatch('MESSAGE_CREATE', message_data('five'))
+    await saw('five')
+    assert gateway.live == [third]
+    assert gateway.history == [DEFAULT, RESUME_HOST, DEFAULT]
+
+    await closed(client, task)
+    await until(lambda: not third.open, 'the connection to close')
+    assert third.close_code == 1000
+    assert client.is_closed()
+    assert not client.is_ready()
+    await saw('disconnect')
+
+    # The same client once more. It starts from nothing, also after a lost connection
+    client.clear()
+    assert not client.is_closed()
+    task, fourth = await gateway.connected(client)
+    assert (fourth.path, fourth.login) == (DEFAULT, IDENTIFY)
+    await saw('ready')
+    session = gateway.sessions[2]
+    fourth.abort()
+    await session.dispatch('MESSAGE_CREATE', message_data('six'))
+    fifth = await gateway.connection(5, login=True)
+    assert (fifth.path, fifth.login) == (RESUME_HOST, RESUME)
+    assert fifth.data(RESUME)[0]['session_id'] == session.id
+    await saw('disconnect', 'six', 'resumed')
+    assert gateway.live == [fifth]
+
+    await closed(client, task)
+    await until(lambda: not fifth.open, 'the connection to close')
+    assert fifth.close_code == 1000
+    assert client.is_closed()
+    await saw('disconnect')
