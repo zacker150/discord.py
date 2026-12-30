@@ -907,6 +907,7 @@ class Client:
             self._closing_task = None
             self.loop = self._connection.loop  # so that wait_for() works before start(), too
             self._closing = _Closing()
+            self.ws = None  # type: ignore
         self._ready.clear()
         self._connection.clear()
         self.http.clear()

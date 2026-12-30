@@ -144,6 +144,8 @@ Connecting, reconnecting and closing:
   couldn't be cleared safely right after.
 - Raise :exc:`ClientException` from :meth:`Client.clear` while the client is closing.
   The closing went on in the reopened client and broke it.
+- Start a new session after :meth:`Client.clear`. A reopened client could resume the
+  session from before, and then never became ready.
 
 .. _vp2p7p1:
 
