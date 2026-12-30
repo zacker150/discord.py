@@ -17,7 +17,7 @@ from discord import app_commands
 from discord.ext import commands
 
 sys.path.insert(0, __file__.rpartition('repro')[0] + 'repro')
-from repro_lifecycle import GROUPS, GUILD, TWO_COGS, bot, cancel, ext, gates, leftovers, outcome  # noqa: E402, F401
+from repro_lifecycle import FILLED_GROUPS, GROUPS, GUILD, TWO_COGS, bot, cancel, ext, gates, leftovers, names, outcome  # noqa: E402, F401
 import discord  # noqa: E402
 
 pytestmark = pytest.mark.asyncio
@@ -148,6 +148,18 @@ async def test_refusal_says_why(bot, ext, gates, where):
     await cancel(task)
     with pytest.raises(commands.ExtensionNotLoaded, match='has not been loaded'):
         await bot.unload_extension('lcx_a')
+
+
+async def test_refusal_has_no_mention(bot, ext, gates):
+    """Like the other messages of ExtensionError."""
+    ext('lcx_@everyone.py', "async def setup(bot): await gates.wait('setup')\n")
+    task = asyncio.create_task(bot.load_extension('lcx_@everyone'))
+    await gates.until('setup')
+    with pytest.raises(commands.ExtensionAlreadyLoaded, match='is still being loaded') as info:
+        await bot.load_extension('lcx_@everyone')
+    assert '@everyone' not in str(info.value)
+    assert info.value.name == 'lcx_@everyone'
+    await cancel(task)
 
 
 @pytest.mark.parametrize('where', ['one.load', 'one.unload', 'teardown'])
@@ -540,6 +552,260 @@ async def test_cancelled_cog_load_leaves_no_group(bot, gates):
     assert (leftovers(bot), gates.log) == ({}, ['load'])
 
 
+# ---- command groups
+
+
+def group_tree(bot):
+    """Every name and alias of a text command, and every slash command, with the object behind it."""
+
+    def walk(prefix, table):
+        for name, command in table.items():
+            yield f'{prefix}{name}', command
+            yield from walk(f'{prefix}{name} ', getattr(command, 'all_commands', {}))
+
+    return dict(walk('', bot.all_commands)), {c.qualified_name: c for c in bot.tree.walk_commands()}
+
+
+async def fail_to_reload(bot, ext, source):
+    """The old version has to come back with the same commands. Returns the names of the text and slash commands."""
+    before = group_tree(bot)
+    ext('lcx_a.py', source + '\nraise RuntimeError\n')
+    for _ in range(2):  # a roll-back can itself be rolled back to
+        assert await outcome(bot.reload_extension('lcx_a')) == 'ExtensionFailed'
+        assert group_tree(bot) == before
+        assert list(bot.extensions)[-1] == 'lcx_a'
+    ext('lcx_a.py', source)
+    await bot.reload_extension('lcx_a')
+    after = group_tree(bot)
+    for old, new in zip(before, after):
+        assert not {id(command) for command in old.values()} & {id(command) for command in new.values()}
+    return sorted(after[0]), sorted(after[1])
+
+
+async def test_groups_filled_by_decorators_and_setup(bot, ext, gates):
+    """Nested groups and aliases, where both add something to the same group."""
+    source = """
+@commands.group(aliases=['a'])
+async def admin(ctx): pass
+@admin.command(aliases=['b', 'B2'])
+async def ban(ctx): pass
+@admin.group(aliases=['r'], case_insensitive=True)
+async def role(ctx): pass
+@role.command(aliases=['Plus'])
+async def add(ctx): pass
+@commands.command(aliases=['m'])
+async def remove(ctx): pass
+@commands.group()
+async def extra(ctx): pass
+@extra.command()
+async def one(ctx): pass
+@commands.command()
+async def two(ctx): pass
+async def setup(bot):
+    role.add_command(remove)
+    extra.add_command(two)
+    admin.add_command(extra)
+    bot.add_command(admin)
+"""
+    ext('lcx_a.py', source)
+    await bot.load_extension('lcx_a')
+    text, slash = await fail_to_reload(bot, ext, source)
+    role = ['', ' add', ' m', ' plus', ' remove']
+    inside = ['', ' B2', ' b', ' ban', ' extra', ' extra one', ' extra two']
+    inside += [f' {name}{rest}' for name in ('r', 'role') for rest in role]
+    assert (text, slash) == (sorted(group + rest for group in ('a', 'admin') for rest in inside), [])
+
+
+async def test_hybrid_groups_filled_by_decorators_and_setup(bot, ext, gates):
+    """The slash half also has a fallback, a subcommand without a text half, and one is text only."""
+    source = """
+import discord
+@commands.hybrid_group(fallback='show')
+async def mixed(ctx): pass
+@mixed.command(aliases=['s'])
+async def sub(ctx): pass
+@mixed.command(with_app_command=False)
+async def text(ctx): pass
+@mixed.app_command.command()
+async def slash(interaction: discord.Interaction): pass
+@mixed.group()
+async def nested(ctx): pass
+@nested.command()
+async def one(ctx): pass
+@commands.hybrid_command()
+async def two(ctx): pass
+@commands.hybrid_command()
+async def three(ctx): pass
+async def setup(bot):
+    nested.add_command(two)
+    mixed.add_command(three)
+    bot.add_command(mixed)
+"""
+    ext('lcx_a.py', source)
+    await bot.load_extension('lcx_a')
+    both = ['', ' nested', ' nested one', ' nested two', ' sub', ' three']
+    assert await fail_to_reload(bot, ext, source) == (
+        sorted(f'mixed{rest}' for rest in [*both, ' s', ' text']),
+        sorted(f'mixed{rest}' for rest in [*both, ' show', ' slash']),
+    )
+
+
+async def test_setup_replaces_a_subcommand(bot, ext, gates):
+    """setup uses the names of decorated subcommands for new objects. These win."""
+    source = """
+@commands.group()
+async def admin(ctx): pass
+@admin.command(aliases=['b'])
+async def ban(ctx): pass
+@admin.command(aliases=['k'])
+async def kick(ctx): pass
+@admin.command()
+async def mute(ctx): pass
+async def setup(bot):
+    gates.calls += 1
+    admin.remove_command('ban')
+    @admin.command(name='ban', aliases=['b'] if gates.calls == 1 else [], extras={'call': gates.calls})
+    async def new(ctx): pass
+    if gates.calls > 1:  # takes an alias of "kick"
+        @admin.command(name='k', extras={'call': gates.calls})
+        async def other(ctx): pass
+    bot.add_command(admin)
+"""
+    ext('lcx_a.py', source)
+    await bot.load_extension('lcx_a')
+    before = bot.get_command('admin').all_commands.copy()
+    ext('lcx_a.py', 'raise RuntimeError')
+    assert await outcome(bot.reload_extension('lcx_a')) == 'ExtensionFailed'
+    after = bot.get_command('admin').all_commands
+    # "b" belonged to the first "ban", so it is gone with it
+    assert (sorted(before), sorted(after)) == (['b', 'ban', 'k', 'kick', 'mute'], ['ban', 'k', 'kick', 'mute'])
+    assert after['ban'].extras == after['k'].extras == {'call': 2}
+    assert (after['kick'], after['mute']) == (before['kick'], before['mute'])
+
+
+async def test_subcommand_of_another_extension(bot, ext, gates):
+    ext('lcx_a.py', GROUPS)
+    ext(
+        'lcx_b.py',
+        """
+        @commands.command()
+        async def extra(ctx): pass
+        async def setup(bot): bot.get_command('admin').add_command(extra)
+        """,
+    )
+    await bot.load_extension('lcx_a')
+    await bot.load_extension('lcx_b')
+    before = group_tree(bot)
+    assert 'admin extra' in before[0]
+    ext('lcx_a.py', 'raise RuntimeError')
+    assert await outcome(bot.reload_extension('lcx_a')) == 'ExtensionFailed'
+    assert group_tree(bot) == before
+
+
+async def test_put_back_that_raises_is_a_failed_roll_back(bot, ext, gates):
+    source = """
+class Table(dict):
+    def __setitem__(self, name, command):
+        if gates.fail: raise RuntimeError('full')
+        super().__setitem__(name, command)
+@commands.group()
+async def admin(ctx): pass
+admin.all_commands = Table()
+@admin.command()
+async def ban(ctx): pass
+async def setup(bot): bot.add_command(admin)
+"""
+    ext('lcx_a.py', source)
+    await bot.load_extension('lcx_a')
+    gates.fail.add('put back')
+    ext('lcx_a.py', "raise ValueError('new')")
+    with pytest.raises(RuntimeError, match='full') as info:
+        await bot.reload_extension('lcx_a')
+    assert str(info.value.__context__.original) == 'new'
+    assert leftovers(bot, 'lcx_a') == {}
+
+
+async def test_group_survives_an_unload_that_fails_halfway(ext, gates):
+    """An overridden remove_command refuses the group. The extension stays loaded, so the group has to stay whole."""
+
+    class Bot(commands.Bot):
+        def remove_command(self, name, /):
+            if gates.fail:
+                raise RuntimeError(name)
+            return super().remove_command(name)
+
+    bot = Bot('!', intents=discord.Intents.none(), help_command=None)
+    ext('lcx_a.py', GROUPS)
+    await bot.load_extension('lcx_a')
+    before = group_tree(bot)
+    for operation in (bot.unload_extension, bot.reload_extension):
+        gates.fail.add('remove')
+        assert await outcome(operation('lcx_a')) == 'RuntimeError'
+        gates.fail.clear()
+        assert (list(bot.extensions), group_tree(bot)) == (['lcx_a'], before)
+
+
+@pytest.mark.parametrize('fails', [False, True])
+async def test_error_or_cancellation_while_groups_are_unloaded(bot, ext, gates, fails):
+    """A cog_unload before the groups are removed. An error brings everything back, a cancellation nothing."""
+    ext(
+        'lcx_a.py',
+        GROUPS
+        + """
+class One(commands.Cog):
+    async def cog_unload(self): await gates.wait('unload')
+    async def cog_load(self): gates.log.append('load')
+_setup = setup
+async def setup(bot):
+    await _setup(bot)
+    await bot.add_cog(One())
+""",
+    )
+    remove_cog = bot.remove_cog
+
+    async def failing(name, **kwargs):
+        await remove_cog(name, **kwargs)
+        raise RuntimeError
+
+    if fails:
+        bot.remove_cog = failing
+    await bot.load_extension('lcx_a')
+    before = group_tree(bot)
+    task = asyncio.create_task(bot.reload_extension('lcx_a'))
+    await gates.until('unload')
+    if fails:
+        gates.release('unload')
+        assert await outcome(finish(task)) == 'RuntimeError'
+        assert (group_tree(bot), gates.log) == (before, ['load', 'unload', 'load'])
+    else:
+        await cancel(task)
+        assert task.cancelled()
+        assert (leftovers(bot, 'lcx_a'), gates.log) == ({}, ['load', 'unload'])
+
+
+@pytest.mark.parametrize('how', ['reload', 'unload'])
+async def test_group_object_that_outlives_its_module(bot, ext, gates, how):
+    """An unload empties the groups, so that setup of the next version can fill the same object again."""
+    source = """
+@commands.group()
+async def admin(ctx): pass
+@commands.command()
+async def ban(ctx): pass
+async def setup(bot):
+    gates.group = getattr(gates, 'group', admin)
+    gates.group.add_command(ban)
+    bot.add_command(gates.group)
+"""
+    ext('lcx_a.py', source)
+    await bot.load_extension('lcx_a')
+    if how == 'reload':
+        await bot.reload_extension('lcx_a')
+    else:
+        await bot.unload_extension('lcx_a')
+        await bot.load_extension('lcx_a')
+    assert names(bot) == (['admin', 'admin ban'], [])
+
+
 # ---- modules
 
 
@@ -614,8 +880,9 @@ async def test_failed_load_keeps_what_was_imported_before(bot, ext, gates, failu
     assert (sys.modules.get('lcx_p'), sys.modules.get('lcx_p.tool')) == (package, tool)
 
 
-async def test_groups_are_collected(bot, ext, gates):
-    ext('lcx_a.py', GROUPS)
+@pytest.mark.parametrize('source', [GROUPS, FILLED_GROUPS])
+async def test_groups_are_collected(bot, ext, gates, source):
+    ext('lcx_a.py', source)
     await bot.load_extension('lcx_a')
     commands_ = [bot.get_command(name) for name in ('admin', 'admin ban', 'mixed', 'mixed sub')]
     refs = [weakref.ref(command) for command in commands_] + [weakref.ref(bot.extensions['lcx_a'])]

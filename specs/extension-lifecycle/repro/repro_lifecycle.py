@@ -282,20 +282,39 @@ async def setup(bot):
 """
 
 
-async def test_GroupEmptied(bot, ext, gates):
-    """The unload empties the groups of the module, and the roll-back adds them again without subcommands."""
+FILLED_GROUPS = """
+@commands.group()
+async def admin(ctx): pass
+@commands.command()
+async def ban(ctx): pass
+@commands.hybrid_group()
+async def mixed(ctx): pass
+@commands.hybrid_command()
+async def sub(ctx): pass
+async def setup(bot):
+    admin.add_command(ban)
+    mixed.add_command(sub)
+    bot.add_command(admin)
+    bot.add_command(mixed)
+"""
 
-    def names():
-        text = [command.qualified_name for command in bot.walk_commands()]
-        return sorted(text), sorted(command.qualified_name for command in bot.tree.walk_commands())
 
-    ext('lcx_a.py', GROUPS)
+def names(bot):
+    text = [command.qualified_name for command in bot.walk_commands()]
+    return sorted(text), sorted(command.qualified_name for command in bot.tree.walk_commands())
+
+
+@pytest.mark.parametrize('source', [pytest.param(GROUPS, id='decorators'), pytest.param(FILLED_GROUPS, id='control_setup')])
+async def test_GroupEmptied(bot, ext, gates, source):
+    """The unload empties the groups of the module, and the roll-back adds them again without the subcommands
+    that decorators had added. If setup adds the subcommands, it does so again in the roll-back."""
+    ext('lcx_a.py', source)
     await bot.load_extension('lcx_a')
-    before = names()
+    before = names(bot)
     assert before == (['admin', 'admin ban', 'mixed', 'mixed sub'], ['mixed', 'mixed sub'])
-    ext('lcx_a.py', GROUPS + 'raise RuntimeError\n')
+    ext('lcx_a.py', source + 'raise RuntimeError\n')
     assert await outcome(bot.reload_extension('lcx_a')) == 'ExtensionFailed'
-    assert names() == before
+    assert names(bot) == before
 
 
 async def test_FailedLoadKeepsSubmodules(bot, ext, gates):
