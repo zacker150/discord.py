@@ -585,3 +585,53 @@ def test_stop_does_not_leak_when_before_loop_raises():
         assert ran, 'the second run ended without running the body, though nobody stopped it'
 
     run(scenario)
+
+
+# StopExtraRun
+
+
+@pytest.mark.parametrize('kwargs', [{'hours': 24}, {'time': at(8)}], ids=['relative', 'explicit'])
+def test_stop_while_sleeping_runs_no_more_iterations(kwargs):
+    async def scenario(loop):
+        ran = []
+
+        @tasks.loop(**kwargs)
+        async def job():
+            ran.append(loop.time())
+
+        job.start()
+        await asyncio.sleep(2 * HOUR)  # asleep between iterations
+        before = len(ran)
+        job.stop()
+        assert job.next_iteration is None  # the library itself says there is no next iteration
+        await asyncio.sleep(48 * HOUR)
+        assert not job.is_running()
+        assert len(ran) == before, 'the body ran again after stop()'
+
+    run(scenario)
+
+
+@pytest.mark.parametrize('kwargs', [{'seconds': 5}, {'time': at(8)}], ids=['relative', 'explicit'])
+def test_stop_during_the_backoff_still_retries_the_failed_iteration(kwargs):
+    # The docs of stop() promise this.
+    async def scenario(loop):
+        ran = []
+        network_up = False
+
+        @tasks.loop(**kwargs)
+        async def job():
+            ran.append(loop.time())
+            if not network_up:
+                raise OSError('network down')
+
+        job.start()
+        await asyncio.sleep(HOUR + 30)
+        assert ran and job.is_running()
+        job.stop()
+        network_up = True
+        before = len(ran)
+        await asyncio.sleep(25 * HOUR)
+        assert len(ran) == before + 1, f'{len(ran) - before} runs after stop(), expected the one retry'
+        assert not job.is_running()
+
+    run(scenario)
