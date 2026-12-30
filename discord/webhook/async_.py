@@ -212,11 +212,11 @@ class AsyncWebhookAdapter:
                             return data
 
                         if response.status == 429:
-                            if not response.headers.get('Via'):
+                            retry_after = utils._parse_retry_after(data)
+                            if not response.headers.get('Via') or retry_after is None:
                                 raise HTTPException(response, data)
                             fmt = 'Webhook ID %s is rate limited. Retrying in %.2f seconds.'
 
-                            retry_after: float = data['retry_after']  # type: ignore
                             self._resets.delay_by(bucket, retry_after, time.monotonic())
                             _log.warning(fmt, webhook_id, retry_after)
                             continue
