@@ -145,8 +145,8 @@ def test_voice_opcodes():
 # --- A2: received_message restructure -------------------------------------
 
 
-class ScriptedDaveSession:
-    """Records what the handshake asks of davey."""
+class OldDaveSession:
+    """Records what the handshake asks of davey, before 0.2.0."""
 
     instances = []
 
@@ -160,6 +160,7 @@ class ScriptedDaveSession:
         self.passthrough_calls = []
         self.reinit_calls = []
         self.reset_calls = 0
+        self.transitions = []
         ScriptedDaveSession.instances.append(self)
 
     def reinit(self, protocol_version, user_id, channel_id):
@@ -174,6 +175,20 @@ class ScriptedDaveSession:
 
     def get_serialized_key_package(self):
         return b'key-package'
+
+
+class ScriptedDaveSession(OldDaveSession):
+    """What davey 0.2.0 added: it takes keys into use only when it's told to."""
+
+    @property
+    def can_encrypt(self):
+        return self.ready
+
+    def prepare_transition(self, transition_id, protocol_version):
+        self.transitions.append(('prepare', transition_id, protocol_version))
+
+    def execute_transition(self, transition_id):
+        self.transitions.append(('execute', transition_id))
 
 
 class RecordingVoiceClient:
@@ -532,6 +547,65 @@ async def test_binary_transition_acknowledgement(binary_harness, op, method, tra
     getattr(session, method).assert_called_once_with(b'body')
     assert state.dave_pending_transitions == ({7: 1} if transition_id else {})
     assert sent_json == ([{'op': ws.DAVE_TRANSITION_READY, 'd': {'transition_id': 7}}] if transition_id else [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('op', [29, 30])
+async def test_new_keys_wait_for_the_transition(binary_harness, op):
+    harness, session = binary_harness
+    state, ws, sent_json, sent_binary, vc = harness
+    await ws.received_binary_message(binary_frame(3, op, struct.pack('>H', 7) + b'body'))
+    assert session.transitions == [('prepare', 7, 1)]
+    await ws.received_message(frame(ws.DAVE_EXECUTE_TRANSITION, {'transition_id': 7}))
+    assert session.transitions == [('prepare', 7, 1), ('execute', 7)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('op', [29, 30])
+async def test_transition_zero_needs_no_execution(binary_harness, op):
+    harness, session = binary_harness
+    state, ws, sent_json, sent_binary, vc = harness
+    await ws.received_binary_message(binary_frame(3, op, struct.pack('>H', 0) + b'body'))
+    assert session.transitions == [('prepare', 0, 1)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('transition_id', [0, 3])
+async def test_downgrade_starts_another_session_generation(harness, transition_id):
+    # davey drops the group, so a receive extension must not retry with it.
+    state, ws, sent_json, sent_binary, vc = harness
+    state.dave_protocol_version = 1
+    state.dave_session = ScriptedDaveSession(1, 42, 999)
+    data = {'transition_id': transition_id, 'protocol_version': 0}
+    await ws.received_message(frame(ws.DAVE_PREPARE_TRANSITION, data))
+    if transition_id:
+        assert state.dave_session_generation == 0
+        await ws.received_message(frame(ws.DAVE_EXECUTE_TRANSITION, data))
+    assert state.dave_session_generation == 1
+
+
+@pytest.mark.asyncio
+async def test_davey_that_changes_keys_by_itself(harness):
+    # davey before 0.2.0 has neither the transitions nor `can_encrypt`.
+    state, ws, sent_json, sent_binary, vc = harness
+    state.dave_protocol_version = 1
+    state.dave_session = OldDaveSession(1, 42, 999)
+    assert state.can_encrypt
+    await ws.received_message(frame(ws.DAVE_PREPARE_TRANSITION, {'transition_id': 3, 'protocol_version': 0}))
+    await ws.received_message(frame(ws.DAVE_EXECUTE_TRANSITION, {'transition_id': 3}))
+    assert state.dave_protocol_version == 0
+    assert vc.dave_events == [('prepared', 3, 0), ('executed', 3, 0)]
+
+
+def test_ready_session_without_a_key_cannot_encrypt(harness, monkeypatch):
+    # davey 0.2.0 and later, when everybody else has left.
+    state, *_ = harness
+    state.dave_protocol_version = 1
+    state.dave_session = ScriptedDaveSession(1, 42, 999)
+    assert state.can_encrypt
+    monkeypatch.setattr(ScriptedDaveSession, 'can_encrypt', False)
+    assert state.dave_session.ready
+    assert not state.can_encrypt
 
 
 @pytest.mark.asyncio
