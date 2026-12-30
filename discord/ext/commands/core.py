@@ -25,6 +25,7 @@ DEALINGS IN THE SOFTWARE.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import datetime
 import functools
 import inspect
@@ -32,6 +33,7 @@ from typing import (
     TYPE_CHECKING,
     Any,
     Callable,
+    ClassVar,
     Dict,
     Generator,
     Generic,
@@ -255,6 +257,53 @@ def wrap_callback(coro: Callable[P, Coro[T]], /) -> Callable[P, Coro[Optional[T]
         return ret
 
     return wrapped
+
+
+class _Invocation:
+    """Owns the max_concurrency slot of one invocation of a command, from prepare to the end of the callback."""
+
+    __slots__ = ('command', 'ctx', '_claimed', '_held')
+
+    # The invocation whose Command.prepare runs in this task. Not kept in the Context, since
+    # hooks, callbacks and overrides of prepare can invoke other commands with the same one.
+    _preparing: ClassVar[contextvars.ContextVar[Optional[_Invocation]]] = contextvars.ContextVar(
+        'discord_ext_commands_preparing', default=None
+    )
+
+    def __init__(self, command: Command[Any, ..., Any], ctx: Context[Any]) -> None:
+        self.command: Command[Any, ..., Any] = command
+        self.ctx: Context[Any] = ctx
+        self._claimed: bool = False
+        self._held: Optional[Tuple[MaxConcurrency, Context[Any]]] = None
+
+    @classmethod
+    def claim(cls, command: Command[Any, ..., Any], ctx: Context[Any]) -> _Invocation:
+        """The invocation that a call of Command.prepare acquires for."""
+        invocation = cls._preparing.get()
+        if invocation is None or invocation.command is not command or invocation._claimed:
+            # prepare was called directly, maybe inside of the command's own prepare. Then the caller has to release
+            invocation = cls(command, ctx)
+        invocation._claimed = True
+        return invocation
+
+    async def prepare(self) -> None:
+        previous = self._preparing.get()
+        self._preparing.set(self)
+        try:
+            await self.command.prepare(self.ctx)
+        finally:
+            self._preparing.set(previous)
+
+    async def acquire(self, limiter: MaxConcurrency, ctx: Context[Any]) -> None:
+        # For this application, context can be duck-typed as a Message
+        await limiter.acquire(ctx)
+        self._held = (limiter, ctx)
+
+    async def release(self) -> None:
+        held, self._held, self._claimed = self._held, None, False
+        if held is not None:
+            limiter, ctx = held
+            await limiter.release(ctx)
 
 
 def hooked_wrapped_callback(
@@ -967,11 +1016,11 @@ class Command(_BaseCommand, Generic[CogT, P, T]):
         if not await self.can_run(ctx):
             raise CheckFailure(f'The check functions for command {self.qualified_name} failed.')
 
-        if self._max_concurrency is not None:
-            # For this application, context can be duck-typed as a Message
-            await self._max_concurrency.acquire(ctx)
-
+        invocation = _Invocation.claim(self, ctx)
         try:
+            if self._max_concurrency is not None:
+                await invocation.acquire(self._max_concurrency, ctx)
+
             if self.cooldown_after_parsing:
                 await self._parse_arguments(ctx)
                 self._prepare_cooldowns(ctx)
@@ -981,8 +1030,7 @@ class Command(_BaseCommand, Generic[CogT, P, T]):
 
             await self.call_before_hooks(ctx)
         except:
-            if self._max_concurrency is not None:
-                await self._max_concurrency.release(ctx)
+            await invocation.release()
             raise
 
     def is_on_cooldown(self, ctx: Context[BotT], /) -> bool:

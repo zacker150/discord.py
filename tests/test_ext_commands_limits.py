@@ -182,7 +182,96 @@ async def test_waiting_commands_run_in_order_although_new_ones_arrive():
     assert slots(work) == {}
 
 
-@pytest.mark.parametrize('kind', ['text'])
+@pytest.mark.parametrize('reason', ['refused', 'check', 'before_invoke'])
+@text_and_slash
+@pytest.mark.asyncio
+async def test_failed_invocation_does_not_free_a_slot(kind, reason):
+    bot = await FakeBot.create()
+
+    @bot.hybrid_command()
+    @commands.max_concurrency(2)
+    async def work(ctx):
+        await bot.body(ctx)
+
+    @work.before_invoke
+    async def before(ctx):
+        if reason == 'before_invoke' and ctx.author.id == 3:
+            raise commands.CommandError
+
+    if reason == 'check':
+        work.add_check(lambda ctx: ctx.author.id != 3)
+
+    first = (1, 2) if reason == 'refused' else (1,)
+    for user in (*first, 3, 4, 5):
+        await invoke(bot, kind, 'work', user)
+    assert bot.most == 2
+    assert bot.errors[0][0] == 3
+    for user in list(bot.running):
+        await end(bot, user)
+    assert slots(work) == {}
+
+
+@pytest.mark.asyncio
+async def test_hooks_and_callbacks_may_invoke_other_commands():
+    bot = await FakeBot.create()
+
+    @bot.command()
+    @commands.max_concurrency(1)
+    async def inner(ctx):
+        bot.order.append('inner')
+
+    @bot.command()
+    @commands.max_concurrency(1)
+    async def outer(ctx):
+        bot.order.append('outer')
+        await inner.invoke(ctx)
+
+    @outer.before_invoke
+    async def before(ctx):
+        await inner.invoke(ctx)
+        if ctx.author.id == 1:
+            raise commands.CommandError
+
+    for user in (1, 2):
+        await invoke(bot, 'text', 'outer', user)
+    assert bot.order == ['inner', 'inner', 'outer', 'inner']
+    assert slots(inner) == slots(outer) == {}
+
+
+@pytest.mark.parametrize('same_context', [False, True])
+@text_and_slash
+@pytest.mark.asyncio
+async def test_failed_prepare_inside_prepare_keeps_the_outer_slot(kind, same_context):
+    bot = await FakeBot.create()
+    dry_run = False
+
+    @bot.hybrid_command()
+    @commands.max_concurrency(2)
+    async def work(ctx):
+        await bot.body(ctx)
+
+    @work.before_invoke
+    async def before(ctx):
+        nonlocal dry_run
+        if dry_run:
+            raise commands.CommandError
+        if ctx.author.id == 1:
+            other = ctx if same_context else await bot.get_context(ctx.interaction or ctx.message)
+            dry_run = True
+            with pytest.raises(commands.CommandError):
+                await work.prepare(other)
+            dry_run = False
+
+    for user in (1, 2, 3):
+        await invoke(bot, kind, 'work', user)
+    assert bot.running == {1, 2}
+    assert bot.error_types == [commands.MaxConcurrencyReached]
+    for user in (1, 2):
+        await end(bot, user)
+    assert slots(work) == {}
+
+
+@text_and_slash
 @pytest.mark.asyncio
 async def test_cancelled_waiter_gives_no_slot_away(kind):
     bot = await FakeBot.create()

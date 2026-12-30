@@ -44,7 +44,7 @@ import discord
 import inspect
 from discord import app_commands
 from discord.utils import MISSING, maybe_coroutine, async_all
-from .core import Command, Group
+from .core import Command, Group, _Invocation
 from .errors import BadArgument, CommandRegistrationError, CommandError, HybridCommandError, ConversionError, DisabledCommand
 from .converter import Converter, Range, Greedy, run_converters, CONVERTER_MAPPING
 from .parameters import Parameter
@@ -506,9 +506,10 @@ class HybridAppCommand(discord.app_commands.Command[CogT, P, T]):
         command = self.wrapped
         bot.dispatch('command', ctx)
         value = None
+        invocation = _Invocation(command, ctx)
         callback_completed = False
         try:
-            await command.prepare(ctx)
+            await invocation.prepare()
             # This lies and just always passes a Context instead of an Interaction.
             value = await self._do_call(ctx, ctx.kwargs)  # type: ignore
             callback_completed = True
@@ -528,8 +529,7 @@ class HybridAppCommand(discord.app_commands.Command[CogT, P, T]):
         except CommandError as e:
             await command.dispatch_error(ctx, e)
         finally:
-            if command._max_concurrency is not None:
-                await command._max_concurrency.release(ctx.message)
+            await invocation.release()
 
             interaction.command_failed = ctx.command_failed
             if callback_completed:
