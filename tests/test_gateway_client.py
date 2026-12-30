@@ -322,7 +322,8 @@ async def refused_after_an_outage(gateway, answer):
 
     gateway.hosts[DEFAULT] = gateway.hosts[RESUME_HOST] = 503
     first.abort()
-    await until(lambda: gateway.history.count('pause') >= 6, 'failed attempts')
+    # The outage ends between two attempts, not between the two addresses that one of them tries
+    await until(lambda: gateway.history.count('pause') >= 6 and gateway.history[-1] == 'pause', 'failed attempts')
     gateway.sessions[0].alive = False
     gateway.plans = [answer]
     gateway.hosts[DEFAULT] = gateway.hosts[RESUME_HOST] = accept
