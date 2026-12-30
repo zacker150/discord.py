@@ -3,7 +3,7 @@
 import pytest
 import pytest_asyncio
 
-from fake_gateway_server import DEFAULT, RECONNECT, RESUME_HOST, FakeGateway, ended, settle, until
+from fake_gateway_server import DEFAULT, HEARTBEAT, RECONNECT, RESUME_HOST, FakeGateway, ended, settle, until
 
 
 @pytest_asyncio.fixture
@@ -48,3 +48,19 @@ async def test_close_ends_the_session_at_discord(gateway):
     await until(lambda: not connection.open, 'the connection to close')
     assert connection.close_code == 1000
     assert not gateway.sessions[0].alive
+
+
+# HeartbeatReplyQueued: the client waits for the limit on sending before it answers a heartbeat request, and reads nothing
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_request_is_answered_while_ratelimited(gateway):
+    client = gateway.client()
+    task, connection = await gateway.connected(client)
+    while not client.is_ws_ratelimited():
+        await client.change_presence()
+
+    before = connection.heartbeats
+    await connection.send(HEARTBEAT)
+    await until(lambda: connection.heartbeats > before, 'the heartbeat')
+    await closed(client, task)

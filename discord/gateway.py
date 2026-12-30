@@ -566,7 +566,7 @@ class DiscordWebSocket:
             if op == self.HEARTBEAT:
                 if self._keep_alive:
                     beat = self._keep_alive.beat()
-                    await self.send_as_json(beat)
+                    await self.send_heartbeat(beat)
                 return
 
             if op == self.HELLO:
