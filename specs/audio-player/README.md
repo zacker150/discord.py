@@ -68,7 +68,7 @@ wrong.
 | `HelperOwnsSource` | A source that nobody uses any more keeps its ffmpeg process and thread forever. | It has a helper thread and was replaced through `source`, or never played | player.py:195, 201 | high | The helper threads don't refer to the source | `NothingLeft` | yes |
 | `WriterCrash` | An unhandled exception is printed from the writer thread. | `cleanup()` before the stream ends, or ffmpeg quits early | player.py:289, 297 | low | Ignore errors when closing | `NoCrash` | yes |
 | `StreamError` | The audio never ends. | Reading the user's stream raises, with `pipe=True` | player.py:286 | high | Close stdin and report the error to `after` | `SongEnds` | yes |
-| `HiddenError` | `after` gets None although ffmpeg failed. | The source is a `PCMVolumeTransformer`, as in the basic_voice example | player.py:805, 711 | medium | The transformer passes on the error of its source | `FailureReported` | no |
+| `HiddenError` | `after` gets None although ffmpeg failed. | The source is a `PCMVolumeTransformer`, as in the basic_voice example | player.py:805, 711 | medium | The transformer passes on the error of its source | `FailureReported` | yes |
 | `OverlappingSends` | A stopped player sends a frame and silence into the next audio. Two packets can get the same nonce, and both threads can be in the same Opus encoder. | `stop()` and `play()` right after each other, with a slow `read()` | player.py:826, 895 | medium | A lock around "am I stopped?" and the send | `OneSender`, `NoStaleFrame` | no |
 | `LostSwap` | A new source is accepted and never played, or never cleaned up. | `source` is set just as the old one ends, or later | player.py:803-810, 880 | medium | Go on with the new source; after the end, raise the ValueError that exists for "Not playing anything" | `NoLostSwap`, `Cleaned` | no |
 | `MixedFormats` | An Opus frame goes to the encoder, which reads 3840 bytes from a much smaller buffer; or raw PCM is sent as Opus. | `source` is changed to the other format during `read()` | player.py:826 | medium | Ask the source that the frame came from | `RightFormat` | no |
@@ -90,6 +90,7 @@ wrong.
 - `after` waits for ffmpeg to exit once its output has ended. See the known limits.
 - A source that is replaced or never played takes its ffmpeg process with it.
 - `after` gets the errors of a piped stream.
+- `after` gets the failures of ffmpeg behind a volume transformer too.
 
 ## Tests
 

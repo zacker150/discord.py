@@ -330,3 +330,13 @@ def test_real_ffmpeg(rig, cls):
     rig.play(cls('no-such-file.mp3'))
     assert until(lambda: rig.ended)
     assert isinstance(rig.ended[0][1], discord.FFmpegProcessError)
+
+
+# HiddenError: the source is inside a PCMVolumeTransformer.
+
+
+def test_a_failure_is_reported_through_a_volume_transformer(rig):
+    source = child('os._exit(1)', 'audio.mp3')
+    source._process.wait()
+    error = after_playing(rig, discord.PCMVolumeTransformer(source))
+    assert isinstance(error, discord.FFmpegProcessError), f'the child failed, but after got {error!r}'
