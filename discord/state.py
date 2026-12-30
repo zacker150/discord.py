@@ -692,6 +692,9 @@ class ConnectionState(Generic[ClientT]):
                         break
                     guild, joined = self._ready_state.get_nowait()
 
+                if self._ready_task is not asyncio.current_task():
+                    return  # Cancelled, but wait_for ignored it (Python < 3.12)
+
                 if self._guild_needs_chunking(guild):
                     future = await self.chunk_guild(guild, wait=False)
                     states.append((guild, joined, future))
@@ -701,9 +704,9 @@ class ConnectionState(Generic[ClientT]):
             for guild, joined, future in states:
                 timeout = self._chunk_timeout(guild)
 
-                try:
-                    await asyncio.wait_for(future, timeout=timeout)
-                except asyncio.TimeoutError:
+                # wait_for would ignore a cancellation if the future is done (Python < 3.12)
+                await asyncio.wait([future], timeout=timeout)
+                if not future.done():
                     _log.warning('Shard ID %s timed out waiting for chunks for guild_id %s.', guild.shard_id, guild.id)
 
                 self._announce_guild(guild, joined)
@@ -2021,6 +2024,9 @@ class AutoShardedConnectionState(ConnectionState[ClientT]):
                         break
                     guild, joined = self._ready_states[shard_id].get_nowait()
 
+                if self._ready_tasks.get(shard_id) is not asyncio.current_task():
+                    return  # Cancelled, but wait_for ignored it (Python < 3.12)
+
                 if self._guild_needs_chunking(guild):
                     future = await self.chunk_guild(guild, wait=False)
                     states.append((guild, joined, future))
@@ -2030,9 +2036,9 @@ class AutoShardedConnectionState(ConnectionState[ClientT]):
             for guild, joined, future in states:
                 timeout = self._chunk_timeout(guild)
 
-                try:
-                    await asyncio.wait_for(future, timeout=timeout)
-                except asyncio.TimeoutError:
+                # wait_for would ignore a cancellation if the future is done (Python < 3.12)
+                await asyncio.wait([future], timeout=timeout)
+                if not future.done():
                     _log.warning('Shard ID %s timed out waiting for chunks for guild_id %s.', guild.shard_id, guild.id)
 
                 self._announce_guild(guild, joined)

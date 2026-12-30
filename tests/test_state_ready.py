@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 
 import pytest
 
-from fake_gateway import World, scenario, settle
+from fake_gateway import World, run, scenario, settle
 
 BIG = 300  # Members. The guild is large, so the library asks for them.
 OTHER_SHARD = 1 << 22  # A guild of shard 1 if there are two shards.
@@ -372,3 +373,59 @@ async def test_three_readies_in_a_row():
         assert w.count('ready') == 0
         await asyncio.sleep(10)
         assert w.count('ready') == 1
+
+
+async def old_wait_for(awaitable, timeout):
+    """asyncio.wait_for as in Python 3.10 and 3.11. It ignores a cancellation if the result is there already."""
+    loop = asyncio.get_running_loop()
+    waiter = loop.create_future()
+
+    def release(*_):
+        if not waiter.done():
+            waiter.set_result(None)
+
+    timer = loop.call_later(timeout, release)
+    future = asyncio.ensure_future(awaitable)
+    future.add_done_callback(release)
+    try:
+        try:
+            await waiter
+        except asyncio.CancelledError:
+            if future.done():
+                return future.result()
+            future.cancel()
+            raise
+        if not future.done():
+            future.cancel()
+            await asyncio.wait([future])
+        if future.cancelled():
+            raise asyncio.TimeoutError
+        return future.result()
+    finally:
+        timer.cancel()
+
+
+@either_client
+@pytest.mark.parametrize('phase', ['guilds', 'members'])
+def test_old_ready_task_stops(shards, phase, monkeypatch):
+    """A second READY comes in the same moment as the first one's guild or members."""
+    if sys.version_info >= (3, 12):
+        monkeypatch.setattr(asyncio, 'wait_for', old_wait_for)
+
+    async def main():
+        async with World(shards=shards) as w:
+            ready = ('ready',) if shards is None else ('shard_ready', 0)
+            await w.ready(1)
+            await settle()
+            await w.guild_create(1, members=BIG if phase == 'members' else 1)
+            if phase == 'members':
+                await asyncio.sleep(3)
+            await w.ready(1)
+            await asyncio.sleep(1.5)
+            await w.guild_create(1, members=1)
+            await asyncio.sleep(1)
+            assert w.count(*ready) == 0  # It comes 2 s after the last guild
+            await asyncio.sleep(10)
+            assert w.count(*ready) == 1
+
+    assert run(main()) == []
