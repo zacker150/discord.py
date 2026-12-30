@@ -898,6 +898,7 @@ class Client:
             # Only a closed client gets a new opening. One that is connected goes on with an empty cache.
             self._closing_task = None
             self._closing = _Closing()
+            self.ws = None  # type: ignore
         self._ready.clear()
         self._connection.clear()
         self.http.clear()
