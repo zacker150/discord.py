@@ -211,7 +211,8 @@ client.clear()
 | `dispatch()` | Works between `clear()` and `start()`, as before (`sharded_dispatch_after_clear`). |
 | `async with` | Cancelling its end doesn't cancel the closing. |
 
-The fixes in `gateway.py` and `http.py`, and `reconnect=False`, cover sharded clients too.
+The fixes in `gateway.py` and `http.py`, and `reconnect=False`, cover sharded clients too. The exception is a shard's very first
+connection, see [Known limits](#known-limits).
 
 ### The upstream fix
 
@@ -221,21 +222,26 @@ connection was lost. Upstream's fix alone still resumes after 4009.
 
 ## Results
 
-Run from this directory (`tlc.py` is a wrapper that starts `tla2tools.jar` with a few workers):
+Run from this directory, with `tla2tools.jar` from the TLA+ tools in it:
 
 ```
-python tlc.py -config GatewayClient.cfg -coverage 1 -lncheck final GatewayClient.tla
-python tlc.py -config AsWritten.cfg -lncheck final GatewayClient.tla
-python tlc.py -config DeadResumeUrl.cfg -lncheck final GatewayClient.tla      (and so on for each bug)
-python repro/run.py                                            (looks for each bug in the installed library)
-python repro/limits.py                                         (the known limits)
+java -cp tla2tools.jar tlc2.TLC -config GatewayClient.cfg -lncheck final GatewayClient.tla
+java -cp tla2tools.jar tlc2.TLC -config AsWritten.cfg -lncheck final GatewayClient.tla
+java -cp tla2tools.jar tlc2.TLC -config DeadResumeUrl.cfg -lncheck final GatewayClient.tla   (and so on for each bug)
+python run_all.py "java -cp tla2tools.jar tlc2.TLC -workers 4" [config names]
+python repro/run.py            (looks for each bug in the installed library)
+python repro/limits.py         (the known limits)
 ```
+
+`run_all.py` runs all configs, or the named ones, and compares each result with the expected one. `repro/run.py` prints
+`BUG`, `ok` or `ERR` for each case. `ERR` means that the case didn't get to the moment where the bug can happen, or ended in
+a way that is neither the bug nor the correct behavior. The exit code is 0 only if every case is `ok`.
 
 | Config | What is fixed | Result | Distinct states | Time |
 | --- | --- | --- | --- | --- |
 | `GatewayClient.cfg` | all fixed, one opening, 2 faults | no error | 21,393 (all) | 1 min 35 s |
 | `NoReconnect.cfg` | the same with `reconnect=False` | no error | 15,564 (all) | 1 min 30 s |
-| `MoreFaults.cfg` | all fixed, one opening, 3 faults, 4 sockets | no error | 276,615 (all) | 14 min 0 s |
+| `MoreFaults.cfg` | all fixed, one opening, 3 faults, 4 sockets | no error | 270,127 (all) | 34 min 8 s |
 | `Reopen.cfg` | all fixed, close, clear and start again, 2 faults | no error | 936,970 (all) | 1 h 4 min |
 | `ReopenNoReconnect.cfg` | the same with `reconnect=False` | no error | 773,938 (all) | 50 min 43 s |
 | `AsWritten.cfg` | nothing fixed | `ReturnMeansClosed` fails | 42 | 6 s |
@@ -272,7 +278,7 @@ python repro/limits.py                                         (the known limits
 "(all)" means that TLC visited every state the model can reach. A run that breaks an invariant stops there, so its number of
 states varies a little between runs. Liveness is checked at the end. The times are with four workers on a busy PC.
 
-The numbers for `MoreFaults.cfg`, `Reopen.cfg`, `ReopenNoReconnect.cfg` and `Coverage.cfg` are from the model without
+The numbers for `Reopen.cfg`, `ReopenNoReconnect.cfg` and `Coverage.cfg` are from the model without
 `ResumeUrlForgotten`, its property and its fix. They have not been run yet with the present model.
 
 **Every action is taken.** `Coverage.cfg` takes all of them except `ThreadGivesUp` and `ClosingSeen`, which only exist as
@@ -337,6 +343,8 @@ These happen with and without the fixes. `repro/limits.py` shows those without a
   its own work, before it calls `super().close()`. Until then the library can't know that the client is closing.
 - **`AutoShardedClient.connect()` and `close()`** still have the bugs of `Client.connect()` and `close()` that aren't in
   `gateway.py` or `http.py`. So does `Shard`, for example `ResumeUrlForgotten`.
+- **`AutoShardedClient.launch_shard()` repeats the first connection of a shard** until it logs in, also with
+  `reconnect=False`.
 - With `reconnect=False`, close code 4014 raises `ConnectionClosed`, not `PrivilegedIntentsRequired`, as before.
 
 ## Left out

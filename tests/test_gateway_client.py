@@ -1,5 +1,7 @@
 """How a client connects, resumes, reconnects and closes, against a fake Discord. Grouped by the bug that a test is for."""
 
+import asyncio
+
 import pytest
 import pytest_asyncio
 
@@ -12,8 +14,12 @@ async def gateway(monkeypatch):
         yield gateway
 
 
+async def close(client):
+    await ended(asyncio.create_task(client.close()), 'close()')
+
+
 async def closed(client, task):
-    await client.close()
+    await close(client)
     await ended(task, 'start() to return')
 
 
