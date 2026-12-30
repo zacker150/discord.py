@@ -142,6 +142,8 @@ Connecting, reconnecting and closing:
   once.
 - Return from :meth:`Client.start` only when the client has finished closing. It
   couldn't be cleared safely right after.
+- Raise :exc:`ClientException` from :meth:`Client.clear` while the client is closing.
+  The closing went on in the reopened client and broke it.
 
 .. _vp2p7p1:
 

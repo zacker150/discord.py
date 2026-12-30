@@ -886,8 +886,15 @@ class Client:
         After this, the bot can be considered "re-opened", i.e. :meth:`is_closed`
         and :meth:`is_ready` both return ``False`` along with the bot's internal
         cache cleared.
+
+        Raises
+        -------
+        ClientException
+            The client is still closing. Wait for :meth:`close` first.
         """
         if self._closing_task is not None:
+            if not self._closing_task.done():
+                raise ClientException('Cannot clear the client while it is closing, wait for close() to finish first')
             # Only a closed client gets a new opening. One that is connected goes on with an empty cache.
             self._closing_task = None
             self._closing = _Closing()
