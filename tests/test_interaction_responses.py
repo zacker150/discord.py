@@ -37,6 +37,11 @@ def is_responded(result):
     return isinstance(result, discord.InteractionResponded)
 
 
+async def cut_off(coro):
+    """The caller gives up after a second."""
+    assert isinstance(await outcome(asyncio.wait_for(coro, 1)), asyncio.TimeoutError)
+
+
 class Modal(discord.ui.Modal, title='modal'):
     pass
 
@@ -234,6 +239,94 @@ async def test_private_typing_that_loses_does_not_run():
     _, error = await asyncio.gather(ctx.defer(), outcome(work()))
     assert is_plain_refusal(error)
     assert session.visible == []
+
+
+# ---- an accepted response whose reply is lost (LostAck) ----
+
+LOST = {
+    # how the first response fails: faults of the session, and the call
+    'timeout': (['lost_hang'], lambda defer: asyncio.wait_for(defer, 1)),
+    'disconnect': (['lost_disconnect'], lambda defer: defer),
+    'server errors': (['lost_502'] + ['drop_502'] * 4, lambda defer: defer),
+    # asked again until the attempts are used up, and the last reply is not a server error
+    'server error, then rate limits': (['lost_502'] + ['too_many'] * 4, lambda defer: defer),
+}
+
+
+@pytest.mark.parametrize('how', LOST)
+@fake_clock
+async def test_send_after_a_lost_defer_reaches_the_user(how):
+    faults, call = LOST[how]
+    session = FakeSession(faults)
+    ctx = await make_context(session)
+    assert await outcome(call(ctx.interaction.response.defer())) != 'returned'
+    assert session.faults == []
+    # The library cannot know the type of the accepted response
+    assert ctx.interaction.response.type is None
+    assert not ctx.interaction.response.is_done()
+    assert await outcome(ctx.send('sorry')) == 'returned'
+    assert await outcome(ctx.send('details')) == 'returned'
+    assert session.visible == ['sorry', 'details']
+    # The second one knew about the refusal of the first one
+    assert [entry for entry in session.log if entry == ('callback', 400)] == [('callback', 400)]
+
+
+@pytest.mark.parametrize('call', [lambda ctx: ctx.typing()])
+@fake_clock
+async def test_public_defers_after_a_lost_defer_succeed(call):
+    session = FakeSession(['lost_hang'])
+    ctx = await make_context(session)
+    await cut_off(ctx.interaction.response.defer())
+    assert await outcome(call(ctx)) == 'returned'
+    assert await outcome(call(ctx)) == 'returned'  # now without a request
+    assert session.log == [('callback', 200), ('callback', 400)]
+
+
+@fake_clock
+async def test_private_answers_after_a_lost_defer_are_held_back():
+    """Guard. Nobody knows what was accepted. After a public defer, the first follow-up is public."""
+    session = FakeSession(['lost_hang'])
+    ctx = await make_context(session)
+    await cut_off(ctx.interaction.response.defer())
+    for _ in range(2):
+        assert is_plain_refusal(await outcome(ctx.send('secret', ephemeral=True)))
+    assert is_plain_refusal(await outcome(ctx.typing(ephemeral=True)))
+    assert is_plain_refusal(await outcome(ctx.defer(ephemeral=True)))
+    assert session.visible == []
+
+
+@pytest.mark.parametrize('faults', [['lost_502'], ['lost_reset'], ['lost_hang']])
+@fake_clock
+async def test_lost_private_defer_keeps_its_private_followup(faults):
+    """Guard. Its owner may still follow up and rely on it."""
+    session = FakeSession(faults)
+    ctx = await make_context(session)
+    result = await outcome(asyncio.wait_for(ctx.defer(ephemeral=True), 5))
+    assert result != 'returned'
+    assert isinstance(await outcome(ctx.send('sorry')), discord.HTTPException)
+    assert session.visible == []
+
+
+@fake_clock
+async def test_user_code_that_asks_is_done_after_a_lost_defer_publishes_nothing():
+    """Guard. is_done() does not become true: a follow-up would take the defer's place and be public."""
+    session = FakeSession(['lost_hang'])
+    interaction = (await make_context(session)).interaction
+    await cut_off(interaction.response.defer())
+    assert is_plain_refusal(await outcome(interaction.response.send_message('secret', ephemeral=True)))
+    assert not interaction.response.is_done()
+    assert session.visible == []
+
+
+@fake_clock
+async def test_refused_response_changes_nothing():
+    """Guard. Discord refused the first one for its content, so nothing was accepted."""
+    session = FakeSession(['invalid'])
+    response = (await make_context(session)).interaction.response
+    assert (await outcome(response.send_message(''))).code == 50035
+    assert response.type is None
+    assert await outcome(response.defer()) == 'returned'
+    assert response.type is discord.InteractionResponseType.deferred_channel_message
 
 
 # ---- one event that is delivered twice ----
@@ -575,6 +668,14 @@ async def test_deletion_survives_garbage_collection():
 
 
 @fake_clock
+async def test_accepted_defer_is_known_if_the_rate_limit_is_used_up():
+    """Guard."""
+    ctx = await make_context(FakeSession(['limited']))
+    assert await outcome(asyncio.wait_for(ctx.defer(), 0.6)) == 'returned'
+    assert ctx.interaction.response.is_done()
+
+
+@fake_clock
 async def test_cancelled_followup_does_not_block_the_deletion():
     """Guard."""
     session = FakeSession(['ok', 'limited'])
@@ -599,3 +700,34 @@ async def test_translator_that_answers_does_not_hang():
     choice = app_commands.Choice(name=app_commands.locale_str('x'), value='x')
     error = await outcome(asyncio.wait_for(interaction.response.autocomplete([choice]), 60))
     assert isinstance(error, discord.HTTPException) and error.code == 40060
+
+
+# ---- known limits. See specs/interaction-response/README.md ----
+
+
+@fake_clock
+async def test_message_is_shown_twice_if_the_reply_to_it_is_lost():
+    """Nobody can tell whether the accepted response was this message."""
+    session = FakeSession(['lost_502'])
+    ctx = await make_context(session)
+    await ctx.send('the answer')
+    assert session.visible == ['the answer', 'the answer']
+
+
+@fake_clock
+async def test_message_is_lost_if_discord_no_longer_knows_the_interaction():
+    session = FakeSession(['lost_hang'], late_code=10062)
+    ctx = await make_context(session)
+    await outcome(asyncio.wait_for(ctx.defer(), 5))
+    assert isinstance(await outcome(ctx.send('sorry')), discord.NotFound)
+
+
+@fake_clock
+async def test_second_delivery_with_a_lost_reply_can_use_up_a_private_followup():
+    session = FakeSession(['ok', 'drop_502'])
+    ctx = await make_context(session)
+    twin = await ctx.bot.get_context(deliver_again(ctx.interaction))
+    await ctx.defer(ephemeral=True)
+    await twin.send('sorry')
+    await ctx.send('secret')
+    assert session.public == ['secret']

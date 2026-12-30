@@ -34,6 +34,9 @@ Answering interactions:
   follow-up if another task responds to the interaction first. The message was lost.
 - |commands| Run the block of :meth:`Context.typing <.ext.commands.Context.typing>` even
   if another task responds to the interaction first.
+- |commands| Send a public :meth:`Context.send <.ext.commands.Context.send>` even if a
+  timeout or a lost connection hid that Discord had accepted a response. The user saw
+  "thinking..." and never got a message.
 
 The fork requires Python 3.10 or newer and validates CI on Python 3.14.
 Install the ``voice`` extra for DAVE support. Free-threaded Python is not yet

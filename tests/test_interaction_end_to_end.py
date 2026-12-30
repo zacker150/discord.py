@@ -135,6 +135,27 @@ def click(custom_id, author=1):
     }
 
 
+@pytest.mark.parametrize('fault', ['disconnect', 'hang'])
+@pytest.mark.asyncio
+async def test_error_message_arrives_after_a_lost_defer(monkeypatch, fault):
+    bot = Bot()
+
+    @bot.hybrid_command()
+    async def work(ctx):
+        await asyncio.wait_for(ctx.defer(), 0.5)
+
+    @work.error
+    async def work_error(ctx, error):
+        await ctx.send('sorry')
+
+    async with connect(monkeypatch, bot) as user:
+        user.server.faults = [fault]
+        await user.server.interact(slash('work'))
+        await user.replied('sorry')
+        await end()
+        assert user.server.requests == [('callback', 200), ('callback', 400), ('followup', 200)]
+
+
 @pytest.mark.parametrize('private', [False, True])
 @pytest.mark.asyncio
 async def test_helper_that_defers_while_the_command_answers(monkeypatch, private):
@@ -306,3 +327,29 @@ async def test_delete_after(monkeypatch, fault):
         await end()
         # aiohttp may send a deletion again by itself
         assert user.replies in (['deleted'], ['deleted'] * 2)
+
+
+@pytest.mark.asyncio
+async def test_timeout_during_the_rate_limit_keeps_the_answer(monkeypatch):
+    """The reply to the defer says that the next request has to wait. That must not hold up the defer itself."""
+    bot = Bot()
+    done = []
+
+    @bot.hybrid_command()
+    async def work(ctx):
+        await asyncio.wait_for(ctx.defer(), 1)
+        done.append(ctx.interaction.response.is_done())
+        await ctx.send('the answer')
+
+    answer = Discord._answer
+
+    async def limited(self, *args):
+        response = await answer(self, *args)
+        response.headers.update({'X-Ratelimit-Remaining': '0', 'X-Ratelimit-Reset-After': '5'})
+        return response
+
+    monkeypatch.setattr(Discord, '_answer', limited)
+    async with connect(monkeypatch, bot) as user:
+        await user.server.interact(slash('work'))
+        await user.replied('the answer')
+        assert done == [True]

@@ -808,6 +808,8 @@ class InteractionResponse(Generic[ClientT]):
 
     __slots__: Tuple[str, ...] = (
         '_response_type',
+        '_acknowledged',
+        '_unclear',
         '_private_defer',
         '_parent',
     )
@@ -815,7 +817,11 @@ class InteractionResponse(Generic[ClientT]):
     def __init__(self, parent: Interaction[ClientT]):
         self._parent: Interaction[ClientT] = parent
         self._response_type: Optional[InteractionResponseType] = None
-        # The accepted response is a private defer.
+        # A request ended without an answer from Discord, which may have accepted it.
+        self._unclear: bool = False
+        # Discord refused a later request, so the unclear one was accepted. Only Context asks for this.
+        self._acknowledged: bool = False
+        # The accepted response is a private defer, or may be one if that is what was unclear.
         self._private_defer: bool = False
 
     def is_done(self) -> bool:
@@ -833,7 +839,7 @@ class InteractionResponse(Generic[ClientT]):
     def _allows_public_followup(self) -> bool:
         # Whether Context can send a public answer as a followup, because some response was accepted.
         # The first followup after a private defer is always private, and belongs to whoever deferred.
-        return self._response_type is not None and not self._private_defer
+        return (self._acknowledged or self._response_type is not None) and not self._private_defer
 
     async def _respond(
         self, type: InteractionResponseType, params: MultipartParameters, *, private_defer: bool = False
@@ -850,7 +856,14 @@ class InteractionResponse(Generic[ClientT]):
                 params=params,
             )
         except HTTPException as e:
+            if e._unclear or e.status >= 500:
+                self._unclear = True
+                self._private_defer = self._private_defer or private_defer
             if e.code == 40060:  # Interaction has already been acknowledged
+                # Without an unclear request, the response came from somewhere else, such as a second
+                # delivery of this interaction.
+                if self._unclear:
+                    self._acknowledged = True
                 # Callers answer InteractionResponded with a followup. Only after a message does that have the
                 # visibility that it asks for.
                 if not private_defer and self._response_type not in (
@@ -859,6 +872,10 @@ class InteractionResponse(Generic[ClientT]):
                     InteractionResponseType.deferred_message_update,
                 ):
                     raise _InteractionRespondedHTTPException(parent, e) from e
+            raise
+        except BaseException:
+            self._unclear = True
+            self._private_defer = self._private_defer or private_defer
             raise
         self._response_type = type
         self._private_defer = private_defer
