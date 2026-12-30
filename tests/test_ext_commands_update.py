@@ -27,6 +27,7 @@ from __future__ import annotations
 from unittest.mock import Mock
 
 import discord
+from discord import app_commands
 from discord.ext import commands
 from discord.ext.commands.view import StringView
 import pytest
@@ -35,6 +36,19 @@ import pytest
 def make_context(text: str = '') -> commands.Context:
     bot = commands.Bot('!', intents=discord.Intents.none())
     return commands.Context(message=Mock(), bot=bot, view=StringView(text), prefix='!', invoked_with='test')
+
+
+def subcommands(group) -> set:
+    """The names of all subcommands of a hybrid group, which have to be the same as text and as slash commands."""
+
+    def fallbacks(group):
+        groups = [command for command in group.commands if isinstance(command, commands.HybridGroup)]
+        return {f'{g.qualified_name} {g.fallback}' for g in (group, *groups) if g.fallback}
+
+    text = {command.qualified_name for command in group.walk_commands()}
+    slash = {command.qualified_name for command in group.app_command.walk_commands()}
+    assert slash == text | fallbacks(group)
+    return text
 
 
 def refuse(ctx: commands.Context) -> bool:
@@ -225,3 +239,238 @@ async def test_update_in_a_cog():
     assert second.group.help != 'new'
     with pytest.raises(commands.CheckFailure):
         await first.group.invoke(make_context())
+
+
+def make_hybrid_group():
+    """A function, since each test changes the commands."""
+
+    @commands.hybrid_group(fallback='get')
+    async def group(ctx):
+        ...
+
+    @group.command()
+    async def child(ctx):
+        ...
+
+    @group.group(fallback='show')
+    async def nested(ctx):
+        ...
+
+    @nested.command()
+    async def leaf(ctx):
+        ...
+
+    return group
+
+
+ALL = {'group child', 'group nested', 'group nested leaf'}
+
+
+@pytest.mark.parametrize('name', ['group', 'nested'])
+@pytest.mark.parametrize('registered', ['before', 'after'])
+def test_update_keeps_slash_subcommands(registered, name):
+    bot = commands.Bot('!', intents=discord.Intents.none(), help_command=None)
+    group = make_hybrid_group()
+    updated = group if name == 'group' else group.get_command(name)
+    if registered == 'before':
+        bot.add_command(group)
+    for text in ('first', 'second'):
+        updated.update(description=text)
+        assert subcommands(group) == ALL
+    if registered == 'after':
+        bot.add_command(group)
+
+    assert bot.tree.get_command('group') is group.app_command
+    nested = group.get_command('nested')
+    assert group.app_command.get_command('nested') is nested.app_command
+    assert nested.app_command.parent is group.app_command
+    # What Discord gets
+    payload = bot.tree.get_command('group').to_dict(bot.tree)
+    if name == 'nested':
+        payload = next(option for option in payload['options'] if option['name'] == 'nested')
+    assert payload['description'] == 'second'
+    descriptions = {option['name']: option['description'] for option in payload['options']}
+    others = {'child', 'nested'} if name == 'group' else {'leaf'}
+    assert descriptions == {updated.fallback: 'second', **dict.fromkeys(others, '…')}
+
+
+@pytest.mark.parametrize('name', ['group', 'nested'])
+@pytest.mark.parametrize('loaded', ['before', 'after'])
+@pytest.mark.asyncio
+async def test_update_keeps_slash_subcommands_in_a_cog(loaded, name):
+    class Cog(commands.Cog):
+        @commands.hybrid_group(fallback='get')
+        async def group(self, ctx):
+            ...
+
+        @group.command()
+        async def child(self, ctx):
+            ...
+
+        @group.group(fallback='show')
+        async def nested(self, ctx):
+            ...
+
+        @nested.command()
+        async def leaf(self, ctx):
+            ...
+
+    first, second = Cog(), Cog()
+    bot = commands.Bot('!', intents=discord.Intents.none(), help_command=None)
+    if loaded == 'before':
+        await bot.add_cog(first)
+    getattr(first, name).update(description='new')
+    if loaded == 'after':
+        await bot.add_cog(first)
+
+    group = first.group
+    assert subcommands(group) == ALL
+    assert first.nested.parent is group
+    assert group.app_command.get_command('nested') is first.nested.app_command
+    assert group.app_command.get_command('get').wrapped is group
+    assert group.app_command.get_command('get').binding is first
+    assert bot.tree.get_command('group') is group.app_command
+    assert getattr(first, name).app_command.description == 'new'
+    assert getattr(second, name).app_command.description != 'new'
+
+
+@pytest.mark.asyncio
+async def test_update_keeps_slash_subcommands_in_a_group_cog():
+    class Cog(commands.GroupCog):
+        @commands.hybrid_group(fallback='get')
+        async def group(self, ctx):
+            ...
+
+        @group.command()
+        async def child(self, ctx):
+            ...
+
+    cog = Cog()
+    bot = commands.Bot('!', intents=discord.Intents.none(), help_command=None)
+    await bot.add_cog(cog)
+    cog.group.update(description='new')
+    slash = bot.tree.get_command('cog').get_command('group')
+    assert slash is cog.group.app_command
+    assert slash.description == 'new'
+    assert [command.qualified_name for command in slash.commands] == ['cog group get', 'cog group child']
+
+
+def test_update_of_a_subcommand_keeps_its_parent():
+    @commands.group()
+    async def group(ctx):
+        ...
+
+    @commands.command()
+    async def child(ctx):
+        ...
+
+    group.add_command(child)
+    child.update(help='new')
+    assert child.parent is group
+    assert child.qualified_name == 'group child'
+
+
+@pytest.mark.parametrize('before', [None, 'get'])
+@pytest.mark.parametrize('after', [None, 'get', 'other', app_commands.locale_str('other')])
+def test_update_can_change_the_fallback_command(before, after):
+    @commands.hybrid_group(fallback=before)
+    async def group(ctx):
+        ...
+
+    @group.command()
+    async def child(ctx):
+        ...
+
+    group.update(fallback=after)
+    assert group.fallback == (after and str(after))
+    assert subcommands(group) == {'group child'}
+    if after is not None:
+        command = group.app_command.get_command(str(after))
+        assert command.wrapped is group
+        assert command.parent is group.app_command
+
+
+@pytest.mark.parametrize('before', [None, 'get'])
+def test_update_refuses_the_name_of_a_subcommand_as_fallback(before):
+    @commands.hybrid_group(fallback=before)
+    async def group(ctx):
+        ...
+
+    @group.command()
+    async def child(ctx):
+        ...
+
+    with pytest.raises(commands.CommandRegistrationError):
+        group.update(fallback='child', description='new')
+    assert group.fallback == before
+    assert group.app_command.description != 'new'
+    assert subcommands(group) == {'group child'}
+
+
+def test_update_refuses_a_fallback_for_a_full_group():
+    @commands.hybrid_group()
+    async def group(ctx):
+        ...
+
+    async def child(ctx):
+        ...
+
+    for i in range(25):
+        group.command(name=f'child{i}')(child)
+    with pytest.raises(ValueError):
+        group.update(fallback='get')
+    assert group.fallback is None
+    assert len(subcommands(group)) == 25
+
+
+@pytest.mark.asyncio
+async def test_update_keeps_what_was_set_on_the_slash_group():
+    @commands.hybrid_group(fallback='get')
+    async def group(ctx, value: str = ''):
+        ...
+
+    @group.autocomplete('value')
+    async def complete(interaction, current):
+        return []
+
+    @group.app_command.command()
+    async def only_slash(interaction: discord.Interaction):
+        ...
+
+    group.app_command.guild_only = True
+    group.update(description='new')
+    assert group.app_command.guild_only
+    assert group.app_command.get_command('only_slash') is only_slash
+    assert group.app_command.get_command('get').get_parameter('value').autocomplete
+
+
+def test_update_can_give_a_group_a_slash_group():
+    @commands.hybrid_group(with_app_command=False)
+    async def group(ctx):
+        ...
+
+    @group.command()
+    async def child(ctx):
+        ...
+
+    @group.command(with_app_command=False)
+    async def only_text(ctx):
+        ...
+
+    group.update(with_app_command=True)
+    assert [command.name for command in group.app_command.commands] == ['child']
+    assert set(group.all_commands) == {'child', 'only_text'}
+
+
+def test_update_can_take_the_slash_group_away():
+    @commands.hybrid_group(fallback='get')
+    async def group(ctx):
+        ...
+
+    @group.command()
+    async def child(ctx):
+        ...
+
+    group.update(with_app_command=False)
+    assert not group.app_command
+    assert group.all_commands == {'child': child}
