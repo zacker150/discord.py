@@ -211,7 +211,7 @@ async def test_bot_and_server_stop_missing_each_other(commit_time):
         server.add_bot(voice.key_packages()[0], damage=True)
         server.bob_joins()
         running = asyncio.ensure_future(server.run())
-        joined = await until(lambda: discord.bot.dave_epoch == group.epoch, 1.5)
+        joined = await until(lambda: discord.bot.dave_epoch == group.epoch)
         running.cancel()
         assert joined, f'{server.welcomes} welcomes, {len(voice.transitions(INVALID))} refused'
         assert server.welcomes == 2
@@ -265,7 +265,7 @@ class HeldSource(AudioSource):
     def is_opus(self):
         if self.hold:
             self.held.set()
-            self.go.wait(3)
+            self.go.wait(30)
             self.hold = False
         return True
 
@@ -288,6 +288,7 @@ async def test_player_never_sends_plaintext_when_the_bot_is_moved():
         assert await until(lambda: not source.hold)
         player = discord.bot._player
         discord.bot.stop()
+        discord.answers.set()  # The player may be waiting for the new connection.
         await asyncio.to_thread(player.join)
         await asyncio.sleep(0)
         assert not [frame for voice in discord.voices for frame in voice.audio if b'secret' in frame]

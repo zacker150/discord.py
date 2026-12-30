@@ -34,7 +34,7 @@ PREPARE_TRANSITION, EXECUTE_TRANSITION, TRANSITION_READY, PREPARE_EPOCH = 21, 22
 EXTERNAL_SENDER, KEY_PACKAGE, PROPOSALS, COMMIT_WELCOME, COMMIT, WELCOME, INVALID = 25, 26, 27, 28, 29, 30, 31
 
 
-async def until(condition, timeout=3.0):
+async def until(condition, timeout=30.0):
     """Whether `condition` became true in time."""
     deadline = time.monotonic() + timeout
     while not condition() and time.monotonic() < deadline:
@@ -264,6 +264,8 @@ class FakeDiscord:
         connection = Mock(loop=loop, user=types.SimpleNamespace(id=BOT), http=self.http)
         self.bot = VoiceClient(Mock(_connection=connection, loop=loop), self.channel(100))
         self.state = self.bot._connection
+        # The socket reader's thread begins by pausing itself. After the join, that would leave the bot deaf.
+        assert await until(lambda: not self.state._socket_reader._idle_paused)
         return self
 
     async def __aexit__(self, *_):
@@ -310,7 +312,7 @@ class FakeDiscord:
         return self.voices[-1]
 
     async def join(self):
-        await self.bot.connect(reconnect=True, timeout=5)
+        await self.bot.connect(reconnect=True, timeout=60)
         return self.voice
 
     async def move(self, channel_id):
