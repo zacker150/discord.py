@@ -324,6 +324,50 @@ async def test_at_most_one_request_in_30_seconds():
         assert len(w.requests()) == 1
 
 
+@pytest.mark.parametrize('event', ['guild is back', 'resumed', 'both'])
+@scenario
+async def test_at_most_one_request_in_30_seconds_during_a_send(event):
+    """The write buffer is full, so the send takes long, although Discord may have the request already."""
+    async with World() as w:
+        await w.log_in(1)
+        w.ws[0].socket.on_send = lambda message: asyncio.sleep(25)
+        task = w.chunk()
+        await asyncio.sleep(5)
+        old = w.requests()
+        assert len(old) == 1
+        if event != 'guild is back':
+            w.connect()
+            await w.resumed()
+            old = []
+        if event != 'resumed':
+            await w.guild_down(1)
+            await w.guild_create(1, members=BIG)
+        await asyncio.sleep(24)
+        assert w.requests() == old
+        await asyncio.sleep(2)
+        assert len(w.requests()) == len(old) + 1
+        await w.answer(w.requests()[-1])
+        assert await finishes(task) and len(task.result()) == 3
+
+
+@scenario
+async def test_send_that_fails_does_not_delay_the_next_one():
+    async with World() as w:
+        await w.log_in(1)
+
+        async def lose_connection(message):
+            raise ConnectionResetError
+
+        w.ws[0].socket.on_send = lose_connection
+        first = w.chunk()
+        assert await finishes(first) and isinstance(first.exception(), ConnectionResetError)
+        w.connect()
+        await w.resumed()
+        w.chunk()
+        await settle()
+        assert len(w.requests()) == 1
+
+
 @scenario
 async def test_other_shards_do_not_ask_again():
     async with World(shards=2) as w:
