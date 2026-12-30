@@ -473,9 +473,11 @@ async def test_bot_is_removed_while_chunk_waits():
         await w.log_in(1)
         task = w.chunk()
         await settle()
+        await w.answer(w.requests()[0], ids=[1, 2], count=2)
         await w.guild_gone(1)
-        await w.answer(w.requests()[0])
-        assert await finishes(task) and w.state._chunk_requests == {}
+        await w.answer(w.requests()[0], ids=[3], index=1, count=2)
+        assert await finishes(task) and [m.id for m in task.result()] == [1, 2]
+        assert w.state._chunk_requests == {}
 
 
 @scenario
