@@ -162,6 +162,12 @@ class World:
         self.edit(message_id, components=rows)
         await self.seen()
 
+    def message_from_before_a_restart(self, custom_id):
+        """Its button is on the screen, but no view of this process was sent with it."""
+        button = {'type': 2, 'style': 2, 'label': 'old', 'custom_id': custom_id}
+        data = {'content': 'menu', 'components': [{'type': 1, 'components': [button]}]}
+        return self.api.store.write(data, time.time(), str(CHANNEL), author=self.api.user)['id']
+
     def form_from_before_a_restart(self, form, user_id=1):
         """The user has a form like this one open, but this process didn't send it."""
         event = self.used_command(user_id)
