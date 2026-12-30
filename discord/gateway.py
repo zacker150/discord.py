@@ -1100,10 +1100,10 @@ class DiscordVoiceWebSocket:
                     await self.send_transition_ready(transition_id)
             elif op == self.DAVE_EXECUTE_TRANSITION:
                 _log.debug('Executing DAVE transition id %d', transition_id)
-                await state._execute_transition(transition_id)
-                self._call_dave_callback(
-                    state.voice_client.on_dave_transition_executed, transition_id, state.dave_protocol_version
-                )
+                if await state._execute_transition(transition_id):
+                    self._call_dave_callback(
+                        state.voice_client.on_dave_transition_executed, transition_id, state.dave_protocol_version
+                    )
             elif op == self.DAVE_PREPARE_EPOCH:
                 epoch = data['epoch']
                 protocol_version = data['protocol_version']

@@ -372,18 +372,19 @@ class VoiceConnectionState:
         await self.ws.send_as_json(payload)
         await self.reinit_dave_session()
 
-    async def _execute_transition(self, transition_id: int) -> None:
+    async def _execute_transition(self, transition_id: int) -> bool:
         with self.dave_lock:
             _log.debug('Executing transition id %d', transition_id)
             if transition_id not in self.dave_pending_transitions:
                 _log.warning("Received execute transition, but we don't have a pending transition for id %d", transition_id)
-                return
+                return False
 
             protocol_version = self.dave_pending_transitions.pop(transition_id)
             if self.dave_session is not None and hasattr(self.dave_session, 'execute_transition'):
                 self.dave_session.execute_transition(transition_id)
             self._transition_executed(protocol_version)
             _log.debug('Transition id %d executed', transition_id)
+            return True
 
     def _transition_executed(self, protocol_version: int) -> None:
         with self.dave_lock:

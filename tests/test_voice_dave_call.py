@@ -416,3 +416,19 @@ async def test_commit_that_does_not_concern_the_bot():
         assert voice.transitions(TRANSITION_READY) == []
         assert voice.transitions(INVALID) == [7]
         assert len(voice.key_packages()) == 2
+
+
+# --- The executed callback -------------------------------------------------
+
+
+async def test_executed_callback_is_only_for_transitions_that_were_executed():
+    async with FakeDiscord() as discord:
+        executed = []
+        discord.bot.on_dave_transition_executed = lambda *args: executed.append(args)
+        voice, group = await join(discord)
+        voice.send(WELCOME, numbered(7, group.add_bot()[:-1]))
+        voice.send(EXECUTE_TRANSITION, {'transition_id': 7})  # For the rest of the call
+        await voice.settle()
+        assert executed == []
+        assert await group.admit(8)
+        assert executed == [(8, 1)]
