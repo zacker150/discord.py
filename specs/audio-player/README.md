@@ -57,7 +57,7 @@ wrong.
 | Bug | What goes wrong | When | File:line | Severity | Fix | Property | Fixed |
 |---|---|---|---|---|---|---|---|
 | `UnlockedSlot` | `stop()` forgets the audio that `after` just started: it plays on, `is_playing()` says no, and nothing can stop it. Or two `play()` calls both start a source. Or a method fails with AttributeError. | `after` calls `play()` while `stop()` runs. Without any forced timing, 19 to 38 of 50 runs for a paused player, depending on the machine and its load | voice_client.py:628, 644, 657-659 | high | One lock around the check and start in `play()`; `stop()` clears `_player` only if it is still the player it stopped | `NoOrphan`, `NoCrash` | yes |
-| `PlayWhilePaused` | The paused player waits forever. Its `after` and `cleanup()` never run, and its ffmpeg stays. | `play()` while paused | voice_client.py:628 | high | Raise "Already playing audio" when paused too | `NoOrphan` | no |
+| `PlayWhilePaused` | The paused player waits forever. Its `after` and `cleanup()` never run, and its ffmpeg stays. | `play()` while paused | voice_client.py:628 | high | Raise "Already playing audio" when paused too | `NoOrphan` | yes |
 | `UnlockedPlayer` | The bot shows as speaking when nothing plays, or not while audio plays. Or the player hangs in a pause that nobody can end. | `stop()` right after `play()`; `resume()` after the end; a stopped source that ends late; `pause()` on one thread during `stop()` on another | player.py:857-874, 790 | medium | Change and announce the state under the lock, and never after the end | `SpeakingOff`, `SpeakingOn`, `StopEnds` | no |
 | `ReconnectWait` | Playback ends although the bot is still reconnecting; or `stop()` has no effect until the reconnect timeout, 30 s. | A second attempt to reconnect; `stop()` during an outage | player.py:816, voice_state.py:599 | high | Wait on the condition "stopped or connected". Once connected, go on, even if the connection is lost again before the player wakes | `SurvivesReconnect`, `StopEnds` | no |
 | `AbortedStillPlaying` | `is_playing()` stays true after the thread has ended, so every `play()` raises, also in `after`. | The reconnect timeout passes | player.py:819 | high | Stop the player on that path too | `FinishedIsNotPlaying` | no |
@@ -80,6 +80,9 @@ wrong.
 ## What users notice
 
 - `play()` checks the type of the source before the connection, so with two mistakes the other error is raised.
+- **`play()` raises ClientException, "Already playing audio", while audio is paused.** It used to start the new source and
+  leave the paused one behind forever. A bot that guards with `if vc.is_playing(): vc.stop()` needs
+  `if vc.is_playing() or vc.is_paused(): vc.stop()`. Calling `stop()` without a check works too.
 
 ## Tests
 
