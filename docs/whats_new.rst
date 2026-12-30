@@ -14,6 +14,32 @@ in specific versions.
 Fork
 ----
 
+Views and modals:
+
+- Behavior change: a :class:`ui.Modal` that is made while no event loop runs, for
+  example at import time, now times out if it has a ``timeout``. Then
+  :meth:`~ui.Modal.on_timeout` runs, and submissions are ignored until the modal is
+  sent again. The timeout was ignored before. The default is still no timeout.
+- Behavior change: :meth:`~ui.Modal.is_finished` of such a modal returns ``True`` after a
+  submission, until the modal is sent again. It can still be sent any number of times.
+- Behavior change: setting :attr:`~ui.View.timeout` on a view that was sent counts from
+  that moment, and 0 means no timeout. A new timeout could come too late, or never.
+  In a thread other than the one of the view's event loop, it still counts when the old
+  timeout runs out.
+- Keep a view alive if a task that awaits :meth:`~ui.View.wait` is cancelled, for example
+  by :func:`asyncio.wait_for`. Clicks were ignored and the timeout never came.
+- Answer clicks on a :class:`ui.View` that is made while no event loop runs, let it
+  time out, and return from :meth:`~ui.View.wait` after :meth:`~ui.View.stop`.
+- Keep the buttons, modals and dynamic items of other views when a view ends. A newer
+  view with the same ``custom_id`` stopped working, and so did dynamic items that were
+  added with :meth:`Client.add_dynamic_items`.
+- Give each user their own modal if several have one with the same ``custom_id`` open. One
+  user's submission could go to the modal of another.
+- Forget all messages of a view when it ends, not only the last one.
+- Update the view in a reply to an interaction when its message changes, as before 2.7.1.
+- Don't undo changes of a view with an older update of its message while an edit is under
+  way, also with :meth:`Interaction.edit_original_response` and webhook messages.
+
 The fork requires Python 3.10 or newer and validates CI on Python 3.14.
 Install the ``voice`` extra for DAVE support. Free-threaded Python is not yet
 validated for DAVE and emits a warning at import.
