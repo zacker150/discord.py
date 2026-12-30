@@ -3,7 +3,7 @@ EXTENDS Integers, Sequences
 CONSTANT Fault
 VARIABLES area, s, before, input, out
 vars == <<area, s, before, input, out>>
-Init == /\ area \in {"place", "session", "buffer", "dave"}
+Init == /\ area \in {"place", "session", "buffer", "dave", "group"}
         /\ s = 0 /\ before = 0 /\ input = "start" /\ out = <<>>
 
 Step(i, target, replies) ==
@@ -21,7 +21,7 @@ Place == /\ area = "place"
 \* A1-A4, U2, H1, R1. Disconnected states 4..6 keep the old session.
 \* 0 unauthenticated, 1 ready, 2 selected, 3 speaking, 7 invalid.
 Auth == {"identify", "token", "legacy", "resume"}
-Client == Auth \cup {"beat", "select", "speak", "unknown", "mode", "tcp"}
+Client == Auth \cup {"beat", "select", "speak", "audio", "unknown", "mode", "tcp"}
 Reject(i,c) == Step(i, 7, <<c>>)
 Session ==
     /\ area = "session"
@@ -30,6 +30,9 @@ Session ==
        \/ /\ s # 7 /\ \E i \in Client :
                          CASE i = "unknown" -> Reject(i, 4001)
                            [] i \in Auth /\ s \in 1..3 -> Reject(i, 4005)
+                           [] i = "audio" ->
+                               IF s = 3 \/ Fault = "audio" THEN Step(i,s,<<100>>)
+                               ELSE Reject(i,IF s \in 1..3 THEN 4020 ELSE 4003)
                            [] i = "resume" ->
                                IF s = 0 THEN Reject(i, 4006)
                                ELSE Step(i, IF Fault = "resume" THEN 1 ELSE s-3, <<9>>)
@@ -72,7 +75,20 @@ Dave == /\ area = "dave"
            \/ /\ s = 3 /\ Step("reset",0,<<24,21>>)
            \/ Expire
 
-Next == Place \/ Session \/ Buffer \/ Dave
+\* D6-D8. One new member, one subsequent membership change.
+\* 0 outside, 1 welcome pending, 2 admitted, 3 commit pending,
+\* 4/6 must re-add, 5 second epoch, 7 welcome after commit failure. Include duplicate and out-of-order replies.
+Group ==
+    /\ area = "group"
+    /\ \/ /\ s \in {0,4,6} /\ Step("welcome",IF s = 6 THEN 7 ELSE 1,<<30>>)
+       \/ /\ s = 2 /\ Step("commit",3,<<29>>)
+       \/ /\ s = 5 /\ Step("sole",0,<<24,21>>)
+       \/ \E i \in {"accept","invalid","stale"} :
+           IF s \notin {1,3,7} \/ i = "stale" THEN Step(i,s,<<-1>>)
+           ELSE IF i = "invalid" THEN Step(i,IF Fault = "readd" THEN 2 ELSE IF s = 1 THEN 4 ELSE 6,<<>>)
+           ELSE Step(i,IF s = 1 THEN 2 ELSE 5,IF Fault = "execute" THEN <<>> ELSE <<22>>)
+
+Next == Place \/ Session \/ Buffer \/ Dave \/ Group
 Spec == Init /\ [][Next]_vars /\ WF_vars(Expire)
 
 JoinPair == input \in {"join","reverse","override"} => out \in {<<1,2>>,<<2,1>>}
@@ -88,5 +104,8 @@ Suffix == area = "buffer" /\ input \in {"none","one","two","three"} =>
           /\ Len(out) = 1+Sent(before)-a /\ out[1] = 9
           /\ \A j \in 2..Len(out) : out[j] = a+j-1
 NoEarlySwitch == input = "wrong" => s = before /\ out = <<-1>>
+SpeakingFirst == input = "audio" /\ out = <<100>> => before = 3
+ReAdd == input = "invalid" /\ before \in {1,3,7} => s \in {4,6} /\ out = <<>>
+Execute == input = "accept" /\ before \in {1,3,7} => out = <<22>> /\ s \in {2,5}
 EventuallyExecute == (area = "dave" /\ s = 1) ~> (s = 2 /\ out = <<22>>)
 =========================================================================

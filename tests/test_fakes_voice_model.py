@@ -1,11 +1,14 @@
 """Compare both sets of edges. Generate the client's choices independently of TLC."""
 
 import json
+import struct
+
+import nacl.secret
 from collections import deque
 from copy import deepcopy
 from pathlib import Path
 
-from fakes.voice import Close, Frame, MODE, Placement, STATE, Transitions, VoiceRules
+from fakes.voice import Close, Frame, KEY, MODE, Placement, STATE, Transitions, VoiceRules
 
 
 def connected():
@@ -28,7 +31,7 @@ def auth(rules, op=0, **fields):
 def initial(area):
     if area == 'place':
         return Placement()
-    if area == 'dave':
+    if area in ('dave', 'group'):
         return Transitions(lambda: 0, 1, allow_legacy=True)
     rules = connected()
     if area == 'buffer':
@@ -40,6 +43,14 @@ def initial(area):
 def abstract(area, obj):
     if area == 'place':
         return int(obj.channel or 0)
+    if area == 'group':
+        assert obj.version == 1
+        if obj.pending is not None:
+            assert obj.pending == 4
+            return {(0, 30): 1, (1, 29): 3, (1, 30): 7}[obj.epoch, obj.operation]
+        if obj.readd:
+            return {0: 4, 1: 6}[obj.epoch]
+        return {0: 0, 1: 2, 2: 5}[obj.epoch]
     if area == 'dave':
         if obj.pending is not None:
             assert (obj.pending, obj.version, obj.preparing) == (5, 1, 0)
@@ -67,11 +78,19 @@ def choices(area, obj):
     if area == 'buffer':
         buf = obj.buffer
         return ACKS[: buf.sent + 1] + (['emit'] if buf.sent < 3 else []) + (['evict'] if buf.history else [])
+    if area == 'group':
+        return ['accept', 'invalid', 'stale'] + {
+            0: ['welcome'],
+            2: ['commit'],
+            4: ['welcome'],
+            5: ['sole'],
+            6: ['welcome'],
+        }.get(abstract(area, obj), [])
     if area == 'dave':
         return ['wrong'] + {0: ['downgrade'], 1: ['ready', 'timeout'], 2: ['upgrade'], 3: ['reset']}[abstract(area, obj)]
     if obj.closed is not None:
         return ['restart']
-    return ['identify', 'token', 'legacy', 'resume', 'beat', 'select', 'speak', 'unknown', 'mode', 'tcp'] + (
+    return ['identify', 'token', 'legacy', 'resume', 'beat', 'select', 'speak', 'audio', 'unknown', 'mode', 'tcp'] + (
         ['cut'] if obj.authenticated else []
     )
 
@@ -106,7 +125,25 @@ def step(area, obj, action):
         channel = None if action == 'leave' else 2 if obj.channel == '1' else 1
         events = obj.join(channel, full=action in ('override', 'full'), move_members=action == 'override')
         return obj, [1 if kind == STATE else 2 for kind, _ in events]
-    if area == 'session':
+    if area == 'group':
+        if action in ('welcome', 'commit'):
+            replies = [obj.prepare(4, 1, op=30 if action == 'welcome' else 29, message=b'mls')]
+        elif action == 'sole':
+            replies = obj.sole()
+        else:
+            try:
+                replies = obj.answer(31 if action == 'invalid' else 23, 3 if action == 'stale' else 4)
+            except ValueError:
+                return obj, [-1]
+    elif action == 'audio':
+        header = struct.pack('>BBHII', 128, 120, 0, 0, 1)
+        nonce = struct.pack('>I', len(obj.audio))
+        body = nacl.secret.Aead(KEY).encrypt(b'\xf8\xff\xfe', header, nonce + bytes(20)).ciphertext
+        replies = obj.udp(header + body + nonce, ('127.0.0.1', 1234))
+        if not replies:
+            assert obj.audio[-1] == b'\xf8\xff\xfe'
+            return obj, [100]
+    elif area == 'session':
         obj, replies = request(obj, action)
     elif area == 'buffer':
         if action == 'emit':

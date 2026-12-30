@@ -23,7 +23,6 @@ from discord import Client, Guild, Intents
 from discord.user import ClientUser
 
 from . import payloads
-from .clock import until
 
 IDENTIFY, SELECT_PROTOCOL, READY, HEARTBEAT, SESSION_DESCRIPTION, SPEAKING, ACK, RESUME, HELLO, RESUMED = range(10)
 CONNECT, DISCONNECT, WANTS = 11, 13, 15
@@ -81,7 +80,9 @@ class Placement:
     def allocate(self, endpoint):
         self.generation += 1
         self.endpoint = endpoint
-        return SERVER, dict(guild_id=self.guild, token=self.token, endpoint=endpoint)
+        body = dict(guild_id=self.guild, token=self.token, endpoint=endpoint)
+        payloads.validate('voice_server_update', body)
+        return SERVER, body
 
     def update(self, data, *, full=False, move_members=False):
         if not (
@@ -280,9 +281,11 @@ class VoiceRules:
         transition_timeout=None,
         strict_padding=True,
         require_speaking=True,
+        contiguous_nonce=True,
         first_seq=1,
     ):
         self.place, self.now, self.port, self.ssrc = place, now, port, ssrc
+        self.contiguous_nonce = contiguous_nonce
         self.interval, self.legacy, self.peer_version = interval, legacy, peer_version
         self.modes = [AES, MODE] if aes else [MODE]
         self.sees_port, self.invalid_ssrc, self.bad_version = sees_port, invalid_ssrc, bad_version
@@ -298,6 +301,7 @@ class VoiceRules:
         self._reset(0)
 
     def _reset(self, version):
+        self.last_nonce = None
         self.buffer = Buffer(first=self.first_seq)
         self.mode = self.discovered = self.chosen = self.package = None
         self.speaking, self.wants, self.commits = [], {}, []
@@ -400,6 +404,9 @@ class VoiceRules:
             if op in (TRANSITION_READY, INVALID):
                 return self.emit(self.dave.answer(op, data['transition_id']))
             if op == PACKAGE:
+                # The whitepaper specifies MLSMessage. davey sends its KeyPackage body.
+                if data.startswith(b'\0\1\0\5'):
+                    data = data[4:]
                 if not self.dave.preparing or data in self.used_packages or (self.dave.epoch and not self.dave.readd):
                     raise ValueError('unexpected or reused key package')
                 validate_package(data, int(self.place.user))
@@ -489,18 +496,32 @@ class VoiceRules:
             return [DISCOVERY.pack(2, 70, self.ssrc, ip.encode('ascii'), self.discovered[1])]
         if not self.speaking or (self.require_speaking and not self.speaking[-1]):
             return self.reject(self.invalid_ssrc, 'audio before speaking')
-        if len(packet) < 32 or packet[:2] != b'\x80\x78' or struct.unpack_from('>I', packet, 8)[0] != self.ssrc:
+        if (
+            len(packet) < 32
+            or packet[0] >> 6 != 2
+            or packet[1] != 120
+            or struct.unpack_from('>I', packet, 8)[0] != self.ssrc
+        ):
             return self.reject(self.invalid_ssrc, 'invalid RTP header')
+        header = 12 + 4 * (packet[0] & 15) + (4 if packet[0] & 16 else 0)
+        if len(packet) < header + 20:
+            return self.reject(4020, 'short RTP packet')
         nonce = packet[-4:]
         try:
             if self.mode == AES:
-                frame = nacl.bindings.crypto_aead_aes256gcm_decrypt(packet[12:-4], packet[:12], nonce + bytes(8), KEY)
+                frame = nacl.bindings.crypto_aead_aes256gcm_decrypt(
+                    packet[header:-4], packet[:header], nonce + bytes(8), KEY
+                )
             else:
-                frame = nacl.secret.Aead(KEY).decrypt(packet[12:-4], packet[:12], nonce + bytes(20))
+                frame = nacl.secret.Aead(KEY).decrypt(packet[header:-4], packet[:header], nonce + bytes(20))
         except (ValueError, nacl.exceptions.CryptoError):
             return self.reject(4020, 'invalid transport encryption')
         if self.dave.version and not frame.endswith(b'\xfa\xfa') and frame != b'\xf8\xff\xfe':
             return self.reject(4020, 'unencrypted DAVE frame')
+        counter = int.from_bytes(nonce, 'big')
+        if self.contiguous_nonce and self.last_nonce is not None and counter != (self.last_nonce + 1) % 2**32:
+            return self.reject(4020, 'non-incrementing nonce')
+        self.last_nonce = counter
         self.nonces.append(nonce)
         self.audio.append(frame)
         return []
@@ -705,7 +726,11 @@ class Group:
         rules.group = self
 
     def start(self):
-        return [self.rules.send(CONNECT, dict(user_ids=[str(ALICE)])), self.rules.send(SENDER, self.mls.sender)]
+        return [
+            self.rules.send(CONNECT, dict(user_ids=[str(ALICE)])),
+            self.rules.send(SENDER, self.mls.sender),
+            self.rules.send(PROPOSALS, self.propose(add=self.alice.key_package)),
+        ]
 
     def propose(self, *, add=None, remove=None):
         messages = []
@@ -737,6 +762,7 @@ class Group:
         r.used_packages.add(r.package)
         r.package = None
         self._won()
+        r.dave.epoch = self.epoch - 1
         message = b'invalid' if corrupt else result.welcome
         return r.emit([r.dave.prepare(tid, 1, op=WELCOME, message=message)])
 
@@ -796,6 +822,9 @@ class Group:
         r.end()
         frame = self.rules.dave.prepare(self.transition_id, 1, op=COMMIT, message=commit)
         self.rules.commits.append(data)
+        if self.rules.package:
+            self.rules.used_packages.add(self.rules.package)
+            self.rules.package = None
         self.bot_leaf = leaf
         self._won()
         return self.rules.emit([frame])
@@ -911,7 +940,7 @@ class VoiceServer(asyncio.DatagramProtocol):
             await web.SockSite(self.runner, listener).start()
             self.place.endpoint = f'{HOST}:{listener.getsockname()[1]}'
         self.rules = VoiceRules(self.place, loop.time, port=port, **self.options)
-        self.session = aiohttp.ClientSession()
+        self.session = aiohttp.ClientSession(connector=aiohttp.TCPConnector(limit=0))
         return self
 
     async def __aexit__(self, kind, *_):
@@ -955,6 +984,7 @@ class VoiceServer(asyncio.DatagramProtocol):
             raise self.plan.popleft()
         if self.memory:
             return self.accept(parse_qs(parsed.query).get('v', [None])[0])
+        kwargs.setdefault('max_msg_size', 0)
         return await self.session.ws_connect(parsed._replace(scheme='ws').geturl(), **kwargs)
 
     def accept(self, version):
@@ -1020,7 +1050,8 @@ class Call(VoiceServer):
         self.bot: Any = VoiceClient(self.client, self.guild.get_channel(100))
         self.state = self.bot._connection
         self.reader = self.state._socket_reader
-        await until(lambda: not self.reader._idle_paused)
+        while self.reader._idle_paused:
+            await asyncio.sleep(0)
         if self.memory:
             original = self.state._connect_websocket
 
@@ -1093,8 +1124,10 @@ class Call(VoiceServer):
             active = [task for task in (self.state._connector, self.state._runner) if task and not task.done()]
             for task in active:
                 task.cancel()
-            await asyncio.gather(*active, return_exceptions=True)
+            # A completed receive can swallow cancellation in asyncio.wait_for on 3.10.
+            # Close its socket before waiting for the poller.
             await self.state.disconnect(force=True, wait=False)
+            await asyncio.gather(*active, return_exceptions=True)
             await asyncio.get_running_loop().run_in_executor(None, self.reader.join)
             assert not self.reader.is_alive()
         finally:

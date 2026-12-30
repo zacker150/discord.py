@@ -46,7 +46,7 @@ def main():
         compact(root / 'graph.dot')
         if '--mutate' in sys.argv:
             config = Path('Voice.cfg').read_text()
-            faults = 'join full auth legacy select beat resume buffer wrong live'.split()
+            faults = 'join full auth legacy select beat resume buffer wrong audio readd execute live'.split()
             for name in faults:
                 (root / f'{name}.cfg').write_text(config.replace('"none"', f'"{name}"'))
             subprocess.run(runner + ['--all', '.', *(f'{name}.cfg:Voice.tla' for name in faults)], cwd=root)
