@@ -1,7 +1,7 @@
 # Audio playback
 
 Two TLA+ models of how discord.py plays audio, and the 20 bugs that they and the code show.
-Some of them are fixed, see the last column of the table.
+All of them are fixed.
 
 - [AudioPlayer.tla](AudioPlayer.tla): `AudioPlayer` in `discord/player.py`, and `play`, `stop`, `pause`, `resume` and the
   `source` setter of `VoiceClient` in `discord/voice_client.py`.
@@ -54,28 +54,46 @@ object that isn't a real file, a reader thread copies the messages of ffmpeg to 
 The configuration of the same name leaves out only that fix, and shows the bug. "File:line" is where the original library goes
 wrong.
 
-| Bug | What goes wrong | When | File:line | Severity | Fix | Property | Fixed |
-|---|---|---|---|---|---|---|---|
-| `UnlockedSlot` | `stop()` forgets the audio that `after` just started: it plays on, `is_playing()` says no, and nothing can stop it. Or two `play()` calls both start a source. Or a method fails with AttributeError. | `after` calls `play()` while `stop()` runs. Without any forced timing, 19 to 38 of 50 runs for a paused player, depending on the machine and its load | voice_client.py:628, 644, 657-659 | high | One lock around the check and start in `play()`; `stop()` clears `_player` only if it is still the player it stopped | `NoOrphan`, `NoCrash` | yes |
-| `PlayWhilePaused` | The paused player waits forever. Its `after` and `cleanup()` never run, and its ffmpeg stays. | `play()` while paused | voice_client.py:628 | high | Raise "Already playing audio" when paused too | `NoOrphan` | yes |
-| `UnlockedPlayer` | The bot shows as speaking when nothing plays, or not while audio plays. Or the player hangs in a pause that nobody can end. | `stop()` right after `play()`; `resume()` after the end; a stopped source that ends late; `pause()` on one thread during `stop()` on another | player.py:857-874, 790 | medium | Change and announce the state under the lock, and never after the end | `SpeakingOff`, `SpeakingOn`, `StopEnds` | yes |
-| `ReconnectWait` | Playback ends although the bot is still reconnecting; or `stop()` has no effect until the reconnect timeout, 30 s. | A second attempt to reconnect; `stop()` during an outage | player.py:816, voice_state.py:599 | high | Wait on the condition "stopped or connected". Once connected, go on, even if the connection is lost again before the player wakes | `SurvivesReconnect`, `StopEnds` | yes |
-| `AbortedStillPlaying` | `is_playing()` stays true after the thread has ended, so every `play()` raises, also in `after`. | The reconnect timeout passes | player.py:819 | high | Stop the player on that path too | `FinishedIsNotPlaying` | yes |
-| `StuckRead` | `stop()` can't end the player: no `after`, and ffmpeg stays. | ffmpeg stalls, for example on a dead network stream | player.py:801, 857 | high | `stop()` kills the ffmpeg process of the source | `StopEnds`, `CloseEnds` | yes |
-| `CleanupBeforeSpawn` | "Exception ignored in `__del__`" is printed. Not modeled. | `FFmpegPCMAudio('file', pipe=True)`, which rightly raises TypeError | player.py:219, 244 | low | `cleanup()` no longer checks the exit code, whose result it ignored | none | yes |
-| `ExitRace` | `after` gets None although ffmpeg failed. | Nearly always: 50 of 50 runs with a real ffmpeg and a missing file, on Windows and on Linux | player.py:222 | high | Wait for the exit once the output has ended | `FailureReported` | yes |
-| `ReaderSpins` | The thread that copies stderr uses a whole CPU: 66,554 empty writes in half a second. | From the end of ffmpeg until `cleanup()`, which is long during a pause | player.py:309 | medium | Stop at the end of stderr | `HelpersEnd` | yes |
-| `HelperOwnsSource` | A source that nobody uses any more keeps its ffmpeg process and thread forever. | It has a helper thread and was replaced through `source`, or never played | player.py:195, 201 | high | The helper threads don't refer to the source | `NothingLeft` | yes |
-| `WriterCrash` | An unhandled exception is printed from the writer thread. | `cleanup()` before the stream ends, or ffmpeg quits early | player.py:289, 297 | low | Ignore errors when closing | `NoCrash` | yes |
-| `StreamError` | The audio never ends. | Reading the user's stream raises, with `pipe=True` | player.py:286 | high | Close stdin and report the error to `after` | `SongEnds` | yes |
-| `HiddenError` | `after` gets None although ffmpeg failed. | The source is a `PCMVolumeTransformer`, as in the basic_voice example | player.py:805, 711 | medium | The transformer passes on the error of its source | `FailureReported` | yes |
-| `OverlappingSends` | A stopped player sends a frame and silence into the next audio. Two packets can get the same nonce, and both threads can be in the same Opus encoder. | `stop()` and `play()` right after each other, with a slow `read()` | player.py:826, 895 | medium | A lock around "am I stopped?" and the send | `OneSender`, `NoStaleFrame` | yes |
-| `LostSwap` | A new source is accepted and never played, or never cleaned up. | `source` is set just as the old one ends, or later | player.py:803-810, 880 | medium | Go on with the new source; after the end, raise the ValueError that exists for "Not playing anything" | `NoLostSwap`, `Cleaned` | yes |
-| `MixedFormats` | An Opus frame goes to the encoder, which reads 3840 bytes from a much smaller buffer; or raw PCM is sent as Opus. | `source` is changed to the other format during `read()` | player.py:826 | medium | Ask the source that the frame came from | `RightFormat` | yes |
-| `NoEncoder` | Playback ends with an AttributeError. | An Opus source is replaced by a PCM one, and no PCM was played before | voice_client.py:687 | medium | The setter makes the encoder | `HasEncoder` | yes |
-| `SwapUnpauses` | A paused player goes on. | `source` is set during a pause | player.py:880-884 | medium | Only change the source | `StaysPaused` | yes |
-| `MissedReconnect` | The bot isn't shown as speaking. | The connection is lost and restored during one slow `read()` | player.py:812 | low | Announce speaking on each new websocket | `SpeakingOn` | yes |
-| `PaceRace` | The player sleeps for as long as it had already played. | `resume()` or the setter during `loops += 1`. Reproduced with a forced switch; CPython 3.10 and later with the GIL don't switch there | player.py:827, 868 | low | Only the player's thread sets its pace | `StopEnds` | no |
+| Bug | What goes wrong | When | File:line | Severity | Fix | Property |
+|---|---|---|---|---|---|---|
+| `UnlockedSlot` | `stop()` forgets the audio that `after` just started: it plays on, `is_playing()` says no, and nothing can stop it. Or two `play()` calls both start a source. Or a method fails with AttributeError. | `after` calls `play()` while `stop()` runs. Without any forced timing, 19 to 38 of 50 runs for a paused player, depending on the machine and its load | voice_client.py:628, 644, 657-659 | high | One lock around the check and start in `play()`; `stop()` clears `_player` only if it is still the player it stopped | `NoOrphan`, `NoCrash` |
+| `PlayWhilePaused` | The paused player waits forever. Its `after` and `cleanup()` never run, and its ffmpeg stays. | `play()` while paused | voice_client.py:628 | high | Raise "Already playing audio" when paused too | `NoOrphan` |
+| `UnlockedPlayer` | The bot shows as speaking when nothing plays, or not while audio plays. Or the player hangs in a pause that nobody can end. | `stop()` right after `play()`; `resume()` after the end; a stopped source that ends late; `pause()` on one thread during `stop()` on another | player.py:857-874, 790 | medium | Change and announce the state under the lock, and never after the end | `SpeakingOff`, `SpeakingOn`, `StopEnds` |
+| `ReconnectWait` | Playback ends although the bot is still reconnecting; or `stop()` has no effect until the reconnect timeout, 30 s. | A second attempt to reconnect; `stop()` during an outage | player.py:816, voice_state.py:599 | high | Wait on the condition "stopped or connected". Once connected, go on, even if the connection is lost again before the player wakes | `SurvivesReconnect`, `StopEnds` |
+| `AbortedStillPlaying` | `is_playing()` stays true after the thread has ended, so every `play()` raises, also in `after`. | The reconnect timeout passes | player.py:819 | high | Stop the player on that path too | `FinishedIsNotPlaying` |
+| `StuckRead` | `stop()` can't end the player: no `after`, and ffmpeg stays. | ffmpeg stalls, for example on a dead network stream | player.py:801, 857 | high | `stop()` kills the ffmpeg process of the source | `StopEnds`, `CloseEnds` |
+| `CleanupBeforeSpawn` | "Exception ignored in `__del__`" is printed. Not modeled. | `FFmpegPCMAudio('file', pipe=True)`, which rightly raises TypeError | player.py:219, 244 | low | `cleanup()` no longer checks the exit code, whose result it ignored | none |
+| `ExitRace` | `after` gets None although ffmpeg failed. | Nearly always: 50 of 50 runs with a real ffmpeg and a missing file, on Windows and on Linux | player.py:222 | high | Wait for the exit once the output has ended | `FailureReported` |
+| `ReaderSpins` | The thread that copies stderr uses a whole CPU: 66,554 empty writes in half a second. | From the end of ffmpeg until `cleanup()`, which is long during a pause | player.py:309 | medium | Stop at the end of stderr | `HelpersEnd` |
+| `HelperOwnsSource` | A source that nobody uses any more keeps its ffmpeg process and thread forever. | It has a helper thread and was replaced through `source`, or never played | player.py:195, 201 | high | The helper threads don't refer to the source | `NothingLeft` |
+| `WriterCrash` | An unhandled exception is printed from the writer thread. | `cleanup()` before the stream ends, or ffmpeg quits early | player.py:289, 297 | low | Ignore errors when closing | `NoCrash` |
+| `StreamError` | The audio never ends. | Reading the user's stream raises, with `pipe=True` | player.py:286 | high | Close stdin and report the error to `after` | `SongEnds` |
+| `HiddenError` | `after` gets None although ffmpeg failed. | The source is a `PCMVolumeTransformer`, as in the basic_voice example | player.py:805, 711 | medium | The transformer passes on the error of its source | `FailureReported` |
+| `OverlappingSends` | A stopped player sends a frame and silence into the next audio. Two packets can get the same nonce, and both threads can be in the same Opus encoder. | `stop()` and `play()` right after each other, with a slow `read()` | player.py:826, 895 | medium | A lock around "am I stopped?" and the send | `OneSender`, `NoStaleFrame` |
+| `LostSwap` | A new source is accepted and never played, or never cleaned up. | `source` is set just as the old one ends, or later | player.py:803-810, 880 | medium | Go on with the new source; after the end, raise the ValueError that exists for "Not playing anything" | `NoLostSwap`, `Cleaned` |
+| `MixedFormats` | An Opus frame goes to the encoder, which reads 3840 bytes from a much smaller buffer; or raw PCM is sent as Opus. | `source` is changed to the other format during `read()` | player.py:826 | medium | Ask the source that the frame came from | `RightFormat` |
+| `NoEncoder` | Playback ends with an AttributeError. | An Opus source is replaced by a PCM one, and no PCM was played before | voice_client.py:687 | medium | The setter makes the encoder | `HasEncoder` |
+| `SwapUnpauses` | A paused player goes on. | `source` is set during a pause | player.py:880-884 | medium | Only change the source | `StaysPaused` |
+| `MissedReconnect` | The bot isn't shown as speaking. | The connection is lost and restored during one slow `read()` | player.py:812 | low | Announce speaking on each new websocket | `SpeakingOn` |
+| `PaceRace` | The player sleeps for as long as it had already played. | `resume()` or the setter during `loops += 1`. Reproduced with a forced switch; CPython 3.10 and later with the GIL don't switch there | player.py:827, 868 | low | Only the player's thread sets its pace | `StopEnds` |
+
+## How the fixes fit together
+
+- `VoiceClient._player_lock` guards `_player` and the state of the player. The player gives it up while it waits for a
+  connection.
+- `VoiceClient._send_lock` is held while a player sends. It is separate because sending takes `dave_lock`. No code takes
+  `_send_lock` while it holds `_player_lock` or `dave_lock`, and the event loop never takes it.
+- `read()`, `is_opus()`, `cleanup()` and `after` never run under either lock. `LockedRead.cfg` shows what holding one during
+  `read()` would do. Other user code can run under them:
+
+  | Lock | Code |
+  |---|---|
+  | `_send_lock` | Everything in `send_audio_packet`, so also what a subclass of `VoiceClient` overrides there |
+  | `_send_lock` | Log handlers, for the warning "Dropping voice frames while waiting for the DAVE group to become ready" and the debug message "A packet has been dropped" |
+  | `_player_lock` | `is_connected()`, `is_playing()` and `is_paused()` of a subclass |
+  | `_player_lock` | Log handlers, for the error "Speaking call in player failed". That needs a closed event loop or a missing websocket |
+
+  Such code must not wait for another thread that uses the voice client.
 
 ## What users notice
 
@@ -104,6 +122,12 @@ threads and processes, and hold a thread at a chosen point, so that each run has
 
 `tests/test_voice_player_end_to_end.py` joins a voice server on 127.0.0.1 over a real websocket and UDP. The bot plays, pauses,
 reconnects, stops and plays the next source, with a real child process in place of ffmpeg.
+
+[mutate.py](mutate.py) takes one piece out of the fixes at a time, 40 in all, and runs the tests on each. They catch 39. The
+last one, `equivalent_speak_after_end`, changes nothing that can be observed. Every place that takes one of the two locks is among
+the 39, or can't work without it because it waits on the lock or notifies it. So no lock depends on the model alone.
+
+    python specs/audio-player/mutate.py <empty folder>
 
 ## Known limits
 

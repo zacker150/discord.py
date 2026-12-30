@@ -822,8 +822,7 @@ class AudioPlayer(threading.Thread):
             raise TypeError('Expected a callable for the "after" parameter.')
 
     def _do_run(self) -> None:
-        self.loops = 0
-        self._start = time.perf_counter()
+        self._reset_pace()
 
         # getattr lookup speed ups
         client = self.client
@@ -837,6 +836,7 @@ class AudioPlayer(threading.Thread):
                 self.send_silence()
                 # wait until we aren't
                 self._resumed.wait()
+                self._reset_pace()
                 continue
 
             with self._lock:
@@ -865,9 +865,7 @@ class AudioPlayer(threading.Thread):
                     self.stop()
                     break
                 _log.debug('Reconnected, resuming playback')
-                # reset our internal data
-                self.loops = 0
-                self._start = time.perf_counter()
+                self._reset_pace()
 
             if client.ws is not ws:
                 ws = client.ws
@@ -889,6 +887,10 @@ class AudioPlayer(threading.Thread):
 
         if client.is_connected():
             self.send_silence()
+
+    def _reset_pace(self) -> None:
+        self.loops: int = 0
+        self._start: float = time.perf_counter()
 
     def run(self) -> None:
         try:
@@ -949,8 +951,6 @@ class AudioPlayer(threading.Thread):
         with self._lock:
             if self._end.is_set():
                 return
-            self.loops: int = 0
-            self._start: float = time.perf_counter()
             self._resumed.set()
             if update_speaking:
                 self._speak(SpeakingState.voice)
