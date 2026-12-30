@@ -235,8 +235,8 @@ def test_attachments():
         attachment = sent['attachments'][0]
         assert attachment['size'] == 3 and attachment['filename'] == 'a.txt' and attachment['description'] == 'sample'
         path = HOOK + '/messages/' + sent['id']
-        rest.expect(400)
-        assert call(rest, path, 'PATCH', {}, files={'1': ('b.txt', b'b')})[0] == 400
+        appended = call(rest, path, 'PATCH', {}, files={'1': ('b.txt', b'b')})[2]['attachments']
+        assert appended[0] == attachment and [a['filename'] for a in appended] == ['a.txt', 'b.txt']
         edit = {'attachments': [{'id': attachment['id'], 'description': 'updated', 'is_spoiler': True}, {'id': 1}]}
         attachments = call(rest, path, 'PATCH', edit, files={'1': ('b.txt', b'1')})[2]['attachments']
         assert attachments[0]['flags'] == 8 and attachments[0]['description'] == 'updated' and attachments[1]['size'] == 1
@@ -668,7 +668,18 @@ def test_field_limits():
                 == 200
             )
             poll = {'question': {'text': 'Choice?'}, 'answers': [{'poll_media': {'text': c}} for c in 'ab'], 'duration': 1}
-            assert call(rest, path, 'POST', {'poll': poll}, query={'wait': '1'})[2]['poll'] == poll
+            result = call(rest, path, 'POST', {'poll': poll}, query={'wait': '1'})[2]['poll']
+            assert result == dict(
+                question=poll['question'],
+                answers=[dict(answer_id=i, **a) for i, a in enumerate(poll['answers'], 1)],
+                expiry='2023-11-14T23:13:20+00:00',
+                allow_multiselect=False,
+                layout_type=1,
+                results=dict(is_finalized=False, answer_counts=[]),
+            )
+            body = {'content': '<@1> <@&2> @everyone'}
+            msg = call(rest, path, 'POST', body, query={'wait': '1'})[2]
+            assert msg['mentions'] == [payloads.user('1')] and msg['mention_roles'] == ['2'] and msg['mention_everyone']
         for nonce in (0, ''):
             body = {'content': 'x', 'nonce': nonce, 'enforce_nonce': True}
             assert call(rest, CHANNEL, 'POST', body)[2] == call(rest, CHANNEL, 'POST', body)[2]
@@ -684,9 +695,9 @@ def form(raw, text, index):
 @pytest.mark.asyncio
 async def test_mount_files():
     rest = Rest(file_size=2)
-    api = Interactions(upload_limit=3)
+    api = Interactions()
     rest.mount(api, ('*', '/interactions/.*'), ('*', '/webhooks/.*'), interaction=True)
-    event = api.deliver(lambda: NOW)
+    event = api.deliver(lambda: NOW, attachment_size_limit=3)
     callback = f'/interactions/{event["id"]}/{event["token"]}/callback'
     hook = f'/webhooks/{event["application_id"]}/{event["token"]}'
     assert call(rest, callback, 'POST', {'type': 4, 'data': {'content': 'start'}})[0] == 204

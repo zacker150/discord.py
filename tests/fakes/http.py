@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import errno
-import io
 import json
 import os
 import re
@@ -17,11 +16,8 @@ from contextlib import asynccontextmanager
 from copy import deepcopy
 from dataclasses import dataclass
 from decimal import Decimal, ROUND_CEILING
-from email import policy
-from email.parser import BytesParser
 from http import HTTPStatus
 from typing import Any, Optional, Tuple, cast
-from urllib.parse import parse_qsl, urlencode
 from unittest.mock import patch
 
 import aiohttp
@@ -30,9 +26,9 @@ from multidict import CIMultiDict, MultiDict
 from yarl import URL
 
 from . import payloads
-from .messages import ALL_MENTIONS, SILENT, V2, Invalid, MessageStore, snowflake as _id
+from .forms import JSON, decode, encode, oversized
+from .messages import SILENT, V2, Invalid, MessageStore, snowflake as _id
 
-JSON = 'application/json'
 AGENT = 'DiscordBot (https://example.invalid, 1.0)'
 BOOLEAN = {'true': True, 'True': True, '1': True, 'false': False, 'False': False, '0': False}
 MIB = 1024 * 1024
@@ -372,7 +368,7 @@ class Rest:
             result = _error(403, 40333, 'Expected DiscordBot (URL, version) User-Agent')
         elif malformed:
             result = _invalid('', malformed)
-        elif not mount and size > 25 * MIB and m == 'POST' and re.fullmatch(r'/channels/\d+/messages', path):
+        elif not mount and oversized(m, path, size):
             result = _error(400, 40005, 'Request entity too large')
         else:
             result = self._dispatch(req, mount, now, bot)
@@ -533,7 +529,6 @@ class Rest:
                 fields=fields,
                 files=req.files,
                 limit=self.file_size,
-                defaults=('users',) if hook else ALL_MENTIONS,
                 mask=4 | SILENT | V2 if hook and creating else None,
                 allow_stickers=not hook,
                 v2_files=not hook,
@@ -545,8 +540,6 @@ class Rest:
             if exc.code != 50035:
                 return _error(exc.status, exc.code, str(exc))
             return _invalid(exc.field, str(exc))
-        except (KeyError, TypeError, AttributeError, IndexError) as exc:
-            return _invalid('', str(exc))
         if creating and not hook:
             self.replies[req.headers['Authorization'][4:]].append(message['content'])
             if 'nonce' in body:
@@ -555,53 +548,10 @@ class Rest:
 
 
 # All three adapters use the same byte parser. Only the adapters touch clocks, streams or sockets.
-def _decode(headers, raw):
-    if not raw:
-        return None, {}
-    content_type = headers.get('Content-Type', '')
-    mime = content_type.split(';')[0].strip().lower()
-    if mime == JSON:
-        return json.loads(raw.decode()), {}
-    if mime == 'application/x-www-form-urlencoded':
-        fields = dict(parse_qsl(raw.decode(), keep_blank_values=True))
-        files = {}
-    elif mime == 'multipart/form-data':
-        envelope = b'Content-Type: ' + content_type.encode() + b'\r\n\r\n' + raw
-        parts: Any = BytesParser(policy=cast(Any, policy.default)).parsebytes(envelope)
-        if not parts.is_multipart() or parts.defects:
-            raise ValueError('Invalid multipart body')
-        fields, files = {}, {}
-        for part in parts.iter_parts():
-            name = part.get_param('name', header='Content-Disposition')
-            filename = part.get_filename()
-            if not name or part.get_content_disposition() != 'form-data' or part.is_multipart():
-                raise ValueError('Invalid Content-Disposition')
-            value = part.get_payload(decode=True)
-            match = re.fullmatch(r'files\[([0-9]+)\]', name)
-            if match:
-                if not filename or match[1] in files:
-                    raise ValueError('Missing filename or duplicate field')
-                files[match[1]] = (filename, value)
-            elif name.startswith('files') or filename is not None or name in fields:
-                raise ValueError('Invalid form field')
-            else:
-                fields[name] = value.decode()
-        if 'payload_json' in fields:
-            if len(fields) != 1:
-                raise ValueError('Conflicting payload_json and fields')
-            return json.loads(fields['payload_json']), files
-    else:
-        raise ValueError('Invalid Content-Type')
-    for key in ('tts', 'flags', 'embeds', 'attachments', 'allowed_mentions', 'components', 'enforce_nonce'):
-        if key in fields:
-            fields[key] = json.loads(fields[key])
-    return fields, files
-
-
 def _wire(rules, method, url, headers, raw, now, ip='127.0.0.1'):
     malformed = None
     try:
-        body, files = _decode(headers, raw)
+        body, files = decode(headers, raw)
     except (ValueError, RecursionError) as exc:
         malformed = str(exc)
         body, files = None, {}
@@ -619,27 +569,6 @@ def _wire(rules, method, url, headers, raw, now, ip='127.0.0.1'):
     )
     data = b'' if body is None else body if isinstance(body, bytes) else json.dumps(body).encode()
     return req, status, headers, data
-
-
-async def _encode(headers, data):
-    if data is None:
-        return b''
-    if isinstance(data, str):
-        return data.encode()
-    if isinstance(data, bytes):
-        return data
-    if not isinstance(data, aiohttp.FormData):
-        return urlencode(data, doseq=True).encode()
-    payload = data()
-    headers.setdefault('Content-Type', payload.headers['Content-Type'])
-    buffer = io.BytesIO()
-
-    class Writer:
-        async def write(self, data):
-            buffer.write(data)
-
-    await payload.write(cast(Any, Writer()))
-    return buffer.getvalue()
 
 
 async def _wait(plan):
@@ -739,12 +668,10 @@ class FakeSession:
         if 'json' in kwargs:
             data = json.dumps(kwargs['json'])
             h.setdefault('Content-Type', JSON)
-        elif isinstance(data, dict):
-            h.setdefault('Content-Type', 'application/x-www-form-urlencoded')
         if isinstance(data, aiohttp.FormData):
-            raw = await self._during(_encode(h, data), _remaining(deadline, None))
+            raw = await self._during(encode(h, data), _remaining(deadline, None))
         else:
-            raw = await _encode(h, data)
+            raw = await encode(h, data)
         url = URL(url)
         if params:
             url = url.with_query([*url.query.items(), *URL().with_query(params).query.items()])
