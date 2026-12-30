@@ -584,6 +584,9 @@ class VoiceClient(VoiceProtocol):
         .. versionchanged:: 2.4
             Added encoder parameters as keyword arguments.
 
+        .. versionchanged:: 2.8
+            This now raises :exc:`ClientException` while audio is paused. Call :meth:`stop` first.
+
         Parameters
         -----------
         source: :class:`AudioSource`
@@ -690,6 +693,10 @@ class VoiceClient(VoiceProtocol):
         """Optional[:class:`AudioSource`]: The audio source being played, if playing.
 
         This property can also be used to change the audio source currently being played.
+
+        .. versionchanged:: 2.8
+            Changing the source no longer resumes paused audio, and raises :exc:`ValueError`
+            once the audio has ended.
         """
         player = self._player
         return player.source if player else None

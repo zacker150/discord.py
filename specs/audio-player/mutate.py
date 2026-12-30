@@ -1,8 +1,8 @@
-"""Take one piece out of proposed.patch at a time, and see whether a test notices.
+"""Take one piece out of the audio player's fixes at a time, and see whether a test notices.
 
-usage: python mutate.py PATCHED_CHECKOUT EMPTY_FOLDER [name ...]
+usage, from the root of the repository: python specs/audio-player/mutate.py EMPTY_FOLDER [name ...]
 
-"baseline" is the whole patch and must pass. LostStderr is left out, because the patch doesn't fix it.
+"baseline" is the library as it is and must pass. The mutated copies are left in the folder.
 """
 
 import concurrent.futures
@@ -12,7 +12,9 @@ import shutil
 import subprocess
 import sys
 
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 P, C, S = 'discord/player.py', 'discord/voice_client.py', 'discord/voice_state.py'
+TESTS = [f'tests/test_voice_{name}.py' for name in ('player', 'ffmpeg', 'player_end_to_end')]
 
 MUTATIONS = [  # name, file, code, replacement
     ('baseline', P, '', ''),
@@ -43,6 +45,12 @@ MUTATIONS = [  # name, file, code, replacement
         '',
     ),
     (
+        'stop_clears_without_lock',
+        C,
+        '            with self._player_lock:\n                # Its after callback',
+        '            if True:\n                # Its after callback',
+    ),
+    (
         'send_without_end_check',
         P,
         '            with client._send_lock:\n                if self._end.is_set():\n                    break\n',
@@ -55,11 +63,17 @@ MUTATIONS = [  # name, file, code, replacement
         '            if True:\n                if self._end.is_set():',
     ),
     (
-        'silence_into_next_song',
+        'silence_into_next_audio',
         P,
         '                if self.client._player not in (None, self):\n'
         '                    return  # the next player has taken over\n',
         '',
+    ),
+    (
+        'silence_without_lock',
+        P,
+        '            with self.client._send_lock:\n                if self.client._player not in',
+        '            if True:\n                if self.client._player not in',
     ),
     (
         'finish_ignores_new_source',
@@ -73,6 +87,12 @@ MUTATIONS = [  # name, file, code, replacement
         P,
         "            if self._end.is_set():\n                raise ValueError('Not playing anything.')\n",
         '',
+    ),
+    (
+        'set_source_without_lock',
+        P,
+        "        with self._lock:\n            if self._end.is_set():\n                raise ValueError('Not playing anything.')",
+        "        if True:\n            if self._end.is_set():\n                raise ValueError('Not playing anything.')",
     ),
     ('format_of_current_source', P, 'encode = not source.is_opus()', 'encode = not self.source.is_opus()'),
     (
@@ -101,6 +121,12 @@ MUTATIONS = [  # name, file, code, replacement
         '                    if self.is_playing():\n                        self._speak(',
         '                    if True:\n                        self._speak(',
     ),
+    (
+        'announce_without_lock',
+        P,
+        '                with self._lock:\n                    if self.is_playing():',
+        '                if True:\n                    if self.is_playing():',
+    ),
     ('announce_once_only', P, '            if client.ws is not ws:', '            if ws is None:'),
     (
         'pause_without_lock',
@@ -108,6 +134,12 @@ MUTATIONS = [  # name, file, code, replacement
         '        with self._lock:\n            if self._end.is_set():\n                return\n'
         '            self._resumed.clear()',
         '        if True:\n            if self._end.is_set():\n                return\n            self._resumed.clear()',
+    ),
+    (
+        'resume_without_lock',
+        P,
+        '        with self._lock:\n            if self._end.is_set():\n                return\n            self._resumed.set()',
+        '        if True:\n            if self._end.is_set():\n                return\n            self._resumed.set()',
     ),
     (
         'pause_after_end',
@@ -183,11 +215,10 @@ MUTATIONS = [  # name, file, code, replacement
 ]
 
 
-def run(patched, out, name, path, old, new):
+def run(out, name, path, old, new):
     folder = os.path.join(out, name)
-    shutil.copytree(os.path.join(patched, 'discord'), os.path.join(folder, 'discord'))
-    repro = os.path.dirname(os.path.abspath(__file__))
-    shutil.copytree(repro, os.path.join(folder, 'repro'), ignore=shutil.ignore_patterns('__pycache__'))
+    for part in ('discord', 'tests'):
+        shutil.copytree(os.path.join(ROOT, part), os.path.join(folder, part), ignore=shutil.ignore_patterns('__pycache__'))
     file = os.path.join(folder, path)
     with open(file, encoding='utf-8') as f:
         text = f.read()
@@ -196,10 +227,8 @@ def run(patched, out, name, path, old, new):
             return f'SETUP ERROR: the code is there {text.count(old)} times'
         with open(file, 'w', encoding='utf-8') as f:
             f.write(text.replace(old, new))
-    tests = [f'repro/{x}.py' for x in ('player_bugs', 'ffmpeg_bugs', 'fix_checks')]
-    options = ['--runxfail', '-x', '-q', '-p', 'no:cacheprovider', '-k', 'not test_the_error_quotes_stderr']
     result = subprocess.run(
-        [sys.executable, '-m', 'pytest', *tests, *options],
+        [sys.executable, '-m', 'pytest', *TESTS, '-x', '-q', '-p', 'no:cacheprovider'],
         cwd=folder,
         env=dict(os.environ, PYTHONPATH=folder),
         capture_output=True,
@@ -213,8 +242,8 @@ def run(patched, out, name, path, old, new):
 
 
 if __name__ == '__main__':
-    patched, out, *only = sys.argv[1:]
+    out, *only = sys.argv[1:]
     chosen = [m for m in MUTATIONS if not only or m[0] in only]
     with concurrent.futures.ThreadPoolExecutor(3) as pool:
-        for m, result in zip(chosen, pool.map(lambda m: run(patched, out, *m), chosen)):
+        for m, result in zip(chosen, pool.map(lambda m: run(out, *m), chosen)):
             print(f'{m[0]}: {result}', flush=True)
