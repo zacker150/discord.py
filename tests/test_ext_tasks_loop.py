@@ -669,3 +669,61 @@ def test_the_last_iteration_of_an_old_run_does_not_cause_a_burst():
         assert len(ran) <= 1, f'{len(ran)} iterations in 30 s with a 60 s interval'
 
     run(scenario)
+
+
+# ChangeBurst
+
+
+def test_a_shorter_interval_does_not_cause_a_burst():
+    async def scenario(loop):
+        ran = []
+
+        @tasks.loop(hours=24)
+        async def job():
+            ran.append(loop.time())
+
+        job.start()
+        await asyncio.sleep(12 * HOUR)
+        ran.clear()
+        job.change_interval(seconds=60)
+        await asyncio.sleep(30)
+        assert len(ran) <= 1, f'{len(ran)} iterations in 30 s with a 60 s interval'
+
+    run(scenario)
+
+
+def test_a_slow_body_that_switches_from_times_to_an_interval_does_not_cause_a_burst():
+    # 09:00 passes during the body. That is one missed iteration, not one for each minute since.
+    async def scenario(loop):
+        ran = []
+
+        @tasks.loop(time=[at(8), at(9)])
+        async def job():
+            ran.append(loop.time())
+            if len(ran) == 1:
+                await asyncio.sleep(2 * HOUR)
+                job.change_interval(minutes=1)
+
+        job.start()
+        await asyncio.sleep(3 * HOUR + 30)
+        assert len(ran) == 2, f'{len(ran) - 1} iterations in 30 s with a 60 s interval'
+
+    run(scenario)
+
+
+def test_a_slow_body_is_caught_up_also_when_it_sets_its_interval():
+    async def scenario(loop):
+        ran = []
+
+        @tasks.loop(seconds=5)
+        async def job():
+            ran.append(round(loop.time()))
+            if len(ran) <= 2:
+                await asyncio.sleep(30)
+            job.change_interval(seconds=5)
+
+        job.start()
+        await asyncio.sleep(66)
+        assert ran[:3] == [0, 30, 60] and ran.count(60) == 11 and ran[-1] == 65, ran
+
+    run(scenario)
