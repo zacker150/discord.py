@@ -1,0 +1,345 @@
+"""Gateway rules at the documented boundaries."""
+
+from __future__ import annotations
+
+import json
+import math
+import pytest
+
+from fakes import payloads as p
+from fakes.gateway import Gateway, Policy, PRIVILEGED, FATAL, RECONNECT
+
+
+def send(c, op, data):
+    c.receive(json.dumps(dict(op=op, d=data)))
+    return c.out[-1]
+
+
+def login(gw, **options):
+    c = gw.connect()
+    data = dict(token='test', intents=0, properties=dict(os='test', browser='test', device='test'))
+    data.update(options)
+    send(c, 2, data)
+    return c
+
+
+def resume(gw, url=None, seq=1):
+    c = gw.connect(url or gw.resume_url)
+    send(c, 6, dict(token='test', session_id='1', seq=seq))
+    return c
+
+
+@pytest.mark.parametrize('code', [4000, 4001, 4002, 4003, 4004, 4005, 4007, 4008, 4009, 4010, 4011, 4012, 4013, 4014, 1006])
+def test_disconnect(code):
+    gw = Gateway(lambda: 0)
+    c = login(gw)
+    c.close(code)
+    assert c.out[-1] == code
+    if code >= 4000:
+        assert (code in FATAL) == (code in [4004, 4010, 4011, 4012, 4013, 4014])
+        assert (code in RECONNECT) == (code not in FATAL)
+    r = resume(gw)
+    if code in (4000, 4001, 4002, 4003, 4005, 4008, 1006):
+        assert r.out[-1]['t'] == 'RESUMED'
+    else:
+        assert r.out[-1] == dict(op=9, d=False, t=None, s=None)
+    assert gw.limit()['remaining'] == 999
+    gw.check()
+
+
+@pytest.mark.parametrize('code', [1000, 1001, 1006, 4000, 4009, 4014])
+def test_client_disconnect(code):
+    gw = Gateway(lambda: 0)
+    c = login(gw)
+    c.close(code, client=True)
+    assert (resume(gw).session is None) == (code in (1000, 1001))
+    gw.check()
+
+
+def test_parameters():
+    t = 0
+    gw = Gateway(lambda: t, policy=Policy(versions=(9, 10), lifetime=60))
+    assert gw.connect(gw.url + '?v=5').out == [4012]
+    assert gw.connect(gw.url + '?encoding=bson').out == [4002]
+    assert gw.connect(gw.url + '?compress=zlib').out == [4002]
+    assert gw.connect(first=7).out == [dict(op=7, d=None, s=None, t=None)]
+    c = login(gw)
+    assert c.out[1]['d']['resume_gateway_url'] == gw.resume_url
+    c.close()
+    assert resume(gw, gw.resume_url + '?v=9').out[-1] == 4012
+    r = resume(gw, gw.url)
+    assert r.session is c.session
+    r.close()
+    t = 60
+    assert resume(gw).out[-1]['d'] is False
+    gw.check('version', 'encoding or compression', 'encoding or compression', 'resume parameters', 'resume URL')
+
+
+def test_heartbeat():
+    t = 0
+    gw = Gateway(lambda: t, interval=1500)
+    c = login(gw)
+    assert c.out[0] == dict(op=10, d={'heartbeat_interval': 1500}, s=None, t=None)
+    t = 1.5
+    assert send(c, 1, 1) == dict(op=11, d=None, s=None, t=None)
+    c.signal(1)
+    assert c.owed and c.out[-1]['op'] == 1
+    t = 2
+    send(c, 1, 0)
+    assert not c.owed
+    t = 3.5
+    gw.tick()
+    assert c.open
+    t = math.nextafter(t, 4)
+    gw.tick()
+    assert c.out[-1] == 4000
+    assert resume(gw).session is c.session
+    gw.check('heartbeat sequence', 'heartbeat timeout')
+
+
+@pytest.mark.parametrize(
+    'options,code',
+    [
+        (dict(token='other'), 4004),
+        (dict(properties={}), 4001),
+        (dict(compress=1), 4001),
+        (dict(large_threshold=49), 4001),
+        (dict(large_threshold=251), 4001),
+        (dict(presence={}), 4001),
+        (dict(shard=[2, 2]), 4010),
+        (dict(shard=[0]), 4010),
+        (dict(shard=[False, 1]), 4010),
+        (dict(intents=1 << 17), 4013),
+        (dict(intents=-1), 4013),
+        (dict(intents=True), 4013),
+        (dict(intents=2), 4014),
+        (dict(intents=256), 4014),
+        (dict(intents=32768), 4014),
+    ],
+)
+def test_login_errors(options, code):
+    gw = Gateway(lambda: 0)
+    c = login(gw, **options)
+    assert not c.open and c.out[-1] == code and gw.violations
+
+
+def test_sharding_required():
+    gw = Gateway(lambda: 0, [dict(id=str(i)) for i in range(1, 2501)])
+    assert login(gw).out[-1] == 4011
+    gw.guilds['2501'] = dict(id='2501')
+    assert login(gw, shard=[0, 2]).out[-1] == 4011
+    gw.shard_multiple = 4
+    assert login(gw, shard=[0, 3]).out[-1] == 4010
+    gw.check('sharding required', 'sharding required', 'shard')
+
+
+def test_rates():
+    t = 0
+    gw = Gateway(lambda: t, interval=61000)
+    a, b = gw.connect(), gw.connect()
+    for _ in range(120):
+        assert send(a, 1, None)['op'] == 11
+        assert send(b, 1, None)['op'] == 11
+    t = math.nextafter(60, 0)
+    assert send(a, 1, None) == 4008
+    t = 60
+    assert send(b, 1, None)['op'] == 11
+    c = login(gw)
+    d = dict(activities=[], since=None, afk=False, status='online')
+    for _ in range(5):
+        send(c, 3, d)
+    assert c.open and send(c, 3, d) == 4008
+    gw.check('event rate', 'presence rate')
+
+
+def test_day():
+    t = 0
+    gw = Gateway(lambda: t)
+    for i in range(999):
+        t = i * 5
+        assert login(gw).session
+    assert gw.limit() == dict(total=1000, remaining=1, reset_after=(86400 - t) * 1000, max_concurrency=1)
+    t += 5
+    assert login(gw).out[-1] == 4004 and gw.revoked
+    assert not any(s.alive for s in gw.sessions.values())
+    assert not any(c.open for c in gw.connections)
+    t = 86400
+    assert gw.limit()['remaining'] == 1
+    assert login(gw).out[-1] == 4004
+    gw.check('daily identifies', 'authentication')
+
+
+def test_buckets():
+    t = 0
+    gw = Gateway(lambda: t, max_concurrency=2)
+    a = login(gw, shard=[0, 4])
+    b = login(gw, shard=[1, 4])
+    assert a.session and b.session
+    t = math.nextafter(5, 0)
+    assert login(gw, shard=[2, 4]).out[-1] == dict(op=9, d=False, s=None, t=None)
+    t = 5
+    assert login(gw, shard=[2, 4]).session
+    t = 10
+    assert login(gw, shard=[3, 8]).session
+    gw.check('identify rate', 'shard order')
+
+
+def test_guild_changes():
+    t = 0
+    gw = Gateway(lambda: t, [p.guild(1), p.guild(1 << 22, unavailable=True)], max_concurrency=2)
+    a = login(gw, intents=1, shard=[0, 2])
+    b = login(gw, intents=1, shard=[1, 2])
+    assert [m['t'] for m in a.out] == [None, 'READY', 'GUILD_CREATE']
+    assert a.out[1]['d']['guilds'] == [dict(id='1', unavailable=True)]
+    assert b.out[1]['d']['shard'] == [1, 2]
+    assert b.out[2]['t'] == 'GUILD_DELETE'
+    gw.delete(1, outage=True)
+    assert a.out[-1]['d'] == dict(id='1', unavailable=True)
+    gw.available(p.guild(1))
+    assert a.out[-1]['t'] == 'GUILD_CREATE' and not a.out[-1]['d']['unavailable']
+    gw.delete(1, outage=False)
+    assert a.out[-1]['d'] == dict(id='1')
+    assert len(b.out) == 3
+    gw.dispatch('USER_UPDATE', p.user(1))
+    assert a.out[-1]['t'] == 'USER_UPDATE' and len(b.out) == 3
+    t = 5
+    assert login(gw, shard=[0, 2]).out[-1]['d']['guilds'] == []
+    gw.check()
+
+
+def test_intents():
+    gw = Gateway(lambda: 0, [p.guild(1)])
+    c = login(gw, intents=1 << 9)
+    assert c.out[-1]['t'] == 'READY'
+    gw.dispatch('MESSAGE_CREATE', p.message(1, content='dm'))
+    gw.dispatch('GUILD_MEMBER_UPDATE', dict(user=p.user(2), guild_id='1'))
+    assert len(c.out) == 2
+    gw.dispatch('GUILD_MEMBER_UPDATE', dict(user=p.user(1), guild_id='1'))
+    assert c.out[-1]['t'] == 'GUILD_MEMBER_UPDATE'
+    msg = p.message(
+        2,
+        guild_id='1',
+        author=p.user(2),
+        content='text',
+        poll={},
+        components=[{}],
+        embeds=[{}],
+        attachments=[dict(id='7', filename='a', size=3, url='url', proxy_url='url')],
+    )
+    gw.dispatch('MESSAGE_CREATE', msg)
+    data = c.out[-1]['d']
+    assert data['content'] == '' and 'poll' not in data and data['embeds'] == data['attachments'] == data['components'] == []
+    for extra in (dict(mentions=[p.user(1)]), dict(author=p.user(1))):
+        gw.dispatch('MESSAGE_CREATE', dict(msg, **extra))
+        assert c.out[-1]['d']['content'] == 'text'
+    gw.check()
+
+
+def status(uid, state='online'):
+    return dict(user=dict(id=str(uid)), guild_id='1', activities=[], client_status={}, status=state)
+
+
+@pytest.mark.parametrize(
+    'size,intents,expected',
+    [
+        (50, 257, [1, 2, 3, 4, 5, 6]),
+        (51, 257, [1, 2, 3, 4, 5]),
+        (75000, 257, [1, 2, 3, 4, 5]),
+        (75001, 257, [1, 2]),
+        (5, 1, [1, 2]),
+    ],
+)
+def test_initial_members(size, intents, expected):
+    members = [p.member(1), p.member(2), p.member(3, nick='a'), p.member(4, roles=['1']), p.member(5), p.member(6)]
+    g = p.guild(
+        1,
+        members=members,
+        member_count=size,
+        voice_states=[p.voice_state(2, channel_id='3')],
+        presences=[status(5), status(2, 'offline')],
+    )
+    g['voice_states'][0]['guild_id'] = '1'
+    gw = Gateway(lambda: 0, [g], privileged=PRIVILEGED)
+    data = login(gw, intents=intents).out[-1]['d']
+    assert data['large'] == (size > 50)
+    assert [int(m['user']['id']) for m in data['members']] == expected
+    assert 'guild_id' not in data['voice_states'][0]
+    assert data['presences'] == [
+        x for x in g['presences'] if int(x['user']['id']) in expected and (size <= 50 or x['status'] != 'offline')
+    ]
+    gw.check()
+
+
+def test_members():
+    t = 0
+    gw = Gateway(
+        lambda: t,
+        [p.guild(1, members=[p.member(i) for i in range(1, 2002)], member_count=2001, presences=[status(2)]), p.guild(2)],
+        privileged=258,
+    )
+    c = login(gw, intents=258)
+    request = dict(guild_id='1', query='', limit=0, nonce='é' * 16, presences=True)
+    send(c, 8, request)
+    assert [len(m['d']['members']) for m in c.out[2:]] == [1000, 1000, 1]
+    for i, m in enumerate(c.out[2:]):
+        assert m['t'] == 'GUILD_MEMBERS_CHUNK'
+        assert m['d']['nonce'] == request['nonce']
+        assert m['d']['chunk_count'] == 3 and m['d']['chunk_index'] == i
+        assert m['d']['presences'] == ([status(2)] if i == 0 else [])
+    t = 5.25
+    b = login(gw, intents=2)
+    reply = send(b, 8, request)
+    assert reply['t'] == 'RATE_LIMITED'
+    assert reply['d'] == dict(opcode=8, retry_after=24.75, meta=dict(guild_id='1', nonce=request['nonce']))
+    assert send(b, 8, dict(request, guild_id='2'))['t'] == 'GUILD_MEMBERS_CHUNK'
+    d = send(b, 8, dict(guild_id=1, user_ids=[2, 9999], presences=True, nonce='é' * 17))['d']
+    assert d == dict(guild_id='1', chunk_index=0, chunk_count=1, members=[p.member(2)], not_found=['9999'])
+    assert len(send(c, 8, dict(guild_id=1, user_ids=list(range(1, 105))))['d']['members']) == 100
+    assert len(send(c, 8, dict(guild_id=1, query='Us', limit=150))['d']['members']) == 100
+    assert send(c, 8, dict(guild_id=1, query='x', limit=1))['d']['members'] == []
+    t = 30
+    assert send(b, 8, request)['t'] == 'GUILD_MEMBERS_CHUNK'
+    gw.check()
+
+
+@pytest.mark.parametrize(
+    'request_data',
+    [
+        dict(guild_id=1, query='', limit=0),
+        dict(guild_id=1, query='a'),
+        dict(guild_id=1, user_ids=[True]),
+        dict(guild_id=[1, 2], query='a', limit=1),
+        dict(guild_id=1, user_ids=1, query='a', limit=1),
+    ],
+)
+def test_invalid_members(request_data):
+    gw = Gateway(lambda: 0, [p.guild(1)])
+    assert send(login(gw), 8, request_data) == 4001
+    assert gw.violations
+
+
+def test_other_requests():
+    voice = []
+    gw = Gateway(lambda: 0, [p.guild(1, channels=[p.channel(2)])], voice=lambda c, d: voice.append((c, d)))
+    c = login(gw)
+    d = dict(guild_id=1, channel_id=None, self_mute=False, self_deaf=True)
+    send(c, 4, d)
+    assert voice == [(c, d)]
+    assert send(c, 31, dict(guild_ids=['1']))['d'] == dict(guild_id='1', soundboard_sounds=[])
+    assert send(c, 43, dict(guild_id='1', fields=['status']))['d'] == dict(
+        guild_id='1', channels=[dict(id='2', status=None)]
+    )
+    assert send(c, 4, {}) == 4001
+    gw.check('voice')
+
+
+def test_wire_size():
+    gw = Gateway(lambda: 0)
+    raw = '{"op":1,"d":null,"text":"é"}'
+    raw += ' ' * (4096 - len(raw.encode()))
+    c = gw.connect()
+    c.receive(raw)
+    assert c.out[-1]['op'] == 11
+    c.receive(raw + ' ')
+    assert c.out[-1] == 4002
+    gw.check('decode')

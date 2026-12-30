@@ -14,6 +14,7 @@ from typing import Any, Callable, Optional
 
 import aiohttp
 from aiohttp import web
+from multidict import CIMultiDict, CIMultiDictProxy
 from yarl import URL
 
 from fakes import payloads
@@ -85,7 +86,54 @@ class Policy:
 
 
 def packet(op, data=None, name=None, seq=None):
+    if op == 0:
+        assert isinstance(name, str) and type(seq) is int and seq > 0
+        validate_event(name, data)
+    else:
+        assert op in (1, 7, 9, 10, 11) and name is None and seq is None
+        if op == 10:
+            payloads.validate('hello', data)
+        elif op == 9:
+            assert type(data) is bool
+        else:
+            assert data is None
     return dict(op=op, d=data, t=name, s=seq)
+
+
+def validate_event(name, data):
+    # Core covers the common events. Check the remaining gateway replies here.
+    assert isinstance(data, dict)
+    if name == 'RESUMED':
+        return
+    if name == 'RATE_LIMITED':
+        assert type(data['opcode']) is int and data['opcode'] == 8
+        assert type(data['retry_after']) is float and data['retry_after'] > 0
+        assert isinstance(data['meta'], dict) and isinstance(data['meta'].get('nonce', ''), str)
+        data = data['meta']
+    elif name == 'CHANNEL_INFO':
+        assert isinstance(data['channels'], list)
+        for c in data['channels']:
+            assert isinstance(c['id'], str) and snow(c['id'])
+            assert c.get('status') is None or isinstance(c['status'], str)
+            assert c.get('voice_start_time') is None or type(c['voice_start_time']) is int
+    elif name == 'SOUNDBOARD_SOUNDS':
+        assert isinstance(data['soundboard_sounds'], list) and all(isinstance(x, dict) for x in data['soundboard_sounds'])
+    else:
+        kind = {
+            'USER_UPDATE': 'user',
+            'GUILD_UPDATE': 'guild',
+            'MESSAGE_UPDATE': 'message_create',
+            'CHANNEL_UPDATE': 'channel',
+            'CHANNEL_CREATE': 'channel',
+            'CHANNEL_DELETE': 'channel',
+            'GUILD_MEMBER_ADD': 'member',
+            'VOICE_STATE_UPDATE': 'voice_state',
+            'INTERACTION_CREATE': 'interaction',
+        }.get(name, name.lower())
+        if kind in payloads.SCHEMA['objects'] or kind == 'member':
+            payloads.validate(kind, data)
+        return
+    assert isinstance(data['guild_id'], str) and snow(data['guild_id'])
 
 
 def snow(value):
@@ -203,7 +251,7 @@ class Gateway:
 
     def delete(self, guild_id, *, outage):
         key = str(guild_id)
-        data = dict(id=key)
+        data: dict = dict(id=key)
         if outage:
             self.guilds[key]['unavailable'] = True
             data['unavailable'] = True
@@ -246,7 +294,7 @@ class Session:
         if self.connection is not None:
             self.connection.out.append(event)
 
-    def route(self, name, data):
+    def route(self, name, data: dict):
         gid = data.get('id') if name in ('GUILD_CREATE', 'GUILD_UPDATE', 'GUILD_DELETE') else data.get('guild_id')
         if not self.owns(gid):
             return
@@ -269,7 +317,7 @@ class Session:
                 data.pop('poll', None)
         self.emit(name, data)
 
-    def initial(self, g):
+    def initial(self, g) -> dict:
         size = g['member_count']
         large = size > self.threshold or (size == self.threshold and self.gateway.policy.large_at_threshold)
         restricted = not self.intents & 256 or size > 75000
@@ -545,7 +593,7 @@ class Connection:
             or ('query' in d) == ('user_ids' in d)
         ):
             return self.invalid('member request')
-        meta = dict(guild_id=gid)
+        meta: dict = dict(guild_id=gid)
         nonce = d.get('nonce')
         if (
             isinstance(nonce, str)
@@ -618,6 +666,7 @@ class Wire:
         self.conn = conn
         self.plan = plan
         self.socket = socket
+        self.transport: Any = None
         self.held: list[dict] = []
         self.messages: asyncio.Queue = asyncio.Queue()
         self.closed = False
@@ -735,7 +784,7 @@ class Server:
         if plan.refuse == 0:
             raise ConnectionResetError
         if plan.refuse:
-            info = aiohttp.RequestInfo(URL(url), 'GET', {}, URL(url))
+            info = aiohttp.RequestInfo(URL(url), 'GET', CIMultiDictProxy(CIMultiDict()), URL(url))
             raise aiohttp.WSServerHandshakeError(info, (), status=plan.refuse)
         return await self.attach(url, plan)
 
@@ -783,6 +832,7 @@ class Server:
         except Exception as exc:
             self.errors.append(exc)
         finally:
+            self.tasks.discard(task)
             if wire:
                 wire.conn.close(1006, client=True)
                 wire.closed = True
@@ -791,7 +841,6 @@ class Server:
                 for result in await asyncio.gather(watch, return_exceptions=True):
                     if isinstance(result, Exception) and not isinstance(result, ConnectionError):
                         self.errors.append(result)
-            self.tasks.discard(task)
         return socket
 
     async def __aenter__(self):
