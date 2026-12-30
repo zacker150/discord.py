@@ -241,3 +241,15 @@ async def test_guild_event_has_the_cached_guild(shards):
         await w.guild_create(7, members=1)
         await asyncio.sleep(10)
         assert w.count('guild_available', 7) == 1 and w.count('guild_join', 7) == 0
+
+
+@scenario
+async def test_guild_that_a_new_session_does_not_list():
+    """The bot is removed from guild 1 while shard 0 is offline. The other shard's guilds stay."""
+    async with World(shards=2) as w:
+        await w.ready(1, 2, shard=0)
+        await w.log_in(OTHER_SHARD, shard=1)
+        w.connect(0)
+        await w.log_in(2, shard=0)
+        assert sorted(guild.id for guild in w.client.guilds) == [2, OTHER_SHARD]
+        assert not w.client.get_guild(OTHER_SHARD).unavailable

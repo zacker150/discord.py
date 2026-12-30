@@ -173,3 +173,18 @@ async def test_connection_is_lost_with_the_member_request(monkeypatch):
             await server.members(server.requests[1])
             await server.until(client.is_ready)
             assert client.get_guild(1).get_member(2)
+
+
+@pytest.mark.asyncio
+async def test_guild_that_a_new_session_does_not_list(monkeypatch):
+    async with GuildServer.run(monkeypatch) as server:
+        server.listed[0] = [1, 2]
+        client = ShardedClient(shard_count=1, **OPTIONS)
+        async with server.started(client):
+            await server.guild(1)
+            await server.guild(2)
+            await server.until(client.is_ready)
+            server.listed[0] = [2]
+            await server.send(server.sockets[0], 9, False)
+            await server.until(lambda: client.events.count(('shard_connect', 0)) == 2)
+            assert [guild.id for guild in client.guilds] == [2]
