@@ -126,7 +126,11 @@ guild the bot is in, so a guild from READY is never mistaken for a new one, what
 These tests in `tests/` run the real library:
 
 - `test_state_ready.py` tests the ready tasks, guild events and `close()`.
+- `test_state_chunking.py` tests member requests.
 - `test_state_end_to_end.py` logs clients in to a fake Discord on 127.0.0.1.
+
+The first two use the real client, state, `DiscordWebSocket` and send limit. Only the socket and the clock are fake
+(`fake_gateway.py`).
 
 ### Behavior that differs from `6a4a72e4`
 
