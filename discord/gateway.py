@@ -1202,6 +1202,9 @@ class DiscordVoiceWebSocket:
                     raise ValueError('Missing MLS commit transition ID')
                 transition_id = struct.unpack_from('>H', msg, 3)[0]
                 with state.dave_lock:
+                    if state.dave_session.status in (davey.SessionStatus.inactive, davey.SessionStatus.pending):
+                        _log.debug('Ignoring MLS commit for transition id %d while waiting to join the group', transition_id)
+                        return
                     started = time.perf_counter()
                     try:
                         state.dave_session.process_commit(msg[5:])

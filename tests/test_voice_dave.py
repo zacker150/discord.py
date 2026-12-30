@@ -157,6 +157,7 @@ class OldDaveSession:
         self.channel_id = channel_id
         self.ready = True
         self.epoch = 1
+        self.status = 'active'
         self.voice_privacy_code = 'test-privacy-code'
         self.passthrough_calls = []
         self.reinit_calls = []
@@ -488,6 +489,7 @@ def binary_harness(harness, monkeypatch):
         types.SimpleNamespace(
             ProposalsOperationType=types.SimpleNamespace(append=0, revoke=1),
             CommitWelcome=types.SimpleNamespace,
+            SessionStatus=types.SimpleNamespace(inactive='inactive', pending='pending'),
         ),
         raising=False,
     )
