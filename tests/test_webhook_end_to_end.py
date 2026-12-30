@@ -7,7 +7,6 @@ import json
 import logging
 import sys
 import threading
-import time
 
 import aiohttp
 import pytest
@@ -63,10 +62,8 @@ def test_simultaneous_messages_keep_to_the_limit():
 
 @both
 def test_send_returns_before_the_limit_resets(kind):
-    with WebhookServer(window=3) as server:
-        start = time.monotonic()
+    with WebhookServer(window=3600) as server:  # A send that waits for the reset is a 'HANG'
         assert send(kind, server, 'hi') is None
-        assert time.monotonic() - start < 2
 
 
 def test_timeout_of_a_delivered_message():
@@ -75,12 +72,14 @@ def test_timeout_of_a_delivered_message():
     async def main():
         async with aiohttp.ClientSession() as session:
             webhook = discord.Webhook.partial(server.webhook_id, TOKEN, session=session)
-            first = asyncio.create_task(asyncio.wait_for(webhook.send('1'), 1))
-            await asyncio.sleep(0.1)
-            await webhook.send('2')
-            await first
+            first = asyncio.create_task(webhook.send('1'))
+            while not server.messages:
+                await asyncio.sleep(0.005)
+            second = asyncio.create_task(webhook.send('2'))
+            await asyncio.wait_for(first, 3)
+            await second
 
-    with WebhookServer(window=2) as server:
+    with WebhookServer(window=4) as server:
         assert in_thread(lambda: asyncio.run(main())) is None
     assert server.messages == ['1', '2']
 
@@ -114,15 +113,15 @@ def test_log_handler_reports_its_own_limit():
     handler, logger = Handler(logging.WARNING), logging.getLogger('discord.webhook.sync')
     logger.addHandler(handler)
     try:
-        with WebhookServer() as server:
-            # Another program uses up the limit
-            requests.get(f'http://127.0.0.1:{server.server_port}/').close()
+        with WebhookServer(limited(0.5)) as server:  # Another program has used up the limit
             result = in_thread(main)
     finally:
         handler.lock = None  # a hung thread holds it, and logging.shutdown would wait for it
         logger.removeHandler(handler)
     assert result is None
-    assert server.statuses == [200, 429, 200, 200]
+    assert server.statuses == [429, 200, 200]
+    (_, _, refused), (_, _, warned), _ = server.requests
+    assert warned - refused >= 0.5
     assert 'is rate limited' in server.messages[0] and server.messages[1] == 'hi'
 
 
