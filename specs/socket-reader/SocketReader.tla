@@ -304,11 +304,24 @@ CheckPeer ==
        ELSE rpc' = "next_cb" /\ UNCHANGED <<pkt, snap, owed>>
     /\ UNCHANGED <<fields, op, rsel, idx, svars, lvars, bounds, missed, errs>>
 
+\* The SkippedListener fix, before each call: if cb not in self._callbacks. A
+\* listener that was removed since the list was copied is left out. Another
+\* thread can still remove it between this check and the call.
+CheckRegistered ==
+    /\ At("next_cb") /\ IsFixed("SkippedListener") /\ snap # <<>>
+    /\ IF Head(snap) \in Range(cbs)
+       THEN rpc' = "call" /\ UNCHANGED snap
+       ELSE snap' = Tail(snap) /\ UNCHANGED rpc
+    /\ UNCHANGED <<fields, op, rsel, pkt, idx, svars, lvars, bounds, history>>
+
 \* The rest of the for loop: over the copy, or by position in the live list.
 Rest == IF IsFixed("SkippedListener") THEN snap ELSE SubSeq(cbs, idx, Len(cbs))
-Advance == IF IsFixed("SkippedListener")
-           THEN snap' = Tail(snap) /\ UNCHANGED idx
-           ELSE idx' = idx + 1 /\ UNCHANGED snap
+Calling == At(IF IsFixed("SkippedListener") THEN "call" ELSE "next_cb") /\ Rest # <<>>
+Advance ==
+    /\ rpc' = "next_cb"
+    /\ IF IsFixed("SkippedListener")
+       THEN snap' = Tail(snap) /\ UNCHANGED idx
+       ELSE idx' = idx + 1 /\ UNCHANGED snap
 
 EndDelivery ==          \* _do_run: the for loop ends
     /\ At("next_cb") /\ Rest = <<>>
@@ -321,19 +334,19 @@ EndDelivery ==          \* _do_run: the for loop ends
 \* a discovery that already ended does nothing (set_result sees fut.done()), so
 \* the model doesn't keep it.
 CallDiscovery ==
-    /\ At("next_cb") /\ Rest # <<>> /\ Head(Rest) \in Gens
+    /\ Calling /\ Head(Rest) \in Gens
     /\ LET cb == Head(Rest) IN
        /\ owed' = owed \ {cb}
        /\ ready' = IF pkt > 0 /\ disc = "wait" /\ cb = gen
                    THEN ready \cup {pkt} ELSE ready
     /\ Advance
-    /\ UNCHANGED <<fields, op, rpc, rsel, pkt, svars, lpc, gen, disc, got, net,
+    /\ UNCHANGED <<fields, op, rsel, pkt, svars, lpc, gen, disc, got, net,
                    unregs, softs, ends, bounds, missed, errs>>
 
 \* _do_run: cb(data), where cb is an extension's listener. It may remove itself
 \* or add another listener before it returns.
 CallExtension ==
-    /\ At("next_cb") /\ Rest # <<>> /\ Head(Rest) \in ExtCbs
+    /\ Calling /\ Head(Rest) \in ExtCbs
     /\ LET cb == Head(Rest) IN
        /\ owed' = owed \ {cb}
        /\ \/ UNCHANGED <<op, ops>>
@@ -341,14 +354,15 @@ CallExtension ==
              /\ \/ Begin("reader", "unregister", cb)
                 \/ \E c \in ExtCbs \ Range(cbs) : Begin("reader", "register", c)
     /\ Advance
-    /\ UNCHANGED <<fields, rpc, rsel, pkt, svars, lvars, audio, missed, errs>>
+    /\ UNCHANGED <<fields, rsel, pkt, svars, lvars, audio, missed, errs>>
 
 ReaderStep ==
     \/ MethodStep("reader")
     \/ RunClearEnd \/ RunSetRunning \/ RunPause
     \/ CheckEnd \/ CheckRunning \/ EnterWait
     \/ EnterSelect \/ LeaveSelect \/ Recv
-    \/ StartDelivery \/ CheckPeer \/ EndDelivery \/ CallDiscovery \/ CallExtension
+    \/ StartDelivery \/ CheckPeer \/ CheckRegistered \/ EndDelivery
+    \/ CallDiscovery \/ CallExtension
 
 ---------------------------------------------------------------------------
 (* The event loop. lpc = "idle" means other tasks can run.                 *)
@@ -362,6 +376,20 @@ CreateSocket ==
     /\ bigfd' \in (IF IsFixed("SelectLimit") THEN {FALSE} ELSE BOOLEAN)
     /\ Begin("loop", "resume", 0)
     /\ UNCHANGED <<fields, rpc, rvars, lvars, bounds, owed, missed>>
+
+\* The same while a socket is open: voice_server_update after move_to() has set
+\* the state to set_guild_voice_state. There is no pause, and the old socket is
+\* only closed when nothing refers to it anymore. A discovery that still waits
+\* sends on the new socket, which raises because that isn't connected yet.
+ReplaceSocket ==
+    /\ LoopFree /\ ends = 0 /\ sopen /\ sock < MaxSock
+    /\ sock' = sock + 1 /\ q' = <<>> /\ errs' = 0
+    /\ bigfd' \in (IF IsFixed("SelectLimit") THEN {FALSE} ELSE BOOLEAN)
+    /\ unregs' = IF disc = "wait" THEN unregs \cup {gen} ELSE unregs
+    /\ disc' = "none" /\ got' = 0
+    /\ net' = {} /\ ready' = {}
+    /\ Begin("loop", "resume", 0)
+    /\ UNCHANGED <<fields, rpc, rvars, sopen, lpc, gen, softs, ends, bounds, owed, missed>>
 
 \* initial_connection (sock_connect doesn't suspend for UDP) and the start of
 \* discover_ip. After "done" this is a move to another voice server, which goes
@@ -446,9 +474,13 @@ ExtensionCall ==        \* add_socket_listener, remove_socket_listener
                             ELSE Begin("ext", "register", c)
     /\ UNCHANGED <<fields, rpc, rvars, svars, lvars, audio, history>>
 
-AnswerArrives ==        \* the voice server's answer to a discovery packet
+\* The voice server's answer to a discovery packet. The socket is connected, so
+\* the kernel drops what any other server sends. An old answer can only be used
+\* if it was in the socket before the move.
+AnswerArrives ==
     /\ sopen /\ Len(q) < QMax
     /\ \E g \in net :
+        /\ g = Peer
         /\ net' = net \ {g}
         /\ q' = Append(q, g)
     /\ UNCHANGED <<fields, op, rpc, rvars, sock, sopen, bigfd, lpc, gen, disc, got, ready,
@@ -469,7 +501,7 @@ AudioArrives ==
 Next ==
     \/ ReaderStep
     \/ MethodStep("loop") \/ MethodStep("ext")
-    \/ CreateSocket \/ StartDiscovery \/ Send \/ SetResult
+    \/ CreateSocket \/ ReplaceSocket \/ StartDiscovery \/ Send \/ SetResult
     \/ RemoveDiscoveryListener \/ SoftDisconnect \/ Disconnect
     \/ DisconnectStop \/ CloseSocket
     \/ ExtensionCall \/ AnswerArrives \/ AnswerLost \/ AudioArrives
