@@ -150,12 +150,12 @@ The six configs whose names start with `DaveSession` must report no error. All o
 
 | Config | What it checks | Result | States | Time |
 |---|---|---|---|---|
-| `DaveSession.cfg` | everything fixed, davey 0.2, two events | no error | 202,648 | 8 min 8 s |
-| `DaveSessionOldDavey.cfg` | the same, davey 0.1 | no error | 105,232 | 2 min 14 s |
-| `DaveSessionDeep.cfg` | everything fixed, davey 0.2, three events | no error | 1,762,882 | 1 h 9 min |
-| `DaveSessionDeepOldDavey.cfg` | the same, davey 0.1 | no error | 834,312 | 29 min 8 s |
-| `DaveSessionFour.cfg` | everything fixed, davey 0.2, four events, safety rules only | no error | 10,824,837 | 2 min 38 s |
-| `DaveSessionFourOldDavey.cfg` | the same, davey 0.1 | no error | 4,698,421 | 1 min 13 s |
+| `DaveSession.cfg` | everything fixed, davey 0.2, two events | no error | 202,648 | 4 min 13 s |
+| `DaveSessionOldDavey.cfg` | the same, davey 0.1 | no error | 105,232 | 2 min 20 s |
+| `DaveSessionDeep.cfg` | everything fixed, davey 0.2, three events | no error | 1,762,882 | 37 min 28 s |
+| `DaveSessionDeepOldDavey.cfg` | the same, davey 0.1 | no error | 834,312 | 20 min 49 s |
+| `DaveSessionFour.cfg` | everything fixed, davey 0.2, four events, safety rules only | no error | 10,824,837 | 1 min 50 s |
+| `DaveSessionFourOldDavey.cfg` | the same, davey 0.1 | no error | 4,698,421 | 51 s |
 | `AsWritten.cfg` | nothing fixed, davey 0.2 | breaks `NoPlaintext` | 3,172 | 3 s |
 | `AsWrittenOldDavey.cfg` | nothing fixed, davey 0.1 | breaks `NoPlaintext` | 3,093 | 2 s |
 | `NoDaveyTransitions.cfg` | all but this fix | breaks `Converges` | 291 | 2 s |
@@ -175,8 +175,8 @@ The six configs whose names start with `DaveSession` must report no error. All o
 | `AssumptionUnlock.cfg` | everything fixed, the lock may be kept forever | breaks `HandlerFinishes` | 861 | 2 s |
 | `AssumptionUnlockPlayer.cfg` | the same | breaks `PlayerFinishes` | 291 | 2 s |
 
-States are distinct states. `DaveSessionDeep.cfg` ran with four workers, the others with two. A failing run can stop before it has seen all states. When it stops depends
-on timing, so its count can differ a lot: `LateDowngradeRecovery.cfg` also stopped at 57,033.
+States are distinct states. The six configs without an error ran with four workers, the others with two. A failing run can
+stop before it has seen all states. When it stops depends on timing, so its count can differ a lot: `LateDowngradeRecovery.cfg` also stopped at 57,033.
 
 Why the limits are large enough:
 - **Optional events (`MaxEvents`)**: no bug here needs more than three. Every mix of three is checked for all rules, and
@@ -191,7 +191,8 @@ Why the limits are large enough:
 
 With `-coverage 1`, `DaveSession.cfg` takes every action of the model except `Gone`, which only exists in the order that
 `DisconnectWindow.cfg` shows. Each property fails in at least one config above, except `TypeOK` and `CapNotHit`. The
-latter fails in `KeyPackageChase.cfg` if it's checked there.
+latter fails in `KeyPackageChase.cfg` if it's checked there. `TypeOK` fails for a wrong value in each variable and in each
+field of `sess`.
 
 ## Commands
 
