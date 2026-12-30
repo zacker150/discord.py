@@ -469,6 +469,57 @@ async def test_fallback_after_a_5xx_asks_for_the_same_format(world):
     await closed(client, task)
 
 
+# BackoffIgnoresClose: connect() keeps sleeping after close(), for up to 1024 s
+
+
+@pytest.mark.parametrize('answer', [{'refuse': 0}, {'first': 4000}], ids=['refused', 'dropped'])
+@pytest.mark.asyncio
+async def test_close_ends_the_pause_between_attempts(world, answer):
+    world.delay = 1000.0
+    world.server.hosts[DEFAULT] = Plan(**answer)
+    client = world.client()
+    task = world.start(client)
+    await until(lambda: 'pause' in world.history, 'a pause')
+    await settle()
+
+    await closed(client, task)
+    assert world.history == [DEFAULT, 'pause']
+
+
+@pytest.mark.asyncio
+async def test_cancelled_pause_is_forgotten(world):
+    world.delay = 1000.0
+    world.server.hosts[DEFAULT] = Plan(refuse=0)
+    client = world.client()
+    task = world.start(client)
+    for number in (1, 2, 3):
+        await until(lambda: world.history.count('pause') == number, 'a pause')
+        await settle()
+        assert len(client._closing._waiters) == 1
+        task.cancel()
+        await until(task.done, 'start() or connect() to end')
+        assert task.cancelled()
+        assert not client._closing._waiters
+        # The client is still open, so it can connect again
+        task = asyncio.create_task(client.connect())
+    await until(lambda: world.history.count('pause') == 4, 'a pause')
+    await closed(client, task)
+
+
+@pytest.mark.asyncio
+async def test_close_ends_the_pause_after_a_refused_session(world):
+    world.delay = 1000.0
+    client = world.client()
+    task, first = await world.connected(client)
+    world.gateway.sessions['1'].alive = False
+    await send(first, RECONNECT)
+    await until(lambda: 'short pause' in world.history, 'a pause')
+    await settle()
+
+    await closed(client, task)
+    assert world.history == [DEFAULT, RESUME_HOST, 'short pause']
+
+
 # CancelledClose: cancelling one caller of close() cancels the closing itself
 
 
@@ -733,6 +784,22 @@ async def test_answer_to_a_heartbeat_request_is_a_debug_event(world, ratelimited
 
 
 # OrphanConnection: a connection that the client gave up stays open, and its thread keeps sending heartbeats
+
+
+@pytest.mark.asyncio
+async def test_attempt_that_times_out_is_closed(world):
+    world.delay = 1000.0
+    client, gate = held_client(world, 'before_identify_hook')
+    world.start(client)
+    await gate.reached()
+    connection = await world.connection(1)
+    assert len(world.threads) == 1
+
+    clock.skip(61)  # connect() gives an attempt 60 s
+
+    await until(lambda: 'pause' in world.history, 'the attempt to time out')
+    await until(lambda: connection.closed, 'the connection to close')
+    await until(lambda: not world.threads, 'the heartbeat thread to end')
 
 
 @pytest.mark.asyncio
@@ -1130,6 +1197,24 @@ async def test_close_from_a_hook(world, hook, wait):
     client = world.client(type('Closing', (Client,), {hook: run}))
     await ended(world.start(client), 'start() to return')
     assert client.is_closed()
+
+
+@pytest.mark.asyncio
+async def test_pauses_leave_nothing_behind(world, caplog):
+    # pytest would keep the logged exceptions with all that their tracebacks refer to
+    caplog.set_level('CRITICAL', logger='discord')
+    world.server.hosts[DEFAULT] = Plan(refuse=0)
+    client = world.client()
+    task = world.start(client)
+
+    async def futures_after(pauses):
+        await until(lambda: world.history.count('pause') >= pauses, f'{pauses} pauses')
+        gc.collect()
+        return sum(type(thing) is asyncio.Future for thing in gc.get_objects())
+
+    before = await futures_after(5)
+    assert await futures_after(55) < before + 25
+    await closed(client, task)
 
 
 @pytest.mark.filterwarnings('ignore:coroutine .* was never awaited:RuntimeWarning')

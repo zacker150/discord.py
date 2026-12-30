@@ -127,6 +127,8 @@ Connecting, reconnecting and closing:
   the client resumed at the default gateway, which can disconnect it more often.
 - Try the default gateway if the address for resuming a session can't be reached. The
   client tried the same address forever.
+- Return from :meth:`Client.start` when the client is closed during a pause between
+  attempts. It could take up to 17 minutes.
 
 .. _vp2p7p1:
 
