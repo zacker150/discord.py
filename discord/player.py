@@ -296,6 +296,8 @@ class FFmpegAudio(AudioSource):
                     audio = owner()
                     if audio is not None:
                         audio._current_error = exc
+                    # The traceback of the error keeps this frame, and the user may keep the error.
+                    del audio
                     return
                 if not data:
                     return
@@ -965,6 +967,9 @@ class AudioPlayer(threading.Thread):
                 raise ValueError('Not playing anything.')
             # dropping the old source may clean it up, so keep it until the lock is free
             _old, self.source = self.source, source
+            # the new source doesn't make up for the time that the old one lost
+            self.loops = 0
+            self._start = time.perf_counter()
 
     def _speak(self, speaking: SpeakingState) -> None:
         try:
