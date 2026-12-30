@@ -23,6 +23,7 @@ from fake_gateway_server import (
     accept,
     drop,
     ended,
+    refuse_login,
     settle,
     until,
 )
@@ -498,6 +499,21 @@ async def reconnected(gateway, client, connection, task):
     connection = await gateway.connection(number, login=True)
     await up(gateway, client, shard, task=task)
     return connection
+
+
+@pytest.mark.asyncio
+async def test_session_keeps_its_resume_url_after_a_fallback_was_dropped(gateway):
+    client, task = await started(gateway, 1)
+    # The resume URL answers 503, and the new session that the shard then asks for doesn't start
+    gateway.plans = [503, refuse_login(4000)]
+    await gateway.connections[0].send(RECONNECT)
+    connection = await gateway.connection(3, login=True)
+    await up(gateway, client, 0, task=task)
+    assert connection.login == RESUME
+
+    connection = await reconnected(gateway, client, connection, task)
+    assert (connection.path, connection.login) == (RESUME_HOST, RESUME)
+    await closed(client, task)
 
 
 # ClearDuringClose: the closing goes on in a client that was cleared meanwhile. The gateway client's fixes cover it

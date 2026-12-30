@@ -212,6 +212,7 @@ class Shard:
                 session=self.ws.session_id,
                 resume=True,
                 gateway=self.ws.gateway,
+                resume_url=self.ws.gateway,
             )
 
         try:
