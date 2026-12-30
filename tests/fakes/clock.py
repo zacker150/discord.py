@@ -188,10 +188,13 @@ class FakeClockLoop(asyncio.SelectorEventLoop):
         # Cancellation of wrap_future does not imply the worker stopped.
         job = executor.submit(func, *args)
         self._workers.add(job)
-        # The worker posts callbacks in registration order. Deliver its
-        # result before the loop can observe the last producer leaving.
+        # A job can finish during wrap_future. Its later callback then runs
+        # here, even while the worker is still posting the result. Guard
+        # both lifetimes since either callback can reach the loop first.
         wrapped = asyncio.wrap_future(job, loop=self)
         job.add_done_callback(lambda done: self.call_soon_threadsafe(self._workers.discard, done))
+        self._workers.add(wrapped)
+        wrapped.add_done_callback(self._workers.discard)
         return wrapped
 
     def call_soon(self, callback: Any, *args, context=None):

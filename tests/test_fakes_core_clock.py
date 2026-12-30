@@ -453,6 +453,40 @@ async def test_executor_delivery(monkeypatch):
             release.set()
 
 
+@fake_clock
+async def test_job_finishes_during_registration(monkeypatch):
+    loop = asyncio.get_running_loop()
+    assert isinstance(loop, FakeClockLoop)
+    gate, posting, release = threading.Event(), threading.Event(), threading.Event()
+    wrap, post, select = asyncio.wrap_future, loop.call_soon_threadsafe, loop._select
+    owner = threading.current_thread()
+
+    def register(job, **kwargs):
+        wrapped = wrap(job, **kwargs)
+        gate.set()
+        assert posting.wait(5)
+        return wrapped
+
+    def intercept(callback, *args, **kwargs):
+        if threading.current_thread() is not owner:
+            posting.set()
+            release.wait(5)
+        return post(callback, *args, **kwargs)
+
+    def wait(timeout):
+        if timeout is None:
+            release.set()
+        return select(timeout)
+
+    monkeypatch.setattr(asyncio, 'wrap_future', register)
+    monkeypatch.setattr(loop, 'call_soon_threadsafe', intercept)
+    monkeypatch.setattr(loop, '_select', wait)
+    try:
+        assert await loop.run_in_executor(None, lambda *args: gate.wait(5))
+    finally:
+        release.set()
+
+
 @pytest.mark.parametrize('turns', range(4))
 def test_running_finalizers(turns):
     seen = []
