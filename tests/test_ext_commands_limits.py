@@ -12,7 +12,7 @@ from discord.ext import commands
 from discord.ext.commands.core import hooked_wrapped_callback
 import pytest
 
-from fake_discord import CATEGORY_B, HIGH_ROLE, LOW_ROLE, THREAD, FakeBot, settle
+from fake_discord import CATEGORY_B, HIGH_ROLE, LOW_ROLE, NOW, THREAD, FakeBot, seconds, settle
 
 BucketType = commands.BucketType
 
@@ -749,3 +749,65 @@ async def test_app_command_cooldown_does_not_keep_removed_cogs():
     await settle()
     gc.collect()
     assert cog() is None
+
+
+# Cooldowns in time
+
+
+def add_limited(bot, kind, check=None):
+    """A command with one use per 60 seconds, and when its accepted uses were sent."""
+    accepted = []
+    if kind == 'text':
+
+        @bot.command()
+        @commands.cooldown(1, 60, BucketType.user)
+        async def work(ctx):
+            accepted.append(seconds(ctx.message))
+
+        if check:
+            work.add_check(lambda ctx: check(ctx.message))
+    else:
+
+        @bot.tree.command(description='...')
+        @app_commands.checks.cooldown(1, 60)
+        @app_commands.check(check or (lambda interaction: True))
+        async def work(interaction):
+            accepted.append(seconds(interaction))
+
+    return accepted
+
+
+@text_and_slash
+@pytest.mark.asyncio
+async def test_late_old_message_does_not_end_the_cooldown(kind):
+    bot = await FakeBot.create()
+    slow = asyncio.Event()
+
+    async def check(source):
+        if seconds(source) == 0:
+            await slow.wait()
+        return True
+
+    accepted = add_limited(bot, kind, check)
+    await invoke(bot, kind, 'work', 1, at=NOW)
+    await invoke(bot, kind, 'work', 1, at=NOW + 50)
+    slow.set()
+    await settle()
+    await invoke(bot, kind, 'work', 1, at=NOW + 61)
+    assert accepted == [50]
+
+
+@pytest.mark.asyncio
+async def test_message_that_waited_is_measured_by_the_time_it_was_sent():
+    bot = await FakeBot.create()
+
+    @bot.command()
+    @commands.cooldown(1, 60)
+    @commands.max_concurrency(1, wait=True)
+    async def work(ctx):
+        await bot.body(ctx)
+
+    await invoke(bot, 'text', 'work', 1, at=NOW)
+    await invoke(bot, 'text', 'work', 2, at=NOW + 1)
+    await end(bot, 1)
+    assert bot.error_types == [commands.CommandOnCooldown]

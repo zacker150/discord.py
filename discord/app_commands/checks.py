@@ -159,7 +159,7 @@ class Cooldown:
             The retry-after time in seconds if rate limited.
         """
         current = current or time.time()
-        self._last = current
+        self._last = max(self._last, current)
 
         self._tokens = self.get_tokens(current)
 
