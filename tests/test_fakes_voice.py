@@ -382,7 +382,7 @@ async def wait(predicate):
 async def test_hold_and_reverse():
     async with Call(memory=True) as c:
         c.hold = True
-        c.gates['handshake'].clear()
+        c.gates[4].clear()
         join = asyncio.create_task(c.join())
         await wait(lambda: len(c.pending) == 2)
         c.arrive(c.pending[-1])
@@ -390,7 +390,7 @@ async def test_hold_and_reverse():
         c.arrive(c.pending[0])
         await wait(lambda: c.rules.mode)
         assert not join.done()
-        c.gates['handshake'].set()
+        c.gates[4].set()
         await join
         assert c.bot.is_connected()
         c.hold = False
