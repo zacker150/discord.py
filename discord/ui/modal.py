@@ -144,6 +144,12 @@ class Modal(BaseView):
 
         super().__init__(timeout=timeout)
 
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            # Likely made at import time, to be sent any number of times
+            self._reusable = True
+
     async def on_submit(self, interaction: Interaction[ClientT], /) -> None:
         """|coro|
 

@@ -54,6 +54,102 @@ async def test_cancelled_wait_other_tasks_go_on_waiting(d):
     assert await two is False
 
 
+# MadeOutsideLoop
+
+
+@on_fake_clock
+async def test_made_outside_loop_clicks_are_answered(d):
+    view = in_a_thread(lambda: Clicks('ok'))
+    message = await d.send(view)
+    await d.click(message.id, 'ok')
+    assert view.clicks == ['ok']
+
+
+@on_fake_clock
+async def test_made_outside_loop_it_times_out(d):
+    view = in_a_thread(lambda: Clicks('ok', timeout=10))
+    await d.send(view)
+    await asyncio.sleep(11)
+    assert view.timed_out
+    assert d.anything_stored() == {}
+
+
+@on_fake_clock
+async def test_made_outside_loop_wait_after_stop_returns(d):
+    view = in_a_thread(lambda: Clicks('ok'))
+    await d.send(view)
+    view.stop()
+    assert view.is_finished()
+    assert await asyncio.wait_for(view.wait(), 1) is False
+
+
+@on_fake_clock
+async def test_made_outside_loop_wait_after_the_submission_of_a_modal_returns(d):
+    form = in_a_thread(Form)
+    await d.send_modal(form)
+    await d.submit()
+    assert await asyncio.wait_for(form.wait(), 1) is False
+
+
+@on_fake_clock
+async def test_made_outside_loop_wait_after_each_send_of_a_modal(d):
+    """FORM = Form() at import time. Every command sends it and waits for the submission."""
+    form = in_a_thread(Form)
+    for user_id in (1, 2, 1):
+        await d.send_modal(form, user_id)
+        waiter = asyncio.create_task(form.wait())
+        await settle()
+        assert not waiter.done()
+        await d.submit(user_id)
+        assert waiter.done() and waiter.result() is False
+    assert form.submitted_by == [1, 2, 1]
+
+
+@on_fake_clock
+async def test_made_outside_loop_several_users_have_one_modal_and_each_command_waits(d):
+    form = in_a_thread(Form)
+
+    async def send(user_id):
+        await d.send_modal(form, user_id)
+        waiter = asyncio.create_task(form.wait())
+        await settle()
+        return waiter
+
+    waiters = [await send(1), await send(2)]
+    await d.submit(1)
+    assert [w.done() for w in waiters] == [True, True]  # nobody can tell whose submission it was
+    third = await send(3)
+    await d.submit(2)
+    assert third.done()
+    await send(4)
+    await d.submit(3)
+    assert form.submitted_by == [1, 2, 3]
+
+
+@on_fake_clock
+async def test_made_outside_loop_a_modal_times_out_after_each_send(d):
+    form = in_a_thread(lambda: Form(timeout=10))
+    for times in (1, 2):
+        await d.send_modal(form)
+        assert not form.is_finished()
+        assert await asyncio.wait_for(form.wait(), 11) is True
+        await settle()
+        assert form.timeouts == times
+        assert d.anything_stored() == {}
+
+
+@on_fake_clock
+async def test_made_outside_loop_a_submission_after_the_timeout_is_dropped_until_the_modal_is_sent_again(d):
+    form = in_a_thread(lambda: Form(timeout=10))
+    await d.send_modal(form)
+    await asyncio.sleep(11)
+    await d.submit(1)
+    assert form.submitted_by == []
+    await d.send_modal(form, 2)
+    await d.submit(1)
+    assert form.submitted_by == [1]
+
+
 # Known limits, and behavior that looks like a bug
 
 

@@ -3198,7 +3198,7 @@ class Client:
         if not view.is_persistent():
             raise ValueError('View is not persistent. Items need to have a custom_id set and View must have no timeout')
 
-        if view.is_finished():
+        if view.is_finished() and not view._reusable:
             raise ValueError('View is already finished.')
 
         self._connection.store_view(view, message_id)
