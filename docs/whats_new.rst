@@ -45,15 +45,44 @@ Limits and cooldowns of commands:
 
 Extensions and cogs:
 
-- |commands| Keep the commands, listeners and cogs of an extension when one that contains
-  it, such as ``cogs`` for ``cogs.admin``, is unloaded or reloaded. If ``setup`` loads the
+- |commands| Remove only the slash commands that belong to a cog or a hybrid command. If its
+  name was taken, then the slash command of someone else was removed. A command that was
+  renamed after it was added stayed.
+- |commands| Remove all slash commands of a cog that has some for one guild and some for
+  all of them.
+- |commands| Undo everything a cog has added if one of its slash commands can't be added.
+  Its commands, listeners and bot-wide checks stayed.
+- |commands| Refuse to load, unload or reload an extension while another task does so. The
+  second operation could undo what the first one did.
+- |commands| Run the old ``setup`` with the old submodules when a reload fails. If it imports
+  one that is broken now, the extension was lost.
+- |commands| Finish unloading an extension when that is cancelled, and raise
+  :exc:`asyncio.CancelledError` afterwards. Half of the extension stayed. The cancellation
+  ends one ``cog_unload`` or ``teardown``, and a second one ends all that are left.
+- |commands| Remove everything of an extension whose load is cancelled, for example by a
+  timeout. Its cogs and listeners stayed. A reload that is cancelled leaves the extension
+  unloaded.
+- |commands| Remove everything of an extension if its reload fails and the old version can't
+  start again either. Some of its cogs stayed.
+- |commands| Bring back the subcommands of the old command groups when a reload fails. Those
+  that decorators had added were missing.
+- |commands| Forget the submodules of an extension that can't be imported. The next load used
+  them again, even if the files had been corrected.
+- |commands| Remove the slash command group of a :class:`.ext.commands.GroupCog` if its
+  ``cog_load`` fails or is cancelled.
+- |commands| Remove the slash command group of a :class:`.ext.commands.GroupCog` with the cog.
+  A command with the name of the cog was removed instead.
+- |commands| Refuse to add a cog while another one with the same name is being added. Both
+  calls could succeed, and then the listeners of one could never be removed.
+- |commands| Keep the commands, listeners and cogs of an extension when one that contains it,
+  such as ``cogs`` for ``cogs.admin``, is unloaded or reloaded. If ``setup`` loads the
   inner extension then ``teardown`` has to unload it.
-- |commands| Refuse to load, unload or reload an extension while another task does so.
-- |commands| Leave an extension unloaded when its reload is cancelled. A failed reload runs
-  the old ``setup`` again and brings back all subcommands of the old command groups, no
-  matter if decorators or ``setup`` added them.
-- |commands| Remove everything a cog has added, and nothing else, when it is removed or
-  can't be added.
+- |commands| Keep a cog that replaced one of another extension while that extension was being
+  unloaded.
+- |commands| Raise :exc:`asyncio.CancelledError` when ``add_cog`` is cancelled while it cleans
+  up after an error. The cancellation was lost.
+- |commands| Raise the :exc:`TypeError` for ``guild`` together with ``guilds`` before
+  ``add_cog`` and ``remove_cog`` change anything.
 
 Install the ``voice`` extra for DAVE support. Free-threaded Python is not yet
 validated for DAVE and emits a warning at import.
