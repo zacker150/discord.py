@@ -158,6 +158,7 @@ commands share on purpose.
 - `Command.update` does not reset or remove a limiter that is not among its arguments.
 - Cog instances do not share limits and cooldowns. Two bots in one process each have their own. If a cog is removed and a
   new instance of the same class is added, its cooldowns start from zero.
+- A message sent exactly at the end of a cooldown is accepted, once per `rate`.
 
 ### Known limits
 

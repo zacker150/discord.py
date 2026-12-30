@@ -131,7 +131,7 @@ class CooldownMapping(Generic[T_contra]):
         # in a cooldown window. e.g. if we have a  command that has a
         # cooldown of 60s and it has not been used in 60s then that key should be deleted
         current = current or time.time()
-        dead_keys = [k for k, v in self._cache.items() if current > v._last + v.per]
+        dead_keys = [k for k, v in self._cache.items() if current >= v._last + v.per]
         for k in dead_keys:
             del self._cache[k]
 

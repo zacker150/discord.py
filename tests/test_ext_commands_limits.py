@@ -780,6 +780,16 @@ def add_limited(bot, kind, check=None):
 
 @text_and_slash
 @pytest.mark.asyncio
+async def test_one_use_is_accepted_when_the_cooldown_ends(kind):
+    bot = await FakeBot.create()
+    accepted = add_limited(bot, kind)
+    for at in (0, 59, 60, 60, 60, 61, 119, 120):
+        await invoke(bot, kind, 'work', 1, at=NOW + at)
+    assert accepted == [0, 60, 120]
+
+
+@text_and_slash
+@pytest.mark.asyncio
 async def test_late_old_message_does_not_end_the_cooldown(kind):
     bot = await FakeBot.create()
     slow = asyncio.Event()
