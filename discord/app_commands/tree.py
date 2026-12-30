@@ -34,6 +34,7 @@ from typing import (
     Dict,
     Generator,
     Generic,
+    Iterable,
     List,
     Literal,
     Optional,
@@ -780,18 +781,22 @@ class CommandTree(Generic[ClientT]):
             if self.get_command(command.name, guild=target) is command:
                 self.remove_command(command.name, guild=target)
 
-    def _find_hybrid(self, command: Any) -> List[Tuple[str, Optional[Object]]]:
-        # Where the slash half of a hybrid command is registered. That can be an older one than command.app_command,
-        # since Command.update makes a new one, and its name can have changed.
-        found: List[Tuple[str, Optional[Object]]] = []
+    def _find_hybrids(self, commands: Iterable[Any]) -> Dict[Any, List[Tuple[str, Optional[Object], Any]]]:
+        # Where the slash halves of these hybrid commands are registered. That can be an older one than
+        # command.app_command, since Command.update makes a new one, and its name can have changed.
+        found: Dict[Any, List[Tuple[str, Optional[Object], Any]]] = {command: [] for command in commands}
+        if not found:
+            return found
+        owners = {command.app_command: command for command in found if command.app_command}
         for guild_id, mapping in ((None, self._global_commands), *self._guild_commands.items()):
             for name, app_command in mapping.items():
-                if app_command is command.app_command or getattr(app_command, 'wrapped', None) is command:
+                owner = owners.get(app_command) or getattr(app_command, 'wrapped', None)
+                if owner in found:
                     guild_ids = app_command._guild_ids
                     if guild_id is None and guild_ids is None:
-                        found.append((name, None))
+                        found[owner].append((name, None, app_command))
                     elif guild_id is not None and guild_id in (guild_ids or ()):
-                        found.append((name, Object(id=guild_id)))
+                        found[owner].append((name, Object(id=guild_id), app_command))
         return found
 
     def _remove_with_module(self, owns_module: Callable[[Optional[str]], bool]) -> None:

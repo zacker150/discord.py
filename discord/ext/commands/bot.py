@@ -92,6 +92,9 @@ if TYPE_CHECKING:
     _PrefixCallable = MaybeAwaitableFunc[[BotT, Message], _Prefix]
     PrefixType = Union[_Prefix, _PrefixCallable[BotT]]
 
+    # The names that each text command is registered with, and the name, guild and object of its slash halves
+    _Places = Dict[Command[Any, ..., Any], Tuple[List[str], List[Tuple[str, Optional[discord.Object], Any]]]]
+
     class _BotOptions(_ClientOptions, total=False):
         owner_id: Optional[int]
         owner_ids: Optional[Collection[int]]
@@ -296,6 +299,7 @@ class BotBase(GroupMixin[None]):
 
         self.__cogs: Dict[str, Cog] = {}
         self.__extensions: Dict[str, types.ModuleType] = {}
+        self.__places: _Places = {}
         # The names that add_cog, or an extension operation, is busy with
         self.__busy_cogs: Set[str] = set()
         self.__busy_extensions: Set[str] = set()
@@ -383,20 +387,36 @@ class BotBase(GroupMixin[None]):
     def remove_command(self, name: str, /) -> Optional[Command[Any, ..., Any]]:
         cmd: Optional[Command[Any, ..., Any]] = super().remove_command(name)
         if isinstance(cmd, (HybridCommand, HybridGroup)):
+            names, slash_halves = (self.__places if cmd in self.__places else self._find_places((cmd,)))[cmd]
             # If only an alias was removed then the command is still there, and keeps its slash half
-            gone = all(other is not cmd for other in self.all_commands.values())
-            for key, guild in self.__tree._find_hybrid(cmd):
-                if gone or key == name:
+            gone = all(self.all_commands.get(key) is not cmd for key in names)
+            for key, guild, app_command in slash_halves:
+                if (gone or key == name) and self.__tree.get_command(key, guild=guild) is app_command:
                     self.__tree.remove_command(key, guild=guild)
 
         return cmd
 
-    def _remove_exact(self, command: Command[Any, ..., Any]) -> None:
-        # Command.update can have changed the name and aliases, but not the keys. The first remove_command
-        # is enough otherwise. Other commands with these names stay.
-        for name in (command.name, *self.all_commands):
-            if self.all_commands.get(name) is command:
-                self.remove_command(name)
+    def _find_places(self, commands: Collection[Command[Any, ..., Any]]) -> _Places:
+        names: Dict[Command[Any, ..., Any], List[str]] = {command: [] for command in commands}
+        for name, command in self.all_commands.items():
+            if command in names:
+                names[command].append(name)
+        hybrids = self.__tree._find_hybrids(cmd for cmd in commands if isinstance(cmd, (HybridCommand, HybridGroup)))
+        return {command: (names[command], hybrids.get(command, [])) for command in commands}
+
+    def _remove_commands(self, commands: Collection[Command[Any, ..., Any]]) -> None:
+        # Removes these commands, but no others with the same names. Command.update can have changed the name and
+        # aliases of a command, but not the names that the bot knows it by.
+        # A bot can have thousands of commands, so remove_command uses what was found here instead of looking again.
+        self.__places = self._find_places(commands)
+        try:
+            for command in commands:
+                # The first remove_command is enough, unless the names have changed
+                for name in (command.name, *self.__places[command][0]):
+                    if self.all_commands.get(name) is command:
+                        self.remove_command(name)
+        finally:
+            self.__places = {}
 
     def hybrid_command(
         self,
@@ -1064,13 +1084,13 @@ class BotBase(GroupMixin[None]):
 
         # remove all the commands from the module
         subcommands: _Subcommands = []
-        for cmd in self.all_commands.copy().values():
-            if self._owns_module(name, cmd.module):
-                self._remove_exact(cmd)
-                if isinstance(cmd, GroupMixin):
-                    # a roll-back adds the same group again. It has to be empty then, since setup may fill it
-                    subcommands.extend(_copy_subcommands(cmd))
-                    cmd.recursively_remove_all_commands()
+        owned = {cmd: None for cmd in self.all_commands.values() if self._owns_module(name, cmd.module)}
+        self._remove_commands(owned)
+        for cmd in owned:
+            if isinstance(cmd, GroupMixin):
+                # a roll-back adds the same group again. It has to be empty then, since setup may fill it
+                subcommands.extend(_copy_subcommands(cmd))
+                cmd.recursively_remove_all_commands()
 
         # remove all the listeners from the module
         for event_list in self.extra_events.copy().values():

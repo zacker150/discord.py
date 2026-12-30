@@ -381,7 +381,8 @@ class Cog(metaclass=CogMeta):
                     if isinstance(app_command, app_commands.Group):
                         for child in app_command.walk_commands():
                             app_command_refs[child.qualified_name] = child
-                            if hasattr(child, '__commands_is_hybrid_app_command__') and child.qualified_name in lookup:
+                            # Hybrid groups and the commands in them
+                            if hasattr(child, 'wrapped') and child.qualified_name in lookup:
                                 child.wrapped = lookup[child.qualified_name]  # type: ignore
 
                     if self.__cog_app_commands_group__:
@@ -761,9 +762,7 @@ class Cog(metaclass=CogMeta):
         # Removes whatever _inject added, and nothing that belongs to someone else
         cls = self.__class__
 
-        for command in self.__cog_commands__:
-            if command.parent is None:
-                bot._remove_exact(command)
+        bot._remove_commands([command for command in self.__cog_commands__ if command.parent is None])
 
         if self.__cog_app_commands_group__:
             bot.tree._remove_exact(self.__cog_app_commands_group__, guild=guild, guilds=guilds)
