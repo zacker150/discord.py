@@ -1,11 +1,12 @@
 """How a client connects, resumes, reconnects and closes, against a fake Discord. Grouped by the bug that a test is for."""
 
 import asyncio
+import json
 
 import pytest
 import pytest_asyncio
 
-from fake_gateway_server import DEFAULT, HEARTBEAT, RECONNECT, RESUME_HOST, FakeGateway, ended, settle, until
+from fake_gateway_server import DEFAULT, HEARTBEAT, RECONNECT, RESUME_HOST, Client, FakeGateway, ended, settle, until
 
 
 @pytest_asyncio.fixture
@@ -59,14 +60,45 @@ async def test_close_ends_the_session_at_discord(gateway):
 # HeartbeatReplyQueued: the client waits for the limit on sending before it answers a heartbeat request, and reads nothing
 
 
+async def reach_the_limit(client):
+    for _ in range(200):
+        if client.is_ws_ratelimited():
+            return
+        await client.change_presence()
+    raise AssertionError('200 messages, and the client is not rate limited')
+
+
 @pytest.mark.asyncio
 async def test_heartbeat_request_is_answered_while_ratelimited(gateway):
     client = gateway.client()
     task, connection = await gateway.connected(client)
-    while not client.is_ws_ratelimited():
-        await client.change_presence()
+    await reach_the_limit(client)
 
     before = connection.heartbeats
     await connection.send(HEARTBEAT)
     await until(lambda: connection.heartbeats > before, 'the heartbeat')
+    await closed(client, task)
+
+
+@pytest.mark.parametrize('ratelimited', [False, True])
+@pytest.mark.asyncio
+async def test_answer_to_a_heartbeat_request_is_a_debug_event(gateway, ratelimited):
+    class Listening(Client):
+        sent = []
+
+        async def on_socket_raw_send(self, payload):
+            self.sent.append(json.loads(payload))
+
+    client = gateway.client(Listening, enable_debug_events=True)
+    task, connection = await gateway.connected(client)
+    if ratelimited:
+        await reach_the_limit(client)
+    await settle()
+    client.sent.clear()
+
+    before = connection.heartbeats
+    await connection.send(HEARTBEAT)
+    await until(lambda: connection.heartbeats > before, 'the heartbeat')
+    await settle()
+    assert client.sent == [connection.received[-1]]
     await closed(client, task)
