@@ -100,7 +100,11 @@ async def test_waiting_commands_run_in_order_although_new_ones_arrive():
         bot.finish(user - 3)
         await invoke(bot, 'text', 'work', user)
     assert bot.order == list(range(1, 18))
+    for user in (17, 18, 19):
+        await end(bot, user)
+    assert bot.order == list(range(1, 20))
     assert bot.most == 1
+    assert slots(work) == {}
 
 
 @pytest.mark.parametrize('reason', ['refused', 'check', 'before_invoke'])
@@ -210,6 +214,39 @@ async def test_prepare_override_that_fails_gives_the_slot_back(kind):
     for user in (1, 4):
         await end(bot, user)
     assert slots(command) == slots(inner) == {}
+
+
+@pytest.mark.asyncio
+async def test_prepare_override_of_a_group_that_fails_gives_the_slot_back():
+    class Late(commands.Group):
+        async def prepare(self, ctx):
+            await super().prepare(ctx)
+            if ctx.author.id == 1:
+                raise commands.CommandError
+            if ctx.author.id == 2:
+                asyncio.current_task().cancel()
+                await asyncio.sleep(0)
+
+    bot = await FakeBot.create()
+
+    @bot.group(cls=Late)
+    @commands.max_concurrency(1)
+    async def work(ctx):
+        bot.order.append(ctx.author.id)
+
+    @work.command()
+    async def child(ctx):
+        # The group has given its slot back before its subcommand starts
+        assert slots(work) == {}
+        await bot.body(ctx)
+
+    for user in (1, 2, 3, 4):
+        await invoke(bot, 'text', 'work child', user)
+    assert bot.running == {3, 4}
+    assert [user for user, _ in bot.errors] == [1]
+    for user in (3, 4):
+        await end(bot, user)
+    assert slots(work) == {}
 
 
 @pytest.mark.asyncio
@@ -378,6 +415,8 @@ async def test_waiter_that_is_cancelled_after_its_turn_came_passes_the_slot_on(k
     asyncio.get_running_loop().call_soon(bot.tasks[2].cancel)
     await settle()
     assert bot.running == {3}
+    await end(bot, 3)
+    assert slots(work) == {}
 
 
 @pytest.mark.asyncio
@@ -884,6 +923,11 @@ async def test_message_that_waited_is_measured_by_the_time_it_was_sent():
 async def test_simultaneous_uses_share_a_dynamic_cooldown():
     bot = await FakeBot.create()
     ready = asyncio.Event()
+    errors = []
+
+    @bot.tree.error
+    async def on_error(interaction, error):
+        errors.append(type(error))
 
     async def factory(interaction):
         await ready.wait()
@@ -899,6 +943,7 @@ async def test_simultaneous_uses_share_a_dynamic_cooldown():
     ready.set()
     await settle()
     assert bot.order == ['work']
+    assert errors == [app_commands.CommandOnCooldown] * 4
 
 
 @pytest.mark.parametrize('slow', ['key', 'factory'])
