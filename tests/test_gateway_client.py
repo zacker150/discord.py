@@ -16,15 +16,18 @@ from discord.gateway import KeepAliveHandler
 from fake_gateway_server import (
     DEFAULT,
     HEARTBEAT,
+    IDENTIFY,
     RECONNECT,
     RESUME,
     RESUME_HOST,
     Client,
     FakeGateway,
     ShardedClient,
+    drop,
     ended,
     refuse_login,
     settle,
+    silent,
     until,
 )
 
@@ -152,6 +155,30 @@ async def test_closing_goes_on_when_async_with_is_cancelled(gateway, cls):
     await ended(closing, 'close()')
     await ended(task, 'start() to return')
     await until(lambda: not connection.open, 'the connection to close')
+
+
+# NoSocketYet: connect() dies of an AttributeError if the very first connection ends before HELLO
+
+
+@pytest.mark.asyncio
+async def test_first_connection_dropped_before_hello(gateway):
+    gateway.plans = [drop(4000)]
+    client = gateway.client()
+    task, _ = await gateway.connected(client)
+
+    assert gateway.live[0].login == IDENTIFY
+    await closed(client, task)
+
+
+@pytest.mark.asyncio
+async def test_close_while_waiting_for_the_first_hello(gateway):
+    gateway.hosts[DEFAULT] = silent
+    client = gateway.client()
+    task = gateway.start(client)
+    await (await gateway.connection(1)).client_reads()
+
+    await closed(client, task)
+    assert gateway.history == [DEFAULT]
 
 
 # DispatchAfterClose: connect() dies of an AttributeError if it dispatches an event after close()
