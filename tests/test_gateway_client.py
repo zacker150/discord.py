@@ -867,8 +867,8 @@ async def test_sharded_client_restarts_after_a_cancelled_start(gateway):
     for _ in range(2):
         task, _ = await gateway.connected(client)
         task.cancel()
-        await asyncio.wait([task])
-        await client.close()
+        await until(task.done, 'start() to end')
+        await close(client)
         reopen(client)
 
     task, connection = await gateway.connected(client)
@@ -1151,8 +1151,8 @@ async def test_sharded_client_between_clear_and_start(gateway):
 
     client.dispatch('song_end')
     await until(lambda: client.songs == 1, 'on_song_end')
-    await client.close()
-    await client.close()
+    await close(client)
+    await close(client)
 
 
 @pytest.mark.parametrize(
