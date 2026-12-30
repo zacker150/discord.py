@@ -229,9 +229,9 @@ State counts of failing configs vary between runs, because TLC stops at the firs
 | `MutantNoReuse` | `ModalStore` | `SubmissionReachesModal` violated | 230 | 2 s |
 | `MutantForgetUsers` | `ModalStore` | `SubmissionReachesModal` violated | 1,983 | 2 s |
 | `MutantNoFinishedCheck` | `ModalStore` | `NothingLeft` violated | 103 | 3 s |
-| `MutantDropTooEarly` | `ModalStore` | `SubmissionReachesModal` violated | 1,733 | 6 s |
-| `MutantKeepReplaced` | `ModalStore` | `KeptWhileReachable` violated | 100 | 6 s |
-| `MutantOneEntry` | `ModalStore` | `SubmissionReachesModal` violated | 6,732 | 8 s |
+| `MutantDropTooEarly` | `ModalStore` | `SubmissionReachesModal` violated | 1,733 | 3 s |
+| `MutantKeepReplaced` | `ModalStore` | `KeptWhileReachable` violated | 100 | 2 s |
+| `MutantOneEntry` | `ModalStore` | `SubmissionReachesModal` violated | 6,732 | 5 s |
 
 `Limit*` shows a known limit in the fixed design. `Mutant*` is the fixed design with a mistake made on purpose, for
 properties that no bug here violates. In the configs that pass, every action is taken, with one exception:
