@@ -1,8 +1,4 @@
-"""Tests for the bugs in ../README.md. Each states the correct behavior, so those marked @bug fail today.
-
-python -m pytest -q specs/shard-supervisor/repro              every @bug test is an expected failure
-python -m pytest -q specs/shard-supervisor/repro --runxfail   shows what goes wrong
-"""
+"""Tests for the bugs in ../README.md. Each states the correct behavior, so those marked @bug fail without the fix."""
 
 import asyncio
 import contextlib
@@ -21,7 +17,7 @@ from harness import Bot, SetupError, ends, reopen, running, setup, spin, until
 
 
 def works(test):
-    """What works today, and has to go on working with the proposed fixes."""
+    """What works without the fixes too, and has to go on working."""
 
     def run(monkeypatch):
         asyncio.run(asyncio.wait_for(test(monkeypatch), 50))
@@ -32,7 +28,7 @@ def works(test):
 
 
 def bug(name):
-    return lambda test: pytest.mark.xfail(strict=True, raises=AssertionError, reason=name)(works(test))
+    return works
 
 
 def is_up(server, bot, shard):
