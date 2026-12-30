@@ -11,6 +11,7 @@ import contextlib
 import copy
 import functools
 import gc
+import io
 import logging
 import pickle
 import time
@@ -29,6 +30,7 @@ APP, GUILD, CHANNEL, USER = 20, 33, 22, 44
 JSON = {'Content-Type': 'application/json'}
 CALLBACK = ('POST', '/interactions/.*/callback')
 FOLLOWUP = ('POST', f'/webhooks/{APP}/.*')
+INVALID = (400, JSON, {'code': 50035, 'message': 'Invalid Form Body'})
 
 
 def fake_clock(test):
@@ -273,7 +275,104 @@ async def test_refusal_after_the_response_time_stays_not_found():
         assert isinstance(await outcome(response.send_message('hi')), discord.NotFound)
 
 
+# ---- Context.send while another task answers (SendRoute) ----
+
+
+@pytest.mark.parametrize('winner', [name for name in RESPONSES if name != 'edit'])
+@fake_clock
+async def test_send_follows_up_if_another_response_wins(winner):
+    async with World(refused=[40060]) as w:
+        ctx = await w.context()
+        results = await asyncio.gather(outcome(RESPONSES[winner](ctx.interaction.response)), outcome(ctx.send('the answer')))
+        assert results == ['returned', 'returned']
+        assert w.shown()[-1] == 'the answer'
+
+
+@pytest.mark.parametrize('how', ['file', 'files'])
+@fake_clock
+async def test_send_that_follows_up_sends_the_whole_file(how):
+    async with World(refused=[40060]) as w:
+        ctx = await w.context()
+        file = discord.File(io.BytesIO(b'data'), 'f.txt')
+        kwargs = {'file': file} if how == 'file' else {'files': [file]}
+        _, result = await asyncio.gather(ctx.defer(), outcome(ctx.send('the answer', **kwargs)))
+        assert result == 'returned'
+        uploads = [content for request in w.rest.requests for _, content in request.files.values()]
+        assert uploads == [b'data', b'data']  # the refused request and the follow-up
+
+
+@pytest.mark.parametrize('winner', ['defer', 'message'])
+@fake_clock
+async def test_private_send_that_loses_is_not_published(winner):
+    """Guard. After a public defer the follow-up would be public."""
+    async with World(refused=[40060]) as w:
+        ctx = await w.context()
+        _, error = await asyncio.gather(
+            RESPONSES[winner](ctx.interaction.response), outcome(ctx.send('secret', ephemeral=True))
+        )
+        assert isinstance(error, discord.HTTPException) and error.code == 40060
+        assert w.shown() == (['hi'] if winner == 'message' else [])
+
+
+async def typing_then_send(ctx):
+    async with ctx.typing():
+        await ctx.send('progress')
+
+
+async def defer_then_send(ctx):
+    await ctx.defer()
+    await ctx.send('progress')
+
+
+@pytest.mark.parametrize('call', [lambda ctx: ctx.send('progress'), typing_then_send, defer_then_send])
+@fake_clock
+async def test_private_defer_keeps_its_private_followup(call):
+    """Guard. The first follow-up after a private defer is private. A public call must not use it up."""
+    async with World(refused=[40060]) as w:
+        ctx = await w.context()
+
+        async def command():
+            await ctx.defer(ephemeral=True)
+            await asyncio.sleep(1)
+            await ctx.send('secret')
+
+        result, error = await asyncio.gather(outcome(command()), outcome(call(ctx)))
+        assert result == 'returned'
+        assert is_plain_refusal(error)
+        assert w.shown() == ['(private) secret']
+
+
 # ---- one event that is delivered twice ----
+
+
+@pytest.mark.parametrize('fault', [None, 'invalid'])
+@pytest.mark.parametrize('first', ['send', 'defer', 'typing'])
+@fake_clock
+async def test_second_delivery_shows_nothing(first, fault):
+    """Guard. 40060 means that a response was accepted, but not that it was this one's."""
+    # `fault` is the answer to the second delivery's first request. The error handler can't answer either
+    async with World(refused=[40060] * (1 if fault else 2)) as w:
+
+        @w.bot.hybrid_command()
+        async def go(ctx):
+            if first != 'send':
+                await getattr(ctx, first)()
+            await ctx.send('the answer')
+
+        @go.error
+        async def go_error(ctx, error):
+            await ctx.send('sorry')
+
+        interaction = w.interaction()
+        twin = w.again(interaction)
+        if fault:
+            await interaction.response.send_message('the answer')
+            w.rest.plans.append(Fault(INVALID))
+        else:
+            await dispatch(w.bot, interaction)
+        await dispatch(w.bot, twin, raises=[commands.CommandInvokeError])
+        assert w.shown() == ['the answer']
+        assert not twin.response.is_done()
 
 
 @fake_clock
