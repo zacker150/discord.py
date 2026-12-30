@@ -287,6 +287,7 @@ def no_errors_in_background(expected=()):
 
     `expected` are the types of those that belong to the test.
     """
+    gc.collect()  # an earlier test that failed may have left some
     records = []
     handler = logging.Handler(logging.ERROR)
     handler.emit = records.append
