@@ -25,6 +25,7 @@ DEALINGS IN THE SOFTWARE.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import datetime
 import functools
 import inspect
@@ -32,6 +33,7 @@ from typing import (
     TYPE_CHECKING,
     Any,
     Callable,
+    ClassVar,
     Dict,
     Generator,
     Generic,
@@ -257,8 +259,68 @@ def wrap_callback(coro: Callable[P, Coro[T]], /) -> Callable[P, Coro[Optional[T]
     return wrapped
 
 
+class _Invocation:
+    """Owns the max_concurrency slot of one invocation of a command, from prepare to the end of the callback.
+
+    Leaving the context manager releases it if that has not happened yet, whatever happened since prepare acquired it.
+    """
+
+    __slots__ = ('command', 'ctx', '_claimed', '_held')
+
+    # The invocation whose Command.prepare runs in this task. Not kept in the Context, since
+    # hooks, callbacks and overrides of prepare can invoke other commands with the same one.
+    _preparing: ClassVar[contextvars.ContextVar[Optional[_Invocation]]] = contextvars.ContextVar(
+        'discord_ext_commands_preparing', default=None
+    )
+
+    def __init__(self, command: Command[Any, ..., Any], ctx: Context[Any]) -> None:
+        self.command: Command[Any, ..., Any] = command
+        self.ctx: Context[Any] = ctx
+        self._claimed: bool = False
+        self._held: Optional[Tuple[MaxConcurrency, Context[Any]]] = None
+
+    @classmethod
+    def claim(cls, command: Command[Any, ..., Any], ctx: Context[Any]) -> _Invocation:
+        """The invocation that a call of Command.prepare acquires for."""
+        invocation = cls._preparing.get()
+        if invocation is None or invocation.command is not command or invocation._claimed:
+            # prepare was called directly, maybe inside of the command's own prepare. Then the caller has to release
+            invocation = cls(command, ctx)
+        invocation._claimed = True
+        return invocation
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *args: Any) -> None:
+        await self.release()
+
+    async def prepare(self) -> None:
+        previous = self._preparing.get()
+        self._preparing.set(self)
+        try:
+            await self.command.prepare(self.ctx)
+        finally:
+            self._preparing.set(previous)
+
+    async def acquire(self, limiter: MaxConcurrency, ctx: Context[Any]) -> None:
+        # For this application, context can be duck-typed as a Message
+        await limiter.acquire(ctx)
+        self._held = (limiter, ctx)
+
+    async def release(self) -> None:
+        held, self._held, self._claimed = self._held, None, False
+        if held is not None:
+            limiter, ctx = held
+            await limiter.release(ctx)
+
+
 def hooked_wrapped_callback(
-    command: Command[Any, ..., Any], ctx: Context[BotT], coro: Callable[P, Coro[T]], /
+    command: Command[Any, ..., Any],
+    ctx: Context[BotT],
+    coro: Callable[P, Coro[T]],
+    invocation: Optional[_Invocation] = None,
+    /,
 ) -> Callable[P, Coro[Optional[T]]]:
     @functools.wraps(coro)
     async def wrapped(*args: P.args, **kwargs: P.kwargs) -> Optional[T]:
@@ -274,8 +336,11 @@ def hooked_wrapped_callback(
             ctx.command_failed = True
             raise CommandInvokeError(exc) from exc
         finally:
-            if command._max_concurrency is not None:
-                await command._max_concurrency.release(ctx.message)
+            if invocation is not None:
+                await invocation.release()
+            elif command._max_concurrency is not None:
+                # An override of invoke that called prepare directly
+                await command._max_concurrency.release(ctx)
 
             await command.call_after_hooks(ctx)
         return ret
@@ -601,7 +666,13 @@ class Command(_BaseCommand, Generic[CogT, P, T]):
         # Decorators above the command, add_check and remove_check can have changed these, which __init__ knows nothing about
         checks = self.checks.copy()
         cog = self.cog
+        buckets, max_concurrency = self._buckets, self._max_concurrency
         self.__init__(self.callback, **dict(self.__original_kwargs__, **kwargs))
+        # Keep the state of the limiters. A decorator below the command takes precedence over kwargs.
+        if 'cooldown' not in kwargs or hasattr(self.callback, '__commands_cooldown__'):
+            self._buckets = buckets
+        if 'max_concurrency' not in kwargs or hasattr(self.callback, '__commands_max_concurrency__'):
+            self._max_concurrency = max_concurrency
         self.cog = cog
         # Checks of decorators below the command take precedence over kwargs
         if 'checks' not in kwargs or hasattr(self.callback, '__commands_checks__'):
@@ -635,9 +706,9 @@ class Command(_BaseCommand, Generic[CogT, P, T]):
         other.extras = self.extras
         if self.checks != other.checks:
             other.checks = self.checks.copy()
-        if self._buckets.valid and not other._buckets.valid:
+        if self._buckets.valid:
             other._buckets = self._buckets.copy()
-        if self._max_concurrency and self._max_concurrency != other._max_concurrency:
+        if self._max_concurrency is not None:
             other._max_concurrency = self._max_concurrency.copy()
 
         try:
@@ -949,14 +1020,17 @@ class Command(_BaseCommand, Generic[CogT, P, T]):
         if hook is not None:
             await hook(ctx)
 
+    def _get_cooldown_time(self, ctx: Context[BotT]) -> float:
+        dt = ctx.message.edited_at or ctx.message.created_at
+        return dt.replace(tzinfo=datetime.timezone.utc).timestamp()
+
     def _prepare_cooldowns(self, ctx: Context[BotT]) -> None:
         if self._buckets.valid:
-            dt = ctx.message.edited_at or ctx.message.created_at
-            current = dt.replace(tzinfo=datetime.timezone.utc).timestamp()
+            current = self._get_cooldown_time(ctx)
             bucket = self._buckets.get_bucket(ctx, current)
             if bucket is not None:
                 retry_after = bucket.update_rate_limit(current)
-                if retry_after:
+                if retry_after is not None:
                     raise CommandOnCooldown(bucket, retry_after, self._buckets.type)  # type: ignore
 
     async def prepare(self, ctx: Context[BotT], /) -> None:
@@ -965,11 +1039,11 @@ class Command(_BaseCommand, Generic[CogT, P, T]):
         if not await self.can_run(ctx):
             raise CheckFailure(f'The check functions for command {self.qualified_name} failed.')
 
-        if self._max_concurrency is not None:
-            # For this application, context can be duck-typed as a Message
-            await self._max_concurrency.acquire(ctx)
-
+        invocation = _Invocation.claim(self, ctx)
         try:
+            if self._max_concurrency is not None:
+                await invocation.acquire(self._max_concurrency, ctx)
+
             if self.cooldown_after_parsing:
                 await self._parse_arguments(ctx)
                 self._prepare_cooldowns(ctx)
@@ -979,8 +1053,7 @@ class Command(_BaseCommand, Generic[CogT, P, T]):
 
             await self.call_before_hooks(ctx)
         except:
-            if self._max_concurrency is not None:
-                await self._max_concurrency.release(ctx)
+            await invocation.release()
             raise
 
     def is_on_cooldown(self, ctx: Context[BotT], /) -> bool:
@@ -1003,11 +1076,10 @@ class Command(_BaseCommand, Generic[CogT, P, T]):
         if not self._buckets.valid:
             return False
 
-        bucket = self._buckets.get_bucket(ctx)
+        current = self._get_cooldown_time(ctx)
+        bucket = self._buckets.get_bucket(ctx, current)
         if bucket is None:
             return False
-        dt = ctx.message.edited_at or ctx.message.created_at
-        current = dt.replace(tzinfo=datetime.timezone.utc).timestamp()
         return bucket.get_tokens(current) == 0
 
     def reset_cooldown(self, ctx: Context[BotT], /) -> None:
@@ -1023,7 +1095,7 @@ class Command(_BaseCommand, Generic[CogT, P, T]):
             The invocation context to reset the cooldown under.
         """
         if self._buckets.valid:
-            bucket = self._buckets.get_bucket(ctx)
+            bucket = self._buckets.get_bucket(ctx, self._get_cooldown_time(ctx))
             if bucket is not None:
                 bucket.reset()
 
@@ -1048,25 +1120,25 @@ class Command(_BaseCommand, Generic[CogT, P, T]):
             If this is ``0.0`` then the command isn't on cooldown.
         """
         if self._buckets.valid:
-            bucket = self._buckets.get_bucket(ctx)
+            current = self._get_cooldown_time(ctx)
+            bucket = self._buckets.get_bucket(ctx, current)
             if bucket is None:
                 return 0.0
-            dt = ctx.message.edited_at or ctx.message.created_at
-            current = dt.replace(tzinfo=datetime.timezone.utc).timestamp()
             return bucket.get_retry_after(current)
 
         return 0.0
 
     async def invoke(self, ctx: Context[BotT], /) -> None:
-        await self.prepare(ctx)
+        async with _Invocation(self, ctx) as invocation:
+            await invocation.prepare()
 
-        # terminate the invoked_subcommand chain.
-        # since we're in a regular command (and not a group) then
-        # the invoked subcommand is None.
-        ctx.invoked_subcommand = None
-        ctx.subcommand_passed = None
-        injected = hooked_wrapped_callback(self, ctx, self.callback)  # type: ignore
-        await injected(*ctx.args, **ctx.kwargs)  # type: ignore
+            # terminate the invoked_subcommand chain.
+            # since we're in a regular command (and not a group) then
+            # the invoked subcommand is None.
+            ctx.invoked_subcommand = None
+            ctx.subcommand_passed = None
+            injected = hooked_wrapped_callback(self, ctx, self.callback, invocation)  # type: ignore
+            await injected(*ctx.args, **ctx.kwargs)  # type: ignore
 
     async def reinvoke(self, ctx: Context[BotT], /, *, call_hooks: bool = False) -> None:
         ctx.command = self
@@ -1630,21 +1702,22 @@ class Group(GroupMixin[CogT], Command[CogT, P, T]):
         ctx.invoked_subcommand = None
         ctx.subcommand_passed = None
         early_invoke = not self.invoke_without_command
-        if early_invoke:
-            await self.prepare(ctx)
+        async with _Invocation(self, ctx) as invocation:
+            if early_invoke:
+                await invocation.prepare()
 
-        view = ctx.view
-        previous = view.index
-        view.skip_ws()
-        trigger = view.get_word()
+            view = ctx.view
+            previous = view.index
+            view.skip_ws()
+            trigger = view.get_word()
 
-        if trigger:
-            ctx.subcommand_passed = trigger
-            ctx.invoked_subcommand = self.all_commands.get(trigger, None)
+            if trigger:
+                ctx.subcommand_passed = trigger
+                ctx.invoked_subcommand = self.all_commands.get(trigger, None)
 
-        if early_invoke:
-            injected = hooked_wrapped_callback(self, ctx, self.callback)  # type: ignore
-            await injected(*ctx.args, **ctx.kwargs)  # type: ignore
+            if early_invoke:
+                injected = hooked_wrapped_callback(self, ctx, self.callback, invocation)  # type: ignore
+                await injected(*ctx.args, **ctx.kwargs)  # type: ignore
 
         ctx.invoked_parents.append(ctx.invoked_with)  # type: ignore
 
