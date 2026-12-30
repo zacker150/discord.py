@@ -133,6 +133,9 @@ Connecting, reconnecting and closing:
   number is invalid (close codes 4009 and 4007). The client tried to resume it forever.
 - Notice Discord's close code if the connection is already going down. The client
   reconnected after errors such as an invalid token.
+- End :meth:`Client.start` with :exc:`ConnectionClosed` if the connection is lost and
+  ``reconnect`` is ``False``. The client reconnected anyway. It still does when Discord
+  asks for it.
 
 .. _vp2p7p1:
 

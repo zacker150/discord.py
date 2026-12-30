@@ -729,7 +729,9 @@ class Client:
             If we should attempt reconnecting, either due to internet
             failure or a specific failure on Discord's part. Certain
             disconnects that lead to bad state will not be handled (such as
-            invalid sharding payloads or bad tokens).
+            invalid sharding payloads or bad tokens). If this is ``False``,
+            the client still reconnects when Discord asks it to, or when
+            Discord invalidates the session.
 
         Raises
         -------
@@ -774,6 +776,11 @@ class Client:
                 self.dispatch('disconnect')
                 if self.is_closed():
                     return
+                if e.lost is not None and not reconnect:
+                    await self.close()
+                    if e.lost.code == 1000:
+                        return
+                    raise e.lost from None
                 logged_in = ws is not None and ws._logged_in
                 refused = ws_params.get('resume', False) and not e.resume
                 next_attempt(logged_in, e.resume)
@@ -885,7 +892,9 @@ class Client:
             If we should attempt reconnecting, either due to internet
             failure or a specific failure on Discord's part. Certain
             disconnects that lead to bad state will not be handled (such as
-            invalid sharding payloads or bad tokens).
+            invalid sharding payloads or bad tokens). If this is ``False``,
+            the client still reconnects when Discord asks it to, or when
+            Discord invalidates the session.
 
         Raises
         -------
@@ -932,7 +941,9 @@ class Client:
             If we should attempt reconnecting, either due to internet
             failure or a specific failure on Discord's part. Certain
             disconnects that lead to bad state will not be handled (such as
-            invalid sharding payloads or bad tokens).
+            invalid sharding payloads or bad tokens). If this is ``False``,
+            the client still reconnects when Discord asks it to, or when
+            Discord invalidates the session.
         log_handler: Optional[:class:`logging.Handler`]
             The log handler to use for the library's logger. If this is ``None``
             then the library will not set up anything logging related. Logging

@@ -173,6 +173,9 @@ class Shard:
             try:
                 await self.ws.poll_event()
             except ReconnectWebSocket as e:
+                if e.lost is not None and not self._reconnect:
+                    await self._handle_disconnect(e.lost)
+                    break
                 etype = EventType.resume if e.resume else EventType.identify
                 self._queue_put(EventItem(etype, self, e))
                 break
@@ -203,6 +206,8 @@ class Shard:
         except self._handled_exceptions as e:
             await self._handle_disconnect(e)
         except ReconnectWebSocket as e:
+            if e.lost is not None and not self._reconnect:
+                return await self._handle_disconnect(e.lost)
             _log.debug('Somehow got a signal to %s while trying to %s shard ID %s.', e.op, exc.op, self.id)
             op = EventType.resume if e.resume else EventType.identify
             self._queue_put(EventItem(op, self, e))

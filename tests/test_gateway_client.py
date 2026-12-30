@@ -18,6 +18,7 @@ from fake_gateway_server import (
     DEFAULT,
     HEARTBEAT,
     IDENTIFY,
+    INVALID_SESSION,
     RECONNECT,
     RESUME,
     RESUME_HOST,
@@ -759,6 +760,58 @@ async def test_expired_session_on_a_dying_connection_is_not_resumed(gateway, end
     await closed(client, task)
 
 
+# ReconnectFalseIgnored: connect(reconnect=False) reconnects after a lost connection
+
+
+@pytest.mark.parametrize('cls', [Client, ShardedClient])
+@pytest.mark.parametrize('how', [4000, 4007, 4009, 'network', 'silence'])
+@pytest.mark.asyncio
+async def test_lost_connection_ends_start_without_reconnect(gateway, how, cls):
+    client = gateway.client(cls, shard_count=1)
+    task, connection = await gateway.connected(client, reconnect=False)
+    await settle()
+    if isinstance(how, int):
+        await connection.close(how)
+    elif how == 'network':
+        connection.abort()
+    else:
+        gateway.skip(61)
+
+    with pytest.raises(discord.ConnectionClosed) as caught:
+        await ended(task, 'start() to raise')
+    if isinstance(how, int):
+        assert caught.value.code == how
+    assert client.is_closed()
+    assert gateway.history == [DEFAULT]
+
+
+@pytest.mark.parametrize('cls', [Client, ShardedClient])
+@pytest.mark.asyncio
+async def test_connection_lost_before_the_login_ends_start_without_reconnect(gateway, cls):
+    # Discord asks for a reconnect, which is followed. The next connection is lost
+    client = gateway.client(cls, shard_count=1)
+    task, first = await gateway.connected(client, reconnect=False)
+    gateway.hosts[RESUME_HOST] = drop(4000)
+    await first.send(RECONNECT)
+
+    with pytest.raises(discord.ConnectionClosed):
+        await ended(task, 'start() to raise')
+    assert client.is_closed()
+    assert gateway.history == [DEFAULT, RESUME_HOST]
+
+
+@pytest.mark.parametrize('cls', [Client, ShardedClient])
+@pytest.mark.asyncio
+async def test_start_without_reconnect_returns_after_code_1000(gateway, cls):
+    client = gateway.client(cls, shard_count=1)
+    task, connection = await gateway.connected(client, reconnect=False)
+    await connection.close(1000)
+
+    await ended(task, 'start() to return')
+    assert client.is_closed()
+    assert gateway.history == [DEFAULT]
+
+
 # CloseCalledTwice: connect() calls the bot's own close() again after the bot closed itself
 
 
@@ -853,6 +906,18 @@ async def test_session_is_resumed_after_a_fallback_was_dropped(gateway):
     second, third = await gateway.connection(2, login=True), await gateway.connection(3, login=True)
     assert second.login == IDENTIFY
     assert third.data(RESUME)[0]['session_id'] == gateway.sessions[0].id
+    await closed(client, task)
+
+
+@pytest.mark.parametrize('request_', [RECONNECT, INVALID_SESSION], ids=['RECONNECT', 'INVALID_SESSION'])
+@pytest.mark.asyncio
+async def test_discord_can_ask_for_a_reconnect_without_reconnect(gateway, request_):
+    client = gateway.client()
+    task, first = await gateway.connected(client, reconnect=False)
+    await first.send(request_, False)
+
+    second = await gateway.connection(2, login=True)
+    assert second.login == (RESUME if request_ == RECONNECT else IDENTIFY)
     await closed(client, task)
 
 

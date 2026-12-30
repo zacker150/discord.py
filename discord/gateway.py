@@ -75,9 +75,11 @@ if TYPE_CHECKING:
 class ReconnectWebSocket(Exception):
     """Signals to safely reconnect the websocket."""
 
-    def __init__(self, shard_id: Optional[int], *, resume: bool = True) -> None:
+    def __init__(self, shard_id: Optional[int], *, resume: bool = True, lost: Optional[ConnectionClosed] = None) -> None:
         self.shard_id: Optional[int] = shard_id
         self.resume: bool = resume
+        # Set if the connection was lost, and None if Discord asked for a reconnect
+        self.lost: Optional[ConnectionClosed] = lost
         self.op: str = 'RESUME' if resume else 'IDENTIFY'
 
 
@@ -702,9 +704,10 @@ class DiscordWebSocket:
             can_handle_close = self._can_handle_close()
 
             await self.socket.close(code=4000)
+            closed = ConnectionClosed(self.socket, shard_id=self.shard_id, code=code)
             if isinstance(e, asyncio.TimeoutError):
                 _log.debug('Timed out receiving packet. Attempting a reconnect.')
-                raise ReconnectWebSocket(self.shard_id) from None
+                raise ReconnectWebSocket(self.shard_id, lost=closed) from None
 
             if code in (4007, 4009):
                 # Discord won't resume this session (invalid sequence, or timed out), so start a new one
@@ -712,13 +715,13 @@ class DiscordWebSocket:
                 self.session_id = None
                 # The next attempt reads this. With sharding also the one after it, if the next one fails
                 self.gateway = self.DEFAULT_GATEWAY
-                raise ReconnectWebSocket(self.shard_id, resume=False) from None
+                raise ReconnectWebSocket(self.shard_id, resume=False, lost=closed) from None
             if can_handle_close:
                 _log.debug('Websocket closed with %s, attempting a reconnect.', code)
-                raise ReconnectWebSocket(self.shard_id) from None
+                raise ReconnectWebSocket(self.shard_id, lost=closed) from None
             else:
                 _log.debug('Websocket closed with %s, cannot reconnect.', code)
-                raise ConnectionClosed(self.socket, shard_id=self.shard_id, code=code) from None
+                raise closed from None
 
     async def _wait_to_send(self) -> None:
         await self._rate_limiter.block()

@@ -9,8 +9,8 @@ described [below](#fixes), TLC finds no error within the limits listed under [Re
 So far, the library here has the fixes for `CloseCodeLost`, `BareFallbackUrl`, `HeartbeatReplyQueued`,
 `ThreadOutlivesLoop`, `PrivilegedLeavesOpen`, `CloseCalledTwice`, `OrphanConnection`, `DispatchAfterClose`,
 `CancelledClose`, `CloseWaitsForItself`, `CloseStepRaises`, `NoSocketYet`, `IdentifyAtResumeUrl`,
-`ResumeWithoutSession`, `NoBackoff`, `ResumeUrlForgotten`, `DeadResumeUrl`, `BackoffIgnoresClose`, `RefusedSessionLoop`
-and `CloseCodeOverwritten`.
+`ResumeWithoutSession`, `NoBackoff`, `ResumeUrlForgotten`, `DeadResumeUrl`, `BackoffIgnoresClose`, `RefusedSessionLoop`,
+`CloseCodeOverwritten` and `ReconnectFalseIgnored`.
 
 ## How it works
 
@@ -324,7 +324,7 @@ with 1. A case that doesn't end within 90 s is reported as an error.
   (`fallback_dropped_before_ready`). This is deliberate: the client always tries the session it has first, and Discord
   invalidates the session if it is gone.
 - **`connect(reconnect=False)` still reconnects when Discord asks for it** with RECONNECT or INVALID_SESSION
-  (`reconnect_false_follows_discord`). Only losses and timeouts count as failures.
+  (`reconnect_false_follows_discord`). Only losses and timeouts count as failures. The documentation of `connect()` says so.
 
 ## Known limits
 
