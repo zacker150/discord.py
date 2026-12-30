@@ -54,6 +54,7 @@ class Connection:
         self.ws = ws
         self.shard = resume_path  # Set at once for a resume, else when IDENTIFY arrives.
         self.live = True
+        self.close_code = None  # What the client closed this with, or 1006 if it just went away.
         self.ready = asyncio.Event()
 
     async def send(self, op, d=None, t=None, s=None):
@@ -72,6 +73,7 @@ class Connection:
         while True:
             msg = await self.ws.receive()
             if msg.type is not aiohttp.WSMsgType.TEXT:
+                self.close_code = self.ws.close_code
                 return
             data = msg.json()
             if data['op'] in (2, 6) and self.server.drop_logins:
@@ -238,7 +240,7 @@ async def ends(task, message, patience=PATIENCE, error=AssertionError):
 
 
 @contextlib.asynccontextmanager
-async def running(monkeypatch, shards=2, wait=True, reconnect=True, **options):
+async def running(monkeypatch, shards=2, wait=True, reconnect=True, connector=None, **options):
     """Yields (discord, bot, clock, task), where the task is `bot.start()`."""
     logging.disable(logging.CRITICAL)
     server, clock = Discord(), Clock()
@@ -251,7 +253,7 @@ async def running(monkeypatch, shards=2, wait=True, reconnect=True, **options):
         )
     monkeypatch.setattr(DiscordWebSocket, 'DEFAULT_GATEWAY', yarl.URL(server.url + '/'))
     monkeypatch.setattr(discord.shard, 'asyncio', types.SimpleNamespace(**{**vars(asyncio), 'sleep': clock.sleep}))
-    bot = Bot(intents=discord.Intents.none(), shard_count=shards)
+    bot = Bot(intents=discord.Intents.none(), shard_count=shards, connector=connector)
     await bot._async_setup_hook()
     task = asyncio.create_task(bot.start('token', reconnect=reconnect))
     try:

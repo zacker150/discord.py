@@ -1,5 +1,20 @@
+diff --git a/discord/client.py b/discord/client.py
+index 98617f2..5da8621 100644
+--- a/discord/client.py
++++ b/discord/client.py
+@@ -546,8 +546,8 @@ class Client:
+         **kwargs: Any,
+     ) -> asyncio.Task:
+         wrapped = self._run_event(coro, event_name, *args, **kwargs)
+-        # close() takes our loop away, and the connection that it ends still dispatches its disconnect
+-        loop = self._connection.loop if self.loop is MISSING else self.loop
++        # close() and clear() take our loop away, and what they end can still dispatch events
++        loop = self._connection.loop or self.loop
+         # Schedules the task
+         return loop.create_task(wrapped, name=f'discord.py: {event_name}')
+ 
 diff --git a/discord/shard.py b/discord/shard.py
-index c2fb6b63..6c5a45e5 100644
+index c2fb6b6..5e8551f 100644
 --- a/discord/shard.py
 +++ b/discord/shard.py
 @@ -45,7 +45,7 @@ from .utils import MISSING
@@ -203,7 +218,8 @@ index c2fb6b63..6c5a45e5 100644
          except Exception as e:
              self._queue_put(EventItem(EventType.terminate, self, e))
 +            return
-+        else:
+         else:
+-            self.launch()
 +            if self._closing.started:
 +                await ws.close(code=1000)
 +                return
@@ -219,8 +235,7 @@ index c2fb6b63..6c5a45e5 100644
 +        _log.debug('Got a request to %s the websocket at Shard ID %s.', exc.op, self.id)
 +        if exc.resume and self.ws.session_id is not None:
 +            await self._open(resume=True, gateway=self.ws.gateway, session=self.ws.session_id, sequence=self.ws.sequence)
-         else:
--            self.launch()
++        else:
 +            await self._open()
 +
 +    async def reconnect(self) -> None:
@@ -303,14 +318,14 @@ index c2fb6b63..6c5a45e5 100644
 +                await closing.wait(5.0)
 +                initial = False
 +                continue
++
++            if closing.started:
++                await ws.close(code=1000)
++                return
  
 -        # keep reading the shard while others connect
 -        self.__shards[shard_id] = ret = Shard(ws, self, self.__queue.put_nowait)
 -        ret.launch()
-+            if closing.started:
-+                await ws.close(code=1000)
-+                return
-+
 +            # keep reading the shard while others connect
 +            self.__shards[shard_id] = ret = Shard(ws, self, self.__queue.put_nowait)
 +            ret.launch()
@@ -388,7 +403,7 @@ index c2fb6b63..6c5a45e5 100644
  
      async def close(self) -> None:
          """|coro|
-@@ -551,21 +596,30 @@ class AutoShardedClient(Client):
+@@ -551,21 +596,32 @@ class AutoShardedClient(Client):
          Closes the connection to Discord.
          """
          if self._closing_task:
@@ -424,12 +439,14 @@ index c2fb6b63..6c5a45e5 100644
 +        await asyncio.shield(self._closing_task)
 +
 +    def clear(self) -> None:
-+        super().clear()
-+        self.__shards = {}
++        closed = self._closing_task is not None
++        super().clear()  # Raises if the client is still closing
++        if closed:
++            self.__shards = {}
  
      async def change_presence(
          self,
-@@ -619,7 +673,7 @@ class AutoShardedClient(Client):
+@@ -619,7 +675,7 @@ class AutoShardedClient(Client):
              status_value = str(status)
  
          if shard_id is None:

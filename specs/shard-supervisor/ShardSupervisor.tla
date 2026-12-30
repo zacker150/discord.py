@@ -112,7 +112,9 @@ NewConn(dial) == [logged  |-> FALSE,
                   gate    |-> IF dial = "url" THEN "url" ELSE "default"]
 
 ClientClosed == closing[cur] # "no"         \* Client.is_closed()
-HttpClosed(g) == closing[g] \in {"http", "done"}
+\* "late": the closing of opening g closed the HTTP session of the next one.
+HttpClosed(g) == \/ closing[g] \in {"http", "done"}
+                 \/ \E p \in Gens : p < g /\ closing[p] = "late"
 CloseRunning == closing[cur] \in {"voice", "shards", "http", "stuck"}
 
 \* What connect() of opening g, and Shard object o, take for "is closed".
@@ -648,10 +650,13 @@ ExitCloses ==
 \* self.__shards: the newest object of each shard.
 InShards(o) == ws[o] # 0 /\ \A p \in Objs : Id(p) = Id(o) /\ ws[p] # 0 => p <= o
 
+\* The closing of opening g uses whatever client.__shards, client.http and
+\* client.__queue are by then. After a clear(), those are the next opening's.
+
 \* `await self._connection.close()` came back: close every shard there is.
-CloseShards ==
-    /\ closing[cur] = "voice"
-    /\ closing' = [closing EXCEPT ![cur] = "shards"]
+CloseShards(g) ==
+    /\ closing[g] = "voice"
+    /\ closing' = [closing EXCEPT ![g] = "shards"]
     /\ sock' = [o \in Objs |-> IF InShards(o)
                                THEN [sock[o] EXCEPT ![ws[o]] = "closed"] ELSE sock[o]]
     /\ work' = [o \in Objs |-> IF InShards(o) /\ task[o] # 0
@@ -679,9 +684,9 @@ CloseWaitsForItself ==
                    closer, cancelled>>
 
 \* The start of `await self.http.close()`. From here on every attempt fails.
-CloseHttp ==
-    /\ closing[cur] = "shards"
-    /\ closing' = [closing EXCEPT ![cur] = "http"]
+CloseHttp(g) ==
+    /\ closing[g] = "shards"
+    /\ closing' = [closing EXCEPT ![g] = IF g = cur THEN "http" ELSE "late"]
     /\ sock' = [o \in Objs |-> [i \in Socks |->
                     IF sock[o][i] = "open" THEN "cut" ELSE sock[o][i]]]
     /\ UNCHANGED <<cur, sup, ws, conn, task, work, queue, want, user, lock,
@@ -705,13 +710,17 @@ CancelClose ==
     /\ UNCHANGED <<cur, sup, ws, sock, conn, task, work, queue, want, user, lock,
                    cancelled>>
 
-\* close() is done. The user calls clear() and start(). Logging in makes a new
-\* queue. This works only with the gateway model's fix ReopenClosedConnector.
+\* The user calls clear() and start() after close() was called. As written, the
+\* closing may still run, and then goes on in the reopened client. Fixed,
+\* clear() raises until it has ended. Logging in makes a new queue. After the
+\* closing, this works only with the gateway model's ReopenClosedConnector.
+\* On a client that nobody closed, clear() changes nothing that is modeled.
 \* Nothing reads the old queue once the old connect() has ended, nor how it
 \* ended, nor the old `conn`. Forgetting them saves TLC a lot of states.
 Reopens ==
     LET over == sup[cur].pc = "done"
-    IN  /\ closing[cur] = "done"
+    IN  /\ closing[cur] # "no"
+        /\ Is("ClearDuringClose") => ~CloseRunning
         /\ cur < Openings
         /\ cur' = cur + 1
         /\ sup' = [sup EXCEPT ![cur + 1] = SupLaunch(First(cur + 1), cur + 1),
@@ -736,7 +745,9 @@ SupStep(g) ==
 UserStep(u) ==
     \/ UserShuts(u) \/ UserDisconnected(u)
     \/ \E o \in Objs : Attempts(<<"user", u>>, o)
-CloseStep == CloseShards \/ CloseRaises \/ CloseWaitsForItself \/ CloseHttp \/ CloseEnds
+CloseStep ==
+    \/ \E g \in Gens : CloseShards(g) \/ CloseHttp(g)
+    \/ CloseRaises \/ CloseWaitsForItself \/ CloseEnds
 
 Failures == {"lost", "asked", "invalid", "error", "fatal"}
 
@@ -796,7 +807,7 @@ TypeOK ==
                             "attempt", "backoff", "close", "done"}
           /\ sup[g].why \in {"", "closed", "cancelled", "fatal", "lost",
                              "hidden", "internal", "unwanted"}
-          /\ closing[g] \in {"no", "voice", "shards", "http", "done", "broken", "stuck"}
+          /\ closing[g] \in {"no", "voice", "shards", "http", "done", "late", "broken", "stuck"}
           /\ \A q \in 1..Len(queue[g]) : queue[g][q].type \in EventTypes
     /\ ws \in [Objs -> 0..MaxSock]
     /\ sock \in [Objs -> [Socks -> SockStates]]
@@ -854,6 +865,10 @@ OldConnectIsQuiet ==
     \A g \in Gens : sup[g].pc \notin {"none", "done"} => sup[g].net <= g
 OldShardIsQuiet ==
     \A u \in Users : user[u].shard # 0 => user[u].net <= Gen(user[u].shard)
+
+\* A client that nobody closed keeps its HTTP session, and close() is the only
+\* one to touch its shards: the closing of the opening before is over.
+OpenClientWorks == closing[cur] = "no" => ~HttpClosed(cur)
 
 Quiet(g) == /\ sup[g].pc = "done"
             /\ \A u \in Users : user[u].pc \in {"idle", "done"}

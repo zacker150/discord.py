@@ -3,7 +3,7 @@
 A TLA+ model of how `discord.AutoShardedClient` (`discord/shard.py`) keeps its shards connected. TLC, the TLA+ model
 checker, tries every order in which the tasks, the user, Discord and the network can act.
 
-The code has 23 bugs. The model finds 22 of them, and all 23 also happen in the real library. With all of them fixed, TLC
+The code has 24 bugs. The model finds 23 of them, and all 24 also happen in the real library. With all of them fixed, TLC
 finds no error within the limits listed under [Results](#results).
 
 The proposed fixes build on those of the [gateway client model](#the-gateway-patch).
@@ -28,7 +28,7 @@ The proposed fixes build on those of the [gateway client model](#the-gateway-pat
 | `SocketFails`, `SocketGone`, `WorkerLoops`, `LogsIn`, `BackoffEnds` | `Shard.worker` |
 | `UserCalls`, `UserLocks`, `UserShuts`, `UserDisconnected`, `UserCancelled` | `ShardInfo.disconnect`, `reconnect`, `connect` |
 | `UserCloses`, `ExitCloses`, `CloseShards`, `CloseRaises`, `CloseWaitsForItself`, `CloseHttp`, `CloseEnds`, `CancelClose` | `close`, and `Client.__aexit__` |
-| `Reopens` | `Client.clear`, then `start` |
+| `Reopens` | `Client.clear` at any moment after `close()` was called, then `start` |
 | `HeartbeatTimeout` | `KeepAliveHandler.run`, which closes a socket that nobody reads |
 
 Everything here runs on one event loop thread. So an action runs from one `await` that really suspends to the next. The
@@ -52,6 +52,7 @@ proposed one (all of them). One WebSocket connection is a single step here: the 
 | `NobodyWaitsForAnothersBackoff` | The supervisor never sleeps for one shard while another needs it, nor after `close()` is done. |
 | `OldConnectIsQuiet` | A `connect()` from before `clear()` doesn't touch the reopened client. |
 | `OldShardIsQuiet` | Nor does a `ShardInfo` from before `clear()`. |
+| `OpenClientWorks` | A client that nobody closed keeps its HTTP session. |
 | `NothingLeftOpen` | When the client is closed and all calls have ended, the library has closed every socket. |
 | `BoundsAreEnough`, `TypeOK` | Checks on the model itself: it never runs out of ids, and its variables make sense. |
 | `LaunchFinishes` (liveness) | Every shard gets launched, unless the client stops. |
@@ -98,14 +99,15 @@ Every bug has at least one test in `repro/` that names it.
 | `CancelledDisconnect` | Nobody reads the shard any more, but its socket stays open and `is_closed()` is false. | 134-136 | `disconnect()` is cancelled in the first event loop round after its call. | `NoOrphans` | low |
 | `OldOpeningSurvives` | Two `connect()` loops run for one client and share its queue. | 519-541 | `close()`, `clear()` and `start()` while the old `connect()` is still in a `before_identify_hook`. | `OldConnectIsQuiet` | low |
 | `OldShardSurvives` | The shard gets a second socket that nothing closes. | 216, 271-288 | `connect()` on a `ShardInfo` from before `clear()`. | `OldShardIsQuiet` | low |
+| `ClearDuringClose` | The old closing goes on in the reopened client. It closes the new shards and the new HTTP session, and ends the new `connect()`, while `is_closed()` is false. | 554-564, `client.py:827` | `clear()` and `start()` while `close()` still runs in another task, for example while voice disconnects. | `OpenClientWorks` | low |
 | `PresenceDuringLaunch` | `change_presence()` raises `RuntimeError: dictionary changed size during iteration`. | 617 | A shard is launched while `change_presence()` waits for the send limit. | not in the model | low |
 
 `CloseWaitsForItself` isn't in this table because the code as written doesn't have it. The `asyncio.shield` that fixes
 `CancelledCloseStopsHalfway` would add it: a `Translator.unload` that awaits `client.close()` would make the closing wait for
 itself forever. It has a config and a fix like the others.
 
-Reopening a closed client works only with the gateway patch, so `OldOpeningSurvives` and `OldShardSurvives` can't be reached
-in the release today. Their tests put the missing piece in place.
+Reopening after `close()` has finished works only with the gateway patch, so `OldOpeningSurvives` and `OldShardSurvives` can't be
+reached in the release today. Their tests put the missing piece in place.
 
 ### Smallest fixes
 
@@ -134,17 +136,23 @@ The model's `Is(...)` branches describe exactly these.
 | `OrphanConnection` | The worker closes its connection when it ends with an error. |
 | `CancelledDisconnect` | Close the socket in a shielded task. |
 | `OldOpeningSurvives` | `connect()` and the launch keep the "closing" token of their own opening, which the gateway patch adds. |
-| `OldShardSurvives` | So does a `Shard`. `clear()` also forgets the old shards. |
+| `OldShardSurvives` | So does a `Shard`. `clear()` also forgets the old shards, but only after a completed `close()`. |
+| `ClearDuringClose` | `clear()` raises `ClientException` while the closing runs, and changes nothing. The gateway patch does that. |
 | `PresenceDuringLaunch` | Iterate over a copy. |
 | `CloseWaitsForItself` | `close()` returns at once if the closing task itself calls it. |
 
-`repro/proposed_fixes.patch` has all of them as one change to `discord/shard.py`. It isn't applied.
+`repro/proposed_fixes.patch` has all of them as one change to `discord/shard.py`, and one line in `discord/client.py`. It
+isn't applied.
 
 ### The gateway patch
 
-`proposed_fixes.patch` applies on top of `specs/gateway-client/repro/proposed_fixes.patch` from commit `21d49e85` of
-`tla/gateway-client`. It needs these parts of it: the closing token `_Closing`, `DiscordWebSocket._logged_in`,
-`ReconnectWebSocket.lost`, and `from_client` closing its socket when it fails.
+`proposed_fixes.patch` applies on top of `specs/gateway-client/repro/proposed_fixes.patch` from commit `9eb84aae` of
+`tla/gateway-client`. It needs these parts of it: a `Client.clear` that raises while the client is closing, the closing
+token `_Closing`, `DiscordWebSocket._logged_in`, `ReconnectWebSocket.lost`, and `from_client` closing its socket when it
+fails.
+
+The line in `client.py` corrects that patch for sharded clients. For them, `dispatch()` between `clear()` and `start()` works
+today. With the gateway patch alone it raises `AttributeError`, because `clear()` takes `Client.loop` away.
 
 `AutoShardedClient` has its own `connect()` and `close()`, so that patch's fixes in `client.py` don't reach it. This is where
 each of its bugs stands for sharded clients:
@@ -156,6 +164,7 @@ each of its bugs stands for sharded clients:
 | `BackoffIgnoresClose` | `BackoffInSupervisor`, `LaunchIgnoresClose` |
 | `CloseCalledTwice` | `ErrorAfterClose` |
 | `OldLoopSurvivesClear`, `OldLoopDisturbsNew` | `OldOpeningSurvives`, `OldShardSurvives` |
+| `ClearDuringClose` | The same name. The gateway patch fixes it. |
 | `BareFallbackUrl`, `RefusedSessionLoop`, `CloseCodeLost`, `HeartbeatReplyQueued`, `ThreadOutlivesLoop`, `ReopenClosedConnector`, `ReopenWithoutLoop` | Fixed for sharded clients by the gateway patch. |
 | `NoSocketYet`, `DispatchAfterClose`, `IdentifyAtResumeUrl`, `ReopenResumesOldSession`, `PrivilegedLeavesOpen` | Don't happen here. A shard exists only once it has a socket. `close()` here doesn't take the event loop away. A new session always starts at the default gateway. Reopening makes new shards. A 4014 closes the client before it raises. |
 
@@ -168,63 +177,76 @@ each of its bugs stands for sharded clients:
 - If such a call is cancelled, the shard also keeps trying in the background.
 - Two calls for one shard wait for each other. The second `connect()` then finds the shard connected and does nothing.
 - After a connection that didn't log in, `shard_disconnect` is dispatched after the pause, not before.
-- After `clear()`, `shards` is empty until the shards are launched again, and an old `ShardInfo` stays closed.
+- After `close()` and `clear()`, `shards` is empty until the shards are launched again, and an old `ShardInfo` stays closed.
+- `clear()` raises `ClientException` while the client is closing.
+
+### What stays the same
+
+Four tests in `repro/` check this. They pass on the library as it is and with both patches.
+
+- `clear()` on a client that was never closed only empties the cache. Its shards stay connected and listed, still reconnect,
+  and a later `close()` closes them with code 1000.
+- `dispatch()` from another thread, also one with its own event loop, runs the handler in the client's loop.
+- `dispatch()` still works after `close()`, and after `clear()`.
+- A connector from the user is never replaced.
 
 ## Results
 
-Run from this directory, one after another (`tlc.py` is a wrapper that starts `tla2tools.jar` with two workers):
+Run from this directory (`tlc.py` is a wrapper that starts `tla2tools.jar` with a few workers):
 
 ```
 python tlc.py -coverage 1 -lncheck final -config ShardSupervisor.cfg ShardSupervisor.tla      (and so on for each config)
-python -m pytest -q repro                 (every bug against the installed library: 31 expected failures)
-python -m pytest -q repro --runxfail      (with both patches applied: 31 pass)
+python -m pytest -q repro                 (every bug against the installed library: 32 expected failures)
+python -m pytest -q repro --runxfail      (with both patches applied: all 36 pass)
 python repro/stress.py 60                 (random failures and user calls)
 ```
 
 | Config | What is fixed | Result | Distinct states | Time |
 | --- | --- | --- | --- | --- |
-| `ShardSupervisor.cfg` | all fixed, 1 shard, 1 user call | no error | 9,797 (all) | 19 s |
-| `NoReconnect.cfg` | the same with `reconnect=False` | no error | 10,604 (all) | 19 s |
-| `TwoShards.cfg` | all fixed, 2 shards, of which 1 may fail forever | no error | 63,438 (all) | 52 s |
-| `Reopen.cfg` | all fixed, 1 shard, close, clear and start again | no error | 129,545 (all) | 43 min 35 s |
-| `ReopenSafety.cfg` | the same with 1 user call, safety only | no error | 2,388,655 (all) | 4 min 4 s |
-| `TwoUsersSafety.cfg` | all fixed, 1 shard, 2 user calls, safety only | no error | 60,305 (all) | 7 s |
-| `TwoShardsSafety.cfg` | all fixed, 2 shards, 1 user call, safety only | no error | 1,273,520 (all) | 1 min 53 s |
-| `Coverage.cfg` | nothing fixed, 1 shard, 1 user call, checks only `TypeOK` | no error | 1,095,341 (all) | 1 min 24 s |
-| `AsWritten.cfg` | nothing fixed, 2 shards, 1 user call | `FailuresArePaced` fails | 24 | 2 s |
-| `BackoffInSupervisor.cfg` | all but this one | `NobodyWaitsForAnothersBackoff` fails | 2,265 | 2 s |
+| `ShardSupervisor.cfg` | all fixed, 1 shard, 1 user call | no error | 9,797 (all) | 15 s |
+| `NoReconnect.cfg` | the same with `reconnect=False` | no error | 10,604 (all) | 16 s |
+| `TwoShards.cfg` | all fixed, 2 shards, of which 1 may fail forever | no error | 63,438 (all) | 44 s |
+| `Reopen.cfg` | all fixed, 1 shard, close, clear and start again; liveness only of `ShardsComeBack` | no error | 129,545 (all) | 15 min 32 s |
+| `ReopenCloses.cfg` | the same, only `CloseEndsConnect` | no error | 129,545 (all) | 33 min 52 s |
+| `ReopenSafety.cfg` | the same with 1 user call, safety only | no error | 2,388,655 (all) | 2 min 47 s |
+| `TwoUsersSafety.cfg` | all fixed, 1 shard, 2 user calls, safety only | no error | 60,305 (all) | 6 s |
+| `TwoShardsSafety.cfg` | all fixed, 2 shards, 1 user call, safety only | no error | 1,273,520 (all) | 1 min 20 s |
+| `Coverage.cfg` | nothing fixed, 1 shard, 1 user call, checks only `TypeOK` | no error | 1,095,341 (all) | 58 s |
+| `AsWritten.cfg` | nothing fixed, 2 shards, 1 user call | `FailuresArePaced` fails | 36 | 2 s |
+| `BackoffInSupervisor.cfg` | all but this one | `NobodyWaitsForAnothersBackoff` fails | 2,329 | 3 s |
 | `CancelledCallLosesShard.cfg` | all but this one | `ShardsComeBack` fails | 9,533 | 4 s |
-| `CancelledCloseStopsHalfway.cfg` | all but this one | `CloseEndsConnect` fails | 938 | 2 s |
-| `CancelledDisconnect.cfg` | all but this one | `NoOrphans` fails | 75 | 2 s |
+| `CancelledCloseStopsHalfway.cfg` | all but this one | `CloseEndsConnect` fails | 938 | 3 s |
+| `CancelledDisconnect.cfg` | all but this one | `NoOrphans` fails | 112 | 2 s |
+| `ClearDuringClose.cfg` | all but this one | `OpenClientWorks` fails | 384 | 2 s |
 | `CloseStopsOnError.cfg` | all but this one | `CloseEndsConnect` fails | 1,345 | 3 s |
 | `CloseWaitsForItself.cfg` | all but this one | `CloseFinishes` fails | 1,339 | 3 s |
-| `ConcurrentConnects.cfg` | all but this one | `OneSocketPerShard` fails | 1,151 | 2 s |
-| `DeadResumeUrl.cfg` | all but this one | `ShardsComeBack` fails | 567 | 2 s |
-| `ErrorAfterClose.cfg` | all but this one | `NoSelfInflictedStop` fails | 2,569 | 2 s |
-| `HiddenError.cfg` | all but this one | `NoHiddenError` fails | 245 | 2 s |
+| `ConcurrentConnects.cfg` | all but this one | `OneSocketPerShard` fails | 1,674 | 2 s |
+| `DeadResumeUrl.cfg` | all but this one | `ShardsComeBack` fails | 567 | 3 s |
+| `ErrorAfterClose.cfg` | all but this one | `NoSelfInflictedStop` fails | 2,698 | 2 s |
+| `HiddenError.cfg` | all but this one | `NoHiddenError` fails | 553 | 2 s |
 | `LaunchIgnoresClose.cfg` | all but this one | `CloseEndsConnect` fails | 1,025 | 3 s |
-| `LaunchRecursion.cfg` | all but this one | `NoSelfInflictedStop` fails | 663 | 2 s |
-| `NoBackoff.cfg` | all but this one | `FailuresArePaced` fails | 11 | 2 s |
-| `OldOpeningSurvives.cfg` | all but this one | `OldConnectIsQuiet` fails | 504 | 2 s |
-| `OldShardSurvives.cfg` | all but this one | `OldShardIsQuiet` fails | 1,800 | 2 s |
-| `OrphanConnection.cfg` | all but this one | `NoOrphans` fails | 17 | 2 s |
-| `QueueStarvation.cfg` | all but this one | `ShardsComeBack` fails | 72,240 | 19 s |
-| `ReconnectErrorKillsBot.cfg` | all but this one | `NoSelfInflictedStop` fails | 319 | 2 s |
-| `ReconnectFalseIgnored.cfg` | all but this one | `ReconnectFalseHolds` fails | 17 | 2 s |
-| `ResumeWithoutSession.cfg` | all but this one | `ResumeHasSession` fails | 503 | 2 s |
-| `SocketOpenedDuringClose.cfg` | all but this one | `NothingLeftOpen` fails | 487 | 2 s |
-| `StaleEvent.cfg` | all but this one | `DisconnectSticks` fails | 15,928 | 3 s |
-| `SwallowedCancel.cfg` | all but this one | `CancelEndsConnect` fails | 1,153 | 2 s |
-| `BreaksBoundsAreEnough.cfg` | nothing fixed | `BoundsAreEnough` fails | 219,083 | 14 s |
-| `BreaksCloseCalledOnce.cfg` | nothing fixed | `CloseCalledOnce` fails | 510 | 2 s |
-| `BreaksFatalErrorsEndConnect.cfg` | all but `QueueStarvation` | `FatalErrorsEndConnect` fails | 72,240 | 18 s |
-| `BreaksLaunchFinishes.cfg` | all fixed, but a launch need not ever succeed | `LaunchFinishes` fails | 1,025 | 2 s |
-| `BreaksOneWorkerPerShard.cfg` | nothing fixed | `OneWorkerPerShard` fails | 1,416 | 2 s |
+| `LaunchRecursion.cfg` | all but this one | `NoSelfInflictedStop` fails | 681 | 2 s |
+| `NoBackoff.cfg` | all but this one | `FailuresArePaced` fails | 156 | 2 s |
+| `OldOpeningSurvives.cfg` | all but this one | `OldConnectIsQuiet` fails | 529 | 2 s |
+| `OldShardSurvives.cfg` | all but this one | `OldShardIsQuiet` fails | 2,030 | 2 s |
+| `OrphanConnection.cfg` | all but this one | `NoOrphans` fails | 29 | 2 s |
+| `QueueStarvation.cfg` | all but this one | `ShardsComeBack` fails | 72,240 | 14 s |
+| `ReconnectErrorKillsBot.cfg` | all but this one | `NoSelfInflictedStop` fails | 641 | 2 s |
+| `ReconnectFalseIgnored.cfg` | all but this one | `ReconnectFalseHolds` fails | 72 | 2 s |
+| `ResumeWithoutSession.cfg` | all but this one | `ResumeHasSession` fails | 645 | 2 s |
+| `SocketOpenedDuringClose.cfg` | all but this one | `NothingLeftOpen` fails | 600 | 2 s |
+| `StaleEvent.cfg` | all but this one | `DisconnectSticks` fails | 17,693 | 3 s |
+| `SwallowedCancel.cfg` | all but this one | `CancelEndsConnect` fails | 1,153 | 3 s |
+| `BreaksBoundsAreEnough.cfg` | nothing fixed | `BoundsAreEnough` fails | 219,401 | 11 s |
+| `BreaksCloseCalledOnce.cfg` | nothing fixed | `CloseCalledOnce` fails | 746 | 2 s |
+| `BreaksFatalErrorsEndConnect.cfg` | all but `QueueStarvation` | `FatalErrorsEndConnect` fails | 72,240 | 15 s |
+| `BreaksLaunchFinishes.cfg` | all fixed, but a launch need not ever succeed | `LaunchFinishes` fails | 1,025 | 3 s |
+| `BreaksOneWorkerPerShard.cfg` | nothing fixed | `OneWorkerPerShard` fails | 1,918 | 2 s |
 | `BreaksUserCallsEnd.cfg` | all fixed, but a lock need not ever be handed out | `UserCallsEnd` fails | 9,797 | 4 s |
 
 "(all)" means that TLC visited every state the model can reach. For `Coverage.cfg`, that is every state in which no shard has
-run out of ids. A run that breaks an invariant stops there, so its number of states varies a little. All numbers are with two
-workers on a busy PC. In `Reopen.cfg`, nearly all the time goes into liveness.
+run out of ids. A run that breaks an invariant stops there, so its number of states varies a little. All numbers are with four
+workers on a busy PC. In `Reopen.cfg` and `ReopenCloses.cfg`, nearly all the time goes into liveness.
 
 **Every action is taken.** `Coverage.cfg` takes all but four. `SupLocks` and `UserLocks` only exist as fixes and are taken in
 `ShardSupervisor.cfg`. `Reopens` is taken in `Reopen.cfg`, and `CloseWaitsForItself` in the config of that name. With
@@ -244,8 +266,8 @@ instead of a fix: no bug here is known to break them.
   `BoundsAreEnough` holds. The code as it is leaks sockets without end (`OrphanConnection`), so no number is enough there.
 - *Launch retries.* Two nested calls stand for the recursion limit in `LaunchRecursion`.
 
-**The real library.** With both patches applied, the 416 tests of the library pass, and so do the 31 tests in `repro/`. The
-gateway model's `repro/run.py` reports none of its bugs. `stress.py` finds a problem in 0 of 60 runs, against 12 of 12 with
+**The real library.** With both patches applied, the 416 tests of the library pass, and so do the 36 tests in `repro/`. The
+44 cases in the gateway model's `repro/run.py` all end well. `stress.py` finds a problem in 0 of 60 runs, against 12 of 12 with
 the library as it is. All of this was run on Python 3.14 only.
 
 ## Assumptions that TLC doesn't check
@@ -283,6 +305,8 @@ These happen in the library as it is and with the proposed fixes.
   the attempt should end that, which wasn't observed. Today the hook calls itself until a `RecursionError` stops the bot.
 - **A cleanup that waits for another task, which in turn awaits `client.close()`, hangs forever.** The gateway model has the
   same limit.
+- **`clear()` and `start()` without `close()`** leave two `connect()` loops and two connections per shard. `clear()` is
+  documented to reopen a client, not to close it.
 - **`change_presence()` without a `shard_id` stops at the first shard that is down**, and the shards after it aren't changed.
 
 ## Left out
@@ -292,4 +316,6 @@ These happen in the library as it is and with the proposed fixes.
 - Python before 3.12, where `wait_for` runs `from_client` in a task of its own.
 - The exact priority of `EventType.close`: the model treats it like `terminate`.
 - `disconnect` events that an old shard dispatches to a reopened client. The patch prevents them.
-- A `clear()` before `close()` has returned, and more than one reopening.
+- More than one reopening.
+- `clear()` on a client that nobody closed. It empties the cache, which the model doesn't have, so it would be a step that
+  changes nothing. A test in `repro/` checks that the shards survive it.
