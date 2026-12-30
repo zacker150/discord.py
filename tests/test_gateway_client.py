@@ -718,6 +718,47 @@ def test_heartbeat_thread_ends_with_the_loop(monkeypatch, heartbeat_timeout):
         thread.join(10)
 
 
+# CloseCodeOverwritten: the close code is lost if the connection is already going down when the client reads it
+
+
+@pytest.fixture
+def end_of_stream_with_close(monkeypatch):
+    """The end of the stream arrives together with the close frame, as it can with TLS."""
+    receive = aiohttp.ClientWebSocketResponse.receive
+
+    async def receive_and_end(self, *args, **kwargs):
+        message = await receive(self, *args, **kwargs)
+        if message.type is aiohttp.WSMsgType.CLOSE:
+            self._response.connection.transport.close()
+        return message
+
+    monkeypatch.setattr(aiohttp.ClientWebSocketResponse, 'receive', receive_and_end)
+
+
+@pytest.mark.asyncio
+async def test_fatal_code_on_a_dying_connection_ends_start(gateway, end_of_stream_with_close):
+    client = gateway.client()
+    task, connection = await gateway.connected(client)
+    await connection.close(4004)
+
+    with pytest.raises(discord.ConnectionClosed) as caught:
+        await ended(task, 'start() to raise')
+    assert caught.value.code == 4004
+    assert client.is_closed()
+    assert gateway.history == [DEFAULT]
+
+
+@pytest.mark.asyncio
+async def test_expired_session_on_a_dying_connection_is_not_resumed(gateway, end_of_stream_with_close):
+    client = gateway.client()
+    task, connection = await gateway.connected(client)
+    await connection.close(4009)
+
+    second = await gateway.connection(2, login=True)
+    assert (second.path, second.login) == (DEFAULT, IDENTIFY)
+    await closed(client, task)
+
+
 # CloseCalledTwice: connect() calls the bot's own close() again after the bot closed itself
 
 
@@ -785,6 +826,19 @@ async def test_connection_that_worked_is_resumed_without_a_pause(gateway):
         assert connection.data(RESUME)[0]['session_id'] == gateway.sessions[0].id
     assert gateway.history == [DEFAULT, RESUME_HOST, RESUME_HOST]
     await closed(client, task)
+
+
+@pytest.mark.parametrize('code', [4004, 4010, 4011, 4012, 4013])
+@pytest.mark.asyncio
+async def test_fatal_close_code_ends_start(gateway, code):
+    gateway.hosts[DEFAULT] = refuse_login(code)
+    client = gateway.client()
+
+    with pytest.raises(discord.ConnectionClosed) as caught:
+        await ended(gateway.start(client), 'start() to raise')
+    assert caught.value.code == code
+    assert client.is_closed()
+    assert gateway.history == [DEFAULT]
 
 
 @pytest.mark.asyncio
