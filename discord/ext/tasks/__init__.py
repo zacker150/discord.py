@@ -297,6 +297,10 @@ class Loop(Generic[LF]):
         finally:
             try:
                 await self._call_loop_function('after_loop')
+            except Exception as exc:
+                self._has_failed = True
+                await self._call_loop_function('error', exc)
+                raise
             finally:
                 self._is_being_cancelled = False
                 self._current_loop = 0
@@ -645,6 +649,9 @@ class Loop(Generic[LF]):
             This coroutine is called even during cancellation. If it is desirable
             to tell apart whether something was cancelled or not, check to see
             whether :meth:`is_being_cancelled` is ``True`` or not.
+
+        .. versionchanged:: 2.8
+            An exception raised in this coroutine is now passed to the :meth:`error` handler.
 
         Parameters
         ------------
