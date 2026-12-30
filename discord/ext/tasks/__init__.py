@@ -197,9 +197,13 @@ class Loop(Generic[LF]):
         else:
             await coro(*args, **kwargs)
 
-    def _try_sleep_until(self, dt: datetime.datetime):
-        self._handle = SleepHandle(dt=dt, loop=asyncio.get_running_loop())
-        return self._handle.wait()
+    async def _try_sleep_until(self, dt: datetime.datetime) -> None:
+        self._handle = handle = SleepHandle(dt=dt, loop=asyncio.get_running_loop())
+        try:
+            await handle.wait()
+        finally:
+            handle.cancel()
+            self._handle = None
 
     def _is_relative_time(self) -> bool:
         return self._time is MISSING
@@ -216,6 +220,7 @@ class Loop(Generic[LF]):
             await self._call_loop_function('error', exc)
             raise
         self._last_iteration_failed = False
+        self._last_iteration = MISSING
         try:
             if self._is_explicit_time():
                 self._next_iteration = self._get_next_sleep_time()
@@ -301,8 +306,6 @@ class Loop(Generic[LF]):
                 await self._call_loop_function('error', exc)
                 raise
             finally:
-                if self._handle:
-                    self._handle.cancel()
                 self._is_being_cancelled = False
                 self._current_loop = 0
                 self._stop_next_iteration = False
@@ -442,7 +445,8 @@ class Loop(Generic[LF]):
         r"""Gracefully stops the task from running.
 
         Unlike :meth:`cancel`\, this allows the task to finish its
-        current iteration before gracefully exiting.
+        current iteration before gracefully exiting. If the task is waiting
+        for its next iteration, it exits after that wait without running it.
 
         .. note::
 
@@ -457,6 +461,12 @@ class Loop(Generic[LF]):
         .. versionchanged:: 2.0
             Calling this method in :meth:`before_loop` will stop the loop before the initial iteration is run.
 
+        .. versionchanged:: 2.8
+            Calling this method while the task waits for its next iteration no longer runs that iteration.
+
+        .. versionchanged:: 2.8
+            This now also drops a :meth:`restart` that has not happened yet.
+
         .. versionadded:: 1.2
         """
         self._pending_restart = None
@@ -467,7 +477,11 @@ class Loop(Generic[LF]):
         return bool(not self._is_being_cancelled and self._task and not self._task.done())
 
     def cancel(self) -> None:
-        """Cancels the internal task, if it is running."""
+        """Cancels the internal task, if it is running.
+
+        .. versionchanged:: 2.8
+            This now also drops a :meth:`restart` that has not happened yet.
+        """
         self._pending_restart = None
         if self._can_be_cancelled() and self._task:
             self._task.cancel()
@@ -485,6 +499,17 @@ class Loop(Generic[LF]):
             Due to the way this function works, the task is not
             returned like :meth:`start`.
 
+        .. note::
+
+            If the task is already being cancelled, it is started again once :meth:`after_loop`
+            has finished. :meth:`after_loop` itself cannot undo a cancellation this way.
+
+        .. versionchanged:: 2.8
+            If this is called again before the task has restarted, the newest arguments are used.
+
+        .. versionchanged:: 2.8
+            Calling this method while the task is being cancelled is no longer ignored.
+
         Parameters
         ------------
         \*args
@@ -497,7 +522,7 @@ class Loop(Generic[LF]):
             return
 
         # An after_loop that keeps its loop alive with restart() must not undo a cancel()
-        if self._is_being_cancelled and asyncio.current_task() is self._task:
+        if self._is_being_cancelled and asyncio.current_task(self._task.get_loop()) is self._task:
             return
 
         self._pending_restart = (args, kwargs)
@@ -598,6 +623,9 @@ class Loop(Generic[LF]):
         .. versionchanged:: 2.0
             Calling :meth:`stop` in this coroutine will stop the loop before the initial iteration is run.
 
+        .. versionchanged:: 2.8
+            An exception raised in this coroutine is now passed to the :meth:`error` handler.
+
         Parameters
         ------------
         coro: :ref:`coroutine <coroutine>`
@@ -625,6 +653,9 @@ class Loop(Generic[LF]):
             This coroutine is called even during cancellation. If it is desirable
             to tell apart whether something was cancelled or not, check to see
             whether :meth:`is_being_cancelled` is ``True`` or not.
+
+        .. versionchanged:: 2.8
+            An exception raised in this coroutine is now passed to the :meth:`error` handler.
 
         Parameters
         ------------
@@ -772,6 +803,16 @@ class Loop(Generic[LF]):
     ) -> None:
         """Changes the interval for the sleep time.
 
+        If the loop is waiting for its next iteration, the wait is adjusted right away.
+        An iteration that is already due still runs.
+
+        .. versionchanged:: 2.8
+            This now also adjusts the wait for the first iteration.
+
+        .. versionchanged:: 2.8
+            Switching to a shorter interval no longer runs the iterations that the
+            new interval would have had in the past.
+
         .. versionadded:: 1.2
 
         Parameters
@@ -802,6 +843,9 @@ class Loop(Generic[LF]):
             ``time`` parameter was passed in conjunction with relative time parameters.
         """
 
+        running = self.is_running()
+        was_relative = running and self._is_relative_time()
+
         if time is MISSING:
             seconds = seconds or 0
             minutes = minutes or 0
@@ -821,18 +865,30 @@ class Loop(Generic[LF]):
             self._time = self._get_time_parameter(time)
             self._sleep = self._seconds = self._minutes = self._hours = MISSING
 
-        if self.is_running():
-            if self._is_explicit_time():
-                self._next_iteration = self._get_next_sleep_time()
+        # A timer that has fired is about to wake up the loop for the iteration that is due.
+        # The one after it uses the new interval.
+        if not running or (self._handle and self._handle.done()):
+            return
+
+        now = datetime.datetime.now(datetime.timezone.utc)
+        if self._handle and self._next_iteration is not None and self._next_iteration <= now:
+            pass  # the same, but the timer is late
+        elif self._is_explicit_time():
+            self._next_iteration = self._get_next_sleep_time()
+        else:
+            # The new interval must not add iterations in the past. Those that
+            # the loop already had to catch up on are kept.
+            earliest = now
+            if was_relative and self._next_iteration is not None:
+                earliest = min(now, self._next_iteration)
+            if self._last_iteration is MISSING:
+                self._next_iteration = earliest
             else:
-                # Without a last iteration the first one is due now. Iterations that the
-                # new interval would have had in the past are not caught up.
-                self._next_iteration = datetime.datetime.now(datetime.timezone.utc)
-                if self._last_iteration is not MISSING:
-                    self._next_iteration = max(self._next_iteration, self._get_next_sleep_time())
-            if self._handle and not self._handle.done():
-                # the loop is sleeping, recalculate based on new interval
-                self._handle.recalculate(self._next_iteration)
+                self._next_iteration = max(earliest, self._get_next_sleep_time())
+
+        if self._handle:
+            # the loop is sleeping, recalculate based on new interval
+            self._handle.recalculate(self._next_iteration)
 
 
 @overload

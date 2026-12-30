@@ -18,6 +18,7 @@ class VirtualLoop(asyncio.SelectorEventLoop):
     def __init__(self):
         super().__init__()
         self.now = 0.0
+        self.wall_offset = 0.0  # how far the date is ahead of the timers
         self.errors = []  # what asyncio would log, e.g. an exception raised in a done callback
         self.set_exception_handler(lambda loop, context: self.errors.append(context))
         select = self._selector.select
@@ -42,7 +43,7 @@ def run(coro_function):
     class FakeDatetime(real.datetime):
         @classmethod
         def now(cls, tz=None):
-            now = START + real.timedelta(seconds=loop.now)
+            now = START + real.timedelta(seconds=loop.now + loop.wall_offset)
             return cls.fromtimestamp(now.timestamp(), tz)
 
     shim = types.SimpleNamespace(**{k: getattr(real, k) for k in ('date', 'time', 'timedelta', 'timezone', 'tzinfo')})
@@ -51,9 +52,10 @@ def run(coro_function):
         with mock.patch.object(tasks, 'datetime', shim), mock.patch.object(discord.utils, 'datetime', shim):
             return loop.run_until_complete(coro_function(loop))
     finally:
-        for task in asyncio.all_tasks(loop):
-            task.cancel()
-        loop.run_until_complete(asyncio.sleep(0))
+        for _ in range(3):  # a loop with a pending restart starts once more
+            for task in asyncio.all_tasks(loop):
+                task.cancel()
+            loop.run_until_complete(settle())
         loop.close()
 
 
