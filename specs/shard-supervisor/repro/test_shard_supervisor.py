@@ -1,10 +1,15 @@
-"""One test per bug in ../README.md. Each states the correct behavior, so each fails without the fix."""
+"""Tests for the bugs in ../README.md. Each states the correct behavior, so those marked @bug fail today.
+
+python -m pytest -q specs/shard-supervisor/repro              every @bug test is an expected failure
+python -m pytest -q specs/shard-supervisor/repro --runxfail   shows what goes wrong
+"""
 
 import asyncio
 import contextlib
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import aiohttp
 import pytest
 
 import discord
@@ -14,16 +19,19 @@ from discord.shard import EventItem, EventType
 from harness import Bot, SetupError, ends, reopen, running, setup, spin, until
 
 
+def works(test):
+    """What works today, and has to go on working with the proposed fixes."""
+
+    def run(monkeypatch):
+        asyncio.run(asyncio.wait_for(test(monkeypatch), 50))
+
+    run.__name__ = test.__name__
+    run.__doc__ = test.__doc__
+    return run
+
+
 def bug(name):
-    def decorate(test):
-        def run(monkeypatch):
-            asyncio.run(asyncio.wait_for(test(monkeypatch), 50))
-
-        run.__name__ = test.__name__
-        run.__doc__ = test.__doc__
-        return run
-
-    return decorate
+    return lambda test: pytest.mark.xfail(strict=True, raises=AssertionError, reason=name)(works(test))
 
 
 def is_up(server, bot, shard):
@@ -433,6 +441,109 @@ async def test_an_old_shard_stays_closed_when_the_client_is_reopened(monkeypatch
             await bot.close()
             await asyncio.wait([new], timeout=1)
             await old._parent.ws.close()
+
+
+@bug('ClearDuringClose')
+async def test_clear_while_closing_leaves_the_reopened_client_alone(monkeypatch):
+    async with running(monkeypatch) as (server, bot, _, task):
+        gate = asyncio.Event()
+        voice = SimpleNamespace(disconnect=lambda *, force: gate.wait())
+        bot._connection._voice_clients[1] = voice
+        closing = asyncio.create_task(bot.close())
+        await spin(5)
+        try:
+            bot.clear()
+        except discord.ClientException:
+            assert len(bot.shards) == 2, 'clear() raised, but forgot the shards'
+            gate.set()
+            await closing
+            codes = [c.close_code for c in server.connections]
+            assert codes == [1000, 1000], f'the shards were closed with {codes}'
+            new = await reopen(bot)
+        else:
+            new = asyncio.create_task(bot.start('token'))
+        try:
+            await setup(lambda: len(server.connections) == 4, 'the client did not reopen')
+            await setup(lambda: all(c.ready.is_set() for c in server.connections), 'the new shards are not up')
+            gate.set()
+            await closing
+            await asyncio.sleep(0.2)
+            assert not bot.is_closed()
+            assert not new.done(), 'the old closing ended the new connect()'
+            assert is_up(server, bot, 0) and is_up(server, bot, 1), 'the old closing closed the new shards'
+        finally:
+            await bot.close()
+            await asyncio.wait([new], timeout=1)
+
+
+@works
+async def test_clear_on_a_connected_client_only_empties_the_cache(monkeypatch):
+    async with running(monkeypatch) as (server, bot, _, task):
+        bot.clear()
+        assert sorted(bot.shards) == [0, 1], 'clear() forgot shards that are still connected'
+        await server.live(0)[0].send(7)
+        await setup(lambda: len(server.connections) == 3, 'shard 0 did not reconnect')
+        await until(lambda: is_up(server, bot, 0) and is_up(server, bot, 1), 'a shard is down after clear()')
+        await bot.close()
+        await ends(task, 'connect() did not end')
+        codes = [c.close_code for c in server.connections[1:]]
+        assert codes == [1000, 1000], f'close() closed the shards with {codes}'
+
+
+@works
+async def test_dispatch_from_another_thread(monkeypatch):
+    """For example the `after` callback of VoiceClient.play, or a web server with its own event loop."""
+    async with running(monkeypatch) as (_, bot, _, _):
+        loops = []
+
+        async def on_song_end():
+            loops.append(asyncio.get_running_loop())
+
+        async def in_own_loop():
+            bot.dispatch('song_end')
+
+        bot.event(on_song_end)
+        await asyncio.to_thread(bot.dispatch, 'song_end')
+        await asyncio.to_thread(asyncio.run, in_own_loop())
+        await until(lambda: len(loops) == 2, 'the handlers did not run')
+        assert loops == [asyncio.get_running_loop()] * 2
+
+
+@works
+async def test_dispatch_after_close_and_clear(monkeypatch):
+    async with running(monkeypatch) as (_, bot, _, _):
+        seen = []
+
+        async def on_song_end(when):
+            seen.append(when)
+
+        bot.event(on_song_end)
+        await bot.close()
+        bot.dispatch('song_end', 'closed')
+        bot.clear()
+        bot.dispatch('song_end', 'cleared')
+        await until(lambda: seen == ['closed', 'cleared'], lambda: f'only handled {seen}')
+
+
+@works
+async def test_a_connector_from_the_user_is_never_replaced(monkeypatch):
+    mine, second = aiohttp.TCPConnector(), aiohttp.TCPConnector()
+    async with running(monkeypatch, connector=mine) as (server, bot, _, task):
+        assert bot.http.connector is mine
+        await bot.close()
+        await ends(task, 'connect() did not end')
+        bot.clear()
+        with pytest.raises(RuntimeError):
+            await bot.start('token')
+        assert bot.http.connector is mine
+        bot.http.connector = second
+        new = asyncio.create_task(bot.start('token'))
+        try:
+            await until(lambda: is_up(server, bot, 0) and is_up(server, bot, 1), 'the client did not reopen')
+            assert bot.http.connector is second
+        finally:
+            await bot.close()
+            await asyncio.wait([new], timeout=1)
 
 
 @bug('PresenceDuringLaunch')
