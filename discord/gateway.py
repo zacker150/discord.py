@@ -27,6 +27,7 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 import concurrent.futures
+from contextvars import ContextVar
 import logging
 import struct
 import sys
@@ -58,6 +59,10 @@ __all__ = (
     'DiscordVoiceWebSocket',
     'ReconnectWebSocket',
 )
+
+# A task can set this to hear when the rate limiter has let its message go. From then on Discord may have it,
+# although the send itself can take longer.
+before_write: ContextVar[Optional[Callable[[], None]]] = ContextVar('before_write', default=None)
 
 if TYPE_CHECKING:
     from typing_extensions import Self
@@ -718,13 +723,20 @@ class DiscordWebSocket:
                 _log.debug('Websocket closed with %s, cannot reconnect.', code)
                 raise closed from None
 
-    async def debug_send(self, data: str, /) -> None:
+    async def _wait_to_send(self) -> None:
         await self._rate_limiter.block()
+        callback = before_write.get()
+        if callback is not None:
+            before_write.set(None)  # Tasks that start from here on, like those of an event, have a copy
+            callback()
+
+    async def debug_send(self, data: str, /) -> None:
+        await self._wait_to_send()
         self._dispatch('socket_raw_send', data)
         await self.socket.send_str(data)
 
     async def send(self, data: str, /) -> None:
-        await self._rate_limiter.block()
+        await self._wait_to_send()
         await self.socket.send_str(data)
 
     async def send_as_json(self, data: Any) -> None:

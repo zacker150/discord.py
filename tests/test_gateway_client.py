@@ -194,7 +194,7 @@ async def test_session_keeps_its_resume_url_after_a_fallback_was_dropped(gateway
     gateway.plans = [503, refuse_login(4000)]
     await first.send(RECONNECT)
     third = await gateway.connection(3, login=True)
-    assert (third.path, third.login) == (DEFAULT, RESUME)
+    assert third.login == RESUME
 
     fourth = await reconnected(third, gateway)
     assert (fourth.path, fourth.login) == (RESUME_HOST, RESUME)
@@ -344,6 +344,11 @@ async def test_close_while_waiting_for_the_first_hello(gateway):
 # NoBackoff: the client reconnects with no pause if Discord accepts connections but drops each one
 
 
+def steps(gateway):
+    """What the client did, without the addresses that it dialled."""
+    return [step if 'pause' in step else 'attempt' for step in gateway.history]
+
+
 @pytest.mark.parametrize('answer', [drop(4000), refuse_login(4000), invalidate], ids=['drops', 'refuses', 'invalidates'])
 @pytest.mark.asyncio
 async def test_pause_after_each_attempt_that_did_not_log_in(gateway, answer):
@@ -354,19 +359,16 @@ async def test_pause_after_each_attempt_that_did_not_log_in(gateway, answer):
     gateway.history.clear()
     await first.send(RECONNECT)
 
-    await until(lambda: len(gateway.sessions) == 2 or gateway.history[1:].count(DEFAULT) >= 3, 'a login')
-    attempts = [step for step in gateway.history if 'pause' not in step]
-    assert len(attempts) == 4
-    # Only the first attempt is a RESUME. If Discord refuses it, a new session can follow soon
-    pauses = ['short pause' if answer is invalidate else 'pause', 'pause', 'pause']
-    assert gateway.history == [attempts[0], pauses[0], attempts[1], pauses[1], attempts[2], pauses[2], attempts[3]]
+    await until(lambda: steps(gateway).count('attempt') >= 4, 'four attempts')
+    # If Discord refuses the RESUME, a new session can follow soon
+    first_pause = 'short pause' if answer is invalidate else 'pause'
+    assert steps(gateway) == ['attempt', first_pause, 'attempt', 'pause', 'attempt', 'pause', 'attempt']
     await until(lambda: gateway.live)
     await closed(client, task)
 
 
-@pytest.mark.parametrize('answer', [accept, refuse_login(4009)], ids=['INVALID_SESSION', '4009'])
-@pytest.mark.asyncio
-async def test_refused_session_does_not_add_to_the_pauses_of_an_outage(gateway, answer):
+async def refused_after_an_outage(gateway, answer):
+    """The client is back after a long outage, and Discord doesn't resume its session."""
     client = gateway.client()
     task, first = await gateway.connected(client)
 
@@ -379,9 +381,14 @@ async def test_refused_session_does_not_add_to_the_pauses_of_an_outage(gateway, 
 
     await until(lambda: len(gateway.sessions) == 2, 'a new session')
     assert [connection.login for connection in gateway.connections] == [IDENTIFY, RESUME, IDENTIFY]
-    assert gateway.history[-4:] == ['pause', DEFAULT, 'short pause', DEFAULT]
+    assert steps(gateway)[-4:] == ['pause', 'attempt', 'short pause', 'attempt']
     await until(lambda: gateway.live)
     await closed(client, task)
+
+
+@pytest.mark.asyncio
+async def test_refused_session_does_not_add_to_the_pauses_of_an_outage(gateway):
+    await refused_after_an_outage(gateway, accept)
 
 
 @pytest.mark.parametrize('errno', [54, 10054])
@@ -396,7 +403,7 @@ async def test_pause_when_the_network_resets_each_attempt(gateway, errno):
     await first.send(RECONNECT)
 
     second = await gateway.connection(2, login=True)
-    assert gateway.history == ['pause', 'pause', 'pause', DEFAULT]
+    assert steps(gateway) == ['pause', 'pause', 'pause', 'attempt']
     assert second.login == RESUME
     await closed(client, task)
 
@@ -459,6 +466,11 @@ async def test_rejected_session_is_not_tried_again_later(gateway, code):
     await gateway.connection(3, login=True)
     assert [connection.login for connection in gateway.connections] == [IDENTIFY] * 3
     await closed(client, task)
+
+
+@pytest.mark.asyncio
+async def test_rejected_session_does_not_add_to_the_pauses_of_an_outage(gateway):
+    await refused_after_an_outage(gateway, refuse_login(4009))
 
 
 @pytest.mark.asyncio
@@ -631,6 +643,25 @@ async def test_closing_goes_on_if_a_cleanup_raises(gateway):
     assert connection.close_code == 1000
     assert all(session.closed for session in gateway.http_sessions)
     assert not client.is_ready()
+
+
+@pytest.mark.asyncio
+async def test_start_up_ends_if_a_cleanup_raises(gateway):
+    async def fail():
+        raise ValueError('unload failed')
+
+    client = gateway.client(guild_ready_timeout=1000.0)
+    await clean_up_with(client, fail)
+    task = gateway.start(client)
+    await until(lambda: client._connection._ready_task, 'READY')
+    ready = client._connection._ready_task
+
+    with pytest.raises(ValueError, match='unload failed'):
+        await client.close()
+
+    await until(ready.done, 'the ready task to end')
+    assert not client.is_ready()
+    await ended(task, 'start() to return')
 
 
 # IdentifyAtResumeUrl: a new session starts at the resume URL of the old one

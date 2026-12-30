@@ -4,7 +4,9 @@ A TLA+ model of how one `discord.Client` without sharding keeps its connection t
 checker, tries every order in which the tasks, the heartbeat thread, Discord and the network can act.
 
 The model finds 27 bugs in the library at commit `6a4a72e4`. Each was reproduced with the real library. With the fixes
-described [below](#fixes), which the library has, TLC finds no error within the limits listed under [Results](#results).
+described [below](#fixes), TLC finds no error within the limits listed under [Results](#results).
+
+The library here has all of these fixes.
 
 ## How it works
 
@@ -68,9 +70,9 @@ Discord answers. It assumes nothing about when faults, `close()` or `clear()` ha
 
 ## Bugs
 
-This is the library at commit `6a4a72e4`, and the line numbers are the ones there. "Severity" is about a bot in production.
-Every bug has a config with its own name, which fixes all the others and fails with the property given here. `repro` names
-the case in `repro/cases.py`. The tests of a bug are under its name in `tests/test_gateway_client.py`.
+This is the library at commit `6a4a72e4`, and the line numbers are the ones there. "Severity" is about a bot in
+production. Every bug has a config with its own name, which fixes all the others and fails with the property given here.
+`repro` names the case in `repro/cases.py`. The tests of a bug are under its name in `tests/test_gateway_client.py`.
 
 | Bug | What happens | Where | Trigger | Property | Severity | repro |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -112,7 +114,7 @@ wait for itself forever. Without the shield that is a `RuntimeError` that leaves
 
 ## Fixes
 
-The library has these, and the model's `Fix(...)` branches describe exactly them.
+The model's `Fix(...)` branches describe exactly these.
 
 | Bug | Fix |
 | --- | --- |
@@ -152,9 +154,9 @@ hits its new translator.
 
 ## The library with the fixes
 
-`tests/test_gateway_client.py` runs real clients against a fake Discord on 127.0.0.1 (`tests/fake_gateway_server.py`). Each
-bug has at least one test that fails without its fix. One more test takes a client through its whole life: connect, resume,
-start a new session, close, `clear()` and start again.
+`tests/test_gateway_client.py` runs real clients against a fake Discord on 127.0.0.1 (`tests/fake_gateway_server.py`).
+Each bug has at least one test that fails without its fix. One more test takes a client through its whole life: connect,
+resume, start a new session, close, `clear()` and start again.
 
 ### Behavior that differs from `6a4a72e4`
 
@@ -211,8 +213,8 @@ The fixes in `gateway.py` and `http.py`, and `reconnect=False`, cover sharded cl
 
 ### The upstream fix
 
-Upstream's commit `5ebf4e59` fixes `CloseCodeOverwritten` with the same lines in `poll_event`. The library has them, and
-two things around them that upstream doesn't: 4007 and 4009 start a new session, and the exception says whether the
+Upstream's commit `5ebf4e59` fixes `CloseCodeOverwritten` with the same lines in `poll_event`. The fixes here add two
+things around them that upstream doesn't have: 4007 and 4009 start a new session, and the exception says whether the
 connection was lost. Upstream's fix alone still resumes after 4009.
 
 ## Results
@@ -221,51 +223,55 @@ Run from this directory (`tlc.py` is a wrapper that starts `tla2tools.jar` with 
 
 ```
 python tlc.py -config GatewayClient.cfg -coverage 1 -lncheck final GatewayClient.tla
-python tlc.py -config AsWritten.cfg GatewayClient.tla
-python tlc.py -config DeadResumeUrl.cfg GatewayClient.tla      (and so on for each bug)
+python tlc.py -config AsWritten.cfg -lncheck final GatewayClient.tla
+python tlc.py -config DeadResumeUrl.cfg -lncheck final GatewayClient.tla      (and so on for each bug)
 python repro/run.py                                            (looks for each bug in the installed library)
 python repro/limits.py                                         (the known limits)
 ```
 
 | Config | What is fixed | Result | Distinct states | Time |
 | --- | --- | --- | --- | --- |
-| `GatewayClient.cfg` | all fixed, one opening, 2 faults | no error | 21,953 (all) | 48 s |
-| `NoReconnect.cfg` | the same with `reconnect=False` | no error | 16,044 (all) | 50 s |
+| `GatewayClient.cfg` | all fixed, one opening, 2 faults | no error | 21,393 (all) | 1 min 35 s |
+| `NoReconnect.cfg` | the same with `reconnect=False` | no error | 15,564 (all) | 1 min 30 s |
 | `MoreFaults.cfg` | all fixed, one opening, 3 faults, 4 sockets | no error | 276,615 (all) | 14 min 0 s |
 | `Reopen.cfg` | all fixed, close, clear and start again, 2 faults | no error | 936,970 (all) | 1 h 4 min |
 | `ReopenNoReconnect.cfg` | the same with `reconnect=False` | no error | 773,938 (all) | 50 min 43 s |
-| `AsWritten.cfg` | nothing fixed | `ReturnMeansClosed` fails | 38 | 2 s |
+| `AsWritten.cfg` | nothing fixed | `ReturnMeansClosed` fails | 42 | 6 s |
 | `Coverage.cfg` | nothing fixed but `ReopenClosedConnector` and `ClearDuringClose`, checks only `TypeOK` | no error | 28,739,874 (all) | 1 h 57 min |
-| `DeadResumeUrl.cfg` | all but this one | `Connects` fails | 10,717 | 5 s |
-| `BareFallbackUrl.cfg` | all but this one | `FormatRequested` fails | 1,835 | 2 s |
-| `BackoffIgnoresClose.cfg` | all but this one | `CloseEndsBackoff` fails | 269 | 1 s |
-| `CancelledClose.cfg` | all but this one | `CloseStopsConnect` fails | 10,123 | 5 s |
-| `NoSocketYet.cfg` | all but this one | `NoCrash` fails | 203 | 2 s |
-| `RefusedSessionLoop.cfg` | all but this one | `Connects` fails | 188,711 | 1 min 9 s |
-| `NoBackoff.cfg` | all but this one | `FailuresArePaced` fails | 328 | 1 s |
-| `ResumeWithoutSession.cfg` | all but this one | `ResumeHasSession` fails | 1,552 | 2 s |
-| `DispatchAfterClose.cfg` | all but this one | `NoCrash` fails | 368 | 2 s |
-| `CloseCodeLost.cfg` | all but this one | `CloseCodeKept` fails | 542 | 2 s |
-| `CloseCodeOverwritten.cfg` | all but this one | `FatalCodeEndsConnect` fails | 148 | 2 s |
-| `HeartbeatReplyQueued.cfg` | all but this one | `ReaderNeverLimited` fails | 137 | 2 s |
-| `ReconnectFalseIgnored.cfg` | all but this one, `reconnect=False` | `ReconnectFalseHolds` fails | 109 | 2 s |
-| `OrphanConnection.cfg` | all but this one | `NoOrphans` fails | 141 | 2 s |
-| `CloseStepRaises.cfg` | all but this one | `CloseStopsConnect` fails | 9,020 | 5 s |
-| `IdentifyAtResumeUrl.cfg` | all but this one | `NewSessionAtDefault` fails | 4,094 | 2 s |
-| `ThreadOutlivesLoop.cfg` | all but this one | `ThreadsEnd` fails | 4,812 | 6 s |
-| `CloseCalledTwice.cfg` | all but this one, `reconnect=False` | `CloseCalledOnce` fails | 82 | 2 s |
-| `PrivilegedLeavesOpen.cfg` | all but this one | `FatalClosesClient` fails | 153 | 2 s |
-| `CloseWaitsForItself.cfg` | all but this one | `CloseCompletes` fails | 8,233 | 4 s |
-| `ReturnsWhileClosing.cfg` | all but this one | `ReturnMeansClosed` fails | 48 | 2 s |
-| `ReopenClosedConnector.cfg` | all but this one, with reopening | `ReopenLogsIn` fails | 115 | 2 s |
-| `ReopenWithoutLoop.cfg` | all but this one, with reopening | `HeartbeatHasLoop` fails | 1,444 | 2 s |
-| `ReopenResumesOldSession.cfg` | all but this one, with reopening | `LoggedInMeansReady` fails | 39,589 | 3 s |
-| `OldLoopSurvivesClear.cfg` | all but this one, with reopening | `OldLoopStops` fails | 427 | 2 s |
-| `OldLoopDisturbsNew.cfg` | all but this one, with reopening | `OldLoopIsQuiet` fails | 839 | 2 s |
-| `ClearDuringClose.cfg` | all but this one, with reopening | `OpenClientWorks` fails | 166 | 1 s |
+| `DeadResumeUrl.cfg` | all but this one | `Connects` fails | 23,193 | 39 s |
+| `ResumeUrlForgotten.cfg` | all but this one | `ResumeUrlKept` fails | 2,308 | 6 s |
+| `BareFallbackUrl.cfg` | all but this one | `FormatRequested` fails | 1,752 | 12 s |
+| `BackoffIgnoresClose.cfg` | all but this one | `CloseEndsBackoff` fails | 208 | 6 s |
+| `CancelledClose.cfg` | all but this one | `CloseStopsConnect` fails | 22,799 | 33 s |
+| `NoSocketYet.cfg` | all but this one | `NoCrash` fails | 183 | 6 s |
+| `RefusedSessionLoop.cfg` | all but this one | `Connects` fails | 154,215 | 5 min 2 s |
+| `NoBackoff.cfg` | all but this one | `FailuresArePaced` fails | 324 | 11 s |
+| `ResumeWithoutSession.cfg` | all but this one | `ResumeHasSession` fails | 1,282 | 7 s |
+| `DispatchAfterClose.cfg` | all but this one | `NoCrash` fails | 322 | 6 s |
+| `CloseCodeLost.cfg` | all but this one | `CloseCodeKept` fails | 442 | 9 s |
+| `CloseCodeOverwritten.cfg` | all but this one | `FatalCodeEndsConnect` fails | 174 | 10 s |
+| `HeartbeatReplyQueued.cfg` | all but this one | `ReaderNeverLimited` fails | 137 | 10 s |
+| `ReconnectFalseIgnored.cfg` | all but this one, `reconnect=False` | `ReconnectFalseHolds` fails | 117 | 6 s |
+| `OrphanConnection.cfg` | all but this one | `NoOrphans` fails | 86 | 9 s |
+| `CloseStepRaises.cfg` | all but this one | `CloseStopsConnect` fails | 21,673 | 35 s |
+| `IdentifyAtResumeUrl.cfg` | all but this one | `NewSessionAtDefault` fails | 3,348 | 7 s |
+| `ThreadOutlivesLoop.cfg` | all but this one | `ThreadsEnd` fails | 21,393 | 22 s |
+| `CloseCalledTwice.cfg` | all but this one, `reconnect=False` | `CloseCalledOnce` fails | 121 | 10 s |
+| `PrivilegedLeavesOpen.cfg` | all but this one | `FatalClosesClient` fails | 162 | 6 s |
+| `CloseWaitsForItself.cfg` | all but this one | `CloseCompletes` fails | 21,635 | 49 s |
+| `ReturnsWhileClosing.cfg` | all but this one | `ReturnMeansClosed` fails | 38 | 11 s |
+| `ReopenClosedConnector.cfg` | all but this one, with reopening | `ReopenLogsIn` fails | 76 | 11 s |
+| `ReopenWithoutLoop.cfg` | all but this one, with reopening | `HeartbeatHasLoop` fails | 963 | 14 s |
+| `ReopenResumesOldSession.cfg` | all but this one, with reopening | `LoggedInMeansReady` fails | 41,502 | 20 s |
+| `OldLoopSurvivesClear.cfg` | all but this one, with reopening | `OldLoopStops` fails | 203 | 6 s |
+| `OldLoopDisturbsNew.cfg` | all but this one, with reopening | `OldLoopIsQuiet` fails | 863 | 11 s |
+| `ClearDuringClose.cfg` | all but this one, with reopening | `OpenClientWorks` fails | 141 | 6 s |
 
-"(all)" means that TLC visited every state the model can reach. A failing run stops at the first error, so its number of
-states varies a little between runs. The times are with four workers on a busy PC.
+"(all)" means that TLC visited every state the model can reach. A run that breaks an invariant stops there, so its number of
+states varies a little between runs. Liveness is checked at the end. The times are with four workers on a busy PC.
+
+The numbers for `MoreFaults.cfg`, `Reopen.cfg`, `ReopenNoReconnect.cfg` and `Coverage.cfg` are from the model without
+`ResumeUrlForgotten`, its property and its fix. They have not been run yet with the present model.
 
 **Every action is taken.** `Coverage.cfg` takes all of them except `ThreadGivesUp` and `ClosingSeen`, which only exist as
 fixes and are taken in `GatewayClient.cfg`. It counts states that differ only in the model's records of what happened as
@@ -318,9 +324,6 @@ them and exits with 1. A case that doesn't end within 90 s is reported as an err
 
 These happen with and without the fixes. `repro/limits.py` shows those without a case name.
 
-- **A ready task from before `clear()` can mark the reopened client as ready too early.** `ConnectionState.clear` doesn't
-  cancel `_ready_task`, which runs until no guild has arrived for `guild_ready_timeout` (2 s). It takes `close()`, `clear()`
-  and `start()` within that time. The cause is in `state.py`, which this model leaves out.
 - **`start()` can raise a bare `AssertionError`** from aiohttp if `close()` closes the HTTP session in the moment when the
   WebSocket handshake has just completed. The client is closed all the same.
 - **`clear()` and `start()` without `close()`** leave two `connect()` loops and two connections. `clear()` is documented to
@@ -341,4 +344,4 @@ These happen with and without the fixes. `repro/limits.py` shows those without a
 - Python before 3.12, where `wait_for` runs `from_client` in a task of its own. The tests cover it: `connect()` hears of the
   end of an attempt a moment later, so `clear()` can come first.
 - More than one reopening, and a `clear()` without `close()`.
-- Threads that call `dispatch()`, and connectors from the user. The tests and the cases in `repro/` cover those.
+- Threads that call `dispatch()`, and connectors from the user. The cases in `repro/` cover those.

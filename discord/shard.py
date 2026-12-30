@@ -561,6 +561,11 @@ class AutoShardedClient(Client):
                 await asyncio.wait(to_close)
 
             await self.http.close()
+
+            self._connection.stop()
+            if self._ready is not MISSING:
+                self._ready.clear()
+
             if self.__queue is not MISSING:
                 self.__queue.put_nowait(EventItem(EventType.clean_close, None, None))
 

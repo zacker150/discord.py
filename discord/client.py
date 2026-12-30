@@ -883,6 +883,7 @@ class Client:
 
                 await self.http.close()
 
+                self._connection.stop()
                 if self._ready is not MISSING:
                     self._ready.clear()
 
