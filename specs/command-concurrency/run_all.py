@@ -34,6 +34,7 @@ EXPECT = {
     'UpdateHangs': (C, 'EveryInvocationEnds'),
     'PendingCancelReleases': (C, 'LimitRespected'),
     'SharedRecord': (C, 'SlotsAccounted'),
+    'ClaimAfterChecks': (C, 'SlotsAccounted'),
     'CooldownAsWritten': (D, 'any'),
     'LastGoesBack': (D, 'CooldownRespected'),
     'FactoryRace': (D, 'CooldownRespected'),
