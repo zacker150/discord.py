@@ -84,21 +84,9 @@ class EventItem:
 
     def __init__(self, etype: int, shard: Optional['Shard'], error: Optional[Exception]) -> None:
         self.type: int = etype
-        self.shard: Optional['Shard'] = shard
-        self.error: Optional[Exception] = error
-
-    def __lt__(self, other: object) -> bool:
-        if not isinstance(other, EventItem):
-            return NotImplemented
-        return self.type < other.type
-
-    def __eq__(self, other: object) -> bool:
-        if not isinstance(other, EventItem):
-            return NotImplemented
-        return self.type == other.type
-
-    def __hash__(self) -> int:
-        return hash(self.type)
+        # Only clean_close has no shard, and only a cancelled ShardInfo.connect has no error
+        self.shard: Any = shard
+        self.error: Any = error
 
 
 class Shard:
@@ -426,7 +414,7 @@ class AutoShardedClient(Client):
         self.__shards = {}
         self._connection._get_websocket = self._get_websocket
         self._connection._get_client = lambda: self
-        self.__queue: asyncio.PriorityQueue = MISSING
+        self.__queue: asyncio.Queue[EventItem] = MISSING
 
     def _get_websocket(self, guild_id: Optional[int] = None, *, shard_id: Optional[int] = None) -> DiscordWebSocket:
         if shard_id is None:
@@ -556,7 +544,7 @@ class AutoShardedClient(Client):
 
     async def _async_setup_hook(self) -> None:
         await super()._async_setup_hook()
-        self.__queue = asyncio.PriorityQueue()
+        self.__queue = asyncio.Queue()
 
     async def connect(self, *, reconnect: bool = True) -> None:
         self._reconnect = reconnect

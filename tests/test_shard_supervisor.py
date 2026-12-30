@@ -634,6 +634,59 @@ async def test_attempt_that_close_cuts_off_leaves_no_pause_behind(gateway):
     gate.open()
 
 
+# QueueStarvation: shards that keep failing keep another one from getting a turn
+
+
+@pytest.mark.asyncio
+async def test_shards_that_keep_failing_do_not_starve_another(gateway):
+    client, task = await started(gateway, 4)
+    gate = gateway.gate()
+
+    async def refuse_to_resume(connection):
+        await connection.hello()
+        await connection.logged_in()
+        if connection.login == RESUME:
+            await connection.close(4000)
+        else:
+            await connection.answer_login()
+
+    # The client is busy with shard 0 while the others are lost
+    gateway.plans = [held_until(gate)]
+    await gateway.connections[0].send(RECONNECT)
+    await gate.reached()
+    gateway.hosts[DEFAULT] = gateway.hosts[RESUME_HOST] = refuse_to_resume
+    for connection, request in zip(
+        gateway.connections[1:4], [(INVALID_SESSION, False), (RECONNECT, None), (RECONNECT, None)]
+    ):
+        await connection.send(*request)
+        await until(lambda: not connection.open, 'the shard to leave')
+    gate.open()
+
+    await until(lambda: len(gateway.connections) >= 40 or task.done(), 'attempts')
+    assert (IDENTIFY, 1) in logins(gateway, 4)[:10]
+    gateway.hosts[DEFAULT] = gateway.hosts[RESUME_HOST] = accept
+    await up(gateway, client, *range(4), task=task)
+    await closed(client, task)
+
+
+@pytest.mark.asyncio
+async def test_lost_shards_are_connected_in_order(gateway):
+    client, task = await started(gateway, 7)
+    gate = gateway.gate()
+    gateway.plans = [held_until(gate)]
+    await gateway.connections[0].send(RECONNECT)
+    await gate.reached()
+    for connection in gateway.connections[1:7]:
+        await connection.send(RECONNECT)
+        await until(lambda: not connection.open, 'the shard to leave')
+    gate.open()
+
+    await gateway.connection(14, login=True)
+    await up(gateway, client, *range(7), task=task)
+    assert logins(gateway, 7) == [(RESUME, shard) for shard in range(7)]
+    await closed(client, task)
+
+
 # ClearDuringClose: the closing goes on in a client that was cleared meanwhile. The gateway client's fixes cover it
 
 
