@@ -154,6 +154,25 @@ async def test_helper_that_defers_while_the_command_answers(private):
 
 
 @pytest.mark.asyncio
+async def test_typing_blocks_of_two_tasks():
+    bot = Bot()
+
+    @bot.hybrid_command()
+    async def work(ctx):
+        async def part(name):
+            async with ctx.typing():
+                await ctx.send(name)
+
+        await asyncio.gather(part('a'), part('b'))
+
+    async with connect(bot, refused=1) as w:
+        w.interact(w.slash('work'))
+        await w.shows('a', 'b')
+        await end()
+        assert bot.heard == []
+
+
+@pytest.mark.asyncio
 async def test_two_answers_to_a_click():
     """The usual code for this: respond, or follow up after InteractionResponded."""
     bot = Bot()

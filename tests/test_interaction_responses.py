@@ -342,6 +342,46 @@ async def test_private_defer_keeps_its_private_followup(call):
         assert w.shown() == ['(private) secret']
 
 
+# ---- Context.typing while another task answers (TypingRoute) ----
+
+
+@fake_clock
+async def test_typing_blocks_at_the_same_time_all_run():
+    async with World(refused=[40060]) as w:
+        ctx = await w.context()
+        ran = []
+
+        async def work(name):
+            async with ctx.typing():
+                ran.append(name)
+
+        assert await asyncio.gather(outcome(work('a')), outcome(work('b'))) == ['returned', 'returned']
+        assert ran == ['a', 'b']
+
+
+@fake_clock
+async def test_typing_continues_if_a_message_wins():
+    async with World(refused=[40060]) as w:
+        ctx = await w.context()
+        results = await asyncio.gather(outcome(ctx.interaction.response.send_message('hi')), outcome(ctx.typing()))
+        assert results == ['returned', 'returned']
+
+
+@fake_clock
+async def test_private_typing_that_loses_does_not_run():
+    """Guard. Its follow-ups would be public."""
+    async with World(refused=[40060]) as w:
+        ctx = await w.context()
+
+        async def work():
+            async with ctx.typing(ephemeral=True):
+                await ctx.send('secret')
+
+        _, error = await asyncio.gather(ctx.defer(), outcome(work()))
+        assert is_plain_refusal(error)
+        assert w.shown() == []
+
+
 # ---- one event that is delivered twice ----
 
 

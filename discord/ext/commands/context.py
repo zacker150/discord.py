@@ -83,6 +83,15 @@ def is_cog(obj: Any) -> TypeGuard[Cog]:
     return hasattr(obj, '__cog_commands__')
 
 
+async def _defer(response: discord.InteractionResponse[Any], *, ephemeral: bool) -> None:
+    try:
+        await response.defer(ephemeral=ephemeral)
+    except discord.HTTPException:
+        # That some response was accepted is all that matters for a public defer: followups work then.
+        if ephemeral or not response._allows_public_followup():
+            raise
+
+
 class DeferTyping(Generic[BotT]):
     def __init__(self, ctx: Context[BotT], *, ephemeral: bool):
         self.ctx: Context[BotT] = ctx
@@ -90,7 +99,7 @@ class DeferTyping(Generic[BotT]):
 
     async def do_defer(self) -> None:
         if self.ctx.interaction and not self.ctx.interaction.response.is_done():
-            await self.ctx.interaction.response.defer(ephemeral=self.ephemeral)
+            await _defer(self.ctx.interaction.response, ephemeral=self.ephemeral)
 
     def __await__(self) -> Generator[Any, None, None]:
         return self.do_defer().__await__()
