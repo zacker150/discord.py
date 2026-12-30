@@ -133,7 +133,7 @@ class ChunkRequest:
         # The rest is only used by chunk_guild, whose requests are sent again if the answer may be lost.
         self.sending: Optional[asyncio.Task[None]] = None
         self.ws: Optional[DiscordWebSocket] = None  # What it was last sent on
-        self.sent_at: Optional[float] = None
+        self.due: float = 0.0  # When Discord takes it again, in the time of the event loop
 
     def start_over(self, ws: DiscordWebSocket) -> None:
         self.nonce = os.urandom(16).hex()
@@ -359,14 +359,18 @@ class ConnectionState(Generic[ClientT]):
         for key in removed:
             del self._chunk_requests[key]
 
-    def _send_chunk_request(self, request: ChunkRequest, delay: float = 0.0) -> None:
+    def _send_chunk_request(self, request: ChunkRequest) -> None:
+        # An answer to the last send still counts until then
+        delay = max(0.0, request.due - self.loop.time())
+
         # The send belongs to the request and not to one of its callers, who may be cancelled.
         async def send() -> None:
             try:
                 await asyncio.sleep(delay)
                 request.start_over(self._get_websocket(request.guild_id))
                 await self.chunker(request.guild_id, nonce=request.nonce)
-                request.sent_at = self.loop.time()
+                # Discord takes one request for all members of a guild every 30 seconds
+                request.due = self.loop.time() + 30.0
             except Exception as exc:
                 request.fail(exc)
                 self._chunk_requests.pop(request.guild_id, None)
@@ -375,18 +379,12 @@ class ConnectionState(Generic[ClientT]):
             request.sending.cancel()
         request.sending = asyncio.create_task(send())
 
-    def _resend_chunk_request(self, request: ChunkRequest) -> None:
-        # Discord takes one request for all members of a guild every 30 seconds.
-        # If this one did arrive, then its answer still counts until it's sent again.
-        delay = 0.0 if request.sent_at is None else max(0.0, request.sent_at + 30.0 - self.loop.time())
-        self._send_chunk_request(request, delay)
-
     def _resend_lost_chunk_requests(self) -> None:
         # All that Discord sent before the RESUMED has been replayed, so an unfinished request may never have arrived.
         for request in self._chunk_requests.values():
             # It's None for query_members, which has a timeout instead
             if request.ws is not None and request.ws is not self._get_websocket(request.guild_id):
-                self._resend_chunk_request(request)
+                self._send_chunk_request(request)
 
     def call_handlers(self, key: str, *args: Any, **kwargs: Any) -> None:
         try:
@@ -1378,7 +1376,7 @@ class ConnectionState(Generic[ClientT]):
         request = self._chunk_requests.get(guild.id)
         if request is not None:
             # The guild was unavailable, and that may have swallowed the request
-            self._resend_chunk_request(request)
+            self._send_chunk_request(request)
 
         if self._add_ready_state(guild):
             return  # We're waiting for the ready event, put the rest on hold
@@ -1517,7 +1515,8 @@ class ConnectionState(Generic[ClientT]):
         request = self._chunk_requests.get(int(meta['guild_id']))
         if request is not None and meta.get('nonce') in (None, request.nonce):
             _log.debug('Requesting the members of guild ID %s again in %.2fs.', request.guild_id, data['retry_after'])
-            self._send_chunk_request(request, data['retry_after'])
+            request.due = self.loop.time() + data['retry_after']
+            self._send_chunk_request(request)
 
     def parse_guild_integrations_update(self, data: gw.GuildIntegrationsUpdateEvent) -> None:
         guild = self._get_guild(int(data['guild_id']))

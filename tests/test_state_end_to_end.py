@@ -165,8 +165,8 @@ async def test_connection_is_lost_with_the_member_request(monkeypatch):
             await server.guild(1, members=300)
             await server.until(lambda: server.requests)
             for request in client._connection._chunk_requests.values():
-                await server.until(lambda: request.sent_at is not None)
-                request.sent_at -= 30  # As if it had been sent 30 seconds ago
+                await server.until(lambda: request.due)
+                request.due = 0.0  # As if it had been sent 30 seconds ago
             await server.sockets[0].close(code=4000)
             await server.until(lambda: len(server.requests) == 2)
             assert ('resumed',) in client.events and server.identified == [0]
