@@ -108,3 +108,25 @@ def test_update_can_replace_checks():
     assert test.checks == [other]
     test.update(help='new')
     assert test.checks == [other]
+
+
+@pytest.mark.parametrize('kind', [commands.command, commands.group])
+@pytest.mark.asyncio
+async def test_update_keeps_hooks(kind):
+    calls = []
+
+    @kind()
+    async def test(ctx):
+        calls.append('callback')
+
+    @test.before_invoke
+    async def before(ctx):
+        calls.append('before')
+
+    @test.after_invoke
+    async def after(ctx):
+        calls.append('after')
+
+    test.update(help='new')
+    await test.invoke(make_context())
+    assert calls == ['before', 'callback', 'after']

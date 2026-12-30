@@ -698,8 +698,8 @@ class Command(_BaseCommand, Generic[CogT, P, T]):
         of parameters in that they are passed to the :class:`Command` or
         subclass constructors, sans the name and callback.
         """
-        # Decorators above the command, add_check and remove_check can have changed these, which __init__ knows nothing about
-        checks = self.checks.copy()
+        # Decorators above the command and its methods can have changed these, which __init__ knows nothing about
+        checks, before_invoke, after_invoke = self.checks.copy(), self._before_invoke, self._after_invoke
         cog = self.cog
         buckets, max_concurrency = self._buckets, self._max_concurrency
         self.__init__(self.callback, **dict(self.__original_kwargs__, **kwargs))
@@ -709,6 +709,8 @@ class Command(_BaseCommand, Generic[CogT, P, T]):
         if 'max_concurrency' not in kwargs or hasattr(self.callback, '__commands_max_concurrency__'):
             self._max_concurrency = max_concurrency
         self.cog = cog
+        self._before_invoke = before_invoke
+        self._after_invoke = after_invoke
         # Checks of decorators below the command take precedence over kwargs
         if 'checks' not in kwargs or hasattr(self.callback, '__commands_checks__'):
             self.checks = checks
