@@ -400,3 +400,19 @@ async def test_encrypted_call_stops_accepting_plaintext(no_grace_period, execute
         assert await group.admit(transition_id)
         assert await group.heard() == 'heard'
         assert not discord.state.dave_session.can_passthrough(ALICE)
+
+
+# --- A commit for a group that the bot isn't in ----------------------------
+
+
+async def test_commit_that_does_not_concern_the_bot():
+    # It was on its way when the bot reported the damaged welcome.
+    async with FakeDiscord() as discord:
+        voice, group = await join(discord)
+        voice.send(WELCOME, numbered(7, group.add_bot()[:-1]))
+        _, commit = group.add_bob()
+        voice.send(COMMIT, numbered(8, commit))
+        await voice.settle()
+        assert voice.transitions(TRANSITION_READY) == []
+        assert voice.transitions(INVALID) == [7]
+        assert len(voice.key_packages()) == 2

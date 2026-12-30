@@ -262,6 +262,7 @@ async def test_binary_native_calls_exclude_workers_and_release_for_hooks(binary_
     'op, payload, name, value',
     [
         (27, b'\x00proposals', 'epoch', 0),
+        (29, b'\x00\x07commit', 'status', 'inactive'),
     ],
 )
 async def test_membership_is_read_under_the_lock(binary_harness, monkeypatch, op, payload, name, value):
