@@ -756,7 +756,9 @@ class Client:
                 next_attempt(e.resume)
                 if not logged_in:
                     # Discord is back if it refuses to resume, so this doesn't add to the pauses of an outage
-                    await asyncio.sleep(random.uniform(1.0, 5.0) if refused else backoff.delay())
+                    retry = random.uniform(1.0, 5.0) if refused else backoff.delay()
+                    _log.info('Attempting a reconnect in %.2fs', retry)
+                    await asyncio.sleep(retry)
                 continue
             except (
                 OSError,

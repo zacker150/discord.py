@@ -464,7 +464,8 @@ def steps(world):
     'answer', [{'first': 4000}, {'login': 4000}, {'login': INVALID_SESSION}], ids=['drops', 'refuses', 'invalidates']
 )
 @pytest.mark.asyncio
-async def test_pause_after_each_attempt_that_did_not_log_in(world, answer):
+async def test_pause_after_each_attempt_that_did_not_log_in(world, answer, caplog):
+    caplog.set_level('INFO', logger='discord.client')
     client = world.client()
     task, first = await world.connected(client)
 
@@ -476,6 +477,7 @@ async def test_pause_after_each_attempt_that_did_not_log_in(world, answer):
     # If Discord refuses the RESUME, a new session can follow soon
     first_pause = 'short pause' if answer == {'login': INVALID_SESSION} else 'pause'
     assert steps(world) == ['attempt', first_pause, 'attempt', 'pause', 'attempt', 'pause', 'attempt']
+    assert sum(message.startswith('Attempting a reconnect in') for message in caplog.messages) == 3
     await until(lambda: world.live)
     await closed(client, task)
 
