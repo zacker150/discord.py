@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import asyncio
 
+import pytest
 
-from fakes.clock import fake_clock
-from state_world import OTHER_SHARD, World
+from fakes.clock import fake_clock, settle
+from state_world import BIG, OTHER_SHARD, World, guild
+
+either_client = pytest.mark.parametrize('shards', [None, 1])  # Client and AutoShardedClient
 
 
 @fake_clock
@@ -19,3 +22,43 @@ async def test_other_shards_go_on_when_one_starts_over():
         assert w.client.is_ready() and w.count('ready') == 1
         assert w.count('shard_ready', 0) == 1 and w.count('shard_ready', 1) == 1
         assert w.count('guild_available', OTHER_SHARD) == 1
+
+
+@either_client
+@fake_clock
+async def test_guild_arrives_while_another_one_loads(shards):
+    async with World(1, 2, shards=shards) as w:
+        await w.up(1, members=BIG)
+        await asyncio.sleep(3)  # After 2 s without a guild, the ready task only waits for the members.
+        await w.up(2)
+        assert w.count('guild_available', 2) == 1
+        await w.answer(w.requests()[0])
+        await asyncio.sleep(60)
+        assert w.count('ready') == 1
+        assert w.count('guild_available', 1) == 1 and w.count('guild_available', 2) == 1
+
+
+@either_client
+@fake_clock
+async def test_guild_arrives_as_the_timer_fires(shards):
+    """In the iteration of the event loop in which the 2 seconds are over."""
+    async with World(1, shards=shards) as w:
+        await settle()
+        loop = asyncio.get_running_loop()
+        w.gateway.available(guild(1))
+        timer = min(handle.when() for handle in loop._scheduled if not handle._cancelled)
+        assert timer == pytest.approx(2)  # The ready task's own
+        loop.late = 1e-6  # So both run in the same iteration, this one first
+        loop.call_at(timer - 1e-9, w.arrive_now)
+        await asyncio.sleep(60)
+        assert w.count('ready') == 1
+        assert w.count('guild_available', 1) == 1
+
+
+@either_client
+@fake_clock
+async def test_guild_ready_timeout_of_zero(shards):
+    """The guilds come right behind the READY."""
+    async with World(1, 2, shards=shards, manual=False, guild_ready_timeout=0) as w:
+        await asyncio.sleep(1)
+        assert w.count('guild_available', 1) == 1 and w.count('guild_available', 2) == 1 and w.client.is_ready()
