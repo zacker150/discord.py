@@ -68,7 +68,7 @@ Lines are those of the original library. Each bug has a config of the same name.
 | RetryWaits | The retry happens at the next scheduled time, and then the body runs twice in a row | a handled error (such as `OSError`) in a `time=` loop | 222 | high | skip the scheduled sleep after a failure | RetryAfterBackoff | yes |
 | DoubleRestart | The older arguments win, and a `RuntimeError` appears in an asyncio callback | two `restart()` calls in a row, or `start()` just before the restart happens | 465-468 | low | keep one pending restart, the newest | NewestRestartWins | yes |
 | RestartOutlivesCancel | The loop runs on | `cancel()` or `stop()` after `restart()`, for example a cog that is unloaded | 417-468 | high | both drop the pending restart | NoRunAfterCancel | yes |
-| RestartLost | `restart()` does nothing and the loop stays dead | `restart()` while `after_loop` cleans up after a cancel | 470 | high | register the restart, only skip the second cancel | RestartHappens | no |
+| RestartLost | `restart()` does nothing and the loop stays dead | `restart()` while `after_loop` cleans up after a cancel | 470 | high | register the restart, only skip the second cancel | RestartHappens | yes |
 | StaleStop | The next run ends without running the body | `start()`, `stop()`, `cancel()` in a row, or `after_loop` raises after `stop()` | 281-286, 386 | medium | `start()` clears the flag | StopOnlyWhenAsked | no |
 | StopExtraRun | The body runs once more, up to a day later | `stop()` while the loop sleeps | 222-251 | medium | check the flag right before the body, except for a retry | StopIsFinal | no |
 | ChangeSkipsIteration | An iteration that is due does not run. A `time=` loop also logs a false "Clock drift detected" | `change_interval()` when the time has come but the loop has not woken up yet, for example from another loop with the same `time` | 791-794 | medium | leave an iteration that is due alone | ChangeTakesEffect | no |
@@ -88,6 +88,9 @@ counts as a bug here because the new interval never had those iterations, and th
 - A failed iteration of a `time=` loop is retried within seconds instead of at the next scheduled time.
 - The newest of several `restart()` and `start()` calls wins.
 - `cancel()` and `stop()` also drop a restart that has not happened yet.
+- `restart()` works while the loop is being cancelled. One exception, as before: hooks of a run that is being
+  cancelled cannot restart it. An `after_loop` that keeps its loop alive with `restart()` would otherwise make `cancel()`
+  useless. `CheckSelfRestart.cfg` shows this.
 
 ## Known limits, also with every fix
 

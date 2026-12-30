@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import datetime
 import gc
+import threading
 import weakref
 
 import pytest
@@ -394,5 +395,64 @@ def test_cancel_or_stop_after_restart_wins(method):
         getattr(job, method)()
         await asyncio.sleep(60)
         assert not ran and not job.is_running(), f'the loop still runs: {len(ran)} iterations since {method}()'
+
+    run(scenario)
+
+
+# RestartLost
+
+
+def test_restart_works_while_being_cancelled():
+    async def scenario(loop):
+        ran = []
+
+        @tasks.loop(seconds=5)
+        async def job():
+            ran.append(loop.time())
+
+        @job.after_loop
+        async def after():
+            await asyncio.sleep(1)
+
+        job.start()
+        await settle()
+        job.cancel()
+        await settle()
+        assert job.is_running()  # after_loop is still cleaning up
+        ran.clear()
+        job.restart()
+        await asyncio.sleep(60)
+        assert ran, 'restart() did nothing: the loop is dead'
+
+    run(scenario)
+
+
+def test_restart_from_another_thread_while_being_cancelled_does_not_raise():
+    async def scenario(loop):
+        @tasks.loop(seconds=5)
+        async def job():
+            pass
+
+        @job.after_loop
+        async def after():
+            await asyncio.sleep(1)
+
+        job.start()
+        await settle()
+        job.cancel()
+        await settle()
+        assert job.is_being_cancelled()
+        errors = []
+
+        def other_thread():
+            try:
+                job.restart()
+            except Exception as exc:
+                errors.append(exc)
+
+        thread = threading.Thread(target=other_thread)
+        thread.start()
+        thread.join()
+        assert not errors
 
     run(scenario)
