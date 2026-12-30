@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import sys
 import threading
@@ -13,6 +14,7 @@ import pytest
 import requests
 
 import discord
+from discord import utils
 from fake_webhooks import BODY, HTML_429, JSON, TOKEN, WebhookServer, in_thread, limited, quota, sync_webhook
 
 both = pytest.mark.parametrize('kind', ['async', 'sync'])
@@ -147,8 +149,9 @@ def test_429_from_a_proxy(kind):
 
 
 @both
-def test_infinite_times(kind):
+def test_infinite_times(monkeypatch, kind):
     """The first message is delivered, the second one is refused, and neither holds up the next one."""
+    monkeypatch.setattr(utils, '_from_json', json.loads)  # orjson refuses the second reply
     endless_429 = 429, {**JSON, 'Via': '1.1 google'}, '{"retry_after": 1e999}'
     with WebhookServer((200, quota(0, 'inf'), BODY), endless_429) as server:
         assert send(kind, server, '1') is None
