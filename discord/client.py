@@ -187,9 +187,11 @@ class _Closing:
     async def wait(self, timeout: float) -> None:
         waiter = asyncio.get_running_loop().create_future()
         self._waiters.append(waiter)
-        await asyncio.wait([waiter], timeout=timeout)
-        # A client that stays open can get here any number of times
-        self._waiters.remove(waiter)
+        try:
+            await asyncio.wait([waiter], timeout=timeout)
+        finally:
+            # A client that stays open can get here any number of times
+            self._waiters.remove(waiter)
 
 
 class Client:

@@ -235,6 +235,26 @@ async def test_close_ends_the_pause_between_attempts(gateway, answer):
 
 
 @pytest.mark.asyncio
+async def test_cancelled_pause_is_forgotten(gateway):
+    gateway.delay = 1000.0
+    gateway.hosts[DEFAULT] = None
+    client = gateway.client()
+    task = gateway.start(client)
+    for number in (1, 2, 3):
+        await until(lambda: gateway.history.count('pause') == number, 'a pause')
+        await settle()
+        assert len(client._closing._waiters) == 1
+        task.cancel()
+        await until(task.done, 'start() or connect() to end')
+        assert task.cancelled()
+        assert not client._closing._waiters
+        # The client is still open, so it can connect again
+        task = asyncio.create_task(client.connect())
+    await until(lambda: gateway.history.count('pause') == 4, 'a pause')
+    await closed(client, task)
+
+
+@pytest.mark.asyncio
 async def test_close_ends_the_pause_after_a_refused_session(gateway):
     gateway.delay = 1000.0
     client = gateway.client()
