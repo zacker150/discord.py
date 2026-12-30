@@ -115,18 +115,17 @@ def test_requests_of_the_old_loop_are_gone(cancel):
 
 
 def test_two_routes_keep_sharing_one_bucket():
-    """After a hash is found, two keys lead to one object. The new loop must not split it."""
+    """When a hash changes while requests are on their way, two keys can lead to one object. Don't split it."""
     server = FakeDiscord(5, 60)
     bot = Reopened(server)
 
     async def first(http):
         await http.request(send())
-        await http.request(send())
-        assert len(set(http._buckets.values())) == 1 and len(http._buckets) == 2
+        http._buckets['OLD:1'] = http._buckets['H:1']
 
     async def second(http):
         await http.request(send())
-        assert len(set(http._buckets.values())) == 1 and len(http._buckets) == 2
+        assert http._buckets['OLD:1'] is http._buckets['H:1']
 
     bot.run(first)
     bot.run(second, start=10)

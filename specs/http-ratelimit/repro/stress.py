@@ -2,6 +2,7 @@
 
 python stress.py            with timeouts, which cancel requests
 python stress.py no-cancel  without
+python stress.py waiting    how long do requests wait, for different delays of the network?
 Run it from the root of the repository, with PYTHONPATH=. to pick the library.
 """
 
@@ -75,7 +76,60 @@ def one(seed: int, cancel: bool) -> collections.Counter:
     return stats
 
 
+# How long a request needs to reach Discord, and how long its reply needs to come back
+NETWORKS = {
+    'fast': lambda rnd: (rnd.uniform(0.02, 0.06), rnd.uniform(0.02, 0.06)),
+    'replies overtake each other': lambda rnd: (rnd.choice([0.02, 0.05, 0.3]), rnd.choice([0.02, 0.1, 0.6, 2.5])),
+    'one of 5 replies takes 4 or 12 s': lambda rnd: (rnd.uniform(0.01, 0.05), rnd.choice([0.02] * 8 + [4, 12])),
+    'one of 4 requests takes 3 s': lambda rnd: (rnd.choice([0.02, 0.05, 0.05, 3]), 0.02),
+}
+
+
+def waiting(seed: int, network) -> collections.Counter:
+    """60 requests in 60 s on a bucket of 5 per 5 s. Each version of the library gets the same requests and delays."""
+    rnd = random.Random(seed)
+    plan = [(rnd.random() * 60, [network(rnd) for _ in range(5)]) for _ in range(60)]
+    stats: collections.Counter = collections.Counter()
+
+    async def main():
+        loop = asyncio.get_running_loop()
+        server = FakeDiscord(5, 5)
+        delays, accepted = {}, {}
+
+        async def handler(url):
+            there, back = delays[asyncio.current_task()].pop()
+            await asyncio.sleep(there)
+            reply = server.handle(url)
+            accepted[asyncio.current_task()] = loop.time()
+            await asyncio.sleep(back)
+            return reply
+
+        http = client(handler)
+
+        async def call(start, mine):
+            delays[asyncio.current_task()] = list(mine)
+            await asyncio.sleep(start)
+            try:
+                await http.request(send())
+            except discord.HTTPException:
+                stats['failed'] += 1
+            else:
+                stats['seconds until accepted'] += accepted[asyncio.current_task()] - start
+                stats['seconds until the call returns'] += loop.time() - start
+
+        await asyncio.gather(*(call(*entry) for entry in plan))
+        stats['429s'] += server.count('429')
+
+    run(main)
+    return stats
+
+
 if __name__ == '__main__':
+    if 'waiting' in sys.argv:
+        for name, network in NETWORKS.items():
+            sums = sum((waiting(seed, network) for seed in range(200)), collections.Counter())
+            print(name, {key: round(value) for key, value in sums.items()})
+        sys.exit()
     total: collections.Counter = collections.Counter()
     for seed in range(1500):
         total += one(seed, 'no-cancel' not in sys.argv)

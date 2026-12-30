@@ -155,7 +155,10 @@ def test_woken_waiter_passes_its_token_on():
         await bucket.acquire()
         first, second = (asyncio.create_task(bucket.acquire()) for _ in range(2))
         await asyncio.sleep(1)
-        await bucket.__aexit__(None, None, None)  # type: ignore
+        if hasattr(bucket, 'release'):
+            bucket.release()
+        else:  # today's code
+            await bucket.__aexit__(None, None, None)  # type: ignore
         first.cancel()
         await asyncio.sleep(0.1)
         assert second.done()
