@@ -3,12 +3,14 @@
 `@tasks.loop(...)` turns a coroutine (the *body*) into a background job that runs again and again. A `Loop` object owns at
 most one asyncio task and steers it with a handful of flags. This folder holds a TLA+ model of that object and the 15 bugs
 that it has in `discord/ext/tasks/__init__.py` at c9cd76e6, called the original library here.
-The library has none of the fixes yet.
+Some of them are fixed, see the last column of the table.
 
 | File | Content |
 |---|---|
 | `TasksLoop.tla` | The model. `Fixed` lists the bugs treated as fixed, so one model covers the original and the fixed library. |
 | `*.cfg` | One setup per check, see "Configs". |
+| `../../tests/test_ext_tasks_loop.py` | Tests for each fixed bug, and for behavior that looked like a bug but has to stay. |
+| `../../tests/vclock.py` | An event loop whose clock jumps to the next timer, for these tests. Only the clock is fake. |
 
 ## What is modeled
 
@@ -60,8 +62,8 @@ Lines are those of the original library. Each bug has a config of the same name.
 
 | Name | What goes wrong | Trigger | Where | Severity | Smallest fix | Property | Fixed |
 |---|---|---|---|---|---|---|---|
-| StaleCancelled | The next run ignores `cancel()` and `restart()` | `after_loop` raises while the loop is being cancelled, so the flag is never cleared | 281-284 | high | reset the flags in an inner `finally` | CancelEnds | no |
-| StaleCount | The next run skips past `count` and never ends (or ends early) | `after_loop` raises or is cancelled, so the iteration number is kept | 281-285 | high | same | CountExact | no |
+| StaleCancelled | The next run ignores `cancel()` and `restart()` | `after_loop` raises while the loop is being cancelled, so the flag is never cleared | 281-284 | high | reset the flags in an inner `finally` | CancelEnds | yes |
+| StaleCount | The next run skips past `count` and never ends (or ends early) | `after_loop` raises or is cancelled, so the iteration number is kept | 281-285 | high | same | CountExact | yes |
 | RetryWaits | The retry happens at the next scheduled time, and then the body runs twice in a row | a handled error (such as `OSError`) in a `time=` loop | 222 | high | skip the scheduled sleep after a failure | RetryAfterBackoff | no |
 | DoubleRestart | The older arguments win, and a `RuntimeError` appears in an asyncio callback | two `restart()` calls in a row, or `start()` just before the restart happens | 465-468 | low | keep one pending restart, the newest | NewestRestartWins | no |
 | RestartOutlivesCancel | The loop runs on | `cancel()` or `stop()` after `restart()`, for example a cog that is unloaded | 417-468 | high | both drop the pending restart | NoRunAfterCancel | no |
@@ -78,6 +80,10 @@ Lines are those of the original library. Each bug has a config of the same name.
 
 ChangeBurst is partly a matter of taste: catching up on missed iterations is intended after a slow body (commit f1ac2580). It
 counts as a bug here because the new interval never had those iterations, and the loop was not behind.
+
+## What users notice
+
+- After an error in `after_loop`, the next run starts fresh: `cancel()`, `restart()`, `stop()` and `count` work.
 
 ## Known limits, also with every fix
 
@@ -146,6 +152,10 @@ From this folder, with `tla2tools.jar`:
 
     java -cp tla2tools.jar tlc2.TLC -config TasksLoop.cfg TasksLoop.tla
 
+From the root of the repository:
+
+    python -m pytest tests/test_ext_tasks_loop.py
+
 ## What TLC does not check
 
 - Real durations, time zones, daylight saving and the choice of the next `time=` value.
@@ -153,4 +163,4 @@ From this folder, with `tla2tools.jar`:
 - User code that swallows `CancelledError`, and calls from other threads.
 - `add_exception_type`, `remove_exception_type`, `clear_exception_types` and `reconnect=False`. The last one behaves like an
   unhandled error in the body.
-- That the Python code matches the model. Each fix needs its own tests.
+- That the Python code matches the model. The tests cover that for each fixed bug.

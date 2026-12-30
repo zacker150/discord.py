@@ -278,12 +278,14 @@ class Loop(Generic[LF]):
             await self._call_loop_function('error', exc)
             raise exc
         finally:
-            await self._call_loop_function('after_loop')
-            if self._handle:
-                self._handle.cancel()
-            self._is_being_cancelled = False
-            self._current_loop = 0
-            self._stop_next_iteration = False
+            try:
+                await self._call_loop_function('after_loop')
+            finally:
+                if self._handle:
+                    self._handle.cancel()
+                self._is_being_cancelled = False
+                self._current_loop = 0
+                self._stop_next_iteration = False
 
     def __get__(self, obj: T, objtype: Type[T]) -> Loop[LF]:
         if obj is None:
