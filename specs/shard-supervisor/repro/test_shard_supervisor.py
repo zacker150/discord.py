@@ -7,13 +7,14 @@ python -m pytest -q specs/shard-supervisor/repro --runxfail   shows what goes wr
 import asyncio
 import contextlib
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import aiohttp
 import pytest
 
 import discord
 from discord import app_commands
+from discord.gateway import DiscordWebSocket
 from discord.shard import EventItem, EventType
 
 from harness import Bot, SetupError, ends, reopen, running, setup, spin, until
@@ -44,6 +45,16 @@ async def test_close_during_launch_ends_connect(monkeypatch):
         await setup(lambda: server.attempts > 1, 'no launch attempt')
         await bot.close()
         await ends(task, 'connect() is still retrying the launch after close()')
+
+
+@bug('LaunchIgnoresClose')
+async def test_close_ends_the_pause_between_launch_attempts(monkeypatch):
+    async with running(monkeypatch, wait=False, refuse=True, own_wait=True) as (server, bot, clock, task):
+        clock.frozen = True
+        await setup(lambda: server.attempts, 'no launch attempt')
+        await asyncio.sleep(0.1)
+        await bot.close()
+        await ends(task, 'connect() sleeps on after close()')
 
 
 @bug('LaunchRecursion')
@@ -202,6 +213,26 @@ async def test_a_timeout_on_close_still_closes(monkeypatch):
         await ends(task, f'after a timeout on close(), is_closed() is {bot.is_closed()} but connect() never ends')
 
 
+@bug('CancelledCloseStopsHalfway')
+async def test_a_timeout_while_the_shards_close_still_closes(monkeypatch):
+    async with running(monkeypatch) as (server, bot, _, task):
+        gate = asyncio.Event()
+        close = DiscordWebSocket.close
+
+        async def slow_close(ws, code=4000):
+            await gate.wait()
+            await close(ws, code)
+
+        monkeypatch.setattr(DiscordWebSocket, 'close', slow_close)
+        try:
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(bot.close(), 0.1)
+            gate.set()
+            await ends(task, f'after a timeout on close(), is_closed() is {bot.is_closed()} but connect() never ends')
+        finally:
+            monkeypatch.setattr(DiscordWebSocket, 'close', close)
+
+
 @bug('CloseStopsOnError')
 async def test_an_error_in_close_still_closes(monkeypatch):
     async with running(monkeypatch) as (server, bot, _, task):
@@ -229,6 +260,35 @@ async def test_close_closes_a_socket_that_opens_meanwhile(monkeypatch):
             # This is the shard's own socket: it was opened after close() began, and is never closed.
             keep_alive = bot.get_shard(1)._parent.ws._keep_alive
             assert keep_alive is None, f'close() is done and shard 1 still sends heartbeats (rounds={rounds})'
+
+
+@bug('SocketOpenedDuringClose')
+async def test_close_closes_a_socket_that_a_launch_opens_meanwhile(monkeypatch):
+    opened = []
+    identify = DiscordWebSocket.identify
+
+    async def record(ws):
+        opened.append(ws)
+        await identify(ws)
+
+    monkeypatch.setattr(DiscordWebSocket, 'identify', record)
+    try:
+        for rounds in range(8):  # The window is a few rounds of the event loop wide.
+            opened.clear()
+            async with running(monkeypatch, wait=False) as (server, bot, _, task):
+                gate = asyncio.Event()
+                bot.before_identify_hook = lambda shard_id, *, initial: gate.wait() if shard_id else asyncio.sleep(0)
+                await setup(lambda: len(server.connections) == 2, 'no socket for shard 1')
+                await asyncio.sleep(0.05)
+                closing = asyncio.create_task(bot.close())
+                await spin(rounds)
+                gate.set()
+                await closing
+                await asyncio.sleep(0.05)
+                beating = [ws.shard_id for ws in opened if ws._keep_alive is not None]
+                assert not beating, f'close() is done and shards {beating} still send heartbeats (rounds={rounds})'
+    finally:
+        monkeypatch.setattr(DiscordWebSocket, 'identify', identify)
 
 
 @bug('QueueStarvation')
@@ -339,6 +399,108 @@ async def test_a_dead_resume_url_is_given_up(monkeypatch):
         )
 
 
+@bug('SessionGivenUp')
+async def test_a_failed_attempt_keeps_the_session(monkeypatch):
+    async with running(monkeypatch) as (server, bot, _, task):
+        server.identifies.clear()
+        server.refuse = True
+        before = server.attempts
+        await server.live(0)[0].drop()
+        await setup(lambda: server.attempts > before + 1, 'no attempt')
+        server.refuse = False
+        await setup(lambda: is_up(server, bot, 0), 'shard 0 is not back')
+        assert server.identifies == [], f'resumed {server.resumes}, new sessions for shards {server.identifies}'
+
+
+@bug('SessionGivenUp')
+async def test_a_network_error_keeps_the_session(monkeypatch):
+    async with running(monkeypatch) as (server, bot, _, task):
+        server.identifies.clear()
+        ws = bot.get_shard(0)._parent.ws
+        monkeypatch.setattr(ws.socket, 'send_str', AsyncMock(side_effect=ConnectionResetError))
+        await server.live(0)[0].send(1)
+        await setup(lambda: bot.get_shard(0)._parent.ws is not ws, 'shard 0 did not reconnect')
+        await setup(lambda: server.resumes or server.identifies, 'shard 0 did not log in')
+        assert server.identifies == [], f'resumed {server.resumes}, new sessions for shards {server.identifies}'
+
+
+@bug('SessionGivenUp')
+async def test_connect_on_a_lost_shard_keeps_the_session(monkeypatch):
+    async with running(monkeypatch) as (server, bot, _, task):
+        server.identifies.clear()
+        await leave_a_stale_event(server, bot)
+        assert server.identifies == [], f'resumed {server.resumes}, new sessions for shards {server.identifies}'
+
+
+@works
+async def test_a_refused_session_is_given_up(monkeypatch):
+    async with running(monkeypatch) as (server, bot, _, task):
+        server.identifies.clear()
+        server.forget_sessions = True
+        await server.live(0)[0].send(7)
+        await until(lambda: server.identifies, lambda: f'only sent RESUME, {len(server.resumes)} times')
+        await until(lambda: is_up(server, bot, 0), 'shard 0 is not back')
+        assert (server.resumes, server.identifies) == (['session-0'], [0])
+
+
+@bug('RefusedSessionLoop')  # The gateway patch fixes this one. These fixes must not undo it.
+async def test_a_session_refused_before_hello_is_given_up(monkeypatch):
+    async with running(monkeypatch) as (server, bot, _, task):
+        server.identifies.clear()
+        server.drop_before_hello, server.drop_code = 1, 4009
+        await server.live(0)[0].send(7)
+        await setup(lambda: is_up(server, bot, 0) and server.drop_before_hello == 0, 'shard 0 is not back')
+        assert (server.resumes, server.identifies) == ([], [0])
+
+
+@works
+async def test_reconnect_starts_a_new_session(monkeypatch):
+    """It closes the connection with 1000, and that ends the session."""
+    async with running(monkeypatch) as (server, bot, _, task):
+        server.identifies.clear()
+        await bot.get_shard(0).reconnect()
+        await setup(lambda: is_up(server, bot, 0), 'shard 0 is not back')
+        assert (server.resumes, server.identifies) == ([], [0])
+
+
+@works
+async def test_a_cancelled_call_does_not_cut_a_pause_short(monkeypatch):
+    async with running(monkeypatch) as (server, bot, clock, task):
+        # Shard 0 is lost while the supervisor waits for shard 1, and a user call for shard 0 is cancelled.
+        server.greeting.clear()
+        await server.live(1)[0].drop()
+        await setup(lambda: server.waiting_for_hello == 1, 'shard 1 is not reconnecting')
+        await server.live(0)[0].drop()
+        await setup(lambda: bot.get_shard(0).is_closed(), 'shard 0 is not down')
+        await asyncio.sleep(0.05)
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(bot.get_shard(0).connect(), 0.1)
+        clock.frozen = server.refuse = True
+        before = server.attempts
+        server.greeting.set()
+        await setup(lambda: server.attempts > before, 'shard 0 is not reconnecting')
+        await asyncio.sleep(0.3)
+        # One attempt asks the resume URL and then the default gateway.
+        assert server.attempts - before <= 2, f'{server.attempts - before} requests without a pause'
+
+
+@works
+async def test_an_unreachable_resume_url_is_given_up(monkeypatch):
+    async with running(monkeypatch) as (server, bot, _, task):
+        connect, refused = bot.http.ws_connect, []
+
+        async def ws_connect(url, **kwargs):
+            if '/resume/' in url:
+                refused.append(url)
+                raise ConnectionRefusedError
+            return await connect(url, **kwargs)
+
+        bot.http.ws_connect = ws_connect
+        await server.live(0)[0].drop()
+        await setup(lambda: refused, 'shard 0 did not try to resume')
+        await until(lambda: is_up(server, bot, 0), 'shard 0 only tries a host that refuses every connection')
+
+
 @bug('ResumeWithoutSession')
 async def test_resume_names_a_session(monkeypatch):
     async with running(monkeypatch) as (server, bot, _, task):
@@ -394,10 +556,12 @@ async def test_reconnect_false_covers_a_lost_connection(monkeypatch):
 async def test_a_cancelled_disconnect_closes_the_socket(monkeypatch):
     for rounds in range(6):  # The window is a few rounds of the event loop wide.
         async with running(monkeypatch) as (server, bot, _, task):
-            connection = server.live(0)[0]
+            connection, shard = server.live(0)[0], bot.get_shard(0)._parent
+            cancel_worker = Mock(wraps=shard._cancel_task)
+            monkeypatch.setattr(shard, '_cancel_task', cancel_worker)
             call = asyncio.create_task(bot.get_shard(0).disconnect())
             await spin(rounds)
-            started = bot.get_shard(0)._parent._task.done() or bot.get_shard(0)._parent._task.cancelling()
+            started = cancel_worker.called
             call.cancel()
             await asyncio.wait([call], timeout=1)
             await asyncio.sleep(0.2)
@@ -426,6 +590,46 @@ async def test_an_old_connect_ends_when_the_client_is_reopened(monkeypatch):
             await asyncio.wait([new], timeout=1)
 
 
+@bug('OldOpeningSurvives')
+async def test_an_old_attempt_dispatches_nothing_to_the_reopened_client(monkeypatch):
+    async with running(monkeypatch) as (server, bot, _, task):
+        gate, lost = asyncio.Event(), []
+
+        async def old_hook(*_, **__):
+            await gate.wait()
+            raise OSError('no network')
+
+        async def on_shard_disconnect(shard_id):
+            lost.append(shard_id)
+
+        bot.before_identify_hook = old_hook
+        connection = server.live(0)[0]
+        await connection.send(9, False)
+        await setup(lambda: not connection.live, 'shard 0 did not drop')
+        await asyncio.sleep(0.1)
+        await bot.close()
+        del bot.before_identify_hook
+        new = await reopen(bot)
+        try:
+            await setup(lambda: is_up(server, bot, 0) and is_up(server, bot, 1), 'the client did not reopen')
+            bot.event(on_shard_disconnect)
+            gate.set()
+            await asyncio.sleep(0.2)
+            assert lost == [], f'the reopened client is up and got shard_disconnect for shards {lost}'
+        finally:
+            await bot.close()
+            await asyncio.wait([new], timeout=1)
+
+
+@bug('OldShardSurvives')
+async def test_clear_forgets_the_shards_of_a_closed_client(monkeypatch):
+    async with running(monkeypatch) as (server, bot, _, task):
+        await bot.close()
+        assert sorted(bot.shards) == [0, 1]
+        bot.clear()
+        assert not bot.shards, f'after close() and clear(), shards still lists {sorted(bot.shards)}'
+
+
 @bug('OldShardSurvives')
 async def test_an_old_shard_stays_closed_when_the_client_is_reopened(monkeypatch):
     async with running(monkeypatch) as (server, bot, _, task):
@@ -441,6 +645,46 @@ async def test_an_old_shard_stays_closed_when_the_client_is_reopened(monkeypatch
             await bot.close()
             await asyncio.wait([new], timeout=1)
             await old._parent.ws.close()
+
+
+async def check_restart(server, bot, task):
+    """`await bot.start(token); bot.clear()`, while something else closes the bot and disconnecting voice takes a while."""
+    bot._connection._voice_clients[1] = SimpleNamespace(disconnect=lambda *, force: asyncio.sleep(0.5))
+    closing = asyncio.create_task(bot.close())
+    await asyncio.sleep(0.05)
+    server.greeting.set()
+    await ends(task, 'connect() did not end')
+    assert bot._closing_task.done(), 'start() returned while the client was still closing'
+    bot.clear()
+    await closing
+
+
+@bug('ReturnsWhileClosing')
+async def test_start_returns_once_closed_while_a_shard_reconnects(monkeypatch):
+    async with running(monkeypatch) as (server, bot, _, task):
+        server.greeting.clear()
+        await server.live(0)[0].send(7)
+        await setup(lambda: server.waiting_for_hello == 1, 'shard 0 is not reconnecting')
+        await check_restart(server, bot, task)
+
+
+@bug('ReturnsWhileClosing')
+async def test_start_returns_once_closed_while_a_shard_launches(monkeypatch):
+    async with running(monkeypatch, wait=False) as (server, bot, _, task):
+        server.greeting.clear()
+        await setup(lambda: server.waiting_for_hello == 1, 'no launch')
+        await check_restart(server, bot, task)
+
+
+def test_connect_on_a_closed_client_returns_in_another_event_loop(monkeypatch):
+    async def first():
+        async with running(monkeypatch) as (_, bot, _, task):
+            await bot.close()
+            await ends(task, 'connect() did not end')
+            return bot
+
+    bot = asyncio.run(first())
+    asyncio.run(asyncio.wait_for(bot.connect(), 5))
 
 
 @bug('ClearDuringClose')
@@ -551,7 +795,7 @@ async def test_change_presence_during_launch(monkeypatch):
     async with running(monkeypatch, shards=3, wait=False) as (server, bot, _, task):
         gate = asyncio.Event()
         bot.before_identify_hook = lambda shard_id, *, initial: gate.wait() if shard_id == 1 else asyncio.sleep(0)
-        await setup(lambda: server.live(0), 'shard 0 is not up')
+        await setup(lambda: server.live(0) and bot.shards, 'shard 0 is not up')
         async with bot.get_shard(0)._parent.ws._rate_limiter.lock:  # As when it is rate limited.
             call = asyncio.create_task(bot.change_presence())
             await asyncio.sleep(0.05)

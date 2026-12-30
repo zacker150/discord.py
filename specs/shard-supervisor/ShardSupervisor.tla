@@ -115,7 +115,8 @@ ClientClosed == closing[cur] # "no"         \* Client.is_closed()
 \* "late": the closing of opening g closed the HTTP session of the next one.
 HttpClosed(g) == \/ closing[g] \in {"http", "done"}
                  \/ \E p \in Gens : p < g /\ closing[p] = "late"
-CloseRunning == closing[cur] \in {"voice", "shards", "http", "stuck"}
+Closes(g) == closing[g] \in {"voice", "shards", "http", "stuck"}
+CloseRunning == Closes(cur)
 
 \* What connect() of opening g, and Shard object o, take for "is closed".
 \* As written, clear() makes that false again for everybody.
@@ -153,7 +154,16 @@ FreeSocks(o) == {i \in Socks : /\ sock[o][i] = "closed"
 FreeSlots(o) == {w \in Slots : work[o][w].pc = "none"}
 Min(S) == CHOOSE x \in S : \A y \in S : x <= y
 
-Put(o, event) == queue' = [queue EXCEPT ![Gen(o)] = Append(@, event)]
+\* Proposed: a new event or attempt makes the shard's older events out of date.
+\* connect() skips those, so here they leave the queue at once.
+Outdated(q, o) ==
+    IF Is("PauseCutShort")
+    THEN SelectSeq(q, LAMBDA e : ~(e.shard = o /\ e.type \in {"reconnect", "resume", "identify"}))
+    ELSE q
+
+Put(o, event) ==
+    queue' = [queue EXCEPT ![Gen(o)] =
+                Append(IF event.type = "terminate" THEN @ ELSE Outdated(@, o), event)]
 
 \* INVALID_SESSION makes an "identify" event. It differs from "resume" in its
 \* priority and in what a null session ID does, so the fixed design needs only
@@ -178,9 +188,14 @@ EndWork(o, w) ==
     /\ work' = [work EXCEPT ![o][w] = NoWork]
     /\ task' = IF task[o] = w THEN [task EXCEPT ![o] = 0] ELSE task
 
+\* connect() returns because the client is closed. Proposed: once the closing
+\* has ended, so that clear() can follow.
+SupReturns(g) == IF Is("ReturnsWhileClosing") /\ Closes(g)
+                 THEN [SupNone EXCEPT !.pc = "wait"] ELSE SupDone("closed")
+
 \* connect() goes back to `while not self.is_closed()`.
 SupContinue(g) ==
-    sup' = [sup EXCEPT ![g] = IF SupSees(g) THEN SupDone("closed") ELSE SupGets]
+    sup' = [sup EXCEPT ![g] = IF SupSees(g) THEN SupReturns(g) ELSE SupGets]
 
 (* A caller of reidentify() or reconnect() is <<"sup", g>> or <<"user", u>>. *)
 Callers == {<<"sup", g>> : g \in Gens} \cup {<<"user", u>> : u \in Users}
@@ -188,8 +203,10 @@ IsSup(a) == a[1] = "sup"
 CallerPc(a) == IF IsSup(a) THEN sup[a[2]].pc ELSE user[a[2]].pc
 CallerShard(a) == IF IsSup(a) THEN sup[a[2]].shard ELSE user[a[2]].shard
 CallerNet(a) == IF IsSup(a) THEN sup[a[2]].net ELSE user[a[2]].net
-\* A user's attempt always starts a new session.
-Dial(a) == IF IsSup(a) THEN sup[a[2]].dial ELSE "identify"
+\* As written, a user's attempt always starts a new session.
+Dial(a) == IF IsSup(a) THEN sup[a[2]].dial
+           ELSE LET c == conn[CallerShard(a)]
+                IN IF Is("SessionGivenUp") /\ c.session THEN c.gate ELSE "identify"
 Kind(a) == IF IsSup(a) THEN sup[a[2]].kind ELSE "reconnect"
 
 \* The caller gets control back, and gives up the lock.
@@ -247,7 +264,7 @@ LaunchRetries(g) ==
     LET again(depth) == [SupLaunch(sup[g].shard, cur) EXCEPT !.depth = depth]
     IN  /\ sup[g].pc = "launch_sleep"
         /\ sup' = [sup EXCEPT ![g] =
-                     CASE SupSees(g) /\ Is("LaunchIgnoresClose") -> SupDone("closed")
+                     CASE SupSees(g) /\ Is("LaunchIgnoresClose") -> SupReturns(g)
                        [] Is("LaunchRecursion") -> again(0)
                        [] sup[g].depth = MaxDepth -> SupDone("internal")
                        [] OTHER -> again(sup[g].depth + 1)]
@@ -465,7 +482,8 @@ HeartbeatTimeout(o, i) ==
 
 \* What reidentify() or reconnect() sends for this event.
 DialFor(type, o) ==
-    IF type = "resume" /\ (conn[o].session \/ ~Is("ResumeWithoutSession"))
+    IF \/ type = "resume" /\ (conn[o].session \/ ~Is("ResumeWithoutSession"))
+       \/ Is("SessionGivenUp") /\ conn[o].session
     THEN conn[o].gate ELSE "identify"
 
 SupAttempts(g, type, o, id) ==
@@ -474,7 +492,10 @@ SupAttempts(g, type, o, id) ==
                  [SupNone EXCEPT !.pc = "attempt", !.shard = o, !.sid = id,
                                  !.kind = IF type = "reconnect" THEN "reconnect"
                                           ELSE "reidentify",
-                                 !.dial = DialFor(type, o), !.net = cur]]
+                                 !.dial = DialFor(type, o), !.net = cur,
+                                 \* The shard was waiting before its next attempt.
+                                 !.why = IF task[o] # 0 /\ work[o][task[o]].pc = "backoff"
+                                         THEN "cut" ELSE ""]]
 
 \* `item = await self.__queue.get()`, up to the next await.
 SupTakesEvent(g) ==
@@ -483,9 +504,12 @@ SupTakesEvent(g) ==
         late == SupSees(g) /\ Is("ErrorAfterClose")
     IN  /\ sup[g].pc = "get"
         /\ q # <<>>
-        /\ queue' = [queue EXCEPT ![sup[g].net] = Without(q, Next1(q))]
+        /\ LET rest == Without(q, Next1(q))
+           IN queue' = [queue EXCEPT ![sup[g].net] =
+                          IF late \/ e.type \in {"terminate", "clean_close"} \/ Is("ConcurrentConnects")
+                          THEN rest ELSE Outdated(rest, e.shard)]
         /\ CASE late \/ e.type = "clean_close" ->
-                  /\ sup' = [sup EXCEPT ![g] = SupDone("closed")]
+                  /\ sup' = [sup EXCEPT ![g] = SupReturns(g)]
                   /\ UNCHANGED <<task, work, closing>>
              [] ~late /\ e.type = "terminate" ->
                   /\ sup' = [sup EXCEPT ![g] = [SupNone EXCEPT !.pc = "close",
@@ -514,10 +538,11 @@ SupLocks(g) ==
     IN  /\ sup[g].pc = "lock"
         /\ ~lock[o]
         /\ IF SupSees(g) \/ (Is("StaleEvent") /\ sup[g].sid # ws[o])
-           THEN SupContinue(g) /\ UNCHANGED <<task, work, lock>>
+           THEN SupContinue(g) /\ UNCHANGED <<task, work, lock, queue>>
            ELSE /\ SupAttempts(g, sup[g].kind, o, sup[g].sid)
+                /\ queue' = [queue EXCEPT ![Gen(o)] = Outdated(@, o)]
                 /\ lock' = [lock EXCEPT ![o] = TRUE]
-        /\ UNCHANGED <<cur, ws, sock, conn, queue, want, user, closing, closer, cancelled>>
+        /\ UNCHANGED <<cur, ws, sock, conn, want, user, closing, closer, cancelled>>
 
 \* `await self.close()` came back, then `raise item.error`. As written, an
 \* error that isn't a ConnectionClosed is dropped.
@@ -527,6 +552,13 @@ SupClosed(g) ==
     /\ sup' = [sup EXCEPT ![g] =
                  SupDone(IF sup[g].why = "lost" /\ ~Is("HiddenError")
                          THEN "hidden" ELSE sup[g].why)]
+    /\ UNCHANGED <<cur, ws, sock, conn, task, work, queue, want, user, lock,
+                   closing, closer, cancelled>>
+
+SupWaited(g) ==
+    /\ sup[g].pc = "wait"
+    /\ ~Closes(g)
+    /\ sup' = [sup EXCEPT ![g] = SupDone("closed")]
     /\ UNCHANGED <<cur, ws, sock, conn, task, work, queue, want, user, lock,
                    closing, closer, cancelled>>
 
@@ -553,6 +585,10 @@ CancelConnect(g) ==
 \* attempt because the shard belongs to a closed client.
 UserAttempts(u, op, o) ==
     /\ CancelTask(o)
+    /\ queue' = [queue EXCEPT ![Gen(o)] = Outdated(@, o)]
+    \* Also the event that connect() has taken while it waits for the lock.
+    /\ sup' = [g \in Gens |-> IF Is("PauseCutShort") /\ sup[g].pc = "lock" /\ sup[g].shard = o
+                              THEN [sup[g] EXCEPT !.sid = 0] ELSE sup[g]]
     /\ IF ShardSees(o) /\ Is("OldShardSurvives")
        THEN user' = [user EXCEPT ![u] = UserDone] /\ UNCHANGED want
        ELSE /\ user' = [user EXCEPT ![u] = [UserNone EXCEPT !.pc = "attempt",
@@ -566,6 +602,9 @@ UserActs(u, op, o) ==
          \* the worker to end first, with the socket still open.
          /\ CancelTask(o)
          /\ want' = [want EXCEPT ![o] = (op = "reconnect")]
+         \* Discord ends the session when the client closes it with 1000.
+         /\ conn' = [conn EXCEPT ![o] = NewConn("identify")]
+         /\ UNCHANGED <<queue, sup>>
          /\ sock' = IF Is("CancelledDisconnect")
                     THEN [sock EXCEPT ![o][ws[o]] = "closed"] ELSE sock
          /\ user' = [user EXCEPT ![u] = [UserNone EXCEPT !.op = op, !.shard = o,
@@ -573,8 +612,8 @@ UserActs(u, op, o) ==
     ELSE IF op = "disconnect" \/ (op = "connect" /\ IsOpen(o))
     THEN \* Nothing to do.
          /\ user' = [user EXCEPT ![u] = UserDone]
-         /\ UNCHANGED <<task, work, sock, want>>
-    ELSE UserAttempts(u, op, o) /\ UNCHANGED sock
+         /\ UNCHANGED <<task, work, sock, want, conn, queue, sup>>
+    ELSE UserAttempts(u, op, o) /\ UNCHANGED <<sock, conn>>
 
 UserCalls(u, op, o) ==
     /\ user[u].pc = "idle"
@@ -582,9 +621,9 @@ UserCalls(u, op, o) ==
     /\ IF Is("ConcurrentConnects") /\ op # "disconnect"
        THEN /\ user' = [user EXCEPT ![u] = [UserNone EXCEPT !.pc = "lock",
                                                      !.op = op, !.shard = o]]
-            /\ UNCHANGED <<task, work, sock, want>>
+            /\ UNCHANGED <<task, work, sock, want, conn, queue, sup>>
        ELSE UserActs(u, op, o)
-    /\ UNCHANGED <<cur, sup, ws, conn, queue, lock, closing, closer, cancelled>>
+    /\ UNCHANGED <<cur, ws, lock, closing, closer, cancelled>>
 
 UserLocks(u) ==
     LET o == user[u].shard
@@ -592,7 +631,7 @@ UserLocks(u) ==
         /\ ~lock[o]
         /\ UserActs(u, user[u].op, o)
         /\ lock' = [lock EXCEPT ![o] = user'[u].pc # "done"]
-        /\ UNCHANGED <<cur, sup, ws, conn, queue, closing, closer, cancelled>>
+        /\ UNCHANGED <<cur, ws, closing, closer, cancelled>>
 
 UserShuts(u) ==
     LET o == user[u].shard
@@ -608,11 +647,11 @@ UserDisconnected(u) ==
     IN  /\ user[u].pc = "disconnect"
         /\ IF user[u].op = "disconnect"
            THEN /\ user' = [user EXCEPT ![u] = UserDone]
-                /\ UNCHANGED <<task, work, want, lock>>
+                /\ UNCHANGED <<task, work, want, lock, queue, sup>>
            ELSE /\ UserAttempts(u, "reconnect", o)
                 /\ lock' = IF user'[u].pc = "done" THEN [lock EXCEPT ![o] = FALSE]
                            ELSE lock
-        /\ UNCHANGED <<cur, sup, ws, sock, conn, queue, closing, closer, cancelled>>
+        /\ UNCHANGED <<cur, ws, sock, conn, closing, closer, cancelled>>
 
 \* A timeout around the call, for example. The attempt ends, and nobody
 \* starts another one.
@@ -647,8 +686,12 @@ ExitCloses ==
     /\ UNCHANGED <<cur, sup, ws, sock, conn, task, work, queue, want, user, lock,
                    closer, cancelled>>
 
-\* self.__shards: the newest object of each shard.
-InShards(o) == ws[o] # 0 /\ \A p \in Objs : Id(p) = Id(o) /\ ws[p] # 0 => p <= o
+\* self.__shards: the newest object of each shard. Proposed: clear() empties it
+\* once the client is closed.
+InShards(o) ==
+    /\ ws[o] # 0
+    /\ IF Is("OldShardSurvives") THEN Gen(o) = cur
+       ELSE \A p \in Objs : Id(p) = Id(o) /\ ws[p] # 0 => p <= o
 
 \* The closing of opening g uses whatever client.__shards, client.http and
 \* client.__queue are by then. After a clear(), those are the next opening's.
@@ -740,7 +783,7 @@ Attempts(a, o) ==
 
 SupStep(g) ==
     \/ LaunchOk(g) \/ LaunchRetries(g) \/ \E asked \in BOOLEAN : LaunchFails(g, asked)
-    \/ SupTakesEvent(g) \/ SupClosed(g)
+    \/ SupTakesEvent(g) \/ SupClosed(g) \/ SupWaited(g)
     \/ \E o \in Objs : Attempts(<<"sup", g>>, o)
 UserStep(u) ==
     \/ UserShuts(u) \/ UserDisconnected(u)
@@ -804,9 +847,9 @@ TypeOK ==
     /\ cur \in Gens
     /\ \A g \in Gens :
           /\ sup[g].pc \in {"none", "launch", "launch_sleep", "get", "lock",
-                            "attempt", "backoff", "close", "done"}
+                            "attempt", "backoff", "close", "wait", "done"}
           /\ sup[g].why \in {"", "closed", "cancelled", "fatal", "lost",
-                             "hidden", "internal", "unwanted"}
+                             "hidden", "internal", "unwanted", "cut"}
           /\ closing[g] \in {"no", "voice", "shards", "http", "done", "late", "broken", "stuck"}
           /\ \A q \in 1..Len(queue[g]) : queue[g][q].type \in EventTypes
     /\ ws \in [Objs -> 0..MaxSock]
@@ -842,13 +885,23 @@ NoHiddenError == \A g \in Gens : sup[g].why # "hidden"
 \* connect() doesn't call close() on a client that is being closed.
 CloseCalledOnce == \A g \in Gens : sup[g].then # "twice"
 
+\* When connect() returns, the client is closed, and clear() can follow.
+ReturnMeansClosed ==
+    \A g \in Gens : sup[g].pc = "done" /\ sup[g].why = "closed" => ~Closes(g)
+
 DisconnectSticks ==
     \A o \in Objs : ~want[o] =>
         \A i \in Socks : sock[o][i] # "open" \/ \E u \in Users : user[u].pc = "shut"
 
 InQueue(why) == \E g \in Gens : \E q \in 1..Len(queue[g]) : queue[g][q].why = why
-FailuresArePaced == ~InQueue("rushed")
+FailuresArePaced == ~InQueue("rushed") /\ \A g \in Gens : sup[g].why # "cut"
 ReconnectFalseHolds == ~InQueue("unwanted") /\ \A g \in Gens : sup[g].why # "unwanted"
+
+\* A session is given up only when Discord says so, or when the user closes the
+\* connection. No attempt starts a new one while there is one to resume.
+SessionsAreKept ==
+    \A a \in Callers : CallerPc(a) = "attempt" /\ Dial(a) = "identify"
+                      => ~conn[CallerShard(a)].session
 
 ResumeHasSession ==
     \A g \in Gens : sup[g].dial \in {"url", "default"} => conn[sup[g].shard].session
