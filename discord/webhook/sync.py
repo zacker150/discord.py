@@ -85,7 +85,8 @@ class WebhookAdapter:
     _resets = _ResetTimes()
 
     def __init__(self):
-        self._locks: weakref.WeakValueDictionary[Any, threading.Lock] = weakref.WeakValueDictionary()
+        self._logging = False
+        self._locks: weakref.WeakValueDictionary[Any, threading.RLock] = weakref.WeakValueDictionary()
 
     def request(
         self,
@@ -107,7 +108,7 @@ class WebhookAdapter:
         try:
             lock = self._locks[bucket]
         except KeyError:
-            self._locks[bucket] = lock = threading.Lock()
+            self._locks[bucket] = lock = threading.RLock()
 
         if payload is not None:
             headers['Content-Type'] = 'application/json; charset=utf-8'
@@ -186,7 +187,13 @@ class WebhookAdapter:
 
                             retry_after: float = data['retry_after']  # type: ignore
                             self._resets.delay_by(bucket, retry_after, time.monotonic())
-                            _log.warning(fmt, webhook_id, retry_after)
+                            # A logging handler may send to this webhook from here, and be limited too.
+                            if not self._logging:
+                                self._logging = True
+                                try:
+                                    _log.warning(fmt, webhook_id, retry_after)
+                                finally:
+                                    self._logging = False
                             continue
 
                         if response.status_code >= 500:

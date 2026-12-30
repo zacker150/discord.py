@@ -10,6 +10,7 @@ import functools
 import gc
 import itertools
 import json
+import logging
 import sys
 import threading
 import time
@@ -621,3 +622,82 @@ def test_loops_in_many_threads(new_api):
     assert not len(adapter._locks)
     assert len(adapter._resets._times) == 200
     assert api.statuses == [200] * 800
+
+
+# -- SelfDeadlock
+
+
+class WebhookLogHandler(logging.Handler):
+    """Sends the warnings of the library to a webhook, while the block runs."""
+
+    def __init__(self, webhook):
+        super().__init__(logging.WARNING)
+        self.webhook = webhook
+
+    def emit(self, record):
+        self.webhook.fetch()
+
+    def __enter__(self):
+        logging.getLogger('discord').addHandler(self)
+
+    def __exit__(self, *args):
+        self.lock = None  # a hung thread holds it, and logging.shutdown would wait for it
+        logging.getLogger('discord').removeHandler(self)
+
+
+@pytest.mark.parametrize(
+    'is_limited',
+    [lambda n: n == 1, lambda n: n % 2 == 1, lambda n: True],
+    ids=['first reply is a 429', 'every second reply is a 429', 'every reply is a 429'],
+)
+def test_log_handler_sends_to_the_limited_webhook(new_api, clock, is_limited):
+    """The handler must not hang, or call itself without end."""
+
+    class Replies:
+        def handle(self, *args, **kwargs):
+            if is_limited(len(api.requests)):
+                return 429, {'Via': '1.1 google'}, {'retry_after': 1, 'message': 'slow down'}
+            return 200, {}, api.hooks[str(api.webhook_id)]
+
+    api = new_api()
+    api.mount(Replies(), ('GET', '/webhooks/.*'))
+    webhook = sync_webhook(api, clock)
+    with WebhookLogHandler(webhook):
+        result = in_thread(webhook.fetch)
+    # It ends, and sends at most 5 warnings of 5 tries each.
+    assert result != 'HANG' and not isinstance(result, RecursionError), repr(result)
+    assert len(api.requests) <= 30
+
+
+def test_log_handler_waits_for_the_limit(new_api, clock):
+    """What the handler sends waits too, and uses up the next request."""
+    api = new_api(limited(5), seconds=5)
+    webhook = sync_webhook(api, clock)
+    with WebhookLogHandler(webhook):
+        in_thread(webhook.fetch)
+    assert api.sent == [0, 5, 10] and api.statuses == [429, 200, 200]
+
+
+def test_log_handler_fails_after_the_limit(new_api, clock):
+    """What the handler sends gets an error, which ends the call too. The next one is not sent early."""
+    api = new_api(limited(5), (404, JSON, '{}'))
+    webhook = sync_webhook(api, clock)
+
+    def main():
+        try:
+            webhook.fetch()
+        except discord.NotFound:
+            webhook.fetch()
+
+    with WebhookLogHandler(webhook):
+        in_thread(main)
+    assert api.sent == [0, 5, 5] and api.statuses == [429, 404, 200]
+
+
+def test_request_from_inside_a_request(new_api, clock):
+    """Code that runs inside a request, such as a response hook or a signal handler, sends one too."""
+    api = new_api()
+    webhook = sync_webhook(api, clock)
+    during_first_request(webhook, webhook.fetch)
+    assert isinstance(in_thread(webhook.fetch), discord.SyncWebhook)
+    assert api.statuses == [200, 200]
