@@ -55,6 +55,50 @@ Tick == /\ age < 2 /\ age' = age + 1 /\ UNCHANGED phase /\ UNCHANGED store /\ Em
 Next == Tick \/ (\E i \in 1..11 : UNCHANGED age /\ phase' = 1 - phase /\ IF i <= 6 THEN Callback(i) ELSE Webhook(i))
 Spec == Init /\ [][Next]_vars /\ (Fault = "Expires" \/ WF_vars(Tick))
 
+
+\* Independent postconditions. The input number is the first slot in the trace.
+\* Specify the entire output and next store, including fields that must not change.
+Answer(status,code,resource,text,privacy,nextStore) ==
+    /\ result' = <<result'[1],status,code,resource,text,privacy>>
+    /\ <<ack',original',flags',sent'>> = nextStore
+Refused(status,code) == Answer(status,code,0,0,0,<<ack,original,flags,sent>>)
+
+\* I1, I2, I4, I7. Default retry precedence and all callback variants.
+AckContract(op) ==
+    CASE ack # 0 -> Refused(400,40060)
+      [] ack = 0 /\ age > 0 -> Refused(404,10062)
+      [] OTHER -> CASE op = 1 -> Answer(200,0,1,2,0,<<4,2,0,sent>>)
+                    [] op = 2 -> Answer(200,0,1,2,64,<<4,2,64,sent>>)
+                    [] op = 3 -> Answer(200,0,3,0,0,<<5,1,0,sent>>)
+                    [] op = 4 -> Answer(200,0,3,0,64,<<5,1,64,sent>>)
+                    [] op = 5 -> Answer(204,0,0,0,0,<<4,2,0,sent>>)
+                    [] op = 6 -> Refused(400,50035)
+
+\* I3 and F1-F4. Read, edit, delete, complete and create, in that order.
+HookContract(op) ==
+    IF age < 2 /\ ack \in {4,5}
+    THEN IF original = 0 /\ op \in {7,8,9}
+         THEN Refused(404,10008)
+         ELSE CASE op = 7 -> Answer(200,0,1,original,flags,<<ack,original,flags,sent>>)
+                [] op = 8 -> Answer(200,0,1,3,flags,<<ack,3,flags,sent>>)
+                [] op = 9 -> Answer(204,0,0,0,0,<<ack,0,0,sent>>)
+                [] OTHER -> IF original = 1
+                            THEN Answer(200,0,1,3,flags,<<ack,3,flags,sent>>)
+                            ELSE IF sent < 5
+                                 THEN Answer(200,0,2,3,IF op = 11 THEN 64 ELSE 0,<<ack,original,flags,1+sent>>)
+                                 ELSE Refused(400,40094)
+    ELSE Refused(404,10015)
+
+\* Only a tick advances time. Every request toggles phase, even on refusal.
+Contract ==
+    LET op == result'[1] IN
+    IF op = 12
+    THEN /\ <<age,age'>> \in {<<0,1>>,<<1,2>>} /\ phase' = phase
+         /\ Answer(0,0,0,0,0,<<ack,original,flags,sent>>)
+    ELSE /\ op \in 1..11 /\ age' = age /\ phase' + phase = 1
+         /\ IF op \in 1..6 THEN AckContract(op) ELSE HookContract(op)
+Exact == [][Contract]_vars
+
 \* I1-I4: accepting another callback is forbidden even if identical.
 OK == result'[2] \in {200,204}
 Once == [][(ack # 0 /\ result'[1] <= 6) => ~OK]_vars
