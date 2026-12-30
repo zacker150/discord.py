@@ -7,8 +7,8 @@ The library at commit `6a4a72e4` has 27 bugs. The model finds 26 of them, and al
 With the fixes described [below](#fixes), TLC finds no error within the limits listed under [Results](#results).
 
 So far, the library here has the fixes for `ClearDuringClose`, `ReconnectErrorKillsBot`, `BackoffInSupervisor`,
-`ConcurrentConnects`, `StaleEvent`, `SwallowedCancel`, `CancelledCallLosesShard` and `PauseCutShort`. Of the one for
-`ReconnectFalseIgnored`, it has the part about lost connections.
+`ConcurrentConnects`, `StaleEvent`, `SwallowedCancel`, `CancelledCallLosesShard`, `PauseCutShort` and `LaunchIgnoresClose`.
+Of the one for `ReconnectFalseIgnored`, it has the part about lost connections.
 
 The fixes build on those of the [gateway client model](#the-gateway-fixes).
 
