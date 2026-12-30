@@ -42,6 +42,7 @@ from typing import (
     Sequence,
     Set,
     Generic,
+    Iterable,
     Tuple,
     Deque,
     Literal,
@@ -128,7 +129,7 @@ class ChunkRequest:
         self.loop: asyncio.AbstractEventLoop = loop
         self.cache: bool = cache
         self.nonce: str = os.urandom(16).hex()
-        self.buffer: List[Member] = []
+        self.buffer: Dict[int, Member] = {}  # by ID
         self.waiters: List[asyncio.Future[List[Member]]] = []
         self.ended: bool = False
         # The rest is only used by chunk_guild, whose requests are sent again if the answer may be lost.
@@ -140,19 +141,19 @@ class ChunkRequest:
 
     def start_over(self, ws: DiscordWebSocket) -> None:
         self.nonce = os.urandom(16).hex()
-        self.buffer = []
+        self.buffer = {}
         self.ws = ws
 
     def enable_cache(self) -> None:
         if not self.cache:
             self.cache = True
-            self._cache_members(self.buffer)
+            self._cache_members(self.buffer.values())
 
     def add_members(self, members: List[Member]) -> None:
-        self.buffer.extend(members)
+        self.buffer.update((member.id, member) for member in members)
         self._cache_members(members)
 
-    def _cache_members(self, members: List[Member]) -> None:
+    def _cache_members(self, members: Iterable[Member]) -> None:
         if self.cache:
             guild = self.resolver(self.guild_id)
             if guild is None:
@@ -181,7 +182,7 @@ class ChunkRequest:
 
     def _resolve(self, future: asyncio.Future[List[Member]]) -> None:
         if not future.done():
-            future.set_result(self.buffer)
+            future.set_result(list(self.buffer.values()))
 
     def done(self) -> None:
         self.ended = True
@@ -366,6 +367,15 @@ class ConnectionState(Generic[ClientT]):
 
         for key in removed:
             del self._chunk_requests[key]
+
+    def _get_received_member(self, guild: Guild, cached: Optional[Member], user_id: int) -> Optional[Member]:
+        """The member that an unfinished Guild.chunk has besides the cached one.
+
+        It is part of the result, and Guild.chunk(cache=True) can still cache it.
+        """
+        request = self._chunk_requests.get(guild.id)
+        received = request.buffer.get(user_id) if request is not None else None
+        return received if received is not cached else None
 
     def clear_chunk_requests(self, shard_id: int | None) -> None:
         removed = []
@@ -923,18 +933,23 @@ class ConnectionState(Generic[ClientT]):
             return
 
         member = raw.guild.get_member(raw.user_id)
+        received = self._get_received_member(raw.guild, member, raw.user_id)
+        user_update = old_member = None
 
         if member is None:
             _log.debug('PRESENCE_UPDATE referencing an unknown member ID: %s. Discarding', raw.user_id)
-            return
+        else:
+            old_member = Member._copy(member)
+            user_update = member._presence_update(raw=raw, user=data['user'])
 
-        old_member = Member._copy(member)
-        user_update = member._presence_update(raw=raw, user=data['user'])
+        if received is not None:
+            received_update = received._presence_update(raw=raw, user=data['user'])
+            user_update = user_update or received_update
 
         if user_update:
             self.dispatch('user_update', user_update[0], user_update[1])
-
-        self.dispatch('presence_update', old_member, member)
+        if old_member is not None:
+            self.dispatch('presence_update', old_member, member)
 
     def parse_user_update(self, data: gw.UserUpdateEvent) -> None:
         if self.user:
@@ -1184,11 +1199,17 @@ class ConnectionState(Generic[ClientT]):
 
         member_id = int(data['user']['id'])
         member = guild.get_member(member_id)
+        request = self._chunk_requests.get(guild.id)
         if member is not None:
             _log.debug('GUILD_MEMBER_ADD referencing an already cached member ID: %s. Discarding.', member_id)
+            if request is not None:
+                request.add_members([member])
             return
 
         member = Member(guild=guild, data=data, state=self)
+        if request is not None:
+            # The answer may have been made before that, or the member left after it was
+            request.add_members([member])
         if self.member_cache_flags.joined:
             guild._add_member(member)
 
@@ -1214,7 +1235,7 @@ class ConnectionState(Generic[ClientT]):
 
             request = self._chunk_requests.get(guild.id)
             if request is not None:
-                request.buffer = [member for member in request.buffer if member.id != user.id]
+                request.buffer.pop(user.id, None)
         else:
             _log.debug('GUILD_MEMBER_REMOVE referencing an unknown guild ID: %s. Discarding.', data['guild_id'])
 
@@ -1229,35 +1250,31 @@ class ConnectionState(Generic[ClientT]):
             return
 
         member = guild.get_member(user_id)
+        received = self._get_received_member(guild, member, user_id)
+        user_update = old_member = None
         if member is not None:
             old_member = Member._copy(member)
             member._update(data)
             user_update = member._update_inner_user(user)
-            if user_update:
-                self.dispatch('user_update', user_update[0], user_update[1])
-
-            self.dispatch('member_update', old_member, member)
         else:
             if self.member_cache_flags.joined:
                 member = Member(data=data, guild=guild, state=self)  # type: ignore # the data is not complete, contains a delta of values
 
                 # Force an update on the inner user if necessary
                 user_update = member._update_inner_user(user)
-                if user_update:
-                    self.dispatch('user_update', user_update[0], user_update[1])
-
                 guild._add_member(member)
-
-            request = self._chunk_requests.get(guild.id)
-            received = utils.get(request.buffer, id=user_id) if request is not None else None
-            if received is not None:
-                # Guild.chunk(cache=True) can still cache it
-                received._update(data)
-                # Does nothing if a cached member above had the same user
-                user_update = received._update_inner_user(user)
-                if user_update:
-                    self.dispatch('user_update', user_update[0], user_update[1])
             _log.debug('GUILD_MEMBER_UPDATE referencing an unknown member ID: %s. Discarding.', user_id)
+
+        if received is not None:
+            received._update(data)
+            # Does nothing if the members share their user
+            received_update = received._update_inner_user(user)
+            user_update = user_update or received_update
+
+        if user_update:
+            self.dispatch('user_update', user_update[0], user_update[1])
+        if old_member is not None:
+            self.dispatch('member_update', old_member, member)
 
     def parse_guild_emojis_update(self, data: gw.GuildEmojisUpdateEvent) -> None:
         guild = self._get_guild(int(data['guild_id']))

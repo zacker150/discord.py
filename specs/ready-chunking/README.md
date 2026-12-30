@@ -113,7 +113,7 @@ This is what each name in `Fixed` stands for.
 | `Phantom` | On READY, remove the shard's guilds before adding the listed ones. |
 | `Closing` | Dispatch no guild event, `on_ready` or `on_shard_ready` once `close()` was called. After the sockets are closed: cancel and forget the ready tasks, end all requests, clear `_ready`. `clear()` ends requests too. |
 | `QueryLeak` | `finally: self._chunk_requests.pop(...)`. |
-| `CacheIgnored` | Turn on caching for the shared request, and cache what already arrived. Until then, keep that up to date when a member leaves or changes. |
+| `CacheIgnored` | Turn on caching for the shared request, and cache what already arrived. Until then, keep that up to date when a member joins, leaves or changes, also if another copy of it is cached. |
 
 It isn't enough to log a failed send and go on. The bot becomes ready, but the guild never gets its members. TLC then
 finds an error in `Faults.cfg`: `RestMembers` fails.
@@ -152,7 +152,8 @@ The first two use the real client, state, `DiscordWebSocket` and send limit. Onl
 - `chunk()` returns what has arrived so far if the client is closed.
 - `AutoShardedClient.is_ready()` is false after `close()`, like `Client.is_ready()`.
 - No guild event, `on_ready` or `on_shard_ready` comes once `close()` was called.
-- `chunk()` doesn't return members that left while the rest of the answer was still to come.
+- `chunk()` doesn't return members that left while the rest of the answer was still to come. It returns those that joined
+  meanwhile, and all of them with their latest changes.
 
 ### Known limits
 
@@ -165,8 +166,6 @@ The first two use the real client, state, `DiscordWebSocket` and send limit. Onl
 - **`query_members()`** isn't sent again. It keeps its 30 s timeout.
 - **Many guilds.** With shards, each READY goes through the IDs of all cached guilds. It takes about 0.1 s longer for
   400,000 guilds in one process.
-- **Status of cached members.** If `chunk(cache=True)` joins a request without caching, the status and activity of members
-  that arrived before that can be outdated until they change again.
 
 ## Looked like bugs, but aren't
 
