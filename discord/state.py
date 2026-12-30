@@ -376,7 +376,8 @@ class ConnectionState(Generic[ClientT]):
                 request.start_over(self._get_websocket(request.guild_id))
                 before_write.set(written)
                 await self.chunker(request.guild_id, nonce=request.nonce)
-                written()
+                if before_write.get() is written:  # It wasn't called, so something else has sent the request
+                    written()
             except Exception as exc:
                 request.due = due  # The connection was lost, most likely before Discord got it
                 request.fail(exc)

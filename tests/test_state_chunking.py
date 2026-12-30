@@ -346,6 +346,24 @@ async def test_at_most_one_request_in_30_seconds_during_a_send(event):
         assert await finishes(task) and len(task.result()) == 3
 
 
+@pytest.mark.parametrize('replaced', [False, True])
+@fake_clock
+async def test_slow_send_does_not_delay_the_next_one(replaced):
+    """The 30 seconds begin with the write. If somebody has replaced send(), only its end is known."""
+    async with World(1) as w:
+        await w.log_in()
+        w.slow_sends(lambda: asyncio.sleep(25))
+        if replaced:
+            w.ws().send = w.ws().socket.send_str
+        w.chunk()
+        await asyncio.sleep(31)
+        await w.reconnect()
+        await asyncio.sleep(1)
+        assert len(w.requests()) == (0 if replaced else 1)
+        await asyncio.sleep(24)
+        assert len(w.requests()) == 1
+
+
 @fake_clock
 async def test_send_that_fails_does_not_delay_the_next_one():
     async with World(1) as w:
