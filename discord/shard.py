@@ -165,8 +165,11 @@ class Shard:
         self._request(EventType.resume if e.resume else EventType.identify, e)
 
     async def _handle_disconnect(self, e: Exception) -> None:
+        # First, because closing waits for Discord and can be cancelled
         self._dispatch('disconnect')
         self._dispatch('shard_disconnect', self.id)
+
+        await self.ws.close()
         if not self._reconnect:
             self._queue_put(EventItem(EventType.close, self, e))
             return
