@@ -49,6 +49,8 @@ validated for DAVE and emits a warning at import.
   itself while it handles that packet.
 - Drop packets of the previous voice server after a move. An old answer to IP
   discovery could be taken for the new server's.
+- End the thread that reads voice packets when connecting fails before it has
+  started, and don't miss a socket that is opened before that.
 
 Subclass :class:`VoiceClient` to override ``on_dave_transition_prepared``,
 ``on_dave_transition_executed`` and ``on_dave_epoch_prepared``. The

@@ -137,8 +137,6 @@ class FakeCall:
         self.bot = VoiceClient(Mock(_connection=connection, loop=loop), channel)
         self.state = self.bot._connection
         self.reader = self.state._socket_reader
-        # The reader's thread begins by pausing itself. After the join, that would leave the bot deaf.
-        assert await until(lambda: not self.reader._idle_paused)
         return self
 
     async def __aexit__(self, *_):

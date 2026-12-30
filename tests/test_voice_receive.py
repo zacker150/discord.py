@@ -1,10 +1,13 @@
 """A bot that joins a voice channel and hears something, against the voice server of fake_voice.py."""
 
 import asyncio
+import threading
 
 import pytest
 
 from fake_voice import FakeCall, VoiceServer, limit_select, until
+
+from discord.voice_state import SocketReader
 
 
 @pytest.mark.asyncio
@@ -55,3 +58,37 @@ async def test_a_moved_bot_tells_the_new_server_its_own_answer():  # StaleAnswer
         assert await until(lambda: new.chosen)
         assert new.chosen['port'] == 2222
         assert await until(call.bot.is_connected)
+
+
+@pytest.fixture
+def late_thread(monkeypatch):
+    """The reader's thread starts, but the OS lets it run only once this event is set."""
+    go = threading.Event()
+    run = SocketReader.run
+
+    def late(self):
+        go.wait(10)
+        run(self)
+
+    monkeypatch.setattr(SocketReader, 'run', late)
+    yield go
+    go.set()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_join_leaves_no_thread_behind(late_thread):  # StartupReset
+    async with FakeCall(None) as call:
+        with pytest.raises(ConnectionResetError):
+            await call.join()
+        late_thread.set()
+        assert await call.ended()
+
+
+@pytest.mark.asyncio
+async def test_a_bot_joins_although_the_thread_is_late(late_thread):  # StartupReset
+    async with VoiceServer() as server, FakeCall(server) as call:
+        joining = asyncio.ensure_future(call.join(timeout=3))
+        await server.asked.wait()
+        late_thread.set()
+        await joining
+        assert call.bot.is_connected()
