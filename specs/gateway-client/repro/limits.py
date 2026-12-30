@@ -5,7 +5,7 @@ import os
 
 from discord import app_commands
 
-from cases import NoWaitClient, client_ready, fix_connector, next_login, normal, running
+from cases import NoWaitClient, client_ready, fix_connector, live_connections, next_login, normal, running
 from fake_discord import FakeDiscord, make_client, outcome, until
 
 
@@ -72,6 +72,22 @@ async def privileged():
         )
 
 
+async def clear_without_close():
+    async with FakeDiscord(normal) as server:
+        client = make_client()
+        old = asyncio.create_task(client.start('token'))
+        await client_ready(client)
+        client.clear()
+        new = asyncio.create_task(client.start('token'))
+        await until(lambda: len(server.connections) == 2)
+        await client_ready(client)
+        print(
+            f'clear() and start() without close(): {len(live_connections(server))} live connections, '
+            f'old start(): {await outcome(old, 0.1)}, new start(): {await outcome(new, 0.1)}',
+            flush=True,
+        )
+
+
 async def old_ready_task():
     fix_connector()
 
@@ -101,6 +117,7 @@ async def main():
     await override()
     await privileged()
     await old_ready_task()
+    await clear_without_close()
     await nested()
     os._exit(0)
 
