@@ -1,6 +1,7 @@
 """Playing, pausing, replacing and stopping audio, with several threads at once. The names are those of specs/audio-player."""
 
 import contextlib
+import gc
 import threading
 
 import pytest
@@ -10,7 +11,7 @@ from discord.player import AudioPlayer
 from discord.voice_client import VoiceClient
 from discord.voice_state import ConnectionFlowState
 
-from audio_rig import HANG, PATIENCE, Source, WatchedLock, given, rig, until
+from audio_rig import HANG, PATIENCE, GatedEvent, Source, WatchedLock, given, rig, until
 
 
 def test_audio_plays_pauses_and_stops(rig):
@@ -208,3 +209,144 @@ def test_play_while_paused_is_refused(rig):
     rig.pause()
     rig.vc.stop()
     assert rig.is_sending(rig.play(Source(), 'second'))
+
+
+# UnlockedPlayer: stop(), pause() and resume() at the same moment, or after the end.
+
+
+def is_player(thread):
+    return isinstance(thread, AudioPlayer)
+
+
+def is_no_player(thread):
+    return not isinstance(thread, AudioPlayer)
+
+
+def test_pause_during_stop_does_not_hang_the_player(rig):
+    rig.vc._player_lock = lock = WatchedLock()
+    player = rig.play(Source())
+    given(until(lambda: rig.sent))
+    # The player has seen that it isn't stopped, and is about to look whether it is paused.
+    ended = GatedEvent()
+    player._end, (at_check, check) = ended, ended.arm('is_set', is_player)
+    given(at_check.wait(PATIENCE))
+    resumed = GatedEvent(is_set=True)
+    player._resumed, (at_clear, clear) = resumed, resumed.arm('clear', is_no_player)
+    pauser = threading.Thread(target=rig.vc.pause)
+    pauser.start()
+    given(at_clear.wait(PATIENCE))
+    stopper = threading.Thread(target=rig.vc.stop)
+    stopper.start()
+    # Without a lock, stop() runs in the middle of pause(). With one, it is now waiting for pause() to finish.
+    given(until(lambda: not stopper.is_alive() or stopper in lock.waited))
+    clear.set()
+    pauser.join()
+    stopper.join()
+    check.set()
+    assert until(lambda: rig.ended, HANG), 'stop() returned, but the player waits to be resumed, and nobody can'
+
+
+def test_pause_after_stop_does_not_hang_the_player(rig):
+    """VoiceClient.pause() has loaded the player when stop() runs, and calls AudioPlayer.pause() after that."""
+    player = rig.play(Source())
+    given(until(lambda: rig.sent))
+    ended = GatedEvent()
+    player._end, (at_check, check) = ended, ended.arm('is_set', is_player)
+    given(at_check.wait(PATIENCE))
+    rig.vc.stop()
+    player.pause()
+    check.set()
+    assert until(lambda: rig.ended, HANG), 'stop() returned, but the player waits to be resumed, and nobody can'
+
+
+def test_resume_during_stop_leaves_speaking_off(rig):
+    rig.vc._player_lock = lock = WatchedLock()
+    player = rig.play(Source())
+    given(until(lambda: rig.sent))
+    rig.pause()
+    resumed = GatedEvent()
+    old, player._resumed = player._resumed, resumed
+    at_set, go = resumed.arm('set', is_no_player)
+    resumer = threading.Thread(target=rig.vc.resume)
+    resumer.start()
+    given(at_set.wait(PATIENCE))
+    stopper = threading.Thread(target=rig.vc.stop)
+    stopper.start()
+    # Without a lock, stop() runs in the middle of resume(). With one, it is now waiting for resume() to finish.
+    given(until(lambda: not stopper.is_alive() or stopper in lock.waited))
+    go.set()
+    resumer.join()
+    stopper.join()
+    old.set()  # The player waits for the event that it had when it was paused.
+    given(until(lambda: rig.ended))
+    assert rig.speaking == 'none', 'nothing plays, but the bot shows as speaking'
+
+
+def test_stop_while_the_player_announces_leaves_speaking_off(rig):
+    rig.vc._player_lock = lock = WatchedLock()
+    announcing, stopped = threading.Event(), threading.Event()
+    main = threading.current_thread()
+
+    def on_speak(state):  # The player has seen that it is playing, and is telling Discord so.
+        if threading.current_thread() is not main and not announcing.is_set():
+            announcing.set()
+            # Without a lock, stop() runs now, and "speaking" arrives after it. With one, stop() waits for this call.
+            until(lambda: stopped.is_set() or main in lock.waited)
+
+    rig.on_speak = on_speak
+    rig.play(Source())
+    given(announcing.wait(PATIENCE))
+    rig.vc.stop()
+    stopped.set()
+    given(until(lambda: rig.ended))
+    assert rig.speaking == 'none', 'nothing plays, but the bot shows as speaking'
+
+
+def test_resume_after_the_end_does_not_turn_speaking_on(rig):
+    rig.play(Source(frames=1))
+    given(until(lambda: rig.ended))
+    rig.vc.resume()
+    assert rig.speaking == 'none', 'nothing plays, but the bot shows as speaking'
+
+
+def test_a_stopped_player_does_not_turn_off_speaking_for_the_next(rig):
+    first = Source(frames=5)
+    rig.play(first, 'first')
+    first.hold_read()
+    rig.vc.stop()
+    second = rig.play(Source(), 'second')
+    given(rig.is_sending(second))
+    first.frames = 0
+    first.let_go()
+    given(until(lambda: rig.ended))
+    given(rig.is_sending(second))
+    assert rig.speaking == 'voice', 'the second source plays, but the bot shows as not speaking'
+
+
+def is_free(rig, name):
+    """Whether another thread can take this lock of the voice client now."""
+    lock, result = getattr(rig.vc, name, threading.Lock()), []
+
+    def take():
+        result.append(lock.acquire(timeout=0.5))
+        if result[0]:
+            lock.release()
+
+    thread = threading.Thread(target=take)
+    thread.start()
+    thread.join()
+    return result[0]
+
+
+def test_a_replaced_source_is_cleaned_up_without_our_lock(rig):
+    free = []
+
+    class Last(Source):
+        def cleanup(self):
+            free.append(is_free(rig, '_player_lock'))
+
+    rig.play(Last())
+    for count in range(1, 6):
+        rig.vc.source = Last()
+        assert until(lambda: gc.collect() or len(free) >= count)
+    assert all(free)
