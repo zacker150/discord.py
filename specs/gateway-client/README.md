@@ -3,7 +3,7 @@
 A TLA+ model of how one `discord.Client` without sharding keeps its connection to Discord. TLC, the TLA+ model
 checker, tries every order in which the tasks, the heartbeat thread, Discord and the network can act.
 
-The model finds 26 bugs in the library at commit `6a4a72e4`. Each was reproduced with the real library. With the fixes
+The model finds 27 bugs in the library at commit `6a4a72e4`. Each was reproduced with the real library. With the fixes
 described [below](#fixes), which the library has, TLC finds no error within the limits listed under [Results](#results).
 
 ## How it works
@@ -38,6 +38,7 @@ them is the library with the fixes. The constant `Reconnect` is the argument `re
 | `NoCrash` | `connect()` never dies of an `AttributeError`. |
 | `ResumeHasSession` | A RESUME always names a session. |
 | `NewSessionAtDefault` | A new session starts at the default gateway, not at an old resume URL. |
+| `ResumeUrlKept` | The client knows the resume URL of its session, wherever it is connected. |
 | `FormatRequested` | Every connection asks for the API version, encoding and compression that the client decodes. |
 | `FailuresArePaced` | After an attempt that didn't log in, there is a pause before the next one. |
 | `CloseEndsBackoff` | When `close()` has returned, `connect()` isn't sleeping before another attempt. |
@@ -74,6 +75,7 @@ the case in `repro/cases.py`. The tests of a bug are under its name in `tests/te
 | Bug | What happens | Where | Trigger | Property | Severity | repro |
 | --- | --- | --- | --- | --- | --- | --- |
 | `DeadResumeUrl` | The client tries the same dead resume URL forever and never the default gateway. | `client.py:791`, `gateway.py:399` | The resume host refuses, hangs up, times out or answers 4xx. Only 5xx falls back. | `Connects` | high | `dead_resume_url` |
+| `ResumeUrlForgotten` | Every later RESUME of the session goes to the default gateway. Discord documents that this leads to more disconnects. | `gateway.py:401`, `413` | The resume URL answers 5xx, and the fallback is dropped before READY. | `ResumeUrlKept` | medium | `resume_url_forgotten` |
 | `BareFallbackUrl` | The fallback after a 5xx connects without version, encoding and compression, so nothing guarantees the format that the client decodes. A crash with `ZstdError` follows only if Discord compresses the payload, which nobody has observed: see [Assumptions](#assumptions-that-tlc-doesnt-check). | `gateway.py:400` | The resume URL answers 5xx. | `FormatRequested` | high | `fallback_without_query` |
 | `BackoffIgnoresClose` | `connect()` keeps sleeping after `close()`, for up to 1024 s, and the program doesn't exit. | `client.py:782` | `close()` during a pause between attempts. | `CloseEndsBackoff` | high | `close_during_backoff` |
 | `CancelledClose` | Cancelling one caller of `close()` cancels the closing itself. The socket stays open, `connect()` goes on, `is_closed()` is true, and every later `close()` raises `CancelledError`. | `client.py:802`, `818`, `359` | `wait_for(client.close(), ...)` runs out, for example while voice disconnects. | `CloseStopsConnect` | high | `cancelled_close`, `cancelled_close_hits_other_callers` |
@@ -100,6 +102,9 @@ the case in `repro/cases.py`. The tests of a bug are under its name in `tests/te
 | `CloseCalledTwice` | `connect()` calls the bot's own `close()` again after the bot closed itself. | `client.py:748` | `reconnect=False` and an overridden `close()`. | `CloseCalledOnce` | low | `close_called_twice` |
 | `PrivilegedLeavesOpen` | `PrivilegedIntentsRequired` is raised with the client and its HTTP session still open. Other fatal codes close both. | `client.py:775` | Close code 4014, and `start()` without `async with`. | `FatalClosesClient` | low | `privileged_intents_leave_client_open` |
 
+Without the fix for `ResumeUrlForgotten`, the one for `DeadResumeUrl` would make it common: after each failed attempt, the
+next one goes to the default gateway.
+
 `CloseWaitsForItself` isn't in this table because the library at that commit doesn't have it. The `asyncio.shield` that fixes
 `CancelledClose` would add it: a cleanup such as `Translator.unload` that awaits `client.close()` would make the closing
 wait for itself forever. Without the shield that is a `RuntimeError` that leaves the socket open, one way to get
@@ -111,7 +116,8 @@ The library has these, and the model's `Fix(...)` branches describe exactly them
 
 | Bug | Fix |
 | --- | --- |
-| `DeadResumeUrl` | If an attempt ended without READY or RESUMED, the next one goes to the default gateway, still as a RESUME. |
+| `DeadResumeUrl` | If an attempt ended without READY or RESUMED, the next one goes to the default gateway, still as a RESUME. Once an attempt has logged in, the resume URL is used again. |
+| `ResumeUrlForgotten` | `connect()` hands the session's resume URL to `from_client` with every attempt, and it stays in `ws.gateway` wherever that attempt goes. Only READY names a new one. |
 | `BareFallbackUrl` | Build the fallback URL with the same query. |
 | `BackoffIgnoresClose` | Wait for "closing has started" with the delay as timeout, instead of sleeping. |
 | `CancelledClose` | Await the closing task through `asyncio.shield`, in `close()` and `__aexit__`. This needs `CloseWaitsForItself` below. |
@@ -166,8 +172,8 @@ The fixes leave these as they were:
 For a client that stays open, these are different:
 
 - After 4007 and 4009 the client starts a new session, so READY comes instead of RESUMED.
-- Without sharding, after an attempt that didn't log in, for example a RESUME answered by INVALID_SESSION, there is a
-  pause (up to 2 s at first), and the next attempt goes to the default gateway.
+- Without sharding, after an attempt that didn't log in there is a pause (up to 2 s at first), and the next attempt goes to
+  the default gateway.
 - An attempt that is cancelled or times out after the connection opened now closes that connection. It sends the close
   frame and doesn't wait for the answer (`cancelled_attempt_with_silent_server`).
 - With `reconnect=False`, a lost connection ends `connect()`.
@@ -277,7 +283,7 @@ one. With everything fixed, `SeesDead` and `LimiterOpens` can't happen: they are
   nothing new. With reopening, only three were tried.
 
 **Python versions.** All tests in `tests/` pass on Python 3.10, 3.11, 3.12, 3.13 and 3.14 with aiohttp 3.14.5, on Windows.
-There `repro/run.py` also finds none of the bugs in any of its 54 cases. Against the library at commit `6a4a72e4` it finds
+There `repro/run.py` also finds none of the bugs in any of its 55 cases. Against the library at commit `6a4a72e4` it finds
 them and exits with 1. A case that doesn't end within 90 s is reported as an error.
 
 ## Assumptions that TLC doesn't check
@@ -325,7 +331,7 @@ These happen with and without the fixes. `repro/limits.py` shows those without a
 - **An overridden `close()` can still run twice** if the connection is lost with `reconnect=False` while the override does
   its own work, before it calls `super().close()`. Until then the library can't know that the client is closing.
 - **`AutoShardedClient.connect()` and `close()`** still have the bugs of `Client.connect()` and `close()` that aren't in
-  `gateway.py` or `http.py`.
+  `gateway.py` or `http.py`. So does `Shard`, for example `ResumeUrlForgotten`.
 - With `reconnect=False`, close code 4014 raises `ConnectionClosed`, not `PrivilegedIntentsRequired`, as before.
 
 ## Left out

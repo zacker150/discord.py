@@ -26,6 +26,7 @@ from fake_gateway_server import (
     Client,
     FakeGateway,
     ShardedClient,
+    accept,
     beating,
     drop,
     ended,
@@ -152,6 +153,64 @@ async def test_silent_resume_url_falls_back_to_the_default_gateway(gateway):
 
     await until(lambda: gateway.live or len(gateway.history) > 4)
     assert gateway.history == [DEFAULT, RESUME_HOST, 'pause', DEFAULT]
+    await closed(client, task)
+
+
+# ResumeUrlForgotten: a session that was resumed at the default gateway never goes back to its resume URL
+
+
+async def reconnected(connection, gateway):
+    """Discord asks the client to reconnect once its login has been answered. Returns the next connection."""
+    await until(lambda: connection.session is not None, 'the answer to the login')
+    number = len(gateway.connections) + 1
+    await connection.send(RECONNECT)
+    return await gateway.connection(number, login=True)
+
+
+@pytest.mark.asyncio
+async def test_session_keeps_its_resume_url_after_an_outage(gateway):
+    client = gateway.client()
+    task, first = await gateway.connected(client)
+
+    gateway.hosts[DEFAULT] = gateway.hosts[RESUME_HOST] = 503
+    first.abort()
+    await until(lambda: gateway.history.count('pause') >= 3, 'three failed attempts')
+    gateway.hosts[DEFAULT] = gateway.hosts[RESUME_HOST] = accept
+    connection = await gateway.connection(2, login=True)
+    assert (connection.path, connection.login) == (DEFAULT, RESUME)
+
+    for _ in range(3):
+        connection = await reconnected(connection, gateway)
+        assert (connection.path, connection.login) == (RESUME_HOST, RESUME)
+    assert len(gateway.sessions) == 1
+    await closed(client, task)
+
+
+@pytest.mark.asyncio
+async def test_session_keeps_its_resume_url_after_a_fallback_was_dropped(gateway):
+    client = gateway.client()
+    task, first = await gateway.connected(client)
+    # The resume URL answers 503, and the new session that the client then asks for doesn't start
+    gateway.plans = [503, refuse_login(4000)]
+    await first.send(RECONNECT)
+    third = await gateway.connection(3, login=True)
+    assert (third.path, third.login) == (DEFAULT, RESUME)
+
+    fourth = await reconnected(third, gateway)
+    assert (fourth.path, fourth.login) == (RESUME_HOST, RESUME)
+    await closed(client, task)
+
+
+@pytest.mark.asyncio
+async def test_dead_resume_url_costs_one_attempt_per_reconnect(gateway):
+    client = gateway.client()
+    task, connection = await gateway.connected(client)
+    gateway.hosts[RESUME_HOST] = None
+    gateway.history.clear()
+    for _ in range(3):
+        connection = await reconnected(connection, gateway)
+        assert connection.login == RESUME
+    assert gateway.history == [RESUME_HOST, 'pause', DEFAULT] * 3
     await closed(client, task)
 
 

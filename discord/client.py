@@ -765,13 +765,14 @@ class Client:
             if self.ws is None:
                 return
             # Without a session there is nothing to resume.
-            # The resume URL isn't tried again after it failed to log us in.
+            # After an attempt that didn't log us in we go around the resume URL, but the session keeps it.
             resume = resume and self.ws.session_id is not None
             ws_params.update(
                 sequence=self.ws.sequence,
                 session=self.ws.session_id,
                 resume=resume,
                 gateway=self.ws.gateway if logged_in else None,
+                resume_url=self.ws.gateway,
             )
 
         # Not is_closed(): clear() can run before we notice the closing, for example at the end of a pause

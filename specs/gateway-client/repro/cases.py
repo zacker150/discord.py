@@ -859,6 +859,33 @@ async def fallback_dropped_before_ready():
             return session != 'session-1', f'after a fallback IDENTIFY without READY, the client resumes {session}'
 
 
+async def resume_url_forgotten():
+    async def on_connection(server, conn):
+        await conn.hello()
+        op = await next_login(conn)
+        if conn.number == 1:
+            await conn.ready(server)
+            server.resume_status = 503
+            await conn.send(RECONNECT)
+        elif conn.number == 2:
+            server.resume_status = None
+            return await conn.ws.close(code=4000)
+        elif op == RESUME:
+            await conn.send(DISPATCH, {}, t='RESUMED', s=2)
+            if conn.number == 3:
+                await conn.send(RECONNECT)
+        await conn.read_forever()
+
+    backoff(0.01)
+    async with FakeDiscord(on_connection) as server:
+        async with running(make_client()):
+            await until(lambda: len(server.connections) >= 4 and server.connections[3].ops(RESUME))
+            fourth = server.connections[3]
+            return bool(fourth.ops(RESUME)) and fourth.path != '/resume', (
+                f'the resume URL answers 503 once, and the fallback is dropped; ws paths: {[c.path for c in server.connections]}'
+            )
+
+
 async def waiter_from_before_close():
     fix_connector()
     async with FakeDiscord(normal):
