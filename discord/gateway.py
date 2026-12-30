@@ -451,7 +451,13 @@ class DiscordWebSocket:
             else:
                 await ws.resume()
         except BaseException:
-            await ws.close()
+            # Say goodbye, but don't wait for the answer: this may be a cancellation
+            closing = asyncio.create_task(ws.close())
+            try:
+                await asyncio.sleep(0)
+            finally:
+                closing.cancel()
+            await asyncio.wait([closing])
             raise
         return ws
 
@@ -686,8 +692,12 @@ class DiscordWebSocket:
                 self._keep_alive.stop()
                 self._keep_alive = None
 
-            await self.socket.close(code=4000)
+            # The close code has to be read before closing the socket ourselves
+            # aiohttp replaces it with 1006 if the transport is already closing
             code = self._close_code or self.socket.close_code
+            can_handle_close = self._can_handle_close()
+
+            await self.socket.close(code=4000)
             closed = ConnectionClosed(self.socket, shard_id=self.shard_id, code=code)
             if isinstance(e, asyncio.TimeoutError):
                 _log.debug('Timed out receiving packet. Attempting a reconnect.')
@@ -699,7 +709,7 @@ class DiscordWebSocket:
                 self.session_id = None
                 self.gateway = self.DEFAULT_GATEWAY
                 raise ReconnectWebSocket(self.shard_id, resume=False, lost=closed) from None
-            if self._can_handle_close():
+            if can_handle_close:
                 _log.debug('Websocket closed with %s, attempting a reconnect.', code)
                 raise ReconnectWebSocket(self.shard_id, lost=closed) from None
             else:
