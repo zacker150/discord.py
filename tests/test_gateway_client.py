@@ -612,6 +612,35 @@ async def test_closing_goes_on_if_a_cleanup_raises(world):
 
 
 @pytest.mark.asyncio
+async def test_closing_goes_on_if_it_is_cancelled(world, monkeypatch):
+    # The network stalls while the client answers Discord. Then every task is cancelled, as at the end of asyncio.run()
+    client, gate = world.client(), world.gate()
+    task, connection = await world.connected(client)
+    send_str = aiohttp.ClientWebSocketResponse.send_str
+
+    async def stall(self, *args, **kwargs):
+        await gate()
+        return await send_str(self, *args, **kwargs)
+
+    monkeypatch.setattr(aiohttp.ClientWebSocketResponse, 'send_str', stall)
+    await send(connection, HEARTBEAT)
+    await gate.reached()
+    connection.pause()
+    closing = asyncio.create_task(client.close())
+    await settle()
+    assert not closing.done()  # it waits for Discord's close frame
+
+    client._closing_task.cancel()
+    await until(closing.done, 'close() to end')
+    assert closing.cancelled()
+    assert all(session.closed for session in world.http_sessions)
+    assert not client.is_ready()
+    gate.open()
+    await ended(task, 'start() to return')
+    await connection.abort()
+
+
+@pytest.mark.asyncio
 async def test_start_up_ends_if_a_cleanup_raises(world):
     async def fail():
         raise ValueError('unload failed')
