@@ -174,6 +174,26 @@ class _LoopSentinel:
 _loop: Any = _LoopSentinel()
 
 
+class _Closing:
+    def __init__(self) -> None:
+        self.started = False
+        self._waiters: List[asyncio.Future[None]] = []
+
+    def start(self) -> None:
+        self.started = True
+        for waiter in self._waiters:
+            waiter.set_result(None)
+
+    async def wait(self, timeout: float) -> None:
+        waiter = asyncio.get_running_loop().create_future()
+        self._waiters.append(waiter)
+        try:
+            await asyncio.wait([waiter], timeout=timeout)
+        finally:
+            # A client that stays open can get here any number of times
+            self._waiters.remove(waiter)
+
+
 class Client:
     r"""Represents a client connection that connects to Discord.
     This class is used to interact with the Discord WebSocket and API.
@@ -332,6 +352,8 @@ class Client:
         self._connection: ConnectionState[Self] = self._get_state(intents=intents, **options)
         self._connection.shard_count = self.shard_count
         self._closing_task: Optional[asyncio.Task[None]] = None
+        # Tells one opening of the client from the next: close() starts it, and clear() makes a new one
+        self._closing: _Closing = _Closing()
         self._ready: asyncio.Event = MISSING
         self._application: Optional[AppInfo] = None
         self._connection._get_websocket = self._get_websocket
@@ -725,6 +747,7 @@ class Client:
             'initial': True,
             'shard_id': self.shard_id,
         }
+        closing = self._closing
 
         def next_attempt(logged_in: bool, resume: bool) -> None:
             if self.ws is None:
@@ -760,7 +783,7 @@ class Client:
                     # Discord is back if it refuses to resume, so this doesn't add to the pauses of an outage
                     retry = random.uniform(1.0, 5.0) if refused else backoff.delay()
                     _log.info('Attempting a reconnect in %.2fs', retry)
-                    await asyncio.sleep(retry)
+                    await closing.wait(retry)
                 continue
             except (
                 OSError,
@@ -802,7 +825,7 @@ class Client:
 
                 retry = backoff.delay()
                 _log.exception('Attempting a reconnect in %.2fs', retry)
-                await asyncio.sleep(retry)
+                await closing.wait(retry)
                 # Always try to RESUME the connection
                 # If the connection is not RESUME-able then the gateway will invalidate the session.
                 # This is apparently what the official Discord client does.
@@ -837,6 +860,7 @@ class Client:
 
                         self.loop = MISSING
 
+        self._closing.start()
         self._closing_task = asyncio.create_task(_close())
         await asyncio.shield(self._closing_task)
 
@@ -847,7 +871,10 @@ class Client:
         and :meth:`is_ready` both return ``False`` along with the bot's internal
         cache cleared.
         """
-        self._closing_task = None
+        if self._closing_task is not None:
+            # Only a closed client gets a new opening. One that is connected goes on with an empty cache.
+            self._closing_task = None
+            self._closing = _Closing()
         self._ready.clear()
         self._connection.clear()
         self.http.clear()
