@@ -7,8 +7,9 @@ Discord, for authors of the test fakes in `tests/fakes`, and for the design of t
   without the guilds intent, refused logins, [the order of a message and its reply](#a-message-and-the-reply-to-its-request),
   [voice session IDs](#session-id-token-and-endpoint) and [the end of a session in a call](#when-the-gateway-session-ends) came later
   the same day, [the order of messages](#the-order-of-messages), [`compress: true`](#close-codes-and-payloads), what happens to
-  [a client that goes quiet](#close-codes-and-payloads) and [SPEAKING](#7-the-last-speaking-decides-which-audio-is-heard) on
-  2026-12-31. The scripts don't cover the last two. API v10 and gateway v10 unless the text says otherwise. Limits can differ
+  [a client that goes quiet](#close-codes-and-payloads), [SPEAKING](#7-the-last-speaking-decides-which-audio-is-heard) and
+  [a new session while the old one is in a call](#when-the-gateway-session-ends) on 2026-12-31. The scripts don't cover the last
+  three. API v10 and gateway v10 unless the text says otherwise. Limits can differ
   between bots and change at any time.
 - **Library** and **fakes** mean `discord/` and `tests/fakes` next to this file. [The fakes](#the-fakes) lists where the fakes do
   something else.
@@ -382,10 +383,17 @@ a bot that leaves and comes back while somebody else stays in the channel gets t
 - **Closed with 1000:** other sessions of the same bot and other bots hear after 0.1 to 0.2 s that it left (6 of 6).
 - **Closed with 4000:** nobody hears anything within 5 s (6 of 6, of which 3 with the library, which sends 4000). The bot is still in
   the channel: when the session was resumed after that and closed with 1000, others heard that it left (2 of 2).
+- **The bot logs in again while Discord still has it in a channel:** its old connection was closed with 4000, and it couldn't
+  resume. The new session joins that channel. Discord sends the state event and then a voice server, as for any join (4 of 4).
+  Without a new session, asking for the same channel brings [no server event](#order-of-the-events).
+- **A request to leave from that new session** brings nothing (once, with a join right after it). GUILD_CREATE said that the bot was
+  in the channel. Without a join, it was still there 34 s and 38 s after the close (2 of 2).
 
 **What it means:** `Client.close()` sends 4000 instead of 1000 (library as of ad366594, also seen against the gateway fake). A voice
 client leaves the call before that. But nobody hears that a bot left if it joined with only `Guild.change_voice_state`: others still
-see it in the channel for at least 5 s after `close()`.
+see it in the channel for at least 5 s after `close()`. A bot that comes back after a lost session only needs to join again.
+
+**Not measured:** the new session joins another channel, or mutes the bot.
 
 ### The voice websocket
 

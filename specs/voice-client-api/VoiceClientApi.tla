@@ -86,7 +86,6 @@ Fix(bug) == bug \in Fixed
                       the guild hasn't)
    s.ghost            the channel in which Discord still has the bot because of a session
                       that is over, or 0
-   s.seen             the library has been told of that
    s.want             the channel that the program asked for last, or 0 if that call failed
    s.bad              what has gone wrong; see the properties *)
 
@@ -177,7 +176,7 @@ Init == s = [owner |-> 0, place |-> 0, fresh |-> 0, last |-> 0, asked |-> 0,
              ignored |-> FALSE, ev |-> <<>>, reg |-> 0,
              k |-> [c \in Clients |-> Unused], u |-> [t \in Tasks |-> Idle],
              closing |-> FALSE, exited |-> FALSE, reads |-> TRUE,
-             gw |-> "up", ghost |-> 0, seen |-> FALSE, want |-> 0,
+             gw |-> "up", ghost |-> 0, want |-> 0,
              ops |-> 0, faults |-> 0, crossed |-> FALSE, swap |-> 0, bad |-> {}]
 
 K(z, c, r) == [z EXCEPT !.k[c] = r]
@@ -228,15 +227,17 @@ In(z, c, ch, t) ==
 -----------------------------------------------------------------------------
 (* Parts of VoiceConnectionState *)
 
-\* change_voice_state(channel=None), and what _voice_disconnect does around it.
+\* change_voice_state(channel=None), and what _voice_disconnect does around it. A client whose session was replaced isn't
+\* in voice, so it sends nothing.
 Leave(z, c, records) ==
     LET k == z.k[c]
         w == Say([z EXCEPT !.crossed = @ \/ z.ev # <<>>], z.owner \notin {0, c}, "evict")
         \* If it can't be sent, there is nothing to wait for.
         fails == z.gw = "away"
         out(y, e) == IF ~Reaches(y) THEN y
-                     ELSE IF y.ghost # 0 THEN [y EXCEPT !.ghost = 0, !.ev = Append(@, e)] ELSE Out(y, e) IN
-    out(K(w, c, [k EXCEPT !.st = "disc", !.due = ~fails /\ (records \/ @),
+                     ELSE IF y.ghost # 0 THEN y ELSE Out(y, e) IN  \* Only the session that joined can leave.
+    IF k.out THEN K(z, c, [k EXCEPT !.st = "disc", !.req = IF Fix("pending") THEN 0 ELSE @])
+    ELSE out(K(w, c, [k EXCEPT !.st = "disc", !.due = ~fails /\ (records \/ @),
                           !.told = (~records /\ @) \/ (fails /\ k.over),
                           !.req = IF Fix("pending") THEN 0 ELSE @,
                           !.pre = IF ~Fix("wiped") \/ (@ # <<>> /\ @[Len(@)] = <<>>) THEN @
@@ -316,12 +317,10 @@ Heal(z, c) == [z EXCEPT !.swap =
    "rejoin" fix it sends nothing. "wrong": the join undoes a move. "older": it asks for
    another channel than a move_to() since the client left. "again": Discord has
    refused the client for good. "early": it is out before the guild of its session has come.
-   If Discord still has the bot in voice because of the old session, the client leaves first. *)
+   Discord may still have the bot in voice because of the old session. The join is enough then. *)
 Join(c) ==
     LET k == s.k[c]
-        left == [IF k.out /\ s.seen /\ s.ghost # 0 THEN [s EXCEPT !.ghost = 0, !.ev = Append(@, Asked(c))] ELSE s
-                 EXCEPT !.seen = @ /\ ~k.out]
-        before == Say(Say(Say(Say(Say(left, k.lost, "early"), k.over \/ s.reg # c, "zombie"),
+        before == Say(Say(Say(Say(Say(s, k.lost, "early"), k.over \/ s.reg # c, "zombie"),
                               s.owner = c /\ s.place # k.chan, "wrong"),
                           k.st = "disc" /\ k.req \notin {0, k.chan}, "older"),
                       k.ban, "again")
@@ -527,8 +526,8 @@ LeaveArrives(y0, c, e) ==
 Deliver ==
     /\ s.ev # <<>> /\ s.reads
     /\ LET e == Head(s.ev)
-           z == [s EXCEPT !.ev = Tail(@), !.seen = @ /\ ~IsLeave(e)] IN
-       s' = IF s.reg = 0 \/ (Fix("deaf") /\ s.k[s.reg].out /\ e \notin {Server, Swap}) THEN z
+           z == [s EXCEPT !.ev = Tail(@)] IN
+       s' = IF s.reg = 0 THEN z
             ELSE IF e \in {Server, Swap} THEN ServerArrives(z, s.reg)
             ELSE IF IsLeave(e) THEN LeaveArrives(z, s.reg, e)
             ELSE StateArrives(z, s.reg, IF e > 4 THEN e - 4 ELSE e)
@@ -757,7 +756,7 @@ SessionEnds ==
         /\ stays => s.place # 0
         /\ s' = Hurt([(IF closes THEN EndSocket(s, s.owner, "c14") ELSE s) EXCEPT
                          !.owner = 0, !.place = 0, !.fresh = 0, !.last = 0, !.ev = <<>>, !.gw = "silent",
-                         !.ghost = IF stays THEN s.place ELSE 0, !.seen = FALSE], "session")
+                         !.ghost = IF stays THEN s.place ELSE 0], "session")
 
 Notices == s.gw = "silent" /\ s' = [s EXCEPT !.gw = "away"]
 
@@ -793,7 +792,7 @@ Ready ==
 GuildComes ==
     /\ s.gw = "login" /\ s.reads
     /\ LET c == s.reg
-           z == [s EXCEPT !.gw = "up", !.seen = s.ghost # 0]
+           z == [s EXCEPT !.gw = "up"]
            w == K(z, c, [z.k[c] EXCEPT !.lost = FALSE])
            ends == Begin(w, c, FALSE)
            lost == c # 0 /\ s.k[c].lost IN
@@ -801,17 +800,18 @@ GuildComes ==
        \/ /\ Can("removed") /\ lost /\ ~s.k[c].over
           /\ s' = Hurt(Finish(ends, c), "removed")
 
+\* The state events of the old session have its ID. With the fix, the library ignores them, so they aren't sent here.
+OfOldSession(e) == IF Fix("deaf") THEN s.ev ELSE Append(s.ev, e)
+
 \* Somebody moves the bot while Discord still has it in voice because of the old session.
 GhostMoves ==
     /\ s.ghost # 0 /\ s.gw = "up" /\ Can("move")
-    /\ s' = Hurt([s EXCEPT !.ghost = 3 - @, !.ev = Append(@, 3 - s.ghost),
-                         \* A client that was made since then can't tell whose events these are.
-                         !.crossed = @ \/ (s.reg # 0 /\ ~s.k[s.reg].out)], "move")
+    /\ s' = Hurt([s EXCEPT !.ghost = 3 - @, !.ev = OfOldSession(3 - s.ghost)], "move")
 
 \* Discord notices that the old session is over.
 GhostEnds ==
     /\ s.ghost # 0
-    /\ s' = [s EXCEPT !.ghost = 0, !.ev = IF Reaches(s) THEN Append(@, Ghosts) ELSE @]
+    /\ s' = [s EXCEPT !.ghost = 0, !.ev = IF Reaches(s) THEN OfOldSession(Ghosts) ELSE @]
 
 Gateway == Notices \/ Ready \/ GuildComes
 
@@ -899,7 +899,7 @@ TypeOK ==
         /\ s.k[c].old \in Int /\ s.k[c].pre \in Seq(Seq(Int)) /\ {s.k[c].mis, s.k[c].ban} \subseteq BOOLEAN
         /\ s.k[c].hs \subseteq {"restart", "setV", "clean"}
         /\ {s.k[c].out, s.k[c].lost, s.k[c].hold} \subseteq BOOLEAN
-    /\ s.gw \in {"up", "silent", "away", "login"} /\ s.ghost \in 0..2 /\ s.seen \in BOOLEAN /\ s.want \in 0..2
+    /\ s.gw \in {"up", "silent", "away", "login"} /\ s.ghost \in 0..2 /\ s.want \in 0..2
     /\ \A t \in Tasks : s.u[t].pc \in {"idle", "conn", "mwait", "dclose", "dwait", "djoin"}
 
 \* An ended client never unregisters its replacement or takes it out of voice.

@@ -211,8 +211,9 @@ an unretrieved exception on Python 3.10.
   A test with several bots passes `(VOICE_STATE_UPDATE, place.state)` to their
   gateways. Sessions that end in other ways were not measured, and are treated
   the same. A leave sent by a session that didn't join does nothing, as measured.
-  A join or mute by such a session was not measured. Here it takes the call over
-  and gets both events, also for the same channel, since the session ID changes.
+  A join by such a session for the channel that the bot is in brings both events,
+  as measured (4 of 4). A join for another channel and a mute were not measured.
+  Here each of them takes the call over and brings both events.
 * **Authentication and buffering.** Hello precedes authentication and uses
   the example interval. Supply `heartbeat_timeout` and `transition_timeout`
   in seconds. There is no inferred timeout or buffer capacity. Wrong users

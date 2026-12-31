@@ -228,8 +228,9 @@ call that ran at that moment was orphaned.
 When a session ends, Discord takes the bot out of voice. The new session has no event that says so. This was measured with
 the real Discord. `KeepsVoice` and `ByShard` are the fix:
 
-- READY keeps the list and marks the calls of its own shard's guilds as lost. Once such a guild is there again, a call with
-  `reconnect=True` joins again, and one without it ends.
+- READY keeps the list and marks the calls of its own shard's guilds as lost. A call without `reconnect=True` ends at
+  READY. The others join again once such a guild is there. In the model, both kinds go on when the guild is there. So it also
+  allows a call without `reconnect=True` to be there for longer than it is.
 - A call also ends if its guild isn't in the new session.
 
 | Property | In plain words |
