@@ -125,7 +125,8 @@ class SocketReader(threading.Thread):
                 self._callbacks.remove(callback)
             except ValueError:
                 return
-            if not self._callbacks and self._running.is_set():
+            # Once stopped, clearing running could leave the thread waiting forever.
+            if not self._callbacks and self._running.is_set() and not self._end.is_set():
                 # If running is not set, we are either explicitly paused and
                 # should be explicitly resumed, or we are already idle paused
                 self._idle_paused = True
@@ -133,6 +134,8 @@ class SocketReader(threading.Thread):
 
     def pause(self) -> None:
         with self._lock:
+            if self._end.is_set():
+                return
             self._idle_paused = False
             self._running.clear()
 

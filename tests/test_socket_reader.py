@@ -405,3 +405,77 @@ def test_a_resume_before_the_thread_runs_is_kept(server, client, make_reader):  
     reader.start()
     server.sendto(b'audio', client.getsockname())
     assert wait_for(lambda: got) == [b'audio']
+
+
+@pytest.mark.parametrize('late', ['pause', 'unregister'])
+def test_nothing_takes_back_a_stop(make_reader, late):  # StopUndone
+    reader = make_reader()
+    reader.register(listener)
+    reader.resume()
+    checking = reader._running = HeldEvent('is_set', True)
+    reader.start()
+    assert checking.reached.wait(5)  # It has just seen that it needn't end.
+    reader.stop()
+    if late == 'pause':
+        reader.pause()
+    else:
+        reader.unregister(listener)
+    checking.release.set()
+    reader.join(2)
+    assert not reader.is_alive()
+
+
+@pytest.fixture
+def fast_switches():
+    """Python switches threads every microsecond instead of every 5 milliseconds."""
+    interval = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    yield
+    sys.setswitchinterval(interval)
+
+
+def test_everything_works_after_threads_came_and_went(server, make_reader, fast_switches):
+    """Listeners come and go on three threads while the socket is closed and replaced: 4 rounds, and at least 2 seconds."""
+    rounds, end = 0, time.monotonic() + 2
+    while rounds < 4 or time.monotonic() < end:
+        reader = make_reader()
+        reader.start()
+        busy = threading.Event()
+
+        def come_and_go():
+            while not busy.is_set():
+                listener = lambda _: None  # noqa: E731
+                reader.register(listener)
+                reader.unregister(listener)
+
+        threads = [threading.Thread(target=come_and_go) for _ in range(3)]
+        try:
+            for thread in threads:
+                thread.start()
+            for _ in range(3):
+                if reader.state.socket:
+                    reader.pause()
+                    reader.state.socket.close()
+                time.sleep(0.002)
+                reader.state.socket = connect(server)
+                reader.resume()
+            if rounds % 2:  # They still come and go when it is stopped.
+                reader.stop()
+                reader.join(3)
+                assert not reader.is_alive()
+            busy.set()
+            for thread in threads:
+                thread.join(5)
+            if not rounds % 2:
+                got = []
+                reader.register(got.append)
+                server.sendto(b'audio', reader.state.socket.getsockname())
+                assert wait_for(lambda: got) == [b'audio']
+                reader.stop()
+                reader.join(3)
+                assert not reader.is_alive()
+        finally:  # A failed round must not leave threads behind.
+            busy.set()
+            if reader.state.socket:
+                reader.state.socket.close()
+        rounds += 1
