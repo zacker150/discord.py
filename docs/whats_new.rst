@@ -115,6 +115,8 @@ Limits and cooldowns of commands:
   gets new ones.
 - |commands| Run commands that wait for a ``max_concurrency`` slot in the order they
   came. New ones could pass them, or run in excess of the limit.
+- |commands| Forget a call that is cancelled while it waits for a ``max_concurrency``
+  slot. It could stay in the queue, and the limiter in memory.
 - |commands| Give a slot back for the role or category it was taken for, also if that
   changed while the command ran. The slot was lost, or another one was freed.
 - |commands| Don't free the slot of another user when a slash use of a hybrid command
@@ -124,6 +126,8 @@ Limits and cooldowns of commands:
 - |commands| Don't end cooldowns early when a message is handled after a newer one, or
   when :meth:`Command.is_on_cooldown <.ext.commands.Command.is_on_cooldown>` or a
   similar method is called while the local clock is ahead.
+- Give a use of :func:`app_commands.checks.dynamic_cooldown` its own length if the
+  cooldown before it ran out while a ``key`` coroutine was awaited.
 - Give simultaneous uses of :func:`app_commands.checks.dynamic_cooldown` one cooldown
   when its factory or ``key`` is a coroutine.
 - |commands| Return the same class from ``copy`` of a ``CooldownMapping`` subclass, and
