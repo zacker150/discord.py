@@ -743,8 +743,6 @@ class Cog(metaclass=CogMeta):
         except (Exception, asyncio.CancelledError) as e:
             # cog_load can fail or be cancelled, and adding a command raises if there are duplicates
             self._remove_from_bot(bot, guild=guild, guilds=guilds)
-            if self.__cog_app_commands_group__:
-                bot.tree._remove_exact(self.__cog_app_commands_group__, guild=guild, guilds=guilds)
             if loaded:
                 try:
                     await maybe_coroutine(self.cog_unload)
@@ -758,7 +756,9 @@ class Cog(metaclass=CogMeta):
         # Removes whatever _inject added, and nothing that belongs to someone else
         cls = self.__class__
 
-        if not self.__cog_app_commands_group__:
+        if self.__cog_app_commands_group__:
+            bot.tree._remove_exact(self.__cog_app_commands_group__, guild=guild, guilds=guilds)
+        else:
             for command in self.__cog_app_commands__:
                 bot.tree._remove_exact(command, guild=guild, guilds=guilds)
 

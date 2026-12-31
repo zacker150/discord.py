@@ -77,7 +77,7 @@ without its fix.
 | `RollbackNewCode` | The roll-back runs the old `setup` with the new, broken submodule. The extension is lost | A failed reload, if `setup` itself imports a submodule | `bot.py` 1148-1152 | high | `OwnCode` | `ExtRollbackNewCode` | yes |
 | `InjectNoUndo` | Commands, listeners and the bot-wide check of a failed cog stay. The check can block every command | A slash command of the cog has a name that is taken | `cog.py` 709-751, `bot.py` 262 | high | `AllOrNothing`, `HooksPaired` | `CogInjectNoUndo` | yes |
 | `RemoveByName` | Cleaning up a hybrid command deletes a slash command of another cog | A hybrid command fails to load because its name or alias is taken | `bot.py` 273-287 | high | `OthersUntouched` | `CogRemoveByName` | yes |
-| `GroupNotRemoved` | `remove_cog` looks for the slash group under the cog's name. The group stays, and a command with the cog's name is deleted | The group's name differs from the cog's, which is the default, or the group is for a guild | `bot.py` 892-898 | medium | `AllOrNothing` | `CogGroupNotRemoved` | no |
+| `GroupNotRemoved` | `remove_cog` looks for the slash group under the cog's name. The group stays, and a command with the cog's name is deleted | The group's name differs from the cog's, which is the default, or the group is for a guild | `bot.py` 892-898 | medium | `AllOrNothing` | `CogGroupNotRemoved` | yes |
 | `GroupEmptied` | Command groups of the extension come back without their subcommands, as text and as slash commands | A failed reload, if decorators at module level add the subcommands | `bot.py` 922 | medium | `GroupsIntact` | `ExtGroupEmptied` | yes |
 | `CancelLoad` | Cogs, listeners and the module stay, but the extension isn't listed | A load or reload is cancelled in `setup` or `cog_load`, for example by a timeout | `bot.py` 974 | medium | `AllOrNothing` | `ExtCancelLoad` | yes |
 | `CancelUnload` | Half of the extension stays | An unload or reload is cancelled in `cog_unload` | `bot.py` 911, 1041 | medium | `AllOrNothing` | `ExtCancelUnload` | yes |
@@ -165,6 +165,8 @@ But `setup` doesn't bring back what decorators had added. So the roll-back remem
 - After a failed load, the next one reads all files of the extension again. Modules that were imported before that load
   stay as they were.
 - A `GroupCog` whose `cog_load` failed or was cancelled can be added again.
+- `remove_cog` removes the slash group of a `GroupCog`, whatever its name is. A slash command that has the name of the cog
+  stays.
 
 ## Looked like bugs, but aren't
 
