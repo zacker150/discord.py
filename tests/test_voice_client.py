@@ -203,6 +203,11 @@ def readers():
     return [thread for thread in threads if isinstance(thread, SocketReader) and thread not in stopped]
 
 
+def voice_tasks():
+    names = ('Voice connector', 'Voice websocket poller')
+    return [task for task in asyncio.all_tasks() if task.get_name() in names]
+
+
 async def soon(condition, timeout=2):
     """Wait for something that must happen."""
     await asyncio.wait_for(until(condition), timeout)
@@ -212,6 +217,14 @@ async def quiet(discord):
     """Wait until every event has arrived, and its handler has run as far as it can."""
     await soon(lambda: not discord.pending)
     await settle()
+
+
+async def nothing_left(discord):
+    await quiet(discord)
+    await soon(lambda: not readers() and not voice_tasks())
+    assert discord.registered is None
+    assert discord.channel is None
+    assert all(link.ended.is_set() for link in discord.links)
 
 
 def without_endpoint(event):
@@ -380,6 +393,43 @@ async def test_the_endpoint_comes_later():
         discord.gates['handshake'].set()
         await soon(lambda: discord.served(discord.registered))
         await joining
+
+
+# --- uncached -------------------------------------------------------------------
+
+
+@pytest.mark.parametrize('who', ['moderator', 'program'])
+@fake_clock
+async def test_a_channel_that_is_not_cached(who):
+    # As for a guild from Client.fetch_guild.
+    async with Discord() as discord:
+        vc = await discord.a.connect(timeout=5)
+        del discord.guild._channels[B]
+        if who == 'moderator':
+            discord.move(B)
+            await quiet(discord)
+        else:
+            await vc.move_to(discord.b)
+        await soon(lambda: discord.served(vc))
+        assert vc.channel.id == B and vc.guild is discord.guild
+        assert discord.a.id == A
+        discord.link.end(1006)
+        await soon(lambda: len(discord.links) == 3 and discord.served(vc), 5)
+        await vc.disconnect()
+        await nothing_left(discord)
+
+
+@fake_clock
+async def test_moving_to_a_channel_that_is_not_cached_between_two_joins():
+    async with Discord() as discord:
+        discord.plan.append(4006)
+        joining = asyncio.ensure_future(discord.a.connect(timeout=30))
+        await soon(lambda: discord.ops == [A, None])
+        await quiet(discord)
+        del discord.guild._channels[B]
+        await discord.registered.move_to(discord.b, timeout=30)
+        vc = await joining
+        assert discord.served(vc) and discord.channel == B
 
 
 # --- seqack ---------------------------------------------------------------------

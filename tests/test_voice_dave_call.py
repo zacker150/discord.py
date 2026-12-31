@@ -451,7 +451,7 @@ async def test_player_never_sends_plaintext_when_the_bot_is_moved():
 @pytest.mark.parametrize('cached', [True, False])
 @pytest.mark.asyncio
 async def test_player_never_sends_plaintext_when_the_bot_disconnects(cached):
-    # An unknown channel is None, and leaving that fails early.
+    # Also while the bot is in a channel that isn't cached.
     async with Call() as call:
         await in_group(call)
         channel = call.bot.channel
@@ -461,7 +461,8 @@ async def test_player_never_sends_plaintext_when_the_bot_disconnects(cached):
             call.place.link = None  # Discord hasn't closed the old websocket yet.
             call.queue(call.place.join(101))
             call.arrive(call.pending[0])
-            await wait(lambda: call.bot.channel is None)
+            await wait(lambda: call.bot.channel is not channel)
+            call.hold = False
         assert call.bot.is_connected()
         packets = []
         reset = call.state._reset_dave_state
