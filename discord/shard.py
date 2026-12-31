@@ -190,11 +190,13 @@ class Shard:
         self._dispatch('disconnect')
         self._dispatch('shard_disconnect', self.id)
         _log.debug('Got a request to %s the websocket at Shard ID %s.', exc.op, self.id)
+        # Without a session there is nothing to resume
+        resume = exc.resume and self.ws.session_id is not None
         try:
             coro = DiscordWebSocket.from_client(
                 self._client,
-                resume=exc.resume,
-                gateway=None if not exc.resume else self.ws.gateway,
+                resume=resume,
+                gateway=self.ws.gateway if resume else None,
                 shard_id=self.id,
                 session=self.ws.session_id,
                 sequence=self.ws.sequence,

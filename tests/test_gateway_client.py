@@ -436,22 +436,25 @@ async def test_close_while_waiting_for_the_first_hello(world):
 # ResumeWithoutSession: the client sends RESUME with a session ID of null
 
 
+@pytest.mark.parametrize('cls', [Client, ShardedClient])
 @pytest.mark.asyncio
-async def test_identify_if_the_connection_is_lost_before_ready(world):
+async def test_identify_if_the_connection_is_lost_before_ready(world, cls):
     world.server.plans.extend([Plan(login=4000), Plan(login=4000)])
-    client = world.client()
+    client = world.client(cls, shard_count=1)
     task, _ = await world.connected(client)
 
     assert [login(wire) for wire in world.server.wires] == [IDENTIFY] * 3
     await closed(client, task)
 
 
+@pytest.mark.parametrize('cls', [Client, ShardedClient])
+@pytest.mark.parametrize('answer', [{'refuse': 0}, {'first': 4000}], ids=['hangs-up', 'drops'])
 @pytest.mark.asyncio
-async def test_identify_if_the_first_attempt_after_invalid_session_fails(world):
-    client = world.client()
+async def test_identify_if_the_first_attempt_after_invalid_session_fails(world, answer, cls):
+    client = world.client(cls, shard_count=1)
     task, first = await world.connected(client)
 
-    world.server.plans.extend([Plan(login=INVALID_SESSION), Plan(refuse=0)])
+    world.server.plans.extend([Plan(login=INVALID_SESSION), Plan(**answer)])
     await send(first, RECONNECT)
 
     await until(lambda: len(world.gateway.sessions) == 2, 'a new session')

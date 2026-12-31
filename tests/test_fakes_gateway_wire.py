@@ -401,11 +401,6 @@ async def test_intercept_failure():
 
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason='AutoShardedClient resumes with a null session and sequence after the replacement fails before HELLO',
-)
 async def test_shard_retry():
     # A rejected session followed by a replacement that fails before HELLO.
     now = 0
