@@ -286,6 +286,17 @@ async def test_override_of_load_extension_that_waits_first(ext, gates):
 # ---- a failed reload
 
 
+async def test_roll_back_forgets_the_submodules_of_the_new_version(bot, ext):
+    """The new version has a file that the old one doesn't have, and fails after it was imported."""
+    ext('ext_p/__init__.py', EMPTY)
+    await bot.load_extension('ext_p')
+    before = registered(bot, 'ext_p')
+    ext('ext_p/new.py', '')
+    ext('ext_p/__init__.py', 'from . import new\nraise RuntimeError\n')
+    assert await outcome(bot.reload_extension('ext_p')) == 'ExtensionFailed'
+    assert registered(bot, 'ext_p') == before == {'extensions': ['ext_p'], 'modules': ['ext_p']}
+
+
 async def test_roll_back_uses_the_old_submodules(bot, ext):
     """setup imports a submodule, and the new one is broken."""
     ext('ext_p/__init__.py', 'async def setup(bot):\n    from .core import Core\n    await bot.add_cog(Core())\n')
