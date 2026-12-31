@@ -141,6 +141,27 @@ def _set_variable(variable: contextvars.ContextVar[Any], value: Any) -> Iterator
             variable.reset(token)
 
 
+# Some groups, each with its _get_tables and a copy of each
+_Subcommands = List[Tuple[GroupMixin[Any], List[Tuple[Dict[str, Any], Dict[str, Any]]]]]
+
+
+def _get_tables(group: GroupMixin[Any]) -> List[Dict[str, Any]]:
+    # The dictionaries with the subcommands, also those of the slash half. Command.update can replace them.
+    tables: List[Dict[str, Any]] = [group.all_commands]
+    if isinstance(group, HybridGroup) and group.app_command:
+        tables.append(group.app_command._children)
+    return tables
+
+
+def _copy_subcommands(group: GroupMixin[Any]) -> _Subcommands:
+    # Includes the groups inside of the group
+    copies: _Subcommands = [(group, [(table, dict(table)) for table in _get_tables(group)])]
+    for command in group.commands:
+        if isinstance(command, GroupMixin):
+            copies.extend(_copy_subcommands(command))
+    return copies
+
+
 def _raise(error: BaseException) -> NoReturn:
     # Raises an error that was caught before. If something else is being handled, then Python would
     # replace the context, and with it the error that caused this one.
@@ -1080,7 +1101,7 @@ class BotBase(GroupMixin[None]):
             del sys.modules[key]
         sys.modules.update(modules)
 
-    async def _remove_module_references(self, name: str, clean_up: _CleanUp) -> None:
+    async def _remove_module_references(self, name: str, clean_up: _CleanUp) -> _Subcommands:
         # find all references to the module
         # remove the cogs registered from the module
         for cogname, cog in self.__cogs.copy().items():
@@ -1090,6 +1111,7 @@ class BotBase(GroupMixin[None]):
                     await clean_up.run(BotBase.remove_cog, self, cogname)
 
         # remove all the commands from the module
+        subcommands: _Subcommands = []
         owned = {
             cmd: None for cmd in self.all_commands.values() if cmd.module is not None and _is_submodule(name, cmd.module)
         }
@@ -1097,7 +1119,9 @@ class BotBase(GroupMixin[None]):
             self._remove_commands(owned)
         for cmd in owned:
             if isinstance(cmd, GroupMixin):
+                # a roll-back adds the same group again. It has to be empty then, since setup may fill it
                 with clean_up.step():
+                    subcommands.extend(_copy_subcommands(cmd))
                     cmd.recursively_remove_all_commands()
 
         # remove all the listeners from the module
@@ -1112,6 +1136,7 @@ class BotBase(GroupMixin[None]):
 
         # remove all relevant application commands from the tree
         self.__tree._remove_with_module(name)
+        return subcommands
 
     async def _call_module_finalizers(self, lib: types.ModuleType, key: str, clean_up: _CleanUp) -> None:
         try:
@@ -1128,10 +1153,12 @@ class BotBase(GroupMixin[None]):
                 if _is_submodule(name, module):
                     del sys.modules[module]
 
-    async def _unload_module(self, lib: types.ModuleType, key: str, clean_up: _CleanUp) -> None:
+    async def _unload_module(self, lib: types.ModuleType, key: str, clean_up: _CleanUp) -> _Subcommands:
         # Always leaves nothing behind. The caller has to raise the error in clean_up.
-        await self._remove_module_references(lib.__name__, clean_up)
+        # Returns what was in the command groups, for a roll-back.
+        subcommands = await self._remove_module_references(lib.__name__, clean_up)
         await self._call_module_finalizers(lib, key, clean_up)
+        return subcommands
 
     async def _load_from_module_spec(self, spec: importlib.machinery.ModuleSpec, key: str) -> None:
         # precondition: key not in self.__extensions
@@ -1328,7 +1355,7 @@ class BotBase(GroupMixin[None]):
 
             # Unload and then load the module...
             clean_up = _CleanUp()
-            await self._unload_module(lib, name, clean_up)
+            subcommands = await self._unload_module(lib, name, clean_up)
             if clean_up.error is None:
                 with _set_variable(_reloading, (self, name)):
                     await clean_up.run(self.load_extension, name)
@@ -1345,17 +1372,30 @@ class BotBase(GroupMixin[None]):
                 clean_up.finish()
             except Exception:
                 # if the old setup fails, then Python adds this error at the end of its context
-                await self._roll_back(lib, name, modules)
+                await self._roll_back(lib, name, modules, subcommands)
                 raise
             # no roll-back after a cancellation: the task has to end, but setup could take forever
 
-    async def _roll_back(self, lib: types.ModuleType, name: str, modules: Dict[str, types.ModuleType]) -> None:
+    async def _roll_back(
+        self, lib: types.ModuleType, name: str, modules: Dict[str, types.ModuleType], subcommands: _Subcommands
+    ) -> None:
         # let's load it from our old compiled library.
         # its modules have to be back before that, since setup can import them
         self._restore_modules(lib.__name__, modules)
 
+        async def setup() -> None:
+            await lib.setup(self)
+            # put back the subcommands that decorators had added, unless setup used their name for another one
+            for group, copies in subcommands:
+                # if setup has updated the group, then the group around it still has the old slash half
+                now = [(table, copy) for table, (_, copy) in zip(_get_tables(group), copies)]
+                for table, before in now + copies:
+                    for key, command in before.items():
+                        if key not in table and table.get(command.name, command) is command:
+                            table[key] = command
+
         clean_up = _CleanUp()
-        await clean_up.run(lib.setup, self)
+        await clean_up.run(setup)
         if clean_up.error is None:
             self.__extensions[name] = lib
             return
