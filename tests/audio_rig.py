@@ -157,8 +157,10 @@ class Rig:
         await self.call.join()
 
     def send_packet(self, packet):
-        """Stands in for the UDP socket, which leads nowhere in memory."""
+        """Stands in for the UDP socket, which leads nowhere in memory. The server checks the packet and its nonce."""
         self.on_send(packet)
+        source = self.call.rules.source or ('', 0)
+        self.loop.call_soon_threadsafe(self.call.datagram_received, bytes(packet), source)
         self.sent.append((threading.current_thread(), packet))
 
     def run(self, coro):

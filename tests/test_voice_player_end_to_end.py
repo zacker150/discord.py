@@ -136,9 +136,9 @@ async def test_a_bot_plays_pauses_reconnects_stops_and_plays_the_next_source():
         assert bot.voice.is_playing()
 
         bot.voice.stop()
-        assert await until(lambda: bot.ended == [None, None])
         bot.play(third)
         assert await bot.is_heard(3)
+        assert await until(lambda: bot.ended == [None, None])
         assert await until(lambda: bot.speaking == [1])
 
         await bot.voice.disconnect()
