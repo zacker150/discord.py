@@ -183,6 +183,8 @@ Extensions and cogs:
 - |commands| Remove everything of an extension whose load is cancelled, for example by a
   timeout. Its cogs and listeners stayed. A reload that is cancelled leaves the extension
   unloaded.
+- |commands| Remove everything of an extension if its reload fails and the old version can't
+  start again either. Some of its cogs stayed.
 
 The fork requires Python 3.10 or newer and validates CI on Python 3.14.
 Install the ``voice`` extra for DAVE support. Free-threaded Python is not yet

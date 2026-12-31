@@ -324,6 +324,121 @@ async def test_roll_back_uses_the_old_submodules(bot, ext):
     assert bot.cogs['Core'].version == 1
 
 
+async def test_roll_back_that_fails_leaves_nothing(bot, ext, gates):
+    ext(
+        'ext_a.py',
+        """
+        class One(commands.Cog): pass
+        async def setup(bot):
+            await bot.add_cog(One())
+            if gates.fail: raise RuntimeError('database is down')
+        """,
+    )
+    await bot.load_extension('ext_a')
+    gates.fail.add('setup')  # both the new and the old setup now fail
+    assert await outcome(bot.reload_extension('ext_a')) == 'RuntimeError'
+    assert registered(bot, 'ext_a') == {}
+    gates.fail.clear()
+    await bot.load_extension('ext_a')
+
+
+@pytest.mark.parametrize('cause', ['', ' from e'], ids=['context', 'cause'])
+async def test_roll_back_that_fails_keeps_all_errors(bot, ext, gates, cause):
+    """The error of the old setup, what led to it, why there was a roll-back, and what the caller was handling."""
+    source = f"""
+        async def setup(bot):
+            if gates.fail:
+                try: raise RuntimeError('database')
+                except RuntimeError as e: raise RuntimeError('old setup'){cause}
+        """
+    ext('ext_a.py', source)
+    await bot.load_extension('ext_a')
+    gates.fail.add('setup')
+    ext('ext_a.py', "raise RuntimeError('new file')")
+    with pytest.raises(RuntimeError) as info:
+        try:
+            raise RuntimeError('caller')
+        except RuntimeError:
+            await bot.reload_extension('ext_a')
+    message = "Extension 'ext_a' raised an error: RuntimeError: new file"
+    assert contexts(info.value) == ['old setup', 'database', message, 'new file', 'caller']
+
+
+async def test_roll_back_that_is_cancelled_leaves_nothing(bot, ext, gates):
+    """The new version fails, and the old setup is cancelled."""
+    ext(
+        'ext_a.py',
+        """
+        class One(commands.Cog): pass
+        async def setup(bot):
+            await bot.add_cog(One())
+            if gates.hold: await gates.wait('setup')
+        """,
+    )
+    await bot.load_extension('ext_a')
+    ext('ext_a.py', 'raise RuntimeError')
+    gates.hold = {'setup'}
+    task = await gates.start(bot.reload_extension('ext_a'))
+    await cancel(task)
+    assert registered(bot, 'ext_a') == {}
+
+
+async def test_override_of_load_extension_that_fails_last(ext, gates):
+    """Then the new version has to go before the old one comes back."""
+
+    class Bot(commands.Bot):
+        async def load_extension(self, name, *, package=None):
+            await super().load_extension(name, package=package)
+            if gates.fail:
+                raise RuntimeError('after the load')
+
+    bot = make_bot(Bot)
+    ext('ext_a.py', TWO_COGS.format(version=1))
+    await bot.load_extension('ext_a')
+    before = registered(bot, 'ext_a')
+    ext('ext_a.py', TWO_COGS.format(version=2))
+    gates.fail.add('load')
+    with pytest.raises(RuntimeError, match='after the load'):
+        await bot.reload_extension('ext_a')
+    assert bot.extensions['ext_a'].VERSION == 1
+    assert registered(bot, 'ext_a') == before
+
+
+async def test_errors_that_the_caller_sees(bot, ext, gates):
+    ext('ext_a.py', 'async def setup(bot): pass\nasync def teardown(bot): raise RuntimeError\n')
+    await bot.load_extension('ext_a')
+    await bot.unload_extension('ext_a')
+
+    ext('ext_b.py', "async def setup(bot):\n    if gates.fail: raise RuntimeError('old')\n")
+    await bot.load_extension('ext_b')
+    ext('ext_b.py', "async def setup(bot): raise RuntimeError('new')\n")
+    gates.fail.add('setup')
+    with pytest.raises(RuntimeError, match='old') as info:
+        await bot.reload_extension('ext_b')
+    # the traceback also shows why there was a roll-back
+    assert str(info.value.__context__.original) == 'new'
+
+
+async def test_loop_of_the_module_can_make_a_roll_back_fail(bot, ext, gates):
+    """teardown cancels the loop, and the old setup starts it before it could end. The new file fails at once."""
+    ext(
+        'ext_a.py',
+        """
+        from discord.ext import tasks
+        @tasks.loop(hours=1)
+        async def ticker(): await gates.wait('tick')
+        async def setup(bot): ticker.start()
+        async def teardown(bot): ticker.cancel()
+        """,
+    )
+    await bot.load_extension('ext_a')
+    await gates.until('tick')
+    ext('ext_a.py', 'raise RuntimeError')
+    with pytest.raises(RuntimeError, match='already launched'):
+        await bot.reload_extension('ext_a')
+    assert not bot.extensions
+
+
 # ---- cancellation
 
 

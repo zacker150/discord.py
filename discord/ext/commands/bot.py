@@ -1332,22 +1332,37 @@ class BotBase(GroupMixin[None]):
             if clean_up.error is None:
                 with _set_variable(_reloading, (self, name)):
                     await clean_up.run(self.load_extension, name)
+                if clean_up.error is None:
+                    return
+
+            # if the load failed, the remnants have been cleaned by the load_extension
+            # call, unless it is overridden and failed after the extension was loaded
+            loaded = self.__extensions.get(name)
+            if loaded is not None:
+                await self._unload_module(loaded, name, clean_up)
 
             try:
                 clean_up.finish()
             except Exception:
-                # if the load failed, the remnants should have been
-                # cleaned from the load_extension function call
-                # so let's load it from our old compiled library.
-                # its modules have to be back before that, since setup can import them
-                self._restore_modules(lib.__name__, modules)
-                try:
-                    await lib.setup(self)
-                except Exception:
-                    self._restore_modules(lib.__name__, {})
-                    raise
-                self.__extensions[name] = lib
+                # if the old setup fails, then Python adds this error at the end of its context
+                await self._roll_back(lib, name, modules)
                 raise
+            # no roll-back after a cancellation: the task has to end, but setup could take forever
+
+    async def _roll_back(self, lib: types.ModuleType, name: str, modules: Dict[str, types.ModuleType]) -> None:
+        # let's load it from our old compiled library.
+        # its modules have to be back before that, since setup can import them
+        self._restore_modules(lib.__name__, modules)
+
+        clean_up = _CleanUp()
+        await clean_up.run(lib.setup, self)
+        if clean_up.error is None:
+            self.__extensions[name] = lib
+            return
+
+        # neither version works, so nothing may stay
+        await self._unload_module(lib, name, clean_up)
+        clean_up.finish()
 
     @property
     def extensions(self) -> Mapping[str, types.ModuleType]:
