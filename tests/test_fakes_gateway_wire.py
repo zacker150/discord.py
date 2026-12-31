@@ -74,7 +74,7 @@ async def test_plans():
 
 @pytest.mark.asyncio
 async def test_silent():
-    gw = Gateway(asyncio.get_running_loop().time, interval=30)
+    gw = Gateway(asyncio.get_running_loop().time, interval=30, timeout=0.03)
     async with Server(gw) as server:
         async with aiohttp.ClientSession() as http:
             async with http.ws_connect(gw.url) as socket:
@@ -168,25 +168,18 @@ def test_real_client(sharded, memory, uid, name):
 
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason='IDENTIFY presence.game works but is not documented as an alternative to activities',
-)
-async def test_identify_activity():
-    client = discord.Client(intents=discord.Intents.none(), activity=discord.Game('example'), status=discord.Status.online)
-    async with client:
-        server = Server(Gateway(lambda: 0, policy=Policy(legacy_game=False)))
-        wire: Any = await server.memory()
-        ws = DiscordWebSocket(wire, loop=client.loop)
-        ws.shard_id = None
-        ws.token = 'test'
-        ws._connection = client._connection
-        ws.call_hooks = client._connection.call_hooks
-        ws._initial_identify = True
-        await ws.identify()
-        initial = wire.conn.data(2)[0]['presence']
-        assert isinstance(initial.get('activities'), list), initial
+@pytest.mark.parametrize('interval', [20, 50])
+@pytest.mark.parametrize('memory', [True, False])
+@pytest.mark.parametrize('cls', [discord.Client, discord.AutoShardedClient])
+async def test_short_interval(cls, memory, interval):
+    gw = Gateway(asyncio.get_running_loop().time, interval=interval)
+    client = cls(intents=discord.Intents.none(), guild_ready_timeout=0)
+    async with Server(gw) as server:
+        async with server.running(client, memory=memory, reconnect=False):
+            await asyncio.wait_for(until(client.is_ready), 10)
+            first = gw.connections[0]
+            await asyncio.wait_for(until(lambda: len(first.data(1)) >= 4), 5)
+            assert first.open and len(gw.connections) == 1
 
 
 @pytest.mark.asyncio
@@ -215,22 +208,8 @@ async def test_new_session(code):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    'strict',
-    [
-        False,
-        pytest.param(
-            True,
-            marks=pytest.mark.xfail(
-                strict=True,
-                raises=AssertionError,
-                reason='The default since=0.0 works but a float is not documented for Update Presence',
-            ),
-        ),
-    ],
-)
-async def test_change_presence_since(strict):
-    gw = Gateway(lambda: 0, policy=Policy(strict_since=strict))
+async def test_change_presence_since():
+    gw = Gateway(lambda: 0)
     server = Server(gw)
     wire: Any = await server.memory()
     await wire.send_str(identify())
@@ -262,15 +241,15 @@ async def test_delivered_cursor():
         await wire.abort()
         r = await server.memory(gw.resume_url)
         await r.send_str('{"op":1,"d":3}')
-        gw.check('heartbeat sequence')
+        gw.check()
         await r.send_str('{"op":1,"d":2}')
         await r.send_str('{"op":6,"d":{"token":"test","seq":2,"session_id":"1"}}')
-        assert r.conn.delivered == 2
+        assert r.conn.sent == {2}
         for _ in range(5):
             await message(r)
-        assert r.conn.delivered == 4
+        assert r.conn.sent == {2, 3, 4}
         await r.send_str('{"op":1,"d":2}')
-        gw.check('heartbeat sequence')
+        gw.check()
 
 
 @pytest.mark.asyncio
@@ -314,7 +293,7 @@ async def test_cleanup_primary():
 @pytest.mark.asyncio
 async def test_manual_watchdog():
     now = 0
-    gw = Gateway(lambda: now, interval=1000)
+    gw = Gateway(lambda: now, interval=1000, timeout=1)
     async with Server(gw) as server, aiohttp.ClientSession() as http:
         async with http.ws_connect(gw.url) as ws:
             await message(ws)
@@ -459,7 +438,7 @@ async def test_parallel(memory):
 
 @pytest.mark.asyncio
 async def test_watch_failure():
-    gw = Gateway(asyncio.get_running_loop().time, interval=75)
+    gw = Gateway(asyncio.get_running_loop().time, interval=75, timeout=0.075)
 
     def fail(code):
         raise ConnectionResetError('watchdog proxy')
@@ -524,7 +503,7 @@ async def test_memory_read():
         await w.send_str('{"op":1,"d":1}')
         gw.check()
         await w.send_str('{"op":1,"d":null}')
-        gw.check('heartbeat sequence')
+        gw.check()
         await w.send_str('{"op":1,"d":2}')
         gw.check('heartbeat sequence')
         await w.abort()
@@ -534,6 +513,14 @@ async def test_memory_read():
         await message(r)
         assert json.loads(await message(r)) == dict(op=9, d=False, t=None, s=None)
         gw.check('resume sequence')
+
+        # The thread prepared heartbeat 1 before the event loop read event 2.
+        w = await server.memory(gw.resume_url)
+        await w.send_str('{"op":6,"d":{"token":"test","session_id":"1","seq":1}}')
+        await message(w)
+        assert json.loads(await message(w))['s'] == 2
+        await w.send_str('{"op":1,"d":1}')
+        gw.check()
 
 
 @pytest.mark.asyncio

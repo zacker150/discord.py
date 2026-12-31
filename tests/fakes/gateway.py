@@ -67,11 +67,9 @@ PRIVILEGED = 2 | 256 | 32768
 
 @dataclass
 class Policy:
-    """Undocumented choices. See specs/fakes-gateway for alternatives."""
+    """Session retention in seconds. See specs/fakes-gateway for measurements."""
 
     lifetime: float = 115
-    strict_since: bool = False
-    legacy_game: bool = True
 
 
 def require(valid, field):
@@ -105,13 +103,13 @@ def validate_event(name, data):
         require(isinstance(data['meta'], dict) and isinstance(data['meta'].get('nonce', ''), str), 'rate limit metadata')
         data = data['meta']
     elif name in ('GUILD_MEMBER_ADD', 'GUILD_MEMBER_UPDATE', 'GUILD_MEMBER_REMOVE'):
-        payloads.validate('user', data['user'])
+        payloads.validate('user', data['user'], allow_extra=True)
         if name != 'GUILD_MEMBER_REMOVE':
             member = {k: v for k, v in data.items() if k != 'guild_id'}
             if name == 'GUILD_MEMBER_UPDATE':
                 require({'avatar', 'banner', 'roles', 'joined_at'} <= member.keys(), 'member update fields')
                 member = dict(dict(flags=0, deaf=False, mute=False), **member)
-            payloads.validate('member', member)
+            payloads.validate('member', member, allow_extra=True)
     elif name == 'THREAD_MEMBERS_UPDATE':
         require(
             isinstance(data['id'], str) and snow(data['id']) and type(data['member_count']) is int,
@@ -125,9 +123,9 @@ def validate_event(name, data):
             require(isinstance(uid, str) and snow(uid), 'removed member id')
         for m in data.get('added_members', []):
             payloads.validate('thread_member', m, allow_extra=True)
-            payloads.validate('member', m['member'])
+            payloads.validate('member', m['member'], allow_extra=True)
             if m['presence'] is not None:
-                payloads.validate('presence_update', m['presence'])
+                payloads.validate('presence_update', m['presence'], allow_extra=True)
     elif name in ('MESSAGE_POLL_VOTE_ADD', 'MESSAGE_POLL_VOTE_REMOVE'):
         for key in ('user_id', 'channel_id', 'message_id'):
             require(isinstance(data[key], str) and snow(data[key]), key)
@@ -145,7 +143,7 @@ def validate_event(name, data):
             'VOICE_STATE_UPDATE': 'voice_state',
             'INTERACTION_CREATE': 'interaction',
         }.get(name, name.lower())
-        payloads.validate(kind, data)
+        payloads.validate(kind, data, allow_extra=True)
         return
     require(isinstance(data['guild_id'], str) and snow(data['guild_id']), 'guild id')
 
@@ -163,12 +161,11 @@ ACTIVITY_INTS = {'flags', 'status_display_type'}
 ACTIVITY_KEYS = {'name', 'type', 'application_id', 'buttons'} | ACTIVITY_TEXT | ACTIVITY_OBJECTS | ACTIVITY_INTS
 
 
-def presence(d, strict_since):
+def presence(d):
     return (
         isinstance(d, dict)
         and 'afk' in d
         and 'since' in d
-        and (not strict_since or d['since'] is None or type(d['since']) is int)
         and 'status' in d
         and isinstance(d.get('activities'), list)
         and all(
@@ -204,7 +201,8 @@ class Gateway:
         bot_id=1,
         privileged=0,
         max_concurrency=1,
-        interval=None,
+        interval=41250,
+        timeout=None,
         policy=None,
         shard_multiple=1,
         voice=None,
@@ -217,8 +215,9 @@ class Gateway:
         self.max_concurrency = max_concurrency
         self.shard_multiple = shard_multiple
         # The measured connection advertised 41.25 s and closed after about 60 s.
-        self.interval = 41250 if interval is None else interval
-        self.timeout = 60.0 if interval is None else interval / 1000
+        self.interval = interval
+        # Allow at least one second of scheduling slack on short test intervals.
+        self.timeout = max(interval * 60 / 41250, interval / 1000 + 1) if timeout is None else timeout
         self.policy: Policy = policy or Policy()
         self.voice = voice
         self.url = 'ws://127.0.0.1/gw'
@@ -403,7 +402,6 @@ class Connection:
 
     def __init__(self, gateway: Gateway, url):
         self.gateway = gateway
-        self.policy = gateway.policy
         self.url = url.with_query(None)
         version = url.query.get('v', '6')
         try:
@@ -423,7 +421,6 @@ class Connection:
         self.buffered = False
         self.loopback = False
         self.hello = self.manual_members = self.manual_guilds = False
-        self.delivered: Optional[int] = None
         self.sent: set[int] = set()
         self.restart_timer()
 
@@ -434,22 +431,7 @@ class Connection:
 
     def deliver(self, seq):
         if seq is not None:
-            self.delivered = seq
             self.sent.add(seq)
-
-    def heartbeat_ok(self, d):
-        if self.session:
-            if not self.loopback:
-                return d == self.delivered
-            return d is None or d in self.sent
-        if d is None or d in self.sent:
-            return True
-        # Only RESUME tells the client whether its previous session expired.
-        return any(
-            self.url in (URL(s.resume_url), URL(self.gateway.url))
-            and (d in s.delivered or (s.connection and d in s.connection.sent))
-            for s in self.gateway.sessions.values()
-        )
 
     def data(self, op):
         return [m['d'] for m in self.received if m['op'] == op]
@@ -519,10 +501,6 @@ class Connection:
             return self.reject(4002, 'decode')
         now = self.gateway.now()
         self.received.append(obj)
-        prune(self.times, now, 60)
-        if len(self.times) >= 120:
-            return self.reject(4008, 'event rate')
-        self.times.append(now)
         op, d = obj['op'], obj['d']
         if not self.hello:
             return self.reject(4003, 'command before HELLO')
@@ -531,14 +509,21 @@ class Connection:
         if op == 1:
             if d is not None and (type(d) is not int or d < 0):
                 return self.invalid('heartbeat sequence')
-            if not self.heartbeat_ok(d):
-                self.gateway.violations.append('heartbeat sequence')
-            elif self.session and d is not None:
-                self.session.min_seq = max(self.session.min_seq, d)
+            # Before RESUME a heartbeat can report a cursor from another connection.
+            # Afterwards the heartbeat thread can lag behind the event reader.
+            if self.session and d is not None:
+                if d in self.sent:
+                    self.session.min_seq = max(self.session.min_seq, d)
+                else:
+                    self.gateway.violations.append('heartbeat sequence')
             self.restart_timer()
             self.owed = False
             self.out.append(packet(11))
             return
+        prune(self.times, now, 60)
+        if len(self.times) >= 120:
+            return self.reject(4008, 'event rate')
+        self.times.append(now)
         if op not in (2, 3, 4, 6, 8):
             return self.reject(4001, 'opcode')
         if not isinstance(d, dict):
@@ -557,7 +542,7 @@ class Connection:
             return self.members(d, self.session)
         if op == 3:
             d = self.normalize_presence(d)
-            if not presence(d, self.policy.strict_since):
+            if not presence(d):
                 return self.reject(4002, 'presence')
             if self.status_times and now >= self.status_times[0] + 20:
                 self.status_times.clear()
@@ -582,8 +567,9 @@ class Connection:
             for name, body in self.gateway.voice(d):
                 self.gateway.dispatch(name, body)
 
-    def normalize_presence(self, activity, *, initial=False):
-        if self.policy.legacy_game and isinstance(activity, dict) and 'game' in activity and 'activities' not in activity:
+    @staticmethod
+    def normalize_presence(activity, *, initial=False):
+        if isinstance(activity, dict) and 'game' in activity and 'activities' not in activity:
             game = activity['game']
             if initial and game is None:
                 activity = {'since': None, 'afk': False, **activity}
@@ -604,7 +590,7 @@ class Connection:
             or not all(isinstance(props.get(k, props.get('$' + k)), str) for k in ('os', 'browser', 'device'))
             or type(d.get('compress', False)) is not bool
             or type(d.get('capabilities', 0)) is not int
-            or ('presence' in d and not presence(d['presence'], self.policy.strict_since))
+            or ('presence' in d and not presence(d['presence']))
         ):
             return self.invalid('identify fields')
         gw = self.gateway
@@ -647,7 +633,6 @@ class Connection:
         gw.buckets[key] = now
         gw.started.add((shard, count))
         self.sent.clear()
-        self.delivered = None
         session = self.session = Session(self, d)
         ready = dict(
             v=self.version,

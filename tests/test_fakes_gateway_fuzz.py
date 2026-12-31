@@ -56,7 +56,7 @@ def test_clock_edges(ms, start, direction):
     t = start
     gw = Gateway(lambda: t, interval=ms)
     c = gw.connect()
-    t = start + ms / 1000
+    t = start + max(ms * 60 / 41250, ms / 1000 + 1)
     if direction:
         t = math.nextafter(t, math.inf if direction > 0 else 0)
     gw.tick()

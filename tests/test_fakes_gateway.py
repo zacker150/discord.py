@@ -85,9 +85,15 @@ def test_parameters():
     )
 
 
+def test_heartbeat_deadline():
+    for interval, timeout in [(20, 1.02), (50, 1.05), (13750, 20), (82500, 120)]:
+        gw = Gateway(lambda: 0, interval=interval)
+        assert gw.connect().deadline == timeout
+
+
 def test_heartbeat():
     t = 0
-    gw = Gateway(lambda: t, interval=1500)
+    gw = Gateway(lambda: t, interval=1500, timeout=1.5)
     c = login(gw)
     assert c.out[0] == dict(op=10, d={'heartbeat_interval': 1500}, s=None, t=None)
     t = 1.5
@@ -147,22 +153,34 @@ def test_sharding_required():
 
 def test_rates():
     t = 0
-    gw = Gateway(lambda: t, interval=61000)
-    a, b = gw.connect(), gw.connect()
-    for _ in range(120):
-        assert send(a, 1, None)['op'] == 11
-        assert send(b, 1, None)['op'] == 11
+    gw = Gateway(lambda: t, max_concurrency=2)
+    a, b = (login(gw, shard=[i, 2]) for i in range(2))
+    d = dict(activities=[], since=None, afk=False, status='online')
+    # IDENTIFY and 119 presence updates fill each connection's budget.
+    for c in (a, b):
+        for _ in range(121):
+            assert send(c, 1, 1)['op'] == 11
+        for _ in range(119):
+            send(c, 3, d)
+        assert c.open
+        assert send(c, 1, 1)['op'] == 11
     t = math.nextafter(60, 0)
-    assert send(a, 1, None) == 4008
+    assert send(a, 3, d) == 4008
     t = 60
-    assert send(b, 1, None)['op'] == 11
+    send(b, 3, d)
+    assert b.open
+    gw.check('event rate')
+
+
+def test_presence_rate():
+    gw = Gateway(lambda: 0)
     c = login(gw)
     d = dict(activities=[], since=None, afk=False, status='online')
     for _ in range(5):
         send(c, 3, d)
     send(c, 3, dict(d, status='idle'))
     assert c.open and c.session and c.session.presence == d
-    gw.check('event rate')
+    gw.check()
 
 
 def test_day():
@@ -396,13 +414,28 @@ def test_replay():
     gw.check()
 
 
+def test_extra_fields():
+    gw = Gateway(lambda: 0, [dict(p.guild(1), lazy=True)])
+    c = login(gw, intents=513)
+    assert c.out[-1]['t'] == 'GUILD_CREATE' and c.out[-1]['d']['lazy'] is True
+    gw.join(dict(p.guild(2), lazy=False, version=1))
+    assert c.out[-1]['d']['version'] == 1
+    gw.dispatch('MESSAGE_CREATE', dict(p.message(5, guild_id='1', author=p.user(2)), extra=1))
+    assert c.out[-1]['d']['extra'] == 1
+    gw.dispatch('READY', dict(c.out[1]['d'], extra='ok'))
+    assert c.out[-1]['d']['extra'] == 'ok'
+    with pytest.raises(ValueError, match='name'):
+        gw.join(dict(p.guild(3), name=123, lazy=True))
+    gw.check()
+
+
 def test_schema():
     gw = Gateway(lambda: 0)
     login(gw)
     with pytest.raises(ValueError, match='username'):
         gw.dispatch('USER_UPDATE', dict(id='1', username=None, avatar=None, global_name=None, discriminator='0'))
     with pytest.raises(ValueError, match='required'):
-        gw.dispatch('USER_UPDATE', {})
+        gw.dispatch('USER_UPDATE', dict(extra=1))
 
 
 @pytest.mark.parametrize('intents', [0, 1, 2, 3])
@@ -456,8 +489,9 @@ def test_bad_heartbeat():
     c.receive('{"op":1,"d":778,"t":"BAD","s":5}')
     assert c.out[-1] == 4002
     gw.check('decode')
-    send(gw.connect(gw.resume_url), 1, 1)
-    gw.check('heartbeat sequence')
+    # Before RESUME the old cursor may come from another connection.
+    assert send(gw.connect(gw.resume_url), 1, 1)['op'] == 11
+    gw.check()
 
 
 def test_legacy():
@@ -476,7 +510,7 @@ def test_legacy():
 
 def test_windows():
     t = 0
-    gw = Gateway(lambda: t, interval=61000)
+    gw = Gateway(lambda: t)
     c = login(gw)
     for t, value in zip((0, 4, 8, 12, 16), (None, 0.0, 1.5, 0, 'text')):
         d = dict(activities=[], since=value, afk=False, status='online')
@@ -489,10 +523,6 @@ def test_windows():
         update = dict(d, since=t)
         send(c, 3, update)
         assert c.session.presence == update
-    for _ in range(109):
-        send(c, 1, 1)
-    t = 60
-    assert send(c, 1, 1)['op'] == 11
     gw.check()
 
 
@@ -734,9 +764,9 @@ def test_measured_close():
     gw = Gateway(lambda: now)
     c = login(gw)
     assert c.out[0]['d']['heartbeat_interval'] == 41250
-    now = 41.25
-    gw.tick()
-    assert c.open
+    for now in (41.25, 60):
+        gw.tick()
+        assert c.open
     now = 60.6
     gw.tick()
     assert c.out[-1] == 1000
@@ -791,14 +821,6 @@ def test_presence_fields():
         dict(name='x', type=1, unknown='x'),
     ]:
         assert send(login(Gateway(lambda: 0)), 3, dict(d, activities=[a])) == 4002
-    gw = Gateway(lambda: 0, policy=Policy(strict_since=True, legacy_game=False))
-    assert login(gw, presence=dict(game=None, status='online', afk=False, since=0)).out[-1] == 4001
-    c = login(gw)
-    for val in (None, 1):
-        send(c, 3, dict(d, since=val))
-        assert c.open
-    assert send(c, 3, dict(d, since=1.5)) == 4002
-    gw.check('identify fields', 'presence')
 
 
 def test_extra_members():
