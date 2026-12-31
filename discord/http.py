@@ -789,8 +789,10 @@ class HTTPClient:
 
                 # This is handling exceptions from the request
                 except OSError as e:
-                    # Connection reset by peer
-                    if tries < 4 and e.errno in (54, 10054):
+                    # Connection reset by peer. The number differs by platform. Only repeat what is safe to
+                    # repeat: the server may have handled the request before the connection was reset.
+                    reset = isinstance(e, ConnectionResetError) or isinstance(e.__cause__, ConnectionResetError)
+                    if tries < 4 and (e.errno in (54, 10054) or (reset and method in ('GET', 'DELETE'))):
                         await asyncio.sleep(1 + tries * 2)
                         continue
                     raise

@@ -58,7 +58,7 @@ class Fault:
     every measured reply did. The ban for too many invalid requests, which Limits gives, doesn't have one.
 
     errno is the number of a 'reset' in memory: 104 on Linux, 54 on macOS and 10054 on Windows, unless the test
-    chooses one. The library repeats requests only after 54 and 10054, so without a choice such a test differs
+    chooses one. The library repeats a POST only after 54 and 10054, so without a choice such a test differs
     between systems. On loopback the operating system resets the connection, and gives its own number.
     """
 

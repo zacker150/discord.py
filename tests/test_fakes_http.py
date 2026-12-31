@@ -618,21 +618,21 @@ def test_sync_faults():
 
 @pytest.mark.parametrize('number, repeated', [(54, True), (10054, True), (104, False)])
 def test_reset_number(number, repeated):
-    """The library knows the numbers of macOS and Windows, but not that of Linux."""
-    rest = Rest()
-    rest.plans.append(Fault('reset', errno=number))
+    """The library repeats a POST after the numbers of macOS and Windows, but not after that of Linux."""
 
     async def scenario():
-        async with discord.Client(intents=discord.Intents.none()) as client:
+        rest = Rest()
+        rest.plans.append(Fault('reset', errno=number))
+        async with FakeSession(rest) as session:
+            post = client(session).request(Route('POST', CHANNEL), json={'content': 'x'})
             if repeated:
-                await client.login('bot')
+                await post
             else:
                 with pytest.raises(ConnectionResetError):
-                    await client.login('bot')
+                    await post
+        return len(rest.requests)
 
-    with memory(rest):
-        clock.run(scenario())
-    assert [request.path for request in rest.requests].count('/users/@me') == 1 + repeated
+    assert clock.run(scenario()) == 1 + repeated
 
 
 def test_html_from_a_proxy():
