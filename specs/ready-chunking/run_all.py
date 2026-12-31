@@ -50,6 +50,7 @@ EXPECT = {
     'Fails_ClientBecomesReady': 'ClientBecomesReady',
     'Fails_GuildsAreAnnounced': 'GuildsAreAnnounced',
     'Fails_MembersArrive': 'MembersArrive',
+    'Fails_RestMembers': 'RestMembers',
     'Fails_SessionBecomesReady': 'SessionBecomesReady',
     'Fails_NoEventAfterClose': 'NoEventAfterClose',
     'Fails_NoOrphan': 'NoOrphan',
