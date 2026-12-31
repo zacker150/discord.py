@@ -165,7 +165,8 @@ The first three use the real client, state, `DiscordWebSocket` and send limit. O
 - **An unavailable guild.** `chunk()` for a guild in an outage may wait until the guild is back.
 - **A connection that is down.** `chunk()` raises the connection's error if its request is due while no connection is open.
 - **Slow answers.** If an answer takes longer than 30 s and the session is resumed meanwhile, the request starts over.
-- **`query_members()`** isn't sent again. It keeps its 30 s timeout.
+- **`query_members()`** isn't sent again. It keeps its 30 s timeout, and raises the same error at once if the request ends
+  before the whole answer has arrived.
 - **Changes of unknown members.** A change that comes before the member does is dropped, so if Discord made the chunk before
   that change, the member has the old details until the next event.
 - **Many guilds.** With shards, each READY goes through the IDs of all cached guilds. It takes about 0.1 s longer for

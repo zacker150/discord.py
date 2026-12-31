@@ -207,8 +207,12 @@ Starting up and loading members:
   load its members. The guild was ignored.
 - End :meth:`Guild.chunk` when a shard gets a new session after :func:`on_ready`,
   and request the members in the new session.
-- Return from :meth:`Guild.chunk` and :meth:`Guild.query_members` if the request
-  ends before its send returns.
+- End :meth:`Guild.chunk` and :meth:`Guild.query_members` if the request ends before
+  its send returns.
+- Raise :exc:`asyncio.TimeoutError` from :meth:`Guild.query_members` at once if its answer
+  can no longer arrive, because of a new session, a removal or :meth:`Client.close`. It
+  returned an incomplete list, which looked as if the members didn't exist. The converters
+  that ask Discord for a member raised :exc:`MemberNotFound <.ext.commands.MemberNotFound>`.
 - Send the request of :meth:`Guild.chunk` even if the first of several callers is
   cancelled. If the send fails, all of them get the error.
 - Request the members of a guild again if Discord refused the request because of its

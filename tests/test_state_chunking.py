@@ -7,6 +7,7 @@ import asyncio
 import pytest
 
 import discord
+from discord.ext import commands
 from fakes import clock, payloads
 from fakes.clock import fake_clock, settle, until
 from state_world import BIG, BOT, OTHER_SHARD, World, finishes, guild, member, turns
@@ -52,6 +53,7 @@ async def test_request_ends_during_its_send(kind):
         assert w.state._chunk_requests == {}
         await asyncio.sleep(16)  # query_members would then wait for 30 s
         assert task.done()
+        assert kind == 'chunk' or isinstance(task.exception(), asyncio.TimeoutError)
 
 
 @pytest.mark.parametrize('kind', ['chunk', 'query'])
@@ -580,7 +582,9 @@ def test_requests_end_at_any_moment(kind):
                 await w.server.flush()
             done, pending = await asyncio.wait(tasks, timeout=29)
             for task in done:
-                assert isinstance(task.exception(), (type(None), ConnectionResetError))
+                # query_members() raises the last one at once, and not only after its 30 seconds
+                expected = (type(None), ConnectionResetError) + (asyncio.TimeoutError,) * (task is tasks[-1])
+                assert isinstance(task.exception(), expected)
             assert not pending
             assert not [request for request in w.state._chunk_requests.values() if request.waiters]
 
@@ -666,6 +670,50 @@ async def test_query_members_leaves_no_request():
         with pytest.raises(ConnectionResetError):
             await guild.query_members('a')
         assert w.state._chunk_requests == {}
+
+
+@pytest.mark.parametrize('arrived', [False, True])
+@pytest.mark.parametrize('end', ['new session', 'removed', 'close', 'clear'])
+@fake_clock
+async def test_query_members_ends_without_the_whole_answer(end, arrived):
+    """An empty or partial list would say that the other members don't exist."""
+    async with World(1) as w:
+        await w.log_in()
+        task = asyncio.create_task(w.client.get_guild(1).query_members('u'))
+        await settle()
+        if arrived:
+            await w.answer(w.requests()[0], ids=[1, 2], count=2)
+        if end == 'new session':
+            await w.new_session()
+        elif end == 'removed':
+            await w.gone(1)
+        elif end == 'close':
+            await w.client.close()
+        else:
+            w.client.clear()
+        assert await finishes(task, 1) and isinstance(task.exception(), asyncio.TimeoutError)
+        assert w.state._chunk_requests == {}
+
+
+@fake_clock
+async def test_query_members_that_matches_nobody():
+    async with World(1) as w:
+        await w.log_in()
+        task = asyncio.create_task(w.client.get_guild(1).query_members('u'))
+        await settle()
+        await w.answer(w.requests()[0], ids=[])
+        assert await task == []
+
+
+@fake_clock
+async def test_converter_does_not_call_a_member_unknown_when_the_session_ends():
+    async with World(1) as w:
+        await w.log_in()
+        converter = commands.MemberConverter()
+        task = asyncio.create_task(converter.query_member_named(w.client.get_guild(1), 'u1'))
+        await settle()
+        await w.new_session()
+        assert await finishes(task, 1) and isinstance(task.exception(), asyncio.TimeoutError)
 
 
 VOICE = '70'  # A voice channel
@@ -977,12 +1025,14 @@ async def test_user_update_does_not_depend_on_an_open_request(kind):
         await w.log_in()
         user = w.state.store_user(member(2)['user'])
         if kind:
-            ask(w, kind)
+            task = ask(w, kind)
             await settle()
         await w.emit('GUILD_MEMBER_UPDATE', updated(2, NEW_USER))
         await w.emit('PRESENCE_UPDATE', presence(2, discriminator='0', **NEW_USER))
         assert w.count('user_update', 2, 2) == 0 and user.name == 'u2'
-        await w.client.close()
+        if kind:
+            await send_answer(w)
+            await task
 
 
 @fake_clock
