@@ -214,10 +214,47 @@ The config of each bug fails with the property from the table above. `ClosingReo
 `AsWritten` and `AsWrittenShards` have no fix and fail too. Which property they hit first depends on the number of workers.
 
 Every property fails in some config. For those that no bug config shows, there are the `Fails_...` configs. Each is named
-after its property and has no fix. The five temporal formulas are among them.
+after its property and has no fix. The five temporal formulas are among them. This is about `ReadyChunking.tla`; the voice configs have their own section.
 
 Every action happens in some config. `EvSendRaises`, `RtSendRaises` and `AggFails` happen only without the fixes, which
 make them impossible. The two `CoverageAsWritten...` configs show them.
+
+## Voice calls and new sessions
+
+`VoiceSessions.tla` extends `ReadyChunking.tla`. Every step of that model now also says what it does to the voice call of
+each guild. This covers one bug: READY emptied `_voice_clients`, the list by which the library knows its voice clients. A
+call that ran at that moment was orphaned.
+
+When a session ends, Discord takes the bot out of voice. The new session has no event that says so. This was measured with
+the real Discord. `KeepsVoice` and `ByShard` are the fix:
+
+- READY keeps the list and marks the calls of its own shard's guilds as lost. Once such a guild is there again, a call with
+  `reconnect=True` joins again, and one without it ends.
+- A call also ends if its guild isn't in the new session.
+
+| Property | In plain words |
+| --- | --- |
+| `NoVoiceOrphan` | Every voice client that isn't finished is in the list, so it gets events and `close()` ends it. |
+| `NoDeadCall` | The library never takes a call for running that Discord has ended. |
+| `OthersKeepTheirCall` | The READY of one shard leaves the calls of the other shards alone. |
+| `ClosedMeansNoVoice` | A closed client has no voice client left. |
+| `CallsComeBack` (liveness) | A lost call comes back or ends, unless its guild stays unavailable. |
+| `EndsForAReason` | A call with `reconnect=True` only ends through `disconnect()`, `close()` or a removed guild. |
+
+| Config | Limits | Result | Distinct | Time |
+| --- | --- | --- | --- | --- |
+| `VoiceSessions` | 1 guild, 3 READYs, 2 calls, 1 change, 1 fault, close | no error | 132,991 | 52 s |
+| `VoiceSessionsShards` | 2 shards with 1 guild each, 3 READYs, 2 calls, close | no error | 1,758,765 | 24 min, on a busy computer |
+| `VoiceForgotten` | without the fix | `NoVoiceOrphan` fails | | |
+| `VoiceForgottenClosed` | without the fix | `ClosedMeansNoVoice` fails | | |
+| `VoiceForgottenShards` | without the fix, 2 shards | `NoDeadCall` fails | | |
+| `VoiceEveryShard` | each READY marks the calls of all shards | `OthersKeepTheirCall` fails | | |
+| `VoiceNeverBack` | each READY marks the calls of all shards | `CallsComeBack` fails | | |
+
+No config breaks `EndsForAReason`. It does fail if `reconnect=False` is taken out of its reasons.
+
+A call is one step here: joining, the voice server and the audio are left out. `tests/test_voice_new_session.py` tests
+those with the real library.
 
 ## How to run
 

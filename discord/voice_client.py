@@ -50,6 +50,7 @@ if TYPE_CHECKING:
 
     from .types.voice import (
         GuildVoiceState as GuildVoiceStatePayload,
+        VoiceState as VoiceStatePayload,
         VoiceServerUpdate as VoiceServerUpdatePayload,
         SupportedModes,
     )
@@ -190,6 +191,33 @@ class VoiceProtocol:
         connections to report that it's still connected.
         """
         self.client._connection._forget_voice_client(self)
+
+    def _on_session_lost(self) -> None:
+        # The gateway session was replaced. _on_new_session follows once Discord has sent the guild.
+        pass
+
+    async def _on_new_session(self, guild_id: int, guild: Optional[Guild], /) -> None:
+        # The gateway session was replaced, and the bot left voice with the old one. No event says so, so this makes
+        # the one that Discord sends when the bot leaves. The guild is None if the bot isn't in it any more.
+        user_id: int = self.client._connection.self_id  # type: ignore # It's known after READY
+        if guild is not None and guild._voice_state_for(user_id) is not None:
+            return
+
+        old_guild: Optional[Guild] = getattr(self.channel, 'guild', None)
+        old = old_guild and old_guild._voice_state_for(user_id)
+        data: VoiceStatePayload = {
+            'guild_id': str(guild_id),
+            'channel_id': None,
+            'user_id': str(user_id),
+            'session_id': (old and old.session_id) or '',
+            'deaf': bool(old and old.deaf),
+            'mute': bool(old and old.mute),
+            'self_deaf': bool(old and old.self_deaf),
+            'self_mute': bool(old and old.self_mute),
+            'self_video': False,
+            'suppress': False,
+        }
+        await self.on_voice_state_update(data)  # type: ignore # It's typed as if there always were a channel
 
 
 class VoiceClient(VoiceProtocol):
@@ -424,6 +452,16 @@ class VoiceClient(VoiceProtocol):
 
     async def on_voice_server_update(self, data: VoiceServerUpdatePayload) -> None:
         await self._connection.voice_server_update(data)
+
+    def _on_session_lost(self) -> None:
+        if hasattr(self, '_connection'):
+            self._connection.session_lost()
+
+    async def _on_new_session(self, guild_id: int, guild: Optional[Guild], /) -> None:
+        if not hasattr(self, '_connection'):
+            # A subclass that brings its own connection and skips our __init__
+            return await super()._on_new_session(guild_id, guild)
+        await self._connection.new_session(guild)
 
     async def connect(self, *, reconnect: bool, timeout: float, self_deaf: bool = False, self_mute: bool = False) -> None:
         await self._connection.connect(

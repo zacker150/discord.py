@@ -1247,6 +1247,7 @@ class Call(VoiceServer):
 
     open = True
     stop_timeout = 30  # Seconds. A thread of the bot that is still running then fails the test.
+    _logged_in = True
 
     def __init__(self, *, wait_reader=True, **options):
         super().__init__(**options)
