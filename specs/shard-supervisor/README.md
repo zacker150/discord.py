@@ -7,8 +7,8 @@ The library at commit `6a4a72e4` has 27 bugs. The model finds 26 of them, and al
 With the fixes described [below](#fixes), TLC finds no error within the limits listed under [Results](#results).
 
 So far, the library here has the fixes for `ClearDuringClose`, `ReconnectErrorKillsBot`, `BackoffInSupervisor`,
-`ConcurrentConnects`, `StaleEvent`, `SwallowedCancel`, `CancelledCallLosesShard` and `PauseCutShort`. Of the one for
-`ReconnectFalseIgnored`, it has the part about lost connections.
+`ConcurrentConnects`, `LockWaitIgnoresClose`, `StaleEvent`, `SwallowedCancel`, `CancelledCallLosesShard` and `PauseCutShort`.
+Of the one for `ReconnectFalseIgnored`, it has the part about lost connections.
 
 The fixes build on those of the [gateway client model](#the-gateway-fixes).
 
@@ -27,7 +27,7 @@ The fixes build on those of the [gateway client model](#the-gateway-fixes).
 | Part of the model | Code in `discord/shard.py` |
 | --- | --- |
 | `LaunchOk`, `LaunchFails`, `LaunchRetries` | `launch_shards`, `launch_shard` |
-| `SupTakesEvent`, `SupLocks`, `SupClosed`, `SupWaited`, `CancelConnect` | the loop in `connect` |
+| `SupTakesEvent`, `SupLocks`, `SupStopsWaiting`, `SupClosed`, `SupWaited`, `CancelConnect` | the loop in `connect` |
 | `AttemptOk`, `AttemptErrors`, `AttemptDropped`, `AttemptAfterClose`, `AttemptBackoffEnds` | `Shard.reidentify`, `Shard.reconnect`, `Shard._handle_disconnect` |
 | `SocketFails`, `SocketGone`, `WorkerLoops`, `LogsIn`, `BackoffEnds` | `Shard.worker` |
 | `UserCalls`, `UserLocks`, `UserShuts`, `UserDisconnected`, `UserCancelled` | `ShardInfo.disconnect`, `reconnect`, `connect` |
@@ -76,6 +76,9 @@ retried forever succeeds in the end. So does an attempt for a `Healthy` shard, u
 Nothing is assumed about the other shards: they may fail forever. Nothing says when sockets fail, users call or `close()`
 comes.
 
+A minute is a long time for a client that is closed. So in `UserCallsHang.cfg` and `LockWaitIgnoresClose.cfg`, a call on a
+`ShardInfo` may stop forever in the middle, and the client still has to stop and close.
+
 ## Bugs
 
 This is the library at commit `6a4a72e4`, and the line numbers are the ones there, in `discord/shard.py` if there is no other
@@ -113,11 +116,15 @@ fixes all the others and fails with the property given here. The tests of a bug 
 | `ClearDuringClose` | The old closing goes on in the reopened client. It closes the new shards and the new HTTP session, and ends the new `connect()`, while `is_closed()` is false. | 554-564, `client.py:827` | `clear()` and `start()` while `close()` still runs in another task, for example while voice disconnects. | `OpenClientWorks` | low |
 | `PresenceDuringLaunch` | `change_presence()` raises `RuntimeError: dictionary changed size during iteration`. | 617 | A shard is launched while `change_presence()` waits for the send limit. | not in the model | low |
 
-`CloseWaitsForItself` and `PauseCutShort` aren't in this table because the library at that commit doesn't have them. The fixes
-for other bugs would add them. Each has a config, a fix and tests like the others.
+`CloseWaitsForItself`, `LockWaitIgnoresClose` and `PauseCutShort` aren't in this table because the library at that commit
+doesn't have them. The fixes for other bugs would add them. Each has a config, a fix and tests like the others.
 
 `CloseWaitsForItself` would come from the `asyncio.shield` for `CancelledCloseStopsHalfway`: a `Translator.unload` that awaits
 `client.close()` would make the closing wait for itself forever.
+
+`LockWaitIgnoresClose` would come from the lock for `ConcurrentConnects`: while a user call connects a shard, the supervisor may
+wait for the lock of that shard. `close()` doesn't end the call, which can stay in a `before_identify_hook` until its 60 s
+timeout. So `connect()` would return up to a minute after `close()`.
 
 `PauseCutShort` would come from the event for `CancelledCallLosesShard`: a shard could have two events in the queue. After the
 attempt for the first one failed, the second one would end the pause at once.
@@ -138,7 +145,7 @@ The model's `Is(...)` branches describe exactly these.
 | Bug | Fix |
 | --- | --- |
 | `ReconnectErrorKillsBot` | `reconnect()` catches `ReconnectWebSocket` as `reidentify()` does. Both use the same code for an attempt. |
-| `ConcurrentConnects` | One lock per shard, held while connecting. A `connect()` looks again whether the shard is open once it has the lock. |
+| `ConcurrentConnects` | One lock per shard, held while connecting. A `connect()` looks again whether the shard is open once it has the lock. This needs `LockWaitIgnoresClose` below. |
 | `StaleEvent` | A shard remembers its newest event and forgets it when an attempt starts. The supervisor skips all others. |
 | `LaunchIgnoresClose` | Loop until the client is closing, and let `close()` end the 5 s pause. |
 | `SwallowedCancel` | Remove both `except asyncio.CancelledError: return`. |
@@ -163,8 +170,9 @@ The model's `Is(...)` branches describe exactly these.
 | `OldShardSurvives` | So does a `Shard`. `clear()` also forgets the old shards, but only after a completed `close()`. |
 | `ReturnsWhileClosing` | `connect()` waits for the closing before it returns, unless the closing itself called it. |
 | `ClearDuringClose` | `clear()` raises `ClientException` while the closing runs, and changes nothing. The gateway fixes already do that. |
-| `PresenceDuringLaunch` | Iterate over a copy. |
+| `PresenceDuringLaunch` | Iterate over a copy. Change `guild.me` only in the guilds of the shards that got the presence. |
 | `CloseWaitsForItself` | `close()` returns at once if the closing task itself calls it. |
+| `LockWaitIgnoresClose` | `close()` cancels the supervisor's wait for the lock. |
 | `PauseCutShort` | The fix for `StaleEvent` covers it: only the newest event counts. |
 
 ### The pause after a refused session
@@ -228,6 +236,8 @@ This is where each bug of that model stands for sharded clients:
 - `clear()` raises `ClientException` while the client is closing.
 - A `disconnect()` that is cancelled still closes the shard and dispatches `shard_disconnect`.
 - `connect()` and `start()` return only once the client is closed. `clear()` can follow at once.
+- `change_presence()` changes `guild.me` in the guilds of the shards that got the presence, and in no others. Before, it also
+  did so in the guilds of a shard that was launched meanwhile, and in none if one of the shards was down.
 
 ### What stays the same
 
@@ -262,6 +272,7 @@ python repro/stress.py 60      (random failures and user calls on the library he
 | `ReopenSafety.cfg` | the same with 1 user call, safety only | no error | 1,361,560 (all) | 11 min 59 s |
 | `TwoUsersSafety.cfg` | all fixed, 1 shard, 2 user calls, safety only | no error | 23,675 (all) | 13 s |
 | `TwoShardsSafety.cfg` | all fixed, 2 shards, 1 user call, safety only | no error | 511,826 (all) | 3 min 58 s |
+| `UserCallsHang.cfg` | all fixed, 1 shard, 1 user call that may stop forever; only liveness | no error | 5,892 (all) | 18 s |
 | `Coverage.cfg` | nothing fixed, 1 shard, 1 user call, checks only `TypeOK` | no error | 1,451,365 (all) | 4 min 37 s |
 | `AsWritten.cfg` | nothing fixed, 2 shards, 1 user call | `FailuresArePaced` fails | 26 | 7 s |
 | `BackoffInSupervisor.cfg` | all but this one | `NobodyWaitsForAnothersBackoff` fails | 2,355 | 11 s |
@@ -277,6 +288,7 @@ python repro/stress.py 60      (random failures and user calls on the library he
 | `HiddenError.cfg` | all but this one | `NoHiddenError` fails | 375 | 7 s |
 | `LaunchIgnoresClose.cfg` | all but this one | `CloseEndsConnect` fails | 854 | 16 s |
 | `LaunchRecursion.cfg` | all but this one | `NoSelfInflictedStop` fails | 887 | 12 s |
+| `LockWaitIgnoresClose.cfg` | all but this one, 1 user call that may stop forever | `CloseEndsConnect` fails | 5,892 | 17 s |
 | `NoBackoff.cfg` | all but this one | `FailuresArePaced` fails | 153 | 12 s |
 | `OldOpeningSurvives.cfg` | all but this one | `OldConnectIsQuiet` fails | 562 | 7 s |
 | `OldShardSurvives.cfg` | all but this one | `OldShardIsQuiet` fails | 1,737 | 11 s |
@@ -303,14 +315,15 @@ python repro/stress.py 60      (random failures and user calls on the library he
 run out of ids. A run that breaks an invariant stops there, so its number of states varies a little. All numbers are with four
 workers on a busy PC. In `Reopen.cfg` and `ReopenCloses.cfg`, nearly all the time goes into liveness.
 
-**Every action is taken.** `Coverage.cfg` takes all but five. `SupLocks`, `UserLocks` and `SupWaited` only exist as fixes and
-are taken in `ShardSupervisor.cfg`. `Reopens` is taken in `Reopen.cfg`, and `CloseWaitsForItself` in the config of that name.
-With everything fixed, `AttemptBackoffEnds`, `SocketGone`, `CloseRaises`, `CloseWaitsForItself` and `UserShuts` can't happen:
-they are parts of bugs.
+**Every action is taken.** `Coverage.cfg` takes all but six. `SupLocks`, `SupStopsWaiting`, `UserLocks` and `SupWaited`
+only exist as fixes and are taken in `ShardSupervisor.cfg`. `Reopens` is taken in `Reopen.cfg`, and `CloseWaitsForItself`
+in the config of that name. With everything fixed, `AttemptBackoffEnds`, `SocketGone`, `CloseRaises`,
+`CloseWaitsForItself` and `UserShuts` can't happen: they are parts of bugs.
 
-**Every property can fail.** Each one is broken by a bug's config or by a `Breaks...` config, except `TypeOK`. That one fails
-if a value is misspelled in an action. For `LaunchFinishes` and `UserCallsEnd`, the failing config drops a fairness assumption
-instead of a fix: no bug here is known to break them.
+**Every property can fail.** Each one is broken by a bug's config or by a `Breaks...` config, except `TypeOK`. That one
+fails if an action writes a misspelled value into any field of any variable. A misspelled value in a condition isn't
+caught that way. Then the action is never taken, which the run with `-coverage 1` shows. For `LaunchFinishes` and
+`UserCallsEnd`, the failing config drops a fairness assumption instead of a fix: no bug here is known to break them.
 
 **Bounds.**
 
@@ -374,6 +387,9 @@ These happen with the fixes. Unless it says otherwise, they happen without them,
 - **`close()` while `start()` still logs in or asks for the number of shards** makes `start()` raise
   `aiohttp.ClientConnectionError: Connector is closed.` or `RuntimeError: Session is closed`. `Client` does the same during
   login.
+- **`start()` can return long after `close()` if it connects or launches a shard itself.** An attempt that is in a
+  `before_identify_hook` isn't cut off. It ends when the hook does, or with the timeout of the attempt: 60 s, or
+  `shard_connect_timeout` during the launch. The hook of the library takes 5 s. `Client` does the same.
 - **A `before_identify_hook` that connects its own shard** waits for a lock that its own attempt holds. The 60 s timeout of
   the attempt should end that, which wasn't observed. Without the fix for `ConcurrentConnects`, the hook calls itself until a
   `RecursionError` stops the bot.
@@ -384,7 +400,8 @@ These happen with the fixes. Unless it says otherwise, they happen without them,
   same attempt. `DiscordWebSocket.from_client` does that on purpose, for every client.
 - **`clear()` and `start()` without `close()`** leave two `connect()` loops and two connections per shard. `clear()` is
   documented to reopen a client, not to close it.
-- **`change_presence()` without a `shard_id` stops at the first shard that is down**, and the shards after it aren't changed.
+- **`change_presence()` without a `shard_id` stops at the first shard that is down**, and the shards after it aren't changed. It
+  raises the error, and `guild.me` shows the new presence only for the shards before it.
 
 ## Left out
 

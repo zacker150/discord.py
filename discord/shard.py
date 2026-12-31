@@ -407,6 +407,7 @@ class AutoShardedClient(Client):
         self.__shards = {}
         self._connection._get_websocket = self._get_websocket
         self._connection._get_client = lambda: self
+        self.__locking: Optional[asyncio.Task[bool]] = None
         self.__queue: asyncio.PriorityQueue = MISSING
 
     def _get_websocket(self, guild_id: Optional[int] = None, *, shard_id: Optional[int] = None) -> DiscordWebSocket:
@@ -533,6 +534,17 @@ class AutoShardedClient(Client):
         await super()._async_setup_hook()
         self.__queue = asyncio.PriorityQueue()
 
+    async def _lock_shard(self, shard: Shard) -> bool:
+        # A call on the shard can hold the lock for up to a minute. close() doesn't end that call, only this wait
+        self.__locking = locking = asyncio.create_task(shard._lock.acquire())
+        try:
+            await asyncio.wait([locking])
+        except asyncio.CancelledError:
+            if not locking.cancel() and not locking.cancelled():
+                shard._lock.release()
+            raise
+        return not locking.cancelled()
+
     async def connect(self, *, reconnect: bool = True) -> None:
         self._reconnect = reconnect
         await self.launch_shards()
@@ -553,7 +565,9 @@ class AutoShardedClient(Client):
             elif item.type == EventType.clean_close:
                 return
 
-            async with item.shard._lock:
+            if not await self._lock_shard(item.shard):
+                break
+            try:
                 if item is not item.shard._event:
                     # Somebody else has connected this shard since, or tried to
                     continue
@@ -561,6 +575,8 @@ class AutoShardedClient(Client):
                     await item.shard.reconnect()
                 else:
                     await item.shard.reidentify(item.error)
+            finally:
+                item.shard._lock.release()
 
     async def close(self) -> None:
         """|coro|
@@ -587,6 +603,8 @@ class AutoShardedClient(Client):
                 self.__queue.put_nowait(EventItem(EventType.clean_close, None, None))
 
         self._closing_task = asyncio.create_task(_close())
+        if self.__locking is not None:
+            self.__locking.cancel()
         await self._closing_task
 
     async def change_presence(
