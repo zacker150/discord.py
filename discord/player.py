@@ -828,9 +828,8 @@ class AudioPlayer(threading.Thread):
         # getattr lookup speed ups
         client = self.client
         play_audio = client.send_audio_packet
-        with self._lock:
-            if self.is_playing():
-                self._speak(SpeakingState.voice)
+        # the websocket that was told we are speaking
+        ws = None
 
         while not self._end.is_set():
             # are we paused?
@@ -866,12 +865,15 @@ class AudioPlayer(threading.Thread):
                     self.stop()
                     break
                 _log.debug('Reconnected, resuming playback')
-                with self._lock:
-                    if self.is_playing():
-                        self._speak(SpeakingState.voice)
                 # reset our internal data
                 self.loops = 0
                 self._start = time.perf_counter()
+
+            if client.ws is not ws:
+                ws = client.ws
+                with self._lock:
+                    if self.is_playing():
+                        self._speak(SpeakingState.voice)
 
             encode = not source.is_opus()
             # If it was replaced, this may clean it up. That mustn't wait for a pause to end, nor happen under the lock.
