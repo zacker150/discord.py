@@ -241,6 +241,19 @@ class Response:
         return result
 
 
+def _deprecated(event):
+    """Message Interaction Object. The name includes subcommands and subcommand groups."""
+    names, options = [event['data']['name']], event['data'].get('options')
+    while options and options[0]['type'] in (1, 2):
+        names.append(options[0]['name'])
+        options = options[0].get('options')
+    result = dict(id=event['id'], type=2, name=' '.join(names))
+    if 'member' in event:
+        member = {key: value for key, value in event['member'].items() if key not in ('user', 'permissions')}
+        return dict(result, user=event['member']['user'], member=member)
+    return dict(result, user=event['user'])
+
+
 class Interactions:
     """A synchronous route handler. See specs/fakes-interactions for the policy choices."""
 
@@ -673,6 +686,9 @@ class Interactions:
                     meta['original_response_message_id'] = response.original
                 if not post and meta['type'] == 2:
                     fields['type'] = 23 if response.event['data']['type'] in (2, 3) else 20
+                    # The docs exclude answers to components. They don't say whether follow-ups have the field, nor
+                    # answers to a modal, which has no command name. Here they don't.
+                    fields['interaction'] = _deprecated(response.event)
                     if 'target_message_id' in meta:
                         fields['message_reference'] = dict(channel_id=channel, message_id=meta['target_message_id'])
                         fields['referenced_message'] = response.event['data']['resolved']['messages'][
