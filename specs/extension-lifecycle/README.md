@@ -87,7 +87,7 @@ without its fix.
 | `NestedStrip` | `p.child` loses its cogs but is still listed as loaded | `p` is unloaded or reloaded while `p.child` is loaded as an extension | `bot.py` 911-954 | medium | `AllOrNothing` | `ExtNestedStrip` | yes |
 | `GroupLeak` | The slash group of a `GroupCog` stays, so adding the cog again fails | `cog_load` raises or is cancelled | `bot.py` 806-809 | medium | `AllOrNothing` | `CogGroupLeak` | yes |
 | `StickyGuild` | A global slash command stays after `remove_cog` | The cog has a guild slash command before it | `cog.py` 763 | medium | `AllOrNothing` | `CogStickyGuild` | yes |
-| `StaleSnapshot` | An unload removes a cog of another extension | While `A` unloads, `B` replaces one of `A`'s cogs | `bot.py` 914-916 | low | `AllOrNothing` | `ExtStaleSnapshot` | no |
+| `StaleSnapshot` | An unload removes a cog of another extension | While `A` unloads, `B` replaces one of `A`'s cogs | `bot.py` 914-916 | low | `AllOrNothing` | `ExtStaleSnapshot` | yes |
 | `SwallowedCancel` | The task goes on as if it wasn't cancelled | Cancelled in `cog_unload` after a failed `add_cog` | `cog.py` 726-729 | low | `CancelIsRaised` | `CogSwallowedCancel` | no |
 | `GuildArguments` | The call raises `TypeError`, but the cog's listeners and checks stay, or the cog is gone from `bot.cogs` | `add_cog` or `remove_cog` gets both `guild` and `guilds` | `bot.py` 797, 884 | low | - | test only | no |
 
@@ -171,6 +171,7 @@ But `setup` doesn't bring back what decorators had added. So the roll-back remem
 - Unloading `p` no longer removes the cogs of `p.child` if that was loaded as an extension. If `setup` of `p` loads
   `p.child`, then `teardown` has to unload it. Without that, `p.child` keeps working after `p` is unloaded. Reloading such a
   `p` fails with `ExtensionAlreadyLoaded`, as before.
+- An unload leaves alone a cog that another extension has put in the place of one of its own.
 
 ## Looked like bugs, but aren't
 

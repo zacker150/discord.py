@@ -1121,7 +1121,8 @@ class BotBase(GroupMixin[None]):
         # find all references to the module
         # remove the cogs registered from the module
         for cogname, cog in self.__cogs.copy().items():
-            if self._owns_module(name, cog.__module__):
+            # the name can belong to another cog by now
+            if self._owns_module(name, cog.__module__) and self.__cogs.get(cogname) is cog:
                 if not await clean_up.run(self.remove_cog, cogname) and self.__cogs.get(cogname) is cog:
                     # an override has failed before it called this
                     await clean_up.run(BotBase.remove_cog, self, cogname)

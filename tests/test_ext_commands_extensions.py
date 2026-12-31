@@ -1498,6 +1498,25 @@ async def test_module_that_two_extensions_use_belongs_to_the_inner_one(bot, ext)
     assert registered(bot, 'ext_p') == {}
 
 
+async def test_unload_keeps_a_cog_that_another_extension_replaced_meanwhile(bot, ext, gates):
+    gates.hold = {'unload'}
+    ext('ext_a.py', TWO_COGS.format(version=1))
+    ext(
+        'ext_b.py',
+        """
+        class Two(commands.Cog): pass
+        async def setup(bot): await bot.add_cog(Two(), override=True)
+        """,
+    )
+    await bot.load_extension('ext_a')
+    task = await gates.start(bot.unload_extension('ext_a'))
+    await bot.load_extension('ext_b')
+    gates.release('one.unload')
+    await finish(task)
+    assert (list(bot.extensions), list(bot.cogs)) == (['ext_b'], ['Two'])
+    assert bot.cogs['Two'].__module__ == 'ext_b'
+
+
 # ---- memory
 
 
