@@ -209,7 +209,7 @@ before.
 | Session after a close by Discord | "Reconnect: true" for 4001, 4002, 4005 | It survives 4002 for text that isn't JSON or has no `op`. It is gone after 4001, 4005, and 4002 for wrong data in a known opcode. | 3 of 3, 4005 once |
 | IDENTIFY with `properties: null` | - | Opcode 9 with `false`, no close code | 3 of 3 |
 | Voice state for a server that the bot isn't in | - | Nothing happens | 3 of 3 |
-| Logins that are refused | - | One refused with 4013 (unknown intent) uses up one of the logins of the day. One with 4010 (invalid shard) doesn't. | 3 of 3 each |
+| Logins that are refused | - | One refused with 4013 (unknown intent) uses up one of the logins of the day. One with 4010 (invalid shard) doesn't. | 6 of 6 each |
 | Heartbeat with a number that is too high | - | ACK (3 of 3), and the session can be resumed | once |
 
 ### Logins without the guilds intent
@@ -219,8 +219,8 @@ GUILDS. The [event itself](https://docs.discord.com/developers/events/gateway-ev
 connecting, to lazily load and backfill information for all unavailable guilds sent in the Ready event". It doesn't say that this
 needs the intent.
 
-**Discord:** no GUILD_CREATE at all came within 12 s after READY (2 of 2, one login without intents and one with only the members
-intent). READY still lists the servers, by ID.
+**Discord:** no GUILD_CREATE at all came within 12 s after READY (4 of 4, two logins without intents and two with only the
+members intent). It came in a login with only the guilds intent. READY still lists the servers, by ID.
 
 **What it means:** the library only knows the IDs then. Its servers stay `unavailable`, without a name, channels or members. Nothing may
 wait for a GUILD_CREATE without a timeout.
@@ -229,7 +229,7 @@ wait for a GUILD_CREATE without a timeout.
 
 **Documentation:** nothing about which comes first.
 
-**Discord:** MESSAGE_CREATE came before the reply to the request that sent the message, 15 of 15, by 12 to 614 ms. The library hands
+**Discord:** MESSAGE_CREATE came before the reply to the request that sent the message, 30 of 30, by 12 to 614 ms. The library hands
 over the reply a little later than it arrives, so the shortest of these times say little.
 
 **What it means:** code that waits for the event of its own message has to start before it sends. A model or a fake should allow both
@@ -282,7 +282,7 @@ library waits for a new server event after both codes, which is right.
 
 ### Order of the events
 
-The docs promise two events and no order. The state event always came first: 28 of 28 joins and moves, 24 of 24 joins and 7 of 7
+The docs promise two events and no order. The state event always came first: 28 of 28 joins and moves, 24 of 24 joins and 14 of 14
 joins and moves on the same day. The server event followed 0.07 to 0.38 s later, 0.18 s in the middle of the first 28. A model should
 still allow both orders, because Discord promises none.
 
@@ -296,11 +296,11 @@ event, token and endpoint with the server event. It doesn't say how long each of
 
 **Discord**
 
-- **The session ID in the state event is the ID of the gateway session** that joined (once). It stayed the same in all 11 steps of
-  one login: joins, moves, moves by a request, another region, mute, leaves and being disconnected.
+- **The session ID in the state event is the ID of the gateway session** that joined (2 of 2 logins). It stayed the same in all
+  11 steps of each login: joins, moves, moves by a request, another region, mute, leaves and being disconnected.
 - **The token is new after each join and each move that the bot asks for itself.** After a move by a request of the REST API it stayed
-  the same (2 of 2).
-- **The endpoint was another one after each join and move** (7 of 7).
+  the same (4 of 4).
+- **The endpoint was another one after each join and move** (14 of 14).
 
 **What it means:** a session ID can't tell an old voice connection from a new one, and neither can the token alone. The endpoint did
 each time.
@@ -311,9 +311,9 @@ each time.
 
 **Discord**
 
-- **Closed with 1000:** other sessions of the same bot and other bots hear after 0.1 to 0.2 s that it left (4 of 4).
-- **Closed with 4000:** nobody hears anything within 5 s (4 of 4, of which 3 with the library, which sends 4000). That fits a session
-  that lives on until it can't be [resumed](#5-a-session-forgets-events-that-count-as-delivered) any more.
+- **Closed with 1000:** other sessions of the same bot and other bots hear after 0.1 to 0.2 s that it left (6 of 6).
+- **Closed with 4000:** nobody hears anything within 5 s (6 of 6, of which 3 with the library, which sends 4000). The bot is still in
+  the channel: when the session was resumed after that and closed with 1000, others heard that it left (2 of 2).
 
 **What it means:** `Client.close()` sends 4000 instead of 1000 (library as of ad366594, also seen against the gateway fake). A voice
 client leaves the call before that. But nobody hears that a bot left if it joined with only `Guild.change_voice_state`: others still
