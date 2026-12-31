@@ -291,3 +291,33 @@ async def test_slot_is_given_back_under_the_key_it_was_taken_with(kind, per):
         await app.replied('start 2')
         await app.finish(2)
         await app.finish(3)
+
+
+# Both
+
+
+@pytest.mark.parametrize('limiter', ['max_concurrency', 'cooldown'])
+@text_and_slash
+@pytest.mark.asyncio
+async def test_update_keeps_the_limits(kind, limiter):
+    bot = Bot()
+    limit = commands.max_concurrency(1) if limiter == 'max_concurrency' else commands.cooldown(1, 60)
+
+    @limit
+    @bot.hybrid_command()
+    async def work(ctx):
+        await bot.work(ctx)
+
+    @bot.command()
+    async def describe(ctx):
+        work.update(help='new')
+        await say(ctx, work.help)
+
+    async with discord_with(bot) as (app,):
+        app.invoke(kind, 'work', 1)
+        await app.replied('start 1')
+        app.message('!describe', 9)
+        await app.replied('new 9')
+        app.invoke(kind, 'work', 2)
+        await app.replied('MaxConcurrencyReached 2' if limiter == 'max_concurrency' else 'CommandOnCooldown 2')
+        await app.finish(1)
