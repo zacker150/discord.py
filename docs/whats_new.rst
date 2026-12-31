@@ -312,6 +312,8 @@ Shards:
   :meth:`Client.start` raised an internal error, and the client stopped.
 - Let each shard pause on its own between attempts to connect. The pause of one shard
   held up all others, and :meth:`Client.start` after the client was closed.
+- Open only one connection if :meth:`ShardInfo.connect` or :meth:`ShardInfo.reconnect`
+  is called for a shard that is already connecting. A second one stopped the client.
 
 .. _vp2p7p1:
 

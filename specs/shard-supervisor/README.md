@@ -6,8 +6,9 @@ checker, tries every order in which the tasks, the user, Discord and the network
 The library at commit `6a4a72e4` has 27 bugs. The model finds 26 of them, and all 27 were reproduced with the real library.
 With the fixes described [below](#fixes), TLC finds no error within the limits listed under [Results](#results).
 
-So far, the library here has the fixes for `ClearDuringClose`, `ResumeWithoutSession`, `ReconnectErrorKillsBot` and
-`BackoffInSupervisor`. Of the one for `ReconnectFalseIgnored`, it has the part about lost connections.
+So far, the library here has the fixes for `ClearDuringClose`, `ResumeWithoutSession`, `ReconnectErrorKillsBot`,
+`BackoffInSupervisor`, `ConcurrentConnects` and `LockWaitIgnoresClose`. Of the one for `ReconnectFalseIgnored`, it has the
+part about lost connections.
 
 The fixes build on those of the [gateway client model](#the-gateway-fixes).
 

@@ -111,6 +111,8 @@ class Shard:
         self._backoff: ExponentialBackoff = ExponentialBackoff()
         # Reads the connection, or waits before the next attempt
         self._task: Optional[asyncio.Task] = None
+        # Held while connecting, so that a shard never gets two connections
+        self._lock: asyncio.Lock = asyncio.Lock()
         self._handled_exceptions: Tuple[Type[Exception], ...] = (
             OSError,
             HTTPException,
@@ -229,6 +231,14 @@ class Shard:
         _log.debug('Got a request to %s the websocket at Shard ID %s.', exc.op, self.id)
         await self.reconnect(resume=exc.resume)
 
+    async def connect(self, *, restart: bool) -> None:
+        async with self._lock:
+            if self.ws.open and not restart:
+                return
+            if self.ws.open:
+                await self.disconnect()
+            await self.reconnect()
+
 
 class ShardInfo:
     """A class that gives information and control over a specific shard.
@@ -275,19 +285,14 @@ class ShardInfo:
 
         Disconnects and then connects the shard again.
         """
-        if not self.is_closed():
-            await self._parent.disconnect()
-        await self._parent.reconnect()
+        await self._parent.connect(restart=True)
 
     async def connect(self) -> None:
         """|coro|
 
         Connects a shard. If the shard is already connected this does nothing.
         """
-        if not self.is_closed():
-            return
-
-        await self._parent.reconnect()
+        await self._parent.connect(restart=False)
 
     @property
     def latency(self) -> float:
@@ -392,6 +397,7 @@ class AutoShardedClient(Client):
         self.__shards = {}
         self._connection._get_websocket = self._get_websocket
         self._connection._get_client = lambda: self
+        self.__locking: Optional[asyncio.Task[bool]] = None
         self.__queue: asyncio.PriorityQueue = MISSING
 
     def _get_websocket(self, guild_id: Optional[int] = None, *, shard_id: Optional[int] = None) -> DiscordWebSocket:
@@ -518,6 +524,17 @@ class AutoShardedClient(Client):
         await super()._async_setup_hook()
         self.__queue = asyncio.PriorityQueue()
 
+    async def _lock_shard(self, shard: Shard) -> bool:
+        # A call on the shard can hold the lock for up to a minute. close() doesn't end that call, only this wait
+        self.__locking = locking = asyncio.create_task(shard._lock.acquire())
+        try:
+            await asyncio.wait([locking])
+        except asyncio.CancelledError:
+            if not locking.cancel() and not locking.cancelled():
+                shard._lock.release()
+            raise
+        return not locking.cancelled()
+
     async def connect(self, *, reconnect: bool = True) -> None:
         self._reconnect = reconnect
         await self.launch_shards()
@@ -532,15 +549,21 @@ class AutoShardedClient(Client):
                     if item.error.code != 1000:
                         raise item.error
                 return
-            elif item.type in (EventType.identify, EventType.resume):
-                await item.shard.reidentify(item.error)
-            elif item.type == EventType.reconnect:
-                await item.shard.reconnect()
             elif item.type == EventType.terminate:
                 await self.close()
                 raise item.error
             elif item.type == EventType.clean_close:
                 return
+
+            if not await self._lock_shard(item.shard):
+                break
+            try:
+                if item.type == EventType.reconnect:
+                    await item.shard.reconnect()
+                else:
+                    await item.shard.reidentify(item.error)
+            finally:
+                item.shard._lock.release()
 
     async def close(self) -> None:
         """|coro|
@@ -567,6 +590,8 @@ class AutoShardedClient(Client):
                 self.__queue.put_nowait(EventItem(EventType.clean_close, None, None))
 
         self._closing_task = asyncio.create_task(_close())
+        if self.__locking is not None:
+            self.__locking.cancel()
         await self._closing_task
 
     async def change_presence(
