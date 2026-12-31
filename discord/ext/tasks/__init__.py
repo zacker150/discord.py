@@ -221,12 +221,12 @@ class Loop(Generic[LF]):
             raise
         self._last_iteration_failed = False
         self._last_iteration = MISSING
-        if self._is_explicit_time():
-            self._next_iteration = self._get_next_sleep_time()
-        else:
-            self._next_iteration = datetime.datetime.now(datetime.timezone.utc)
-            await asyncio.sleep(0)  # allows canceling in before_loop
         try:
+            if self._is_explicit_time():
+                self._next_iteration = self._get_next_sleep_time()
+            else:
+                self._next_iteration = datetime.datetime.now(datetime.timezone.utc)
+                await asyncio.sleep(0)  # allows canceling in before_loop
             if self._stop_next_iteration:  # allow calling stop() before first iteration
                 return
             while True:

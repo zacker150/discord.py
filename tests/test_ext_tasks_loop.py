@@ -967,3 +967,34 @@ def test_cancel_during_the_error_handler_beats_a_restart_in_after_loop():
         assert not job.is_running(), 'the loop restarted itself, though it was cancelled'
 
     run(scenario)
+
+
+# YieldOutsideTry
+
+
+def test_after_loop_runs_when_before_loop_cancels_the_loop():
+    async def scenario(loop):
+        async def after_calls(**kwargs):
+            seen = []
+
+            @tasks.loop(**kwargs)
+            async def job():
+                seen.append('body')
+
+            @job.before_loop
+            async def before():
+                job.cancel()
+
+            @job.after_loop
+            async def after():
+                seen.append(job.is_being_cancelled())
+
+            job.start()
+            await settle()
+            assert not job.is_running()
+            return seen
+
+        assert await after_calls(time=at(8)) == [True]
+        assert await after_calls(seconds=5) == [True], 'after_loop runs for time=, but not for seconds='
+
+    run(scenario)
