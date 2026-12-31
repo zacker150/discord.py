@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
+import logging
 import threading
 import time
 
@@ -16,6 +18,8 @@ from fakes.clock import until
 from fakes.http import Bucket, Fault, Limits, Rest, server
 
 TOKEN = 'a' * 68
+JSON = {'Content-Type': 'application/json'}
+VIA = {**JSON, 'Via': '1.1 google'}
 # asyncio may fire a timer one tick of the clock early. The way to the real Discord takes longer than a tick, but here
 # the request would arrive before the reset. A tick is 15.6 ms on Windows before Python 3.13, and tiny elsewhere.
 LATENCY = 2.5 * time.get_clock_info('monotonic').resolution
@@ -46,6 +50,10 @@ class WebhookAPI(Rest):
 
 def running(api):
     return server(api, now=time.monotonic)
+
+
+def limited(retry_after, headers={}):
+    return 429, {**VIA, **headers}, json.dumps({'retry_after': retry_after, 'message': 'slow down'}).encode()
 
 
 async def in_thread(func):
@@ -143,3 +151,33 @@ async def test_threads_with_event_loops_share_a_webhook():
         gate.set()
         assert await asyncio.gather(first, second) == [None, None]
     assert sorted(api.texts) == list('112233')
+
+
+@pytest.mark.asyncio
+async def test_log_handler_reports_its_own_limit():
+    """The library warns that the webhook is limited, and a logging handler sends the warning to that webhook."""
+
+    class Handler(logging.Handler):
+        def emit(self, record):
+            send_from_here(self.format(record))
+
+    def main():
+        nonlocal send_from_here
+        with requests.Session() as session:
+            send_from_here = discord.SyncWebhook.partial(api.webhook_id, TOKEN, session=session).send
+            send_from_here('hi')
+
+    send_from_here = None
+    handler, logger = Handler(logging.WARNING), logging.getLogger('discord.webhook.sync')
+    logger.addHandler(handler)
+    api = WebhookAPI(Fault(limited(0.5)))  # Another program has used up the limit
+    try:
+        async with running(api):
+            assert await in_thread(main) is None
+    finally:
+        handler.lock = None  # a hung thread holds it, and logging.shutdown would wait for it
+        logger.removeHandler(handler)
+    assert api.statuses == [429, 204, 204]
+    refused, warned, _ = api.requests
+    assert warned.at - refused.at >= 0.5
+    assert 'is rate limited' in api.texts[0] and api.texts[1] == 'hi'
