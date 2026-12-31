@@ -641,6 +641,23 @@ async def test_closing_goes_on_if_it_is_cancelled(world, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_closing_goes_on_if_the_http_session_fails_to_close(world, monkeypatch):
+    client = world.client()
+    task, _ = await world.connected(client)
+    close_http = client.http.close
+
+    async def fail():
+        await close_http()
+        raise OSError('close failed')
+
+    monkeypatch.setattr(client.http, 'close', fail)
+    with pytest.raises(OSError, match='close failed'):
+        await close(client)
+    assert not client.is_ready()
+    await ended(task, 'start() to return')
+
+
+@pytest.mark.asyncio
 async def test_start_up_ends_if_a_cleanup_raises(world):
     async def fail():
         raise ValueError('unload failed')
