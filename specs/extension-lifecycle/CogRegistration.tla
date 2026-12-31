@@ -46,7 +46,7 @@ VARIABLES
   updated,   \* cogs whose hybrid command was changed by Command.update after it was registered
   op, result, faults, cancels,
   \* history, only read by the properties
-  foreign,   \* the slash command that the main program owns, or "no"
+  foreign,   \* the slash command that the main program owns, or "no". override=True can take it away
   live,      \* cogs whose add_cog succeeded and that nobody removed since
   started,   \* cogs whose cog_load finished
   ended,     \* cogs whose cog_unload was called
@@ -136,20 +136,21 @@ CogLoaded(p, aliasClash) ==
      /\ IF textFails THEN                                  \* bot.add_command raised
           /\ cmd' = IF ~aliasClash /\ cmd = None /\ ~F("InjectNoUndo") THEN i ELSE cmd
           /\ tree' = LET t == IF aliasClash THEN Without(tree, i, {"hyb"}) ELSE tree IN t
-          /\ undo /\ UNCHANGED <<cogs, lis, chk, live>>
+          /\ undo /\ UNCHANGED <<cogs, lis, chk, live, foreign>>
         ELSE IF slashFails THEN                            \* bot.tree.add_command raised
-          IF F("InjectNoUndo") THEN undo /\ UNCHANGED <<regs, live>>
+          IF F("InjectNoUndo") THEN undo /\ UNCHANGED <<regs, live, foreign>>
           ELSE /\ cmd' = i /\ lis' = lis \cup {i} /\ chk' = chk \cup {i}
                /\ tree' = [tree EXCEPT !["hyb"] = i, !["guild"] = IF @ = None THEN i ELSE @]
-               /\ Finish(p, "err") /\ UNCHANGED <<cogs, live, ended>>
+               /\ Finish(p, "err") /\ UNCHANGED <<cogs, live, ended, foreign>>
         ELSE
           /\ cogs' = [cogs EXCEPT ![c] = i]
           /\ cmd' = IF c = "k" THEN i ELSE cmd
           /\ tree' = [x \in Keys |-> IF x \in KeysOf(c) THEN i ELSE tree[x]]
           /\ lis' = lis \cup {i} /\ chk' = IF HasCheck(c) THEN chk \cup {i} ELSE chk
           /\ live' = live \cup {i}
+          /\ foreign' = IF foreign \in KeysOf(c) THEN "no" ELSE foreign   \* only possible with override=True
           /\ Finish(p, "ok") /\ UNCHANGED ended
-  /\ UNCHANGED <<op, cancels, foreign, cancelled>>
+  /\ UNCHANGED <<op, cancels, cancelled>>
 
 (* cog_load raised or was cancelled                                         *)
 LoadAborted(p, out) ==
@@ -204,8 +205,8 @@ AllOrNothing == \A i \in Pieces : (i[1] \in Adding) \/ Complete(i)
 SuccessLasts == \A i \in live : cogs[i[2]] = i
 (* A cog whose cog_load finished gets cog_unload once it isn't registered.  *)
 HooksPaired == \A i \in started : cogs[i[2]] = i \/ i \in ended
-(* The main program keeps its slash command, unless override=True took it.  *)
-OthersUntouched == foreign # "no" /\ (\A p \in Tasks : ~op[p].over) => tree[foreign] = Foreign
+(* The main program keeps its slash command, until override=True takes it.  *)
+OthersUntouched == foreign # "no" => tree[foreign] = Foreign
 (* A task that was cancelled ends as cancelled.                             *)
 CancelIsRaised == \A p \in cancelled : result[p] = "cancel"
 (* Nobody waits forever, not even if a hook of another task never returns.  *)

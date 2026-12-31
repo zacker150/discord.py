@@ -53,7 +53,7 @@ The constant `Fixed` lists the bugs that count as fixed. With an empty set the m
 | `AllOrNothing` | both | A cog, or an extension, that nobody works on is there completely or gone completely |
 | `SuccessLasts` | Cog | After a successful `add_cog` the cog stays until somebody removes it |
 | `HooksPaired` | Cog | A cog whose `cog_load` finished gets `cog_unload` when it isn't registered any more |
-| `OthersUntouched` | Cog | The main program's slash command survives, unless `override=True` replaced it |
+| `OthersUntouched` | Cog | The main program's slash command survives until `override=True` replaces it |
 | `LastSuccessWins` | Ext | An extension is what the last successful operation left. A failure changes nothing, unless a hook also fails in the roll-back. A cancelled reload leaves the extension unloaded |
 | `GroupsIntact` | Ext | The command groups of a loaded extension have their subcommands |
 | `OwnCode` | Ext | A module and its `setup` use the submodule of their own version |
@@ -165,26 +165,26 @@ These stay with all fixes. "As before" means as in the original library.
 
 | Config | Expected | Distinct states | Time |
 |---|---|---|---|
-| `CogHang` | no error | 143,921 | 47 s |
-| `CogMoreFaults` | no error | 186,396 | 2 min |
-| `CogRegistration` | no error | 143,921 | 1 min |
+| `CogHang` | no error | 135,797 | 47 s |
+| `CogMoreFaults` | no error | 177,156 | 2 min |
+| `CogRegistration` | no error | 135,797 | 1 min |
 | `ExtHangSetup` | no error | 124,844 | 2 min |
 | `ExtHang` | no error | 124,844 | 2 min |
 | `ExtThreeTasks` | no error | 191,694 | 3 min |
 | `ExtWait` | no error | 63,854 | 1 min |
 | `ExtensionLifecycle` | no error | 190,810 | 3 min |
-| `CogAddCogRace` | `AllOrNothing` | 41,234 | 29 s |
-| `CogAsWritten` | `AllOrNothing` | 5,585 | 14 s |
-| `CogGroupLeak` | `AllOrNothing` | 5,597 | 10 s |
-| `CogGroupNotRemoved` | `AllOrNothing` | 18,700 | 38 s |
-| `CogHangWait` | `EveryoneFinishes` | 127,771 | 46 s |
-| `CogHooksPaired` | `HooksPaired` | 12,090 | 18 s |
-| `CogInjectNoUndo` | `AllOrNothing` | 12,090 | 23 s |
-| `CogRemoveByName` | `OthersUntouched` | 8,886 | 8 s |
-| `CogStickyGuild` | `AllOrNothing` | 18,820 | 16 s |
-| `CogSuccessLasts` | `SuccessLasts` | 41,240 | 19 s |
-| `CogSwallowedCancel` | `CancelIsRaised` | 18,477 | 11 s |
-| `CogUpdate` | `AllOrNothing` | 43,521 | 29 s |
+| `CogAddCogRace` | `AllOrNothing` | 40,515 | 17 s |
+| `CogAsWritten` | `AllOrNothing` | 5,585 | 3 s |
+| `CogGroupLeak` | `AllOrNothing` | 5,595 | 7 s |
+| `CogGroupNotRemoved` | `AllOrNothing` | 18,657 | 11 s |
+| `CogHangWait` | `EveryoneFinishes` | 8,711 | 5 s |
+| `CogHooksPaired` | `HooksPaired` | 12,023 | 10 s |
+| `CogInjectNoUndo` | `AllOrNothing` | 12,005 | 7 s |
+| `CogRemoveByName` | `OthersUntouched` | 8,831 | 9 s |
+| `CogStickyGuild` | `AllOrNothing` | 18,648 | 8 s |
+| `CogSuccessLasts` | `SuccessLasts` | 40,535 | 21 s |
+| `CogSwallowedCancel` | `CancelIsRaised` | 18,316 | 11 s |
+| `CogUpdate` | `AllOrNothing` | 42,872 | 20 s |
 | `ExtAsWritten` | `AllOrNothing` | 413 | 6 s |
 | `ExtCancelIsRaised` | `CancelIsRaised` | 2,940 | 10 s |
 | `ExtCancelLoad` | `AllOrNothing` | 1,380 | 7 s |
@@ -234,7 +234,10 @@ java -cp tla2tools.jar tlc2.TLC -workers 2 -config ExtensionLifecycle.cfg Extens
 Tests have to cover these parts, which TLC doesn't:
 
 - That the models match the Python code.
-- Hooks that call back into the bot, overridden methods, and garbage collection.
+- Hooks that call back into the bot, for example a `setup` that loads another extension, overridden methods, and garbage
+  collection.
+- Cancellations that the caller of an operation caught before. `Task.cancelling()` still counts them. The models count only
+  those during the operation.
 - Modules that were imported before their extension was loaded. A failed load puts them back. The model has none, so there the
   fix only removes submodules.
 - `GuildArguments`.

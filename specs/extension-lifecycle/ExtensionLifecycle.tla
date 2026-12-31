@@ -66,7 +66,7 @@ vars == <<s, faults, cancels>>
 (*   want       what the last successful operation promised per extension   *)
 (*   gone       cogs that close or override=True took away on purpose       *)
 (*   cancelled  how often each task was cancelled. The code reads this too, *)
-(*              as Task.cancelling()                                        *)
+(*              from Task.cancelling()                                      *)
 (*   otherCode  a module or a setup used a submodule of another version     *)
 
 Task0(o) == [op |-> o[1], e |-> "-", next |-> o[2], at |-> "start", stage |-> "-", j |-> 0, run |-> None,
