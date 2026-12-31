@@ -331,7 +331,8 @@ async def test_large_upload():
             async with socket(api, lambda: 0, []) as base:
                 session = Memory(api, lambda: 0) if memory else aiohttp.ClientSession()
                 try:
-                    form = aiohttp.FormData()
+                    # Match discord.py so older aiohttp keeps the brackets in files[0].
+                    form = aiohttp.FormData(quote_fields=False)
                     form.add_field('payload_json', json.dumps(dict(type=4, data=dict(content=None))))
                     form.add_field('files[0]', io.BytesIO(content), filename='a')
                     async with session.request('POST', base + cb, data=form, params={'with_response': 'true'}) as reply:
@@ -387,7 +388,7 @@ async def test_channel_forms():
                 session = Memory(api, lambda: 0) if memory else aiohttp.ClientSession()
                 try:
                     for mode in ('file', 'fields', 'conflict', 'oversize'):
-                        form = aiohttp.FormData()
+                        form = aiohttp.FormData(quote_fields=False)
                         if mode in ('fields', 'conflict'):
                             form.add_field('content', 'text')
                             form.add_field('tts', 'true')
