@@ -1434,6 +1434,27 @@ async def test_connection_that_opens_while_closing_is_closed(world, monkeypatch,
         await ended(call, 'connect()')
 
 
+# CancelledDisconnect: a shard stays open if its disconnect() is cancelled at once, and nobody reads it
+
+
+@pytest.mark.asyncio
+async def test_cancelled_disconnect_closes_the_shard(world):
+    client, task = await started(world)
+    first = world.connections[0]
+    call = asyncio.create_task(client.get_shard(0).disconnect())
+    await asyncio.sleep(0)  # up to the point where it waits for the reader to leave
+    call.cancel()
+    await until(call.done, 'disconnect() to end')
+    assert call.cancelled()
+
+    await until(lambda: first.closed, 'the connection to close')
+    assert first.conn.client_code == 1000
+    assert client.get_shard(0).is_closed()
+    await until(lambda: client.seen, 'on_shard_disconnect')
+    assert client.seen == [('disconnect', 0)]
+    await closed(client, task)
+
+
 # ClearDuringClose: the closing goes on in a client that was cleared meanwhile. The gateway client's fixes cover it
 
 

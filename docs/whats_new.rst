@@ -350,6 +350,8 @@ Shards:
   :meth:`Client.close` still raises the error.
 - Close a shard properly if it connects while the client closes. Its connection was only
   cut off.
+- Close a shard if its :meth:`ShardInfo.disconnect` is cancelled. The connection stayed
+  open, and nothing read it.
 
 .. _vp2p7p1:
 

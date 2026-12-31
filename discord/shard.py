@@ -134,13 +134,16 @@ class Shard:
 
     async def close(self) -> None:
         self._cancel_task()
-        await self.ws.close(code=1000)
+        # Goes on if the caller is cancelled, as nobody reads this connection any more
+        await asyncio.shield(asyncio.create_task(self.ws.close(code=1000)))
 
     async def disconnect(self) -> None:
         # Discord ends the session when we close the connection with 1000
         self.ws.session_id = None
-        await self.close()
-        self._dispatch('shard_disconnect', self.id)
+        try:
+            await self.close()
+        finally:
+            self._dispatch('shard_disconnect', self.id)
 
     async def _handle_reconnect(self, e: ReconnectWebSocket, *, resuming: bool = False) -> None:
         if e.lost is not None and not self._reconnect:
