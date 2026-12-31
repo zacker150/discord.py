@@ -20,7 +20,7 @@ pytest.importorskip('davey')
 from discord import VoiceClient
 from discord.backoff import ExponentialBackoff
 from discord.gateway import DiscordVoiceWebSocket, VoiceKeepAliveHandler
-from discord.voice_state import SocketReader
+from discord.voice_state import ConnectionFlowState, SocketReader
 from fakes.clock import fake_clock, settle, until
 from fakes.voice import CONNECT, SERVER, STATE, Call, Frame, VoiceRules
 
@@ -343,6 +343,22 @@ async def test_a_leave_that_is_not_confirmed(timeout):
         assert await outcome(asyncio.wait_for(vc.disconnect(), 100)) is None
         assert loop.time() - started < 31
         assert discord.registered is None
+
+
+# --- clock ----------------------------------------------------------------------
+
+
+@fake_clock
+async def test_a_move_has_one_timeout():
+    async with Discord() as discord:
+        vc = await discord.a.connect(timeout=0.5)
+        discord.full = True
+        moving = asyncio.ensure_future(outcome(vc.move_to(discord.b, timeout=0.2)))
+        states = [ConnectionFlowState.got_voice_state_update, ConnectionFlowState.set_guild_voice_state]
+        for i in range(10):  # What a reconnect that keeps failing does.
+            await asyncio.sleep(0.1)
+            vc._connection.state = states[i % 2]
+        assert moving.done()
 
 
 # --- late -----------------------------------------------------------------------
