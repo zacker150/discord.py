@@ -26,7 +26,6 @@ from __future__ import annotations
 
 from typing import (
     Any,
-    Callable,
     ClassVar,
     Dict,
     Generator,
@@ -41,7 +40,6 @@ from typing import (
     Union,
 )
 from collections import Counter
-from functools import partial
 from itertools import groupby
 
 import asyncio
@@ -240,7 +238,11 @@ class BaseView:
         # and the view may be used again after it.
         self._snapshots: weakref.WeakKeyDictionary[ViewStore, Dict[Optional[int], _ViewCacheSnapshot]]
         self._snapshots = weakref.WeakKeyDictionary()
-        self.__cancel_callback: Optional[Callable[[BaseView], None]] = None
+        # Where the view listens, or None if it doesn't. A finished view must not keep the client alive.
+        self.__store: Optional[ViewStore] = None
+        # Before the client runs there is no loop yet, and a client that only uses the HTTP API may
+        # not know its own.
+        self.__loop: Optional[asyncio.AbstractEventLoop] = None
         self.__timeout_expiry: Optional[float] = None
         self.__timeout_task: Optional[asyncio.Task[None]] = None
         # What wait() returns, once the view has finished
@@ -334,15 +336,25 @@ class BaseView:
 
     @timeout.setter
     def timeout(self, value: Optional[float]) -> None:
-        # If the timeout task is already running this allows it to update
-        # the expiry while it's running
-        if self.__timeout_task is not None:
-            if value is not None:
-                self.__timeout_expiry = time.monotonic() + value
-            else:
-                self.__timeout_expiry = None
-
         self.__timeout = value
+        if self.__store is None:
+            return
+
+        if self.__is_in_own_loop():
+            self.__restart_timeout()
+        else:
+            # Another thread can't restart the timeout task, so this takes effect when the task wakes up
+            self.__timeout_expiry = None if value is None else time.monotonic() + value
+
+    def __is_in_own_loop(self) -> bool:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+
+        # Another thread may run a loop of its own
+        client_loop = self.__store._state.loop if self.__store is not None else None
+        return loop is (self.__loop or client_loop or loop)
 
     def _add_count(self, value: int) -> None:
         self._total_children = max(0, self._total_children + value)
@@ -592,11 +604,20 @@ class BaseView:
             self.__result = None
             self.__stopped = None
 
-        self.__cancel_callback = partial(store.remove_view)  # type: ignore
-        if self.timeout:
-            if self.__timeout_task is not None:
-                self.__timeout_task.cancel()
+        self.__store = store
+        try:
+            self.__loop = asyncio.get_running_loop()
+        except RuntimeError:
+            # Client.add_view may be used before the client runs
+            self.__loop = None
 
+        self.__restart_timeout()
+
+    def __restart_timeout(self) -> None:
+        if self.__timeout_task is not None:
+            self.__timeout_task.cancel()
+
+        if self.timeout:
             self.__timeout_expiry = time.monotonic() + self.timeout
             self.__timeout_task = asyncio.create_task(self.__timeout_task_impl())
 
@@ -607,9 +628,9 @@ class BaseView:
                 self.__stopped.set_result(result)
 
     def _dispatch_timeout(self):
-        if self.__cancel_callback:
-            self.__cancel_callback(self)
-            self.__cancel_callback = None
+        if self.__store is not None:
+            self.__store.remove_view(self)
+            self.__store = None
 
         self.__finish(True)
         asyncio.create_task(self.on_timeout(), name=f'discord-ui-view-timeout-{self.id}')
@@ -654,9 +675,9 @@ class BaseView:
             self.__timeout_task.cancel()
             self.__timeout_task = None
 
-        if self.__cancel_callback:
-            self.__cancel_callback(self)
-            self.__cancel_callback = None
+        if self.__store is not None:
+            self.__store.remove_view(self)
+            self.__store = None
 
     def is_finished(self) -> bool:
         """:class:`bool`: Whether the view has finished interacting."""
@@ -664,7 +685,7 @@ class BaseView:
 
     def is_dispatching(self) -> bool:
         """:class:`bool`: Whether the view has been added for dispatching purposes."""
-        return self.__cancel_callback is not None
+        return self.__store is not None
 
     def is_persistent(self) -> bool:
         """:class:`bool`: Whether the view is set up as persistent.
