@@ -960,3 +960,68 @@ def test_cog_instances_have_their_own_checks():
     two = Cog()
     two.command.add_check(refuse)
     assert one.command.checks == [first, second]
+
+
+@pytest.mark.parametrize('loaded', ['before', 'between', 'after'])
+@pytest.mark.asyncio
+async def test_updates_after_a_new_name_reach_the_slash_group_of_a_group_cog(loaded):
+    """The cog keeps the group under its old name, so later changes have to go to that one."""
+
+    class Cog(commands.GroupCog, name='cog'):
+        @commands.hybrid_group()
+        async def group(self, ctx):
+            ...
+
+        @group.command()
+        async def child(self, ctx):
+            ...
+
+    cog = Cog()
+    bot = commands.Bot('!', intents=discord.Intents.none(), help_command=None)
+    if loaded == 'before':
+        await bot.add_cog(cog)
+    cog.group.update(name='new')
+    if loaded == 'between':
+        await bot.add_cog(cog)
+    cog.group.update(name='new', description='changed')
+
+    async def later(ctx):
+        ...
+
+    cog.group.command()(later)
+    if loaded == 'after':
+        await bot.add_cog(cog)
+    slash = bot.tree.get_command('cog').get_command('group')
+    assert slash is cog.group.app_command
+    assert slash.description == 'changed'
+    assert slash_paths(bot.tree) == {'cog group child', 'cog group later'}
+
+
+def test_new_slash_group_knows_its_parent():
+    outer = make_hybrid_group()
+
+    @outer.group(with_app_command=False)
+    async def inner(ctx):
+        ...
+
+    @inner.command()
+    async def child(ctx):
+        ...
+
+    inner.update(with_app_command=True)
+    assert inner.app_command.parent is outer.app_command
+    assert inner.app_command.qualified_name == 'group inner'
+    assert child.app_command.qualified_name == 'group inner child'
+
+
+@pytest.mark.parametrize('guild', [None, 7])
+def test_new_name_applies_at_once_if_the_group_was_never_added(guild):
+    """The slash group can be put into the command tree without the text command."""
+    bot = commands.Bot('!', intents=discord.Intents.none(), help_command=None)
+    group = make_hybrid_group()
+    group.update(name='new', guild_ids=guild and [guild])
+    assert group.app_command.name == 'new'
+    bot.tree.add_command(group.app_command)
+    paths = {'new get', 'new child', 'new nested show', 'new nested leaf'}
+    assert slash_paths(bot.tree, guild) == paths
+    assert {find_slash_command(bot, path, guild).qualified_name for path in paths} == paths
