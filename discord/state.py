@@ -136,6 +136,7 @@ class ChunkRequest:
         self.left: Set[int] = set()  # Who left since the request was sent
         self.waiters: List[asyncio.Future[List[Member]]] = []
         self.ended: bool = False
+        self.complete: bool = False  # Whether it ended because the whole answer has arrived
         # The rest is only used by chunk_guild, whose requests are sent again if the answer may be lost.
         self.sending: Optional[asyncio.Task[None]] = None
         self.ws: Optional[DiscordWebSocket] = None  # What it was last sent on
@@ -375,6 +376,7 @@ class ConnectionState(Generic[ClientT]):
             if request.guild_id == guild_id and request.nonce == nonce:
                 request.add_members(members)
                 if complete:
+                    request.complete = True
                     request.done()
                     removed.append(key)
 
@@ -719,12 +721,17 @@ class ConnectionState(Generic[ClientT]):
             await ws.request_chunks(
                 guild_id, query=query, limit=limit, user_ids=user_ids, presences=presences, nonce=request.nonce
             )
-            return await asyncio.wait_for(request.wait(), timeout=30.0)
+            members = await asyncio.wait_for(request.wait(), timeout=30.0)
         except asyncio.TimeoutError:
             _log.warning('Timed out waiting for chunks with query %r and limit %d for guild_id %d', query, limit, guild_id)
             raise
         finally:
             self._chunk_requests.pop(request.nonce, None)
+
+        if not request.complete:
+            # An incomplete result would look as if the other members didn't exist
+            raise asyncio.TimeoutError(f'The members of guild ID {guild_id} can no longer arrive')
+        return members
 
     async def _delay_ready(self) -> None:
         try:

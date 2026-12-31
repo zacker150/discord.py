@@ -4474,6 +4474,10 @@ class Guild(Hashable):
 
         .. versionadded:: 1.3
 
+        .. versionchanged:: 2.8
+            If the answer can no longer arrive, this now raises :exc:`asyncio.TimeoutError`
+            instead of returning an incomplete list.
+
         Parameters
         -----------
         query: Optional[:class:`str`]
@@ -4499,7 +4503,9 @@ class Guild(Hashable):
         Raises
         -------
         asyncio.TimeoutError
-            The query timed out waiting for the members.
+            The query timed out waiting for the members, or they can no longer arrive because the
+            client got a new session, was closed or was removed from the guild. The query can be
+            repeated if the client is still in the guild and connected.
         ValueError
             Invalid parameters were passed to the function
         ClientException
