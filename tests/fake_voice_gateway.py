@@ -13,6 +13,7 @@ import contextlib
 from unittest.mock import Mock
 
 from discord import Client, Intents
+from discord.backoff import ExponentialBackoff
 from discord.errors import ConnectionClosed
 from discord.gateway import DiscordVoiceWebSocket
 from discord.guild import Guild
@@ -25,10 +26,10 @@ BOT = 5
 class VoiceSocket:
     """The library's end of one voice websocket."""
 
-    def __init__(self, discord, connection, token):
+    def __init__(self, discord, connection, token, seq_ack):
         self.discord, self.connection, self.token = discord, connection, token
         self.secret_key = None
-        self.seq_ack = -1
+        self.seq_ack = seq_ack
         self.closed = asyncio.get_running_loop().create_future()
         self.finished = False  # Whether close() got to its end.
         self.polls = 0  # After it closed.
@@ -45,7 +46,7 @@ class VoiceSocket:
         await self.discord.gates['handshake'].wait()
         if self.connection.session_id is None or self.token != self.discord.token or self.discord.rejections > 0:
             self.discord.rejections -= 1
-            self.end(4006)
+            self.end(self.discord.rejection_code)
             return
         self.connection.ip, self.connection.port = '127.0.0.1', 1
         self.secret_key = b'key'
@@ -98,7 +99,8 @@ class Discord:
         self.state_first = True  # The order of the two events. Discord doesn't promise one.
         self.jitter = None  # A function: how much longer an event of a kind takes. Each kind stays in order.
         self._last = {'state': 0, 'server': 0, 'no server': 0}
-        self.rejections = 0
+        self.rejections = 0  # How many of the next handshakes fail.
+        self.rejection_code = 4006
         self.on_handshake = lambda: None
         self.on_leave = lambda: None  # Just before Discord handles one.
         self.reads = True  # Whether the library reads its gateway.
@@ -245,10 +247,10 @@ class Discord:
             endpoint = 'voice' if kind == 'server' else None  # Discord has none yet.
             self.state.parse_voice_server_update({'guild_id': '1', 'token': f't{value}', 'endpoint': endpoint})
 
-    async def open_socket(self, connection, **_):
+    async def open_socket(self, connection, *, seq_ack=-1, **_):
         token = int(connection.token[1:])
         await self.gates['open'].wait()
-        self.sockets.append(VoiceSocket(self, connection, token))
+        self.sockets.append(VoiceSocket(self, connection, token, seq_ack))
         return self.sockets[-1]
 
     # What the tests ask
@@ -312,10 +314,14 @@ async def _running(**kwargs):
     fake = Discord(**kwargs)
     original = DiscordVoiceWebSocket.__dict__['from_connection_state']
     DiscordVoiceWebSocket.from_connection_state = fake.open_socket
+    original_delay = ExponentialBackoff.delay
+    # It's random. If it's shorter than events take to arrive, the client can take a kick for the answer to its leave.
+    ExponentialBackoff.delay = lambda self: max(original_delay(self), 0.1)
     try:
         yield fake
     finally:
         DiscordVoiceWebSocket.from_connection_state = original
+        ExponentialBackoff.delay = original_delay
         for gate in fake.gates.values():
             gate.set()
         mine = asyncio.current_task()

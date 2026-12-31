@@ -78,6 +78,12 @@ try:
 except ImportError:
     from async_timeout import timeout as time_limit  # type: ignore  # Python 3.10, where aiohttp needs it too
 
+# After these close codes, Discord doesn't want us to reconnect, whether they end a connection or refuse a handshake.
+RATE_LIMITED = 4021
+# We were kicked, the channel is gone, or the call has ended. But we may also have been moved. Then the events of the
+# move say where to connect.
+DISCONNECTED = (4014, 4022)
+
 has_dave: bool
 
 try:
@@ -204,7 +210,7 @@ class ConnectionFlowState(Enum):
 
 
 class VoiceEvents:
-    """What Discord has told us since the bot last left voice.
+    """Which channels and voice servers Discord has told us of.
 
     A join or a move to another channel brings two events, one with the channel and one with the voice server, in
     either order. Nothing in them says which belong together, but the first of one kind goes with the first of the
@@ -213,19 +219,55 @@ class VoiceEvents:
 
     def __init__(self) -> None:
         self.channel_id: Optional[int] = None
-        # Voice servers minus channels. Below 0, the server of the current channel is still to come.
-        self.balance: int = 0
-        # How many servers came without a new channel, because the voice server changed.
+        self.channels: int = 0
+        self.servers: int = 0
+        # For each leave of ours that Discord hasn't confirmed: how many servers had come when we asked to join again, or
+        # None if we haven't.
+        self.leaves: List[Optional[int]] = []
+        # How many servers came without a new channel, because the voice server changed: until we last left voice, and
+        # since then. Nothing in the events says so. We note it when move_to() is called and nothing of ours is on its way.
+        self.old_server_changes: int = 0
         self.server_changes: int = 0
+
+    @property
+    def balance(self) -> int:
+        """Voice servers minus channels. Below 0, the server of the current channel is still to come."""
+        return self.servers - self.channels - self.old_server_changes
 
     def add_channel(self, channel_id: int) -> None:
         # Muting the bot, for example, brings an event for the same channel.
         if channel_id != self.channel_id:
             self.channel_id = channel_id
-            self.balance -= 1
+            self.channels += 1
 
     def add_server(self) -> None:
-        self.balance += 1
+        self.servers += 1
+
+    def ask_to_leave(self) -> None:
+        # Discord confirms only one of two leaves without a join between them.
+        if not self.leaves or self.leaves[-1] is not None:
+            self.leaves.append(None)
+
+    def ask_to_join(self) -> None:
+        if self.leaves:
+            self.leaves[-1] = self.servers
+
+    def join_failed(self) -> None:
+        if self.leaves:
+            self.leaves[-1] = None
+
+    def note_server_changes(self) -> None:
+        self.server_changes = max(self.balance, 0)
+
+    def leave(self) -> None:
+        # All events from before we left have come. A server that is still missing won't come any more. The server of the
+        # next join may have come too, but not before we asked for it. Between those bounds, we go by what we have noted.
+        servers_before_join = self.leaves.pop(0) if self.leaves else None
+        most = self.servers - self.channels
+        least = most if servers_before_join is None else servers_before_join - self.channels
+        self.old_server_changes = max(least, min(self.old_server_changes + self.server_changes, most))
+        self.server_changes = 0
+        self.channel_id = None
 
 
 class VoiceConnectionState:
@@ -454,12 +496,12 @@ class VoiceConnectionState:
         channel_id = data['channel_id']
 
         if channel_id is None:
-            self._events = VoiceEvents()
             if self.session_id is None:
                 # Discord confirms our join before anything else, so an earlier client left.
                 _log.debug('Ignoring a disconnect from before we joined.')
                 return
 
+            self._events.leave()
             self._disconnected.set()
             self._wake_waiters()
 
@@ -633,9 +675,9 @@ class VoiceConnectionState:
                 self.ws = await self._connect_websocket(resume)
                 await self._handshake_websocket()
                 break
-            except ConnectionClosed:
+            except ConnectionClosed as exc:
                 # Give up after five attempts, or if we were disconnected from voice meanwhile.
-                if not reconnect or i == 4 or self.state is ConnectionFlowState.disconnected:
+                if not reconnect or i == 4 or self.state is ConnectionFlowState.disconnected or self._is_final(exc):
                     raise
                 wait = 1 + i * 2.0
                 _log.exception('Failed to connect to voice... Retrying in %ss...', wait)
@@ -645,8 +687,18 @@ class VoiceConnectionState:
     async def _connect(self, reconnect: bool, timeout: float, self_deaf: bool, self_mute: bool, resume: bool) -> None:
         _log.info('Connecting to voice...')
 
-        async with time_limit(timeout):
-            await self._inner_connect(reconnect=reconnect, self_deaf=self_deaf, self_mute=self_mute, resume=resume)
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        try:
+            async with time_limit(timeout):
+                await self._inner_connect(reconnect=reconnect, self_deaf=self_deaf, self_mute=self_mute, resume=resume)
+        except ConnectionClosed as exc:
+            await self._wait_for_a_move(exc, None if timeout is None else timeout - (loop.time() - started))
+            raise
+        except asyncio.TimeoutError:
+            # Discord has ignored the leaves that it hasn't confirmed by now, because we weren't in voice.
+            self._events.leaves.clear()
+            raise
         _log.info('Voice connection complete.')
 
         if not self._runner:
@@ -766,7 +818,7 @@ class VoiceConnectionState:
                 return
             if channel.id != self.voice_client.channel.id:
                 # Nothing of ours is on its way, so these servers came without a new channel.
-                self._events.server_changes = max(self._events.balance, 0)
+                self._events.note_server_changes()
 
         self._requested_channel_id = channel.id
         if self.state is ConnectionFlowState.disconnected:
@@ -849,10 +901,18 @@ class VoiceConnectionState:
         if self.state is not ConnectionFlowState.disconnected:
             # We were moved, so we're in voice already. Joining again could undo another move that is on its way.
             return
+        if self.session_id is None:
+            # We haven't been in voice yet, so whatever came was for an earlier client.
+            self._events = VoiceEvents()
         # The answer can arrive before sending the join returns.
+        self._events.ask_to_join()
         self.state = ConnectionFlowState.set_guild_voice_state
         channel = self.voice_client.channel
-        await channel.guild.change_voice_state(channel=channel, self_deaf=self_deaf, self_mute=self_mute)
+        try:
+            await channel.guild.change_voice_state(channel=channel, self_deaf=self_deaf, self_mute=self_mute)
+        except Exception:
+            self._events.join_failed()
+            raise
 
     async def _voice_disconnect(self) -> None:
         _log.info(
@@ -864,6 +924,7 @@ class VoiceConnectionState:
         # Discord has handled our earlier moves by the time it handles the next join.
         self._requested_channel_id = None
         # The answer can arrive before sending this returns.
+        self._events.ask_to_leave()
         self._expecting_disconnect = True
         self._disconnected.clear()
         try:
@@ -874,7 +935,8 @@ class VoiceConnectionState:
 
     async def _connect_websocket(self, resume: bool) -> DiscordVoiceWebSocket:
         seq_ack = -1
-        if self.ws is not MISSING:
+        # A new session numbers its messages anew.
+        if resume and self.ws is not MISSING:
             seq_ack = self.ws.seq_ack
         ws = await DiscordVoiceWebSocket.from_connection_state(
             self, resume=resume, hook=self.hook, binary_hook=self.binary_hook, seq_ack=seq_ack
@@ -915,6 +977,7 @@ class VoiceConnectionState:
                     # 4015 - voice server has crashed, we should reconnect
                     # 4021 - rate limited, we should not reconnect
                     # 4022 - call terminated, similar to 4014
+                    # When reconnecting, the last three have the same meaning: see _is_final.
                     if exc.code == 1000:
                         # Don't call disconnect a second time if the websocket closed from a disconnect call
                         if not self._expecting_disconnect:
@@ -922,7 +985,7 @@ class VoiceConnectionState:
                             await self.disconnect()
                         break
 
-                    if exc.code in (4014, 4022):
+                    if exc.code in DISCONNECTED:
                         # We were disconnected by discord
                         # This condition is a race between the main ws event and the voice ws closing
                         if self._disconnected.is_set():
@@ -940,12 +1003,15 @@ class VoiceConnectionState:
                             break
                         try:
                             await self._follow_to_new_server()
-                        except Exception:
+                        except Exception as refusal:
                             _log.exception('Could not connect to the new voice server')
+                            if self._is_final(refusal):
+                                await self.disconnect()
+                                break
                         else:
                             continue
 
-                    if exc.code == 4021:
+                    if exc.code == RATE_LIMITED:
                         _log.warning('We are being ratelimited while trying to connect to voice. Disconnecting...')
                         if self.state is not ConnectionFlowState.disconnected:
                             await self.disconnect()
@@ -977,12 +1043,34 @@ class VoiceConnectionState:
                     self_mute=(self.self_voice_state or self).self_mute,
                     resume=False,
                 )
-            except Exception:
+            except Exception as exc:
+                if self._is_final(exc):
+                    _log.warning('Discord refused to connect us to voice again. Disconnecting...', exc_info=True)
+                    await self.disconnect()
+                    return
                 # The voice server or the gateway can be unreachable for a while. Polling the closed
                 # websocket instead would look like a normal closure and end the reconnecting.
                 _log.warning('Could not connect to voice... Retrying...', exc_info=True)
             else:
                 return
+
+    @staticmethod
+    def _is_final(exc: Exception) -> bool:
+        """Whether Discord closed a websocket with a code that forbids reconnecting."""
+        return isinstance(exc, ConnectionClosed) and (exc.code == RATE_LIMITED or exc.code in DISCONNECTED)
+
+    async def _wait_for_a_move(self, refusal: ConnectionClosed, timeout: Optional[float]) -> None:
+        """If the handshake may have been refused because we were moved, wait for the events of the move.
+
+        They start the connection over, which cancels the current task.
+        """
+        if refusal.code in DISCONNECTED:
+            _log.info('Voice handshake refused, close code %d. Waiting for a possible move.', refusal.code)
+            try:
+                # Without a timeout for connecting, this has the usual one. There may be no move.
+                await self._wait_for_state(ConnectionFlowState.disconnected, timeout=30.0 if timeout is None else timeout)
+            except asyncio.TimeoutError:
+                pass
 
     async def _wait_for_new_server(self) -> bool:
         try:
@@ -990,7 +1078,7 @@ class VoiceConnectionState:
                 ConnectionFlowState.got_voice_server_update,
                 ConnectionFlowState.got_both_voice_updates,
                 ConnectionFlowState.disconnected,
-                timeout=self.timeout,
+                timeout=30.0 if self.timeout is None else self.timeout,
             )
         except asyncio.TimeoutError:
             return False
@@ -1005,6 +1093,9 @@ class VoiceConnectionState:
             # A lost UDP packet would otherwise hang the handshake.
             async with time_limit(self.timeout):
                 await self._handshake_websocket()
+        except ConnectionClosed as exc:
+            await self._wait_for_a_move(exc, self.timeout)
+            raise
         finally:
             await previous_ws.close()
 
