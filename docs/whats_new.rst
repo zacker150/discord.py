@@ -272,6 +272,9 @@ Connecting, reconnecting and closing:
   one.
 - Log in again if the connection is lost before the client has a session. It tried to
   resume a session without an ID.
+- Pause between attempts if Discord accepts the connection but ends it before the
+  client is logged in. The client reconnected as fast as it could. If Discord refuses
+  to resume a session, the pause is 1 to 5 seconds.
 
 .. _vp2p7p1:
 
