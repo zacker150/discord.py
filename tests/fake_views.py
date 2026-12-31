@@ -67,9 +67,9 @@ def stored(client):
 
 
 class World:
-    def __init__(self):
+    def __init__(self, client=None):
         intents = discord.Intents(guilds=True, guild_messages=True)
-        self.client = discord.Client(intents=intents, guild_ready_timeout=0)
+        self.client = client or discord.Client(intents=intents, guild_ready_timeout=0)
         self.state = self.client._connection
         self.api = Interactions(APP)
         self.messages = self.api.messages  # ID -> the message, as users see it
@@ -182,10 +182,10 @@ class World:
         message = self.messages[str(message_id)]
         self.api.store.write(changes, time.time(), message['channel_id'], previous=message)
 
-    async def disable(self, message_id):
-        """Another program disables the first button, and Discord tells the bot."""
+    async def disable(self, message_id, index=0):
+        """Another program disables a button, and Discord tells the bot."""
         rows = copy.deepcopy(self.messages[str(message_id)]['components'])
-        rows[0]['components'][0]['disabled'] = True
+        rows[0]['components'][index]['disabled'] = True
         self.edit(message_id, components=rows)
         await self.seen()
 

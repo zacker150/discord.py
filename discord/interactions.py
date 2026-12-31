@@ -599,9 +599,6 @@ class Interaction(Generic[ClientT]):
             The newly edited message.
         """
 
-        if view is not MISSING and self._original_message_id is not None:
-            self._state.prevent_view_updates_for(self._original_message_id)
-
         previous_mentions: Optional[AllowedMentions] = self._state.allowed_mentions
         with handle_message_parameters(
             content=content,
@@ -615,16 +612,17 @@ class Interaction(Generic[ClientT]):
         ) as params:
             adapter = async_context.get()
             http = self._state.http
-            data = await adapter.edit_original_interaction_response(
-                self.application_id,
-                self.token,
-                session=self._session,
-                proxy=http.proxy,
-                proxy_auth=http.proxy_auth,
-                payload=params.payload,
-                multipart=params.multipart,
-                files=params.files,
-            )
+            with self._state.prevent_view_updates_for(None if view is MISSING else self._original_message_id):
+                data = await adapter.edit_original_interaction_response(
+                    self.application_id,
+                    self.token,
+                    session=self._session,
+                    proxy=http.proxy,
+                    proxy_auth=http.proxy_auth,
+                    payload=params.payload,
+                    multipart=params.multipart,
+                    files=params.files,
+                )
 
         # The message channel types should always match
         state = _InteractionMessageState(self, self._state)
@@ -1254,9 +1252,6 @@ class InteractionResponse(Generic[ClientT]):
         if parent.type not in (InteractionType.component, InteractionType.modal_submit):
             return
 
-        if view is not MISSING and message_id is not None:
-            state.prevent_view_updates_for(message_id)
-
         if suppress_embeds is not MISSING:
             flags = MessageFlags._from_value(0)
             flags.suppress_embeds = suppress_embeds
@@ -1275,7 +1270,8 @@ class InteractionResponse(Generic[ClientT]):
             flags=flags,
         )
 
-        data = await self._respond(InteractionResponseType.message_update, params)
+        with state.prevent_view_updates_for(None if view is MISSING else message_id):
+            data = await self._respond(InteractionResponseType.message_update, params)
         response = InteractionCallbackResponse(
             data=data,
             parent=self._parent,

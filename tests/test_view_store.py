@@ -739,6 +739,30 @@ async def test_unguarded_edit_edit_of_a_webhook_message(d):
     assert await d.keeps_its_label(view, message.id, lambda: message.edit(view=view))
 
 
+# OverlappingEdits
+
+
+@on_fake_clock
+async def test_overlapping_edits_update_of_the_first_edit_during_the_second(d):
+    view = Clicks('ok')
+    message = await d.send(view)
+    view.buttons['ok'].label = '1'
+    await message.edit(view=view)  # tells the library Discord's rate limit, so that two edits can overlap
+    await d.delay_updates()
+    first, first_gate = await d.held(message.edit(view=view))
+    view.buttons['ok'].label = '2'
+    second, second_gate = await d.held(message.edit(view=view))
+    first_gate.set()
+    await first
+    await d.update_arrives()
+    assert view.buttons['ok'].label == '2'
+    second_gate.set()
+    await second
+    await d.updates_arrive()
+    await d.disable(message.id)
+    assert view.buttons['ok'].disabled  # it follows its message again
+
+
 # Known limits, and behavior that looks like a bug
 
 

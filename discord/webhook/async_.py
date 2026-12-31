@@ -33,6 +33,7 @@ import time
 from urllib.parse import quote as urlquote
 from typing import Any, Dict, List, Literal, Optional, TYPE_CHECKING, Sequence, Tuple, Union, overload
 from contextvars import ContextVar
+from contextlib import AbstractContextManager, nullcontext
 import weakref
 
 import aiohttp
@@ -807,9 +808,9 @@ class _WebhookState:
 
         return PartialEmoji(animated=data.get('animated', False), id=emoji_id, name=data['name'])  # type: ignore
 
-    def prevent_view_updates_for(self, message_id: int) -> None:
+    def prevent_view_updates_for(self, message_id: Optional[int]) -> AbstractContextManager[None]:
         # Webhook uses this state only without a client, and then no view follows a message
-        pass
+        return nullcontext()
 
     @property
     def http(self) -> Union[HTTPClient, _FriendlyHttpAttributeErrorHelper]:
@@ -2156,22 +2157,20 @@ class Webhook(BaseWebhook):
                 thread_id = thread.id
 
             adapter = async_context.get()
-            if view is not MISSING:
-                self._state.prevent_view_updates_for(message_id)
-
-            data = await adapter.edit_webhook_message(
-                self.id,
-                self.token,
-                message_id,
-                session=self.session,
-                proxy=self.proxy,
-                proxy_auth=self.proxy_auth,
-                payload=params.payload,
-                multipart=params.multipart,
-                files=params.files,
-                thread_id=thread_id,
-                with_components=bool(view),
-            )
+            with self._state.prevent_view_updates_for(None if view is MISSING else message_id):
+                data = await adapter.edit_webhook_message(
+                    self.id,
+                    self.token,
+                    message_id,
+                    session=self.session,
+                    proxy=self.proxy,
+                    proxy_auth=self.proxy_auth,
+                    payload=params.payload,
+                    multipart=params.multipart,
+                    files=params.files,
+                    thread_id=thread_id,
+                    with_components=bool(view),
+                )
 
         message = self._create_message(data, thread=thread)
         if view and not view.is_finished() and view.is_dispatchable():
