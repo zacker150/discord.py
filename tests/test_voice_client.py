@@ -671,7 +671,73 @@ async def test_a_move_that_times_out_raises():
         assert isinstance(await outcome(vc.move_to(discord.b, timeout=0.05)), asyncio.TimeoutError)
 
 
+# --- arrive ---------------------------------------------------------------------
+
+
+@fake_clock
+async def test_a_move_returns_in_the_new_channel():
+    async with Discord(latency=0.05) as discord:
+        vc = await discord.a.connect(timeout=0.5)
+        discord.full = True
+        first = asyncio.ensure_future(vc.move_to(discord.b, timeout=0.05))
+        await asyncio.sleep(0.02)
+        second = asyncio.ensure_future(outcome(vc.move_to(discord.b, timeout=0.3)))
+        await outcome(first)
+        await asyncio.sleep(0.02)
+        # The first one gave up and put the state back to connected, in the old channel.
+        assert not second.done()
+
+
+@fake_clock
+async def test_a_move_whose_state_event_comes_last():
+    async with Discord() as discord:
+        vc = await discord.a.connect(timeout=5)
+        discord.place.state_first = False
+        discord.hold = True
+        moving = asyncio.ensure_future(vc.move_to(discord.b, timeout=None))
+        await settle()
+        await discord.deliver()
+        assert len(discord.links) == 2 and vc.is_connected()
+        await discord.deliver()
+        assert moving.done() and discord.served(vc)
+
+
 # --- halves ---------------------------------------------------------------------
+
+
+@pytest.mark.parametrize('first', ['state', 'server'])
+@pytest.mark.parametrize('before', ['nothing', 'a new server', 'a new server and a failed request', 'a move'])
+@fake_clock
+async def test_a_move_returns_on_the_new_server(before, first):
+    async with Discord() as discord:
+        vc = await discord.a.connect(timeout=5)
+        target = discord.b
+        if before.startswith('a new server'):  # An event that belongs to no move.
+            discord.new_server()
+        elif before == 'a move':
+            await vc.move_to(discord.b, timeout=5)
+            target = discord.a
+        await quiet(discord)
+        await soon(lambda: discord.served(vc))
+        if before.endswith('a failed request'):
+            with patch.object(discord, 'voice_state', side_effect=ConnectionResetError):
+                assert isinstance(await outcome(vc.move_to(target, timeout=5)), ConnectionResetError)
+        discord.place.state_first = first == 'state'
+        discord.hold = True  # The test delivers the events.
+        moving = asyncio.ensure_future(vc.move_to(target, timeout=5))
+        await settle()
+        assert not moving.done()
+        await discord.deliver()
+        await settle()
+        assert not moving.done()
+        discord.gates['handshake'].clear()
+        await discord.deliver()
+        await settle()
+        if first == 'state':
+            assert not moving.done() and not vc.is_connected()  # It still has to connect.
+        discord.gates['handshake'].set()
+        await moving
+        assert discord.served(vc)
 
 
 @fake_clock
@@ -699,6 +765,26 @@ async def test_starting_over_opens_one_udp_socket(monkeypatch):
         assert await joining is None
         assert discord.served(discord.registered)
         assert sum(sock.fileno() != -1 for sock in opened) == 1
+
+
+# --- pending --------------------------------------------------------------------
+
+
+@fake_clock
+async def test_moving_to_the_current_channel():
+    async with Discord() as discord:
+        vc = await discord.a.connect(timeout=5)
+        await vc.move_to(discord.a)
+        assert discord.ops == [A]
+        discord.gates['open'].clear()
+        discord.link.end(1006)
+        await soon(lambda: not vc.is_connected())
+        moving = asyncio.ensure_future(vc.move_to(discord.a))
+        await asyncio.sleep(1)
+        assert not moving.done()  # It isn't connected there.
+        discord.gates['open'].set()
+        await moving
+        assert discord.served(vc)
 
 
 # --- swallow --------------------------------------------------------------------
