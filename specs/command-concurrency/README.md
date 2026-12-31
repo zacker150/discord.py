@@ -163,8 +163,8 @@ repository with `python -m pytest tests`.
 
 ### Known limits
 
-- A release that comes when the slots of its message are given back does nothing. So a command that is itself limited
-  cannot free the slot that another message acquired of the same limiter, unless it does so with that message.
+- In a command that is limited itself, `release(ctx)` gives back the slot of that command, or does nothing if it is given
+  back already. To free a slot of the same limiter that another message acquired, call it with that message.
 - An override of `prepare` that acquires a slot itself and also calls `super().prepare` in a task that outlives the
   invocation has to release the second slot itself.
 - An override of `prepare` that calls `super().prepare` with another `Context`, or in a task with an empty
