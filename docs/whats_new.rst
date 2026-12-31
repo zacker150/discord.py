@@ -175,6 +175,8 @@ Extensions and cogs:
   Its commands, listeners and bot-wide checks stayed.
 - |commands| Refuse to load, unload or reload an extension while another task does so. The
   second operation could undo what the first one did.
+- |commands| Run the old ``setup`` with the old submodules when a reload fails. If it imports
+  one that is broken now, the extension was lost.
 
 The fork requires Python 3.10 or newer and validates CI on Python 3.14.
 Install the ``voice`` extra for DAVE support. Free-threaded Python is not yet
