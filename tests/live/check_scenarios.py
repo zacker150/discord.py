@@ -87,7 +87,10 @@ KNOWN: Dict[str, str] = {
     'voice.moves unencrypted': 'waited 30 s for the voice client to arrive after two moves in a row',
     'voice.new-session unencrypted': 'not true: the bot still has its voice client in the new session',
     'long-run unencrypted': 'fault 2 (move the bot, bot-b): waited 30 s for the moves',
+    'voice.faults unencrypted': SILENT,
 }
+# These depend on a race in the library, so they also pass
+SOMETIMES = {'voice.faults unencrypted'}
 # Discord always encrypts calls. The other variant shows the rest of a scenario if a bug in the encryption hides it
 UNENCRYPTED = ' unencrypted'
 
@@ -100,7 +103,9 @@ def _parameters():
     names = list(runner.SCENARIOS)
     names += [name + UNENCRYPTED for name in names if name.startswith(('voice.', 'long-run')) and name != 'voice.events']
     for name in names:
-        marks = [pytest.mark.xfail(strict=True, raises=KnownBug, reason=KNOWN[name])] if name in KNOWN else []
+        marks = []
+        if name in KNOWN:
+            marks = [pytest.mark.xfail(strict=name not in SOMETIMES, raises=KnownBug, reason=KNOWN[name])]
         yield pytest.param(name, marks=marks)
 
 

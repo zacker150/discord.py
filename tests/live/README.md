@@ -64,6 +64,7 @@ These scenarios are known to fail as long as the pull requests next to them aren
 | --- | --- | --- |
 | `voice.new-session` | It forgets its voice clients when a new session begins. Until the bug in the next row is fixed, the scenario fails earlier because of that one. | [#237](https://github.com/zacker150/discord.py/pull/237) |
 | `voice.play`, `voice.moves`, `voice.reordered`, `voice.faults`, `voice.new-session`, `dave.rejoin`, `long-run` | It sends no audio in encrypted calls with davey 0.2. | [#43](https://github.com/zacker150/discord.py/pull/43) |
+| `voice.faults` | The audio sometimes ends for good when the voice connection is lost: 5 of 127 times without encryption, on the fake. | [#110](https://github.com/zacker150/discord.py/pull/110) |
 | `voice.moves`, `long-run` | After two moves in a row the voice client keeps the wrong channel. | [#51](https://github.com/zacker150/discord.py/pull/51) |
 | `gateway.resume-url-503` | At the default gateway it asks for another compression than it expects. | [#154](https://github.com/zacker150/discord.py/pull/154) |
 | `gateway.dead-resume-url` | It tries a dead resume URL for ever. | [#168](https://github.com/zacker150/discord.py/pull/168) |
@@ -93,7 +94,8 @@ pytest tests/live -o python_files='check_*.py'
 
 The scenarios that are known to fail are listed in `check_scenarios.py` too, as `KNOWN`, with what they print. Their tests are
 expected to fail in exactly this way (`xfail`). When a fix is merged, they fail for real until the scenario is removed from `KNOWN`
-and from the table above. The voice scenarios also run without encryption, which shows what comes after a bug in the encryption.
+and from the table above. Those in `SOMETIMES` depend on a race in the library, so they may pass too. The voice scenarios also run
+without encryption, which shows what comes after a bug in the encryption.
 
 ## Assumptions
 
