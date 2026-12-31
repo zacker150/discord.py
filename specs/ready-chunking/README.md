@@ -81,10 +81,10 @@ fixes all other bugs and fails with the property given here (for a liveness prop
 | `ShardClear` | Callers of `chunk()` wait forever, and the new session never asks for the members. | `state.py:1951-1953` | A shard gets a new session after `on_ready`, while a request is open. | `NoRequestFromOldSession` | high |
 | `WrongEvent` | `on_guild_join` for a guild that went down, `on_guild_available` for one the bot just joined or was removed from. An event can have the `Guild` object of an old session, or `on_guild_join` is lost with that session. | `state.py:621-637`, `1301`, `1915-1931`, `1955` | A guild changes while its members load, or a new session starts meanwhile, or the bot joins one before `on_ready`. | `GuildEventsAreTrue` | medium |
 | `OwnedSend` | Everybody who joined the request waits forever, and so do later callers. It was never sent. | `state.py:1279-1283` | The first caller's send fails, or that caller is cancelled while the send limit holds it back. | `CallsEnd` | medium |
-| `LostWakeup` | `chunk()` waits forever and `query_members()` for 30 s, for an answer that already came. | `state.py:145-161`, `598-601`, `1283-1287` | The request ends before its send returns: by a READY during the send limit, or because the answer is faster than a full send buffer. | `CallsEnd` | medium |
+| `LostWakeup` | `chunk()` waits forever and `query_members()` for 30 s, for an answer that already came. | `state.py:145-161`, `598-601`, `1283-1287` | The answer comes before the send returns, because the send waits for room in a full buffer. | `CallsEnd` | medium |
 | `Evicted` | `chunk()` waits forever. | `state.py:1345-1365`, `1431` | The bot is removed from the guild meanwhile. | `CallsEnd` | medium |
 | `SwallowedCancel` | The old ready task goes on next to the new one. `on_ready` comes early and twice. | `state.py:613`, `630`, `1907`, `1924` | Python 3.11 and older only: a second READY while guilds or members arrive. | `ReadyIsNotEarly` | medium (none on 3.12+) |
-| `TaskRef` | `on_ready` comes early and twice. | `state.py:652` | Three READYs before `on_ready`. | `ReadyIsNotEarly` | low |
+| `TaskRef` | `on_ready` comes early, and then again or never again. | `state.py:652` | Three READYs before `on_ready`. | `ReadyIsNotEarly` | low |
 | `SendKillsEvent` | `on_guild_join` or `on_guild_available` is lost, and the guild never gets its members. | `state.py:1296` | The member request of a new guild fails to send. | `GuildsAreAnnounced` | medium |
 | `Phantom` | `client.guilds` keeps guilds that the bot isn't in. | `state.py:1972` | With shards: the bot is removed while the shard is offline, and a new READY follows. | `CacheMatchesDiscord` | medium |
 | `Closing` | The client becomes ready after `close()`, also after `clear()` and a new login that had no READY. `AutoShardedClient.is_ready()` stays true after `close()`. `chunk()` waits forever, and guild events come after the end. `on_ready` can come while `close()` runs. | `client.py:804-815`, `shard.py:551-560` | `close()` while the ready task, a guild task or a caller waits. | `NotReadyWhenClosed` | medium |
@@ -113,7 +113,7 @@ This is what each name in `Fixed` stands for.
 | `Phantom` | On READY, remove the shard's guilds before adding the listed ones. |
 | `Closing` | Dispatch no guild event, `on_ready` or `on_shard_ready` once `close()` was called. After the sockets are closed: cancel and forget the ready tasks, end all requests, clear `_ready`. `clear()` ends requests too. |
 | `QueryLeak` | `finally: self._chunk_requests.pop(...)`. |
-| `CacheIgnored` | Turn on caching for the shared request, and cache what already arrived. Until then, keep that up to date when a member leaves or changes. |
+| `CacheIgnored` | Turn on caching for the shared request, and cache what already arrived. Until then, keep that up to date when a member joins, leaves or changes, also if another copy of it is cached. A chunk never replaces a member that the request already has, and never brings back one who left since the request was sent. |
 
 It isn't enough to log a failed send and go on. The bot becomes ready, but the guild never gets its members. TLC then
 finds an error in `Faults.cfg`: `RestMembers` fails.
@@ -129,10 +129,11 @@ These tests in `tests/` run the real library:
 
 - `test_state_ready.py` tests the ready tasks, guild events and `close()`.
 - `test_state_chunking.py` tests member requests.
+- `test_state_members.py` tests what `chunk()` and the cache have for a member, for every order of up to 5 different events.
 - `test_state_end_to_end.py` logs clients in to a fake Discord on 127.0.0.1.
 
-The first two use the real client, state, `DiscordWebSocket` and send limit. Only the socket and the clock are fake
-(`fake_gateway.py`).
+The first three use the real client, state, `DiscordWebSocket` and send limit. Only the socket and the clock are fake
+(`tests/fakes`).
 
 ### Behavior that differs from `6a4a72e4`
 
@@ -152,6 +153,9 @@ The first two use the real client, state, `DiscordWebSocket` and send limit. Onl
 - `chunk()` returns what has arrived so far if the client is closed.
 - `AutoShardedClient.is_ready()` is false after `close()`, like `Client.is_ready()`.
 - No guild event, `on_ready` or `on_shard_ready` comes once `close()` was called.
+- `chunk()` doesn't return members that left while the rest of the answer was still to come. It returns those that joined
+  meanwhile, and all of them with the changes since they arrived.
+- `query_members()` doesn't return or cache a member who left before the answer came.
 
 ### Known limits
 
@@ -162,6 +166,8 @@ The first two use the real client, state, `DiscordWebSocket` and send limit. Onl
 - **A connection that is down.** `chunk()` raises the connection's error if its request is due while no connection is open.
 - **Slow answers.** If an answer takes longer than 30 s and the session is resumed meanwhile, the request starts over.
 - **`query_members()`** isn't sent again. It keeps its 30 s timeout.
+- **Changes of unknown members.** A change that comes before the member does is dropped, so if Discord made the chunk before
+  that change, the member has the old details until the next event.
 - **Many guilds.** With shards, each READY goes through the IDs of all cached guilds. It takes about 0.1 s longer for
   400,000 guilds in one process.
 
@@ -228,6 +234,8 @@ python run_all.py "java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC -workers 4
   RATE_LIMITED. That is what its documentation says. No real server was contacted.
 - Nobody has observed whether an outage swallows a request. The fix for `NoAnswer` only sends it again if no answer
   came.
+- Discord's documentation doesn't say whether a chunk can be older than an event that came before it. The library allows
+  for that.
 - An answer's chunks arrive in order on one connection. So a lost chunk means that the rest of the answer is lost too.
 - The numbers of guilds, callers, READYs and faults are small. Requests of different guilds don't affect each other, one
   guild per shard is enough for the shards, and two callers are enough for "the first one" and "somebody who joins".
@@ -236,6 +244,7 @@ python run_all.py "java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC -workers 4
 ## Left out
 
 - The contents of guilds and members, and members that join, leave or change while a guild loads.
+  `test_state_members.py` tests the members.
 - The length of timers. A timeout can fire at any time, so the model allows more orders than the real clock does. So TLC
   doesn't check that a guild is asked at most once in 30 s, or that the wait after a RATE_LIMITED is kept.
 - The send limit itself and the order of sends. A send takes any time, then succeeds or raises.

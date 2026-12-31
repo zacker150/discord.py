@@ -6,9 +6,10 @@ import asyncio
 
 import pytest
 
-from fakes import clock
+import discord
+from fakes import clock, payloads
 from fakes.clock import fake_clock, settle, until
-from state_world import BIG, OTHER_SHARD, World, finishes, guild, turns
+from state_world import BIG, BOT, OTHER_SHARD, World, finishes, guild, member, turns
 
 
 @fake_clock
@@ -665,3 +666,343 @@ async def test_query_members_leaves_no_request():
         with pytest.raises(ConnectionResetError):
             await guild.query_members('a')
         assert w.state._chunk_requests == {}
+
+
+VOICE = '70'  # A voice channel
+NEW_USER = {
+    'username': 'new name',
+    'global_name': 'new global name',
+    'avatar': 'new',
+    'avatar_decoration_data': {'asset': 'new', 'sku_id': '7'},
+    'primary_guild': {'identity_guild_id': '1', 'identity_enabled': True, 'tag': 'NEW', 'badge': 'new'},
+}
+
+
+def flags(**cached):
+    return discord.MemberCacheFlags(**{'joined': False, 'voice': False, **cached})
+
+
+def caching(**cached):
+    """The options of a client that caches only these members, and requests none by itself."""
+    return {'member_cache_flags': flags(**cached), 'chunk_guilds_at_startup': False}
+
+
+def updated(id, user=None, **changes):
+    """GUILD_MEMBER_UPDATE"""
+    data = member(id, avatar=None, banner=None, **changes)
+    return {**data, 'user': {**data['user'], **(user or {})}}
+
+
+def voice_state(id, channel):
+    return payloads.voice_state(id, guild_id='1', channel_id=channel, member=member(id))
+
+
+def presence(id, **changes):
+    return {
+        'guild_id': '1',
+        'user': {'id': str(id), **changes},
+        'status': 'idle',
+        'client_status': {'desktop': 'idle'},
+        'activities': [{'name': 'a game', 'type': 0, 'created_at': 1}],
+    }
+
+
+async def removed(w, id):
+    await w.emit('GUILD_MEMBER_REMOVE', {'user': member(id)['user']})
+
+
+@fake_clock
+async def test_chunk_with_cache_joins_one_without():
+    """All members are cached, also those that came before the second call."""
+    async with World(1, **caching()) as w:
+        await w.log_in()
+        first = w.chunk(cache=False)
+        await settle()
+        request = w.requests()[0]
+        await w.answer(request, ids=[1, 2], count=2)
+        assert w.client.get_guild(1).get_member(2) is None
+        second = w.chunk(cache=True)
+        await settle()
+        await w.answer(request, ids=[3], index=1, count=2)
+        await asyncio.gather(first, second)
+        assert w.client.get_guild(1).get_member(2) and w.client.get_guild(1).get_member(3)
+
+
+@pytest.mark.parametrize('cache', [False, True])
+@fake_clock
+async def test_member_leaves_before_the_end_of_the_answer(cache):
+    """`cache` is that of the first call."""
+    async with World(1, **caching()) as w:
+        await w.log_in()
+        first = w.chunk(cache=cache)
+        await settle()
+        request = w.requests()[0]
+        await w.answer(request, ids=[1, 2], count=2)
+        await removed(w, 2)
+        await removed(w, 5)  # It isn't in the answer
+        second = w.chunk(cache=True)
+        await settle()
+        await w.answer(request, ids=[3], index=1, count=2)
+        assert [m.id for m in await first] == [m.id for m in await second] == [1, 3]
+        guild = w.client.get_guild(1)
+        assert guild.get_member(1) and guild.get_member(3) and guild.get_member(2) is None
+
+
+@fake_clock
+async def test_member_changes_before_it_is_cached():
+    async with World(1, **caching()) as w:
+        await w.log_in()
+        first = w.chunk(cache=False)
+        await settle()
+        await w.answer(w.requests()[0], ids=[1, 2], count=2)
+        for id in (2, 5):  # The answer doesn't have 5
+            await w.emit('GUILD_MEMBER_UPDATE', updated(id, nick='new'))
+        w.chunk(cache=True)
+        await settle()
+        guild = w.client.get_guild(1)
+        assert guild.get_member(1).nick is None and guild.get_member(2).nick == 'new' and guild.get_member(5) is None
+        assert w.count('member_update', 2) == 0
+        await w.client.close()
+        await first
+
+
+@pytest.mark.parametrize('voice', [False, True])  # If False, users aren't cached either
+@fake_clock
+async def test_user_changes_before_the_member_is_cached(voice):
+    async with World(1, **caching(voice=voice)) as w:
+        await w.log_in()
+        first = w.chunk(cache=False)
+        await settle()
+        await w.answer(w.requests()[0], ids=[1, 2], count=2)
+        updates = []
+        w.state.dispatch, dispatch = lambda *args: (updates.append(args), dispatch(*args)), w.state.dispatch
+        for _ in range(2):
+            await w.emit('GUILD_MEMBER_UPDATE', updated(2, NEW_USER))
+        w.chunk(cache=True)
+        await settle()
+        user = w.client.get_guild(1).get_member(2)
+        assert (user.name, user.global_name, user.avatar.key) == ('new name', 'new global name', 'new')
+        assert user.avatar_decoration_sku_id == 7
+        assert user.primary_guild.tag == 'NEW'
+        assert [(args[1].name, args[2].name) for args in updates if args[0] == 'user_update'] == [('u2', 'new name')]
+        await w.client.close()
+        await first
+
+
+@pytest.mark.parametrize('order', ['cached first', 'received first'])
+@pytest.mark.parametrize('event', ['GUILD_MEMBER_UPDATE', 'PRESENCE_UPDATE'])
+@fake_clock
+async def test_change_reaches_a_received_member_besides_the_cached_one(event, order):
+    """With voice-only caching, the cached member goes away and chunk(cache=True) then caches the received one."""
+    async with World(1, **caching(voice=True)) as w:
+        await w.log_in(channels=[payloads.channel(VOICE, type=2, bitrate=64000, user_limit=0)])
+        guild = w.client.get_guild(1)
+        first = w.chunk(cache=False)
+        await settle()
+        request = w.requests()[0]
+        if order == 'cached first':
+            await w.emit('VOICE_STATE_UPDATE', voice_state(2, VOICE))
+        await w.answer(request, ids=[1, 2], count=2)
+        if order == 'received first':
+            await w.emit('VOICE_STATE_UPDATE', voice_state(2, VOICE))
+        cached = guild.get_member(2)
+        assert cached is not None
+
+        if event == 'GUILD_MEMBER_UPDATE':
+            await w.emit(event, updated(2, NEW_USER, nick='new'))
+        else:
+            await w.emit(event, presence(2, discriminator='0', **NEW_USER))
+        # One of each, although there are two members
+        assert w.count('user_update', 2, 2) == 1
+        assert w.count('member_update' if event == 'GUILD_MEMBER_UPDATE' else 'presence_update', 2, 2) == 1
+
+        await w.emit('VOICE_STATE_UPDATE', voice_state(2, None))
+        assert guild.get_member(2) is None
+        second = w.chunk(cache=True)
+        await settle()
+        new = guild.get_member(2)
+        assert new is not cached
+        assert (new.name, new.global_name, new.primary_guild.tag) == ('new name', 'new global name', 'NEW')
+        if event == 'GUILD_MEMBER_UPDATE':
+            assert new.nick == 'new'
+        else:
+            assert new.status is discord.Status.idle and new.activity.name == 'a game'
+        await w.answer(request, ids=[3], index=1, count=2)
+        assert new in await first and new in await second
+
+
+@pytest.mark.parametrize('changed', [False, True])
+@fake_clock
+async def test_presence_of_a_received_member(changed):
+    """Nobody has cached the member yet, nor the user."""
+    async with World(1, **caching()) as w:
+        await w.log_in()
+        first = w.chunk(cache=False)
+        await settle()
+        await w.answer(w.requests()[0], ids=[1, 2], count=2)
+        for id in (2, 5):  # The answer doesn't have 5
+            await w.emit('PRESENCE_UPDATE', presence(id, **({'discriminator': '0', **NEW_USER} if changed else {})))
+        w.chunk(cache=True)
+        await settle()
+        guild = w.client.get_guild(1)
+        new = guild.get_member(2)
+        assert new.status is discord.Status.idle and new.activity.name == 'a game'
+        assert new.name == ('new name' if changed else 'u2')
+        assert guild.get_member(1).status is discord.Status.offline and guild.get_member(5) is None
+        assert w.count('user_update', 2, 2) == changed and w.count('presence_update', 2, 2) == 0
+        await w.client.close()
+        await first
+
+
+@pytest.mark.parametrize('voice', [False, True])
+@pytest.mark.parametrize('cache', [False, True])
+@fake_clock
+async def test_member_joins_before_the_end_of_the_answer(cache, voice):
+    """2 leaves and joins again. 4 joins, and Discord's answer has it too. `cache` is that of the first call."""
+    async with World(1, **caching(voice=voice)) as w:
+        await w.log_in()
+        first = w.chunk(cache=cache)
+        await settle()
+        request = w.requests()[0]
+        await w.answer(request, ids=[1, 2], count=2)
+        await removed(w, 2)
+        for id in (2, 4):
+            await w.emit('GUILD_MEMBER_ADD', member(id, nick='joined'))
+        await w.emit('GUILD_MEMBER_UPDATE', updated(2, nick='new'))
+        second = w.chunk(cache=True)
+        await settle()
+        await w.answer(request, ids=[3, 4], index=1, count=2)
+        for task in (first, second):
+            assert sorted(m.id for m in await task) == [1, 2, 3, 4]
+        guild = w.client.get_guild(1)
+        assert [guild.get_member(id) is not None for id in (1, 2, 3, 4)] == [True] * 4
+        assert guild.get_member(2).nick == 'new' and guild.get_member(4).nick == 'joined'
+        assert [m.nick for m in await first if m.id == 4] == ['joined']
+        assert w.count('member_join', 2) == w.count('member_join', 4) == 1
+
+
+@fake_clock
+async def test_known_member_joins_again():
+    """Voice has cached the member before the GUILD_MEMBER_ADD."""
+    async with World(1, **caching(voice=True)) as w:
+        await w.log_in(channels=[payloads.channel(VOICE, type=2, bitrate=64000, user_limit=0)])
+        first = w.chunk(cache=False)
+        await settle()
+        await w.answer(w.requests()[0], ids=[1, 2], count=2)
+        await removed(w, 2)
+        await w.emit('VOICE_STATE_UPDATE', voice_state(2, VOICE))
+        await w.emit('GUILD_MEMBER_ADD', member(2))
+        await w.emit('VOICE_STATE_UPDATE', voice_state(2, None))
+        w.chunk(cache=True)
+        await settle()
+        assert w.client.get_guild(1).get_member(2) is not None
+        await w.client.close()
+        assert [m.id for m in await first] == [1, 2]
+
+
+async def send_answer(w, *members, **presences):
+    """The whole answer to the last request."""
+    data = {'members': members, 'chunk_index': 0, 'chunk_count': 1, 'nonce': w.requests()[-1]['nonce'], **presences}
+    await w.emit('GUILD_MEMBERS_CHUNK', {**data, 'members': list(members)})
+
+
+def ask(w, kind, **options):
+    return w.chunk() if kind == 'chunk' else asyncio.create_task(w.client.get_guild(1).query_members('u', **options))
+
+
+@pytest.mark.parametrize('rejoins', [False, True])
+@pytest.mark.parametrize('kind', ['chunk', 'query'])
+@fake_clock
+async def test_member_leaves_before_the_answer(kind, rejoins):
+    """The answer still has them. Without this, the cache would keep a member who isn't in the guild."""
+    async with World(1, **caching(voice=True)) as w:
+        await w.log_in()
+        guild = w.client.get_guild(1)
+        task = ask(w, kind)
+        await settle()
+        await removed(w, 2)
+        if rejoins:
+            await w.emit('GUILD_MEMBER_ADD', member(2, nick='joined'))
+        await send_answer(w, member(2, nick='before leaving'), member(3))
+        # The result of query_members() doesn't get those who join
+        expected = {2: 'joined', 3: None} if rejoins and kind == 'chunk' else {3: None}
+        assert {m.id: m.nick for m in await task} == expected
+        assert {m.id: m.nick for m in guild.members if m.id != BOT} == expected
+
+
+@pytest.mark.parametrize('kind', ['chunk', 'query'])
+@fake_clock
+async def test_cached_member_is_out_of_date(kind):
+    """The events of an unavailable guild are lost. The result has what Discord answered, and the cache keeps its member."""
+    async with World(1, chunk_guilds_at_startup=False) as w:
+        await w.log_in()
+        guild = w.client.get_guild(1)
+        await w.emit('GUILD_MEMBER_ADD', member(2, nick='old'))
+        await w.down(1)
+        await w.up(1, members=2)
+        cached = guild.get_member(2)
+        task = ask(w, kind)
+        await settle()
+        await send_answer(w, member(2, nick='new'))
+        assert [m.nick for m in await task] == ['new']
+        assert guild.get_member(2) is cached and cached.nick == 'old'
+
+
+@pytest.mark.parametrize('before', ['offline', 'dnd'])
+@fake_clock
+async def test_query_with_presences_for_a_cached_member(before):
+    """The result has the presence that Discord answered. The cached member changes only with the event."""
+    async with World(1, chunk_guilds_at_startup=False) as w:
+        await w.log_in()
+        cached = []
+        w.state.dispatch, dispatch = lambda *args: (cached.append(args), dispatch(*args)), w.state.dispatch
+        await w.emit('GUILD_MEMBER_ADD', member(2))
+        if before != 'offline':
+            await w.emit('PRESENCE_UPDATE', {**presence(2), 'status': before})
+        cached.clear()
+        task = ask(w, 'query', presences=True)
+        await settle()
+        await send_answer(w, member(2), presences=[presence(2)])
+        assert [m.status for m in await task] == [discord.Status.idle]
+        await w.emit('PRESENCE_UPDATE', presence(2))
+        updates = [(old.raw_status, new.raw_status) for name, old, new in cached if name == 'presence_update']
+        assert updates == [(before, 'idle')]
+
+
+@pytest.mark.parametrize('kind', [None, 'chunk', 'query'])
+@fake_clock
+async def test_user_update_does_not_depend_on_an_open_request(kind):
+    """The user is known, but not as a member of the guild."""
+    async with World(1, **caching(voice=True)) as w:
+        await w.log_in()
+        user = w.state.store_user(member(2)['user'])
+        if kind:
+            ask(w, kind)
+            await settle()
+        await w.emit('GUILD_MEMBER_UPDATE', updated(2, NEW_USER))
+        await w.emit('PRESENCE_UPDATE', presence(2, discriminator='0', **NEW_USER))
+        assert w.count('user_update', 2, 2) == 0 and user.name == 'u2'
+        await w.client.close()
+
+
+@fake_clock
+async def test_request_without_an_answer_keeps_only_who_left():
+    """It can stay open for a long time."""
+    async with World(1, **caching()) as w:
+        await w.log_in()
+        task = w.chunk()
+        await asyncio.sleep(3600)
+        request = w.state._chunk_requests[1]
+
+        def sizes():
+            return {name: len(value) for name, value in vars(request).items() if hasattr(value, '__len__')}
+
+        before = sizes()
+        for id in range(100, 200):
+            await w.emit('PRESENCE_UPDATE', presence(id))
+            await w.emit('GUILD_MEMBER_UPDATE', updated(id))
+        assert sizes() == before
+        await removed(w, 100)
+        assert sizes() == {**before, 'left': 1}
+        await w.client.close()
+        assert await task == []
