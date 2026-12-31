@@ -140,6 +140,8 @@ Starting up and loading members:
   :func:`on_ready`.
 - Dispatch the event of a guild that arrives while the members of others load, and
   load its members. The guild was ignored.
+- End :meth:`Guild.chunk` when a shard gets a new session after :func:`on_ready`,
+  and request the members in the new session.
 
 .. _vp2p7p1:
 
