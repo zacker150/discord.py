@@ -604,6 +604,26 @@ async def test_group_cog_with_hybrid_commands(bot):
 # ---- two operations at once
 
 
+async def test_add_cog_is_refused_while_an_override_removes_the_old_cog(bot, gates):
+    class Same(commands.Cog):
+        async def cog_unload(self):
+            if 'unload' in gates.hold:
+                await gates.wait('unload')
+
+        @commands.Cog.listener()
+        async def on_x(self): ...
+
+    await bot.add_cog(Same())
+    gates.hold = {'unload'}
+    first = await gates.start(bot.add_cog(Same(), override=True))
+    second = await outcome(bot.add_cog(Same()))
+    gates.hold = set()
+    gates.release('unload')
+    assert (await outcome(first), second) == ('ok', 'ClientException')
+    await bot.remove_cog('Same')
+    assert registered(bot) == {}
+
+
 async def test_second_add_cog_with_the_same_name_is_refused(bot, gates):
     """If both succeeded, then the checks and listeners of one could never be removed."""
 
