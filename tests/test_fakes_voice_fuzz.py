@@ -103,9 +103,16 @@ def test_audio(nonce, next_nonce, payload, csrc, extension):
 @budget()
 @given(st.floats(0, 1e10), st.floats(0.0001, 10000), st.integers(), st.integers(1, 65535))
 def test_deadlines(start, delay, nonce, tid):
+    deadline = start + delay
+    if hasattr(math, 'nextafter'):
+        before = math.nextafter(deadline, -math.inf)
+    else:
+        # Python 3.8. Positive finite doubles are ordered by their bit patterns.
+        bits = struct.unpack('>Q', struct.pack('>d', deadline))[0]
+        before = struct.unpack('>d', struct.pack('>Q', bits - 1))[0]
     now = [start]
     r = ready(now=lambda: now[0], heartbeat_timeout=delay, transition_timeout=delay, legacy=True)
-    now[0] = math.nextafter(start + delay, -math.inf)
+    now[0] = before
     assert r.tick() == []
     assert r.receive(Frame(3, dict(t=nonce, seq_ack=-1)).wire()) == [Frame(6, dict(t=nonce))]
     assert r.tick() == []
@@ -114,7 +121,7 @@ def test_deadlines(start, delay, nonce, tid):
     now[0] = start
     r = ready(now=lambda: now[0], transition_timeout=delay, legacy=True)
     r.dave.prepare(tid, 0)
-    now[0] = math.nextafter(start + delay, -math.inf)
+    now[0] = before
     assert r.tick() == []
     now[0] = start + delay
     assert r.tick() == [Frame(22, dict(transition_id=tid), 1)]

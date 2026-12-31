@@ -206,8 +206,28 @@ async def test_move_during_hold(gate):
             await ws.send_str(select())
         server.place.join(101)
         server.gates[gate].set()
-        assert (await asyncio.wait_for(ws.receive(), 5)).data == 4006
+        assert (await asyncio.wait_for(ws.receive(), 5)).data == (4006 if gate == 'handshake' else 4022)
         assert not server.rules.authenticated
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('memory', [True, False])
+@pytest.mark.parametrize('target', [101, None])
+@pytest.mark.parametrize('others_stay, code', [(True, 4014), (False, 4022)])
+async def test_departure(memory, target, others_stay, code):
+    """The old channel determines the close code (specs/discord-behaviour.md, Voice)."""
+    async with VoiceServer(memory=memory) as server:
+        server.place.join(100)
+        ws = await server.connect('wss://' + server.endpoint + '/?v=8')
+        await ws.receive()
+        await ws.send_str(login(server.place))
+        await ws.receive()
+        server.place.join(100)
+        assert server.link.authenticated
+        server.place.join(target, others_stay=others_stay)
+        msg = await asyncio.wait_for(ws.receive(), 5)
+        assert msg.type == aiohttp.WSMsgType.CLOSE and msg.data == code
+        await ws.close()
 
 
 @pytest.mark.asyncio
