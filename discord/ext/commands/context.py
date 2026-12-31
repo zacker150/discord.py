@@ -1135,10 +1135,22 @@ class Context(discord.abc.Messageable, Generic[BotT]):
             'poll': MISSING if poll is None else poll,
         }
 
-        if self.interaction.response.is_done():
+        response = None
+        may_follow_up = self.interaction.response._allows_public_followup
+        if not self.interaction.response.is_done():
+            try:
+                response = await self.interaction.response.send_message(**kwargs)
+            except discord.HTTPException:
+                # A followup may be public even if it asks to be ephemeral
+                if ephemeral or not may_follow_up():
+                    raise
+                # The refused request may have read the files already
+                for f in files or ([file] if file is not None else []):
+                    f.reset()
+
+        if response is None:
             msg = await self.interaction.followup.send(**kwargs, wait=True)
         else:
-            response = await self.interaction.response.send_message(**kwargs)
             if not isinstance(response.resource, discord.InteractionMessage):
                 msg = await self.interaction.original_response()
             else:

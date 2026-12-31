@@ -45,6 +45,8 @@ Answering interactions:
   the command's own error handler raises.
 - Raise :exc:`InteractionResponded` if a message or modal of another task is accepted
   while the request is under way. It is an :exc:`HTTPException` too, as before.
+- |commands| Send a public :meth:`Context.send <.ext.commands.Context.send>` as a
+  follow-up if another task responds to the interaction first. The message was lost.
 
 The fork requires Python 3.10 or newer and validates CI on Python 3.14.
 Install the ``voice`` extra for DAVE support. Free-threaded Python is not yet

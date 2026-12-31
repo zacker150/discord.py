@@ -808,12 +808,15 @@ class InteractionResponse(Generic[ClientT]):
 
     __slots__: Tuple[str, ...] = (
         '_response_type',
+        '_private_defer',
         '_parent',
     )
 
     def __init__(self, parent: Interaction[ClientT]):
         self._parent: Interaction[ClientT] = parent
         self._response_type: Optional[InteractionResponseType] = None
+        # The accepted response is a private defer.
+        self._private_defer: bool = False
 
     def is_done(self) -> bool:
         """:class:`bool`: Indicates whether an interaction response has been done before.
@@ -826,6 +829,11 @@ class InteractionResponse(Generic[ClientT]):
     def type(self) -> Optional[InteractionResponseType]:
         """:class:`InteractionResponseType`: The type of response that was sent, ``None`` if response is not done."""
         return self._response_type
+
+    def _allows_public_followup(self) -> bool:
+        # Whether Context can send a public answer as a followup, because some response was accepted.
+        # The first followup after a private defer is always private, and belongs to whoever deferred.
+        return self._response_type is not None and not self._private_defer
 
     async def _respond(
         self, type: InteractionResponseType, params: MultipartParameters, *, private_defer: bool = False
@@ -853,6 +861,7 @@ class InteractionResponse(Generic[ClientT]):
                     raise _InteractionRespondedHTTPException(parent, e) from e
             raise
         self._response_type = type
+        self._private_defer = private_defer
         return data
 
     async def defer(
