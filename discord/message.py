@@ -2175,7 +2175,6 @@ class Message(PartialMessage, Hashable):
         'purchase_notification',
         'message_snapshots',
         '_pinned_at',
-        '__weakref__',
     )
 
     if TYPE_CHECKING:

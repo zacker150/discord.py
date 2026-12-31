@@ -110,11 +110,7 @@ This is what each name in `Fixed` stands for.
 - `KeyRecomputed`: the built-in `MaxConcurrency.acquire(ctx)` remembers the limiter and the key in the context, and
   `release(ctx)` takes them from there. With a plain message, `release` computes the key.
 - `ExtraRelease` and `OverrideLeaks` have one fix: each acquired slot has one record (`_Slot`), and each invocation owns
-  at most one of them. `MaxConcurrency.acquire` makes the record and keeps it with the message, which a `Context` and its
-  copies share. `release` takes the record away. A command remembers the messages that invoked it, as long as they
-  exist, and makes them known to its limiter, also to a new one from `Command.update`. For such a message without a slot,
-  because it was refused, failed a check, was cancelled or has given the slot back, `release` does nothing. For any other
-  message, it goes by the key: a command without a limit can release what another message acquired.
+  at most one of them. `MaxConcurrency.acquire` makes the record, and `release` takes it away.
   `Command.invoke`, `Group.invoke` and `_invoke_with_namespace` run as an `_Invocation`. A context variable says which
   one runs, not the `Context`: a hook, callback or override of `prepare` can invoke other commands with the same
   `Context`. The first slot of the command's own limiter that is acquired for the invocation is its own, no matter if
@@ -123,8 +119,14 @@ This is what each name in `Fixed` stands for.
   an override started was still waiting, it is given back at once. After the end the invocation keeps no `Context`.
   A call of `Command.prepare` that is not the one of the running invocation, for example in a hook, a check or for
   another `Context`, gives the slot to its caller, who has to release it.
-  A release by hand takes the slots in this order: one that the running invocation acquired by hand, the invocation's
-  own one, one of an invocation that has ended, one of another running invocation. The latest goes first.
+  The slot of an invocation belongs to its `Context`. Only this `Context`, its message or the end of the invocation
+  releases it. A slot that was acquired by hand belongs to the message. Another message with the same key can release it
+  too, but not with the `Context` of a command that has this limiter. So `release(ctx)` frees nothing for a use that was
+  refused, failed a check, was cancelled or has given its slot back.
+  If a message has several slots, those of the running invocation go first, and of these the ones that were acquired by
+  hand. The latest goes first.
+  Python can collect a task that waits for something nobody refers to. Its cleanup then runs while another invocation is
+  the current one, and leaves the context variable alone.
 - `UpdateDropsLimiter`: `update` keeps the limiter and the cooldown, unless it gets a new one as an argument. After a
   replacement, whoever holds a slot of the old limiter gives it back there. The `SharedLimiter` fix needs this as well:
   otherwise `update` would bring back the limiter below `@command`, which all instances share.
@@ -163,6 +165,8 @@ repository with `python -m pytest tests`.
 ### Behavior that differs from `6a4a72e4`
 
 - Waiting commands run in the order they came. A new one does not get a free slot before them.
+- A command can not free the slot of somebody else's running use by releasing with its own message. It can still free one
+  that was acquired by hand.
 
 ### Known limits
 
@@ -176,11 +180,16 @@ repository with `python -m pytest tests`.
 - An override of `prepare` that calls `acquire` itself, on a subclass of `MaxConcurrency` whose `acquire` does not call
   the one of the base class, has to release the slot itself. The library does not learn of that call. With the library's
   own `prepare`, such a subclass gets its slots back.
-
-- `release` by hand without a slot still frees one with the same key in two cases, as on `6a4a72e4`. The limiter is a
-  subclass whose `acquire` does not call the one of the base class. Or the message is not a `discord.Message`, but an
-  object that cannot be referenced weakly. An error handler runs after the invocation has ended, and by then nothing
-  could tell that such an object got no slot, unless the limiter kept it for good.
+- `release` with the bare message of a use without a slot can free a slot that somebody acquired by hand under the same
+  key. With the `Context` it can not, if the command has this limiter.
+- If `acquire` is called by hand and refuses, a `release` after it can also free a slot that somebody else acquired by
+  hand, as on `6a4a72e4`. It looks the same as a command that unlocks what another one has locked.
+- If a command invokes another one with a new `Context` of the same message, `release` with the bare message also finds
+  the slot of the outer one. With the new `Context` it does not.
+- If code releases the slot of an invocation and acquires another one for the same `Context`, the end of the invocation
+  gives back that one.
+- A subclass of `MaxConcurrency` that replaces `acquire` without calling the one of the base class has to replace
+  `release`, too.
 
 ## Looked like bugs, but aren't
 

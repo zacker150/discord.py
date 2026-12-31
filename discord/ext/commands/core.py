@@ -47,7 +47,6 @@ from typing import (
     TypedDict,
 )
 import re
-import weakref
 
 import discord
 
@@ -55,7 +54,16 @@ from ._types import _BaseCommand, CogT
 from .cog import Cog
 from .context import Context
 from .converter import Greedy, run_converters
-from .cooldowns import BucketType, Cooldown, CooldownMapping, DynamicCooldownMapping, MaxConcurrency, _Slot, _invocation
+from .cooldowns import (
+    BucketType,
+    Cooldown,
+    CooldownMapping,
+    DynamicCooldownMapping,
+    MaxConcurrency,
+    _invocation,
+    _run_as,
+    _Slot,
+)
 from .errors import *
 from .parameters import Parameter, Signature
 from discord.app_commands.commands import NUMPY_DOCSTRING_ARG_REGEX
@@ -262,85 +270,72 @@ def wrap_callback(coro: Callable[P, Coro[T]], /) -> Callable[P, Coro[Optional[T]
 class _Invocation:
     """One invocation of a command. It owns one max_concurrency slot, and gives it back at the end if nobody did before."""
 
-    __slots__ = ('command', 'ctx', 'direct', 'slot', 'checking', 'releasing', 'expecting', '_previous')
+    __slots__ = ('command', 'ctx', 'slot', 'releasing', '_previous')
 
-    def __init__(self, command: Command[Any, ..., Any], ctx: Context[Any], *, direct: bool = False) -> None:
+    def __init__(self, command: Command[Any, ..., Any], ctx: Context[Any]) -> None:
         # None after the end, since tasks that were started meanwhile keep the invocation
         self.command: Optional[Command[Any, ..., Any]] = command
         self.ctx: Optional[Context[Any]] = ctx
-        # Only a call of Command.prepare, whose caller gets the slots and has to release them
-        self.direct: bool = direct
         self.slot: Optional[_Slot] = None
-        # Until Command.prepare is done with the checks, each slot belongs to them
-        self.checking: bool = False
         self.releasing: bool = False
-        # Whether a call of Command.prepare is the one of this invocation. The callers of others have to release
-        self.expecting: bool = False
         self._previous: Optional[_Invocation] = None
 
     async def __aenter__(self) -> Self:
         self._previous = _invocation.get()
         _invocation.set(self)
-        if self.command is not None and self.ctx is not None:
-            self.command._remember(self.ctx.message)
         return self
 
     async def __aexit__(self, *args: Any) -> None:
         try:
             await self.end()
         finally:
-            _invocation.set(self._previous)
+            # Not if this is garbage that Python collects while another invocation runs
+            if _invocation.get() is self:
+                _invocation.set(self._previous)
             self._previous = None
 
     async def end(self) -> None:
         if self.ctx is not None:
+            ctx, self.ctx = self.ctx, None
             try:
-                await self.release(self.ctx)
+                await self.release(ctx)
             finally:
-                self.command = self.ctx = None
-
-    def is_for(self, message: Union[Message, Context[Any]]) -> bool:
-        return self.ctx is not None and self.ctx.message == (message.message if isinstance(message, Context) else message)
-
-    async def prepare(self) -> None:
-        self.expecting = True
-        try:
-            await self.command.prepare(self.ctx)  # type: ignore
-        finally:
-            self.expecting = False
+                self.command = None
 
     @property
-    def holder(self) -> Optional[_Invocation]:
-        """The invocation that slots which are acquired by hand now belong to."""
-        return self if not self.direct else self._previous and self._previous.holder
+    def has_slot(self) -> bool:
+        return self.slot is not None and self.slot.taken
 
-    def hand_over(self) -> None:
-        if self.slot is not None:
-            self.slot.invocation, self.slot = self.holder, None
+    def needs_slot(self, limiter: Optional[MaxConcurrency], message: Union[Message, Context[Any]]) -> bool:
+        """Whether a slot that is acquired now, or a call of Command.prepare, is the one of this invocation."""
+        if self.ctx is None or self.has_slot or self.command._max_concurrency is not limiter:  # type: ignore
+            return False
+        return self.ctx.message is (message.message if isinstance(message, Context) else message)
 
-    def expects(self, command: Command[Any, ..., Any], ctx: Context[Any]) -> bool:
-        return self.expecting and self.slot is None and self.command is command and self.is_for(ctx)
-
-    def acquired(self, slot: _Slot) -> None:
-        # Whoever acquires another one has to release it
-        if self.slot is None and not self.checking:
-            self.slot = slot
-            slot.invocation = self
+    async def prepare(self) -> None:
+        try:
+            await self.command.prepare(self.ctx)  # type: ignore
+        except:
+            # Before the error handler, which can start something else with the same Context
+            await self.end()
+            raise
 
     async def acquire(self, limiter: MaxConcurrency, ctx: Context[Any]) -> None:
-        await limiter.acquire(ctx)
-        if self.slot is None:
+        before = self.slot
+        with _run_as(self):
+            await limiter.acquire(ctx)
+        if self.slot is before:
             # A subclass that does not call the acquire of MaxConcurrency
-            self.slot = _Slot(limiter, self)
-        if self.ctx is None:
-            # A task that an override of prepare started waited here until after the end
-            await self.release(ctx)
+            self.slot = _Slot(limiter, None, None, self)
+            if self.ctx is None:
+                await self.release(ctx)
 
     async def release(self, ctx: Context[Any]) -> None:
-        if self.slot is not None:
+        if self.has_slot:
             self.releasing = True
             try:
-                await self.slot.limiter.release(ctx.message)
+                with _run_as(self):
+                    await self.slot.limiter.release(ctx.message)  # type: ignore
             finally:
                 self.releasing = False
                 self.slot = None
@@ -490,7 +485,6 @@ class Command(_BaseCommand, Generic[CogT, P, T]):
     """
 
     __original_kwargs__: Dict[str, Any]
-    _messages: weakref.WeakSet[Message]
 
     def __new__(cls, *args: Any, **kwargs: Any) -> Self:
         # if you're wondering why this is done, it's because we need to ensure
@@ -506,8 +500,6 @@ class Command(_BaseCommand, Generic[CogT, P, T]):
         # while it's in movement, but for now this is the cheapest and
         # fastest way to do what we want.
         self.__original_kwargs__ = kwargs.copy()
-        # Also kept by update
-        self._messages = weakref.WeakSet()
         return self
 
     def __init__(
@@ -694,22 +686,10 @@ class Command(_BaseCommand, Generic[CogT, P, T]):
         checks = self.checks.copy()
         cog = self.cog
         self.__init__(self.callback, **dict(self.__original_kwargs__, **kwargs))
-        for message in list(self._messages):
-            self._remember(message)
         self.cog = cog
         # Checks of decorators below the command take precedence over kwargs
         if 'checks' not in kwargs or hasattr(self.callback, '__commands_checks__'):
             self.checks = checks
-
-    def _remember(self, message: Message) -> None:
-        """Lets a release by hand free nothing if the invocation with this message got no slot."""
-        try:
-            self._messages.add(message)
-        except TypeError:
-            # Something else that cannot be referenced weakly
-            return
-        if isinstance(self._max_concurrency, MaxConcurrency):
-            self._max_concurrency._get_slots(message)
 
     async def __call__(self, context: Context[BotT], /, *args: P.args, **kwargs: P.kwargs) -> T:
         """|coro|
@@ -1069,21 +1049,25 @@ class Command(_BaseCommand, Generic[CogT, P, T]):
         ctx.command = self
 
         invocation = _invocation.get()
-        if invocation is not None and invocation.expects(self, ctx):
+        if invocation is not None and invocation.command is self and invocation.needs_slot(self._max_concurrency, ctx):
             await self._prepare(ctx, invocation)
         else:
-            async with _Invocation(self, ctx, direct=True) as invocation:
+            outer, invocation = invocation, _Invocation(self, ctx)
+            try:
                 await self._prepare(ctx, invocation)
-                invocation.hand_over()
+                if invocation.slot is not None:
+                    # Whoever called this has to release it
+                    invocation.slot.invocation, invocation.slot = outer, None
+            finally:
+                await invocation.end()
 
     async def _prepare(self, ctx: Context[BotT], invocation: _Invocation, /) -> None:
-        expected, invocation.expecting = invocation.expecting, False
-        invocation.checking = True
-        try:
+        # Slots that a check acquires are its own
+        with _run_as(None):
             if not await self.can_run(ctx):
                 raise CheckFailure(f'The check functions for command {self.qualified_name} failed.')
 
-            invocation.checking = False
+        try:
             if self._max_concurrency is not None:
                 await invocation.acquire(self._max_concurrency, ctx)
 
@@ -1096,12 +1080,8 @@ class Command(_BaseCommand, Generic[CogT, P, T]):
 
             await self.call_before_hooks(ctx)
         except:
-            invocation.checking = False
             await invocation.release(ctx)
             raise
-        finally:
-            # An override can release and prepare again
-            invocation.expecting = expected
 
     def is_on_cooldown(self, ctx: Context[BotT], /) -> bool:
         """Checks whether the command is currently on cooldown.
