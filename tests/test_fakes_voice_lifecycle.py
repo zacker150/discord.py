@@ -917,9 +917,11 @@ async def test_session_with_a_call_ends():
 
 
 @pytest.mark.asyncio
-async def test_client_closes_during_a_call(caplog):
+@pytest.mark.parametrize('paused', [False, True])
+async def test_client_closes_during_a_call(caplog, paused):
     caplog.set_level('DEBUG', 'discord.voice_state')
-    async with both_gateways() as (_, voice, _):
-        pass
+    async with both_gateways() as (server, voice, _):
+        if paused:
+            server.wires[-1].pause()
     assert voice.place.channel is None
     assert 'Timed out waiting for voice disconnection confirmation' not in caplog.messages

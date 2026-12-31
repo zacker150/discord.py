@@ -1022,14 +1022,10 @@ class Wire:
     def pause(self):
         """Leave what the client sends unread from now on, even a close frame, as a server that hangs does."""
         self.paused = asyncio.Event()
-        if self.transport:
-            self.transport.pause_reading()
 
     def resume(self):
         if self.paused:
             self.paused.set()
-            if self.transport and not self.transport.is_closing():
-                self.transport.resume_reading()
 
     async def unpause(self):
         if self.paused:
