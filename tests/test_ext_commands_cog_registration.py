@@ -647,6 +647,23 @@ async def test_second_add_cog_with_the_same_name_is_refused(bot, gates):
     await bot.add_cog(Same())
 
 
+async def test_cancellation_during_the_undo_of_add_cog(bot, gates):
+    """The task has to end as cancelled, not with the error of add_cog."""
+
+    class Slow(commands.Cog):
+        async def cog_unload(self):
+            await gates.wait('unload')
+
+        @commands.command()
+        async def taken(self, ctx): ...
+
+    bot.add_command(text_command)
+    task = await gates.start(bot.add_cog(Slow()))
+    await gates.until('unload')
+    await cancel(task)
+    assert registered(bot) == {'commands': ['taken']}
+
+
 # ---- the arguments guild and guilds
 
 
