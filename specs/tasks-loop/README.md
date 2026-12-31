@@ -12,6 +12,7 @@ the library no longer has.
 | `*.cfg` | One setup per check, see "Configs". |
 | `../../tests/test_ext_tasks_loop.py` | Tests for each fixed bug, and for behavior that looked like a bug but has to stay. |
 | `../../tests/fakes/clock.py` | An event loop whose clock jumps to the next timer, for these tests. Only the clock is fake. |
+| `../../tests/test_ext_tasks_end_to_end.py` | Loops in cogs of a real `Bot` that is connected to the fake Discord of `tests/fakes`. |
 
 ## What is modeled
 
@@ -67,7 +68,7 @@ Lines are those of the original library. Each bug has a config of the same name.
 | StaleCount | The next run skips past `count` and never ends (or ends early) | `after_loop` raises or is cancelled, so the iteration number is kept | 281-285 | high | same | CountExact | yes |
 | RetryWaits | The retry happens at the next scheduled time, and then the body runs twice in a row | a handled error (such as `OSError`) in a `time=` loop | 222 | high | skip the scheduled sleep after a failure | RetryAfterBackoff | yes |
 | DoubleRestart | The older arguments win, and a `RuntimeError` appears in an asyncio callback | two `restart()` calls in a row, or `start()` just before the restart happens | 465-468 | low | keep one pending restart, the newest | NewestRestartWins | yes |
-| RestartOutlivesCancel | The loop runs on | `cancel()` or `stop()` after `restart()`, for example a cog that is unloaded | 417-468 | high | both drop the pending restart | NoRunAfterCancel | no |
+| RestartOutlivesCancel | The loop runs on | `cancel()` or `stop()` after `restart()`, for example a cog that is unloaded | 417-468 | high | both drop the pending restart | NoRunAfterCancel | yes |
 | RestartLost | `restart()` does nothing and the loop stays dead | `restart()` while `after_loop` cleans up after a cancel | 470 | high | register the restart, only skip the second cancel | RestartHappens | no |
 | StaleStop | The next run ends without running the body | `start()`, `stop()`, `cancel()` in a row, or `after_loop` raises after `stop()` | 281-286, 386 | medium | `start()` clears the flag | StopOnlyWhenAsked | no |
 | StopExtraRun | The body runs once more, up to a day later | `stop()` while the loop sleeps | 222-251 | medium | check the flag right before the body, except for a retry | StopIsFinal | no |
@@ -87,6 +88,7 @@ counts as a bug here because the new interval never had those iterations, and th
 - After an error in `after_loop`, the next run starts fresh: `cancel()`, `restart()`, `stop()` and `count` work.
 - A failed iteration of a `time=` loop is retried within seconds instead of at the next scheduled time.
 - The newest of several `restart()` and `start()` calls wins.
+- `cancel()` and `stop()` also drop a restart that has not happened yet.
 
 ## Known limits, also with every fix
 

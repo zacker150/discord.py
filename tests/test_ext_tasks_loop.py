@@ -400,3 +400,26 @@ def test_start_between_the_end_of_the_task_and_the_restart():
         assert ran == ['mine'] and not loop.errors, f'ran with {ran}; asyncio logged {loop.errors}'
 
     run(scenario)
+
+
+# RestartOutlivesCancel
+
+
+@pytest.mark.parametrize('method', ['cancel', 'stop'])
+def test_cancel_or_stop_after_restart_wins(method):
+    async def scenario(loop):
+        ran = []
+
+        @tasks.loop(seconds=5)
+        async def job():
+            ran.append(loop.time())
+
+        job.start()
+        await settle()
+        ran.clear()
+        job.restart()
+        getattr(job, method)()
+        await asyncio.sleep(60)
+        assert not ran and not job.is_running(), f'the loop still runs: {len(ran)} iterations since {method}()'
+
+    run(scenario)
