@@ -1342,6 +1342,59 @@ async def test_error_from_just_before_close_does_not_make_start_raise(world):
     assert client.closes == 1
 
 
+# CloseStopsOnError: closing stops halfway if a cleanup raises
+
+
+@pytest.mark.asyncio
+async def test_closing_goes_on_if_a_cleanup_raises(world):
+    async def fail():
+        raise ValueError('unload failed')
+
+    client, task = await started(world)
+    await clean_up_with(client, fail)
+    with pytest.raises(ValueError, match='unload failed'):
+        await close(client)
+
+    await ended(task, 'start() to return')  # the error was for the caller of close()
+    await all_closed(world)
+    assert close_codes(world) == [1000, 1000]
+    assert all(session.closed for session in world.http_sessions)
+    assert not client.is_ready()
+
+
+@pytest.mark.asyncio
+async def test_closing_goes_on_if_it_is_cancelled(world, monkeypatch):
+    # Every task is cancelled while a shard waits for Discord's close frame, as at the end of asyncio.run()
+    client, task = await started(world)
+    first = await wait_for_close_frame(world, monkeypatch, client, 0)
+    closing = asyncio.create_task(client.close())
+    await until(lambda: world.connections[1].closed, 'shard 1 to close')
+    await settle()
+    assert not closing.done()
+
+    client._closing_task.cancel()
+    await until(closing.done, 'close() to end')
+    assert closing.cancelled()
+    assert all(session.closed for session in world.http_sessions)
+    assert not client.is_ready()
+    await ended(task, 'start() to return')
+    await first.abort()
+
+
+@pytest.mark.asyncio
+async def test_closing_goes_on_if_the_connector_raises(world):
+    class Broken(aiohttp.TCPConnector):
+        async def close(self, **options):
+            await super().close(**options)
+            raise ValueError('close failed')
+
+    client, task = await started(world, connector=Broken(limit=0))
+    with pytest.raises(ValueError, match='close failed'):
+        await close(client)
+    await ended(task, 'start() to return')
+    assert not client.is_ready()
+
+
 # ClearDuringClose: the closing goes on in a client that was cleared meanwhile. The gateway client's fixes cover it
 
 
