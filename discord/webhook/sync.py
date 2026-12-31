@@ -37,7 +37,7 @@ import time
 import re
 
 from urllib.parse import quote as urlquote
-from typing import Any, Dict, List, Literal, Optional, TYPE_CHECKING, Sequence, Tuple, Union, TypeVar, Type, overload
+from typing import Any, Dict, List, Literal, Optional, TYPE_CHECKING, Sequence, Tuple, Union, overload
 import weakref
 
 from .. import utils
@@ -46,7 +46,7 @@ from ..message import Message, MessageFlags
 from ..http import Route, handle_message_parameters
 from ..channel import PartialMessageable, ForumTag
 
-from .async_ import BaseWebhook, _WebhookState
+from .async_ import BaseWebhook, _ResetTimes, _WebhookState
 
 __all__ = (
     'SyncWebhook',
@@ -56,9 +56,6 @@ __all__ = (
 _log = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
-    from typing_extensions import Self
-    from types import TracebackType
-
     from ..file import File
     from ..embeds import Embed
     from ..poll import Poll
@@ -75,8 +72,6 @@ if TYPE_CHECKING:
     )
     from ..types.snowflake import SnowflakeList
 
-    BE = TypeVar('BE', bound=BaseException)
-
     try:
         from requests import Session, Response
     except ModuleNotFoundError:
@@ -85,30 +80,10 @@ if TYPE_CHECKING:
 MISSING: Any = utils.MISSING
 
 
-class DeferredLock:
-    def __init__(self, lock: threading.Lock) -> None:
-        self.lock: threading.Lock = lock
-        self.delta: Optional[float] = None
-
-    def __enter__(self) -> Self:
-        self.lock.acquire()
-        return self
-
-    def delay_by(self, delta: float) -> None:
-        self.delta = delta
-
-    def __exit__(
-        self,
-        exc_type: Optional[Type[BE]],
-        exc: Optional[BE],
-        traceback: Optional[TracebackType],
-    ) -> None:
-        if self.delta:
-            time.sleep(self.delta)
-        self.lock.release()
-
-
 class WebhookAdapter:
+    # Each thread has its own adapter and locks, but a limit holds for all of them
+    _resets = _ResetTimes()
+
     def __init__(self):
         self._locks: weakref.WeakValueDictionary[Any, threading.Lock] = weakref.WeakValueDictionary()
 
@@ -151,8 +126,12 @@ class WebhookAdapter:
         url = route.url
         webhook_id = route.webhook_id
 
-        with DeferredLock(lock) as lock:
+        with lock:
             for attempt in range(5):
+                now = None  # one sleep is enough if it does not move the clock, as in tests that freeze time
+                while now != (now := time.monotonic()) and (delay := self._resets.remaining(bucket, now)):
+                    time.sleep(min(delay, threading.TIMEOUT_MAX))
+
                 for file in files:
                     file.reset(seek=attempt)
 
@@ -195,7 +174,7 @@ class WebhookAdapter:
                                 webhook_id,
                                 delta,
                             )
-                            lock.delay_by(delta)
+                            self._resets.delay_by(bucket, delta, time.monotonic())
 
                         if 300 > response.status_code >= 200:
                             return data
@@ -206,8 +185,8 @@ class WebhookAdapter:
                             fmt = 'Webhook ID %s is rate limited. Retrying in %.2f seconds.'
 
                             retry_after: float = data['retry_after']  # type: ignore
+                            self._resets.delay_by(bucket, retry_after, time.monotonic())
                             _log.warning(fmt, webhook_id, retry_after)
-                            time.sleep(retry_after)
                             continue
 
                         if response.status_code >= 500:

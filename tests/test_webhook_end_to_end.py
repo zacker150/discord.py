@@ -1,0 +1,128 @@
+"""Sends webhook messages with real aiohttp and requests sessions to tests/fakes on 127.0.0.1, with the real clock."""
+
+from __future__ import annotations
+
+import asyncio
+import threading
+import time
+
+import aiohttp
+import pytest
+import requests
+
+import discord
+from fakes.clock import until
+from fakes.http import Bucket, Limits, Rest, server
+
+TOKEN = 'a' * 68
+# asyncio may fire a timer one tick of the clock early. The way to the real Discord takes longer than a tick, but here
+# the request would arrive before the reset. A tick is 15.6 ms on Windows before Python 3.13, and tiny elsewhere.
+LATENCY = 2.5 * time.get_clock_info('monotonic').resolution
+
+both = pytest.mark.parametrize('kind', ['async', 'sync'])
+
+
+class WebhookAPI(Rest):
+    """Discord with one webhook. It accepts `limit` requests per `seconds`, and tells how many are left."""
+
+    webhook_ids = iter(range(5000, 6000))  # The library remembers the limits of a webhook as long as the process runs
+
+    def __init__(self, *faults, limit=1, seconds=0.5):
+        super().__init__(limits=Limits(now=time.monotonic), delay=LATENCY)
+        self.limits.bind(Bucket('webhook', limit, seconds, fixed=True), ('*', '/webhooks/.*'))
+        self.webhook_id = next(self.webhook_ids)
+        self.webhook(self.webhook_id, TOKEN)
+        self.plans.extend(faults)
+
+    @property
+    def statuses(self):
+        return [request.status for request in self.requests]
+
+    @property
+    def texts(self):
+        return [message['content'] for message in self.messages.values()]
+
+
+def running(api):
+    return server(api, now=time.monotonic)
+
+
+async def in_thread(func):
+    """Runs a client in its own thread, since the server needs this one. Returns its result or exception."""
+    loop = asyncio.get_running_loop()
+    done = loop.create_future()
+
+    def run():
+        try:
+            result = func()
+        except Exception as exc:
+            result = exc
+        loop.call_soon_threadsafe(lambda: done.done() or done.set_result(result))
+
+    threading.Thread(target=run, daemon=True).start()
+    return await asyncio.wait_for(done, 30)  # A hang. The machine may be busy.
+
+
+async def send(kind, api, *texts):
+    """A program that sends messages one after the other. Returns None or its error."""
+
+    async def main():
+        async with aiohttp.ClientSession() as session:
+            webhook = discord.Webhook.partial(api.webhook_id, TOKEN, session=session)
+            for text in texts:
+                await webhook.send(text)
+
+    def sync_main():
+        with requests.Session() as session:
+            webhook = discord.SyncWebhook.partial(api.webhook_id, TOKEN, session=session)
+            for text in texts:
+                webhook.send(text)
+
+    return await in_thread(sync_main if kind == 'sync' else lambda: asyncio.run(main()))
+
+
+@both
+@pytest.mark.asyncio
+async def test_messages_keep_to_the_limit(kind):
+    """In one program, and with a new thread and event loop for each message."""
+    api = WebhookAPI(limit=2, seconds=0.3)
+    async with running(api):
+        assert await send(kind, api, '1', '2', '3') is None
+        for text in '456':
+            assert await send(kind, api, text) is None
+    assert api.texts == list('123456')
+    assert api.statuses == [204] * 6
+
+
+@pytest.mark.asyncio
+async def test_simultaneous_messages_keep_to_the_limit():
+    api = WebhookAPI(limit=2, seconds=0.3)
+    async with running(api), aiohttp.ClientSession() as session:
+        webhook = discord.Webhook.partial(api.webhook_id, TOKEN, session=session)
+        await asyncio.wait_for(asyncio.gather(*(webhook.send(text) for text in '123456')), 30)
+    assert api.texts == list('123456')
+    assert api.statuses == [204] * 6
+
+
+@both
+@pytest.mark.asyncio
+async def test_send_returns_before_the_limit_resets(kind):
+    api = WebhookAPI(seconds=3600)  # A send that waits for the reset is a hang
+    async with running(api):
+        assert await send(kind, api, 'hi') is None
+    assert api.texts == ['hi']
+
+
+@pytest.mark.asyncio
+async def test_timeout_of_a_delivered_message():
+    """The timeout is shorter than the limit. The message was delivered, so it is no error, and the next one gets its turn."""
+    api = WebhookAPI(seconds=4)
+    async with running(api), aiohttp.ClientSession() as session:
+        webhook = discord.Webhook.partial(api.webhook_id, TOKEN, session=session)
+        first = asyncio.create_task(webhook.send('1'))
+        await asyncio.wait_for(until(lambda: api.messages), 30)
+        second = asyncio.create_task(webhook.send('2'))
+        await asyncio.wait_for(first, 3)
+        await asyncio.wait_for(second, 30)
+    assert api.texts == ['1', '2']
+    assert api.statuses == [204, 204]

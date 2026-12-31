@@ -1,0 +1,522 @@
+"""Tests how webhooks handle rate limits, errors and interruptions. Discord and the clock are the fakes in tests/fakes.
+
+The sections have the names of the bugs in specs/webhook-ratelimit/README.md.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import itertools
+import json
+import threading
+import time
+import types
+from contextlib import asynccontextmanager
+from unittest import mock
+
+import pytest
+
+import discord
+from discord.webhook import async_ as async_module
+from discord.webhook.async_ import async_context
+from fakes.clock import ThreadClock, fake_clock
+from fakes.http import Bucket, FakeSession, FakeSyncSession, Fault, Limits, Rest
+
+TOKEN = 'a' * 68
+JSON = {'Content-Type': 'application/json'}
+VIA = {**JSON, 'Via': '1.1 google'}  # The library retries a 429 only with this header
+BODY = json.dumps({'id': '1', 'type': 1, 'token': TOKEN})
+# The library remembers the limits of a webhook as long as the process runs. So each test has its own webhook.
+webhook_ids = itertools.count(1000)
+native_sleep = asyncio.sleep
+
+
+def quota(remaining, reset_after):
+    return {**JSON, 'X-Ratelimit-Remaining': str(remaining), 'X-Ratelimit-Reset-After': str(reset_after)}
+
+
+def limited(retry_after, headers=JSON):
+    return 429, {**VIA, **headers}, json.dumps({'retry_after': retry_after, 'message': 'slow down'})
+
+
+class WebhookAPI(Rest):
+    """Discord with one webhook, which accepts `limit` requests in `seconds`.
+
+    The first requests get the given replies instead: a status, an exception, or status, headers and text. They count too.
+    """
+
+    def __init__(self, *replies, limit=1, seconds=None):
+        super().__init__(limits=Limits())
+        self.webhook_id = next(webhook_ids)
+        self.webhook(self.webhook_id, TOKEN)
+        if seconds is not None:
+            self.limits.bind(Bucket('webhook', limit, seconds, fixed=True), ('*', '/webhooks/.*'))
+        for reply in replies:
+            if isinstance(reply, tuple):
+                reply = (*reply[:2], reply[2].encode())
+            self.plans.append(reply if isinstance(reply, Fault) else Fault(reply, after=True))
+
+    @property
+    def sent(self):
+        return [round(request.at - self.clock_epoch, 3) for request in self.requests]
+
+    @property
+    def statuses(self):
+        return [request.status for request in self.requests]
+
+
+@pytest.fixture
+def new_api():
+    """Makes a WebhookAPI. At the end, each one must have given all its replies, and no other errors."""
+    apis = []
+
+    def new(*replies, **options):
+        apis.append(WebhookAPI(*replies, **options))
+        return apis[-1]
+
+    yield new
+    for api in apis:
+        api.assert_clean()
+
+
+def webhook_of(api, webhook_id=None, token=TOKEN):
+    return discord.Webhook.partial(webhook_id or api.webhook_id, token, session=FakeSession(api))
+
+
+def fetch(api):
+    # A plain GET on the webhook: the shortest path into AsyncWebhookAdapter.request.
+    return webhook_of(api).fetch()
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    """The clock of the sync adapter. It starts at 0, and only a sleep moves it forward."""
+    clock = ThreadClock()
+    monkeypatch.setattr('discord.webhook.sync.time', clock)
+    return clock
+
+
+def sync_webhook(api, clock, webhook_id=None, token=TOKEN):
+    session = FakeSyncSession(api, now=clock.monotonic, sleep=clock.sleep)
+    return discord.SyncWebhook.partial(webhook_id or api.webhook_id, token, session=session)
+
+
+def interrupt_once(kind):
+    """For ThreadClock.before_sleep: the first sleep is interrupted."""
+    interrupts = [kind]
+
+    def before_sleep(delay):
+        if interrupts:
+            raise interrupts.pop()
+
+    return before_sleep
+
+
+def during_first_request(webhook, action):
+    """Code that runs inside the first request, such as a response hook or a signal handler."""
+    send, actions = webhook.session.send, [action]
+
+    def send_and_act(*args, **kwargs):
+        response = send(*args, **kwargs)
+        if actions:
+            actions.pop()()
+        return response
+
+    webhook.session.send = send_and_act
+
+
+def in_thread(func, timeout=30.0):
+    """Runs func in a fresh thread. Returns its result or exception, or 'HANG'. The machine may be busy."""
+    box = ['HANG']
+
+    def run():
+        try:
+            box[0] = func()
+        except BaseException as exc:
+            box[0] = exc
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(timeout)
+    return box[0]
+
+
+# -- LeakedLock
+
+
+@fake_clock
+async def test_timeout_does_not_block_a_waiter(new_api):
+    """A call is told that no requests are left, and has a timeout. The next one in line must get its turn."""
+    api = new_api(seconds=5)
+    first = asyncio.create_task(asyncio.wait_for(fetch(api), 1))
+    await asyncio.sleep(0.5)
+    second = asyncio.create_task(fetch(api))
+    await asyncio.wait([first])
+    await second  # Hang
+    assert api.sent == [0, 5] and api.statuses == [200, 200]
+
+
+@fake_clock
+async def test_cancelled_call_does_not_block_its_except_block(new_api):
+    """Nobody else waits: the exception alone keeps the lock of the cancelled call alive."""
+    api = new_api((500, quota(0, 5), BODY), seconds=5)
+    task = asyncio.create_task(fetch(api))
+    await asyncio.sleep(0.5)
+    task.cancel()
+    await asyncio.sleep(1)
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        await fetch(api)  # Hang
+    assert api.statuses == [500, 200]
+
+
+def test_ctrl_c_does_not_block_the_except_block(new_api, clock):
+    """Ctrl-C while the program waits for the limit, then a goodbye message from the except block."""
+    clock.before_sleep = interrupt_once(KeyboardInterrupt)
+    api = new_api(seconds=5)
+    webhook = sync_webhook(api, clock)
+
+    def main():
+        try:
+            webhook.fetch()
+            webhook.fetch()
+        except KeyboardInterrupt:
+            webhook.fetch()
+        return 'said goodbye'
+
+    assert in_thread(main) == 'said goodbye'
+    assert api.statuses == [200, 200]
+
+
+@pytest.mark.parametrize('how', ['cancel', 'error'])
+@pytest.mark.parametrize('point', ['enter', 'body', 'exit', 'wait after 429', 'wait after 5xx', 'wait after reset'])
+def test_first_call_ends_early(monkeypatch, new_api, point, how):
+    """The first call is cancelled, or fails, at each point where it can suspend.
+
+    A second call is cancelled while it waits or runs. A third call must then get through, on time.
+    """
+    # The limit is stored once the body has arrived.
+    limit_known = point not in ('enter', 'body', 'wait after reset')
+    replies = {
+        'wait after 429': limited(5),
+        'wait after 5xx': (503, quota(0, 5), BODY),
+        'wait after reset': ConnectionResetError(10054, 'reset'),
+    }
+    api = new_api(replies.get(point, (200, quota(0, 5), BODY)))
+
+    @fake_clock
+    async def main():
+        loop = asyncio.get_running_loop()
+        reached, forever = asyncio.Event(), asyncio.Event()
+        sent, acquired, released = [], [], []
+
+        async def stop_here(*args, **kwargs):
+            reached.set()
+            if how == 'error':
+                raise RuntimeError(point)
+            await forever.wait()
+
+        class Session(FakeSession):
+            @asynccontextmanager
+            async def request(self, *args, **kwargs):
+                stop_at = None if sent else point
+                sent.append((asyncio.current_task().get_name(), loop.time()))
+                async with super().request(*args, **kwargs) as response:
+                    if stop_at == 'enter':
+                        await stop_here()
+                    if stop_at == 'body':
+                        response.text = stop_here
+                    yield response
+                    if stop_at == 'exit':
+                        await stop_here()
+
+        async def sleep(delay):
+            if point.startswith('wait') and not reached.is_set():
+                await stop_here()
+            await native_sleep(delay)
+
+        acquire, release = asyncio.Lock.acquire, asyncio.Lock.release
+
+        async def record_acquire(lock):
+            await acquire(lock)
+            acquired.append(loop.time())
+
+        monkeypatch.setattr(asyncio.Lock, 'acquire', record_acquire)
+        monkeypatch.setattr(asyncio, 'sleep', sleep)
+        monkeypatch.setattr(asyncio.Lock, 'release', lambda lock: (released.append(loop.time()), release(lock)))
+        webhook = discord.Webhook.partial(api.webhook_id, TOKEN, session=Session(api))
+        first = asyncio.create_task(webhook.fetch(), name='first')
+        await reached.wait()
+        second = asyncio.create_task(webhook.fetch(), name='second')
+        third = asyncio.create_task(webhook.fetch(), name='third')
+        await native_sleep(0)
+        if how == 'cancel':
+            first.cancel()
+        second.cancel()
+        results = await asyncio.gather(first, second, third, return_exceptions=True)
+        await native_sleep(10)
+
+        assert [type(r) for r in results] == [
+            RuntimeError if how == 'error' else asyncio.CancelledError,
+            asyncio.CancelledError,
+            discord.Webhook,
+        ]
+        if limit_known:
+            assert sent == [('first', 0.0), ('third', 5.0)]
+        elif how == 'cancel':
+            assert sent == [('first', 0.0), ('third', 0.0)]
+        else:
+            # The first call was over before the second one started, so the second one could send too.
+            assert sent == [('first', 0.0), ('second', 0.0), ('third', 0.0)]
+        assert len(released) == len(acquired) >= 2  # each call that got the lock released it once
+
+    main()
+
+
+# -- ForgottenDelay
+
+
+@fake_clock
+async def test_timeout_does_not_forget_the_limit(new_api):
+    """The call that was told to wait gives up. The next one must still wait."""
+    api = new_api(limited(5), seconds=5)
+    first = asyncio.create_task(asyncio.wait_for(fetch(api), 1))
+    await asyncio.sleep(0.5)
+    second = asyncio.create_task(fetch(api))
+    with pytest.raises(asyncio.TimeoutError):
+        await first
+    await second
+    assert api.sent == [0, 5] and api.statuses == [429, 200]
+
+
+def test_ctrl_c_does_not_forget_the_limit(new_api, clock):
+    """Ctrl-C ends the wait after a 429. The next request must still wait."""
+    clock.before_sleep = interrupt_once(KeyboardInterrupt)
+    api = new_api(limited(5), seconds=5)
+    webhook = sync_webhook(api, clock)
+
+    def main():
+        try:
+            webhook.fetch()
+        except KeyboardInterrupt:
+            webhook.fetch()
+
+    in_thread(main)
+    assert api.sent == [0, 5] and api.statuses == [429, 200]
+
+
+# -- LateInterrupt: the first reply says "0 requests left", and the interrupt comes in the 1 s backoff after it
+
+
+@fake_clock
+async def test_cancelled_call_ends_at_once(new_api):
+    task = asyncio.create_task(fetch(new_api((500, quota(0, 60), BODY), seconds=60)))
+    await asyncio.sleep(0.5)
+    task.cancel()
+    await asyncio.wait([task])
+    assert asyncio.get_running_loop().time() < 1
+
+
+@pytest.mark.parametrize('kind', [KeyboardInterrupt, SystemExit])
+@pytest.mark.parametrize('reply', [(500, quota(0, 60), BODY), limited(60)], ids=['5xx', '429'])
+def test_interrupted_call_ends_at_once(new_api, clock, reply, kind):
+    """Ctrl-C, or sys.exit() in a signal handler."""
+    clock.before_sleep = interrupt_once(kind)
+    assert isinstance(in_thread(sync_webhook(new_api(reply, seconds=60), clock).fetch), kind)
+    assert clock.monotonic() == 0
+
+
+# -- RetryBeforeReset
+
+
+@fake_clock
+async def test_retry_waits_for_the_reset_async(new_api):
+    api = new_api((500, quota(0, 5), BODY), seconds=5)
+    await fetch(api)
+    assert api.sent == [0, 5] and api.statuses == [500, 200]
+
+
+def test_retry_waits_for_the_reset_sync(new_api, clock):
+    api = new_api((500, quota(0, 5), BODY), seconds=5)
+    in_thread(sync_webhook(api, clock).fetch)
+    assert api.sent == [0, 5] and api.statuses == [500, 200]
+
+
+# -- StaleDelay
+
+
+@fake_clock
+async def test_no_wait_for_a_reset_that_has_passed_async(new_api):
+    """The limit resets during the 1 s backoff after a 5xx, so nothing is left to wait for."""
+    api = new_api((500, quota(0, 0.8), BODY))
+    await fetch(api)
+    assert api.sent == [0, 1]
+    assert asyncio.get_running_loop().time() < 1.1
+
+
+def test_no_wait_for_a_reset_that_has_passed_sync(new_api, clock):
+    in_thread(sync_webhook(new_api((500, quota(0, 0.8), BODY)), clock).fetch)
+    assert clock.monotonic() == 1
+
+
+def test_negative_retry_after_sync(new_api, clock):
+    """The time has passed already: try again at once."""
+    result = in_thread(sync_webhook(new_api(limited(-3)), clock).fetch)
+    assert isinstance(result, discord.SyncWebhook), repr(result)
+
+
+# -- the stored reset times
+
+
+@fake_clock
+async def test_finished_call_returns_at_once_async(new_api):
+    await fetch(new_api(seconds=60))
+    deleted = new_api(seconds=60)
+    deleted.hooks.clear()
+    deleted.expect(404)
+    with pytest.raises(discord.NotFound):
+        await asyncio.wait_for(fetch(deleted), 1)
+    assert asyncio.get_running_loop().time() < 1
+
+
+def test_finished_call_returns_at_once_sync(new_api, clock):
+    assert isinstance(in_thread(sync_webhook(new_api(seconds=60), clock).fetch), discord.SyncWebhook)
+    assert clock.monotonic() == 0
+
+
+def test_no_wait_after_the_last_try(new_api, clock):
+    in_thread(sync_webhook(new_api(*[limited(5)] * 5), clock).fetch)
+    assert clock.monotonic() == 4 * 5
+
+
+@fake_clock
+async def test_waiters_send_one_per_window(new_api):
+    """Three calls start together, and the limit is one request in 5 s. Each one sees what the one before it learned."""
+    api = new_api(seconds=5)
+    await asyncio.gather(*(fetch(api) for _ in range(3)))
+    assert api.sent == [0, 5, 10] and api.statuses == [200] * 3
+
+
+@fake_clock
+async def test_wait_grows_while_waiting(new_api):
+    """While a call waits for the reset, another thread learns a later one. The call waits for that one too."""
+    api = new_api(seconds=5)
+    await fetch(api)
+    task = asyncio.create_task(fetch(api))
+    await asyncio.sleep(2)
+    async_context.get()._resets.delay_by((api.webhook_id, TOKEN), 10, asyncio.get_running_loop().time())
+    await task
+    assert api.sent == [0, 12]
+
+
+@fake_clock
+async def test_limit_is_for_one_id_and_token_async(new_api):
+    api = new_api(seconds=5)
+    other_id = api.webhook(next(webhook_ids), TOKEN)['id']
+    await fetch(api)
+    await webhook_of(api, int(other_id)).fetch()
+    api.expect(401)
+    with pytest.raises(discord.HTTPException):
+        await webhook_of(api, token='wrong').fetch()
+    await fetch(api)
+    assert api.sent == [0, 0, 0, 5] and api.statuses == [200, 200, 401, 200]
+
+
+def test_limit_is_for_one_id_and_token_sync(new_api, clock):
+    api = new_api(seconds=5)
+    other_id = api.webhook(next(webhook_ids), TOKEN)['id']
+    api.expect(401)
+    webhooks = [sync_webhook(api, clock), sync_webhook(api, clock, int(other_id)), sync_webhook(api, clock, token='wrong')]
+
+    def main():
+        for webhook in (*webhooks, webhooks[0]):
+            try:
+                webhook.fetch()
+            except discord.HTTPException as exc:
+                assert exc.status == 401
+
+    assert in_thread(main) is None
+    assert api.sent == [0, 0, 0, 5] and api.statuses == [200, 200, 401, 200]
+
+
+@fake_clock
+async def test_frozen_clock_async(new_api):
+    """Tests of other programs may freeze time.monotonic(). Then a call waits once."""
+    api = new_api(limited(5), seconds=5)
+    with mock.patch.object(time, 'monotonic', lambda: 1000.0):
+        await asyncio.wait_for(fetch(api), 60)
+    assert api.sent == [0, 5]
+
+
+def test_frozen_clock_sync(monkeypatch, new_api, clock):
+    slept = []
+
+    def sleep(delay):
+        slept.append(delay)
+        assert len(slept) < 3
+
+    monkeypatch.setattr('discord.webhook.sync.time', types.SimpleNamespace(monotonic=lambda: 1000.0, sleep=sleep))
+    result = in_thread(sync_webhook(new_api(limited(5)), clock).fetch)
+    assert isinstance(result, discord.SyncWebhook), repr(result)
+    assert slept == [5]
+
+
+def test_wait_longer_than_time_sleep_allows(new_api, clock):
+    """time.sleep raises OverflowError beyond threading.TIMEOUT_MAX."""
+    slept = []
+    clock.before_sleep = slept.append
+    in_thread(sync_webhook(new_api(limited(1e11)), clock).fetch)
+    assert clock.monotonic() == pytest.approx(1e11)
+    assert max(slept) <= threading.TIMEOUT_MAX
+
+
+def test_threads_keep_the_latest_time():
+    """A second thread stores a later time while the first one is between reading and writing."""
+    resets = async_module._ResetTimes()
+    threads = []
+
+    class Times(dict):
+        def get(self, *args):
+            value = super().get(*args)
+            if not threads:
+                threads.append(threading.Thread(target=resets.delay_by, args=('bucket', 60, 0.0)))
+                threads[0].start()
+                threads[0].join(0.5)
+            return value
+
+    resets._times = Times()
+    resets.delay_by('bucket', 5, 0.0)
+    threads[0].join()
+    assert resets.remaining('bucket', 0.0) == 60
+
+
+def test_past_times_are_dropped():
+    resets = async_module._ResetTimes()
+    for n in range(1000):
+        resets.delay_by(n, 5, now=n)
+    assert set(resets._times) == set(range(995, 1000))
+
+
+def test_an_earlier_time_does_not_replace_a_later_one():
+    """The replies of two threads can arrive in any order."""
+    resets = async_module._ResetTimes()
+    resets.delay_by('bucket', 10, now=0.0)
+    resets.delay_by('bucket', 5, now=1.0)
+    assert resets.remaining('bucket', 1.0) == 9
+
+
+def test_hook_may_wait_for_another_thread(new_api, clock):
+    """Threads share the limits, but not the lock. So code inside a request can wait for a thread that sends too."""
+    api = new_api()
+    webhook = sync_webhook(api, clock)
+
+    def send_and_wait():
+        worker = threading.Thread(target=webhook.fetch, daemon=True)
+        worker.start()
+        worker.join()
+
+    during_first_request(webhook, send_and_wait)
+    assert isinstance(in_thread(webhook.fetch), discord.SyncWebhook)
+    assert api.statuses == [200, 200]

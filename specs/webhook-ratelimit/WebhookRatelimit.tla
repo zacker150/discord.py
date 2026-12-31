@@ -341,10 +341,16 @@ Keep(c, deadlines) ==
                       THEN deadlines ELSE stored \cup deadlines
          /\ UNCHANGED delta
 
+\* What a time that is not finite does without the EndlessDelay fix. As written,
+\* time.sleep() in sync code raises OverflowError. Async code waits forever, and so
+\* does sync code with the KeepDeadline fix, which sleeps in parts.
+EndlessWait == Has("EndlessDelay") /\ (Async \/ ~Has("KeepDeadline"))
+SleepRaises == Has("EndlessDelay") /\ ~EndlessWait
+
 \* Fixed (EndlessDelay): a reset time that is not finite is ignored
 HeaderLimit(c, r) ==
     IF Exhausted(r) THEN {<<c, "quota">>}
-    ELSE IF r = "finalInf" /\ Async /\ Has("EndlessDelay") THEN {Never} ELSE {}
+    ELSE IF r = "finalInf" /\ EndlessWait THEN {Never} ELSE {}
 
 \* The status line and headers arrive. async: the body is a second await
 \* (`await json_or_text(response)`). sync: requests has read the body already.
@@ -382,10 +388,9 @@ Backoff(c) ==
     /\ pc' = [pc EXCEPT ![c] = "sleep"]
     /\ waits' = [waits EXCEPT ![c] = {}]
 
-\* Without the EndlessDelay fix, async code waits forever, and
-\* time.sleep() in sync code raises OverflowError. With it, an endless
-\* retry_after is one more body without a usable one.
-WaitsForever(r) == r = "429inf" /\ Async /\ Has("EndlessDelay")
+\* With the EndlessDelay fix, an endless retry_after is one more body without a
+\* usable one.
+WaitsForever(r) == r = "429inf" /\ EndlessWait
 
 HandleFinal(c) ==
     LET bad == resp[c] \in {"429bad", "429bad0"}
@@ -393,7 +398,7 @@ HandleFinal(c) ==
     IN
     /\ pc[c] = "handle" /\ (bad \/ inf \/ resp[c] \in {"final", "final0"})
     /\ Leave(c, IF bad /\ (Has("Bad429Body") \/ Has("OddErrorBody")) THEN "TypeError"
-                ELSE IF inf /\ Sync /\ Has("EndlessDelay") THEN "OverflowError"
+                ELSE IF inf /\ SleepRaises THEN "OverflowError"
                 ELSE "documented")
     /\ UNCHANGED <<constVars, stored, parent, pinned, locks, queue, slept, loopOf, limited, early,
                    added, cancels>>
@@ -657,6 +662,7 @@ Without_ResetErrno == AllFixes \ {"ResetErrno"}
 Without_CrossLoopLock == AllFixes \ {"CrossLoopLock"}
 Without_SelfDeadlock == AllFixes \ {"SelfDeadlock"}
 Without_EndlessDelay == AllFixes \ {"EndlessDelay"}
+Without_EndlessDelaySync == AllFixes \ {"EndlessDelay", "KeepDeadline"}
 Without_OddErrorBody == AllFixes \ {"OddErrorBody"}
 With_RetryAnyReset == AllFixes \cup {"RetryAnyReset"}
 With_UnguardedLog == AllFixes \cup {"UnguardedLog"}
