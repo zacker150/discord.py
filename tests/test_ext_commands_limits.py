@@ -3621,7 +3621,7 @@ async def test_one_use_is_accepted_when_the_cooldown_ends(kind):
     bot = await FakeBot.create()
     accepted = add_limited(bot, kind)
     for at in (0, 59, 60, 60, 60, 61, 119, 120):
-        await invoke(bot, kind, 'work', 1, at=NOW + at)
+        await invoke(bot, kind, 'work', 1, at=at)
     assert accepted == [0, 60, 120]
 
 
@@ -3633,24 +3633,24 @@ async def test_use_at_the_end_of_a_dynamic_cooldown_gets_its_own_length(kind):
     accepted = []
 
     def per(source):
-        return 10 if seconds(source) == 0 else 60
+        return 10 if sent(source) == 0 else 60
 
     if kind == 'text':
 
         @bot.command()
         @commands.dynamic_cooldown(lambda ctx: commands.Cooldown(1, per(ctx.message)), BucketType.user)
         async def work(ctx):
-            accepted.append(seconds(ctx.message))
+            accepted.append(sent(ctx.message))
 
     else:
 
         @bot.tree.command(description='...')
         @app_commands.checks.dynamic_cooldown(lambda interaction: app_commands.Cooldown(1, per(interaction)))
         async def work(interaction):
-            accepted.append(seconds(interaction))
+            accepted.append(sent(interaction))
 
     for at in (0, 10, 25, 69, 70):
-        await invoke(bot, kind, 'work', 1, at=NOW + at)
+        await invoke(bot, kind, 'work', 1, at=at)
     assert accepted == [0, 10, 70]
 
 

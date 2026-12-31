@@ -95,7 +95,6 @@ async def say(source, text):
 async def defer(source):
     """Whoever takes longer than 3 seconds has to do this first. It does nothing for a text command."""
     await (source.defer() if isinstance(source, commands.Context) else source.response.defer())
-from fake_discord import HIGH_ROLE, LOW_ROLE, NOW, FakeDiscord
 
 
 class Bot(commands.Bot):
@@ -349,37 +348,6 @@ async def test_update_keeps_the_limits(kind, limiter):
         await app.finish(1)
 
 
-@pytest.mark.asyncio
-async def test_cooldown_ends_after_exactly_its_length(monkeypatch):
-    bot = Bot()
-
-    @bot.command()
-    @commands.cooldown(1, 60)
-    async def text(ctx):
-        await ctx.send('done')
-
-    @bot.hybrid_command()
-    @commands.cooldown(1, 60)
-    async def hybrid(ctx):
-        await ctx.send('done')
-
-    @bot.tree.command(description='...')
-    @app_commands.checks.cooldown(1, 60)
-    async def slash(interaction):
-        await interaction.response.send_message('done')
-
-    async with FakeDiscord.run(monkeypatch) as server, server.connected(bot) as discord_:
-        sends = (
-            lambda at: discord_.message('!text', 1, at=NOW + at),
-            lambda at: discord_.slash('hybrid', 1, at=NOW + at),
-            lambda at: discord_.slash('slash', 1, at=NOW + at),
-        )
-        for send in sends:
-            for at, reply in ((0, 'done'), (59, None), (60, 'done'), (60, None), (61, None), (120, 'done')):
-                await send(at)
-                await discord_.replied(reply or 'CommandOnCooldown 1')
-
-
 class Tools(commands.Cog):
     @commands.hybrid_command()
     @commands.max_concurrency(1)
@@ -475,3 +443,31 @@ async def test_asking_for_the_cooldown_does_not_end_it(kind, query, answer):
         await app.replied(f'{answer} {user}')
         app.invoke(kind, 'work', 1, at=59)
         await app.replied('CommandOnCooldown 1')
+
+
+@cooldown_kinds
+@pytest.mark.asyncio
+async def test_cooldown_ends_after_exactly_its_length(kind):
+    bot = Bot()
+    add_cooldown(bot, kind)
+    async with discord_with(bot) as (app,):
+        for at, reply in ((0, 'done'), (59, None), (60, 'done'), (60, None), (61, None), (120, 'done')):
+            app.invoke(kind, 'work', 1, at=at)
+            await app.replied(f'{reply or "CommandOnCooldown"} 1')
+
+
+@text_and_slash
+@pytest.mark.asyncio
+async def test_cooldown_for_everybody_ends_after_exactly_its_length(kind):
+    """Its Cooldown is always the same one, while the others get a new one when theirs has expired."""
+    bot = Bot()
+
+    @bot.hybrid_command()
+    @commands.cooldown(1, 60)
+    async def work(ctx):
+        await say(ctx, 'done')
+
+    async with discord_with(bot) as (app,):
+        for user, at, reply in ((1, 0, 'done'), (2, 59, None), (2, 60, 'done'), (1, 60, None), (1, 120, 'done')):
+            app.invoke(kind, 'work', user, at=at)
+            await app.replied(f'{reply or "CommandOnCooldown"} {user}')
