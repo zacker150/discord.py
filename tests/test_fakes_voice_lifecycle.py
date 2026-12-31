@@ -4,10 +4,13 @@ import asyncio
 import json
 import socket
 import threading
+from unittest.mock import patch
 
 import aiohttp
 import pytest
 
+from discord import ConnectionClosed
+from discord.gateway import DiscordVoiceWebSocket, VoiceKeepAliveHandler
 from discord.voice_state import SocketReader
 from fakes.voice import (
     AES,
@@ -385,7 +388,6 @@ async def test_stop_before_reader_entry(monkeypatch, memory, join):
 @pytest.mark.asyncio
 async def test_held_move_cleanup():
     import gc
-    from discord.gateway import VoiceKeepAliveHandler
 
     loop = asyncio.get_running_loop()
     errors = []
@@ -407,6 +409,79 @@ async def test_held_move_cleanup():
         assert not errors
     finally:
         loop.set_exception_handler(previous)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('memory', [True, False])
+@pytest.mark.parametrize('move', [True, False])
+async def test_cancel_exit(memory, move):
+    c = Call(memory=memory, legacy=True, peer_version=0)
+    before = asyncio.all_tasks()
+
+    async def run():
+        async with c:
+            await c.join()
+            if move:
+                c.gates['udp'].clear()
+                c.queue(c.place.join(101))
+                await wait(lambda: c.delayed)
+            task = asyncio.current_task()
+            assert task is not None
+            asyncio.get_running_loop().call_soon(task.cancel)
+
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.create_task(run())
+        assert not c.reader.is_alive() and c.state.socket.fileno() == -1
+        assert c.session.closed and (memory or c.udp.is_closing())
+        assert not any(isinstance(t, VoiceKeepAliveHandler) and t.ws._connection is c.state for t in threading.enumerate())
+        assert not (asyncio.all_tasks() - before)
+    finally:
+        if not c.session.closed:
+            await c.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('memory', [True, False])
+async def test_wrong_discovery_port(memory):
+    select_protocol = DiscordVoiceWebSocket.select_protocol
+
+    async def wrong_port(ws, ip, port, mode):
+        await select_protocol(ws, ip, port % 65535 + 1, mode)
+
+    async with Call(memory=memory) as c:
+        c.expected.append('4020 wrong discovery address')
+        with patch.object(DiscordVoiceWebSocket, 'select_protocol', wrong_port), pytest.raises(ConnectionClosed) as exc:
+            await c.join(reconnect=False)
+        assert exc.value.code == 4020 and c.rules.source is None
+
+
+@pytest.mark.asyncio
+async def test_udp_error():
+    error = RuntimeError('UDP handler failed')
+    with pytest.raises(AssertionError, match='UDP handler failed'):
+        async with VoiceServer() as server:
+            with patch.object(server.rules, 'udp', side_effect=error):
+                server.datagram_received(b'x', (HOST, 5555))
+    assert server.errors == [error]
+
+
+@pytest.mark.asyncio
+async def test_playback():
+    async with Call(legacy=True, peer_version=0) as c:
+        await c.join()
+        await c.state.ws.speak()
+        await wait(lambda: c.rules.speaking)
+        for _ in range(3):
+            c.bot.send_audio_packet(b'hello', encode=False)
+        await wait(lambda: len(c.rules.audio) == 3)
+        assert c.rules.nonces == [i.to_bytes(4, 'big') for i in range(3)]
+        with patch.object(c.state, 'send_packet', side_effect=BlockingIOError):
+            c.bot.send_audio_packet(b'lost', encode=False)
+        c.bot.send_audio_packet(b'after', encode=False)
+        await wait(lambda: len(c.rules.audio) == 4 or c.rules.violations)
+        assert c.rules.audio == [b'hello'] * 3 + [b'after']
+        assert c.rules.nonces[-1] == (4).to_bytes(4, 'big')
 
 
 def test_source_binding():
@@ -449,6 +524,7 @@ def test_nonce():
     assert r.udp(audio(MODE, nonce=3), addr) == []
     assert r.udp(audio(MODE, nonce=4), (HOST, 7777)) == []
     assert r.udp(audio(MODE, nonce=5), addr) == []
+    assert r.udp(audio(MODE, nonce=7), addr) == []
     assert r.udp(audio(MODE, nonce=7), addr) == [Close(4020)]
     r.open()
     assert r.receive(login(r.place, 7)) == [Frame(9, None)]

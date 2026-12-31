@@ -48,6 +48,8 @@ def test_discovery(ssrc, port, pos, change):
     bad = packet[:pos] + bytes([packet[pos] ^ change]) + packet[pos + 1 :]
     if pos == 0:  # No longer a discovery datagram, and no selected media transport yet.
         assert r.udp(bad, (HOST, port)) == [] and r.dropped == [(bad, (HOST, port))]
+        assert r.receive(select(port % 65535 + 1)) == [Close(4020)]
+        assert r.violations == ['4020 wrong discovery address']
     else:
         assert r.udp(bad, (HOST, port)) == [Close(4020)]
 
@@ -80,15 +82,19 @@ def test_buffer(binary, data):
 
 
 @budget()
-@given(st.integers(0, 2**32 - 1), st.binary(min_size=1), st.integers(0, 15), st.booleans())
-def test_audio(nonce, payload, csrc, extension):
+@given(st.integers(0, 2**32 - 1), st.integers(0, 2**32 - 1), st.binary(min_size=1), st.integers(0, 15), st.booleans())
+def test_audio(nonce, next_nonce, payload, csrc, extension):
     r = ready(now=lambda: 0, legacy=True, peer_version=0)
     r.receive(select(1234))
     r.receive(Frame(5, dict(ssrc=1, delay=0, speaking=5)).wire())
     header = struct.pack('>BBHII', 128 + csrc + 16 * extension, 120, 65535, 2**32 - 1, 1) + bytes(4 * (csrc + extension))
-    for counter in [nonce, (nonce + 1) % 2**32]:
+    for i, counter in enumerate([nonce, next_nonce]):
         suffix = struct.pack('>I', counter)
         packet = header + nacl.secret.Aead(KEY).encrypt(payload, header, suffix + bytes(20)).ciphertext + suffix
+        if i and counter <= nonce:
+            assert r.udp(packet, (HOST, 1234)) == [Close(4020)]
+            assert len(r.audio) == len(r.nonces) == 1
+            return
         assert r.udp(packet, (HOST, 1234)) == []
         assert r.audio[-1] == payload and r.nonces[-1] == suffix
     assert r.udp(packet, (HOST, 1234)) == [Close(4020)]

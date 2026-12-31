@@ -75,7 +75,7 @@ identifies scope limits. The short quoted field or phrase locates each rule.
 | H1 | V Heartbeating “nonce” | An integer heartbeat gets opcode 6 with the same nonce. | TLC |
 | H2 | V Buffered Resume “seq_ack” | v8 heartbeat and resume carry the last received number. No received number allows omission or −1. Reject impossible positions. This does not prove the last read was acknowledged. | Conformance |
 | H3 | O Voice Close Event Codes “4009” | A timed-out session closes. The deadline itself is a test input. | Fuzz |
-| U1 | V IP Discovery “70” | Discovery is optional. Big-endian request and response have type 1 and 2, length 70, matching SSRC, 64 address bytes and a port. | Fuzz |
+| U1 | V IP Discovery “70” | Discovery is optional. Big-endian request and response have type 1 and 2, length 70, matching SSRC, 64 address bytes and a port. After discovery, Select Protocol must use a returned address and port. | Fuzz |
 | U2 | V Establishing a Voice UDP Connection “once” | Select UDP at most once per session, even after resume. A duplicate gives 4006, unknown protocol 4012. | TLC |
 | U3 | V Transport Encryption Modes “secret_key” | Offer XChaCha20-Poly1305, optionally AES-256-GCM. Reject unavailable and retired modes with 4016. Return chosen mode, 32 bytes and DAVE version. | Schema |
 | U4 | V Transport Encryption and Sending Voice “RTP” | Authenticate the variable header, strip the incremental four-byte nonce, and decrypt transport audio. Check version, payload type and SSRC. | Fuzz |
@@ -164,11 +164,14 @@ or replacement raises. A server close can cross an in-flight client write.
 | `rules.dave.others_ready`, `advance(expired=True)` | Hold another member or explicitly expire a transition. |
 | `rules.dave.script(op, data)` | Script a server transition, including overtaking and duplicate messages. Pass the returned frame through `rules.emit` for numbering. |
 
-The fixture records processor and request errors and fails normal exit on
+The fixture records processor, UDP callback and request errors and fails normal exit on
 unexpected errors or violations. It tracks the reader's entry after startup
 has cleared any early stop request. On exit it closes the voice client,
 awaits the call's connector, handshake and poller tasks and joins its reader
-and voice keepalives. It does not depend on the event loop shutting down.
+and voice keepalives. Cancellation during exit propagates after cleanup
+finishes. A test that starts its own task with `create_task(call.join())`
+owns that task and must await it, even on failure. Abandoning it can log
+an unretrieved exception on Python 3.10.
 
 ### Undocumented choices and limits
 
@@ -199,9 +202,11 @@ and voice keepalives. It does not depend on the event loop shutting down.
   current transport. Zero is a valid sink SSRC and a zero speaking mask
   counts as a speaking indication. A player stopping during a move may send
   that zero mask after Identify and before Select Protocol. A nonzero mask
-  still requires selection. A complete sender trace advances the
-  nonce by one modulo 2^32. The first packet after a resume or drop must
-  exceed the previous accepted nonce. Wrap during such a gap is ambiguous.
+  still requires selection. Each accepted nonce must exceed the previous
+  one in the session, including after resume. A failed send can consume a
+  nonce before the packet reaches the receiver. The playback test checks
+  consecutive values in the lossless part of its trace. Wrap within a
+  session is rejected.
   `aes` advertises optional AES on capable CPUs. Ports, SSRC and keys are
   test values.
 * **DAVE.** `peer_version` supplies the other participant's maximum.
@@ -280,7 +285,7 @@ the named properties in isolation from `Contracts`. The combined mutation
 violates `EventOrder`. All 18 independent action substitutions fail
 `Contracts`, including lost outputs, unexpected updates and missing
 rejections. The Python runner changes one source fragment per case and
-first runs each targeted test on the unchanged module. Its 133 substitutions
+first runs each targeted test on the unchanged module. Its 137 substitutions
 include four divergent replay histories or observations, a fresh nonce,
 and 27 applicable behaviors from a separate 40-case set. The other 13 target
 removed controls. The mutation results only cover those substitutions.
@@ -289,7 +294,7 @@ removed controls. The mutation results only cover those substitutions.
 |---|---:|---:|
 | Discovery bytes and one-byte corruption | 48 | 1000 |
 | Mixed replay and eviction | 48 | 1000 |
-| RTP header length, nonce wrap and authenticated audio | 48 | 1000 |
+| RTP header length, nonce ordering and authenticated audio | 48 | 1000 |
 | Deadline rounding, nonce echo and transition expiry | 48 | 1000 |
 | Malformed JSON, binary and UDP inputs | 48 | 1000 |
 | Placement histories and credential rotation | 48 | 1000 |

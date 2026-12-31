@@ -380,7 +380,6 @@ class VoiceRules:
 
     def _reset(self, version):
         self.last_nonce = None
-        self.gap = False
         self.buffer = Buffer()
         self.candidates = {}
         self.mode = self.source = self.chosen = None
@@ -546,7 +545,6 @@ class VoiceRules:
                     return self.close(4006)
                 self.buffer.evict(self.buffer.acked)
             self.authenticated = True
-            self.gap = True
             return [Frame(RESUMED, None), *replay]
         maximum = data.get('max_dave_protocol_version', 0)
         if type(maximum) is not int or maximum < 0:
@@ -592,12 +590,10 @@ class VoiceRules:
                 return self.reject(4020, 'bad discovery fields')
             ip, source = address
             port = self.sees_port if self.sees_port is not None else source
-            if self.sees_port is not None:
-                self.candidates[ip, port] = address
+            self.candidates[ip, port] = address
             return [DISCOVERY.pack(2, 70, self.ssrc, ip.encode('ascii'), port)]
         if not self.authenticated or self.generation != self.place.generation or self.source != address:
             self.dropped.append((packet, address))
-            self.gap = True
             return []
         if not self.speaking:
             return self.reject(4020, 'audio before speaking')
@@ -624,11 +620,9 @@ class VoiceRules:
         if self.dave.version and not frame.endswith(b'\xfa\xfa') and frame != b'\xf8\xff\xfe':
             return self.reject(4020, 'unencrypted DAVE frame')
         counter = int.from_bytes(nonce, 'big')
-        if self.last_nonce is not None and (
-            counter <= self.last_nonce if self.gap else counter != (self.last_nonce + 1) % 2**32
-        ):
+        # A failed send consumes a nonce without reaching this receiver.
+        if self.last_nonce is not None and counter <= self.last_nonce:
             return self.reject(4020, 'non-incrementing nonce')
-        self.gap = False
         self.last_nonce = counter
         self.nonces.append(nonce)
         self.audio.append(frame)
@@ -973,7 +967,17 @@ class VoiceServer(asyncio.DatagramProtocol):
             await self.runner.cleanup()
 
     async def __aexit__(self, kind, *_):
-        await self.shutdown()
+        # A timeout can cancel the caller again while the reader is still stopping.
+        cleanup = asyncio.create_task(self.shutdown())
+        cancelled = None
+        while not cleanup.done():
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError as exc:
+                cancelled = exc
+        cleanup.result()
+        if cancelled is not None:
+            raise cancelled
         if kind is None:
             assert not self.errors, self.errors
             assert self.place.violations == self.expected, self.place.violations
@@ -998,12 +1002,15 @@ class VoiceServer(asyncio.DatagramProtocol):
             self.udp.sendto(packet, address)
 
     def datagram_received(self, data, addr):
-        for reply in self.discovery(data, addr):
-            if isinstance(reply, Close):
-                if self.owner is not None:
-                    self.owner.push([reply])
-            else:
-                self.deliver(reply, addr)
+        try:
+            for reply in self.discovery(data, addr):
+                if isinstance(reply, Close):
+                    if self.owner is not None:
+                        self.owner.push([reply])
+                else:
+                    self.deliver(reply, addr)
+        except Exception as exc:
+            self.errors.append(exc)
 
     def say(self, packet, *, ssrc=None):
         if (

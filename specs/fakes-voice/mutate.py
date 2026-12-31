@@ -220,9 +220,8 @@ EDITS = [
     (
         'third_resume',
         'graph_session',
-        'self.gap = True\n            return [Frame(RESUMED',
-        """self.gap = True
-            if getattr(self,'resumes',0)>1:
+        'return [Frame(RESUMED',
+        """if getattr(self,'resumes',0)>1:
                 self.mode=None
                 self.speaking=[]
             self.resumes=getattr(self,'resumes',0)+1
@@ -241,7 +240,16 @@ EDITS = [
     ('ownership', 'group_ownership', 'self.check_owner()\n        return [', 'return ['),
     ('late_ready', 'group_ownership', 'tid in self.finished and', 'False and'),
     ('detached', 'detached_tick', 'return frames if self.authenticated else []', 'return frames'),
-    ('gap', 'nonce', 'counter <= self.last_nonce if self.gap else', 'False if self.gap else'),
+    ('decreasing_nonce', 'nonce', 'counter <= self.last_nonce', 'counter == self.last_nonce'),
+    ('sender_loss', 'playback', 'counter <= self.last_nonce', 'counter != self.last_nonce + 1'),
+    ('exit_cancel', 'cancel_exit', 'await asyncio.shield(cleanup)', 'await cleanup'),
+    (
+        'ordinary_discovery',
+        'wrong_discovery_port',
+        'self.candidates[ip, port] = address',
+        'if self.sees_port is not None: self.candidates[ip, port] = address',
+    ),
+    ('udp_error', 'udp_error', 'self.errors.append(exc)\n\n    def say', 'pass\n\n    def say'),
     ('media_owner', 'say_requires_current_transport', 'or self.rules.generation != self.place.generation', 'or False'),
     ('held_writes', 'socket_gates', 'self.pending.clear()\n        self.outbox', 'self.outbox'),
 ]
@@ -274,6 +282,10 @@ def check(sources, name):
             'envelope',
             'group_ownership',
             'nonce',
+            'playback',
+            'cancel_exit',
+            'wrong_discovery_port',
+            'udp_error',
             'source_binding',
             'socket_gates',
             'detached_tick',
@@ -288,6 +300,10 @@ def check(sources, name):
         tests['test_identity'](name + '_id', dict(user=4004, session=4006, server=4011)[name])
     elif name == 'transport':
         tests['test_transport'](tests['MODE'])
+    elif name == 'cancel_exit':
+        asyncio.run(tests['test_cancel_exit'](memory=True, move=True))
+    elif name == 'wrong_discovery_port':
+        asyncio.run(tests['test_wrong_discovery_port'](memory=True))
     else:
         result = tests['test_' + name]()
         if inspect.iscoroutine(result):
