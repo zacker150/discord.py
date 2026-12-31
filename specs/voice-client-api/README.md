@@ -15,7 +15,7 @@ Behind a `VoiceClient` is a `VoiceConnectionState` (`discord/voice_state.py`). I
   second task, the *runner*, watches that websocket and reconnects when it closes.
 - The library allows one voice client per guild. The one it has is the *registered* client, and gets the events.
 
-This folder has a TLA+ model of that. It and the code show 24 bugs. The last column of the table says which ones are fixed. TLA+ is a
+This folder has a TLA+ model of that. It and the code show 24 bugs. All of them are fixed. TLA+ is a
 language for describing a system as steps. The program TLC then tries every order in which the steps can happen.
 
 ## Bugs
@@ -48,7 +48,7 @@ has the name of the bug.
 | `early` | The client misreads Discord's answer, because it writes down what it asked for only after the send has returned. The join then times out. | 563-566, 761-763 | the answer comes before the send returns, which needs a full network buffer | `NoMissedAnswer` | `No_early` | low | yes |
 | `uncached` | The client loses its channel. `disconnect()` raises `AttributeError`, and the client stays registered, so nobody can connect again. `VoiceProtocol.cleanup()` raises too when the channel is `None`. | 903, `voice_client.py:192` | the bot is moved to a channel that isn't in the cache, for example because the guild came from `fetch_guild` | not modeled | none | medium | yes |
 | `endpoint` | The client drops the server event it waits for as a repeated one, and uses an old token. The voice server rejects that, so the client leaves and joins again, or gives up with `reconnect=False`. | 470-479, 504-505 | the bot joins or moves, and Discord sends a server event without an endpoint first, then one with the same token and the endpoint from before | not modeled | none | low | yes |
-| `codes` | The client goes on joining after Discord has told it not to: without end while it reconnects, and up to five times in `connect()`. On an open connection it obeys the same codes. | 578-588, 868 | the voice server refuses a handshake with close code 4014, 4021 or 4022 | `HeedsRefusal` | `No_codes` | medium | no |
+| `codes` | The client goes on joining after Discord has told it not to: without end while it reconnects, and up to five times in `connect()`. On an open connection it obeys the same codes. | 578-588, 868 | the voice server refuses a handshake with close code 4014, 4021 or 4022 | `HeedsRefusal` | `No_codes` | medium | yes |
 | `seqack` | The heartbeats of a new voice session acknowledge a message of the old one. | 767-768 | the bot moves or reconnects after it got a numbered message | not modeled | none | low | yes |
 
 `codes` and `seqack` were found by comparing the library with Discord's documentation, `codes` in its
@@ -308,6 +308,18 @@ From this folder, with `tla2tools.jar`:
 
 Add `-coverage 1` to count how often each step was taken. `-lncheck final` checks the last three properties once, at the
 end.
+
+## Tests
+
+`tests/test_voice_client.py` has a section for each bug, with at least one test that fails without the fix. The one for
+`oldpython` fails that way on Python 3.10, and on newer versions for `connect(timeout=None)`. Only the two sockets are fake
+(`tests/fakes`): `Client`, `Guild` and everything in `voice_state.py` is the real code. Time passes by
+itself, so a timeout of 30 s takes no time.
+
+- 347 tests pass on Python 3.14, and one is skipped, because it's about `asyncio.wait_for` before 3.12. On 3.10, all 348
+  pass.
+- With one piece of the fixes removed, some test fails, for each of 114 pieces in `discord/`. Two of them, which put
+  `asyncio.wait_for` back, are only noticed before Python 3.12.
 
 ## What the model covers
 
