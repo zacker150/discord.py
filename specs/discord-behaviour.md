@@ -1,0 +1,372 @@
+# Where Discord differs from its documentation
+
+What the real Discord does in places where its public documentation says something else, or nothing. For readers of the
+models in `specs/`, for authors of the test fakes, and for the design of the rate limiters.
+
+- **Measured** on 2026-12-30 (31 December, 00:33 to 01:15 UTC) with two bots in one small server, from one place. API v10 and
+  gateway v10 unless the text says otherwise. Limits can differ between bots and change at any time.
+- **Documentation** as of 2026-12-30, from [docs.discord.com](https://docs.discord.com/developers/intro).
+- **"3 of 3"** means that each of 3 tries gave this result. *Certain* means that many replies fit and none contradicts.
+  *Likely* means few tries that all agree. *Once* means a single try.
+- The scripts are in [`discord-behaviour/`](discord-behaviour), see [Measuring again](#measuring-again).
+
+## The most important ones
+
+| # | Topic | Documentation | Discord |
+|---|---|---|---|
+| [1](#1-many-limits-count-by-steps-not-by-windows) | Rate limits | A limit "resets" at `X-RateLimit-Reset`. | On many routes one request becomes free after every step. `Reset` is when *all* are free, and each request moves it. |
+| [2](#2-retry-after-is-not-the-time-to-wait) | 429 | Use the `Retry-After` header or `retry_after`. | They differ: 5 s and 0.917 s for the same 429. The body is right. |
+| [3](#3-one-route-can-have-several-limits) | Rate limits | A bucket header names the limit. | A route can have more limits that no header names until they are hit. |
+| [4](#4-a-wrong-resume-gives-invalid-session-not-a-close-code) | RESUME | A wrong sequence number closes with 4007. | Opcode 9 with `false`. The session is still there. |
+| [5](#5-a-session-forgets-events-that-count-as-delivered) | RESUME | Missed events are replayed. | Not after a RESUME that broke off: the same RESUME is refused then, and the events are lost. |
+| [6](#6-a-voice-server-can-close-with-4022-when-the-bot-only-moves) | Voice | After 4014 and 4022, don't reconnect. | Every move closes the old websocket with one of them. |
+
+## Rate limits
+
+### 1. Many limits count by steps, not by windows
+
+**Documentation** ([Rate Limits](https://docs.discord.com/developers/topics/rate-limits#header-format)): `X-RateLimit-Reset` is the
+time "at which the rate limit resets", `X-RateLimit-Remaining` "the number of remaining requests that can be made". It doesn't
+say how a limit counts. A window with a fixed end is the usual reading, and the models have it.
+
+**Discord** has both kinds. Most routes for messages count by *steps*. This is known as a leaky bucket or GCRA. The bucket
+stores a single time, `full`, when all requests are free again:
+
+```
+a request arrives at `now`:
+    next = max(full, now) + step
+    if next > now + limit * step:  429, `full` stays, retry_after = next - now - limit * step (but at least 0.3 s)
+    else:                          full = next
+
+X-RateLimit-Reset       = full
+X-RateLimit-Reset-After = full - now
+X-RateLimit-Remaining   = floor((now + limit * step - full) / step)
+```
+
+So after five messages at once (limit 5, step 1 s) the sixth is free after 1 s, not after 5 s. Six messages at once in a fresh
+channel, in the order of Discord's clock:
+
+| `now` | Remaining | Reset-After | Reset | Result |
+|---|---|---|---|---|
+| 251.683 | 4 | 1.000 | 252.683 | sent |
+| 251.738 | 3 | 1.946 | 253.684 | sent |
+| 251.738 | 2 | 2.945 | 254.683 | sent |
+| 251.739 | 1 | 3.944 | 255.683 | sent |
+| 251.756 | 0 | 4.929 | 256.685 | sent |
+| 251.767 | 0 | 4.917 | 256.684 | 429, `retry_after` 0.917 |
+| 253.053 | 0 | 4.631 | 257.684 | sent |
+
+This explains everything that looked wrong:
+
+- `Remaining` can stay the same or go up without a reset, because steps become free in between.
+- Two replies name ends that are several seconds apart, because each request moves the end by one step.
+- Replies that overtake each other show the numbers in a mixed order. Sorted by `Reset`, they are in order again.
+
+| Counts by steps | Limit × step | | Fixed window | Limit per window |
+|---|---|---|---|---|
+| send a message | 5 × 1 s | | change a channel, set an overwrite (one bucket) | 10 per 10 s |
+| edit a message | 5 × 1 s | | GET a member | 5 per 1 s |
+| GET a message, GET messages (two buckets) | 5 × 1 s | | GET members | 10 per 10 s |
+| typing, pin, unpin (three buckets) | 5 × 1 s | | GET the users of a reaction | 5 per 5 s |
+| GET pins | 6 × 0.833 s | | GET the channels of a server | 10 per 60 s |
+| the 4 routes to add and remove reactions (one bucket) | 1 × 0.25 s | | create a thread from a message | 50 per 300 s |
+| all routes with a webhook's token (one bucket) | 5 × 0.4 s | | create a channel | 2000 per day |
+| create a server command, delete one (two buckets) | 5 × 4 s | | GET gateway/bot | 2 per 5 s |
+| replace all server commands | 2 × 30 s | | | |
+| change the application | 10 × 30 s | | | |
+
+Deleting messages and most other GETs say `Limit: 1000` with a step of 1 ms, so they have no limit that matters.
+
+**How sure:** certain. `fit.py` predicts `Remaining` from `Reset-After` alone. This fits all 249 replies that it can check in
+the step buckets above. In the fixed windows `Reset` stayed the same within 5 ms while `Remaining` went down by one each time. For GET
+members the whole window was used up: 10 requests, then 9 left again after `Reset`. The kind can't be told from one reply. It
+shows in the second one: either `Reset` moved by a step or it didn't.
+
+**What it means**
+
+- Library: `Ratelimit` (`discord/http.py`) resets its count when the end that the *last* reply named is over. If an early reply is
+  handled late, that end is too early. Too many requests go out and get 429s.
+- Models: `http-ratelimit` assumes "token counts in replies are correct" and one end per window. Both hold only for the second
+  half of the table. See [The rate limiters](#the-rate-limiters).
+- Fakes: `fakes-http` needs a bucket that counts by steps, and should use it for messages, reactions, webhooks and commands.
+
+### 2. `Retry-After` is not the time to wait
+
+**Documentation** ([Exceeding A Rate Limit](https://docs.discord.com/developers/topics/rate-limits#exceeding-a-rate-limit)): "Your
+application should rely on the `Retry-After` header or `retry_after` field to determine when to retry the request." The example has
+65 and 64.57 in them.
+
+**Discord:** in a bucket that counts by steps, the header is `X-RateLimit-Reset-After` rounded up, so it waits for *all* requests
+to be free. The body names the time until *one* is free, but never less than 0.3 s.
+
+| Bucket | Reset-After | Header | Body | By the rule |
+|---|---|---|---|---|
+| messages, 5 × 1 s | 4.917 | 5 | 0.917 | 0.917 |
+| webhook, 5 × 0.4 s | 1.695 | 2 | 0.3 | 0.095 |
+| reactions, 1 × 0.25 s | 0.077 | 1 | 0.3 | 0.077 |
+
+**How sure:** certain that they differ (these three, and 3 more in an earlier run: 5 in the header, 0.69 to 0.84 in the body). The
+minimum of 0.3 s is likely (3 of 3). A request after `retry_after` was accepted.
+
+**What it means:** the library uses the body, which is right. The patch for the HTTP limiter waits for the later of `retry_after`
+and `Reset-After` after a 429. That is up to `limit - 1` steps too long: 4.9 s where 0.9 s are enough. Fakes should send
+different values.
+
+### 3. One route can have several limits
+
+**Documentation:** the only hint is the scope `shared` ("per resource limit"), and that emoji routes don't follow the conventions.
+
+**Discord**
+
+- **A channel's name and topic:** two changes per 10 minutes, both fields together. The third one gets a 429 with scope `shared`
+  and `retry_after` 597 to 600, counted from the first change. The headers of the same reply say "7 of 10 left, resets in 9.7 s". A
+  topic change is refused after two new names, too.
+- **A 429 with scope `shared` still uses up a request** of the bucket in the headers: 10 of 10.
+- **A second bucket on the same route:** after ten such changes the window of 10 s was over, but the next two got a 429 with scope
+  `user` and *another* `X-RateLimit-Bucket`. It fits 10 requests per 15 s. Its hash shows only when it is the one that refuses.
+
+**How sure:** the limit of 2 is likely (2 channels, one with names and one with topics). The second bucket was seen once.
+
+**What it means:** a limiter can't foresee these. A 429 can name a bucket that isn't the route's usual one, so a client shouldn't
+replace the known bucket because of it. `Remaining > 0` in a 429 is normal here.
+
+### Smaller facts about limits
+
+- **Requests that fail count.** 400 for an empty or too long message, 404 for an unknown one, 401 for a wrong webhook token: each took
+  a request like the others (36 of 36). Only an invalid query (`wait=yes`) is refused before counting, and has no limit headers.
+- **All routes of a webhook that use its token share one bucket**: send, get, edit and delete messages, get and edit the webhook
+  itself. This is the "sudden drop" in `Remaining`: eight messages leave 1, then the first edit says 0.
+- **`X-RateLimit-Reset` is rounded to milliseconds**, and ends that should be the same differ by up to 5 ms. In API v6 and v7
+  the times are whole seconds.
+- `Via: 1.1 google` was in every reply, also in each 429.
+
+## Gateway
+
+### 4. A wrong RESUME gives INVALID_SESSION, not a close code
+
+**Documentation** ([Gateway close codes](https://docs.discord.com/developers/topics/opcodes-and-status-codes#gateway-gateway-close-event-codes)):
+4007, "The sequence sent when resuming the session was invalid. Reconnect and start a new session." For broken payloads 4002, "You
+sent an invalid payload to Discord."
+
+**Discord** answers with opcode 9 and `d: false`, keeps the connection open, and **the session can still be resumed** with the
+right data. 4007 never came.
+
+| What is wrong in the RESUME | Answer | The right RESUME afterwards |
+|---|---|---|
+| `seq` 1 or 1000 too high, 0, -1, 1.5, a string, null | opcode 9, `false`, after 2 to 6 s | RESUMED |
+| `seq` missing | opcode 9, `false`, after 3 to 4 s | RESUMED |
+| `session_id` null, unknown, or ended with close code 1000 | opcode 9, `false`, at once | RESUMED |
+| `session_id` missing | nothing within 12 s, connection open | RESUMED |
+| session of another bot | opcode 9, `false`, after 4 to 6 s | RESUMED, and the other bot's session works, too |
+| token of another bot, or not a token | opcode 9, `false`, after 2 to 5 s. Not 4004. | RESUMED |
+| gateway version 9 for a session of version 10 | opcode 9, `false`, after 5 s | RESUMED |
+
+A RESUME at the default gateway works (2 of 2). After an opcode 9 with `false`, an IDENTIFY on the same connection gives READY (2 of
+2), although the docs say "your app should disconnect".
+
+**How sure:** certain, two rounds with the same results, and two earlier runs of the live tests.
+
+**What it means:** `gateway-client` assumes 4007 and 4002 here. The library starts a new session in all of these cases, so it only
+loses the events that a correct RESUME would have brought. In the gateway fake, a wrong RESUME should not end the session, and
+`malformed_resume` should not close with 4001. A client must allow for 6 s until the answer.
+
+### 5. A session forgets events that count as delivered
+
+**Documentation** ([Resuming](https://docs.discord.com/developers/events/gateway#resuming)): "the Gateway will send the missed events in
+order". It doesn't say how far back a session goes or how long it lives.
+
+**Discord** keeps the events after the newest number that it takes for received:
+
+- **A heartbeat** with number 4 makes a RESUME with 3 fail, 4 works (2 of 2). Without a heartbeat, 1 works.
+- **A RESUME does the same with everything that it replays.** After RESUMED only the newest numbers work (4 of 4 older ones
+  refused). RESUMED has a sequence number of its own, one higher than the last event.
+- **If the connection breaks right after the RESUME was sent, the same RESUME is refused** (2 of 2, connection cut after 0 and 30 ms).
+  The missed events are lost, and the bot needs a new session.
+- **A session lives for about 2 minutes** after its connection closed: resumed after 20 to 114 s (8 of 8), refused after 120 s and later
+  (9 of 9).
+- **A session can be resumed while its old connection is still open** (2 of 2). The new one gets all events. The old one stays open,
+  still gets heartbeat ACKs, and got an opcode 9. It was still open after 20 s.
+
+**What it means:** the library can't avoid the loss. It should not treat "resumed" as "nothing was missed" if a RESUME broke off
+before. In the gateway fake: `lifetime` about 115 s, `concurrent_resume=True` without closing the old connection, a number for
+RESUMED, and no second replay of the same events.
+
+### Close codes and payloads
+
+| Topic | Documentation | Discord | Tries |
+|---|---|---|---|
+| Payload over 4096 bytes | "the connection will be closed with a 4002" | A heartbeat of 4097 or 20,000 bytes (filled up with spaces) gets its ACK. | 4 of 4 |
+| Gateway version | 4012 for "an invalid version" | 5 gives 4012. 99 gives READY with `v: 99`. No version gives READY with `v: 6`. | 3 of 3 each |
+| No heartbeats | No code or time | Closed after 60.6 s (interval 41.25 s) with **1000**. The session can be resumed, although a 1000 from the client ends it. | once |
+| Session after a close by Discord | "Reconnect: true" for 4001, 4002, 4005 | It survives 4002 for text that isn't JSON or has no `op`. It is gone after 4001, 4005, and 4002 for wrong data in a known opcode. | 3 of 3, 4005 once |
+| IDENTIFY with `properties: null` | - | Opcode 9 with `false`, no close code | 3 of 3 |
+| Voice state for a server that the bot isn't in | - | Nothing happens | 3 of 3 |
+| Heartbeat with a number that is too high | - | ACK (3 of 3), and the session can be resumed | once |
+
+### Presence
+
+- **The limit is a fixed window, and Discord says nothing.** The docs only say "Clients may only update their game status 5 times
+  per 20 seconds" ([Activity](https://docs.discord.com/developers/events/gateway-events#activity-object)). The window begins with the
+  first update and ends 20 s later. More updates in it are lost without an error, and Discord doesn't catch up on them. Five updates
+  at 0 to 16 s and four more at 20.6 to 22.4 s all arrived. A window that rolls along would have lost three. The gateway fake has
+  a rolling one.
+- **Types aren't checked, but fields must be there.** `since` may be 0.0, 1.5 or a text, `afk` a text, and an unknown `status`
+  counts as online. A missing `since`, `afk` or `status` closes with 4002 (once each). The docs have `since` as "?integer".
+- **The old field `game`** still works in place of `activities`, in IDENTIFY and in a presence update.
+
+### Requests for members
+
+These match the docs, or the docs say nothing (once each, the first two also in the live tests):
+
+- A second request for all members gets RATE_LIMITED with `retry_after`, `opcode` and `meta`, as documented.
+- An invalid `nonce` (33 bytes, or a number) is left out of the answer, as documented.
+- `query` ignores upper and lower case. With `limit: 0` a name still finds members. The gateway fake returns none.
+- An ID that is asked for twice comes back as a member and in `not_found`.
+- No match, unknown IDs and an empty list each bring one chunk without members.
+- Neither `query` nor `user_ids` closes with 4002. A server that the bot isn't in brings no answer.
+
+## Voice
+
+### 6. A voice server can close with 4022 when the bot only moves
+
+**Documentation** ([Voice close codes](https://docs.discord.com/developers/topics/opcodes-and-status-codes#voice-voice-close-event-codes)):
+4014 "Disconnect individual client (you were kicked, the main gateway session was dropped, etc.). Should not reconnect." and
+4022 "Disconnect all clients due to call terminated (channel deleted, voice server changed, etc.). Should not reconnect."
+
+**Discord:** the code only says whether somebody is left in the old channel.
+
+| What happens to the bot | Others stay in the channel | Nobody stays |
+|---|---|---|
+| It moves, or another bot moves it | 4014 (8 of 8) | 4022 (4 of 4) |
+| It leaves, or another bot disconnects it | 4014 (4 of 4) | 4022 (8 of 8) |
+| Its channel is deleted | - | 4022 (4 of 4) |
+
+If the main gateway connection closes with 4000, the voice connection stays for at least 5 s (once).
+
+**How sure:** certain, 28 of 28, and an earlier run agrees.
+
+**What it means:** after a move the bot must connect again, whatever the code. Only the state event says whether it was a move. The
+library waits for a new server event after both codes, which is right. The voice fake should send the code that fits.
+
+### Order of the events
+
+The docs promise two events and no order. The state event always came first: 28 of 28 joins and moves, and 24 of 24 joins on the same
+day. The server event followed 0.07 to 0.36 s later, 0.18 s in the middle. This matches the default of the voice fake, now also for
+moves. A model should still allow both orders, because Discord promises none.
+
+Asking for the channel that the bot is in brings one state event, and the voice websocket stays. Leaving without being in voice
+brings nothing (4 of 4 each).
+
+### The voice websocket
+
+| Topic | Documentation | Discord (once each) |
+|---|---|---|
+| Wrong token in IDENTIFY | 4004 | 4006, like for a wrong session |
+| Unknown opcode | 4001 | Nothing within 3 s |
+| Version 3 | "will be rejected" since November 2024 | READY |
+| Version 99 | - | READY |
+| Second login with the same data | - | READY. The older connection closes with 4006. |
+| Login with the data from before a move | "you cannot re-use the previous session" | 4006, as documented |
+| RESUME before a protocol was selected | - | 4006 |
+| RESUME after a cut (1 s and 15 s) or a close with 4000 | - | RESUMED |
+| RESUME after a close with 1000, or with a `seq_ack` that is 1000 too high | - | 4006 |
+
+As documented: 4003 before IDENTIFY, 4005 for a second one, 4002 for text that isn't JSON, 4006 for selecting a protocol twice, 4017
+without DAVE.
+
+## REST
+
+| Topic | Documentation | Discord | Tries |
+|---|---|---|---|
+| Components V2 with empty old fields | "Providing `content`, `embeds`, `sticker_ids`, `poll`, or `shared_client_theme` will fail with a 400" ([Create Message](https://docs.discord.com/developers/resources/message#create-message)) | `""`, `[]` and null are accepted, for messages and webhooks. Real content gives 400 with 50035. | 12 of 12 empty, 4 of 4 real |
+| Turning an old message into Components V2 | `content` must be reset with null | Null works, `""` too. Leaving it out gives 400, as documented. | once each |
+| Edit with a new file, without `attachments` | "Any provided files will be **appended**" ([Edit Message](https://docs.discord.com/developers/resources/message#edit-message)) | The new file replaces the old one. The note for v10 on the same page fits: the list "must contain all attachments". | 2 of 2 |
+| `User-Agent` | "must provide a valid User Agent", others "may be blocked" | Every one works: without a comma, `Python/3.14 aiohttp/3.14`, a word, an empty one | once each, earlier too |
+| Server commands with `integration_types: null` or `contexts: null` | Lists, not nullable, for global commands only | Accepted. Real values are accepted and dropped. Text gives 400. | once each, earlier too |
+| `enforce_nonce` | "in the past few minutes" | Remembered for 300 s, forgotten after 420 s | 6 and 2 tries |
+
+- **`owner`** is there in the application object for both bots. The docs call it optional, so this is no contradiction.
+- **Undocumented fields are common.** `fields.py` finds 29 in the application, 13 in a server, 23 in GUILD_CREATE and 10 in READY. No
+  required field was missing, and none was null against the docs. The fakes' schema checks should allow unknown fields.
+
+## Matches the documentation
+
+- API versions 3 and 5 give 400 with 50041, and so does 11. Without a version it is v6: its errors have the old format.
+- `wait` accepts `True`, `true`, `1`, `False` and `0`, and refuses `TRUE`, `yes` and an empty value.
+- Webhooks: 401 with 50027 for a wrong token, 404 with 10015 for a deleted webhook, 404 with 10008 for an unknown message or without
+  `thread_id` for one in a thread.
+- 50006 for an empty message, 50035 for 2001 characters, 10063 for an unknown command, 400 for a nonce of 26 characters.
+- Commands: creating one with a known name gives 200 and keeps the ID. Replacing all of them keeps the ID for the same name and
+  type, and gives a new one for another type.
+- Gateway: 4001, 4002, 4003, 4004, 4005, 4010 and 4013 for the documented mistakes. 1000 and 1001 from the client end the session.
+
+## The rate limiters
+
+`simulate.py` runs the real `HTTPClient.request` against a server that counts by steps. Averages of 100 runs, requests that take 0.15 to
+0.4 s:
+
+| Load on 5 × 1 s | 429s: `master` (6a4a72e4) | 429s: `fix/http-ratelimit` (34d44077) | Last one sent after | Best possible |
+|---|---|---|---|---|
+| 12 at once | 4.3 | 0 | 7.6 s, 7.6 s | 7 s |
+| 30 at once | 40.2 | 0 | 25.4 s, 26.3 s | 25 s |
+| 60 in 60 s | 13.8 | 0 | 61.0 s, 61.2 s | - |
+
+The real Discord gave 3 429s for 12 messages at once. With a fixed window the first two loads cause no 429s in either version. At the
+speed of a webhook (5 × 0.4 s) it is 3.2 and 0.1 for 12 at once.
+
+**HTTP limiter, model and patch**
+
+- The patch copes with steps in these runs, although its model doesn't have them. That isn't a proof: only the model could give one.
+- `HttpRatelimit.tla` should get a second kind of bucket with one variable, `full`. `NoPointlessWait` then needs a new meaning, because a
+  request becomes free before `Reset`.
+- Waiting for the latest `Reset` is always safe, for both kinds. It costs time and no 429s.
+- The step can be learned while the bucket isn't full: it is the difference of `Reset` between two requests in a row. If that is 0,
+  it is a window.
+- After a 429 the patch should wait for `retry_after` alone (see [2](#2-retry-after-is-not-the-time-to-wait)).
+- `max_ratelimit_timeout` compares with `Reset-After`. For replacing all commands that says 60 s where 30 s are enough.
+
+**Webhook limiter**
+
+- One lock for all routes with the same token is right, because they share one bucket.
+- After "0 left" it sleeps until `Reset`, up to 2 s. One step of 0.4 s is enough. The sleep causes no 429s, it only takes longer.
+- Its patch has the same rule as above for the time after a 429.
+
+## Not measured
+
+**Needs a person** who clicks or uses a command:
+
+- Is a second response within 3 s refused with 40060, and one after 3 s with 40060 or 10062?
+- Is the first follow-up private exactly if the defer was? What does a GET of the loading message return?
+- Which error does a follow-up before the first response get?
+- Which bucket do interaction tokens have, and do they really not count for the global limit?
+- Does an interaction response accept null `content`? Does an optional text input accept an empty text?
+- Does a button work when its message is deleted in between? Do two quick clicks arrive in order?
+
+**Can't be measured fairly**
+
+- The global limit, the ban after 10,000 invalid requests, 4008 after 120 messages and 1000 logins: only by breaking them.
+- 4009 for a session that timed out: an old session gave opcode 9, and nothing else is known that causes 4009.
+- Limits of big bots, sharding, more than one chunk of members: they need thousands of servers or members.
+- A voice server that fails, a server event without an endpoint, a call without DAVE: a bot can't cause them.
+- Events that come twice, late or in another order: the docs allow them, but none showed up.
+
+## Measuring again
+
+The scripts were run with Python 3.14 and aiohttp 3.14. They need a server where both bots are
+administrators, and a file with the token of each bot. They never print a token, and delete the channels, webhooks and commands that they create.
+
+```sh
+cd specs/discord-behaviour
+python rate_limits.py a.txt SERVER --out data      # 1, 2, 3
+python fit.py data                                 # does the rule fit all replies?
+python gateway.py a.txt b.txt SERVER               # 4, 5, close codes, presence, members
+python voice.py a.txt b.txt SERVER                 # 6
+python accepts.py a.txt SERVER                     # REST
+python fields.py a.txt SERVER                      # fields that the docs don't list
+PYTHONPATH=../.. python simulate.py                # the library's limiter, without Discord
+```
+
+`--only NAME` runs a single part. `gateway.py` needs about 40 logins of the first bot in all, so run its parts one by one and look at
+the number of logins left that it prints. Don't run two scripts for the same bot at once: they share limits and disturb each
+other. `messages` and `rename` in `rate_limits.py` cause one 429 each on purpose. After a second one in the same part a script sends
+nothing but deletions.
