@@ -108,6 +108,10 @@ class _Client:
         self.messages: List[discord.Message] = []
         self.command_errors: List[Exception] = []
         self.ended = False  # start() has returned or raised, as the scenario wanted
+        # The library would ask for the members of every server that the bot is in. Only the test server is our business
+        state = self._connection  # type: ignore
+        needs_chunking = state._guild_needs_chunking
+        state._guild_needs_chunking = lambda guild: guild.id == run.server and needs_chunking(guild)
         connect_through(run.proxy, self.http, account.name)  # type: ignore
 
     def dispatch(self, event: str, /, *args: Any, **kwargs: Any) -> None:

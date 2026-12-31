@@ -17,6 +17,7 @@ from record import Privacy
 T = TypeVar('T')
 
 TEXT, VOICE, CATEGORY = 0, 2, 4
+VIEW_CHANNEL = 1 << 10
 CONNECT = 1 << 20
 ADMINISTRATOR = 1 << 3
 
@@ -98,14 +99,14 @@ class Place:
             await self._create(name, type, category)
 
     async def _create(self, name: str, type: int, parent: Optional[str]) -> str:
-        body: Dict[str, Any] = {'name': name, 'type': type}
+        # Nobody else should be in the calls or see the messages, least of all other bots, which could react to them. Our own
+        # bots may do both because they are administrators
+        hidden = {'id': str(self._server), 'type': 0, 'allow': '0', 'deny': str(VIEW_CHANNEL | CONNECT)}
+        body: Dict[str, Any] = {'name': name, 'type': type, 'permission_overwrites': [hidden]}
         if type == CATEGORY:
             body['name'] = f'live-tests-{secrets.token_hex(3)}'
         else:
             body['parent_id'] = parent
-        if type == VOICE:
-            # Nobody else should be in the calls. The bots may join because they are administrators
-            body['permission_overwrites'] = [{'id': str(self._server), 'type': 0, 'allow': '0', 'deny': str(CONNECT)}]
 
         def created(channel: Dict[str, Any]) -> None:
             self._created.append(channel['id'])

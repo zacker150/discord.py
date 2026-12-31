@@ -192,7 +192,9 @@ async def interactive(run: Run) -> None:
         options = [discord.SelectOption(label=label) for label in ('one', 'two')]
         _add(view, discord.ui.Select(placeholder='Choose one', options=options, custom_id='live-menu'), choose)
 
+        # Commands show up in every channel, but only administrators can use these
         @app_commands.command(name='live-answer', description='Live test')
+        @app_commands.default_permissions(administrator=True)
         async def slash_answer(interaction: discord.Interaction[Any]) -> None:
             mark = run.mark()
             await interaction.response.send_message('Answered.')
@@ -205,6 +207,7 @@ async def interactive(run: Run) -> None:
         errors: List[Exception] = []
 
         @app_commands.command(name='live-error', description='Live test')
+        @app_commands.default_permissions(administrator=True)
         async def slash_error(interaction: discord.Interaction[Any]) -> None:
             raise RuntimeError('on purpose')
 
