@@ -329,8 +329,8 @@ def test_udp_and_sinks():
     assert session().receive(select(AES)) == [Close(4016)]
 
 
-def audio(mode, frame=b'hello', nonce=1234):
-    header = struct.pack('>BBHII', 128, 120, 0, 2, 1)
+def audio(mode, frame=b'hello', nonce=1234, ssrc=1):
+    header = struct.pack('>BBHII', 128, 120, 0, 2, ssrc)
     suffix = struct.pack('>I', nonce)
     if mode == AES:
         try:
@@ -342,8 +342,8 @@ def audio(mode, frame=b'hello', nonce=1234):
     return header + body + suffix
 
 
-def speak(rules, value=1):
-    return rules.receive(Frame(5, dict(ssrc=1, delay=0, speaking=value)).wire())
+def speak(rules, value=1, ssrc=1):
+    return rules.receive(Frame(5, dict(ssrc=ssrc, delay=0, speaking=value)).wire())
 
 
 @pytest.mark.parametrize('mode', [AES, MODE])
@@ -365,12 +365,61 @@ def test_transport(mode):
         assert ('before speaking' if mask is None else 'unencrypted') in r.violations[-1]
 
 
-def test_early_stop():
-    r = session()
-    assert speak(r, 0) == [] and r.speaking == [0]
+@pytest.mark.parametrize('value', [0, 1])
+def test_early_speaking(value):
+    """Measured (specs/discord-behaviour.md, SPEAKING): one before Select Protocol counts."""
+    r = session(legacy=True, peer_version=0)
+    assert speak(r, value) == [] and r.speaking == [value] and r.announced == [1]
     assert r.receive(select())[0].op == 4
+    assert r.udp(audio(MODE), (HOST, 5555)) == [] and r.audio == [b'hello']
     assert not r.violations
-    assert speak(session(), 1) == [Close(4020)]
+
+
+@pytest.mark.parametrize('announced', [[2], [1, 2], [2, 1], [2, 2, 1], [1, 2, 1]])
+@pytest.mark.parametrize('early', [False, True])
+@pytest.mark.parametrize('flags', [0, 1])
+def test_last_announced_ssrc(announced, early, flags):
+    """Measured (specs/discord-behaviour.md, SPEAKING): nothing closes the connection. The last SSRC decides what is heard."""
+    r = session(legacy=True, peer_version=0)
+    if not early:
+        r.receive(select())
+    for ssrc in announced[:-1]:
+        assert speak(r, ssrc=ssrc) == []
+    assert speak(r, flags, announced[-1]) == []  # Without flags it sets the SSRC, too.
+    if early:
+        r.receive(select())
+    assert r.authenticated and not r.violations and r.announced == announced
+    replies = r.udp(audio(MODE), (HOST, 5555))
+    if announced[-1] == 1:
+        assert replies == [] and r.audio == [b'hello']
+    else:
+        assert replies == [Close(4020)] and not r.audio
+        assert r.violations == ['4020 audio after speaking with another SSRC']
+
+
+def test_ssrc_of_each_session():
+    r = session(legacy=True, peer_version=0)
+    seen = [r.ssrc]
+    for _ in range(2):
+        r.close(4015)
+        r.open()
+        assert r.receive(login(r.place, 7))[0].op == 9 and r.ssrc == seen[-1]
+        speak(r, ssrc=r.ssrc)
+        r.close(4006)
+        r.open()
+        ready = r.receive(login(r.place))[0]
+        assert ready.data['ssrc'] == r.ssrc > seen[-1]
+        assert r.announced == []
+        seen.append(r.ssrc)
+    # Another server that the same bot moves to has another one, too.
+    other = VoiceRules(r.place, lambda: 0)
+    other.open()
+    assert other.receive(login(r.place))[0].data['ssrc'] > seen[-1]
+    given = session(ssrc=7)
+    assert given.ssrc == 7
+    given.close(4006)
+    given.open()
+    assert given.receive(login(given.place))[0].data['ssrc'] == 7
 
 
 def test_epochs():
@@ -524,7 +573,13 @@ async def test_4021_during_reconnect(monkeypatch):
 def test_strict_wire():
     for raw, code in [(b'', 4001), (b'\x1b', 4001), ('null', 4020), ('{', 4020), (Frame(26, {}).wire(), 4001)]:
         assert session().receive(raw) == [Close(code)]
-    for data in (dict(ssrc=2, speaking=1, delay=0), dict(ssrc=1, speaking=8, delay=0), dict(ssrc=1, speaking=1, delay=2)):
+    for data in (
+        dict(ssrc=-1, speaking=1, delay=0),
+        dict(ssrc=2**32, speaking=1, delay=0),
+        dict(ssrc='1', speaking=1, delay=0),
+        dict(ssrc=1, speaking=8, delay=0),
+        dict(ssrc=1, speaking=1, delay=2),
+    ):
         r = session()
         r.receive(select())
         assert r.receive(Frame(5, data).wire()) == [Close(4020)]

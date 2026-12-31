@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import contextlib
 import ipaddress
 import json
 import re
@@ -28,7 +29,7 @@ from discord.gateway import VoiceKeepAliveHandler
 from discord.voice_state import SocketReader
 
 from . import payloads
-from .clock import until
+from .clock import FakeClockLoop, until
 from .voice_peer import Mls as Mls, Peer as Peer, Reader as Reader, reference, validate_package, vec as vec
 
 IDENTIFY, SELECT_PROTOCOL, READY, HEARTBEAT, SESSION_DESCRIPTION, SPEAKING, ACK, RESUME, HELLO, RESUMED = range(10)
@@ -99,6 +100,7 @@ class Placement:
         self.token = 't0'
         self.expired = set()  # Tokens from before a join or a move
         self.violations = []
+        self.next_ssrc = 1  # Of the next voice session
         # On the real Discord this is the ID of the gateway session that joined. Moves, kicks and rejoins keep it.
         self.session = 's1'
         self.state: dict = {}
@@ -387,7 +389,10 @@ class Transitions:
 
 
 class VoiceRules:
-    """A session can span several sockets. The caller chooses when to open, drop, evict or expire."""
+    """A session can span several sockets. The caller chooses when to open, drop, evict or expire.
+
+    Each session has a new SSRC, unless `ssrc` is given. Then all have that one.
+    """
 
     def __init__(
         self,
@@ -395,7 +400,7 @@ class VoiceRules:
         now,
         *,
         port=5000,
-        ssrc=1,
+        ssrc=None,
         aes=False,
         legacy=False,
         peer_version=1,
@@ -404,7 +409,8 @@ class VoiceRules:
         transition_timeout=None,
         endpoint=None,
     ):
-        self.place, self.now, self.port, self.ssrc = place, now, port, ssrc
+        self.place, self.now, self.port = place, now, port
+        self.given_ssrc = self.ssrc = ssrc
         self.dropped = []
         self.endpoint, self.sees_port = endpoint, sees_port
         self.legacy, self.peer_version = legacy, peer_version
@@ -423,6 +429,7 @@ class VoiceRules:
         self.candidates = {}
         self.mode = self.source = self.chosen = None
         self.speaking, self.wants, self.commits = [], {}, []
+        self.announced = []  # The SSRC of each SPEAKING. Only audio with the last one is heard.
         self.dave = Transitions(self.now, version, timeout=self.transition_timeout, allow_legacy=self.legacy)
 
     @property
@@ -521,17 +528,18 @@ class VoiceRules:
                         raise ValueError('invalid sink map')
                 self.wants = data
                 return []
-            # A player stopping during a move can clear its speaking mask on the new socket.
-            if self.mode is None and not (op == SPEAKING and data.get('speaking') == 0):
-                raise ValueError('select protocol first')
             if op == SPEAKING:
                 mask = data['speaking']
                 if type(mask) is not int or not 0 <= mask <= 7 or type(data['delay']) is not int or data['delay'] != 0:
                     raise ValueError('invalid speaking flags or delay')
-                if type(data['ssrc']) is not int or data['ssrc'] != self.ssrc:
-                    return self.reject(4020, 'wrong SSRC')
+                if type(data['ssrc']) is not int or not 0 <= data['ssrc'] < 2**32:
+                    raise ValueError('invalid SSRC')
+                # Measured: it counts before Select Protocol too, and Discord doesn't mind the SSRC of another session.
                 self.speaking.append(mask)
+                self.announced.append(data['ssrc'])
                 return []
+            if self.mode is None:
+                raise ValueError('select protocol first')
             if op in (TRANSITION_READY, INVALID):
                 return self.emit(self.dave.answer(op, data['transition_id']))
             if op == PACKAGE:
@@ -595,6 +603,10 @@ class VoiceRules:
         self.generation = p.generation
         self.authenticated = True
         self._reset(version)
+        if self.given_ssrc is None:
+            # Measured: it grows with each session. The numbers between belong to others.
+            self.ssrc = p.next_ssrc
+            p.next_ssrc += 4
         return [Frame(READY, dict(ssrc=self.ssrc, ip=HOST, port=self.port, modes=self.modes))]
 
     def _select(self, data: Any):
@@ -619,6 +631,14 @@ class VoiceRules:
     def wanted(self, ssrc):
         return self.wants.get(str(ssrc), self.wants.get('any', 100)) > 0
 
+    @property
+    def objection(self):
+        """What is wrong with audio that arrives now, or None."""
+        if not self.announced:
+            return 'audio before speaking'
+        if self.announced[-1] != self.ssrc:
+            return 'audio after speaking with another SSRC'
+
     def expects(self, address):
         """Is this where the bot of the current connection sends its audio from?"""
         return self.authenticated and self.generation == self.place.generation and self.source == address
@@ -640,8 +660,8 @@ class VoiceRules:
         if not self.expects(address):
             self.dropped.append((packet, address))
             return []
-        if not self.speaking:
-            return self.reject(4020, 'audio before speaking')
+        if self.objection:
+            return self.reject(4020, self.objection)
         if (
             len(packet) < 32
             or packet[0] >> 6 != 2
@@ -824,7 +844,8 @@ class Link:
         self.close_code = None
         self.ended = asyncio.Event()
         self.received, self.sent, self.pending = [], [], []
-        self.early = []  # audio that arrived before SPEAKING
+        self.early = []  # audio that arrived before SPEAKING with its SSRC
+        self.objection = None  # what is wrong with it
         self.left = False  # The bot closed the websocket, so everything it sent has arrived.
         self.processor = None
         self.allocation = server.place.generation
@@ -874,7 +895,7 @@ class Link:
             return
         try:
             self.push(self.server.rules.receive(raw))
-            if self.early and self.server.rules.speaking:
+            if self.early and not self.server.rules.objection:
                 early, self.early = self.early, []
                 for packet, address in early:
                     self.server.datagram_received(packet, address)
@@ -1044,12 +1065,14 @@ class VoiceServer(asyncio.DatagramProtocol):
     async def shutdown(self):
         for gate in self.gates.values():
             gate.set()
-        if self.judging:
-            await asyncio.wait(self.judging, timeout=0.1)  # A bot that doesn't read may never answer.
+        # What the bot sent before its audio may still be on its way. A bot that doesn't read never answers a ping.
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(until(lambda: not any(link.early for link in self.links)), 1)
         for link in self.links:
+            self.settle(link)
             link.end(1000)
         processors = (link.processor for link in self.links if link.processor)
-        results = await asyncio.gather(*processors, *self.judging, return_exceptions=True)
+        results = await asyncio.gather(*processors, return_exceptions=True)
         self.errors.extend(error for error in results if isinstance(error, Exception))
         if hasattr(self, 'session'):
             await self.session.close()
@@ -1095,7 +1118,8 @@ class VoiceServer(asyncio.DatagramProtocol):
 
     def datagram_received(self, data, addr):
         try:
-            if data[:1] != b'\0' and self.owner and self.rules.expects(addr) and not self.rules.speaking:
+            if data[:1] != b'\0' and self.owner and self.rules.expects(addr) and self.rules.objection:
+                self.owner.objection = self.rules.objection
                 self.owner.early.append((data, addr))
                 if len(self.owner.early) == 1:
                     task = asyncio.ensure_future(self.judge(self.owner))
@@ -1112,22 +1136,29 @@ class VoiceServer(asyncio.DatagramProtocol):
             self.errors.append(exc)
 
     async def judge(self, link):
-        """Audio came before SPEAKING. Is that the bot's mistake?
+        """Audio came before SPEAKING with its SSRC. Is that the bot's mistake?
 
         UDP can overtake the websocket. But the websocket keeps its order: what the bot sent there before the
         audio arrives before its answer to a ping that is sent now. A close by the bot comes last, too.
         """
-        await link.seen()
+        try:
+            await link.seen()
+            self.settle(link)
+        except Exception as exc:
+            self.errors.append(exc)
+
+    def settle(self, link):
+        """SPEAKING would have arrived by now. Refuse the audio that still waits for it."""
         early, link.early = link.early, []
         if not early:
             return
+        self.rules.datagrams.extend(packet for packet, _ in early)
         if link.ended.is_set() and not link.left:
             self.rules.dropped.extend(early)  # Nobody knows if SPEAKING was on its way.
-            return
-        if self.owner is link:
-            link.push(self.rules.reject(4020, 'audio before speaking'))
+        elif self.owner is link:
+            link.push(self.rules.reject(4020, link.objection))
         else:
-            self.place.violations.append('4020 audio before speaking')
+            self.place.violations.append(f'4020 {link.objection}')
 
     def say(self, packet, *, ssrc=None):
         if (
@@ -1198,7 +1229,7 @@ class VoiceServer(asyncio.DatagramProtocol):
             if not link.ended.is_set():
                 raise
         finally:
-            link.left = not link.ended.is_set() and ws.close_code not in (None, 1006)
+            link.left = not link.ended.is_set() and ws.close_code != 1006
             link.end(ws.close_code or 1000)
             # aiohttp 3.7 wakes the reader before sending the server's close frame.
             if link.close_code is None:
@@ -1215,6 +1246,7 @@ class Call(VoiceServer):
     """Real Guild, ConnectionState and VoiceClient with a controllable main gateway."""
 
     open = True
+    stop_timeout = 30  # Seconds. A thread of the bot that is still running then fails the test.
 
     def __init__(self, *, wait_reader=True, **options):
         super().__init__(**options)
@@ -1287,7 +1319,9 @@ class Call(VoiceServer):
         ):
             setattr(self.state, name, track(getattr(self.state, name)))
         if self.wait_reader:
-            await started.wait()
+            # A real thread, and the fake clock doesn't expect one.
+            with loop.external() if isinstance(loop, FakeClockLoop) else contextlib.nullcontext():
+                await started.wait()
         if self.memory:
             original = self.state._connect_websocket
 
@@ -1363,8 +1397,8 @@ class Call(VoiceServer):
             for thread in threads:
                 thread.stop()
             for thread in [self.reader, *threads]:
-                await asyncio.get_running_loop().run_in_executor(None, thread.join)
-                assert not thread.is_alive()
+                await asyncio.get_running_loop().run_in_executor(None, thread.join, self.stop_timeout)
+                assert not thread.is_alive(), f'{thread} does not stop'
             assert all(task.done() for task in self.tasks)
         finally:
             await super().shutdown()

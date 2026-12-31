@@ -204,7 +204,7 @@ class Rig:
     @property
     def speaking(self):
         self.run(asyncio.sleep(0))  # Everything that was posted before this has run then.
-        return SpeakingState(self.call.rules.speaking[-1]).name
+        return SpeakingState([0, *self.call.rules.speaking][-1]).name
 
     def play(self, source, name='audio'):
         self.vc.play(source, after=lambda error: self.ended.append((name, error)))

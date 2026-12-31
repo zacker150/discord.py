@@ -49,7 +49,7 @@ EDITS = [
     ('U1', 'udp_and_sinks', 'DISCOVERY.pack(2, 70', 'DISCOVERY.pack(2, 74'),
     ('U1', 'udp_and_sinks', '(1, 70, self.ssrc)', '(1, size, ssrc)'),
     ('U1', 'udp_and_sinks', 'if self.candidates and', 'if False and'),
-    ('U2', 'complete_graph', 'if self.mode is not None:', 'if False:'),
+    ('U2', 'complete_graph', 'if self.mode is not None:\n            return', 'if False:\n            return'),
     ('U2', 'complete_graph', "4012, 'unknown transport'", "4004, 'unknown transport'"),
     ('U3', 'complete_graph', 'if mode not in self.modes:', 'if False:'),
     ('U3', 'replay', 'secret_key=list(KEY)', 'secret_key=list(KEY[:-1])'),
@@ -61,16 +61,48 @@ EDITS = [
     ),
     ('U4', 'strict_wire', 'or packet[1] != 120', 'or packet[1] != 121'),
     ('U4', 'strict_wire', 'if self.last_nonce is not None and', 'if False and'),
-    ('S1', 'complete_graph', 'if not self.speaking:', 'if False:'),
-    ('S1', 'audio_overtakes_speaking', 'self.rules.expects(addr) and not self.rules.speaking:', 'False:'),
-    ('S1', 'audio_overtakes_speaking', 'await link.seen()\n        early', 'early'),
+    ('S1', 'complete_graph', 'if self.objection:', 'if False:'),
+    ('S1', 'audio_overtakes_speaking', 'self.rules.expects(addr) and self.rules.objection:', 'False:'),
+    ('S1', 'audio_overtakes_speaking', 'await link.seen()\n            self.settle', 'self.settle'),
     ('S1', 'audio_overtakes_speaking', 'for packet, address in early:', 'for packet, address in []:'),
-    ('S1', 'audio_without_speaking', "link.push(self.rules.reject(4020, 'audio before speaking'))", 'pass'),
-    ('S1', 'audio_without_speaking_until_the_end', "self.place.violations.append('4020 audio before speaking')", 'pass'),
+    ('S1', 'audio_without_speaking', 'link.push(self.rules.reject(4020, link.objection))', 'pass'),
+    ('S1', 'audio_without_speaking_until_the_end', "self.place.violations.append(f'4020 {link.objection}')", 'pass'),
     ('S1', 'audio_without_speaking_until_the_end', 'if link.ended.is_set() and not link.left:', 'if False:'),
+    ('S1', 'audio_without_speaking', 'self.rules.datagrams.extend(packet for packet, _ in early)', 'pass'),
+    ('S1', 'memory_audio_without_speaking', 'self.left = not self.ended.is_set()', 'pass'),
+    ('S1', 'connection_breaks_before_speaking', ' and ws.close_code != 1006', ''),
+    ('S1', 'server_stops_before_speaking', 'self.settle(link)\n            link.end(1000)', 'link.end(1000)'),
+    (
+        'S1',
+        'server_stops_while_speaking_arrives',
+        'until(lambda: not any(link.early for link in self.links)), 1)',
+        'until(lambda: True), 1)',
+    ),
+    ('S1', 'discovery_before_speaking', "data[:1] != b'\\0' and self.owner", 'self.owner'),
+    ('S1', 'judge_error', 'self.errors.append(exc)\n\n    def settle', 'pass\n\n    def settle'),
     ('S1', 'transport', 'packet = bytes(packet)', 'pass'),
     ('seen', 'link_seen', 'self.reading and self.outbox.empty()', 'self.outbox.empty()'),
-    ('S1', 'strict_wire', "data['ssrc'] != self.ssrc", 'False'),
+    ('S1', 'strict_wire', "not 0 <= data['ssrc'] < 2**32", 'False'),
+    ('S1', 'complete_graph', "self.announced.append(data['ssrc'])", 'self.announced.append(self.ssrc)'),
+    ('S1', 'complete_graph', 'if self.announced[-1] != self.ssrc:', 'if False:'),
+    ('S1', 'last_announced_ssrc', 'if self.announced[-1] != self.ssrc:', 'if self.ssrc not in self.announced:'),
+    ('S1', 'last_announced_ssrc', 'if self.announced[-1] != self.ssrc:', 'if self.announced[0] != self.ssrc:'),
+    ('S1', 'last_announced_ssrc', "self.announced.append(data['ssrc'])", "mask and self.announced.append(data['ssrc'])"),
+    (
+        'S1',
+        'audio_overtakes_wrong_speaking',
+        'self.rules.expects(addr) and self.rules.objection:',
+        'not self.rules.announced:',
+    ),
+    (
+        'S1',
+        'audio_after_wrong_speaking',
+        'self.owner.objection = self.rules.objection',
+        "self.owner.objection = 'audio before speaking'",
+    ),
+    ('S1', 'ssrc_of_each_session', 'p.next_ssrc += 4', 'pass'),
+    ('S1', 'ssrc_of_each_session', 'if self.given_ssrc is None:', 'if True:'),
+    ('S1', 'complete_graph', 'p.next_ssrc += 4', 'pass'),
     ('S1', 'strict_wire', '0 <= mask <= 7', '0 <= mask <= 8'),
     ('S1', 'strict_wire', "data['delay'] != 0", 'False'),
     ('S2', 'udp_and_sinks', 'self.wants = data', 'self.wants.update(data)'),
@@ -116,7 +148,7 @@ EDITS = [
         'self.preparing = version\n        self.started',
         'self.preparing = 0 if op == WELCOME and tid == 0 else version\n        self.started',
     ),
-    ('M19', 'transition_history', 'if self.mode is None and not', 'if self.mode is None and op != PACKAGE and not'),
+    ('M19', 'transition_history', 'if self.mode is None:', 'if self.mode is None and op != PACKAGE:'),
     (
         'M20',
         'transition_history',
@@ -220,8 +252,9 @@ EDITS = [
     ('wrapper', 'wire_key_package', 'data = data[4:]', 'pass'),
     ('legacy_echo', 'policy', 'nonce if self.version < 8 else', '0 if self.version < 8 else'),
     ('validate', 'envelope', 'validate_event(frame, self.server.rules.version)', 'pass'),
-    ('early_speak', 'graph_session', 'if self.mode is None and not', 'if self.mode is None and op != SPEAKING and not'),
-    ('stop_during_move', 'early_stop', "op == SPEAKING and data.get('speaking') == 0", 'False'),
+    ('early_speak', 'graph_session', 'if op == SPEAKING:', 'if op == SPEAKING and self.mode is not None:'),
+    ('new_session', 'ssrc_of_each_session', 'self.announced = []  #', "self.announced = getattr(self, 'announced', [])  #"),
+    ('early_speak', 'early_speaking', 'if op == SPEAKING:', 'if op == SPEAKING and self.mode is not None:'),
     ('history_ack', 'strict_wire', 'if not self.acked <= absolute <= self.sent:', 'if absolute > self.sent:'),
     ('upper_tid', 'script', 'not 0 <= tid < 65536:', 'not 0 <= tid <= 65536:'),
     ('fresh_nonce', 'nonce', 'self.last_nonce = None', 'self.last_nonce = getattr(self,"last_nonce",None)'),
@@ -240,17 +273,17 @@ EDITS = [
         'return [Frame(RESUMED',
         """if getattr(self,'resumes',0)>1:
                 self.mode=None
-                self.speaking=[]
+                self.announced=[]
             self.resumes=getattr(self,'resumes',0)+1
             return [Frame(RESUMED""",
     ),
     (
         'late_speaking',
         'graph_session',
-        'self.speaking.append(mask)',
-        """self.speaking.append(mask)
+        "self.announced.append(data['ssrc'])",
+        """self.announced.append(data['ssrc'])
                 if len(self.received)>10:
-                    self.speaking.clear()""",
+                    self.announced.clear()""",
     ),
     ('violation', 'graph_session', "self.violations.append(f'{code} {reason}')", 'pass'),
     ('initial_package', 'commit_fields', 'if not self.dave.epoch and not self.package:', 'if False:'),
@@ -289,8 +322,16 @@ def check(sources, name):
             'history',
             'policy',
             'audio_overtakes_speaking',
+            'audio_overtakes_wrong_speaking',
+            'audio_after_wrong_speaking',
             'audio_without_speaking',
             'audio_without_speaking_until_the_end',
+            'memory_audio_without_speaking',
+            'connection_breaks_before_speaking',
+            'server_stops_before_speaking',
+            'server_stops_while_speaking_arrives',
+            'discovery_before_speaking',
+            'judge_error',
             'link_seen',
             'transition_history',
             'delivery',
@@ -324,7 +365,23 @@ def check(sources, name):
     elif name == 'link_seen':
         asyncio.run(tests['test_link_seen'](memory=True))
     elif name == 'audio_without_speaking':
-        asyncio.run(tests['test_audio_without_speaking'](late=False))
+        asyncio.run(tests['test_audio_without_speaking'](late=False, before=None))
+    elif name == 'audio_after_wrong_speaking':
+        asyncio.run(tests['test_audio_without_speaking'](late=False, before=tests['MISSPEAK']))
+    elif name in ('audio_overtakes_speaking', 'audio_overtakes_wrong_speaking'):
+        asyncio.run(tests['test_audio_overtakes_speaking'](tests['MISSPEAK'] if 'wrong' in name else None))
+    elif name == 'audio_without_speaking_until_the_end':
+        asyncio.run(tests['test_' + name](memory=False, before=None))
+    elif name == 'server_stops_before_speaking':
+        asyncio.run(tests['test_' + name](memory=False))
+    elif name == 'memory_audio_without_speaking':
+        asyncio.run(tests['test_audio_without_speaking_until_the_end'](memory=True, before=None))
+    elif name == 'early_speaking':
+        tests['test_early_speaking'](1)
+    elif name == 'last_announced_ssrc':
+        for announced in ([2], [1, 2], [2, 1]):
+            for flags in (0, 1):
+                tests['test_last_announced_ssrc'](announced, early=False, flags=flags)
     elif name == 'cancel_exit':
         asyncio.run(tests['test_cancel_exit'](memory=True, move=True))
     elif name == 'wrong_discovery_port':
