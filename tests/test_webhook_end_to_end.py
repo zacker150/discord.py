@@ -292,3 +292,42 @@ async def test_post_after_a_reset(kind):
         return
     assert isinstance(error, aiohttp.ClientError if kind == 'async' else requests.ConnectionError), repr(error)
     assert api.texts == ['hi'] and api.statuses == [None]
+
+
+@both
+@pytest.mark.parametrize('application', [None, '7'])
+@pytest.mark.asyncio
+async def test_edit_removes_the_view(kind, application):
+    """Discord ignores the components of a webhook without an application, unless the request says to respect them."""
+
+    async def main():
+        async with aiohttp.ClientSession() as session:
+            webhook = discord.Webhook.partial(api.webhook_id, TOKEN, session=session)
+            message = await webhook.send('hi', view=link(), wait=True)
+            shown.append(components())
+            await webhook.edit_message(message.id, content='new')
+            shown.append(components())
+            await webhook.edit_message(message.id, view=None)
+
+    def sync_main():
+        with requests.Session() as session:
+            webhook = discord.SyncWebhook.partial(api.webhook_id, TOKEN, session=session)
+            message = webhook.send('hi', view=link(), wait=True)
+            shown.append(components())
+            webhook.edit_message(message.id, content='new')
+            shown.append(components())
+            webhook.edit_message(message.id, view=None)
+
+    def link():
+        return discord.ui.View().add_item(discord.ui.Button(label='link', url='https://example.com'))
+
+    def components():
+        (message,) = api.messages.values()
+        return len(message['components'])
+
+    shown = []
+    async with running(api := WebhookAPI(limit=5)):
+        api.hooks[str(api.webhook_id)]['application_id'] = application
+        assert await in_thread(sync_main if kind == 'sync' else lambda: asyncio.run(main())) is None
+    assert shown == [1, 1]  # An edit without a view keeps the button
+    assert components() == 0
