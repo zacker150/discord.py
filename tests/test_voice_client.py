@@ -20,7 +20,7 @@ import pytest
 pytest.importorskip('nacl')
 pytest.importorskip('davey')
 
-from discord import ClientException, ConnectionClosed, VoiceClient
+from discord import ClientException, ConnectionClosed, VoiceClient, VoiceProtocol
 from discord.backoff import ExponentialBackoff
 from discord.gateway import DiscordVoiceWebSocket, VoiceKeepAliveHandler
 from discord.voice_state import ConnectionFlowState, SocketReader, VoiceConnectionState
@@ -387,6 +387,43 @@ async def test_disconnecting_ends_the_first_join(during):
 
 
 @fake_clock
+async def test_an_old_client_leaves_the_new_one_alone():
+    async with Discord() as discord:
+        old = await discord.a.connect(timeout=0.5)
+        await old.disconnect()
+        new = await discord.a.connect(timeout=0.5)
+        await old.disconnect()
+        assert discord.registered is new
+
+
+@fake_clock
+async def test_an_old_client_leaves_the_new_one_connected():
+    async with Discord() as discord:
+        old = await discord.a.connect(timeout=0.5)
+        await old.disconnect()
+        new = await discord.a.connect(timeout=0.5)
+        await old.disconnect(force=True)
+        await asyncio.sleep(0.1)
+        assert discord.registered is new and discord.served(new)
+
+
+@fake_clock
+async def test_two_tasks_disconnect():
+    async with Discord() as discord:
+        vc = await discord.a.connect(timeout=0.5)
+
+        async def restart():
+            await vc.disconnect()
+            return await discord.a.connect(timeout=0.5)
+
+        for _ in range(30):  # Which of the two goes on first is random.
+            new, _ = await asyncio.gather(restart(), vc.disconnect(force=True), return_exceptions=True)
+            assert discord.registered is not None
+            assert discord.registered is new
+            vc = new
+
+
+@fake_clock
 async def test_disconnect_returns_once_discord_has_answered():
     async with Discord(latency=0.1) as discord:
         vc = await discord.a.connect(timeout=30)
@@ -713,6 +750,15 @@ async def test_moving_to_a_channel_that_is_not_cached_between_two_joins():
         assert discord.served(vc) and discord.channel == B
 
 
+@fake_clock
+async def test_a_protocol_without_a_channel_is_unregistered():
+    async with Discord() as discord:
+        vc = await discord.a.connect(cls=Protocol)
+        vc.channel = None  # What get_channel gives for one that isn't cached.
+        vc.cleanup()
+        assert discord.registered is None
+
+
 # --- seqack ---------------------------------------------------------------------
 
 
@@ -872,6 +918,42 @@ async def test_a_client_that_gives_up_closes_its_websocket():
 
 
 # --- Other clients --------------------------------------------------------------
+
+
+class Protocol(VoiceProtocol):
+    """Like the clients of Lavalink libraries."""
+
+    def __init__(self, client, channel):
+        super().__init__(client, channel)
+        self.heard = []
+
+    async def on_voice_state_update(self, data):
+        self.heard.append(data['channel_id'])
+
+    async def on_voice_server_update(self, data):
+        self.heard.append('server')
+
+    async def connect(self, *, timeout, reconnect, self_deaf=False, self_mute=False):
+        await self.channel.guild.change_voice_state(channel=self.channel)
+        while len(self.heard) < 2:
+            await asyncio.sleep(0.001)
+
+    async def disconnect(self, *, force=False):
+        await self.channel.guild.change_voice_state(channel=None)
+        self.cleanup()
+
+
+@fake_clock
+async def test_a_custom_protocol():
+    async with Discord() as discord:
+        first = await discord.a.connect(cls=Protocol)
+        assert first.heard == [str(A), 'server'] and discord.registered is first
+        await first.disconnect()
+        assert discord.registered is None
+        await quiet(discord)
+        second = await discord.a.connect(cls=VoiceClient, timeout=0.5)
+        first.cleanup()
+        assert discord.registered is second and discord.served(second)
 
 
 class Receiver(VoiceClient):

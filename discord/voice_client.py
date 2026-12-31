@@ -189,8 +189,7 @@ class VoiceProtocol:
         currently alive voice clients. Failure to clean-up will cause subsequent
         connections to report that it's still connected.
         """
-        key_id, _ = self.channel._get_voice_client_key()
-        self.client._connection._remove_voice_client(key_id)
+        self.client._connection._forget_voice_client(self)
 
 
 class VoiceClient(VoiceProtocol):
