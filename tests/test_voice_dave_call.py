@@ -11,16 +11,21 @@ pytest.importorskip('nacl')
 
 import davey
 
-from fakes.clock import until
+from fakes.clock import fake_clock, until
 from fakes.voice import (
     COMMIT,
     CONNECT,
     DISCOVERY,
+    INVALID,
+    PACKAGE,
     PROPOSALS,
+    SENDER,
     TRANSITION_READY,
+    WELCOME,
     Call,
     Group,
     Peer,
+    vec,
 )
 
 NEW_DAVEY = hasattr(davey.DaveSession, 'prepare_transition')  # davey 0.2.0 and later
@@ -99,6 +104,10 @@ def transitions(link, op):
     """The transitions that the bot named in frames of this kind."""
     frames = [json.loads(raw) for raw in link.received if isinstance(raw, str)]
     return [frame['d']['transition_id'] for frame in frames if frame['op'] == op]
+
+
+def key_packages(link):
+    return [raw[1:] for raw in link.received if isinstance(raw, bytes) and raw[0] == PACKAGE]
 
 
 async def udp_arrived(call):
@@ -213,3 +222,113 @@ async def test_bot_stays_heard_through_a_whole_call():
         # Everybody else leaves. There is no key to encrypt with.
         link.push(call.rules.emit(call.rules.dave.sole()))
         assert await heard(call, group) == 'silence'
+
+
+# --- Proposals for a group that the bot isn't in ---------------------------
+
+
+@pytest.mark.asyncio
+async def test_proposals_for_the_group_it_left_keep_the_key_package():
+    async with Call() as call:
+        link, group = await join(call)
+        link.push(group.start() + group.admit(1, corrupt=True))
+        frames, _ = add_bob(call, group)
+        link.push(frames)
+        await settled(link)
+        assert transitions(link, INVALID) == [1]
+        assert len(key_packages(link)) == 2  # The first, and one after the damaged welcome.
+
+
+@pytest.mark.asyncio
+async def test_proposals_it_can_use_still_count_after_some_it_cannot():
+    async with Call() as call:
+        link, group = await join(call)
+        stale = b'\0' + vec(group.mls.add(5, Peer(group.mls, BOB, 100).key_package))
+        link.push([call.rules.send(SENDER, group.mls.sender), call.rules.send(PROPOSALS, stale)])
+        link.push([call.rules.send(PROPOSALS, group.propose(add=group.alice.key_package))])
+        await settled(link)
+        assert len(call.rules.commits) == 1
+        assert len(key_packages(link)) == 1
+
+
+class BusyServer:
+    """Adds the bot again and again until it's in, while frames take `LATENCY` seconds each way.
+
+    A key package that comes while an older one is being committed waits until that is done. The protocol text allows that.
+    """
+
+    LATENCY = 0.02
+
+    def __init__(self, call, group, commit_time):
+        self.call, self.group, self.commit_time = call, group, commit_time
+        self.read = len(call.link.received)
+        self.bot_is_in = False
+        self.newest, self.busy, self.welcomes = None, False, 0
+
+    def later(self, delay, function, *args):
+        asyncio.get_running_loop().call_later(delay, function, *args)
+
+    def send(self, frames):
+        self.later(self.LATENCY, self.call.link.push, frames)
+
+    async def run(self):
+        while True:
+            for raw in self.call.link.received[self.read :]:
+                self.read += 1
+                self.later(self.LATENCY, self.receive, raw)
+            await asyncio.sleep(0.001)
+
+    def receive(self, raw):
+        if isinstance(raw, bytes) and raw[0] == PACKAGE:
+            self.newest = raw[1:]
+            self.start()
+
+    def start(self):
+        if self.newest and not self.busy:
+            package, self.newest, self.busy = self.newest, None, True
+            self.later(self.commit_time, self.add_bot, package)
+
+    def add_bot(self, package, damage=False):
+        group, rules = self.group, self.call.rules
+        proposals = group.propose(add=package, remove=group.bot_leaf if self.bot_is_in else None)
+        result = group.alice.commit(proposals)
+        group.alice.enter(commit=result.commit)
+        self.bot_is_in, self.busy = True, False
+        self.welcomes += 1
+        welcome = numbered(self.welcomes, result.welcome[:-1] if damage else result.welcome)
+        # Unlike `Group.admit`, this doesn't wait until the bot has answered the welcome before.
+        self.send(rules.emit([rules.dave.script(WELCOME, welcome)]))
+        self.start()
+
+    def bob_joins(self):
+        """His proposals and commit are on their way to the bot when it reports the damaged welcome."""
+        frames, commit = add_bob(self.call, self.group)
+        self.busy = True
+        self.send(frames)
+        self.later(self.commit_time, self.bob_joined, commit)
+
+    def bob_joined(self, commit):
+        self.group.alice.enter(commit=commit)
+        self.call.rules.dave.epoch += 1
+        self.busy = False
+        self.start()
+
+
+@pytest.mark.parametrize('commit_time', [0.5, 1])
+@fake_clock
+async def test_bot_and_server_stop_missing_each_other(commit_time):
+    # One damaged welcome while Bob joins. If the bot answers his proposals with another key package, it makes the
+    # welcome for the one before useless, and so on.
+    async with Call(memory=True) as call:
+        link, group = await join(call)
+        link.push([call.rules.send(SENDER, group.mls.sender)])
+        await settled(link)
+        server = BusyServer(call, group, commit_time * BusyServer.LATENCY)
+        server.add_bot(key_packages(link)[0], damage=True)
+        server.bob_joins()
+        running = asyncio.ensure_future(server.run())
+        await asyncio.sleep(3)
+        running.cancel()
+        refused = transitions(link, INVALID)
+        assert call.bot.dave_epoch == group.epoch, f'{server.welcomes} welcomes, {len(refused)} refused'
+        assert server.welcomes == 2 and refused == [1]
