@@ -81,7 +81,7 @@ without its fix.
 | `GroupEmptied` | Command groups of the extension come back without their subcommands, as text and as slash commands | A failed reload, if decorators at module level add the subcommands | `bot.py` 922 | medium | `GroupsIntact` | `ExtGroupEmptied` | yes |
 | `CancelLoad` | Cogs, listeners and the module stay, but the extension isn't listed | A load or reload is cancelled in `setup` or `cog_load`, for example by a timeout | `bot.py` 974 | medium | `AllOrNothing` | `ExtCancelLoad` | yes |
 | `CancelUnload` | Half of the extension stays | An unload or reload is cancelled in `cog_unload` | `bot.py` 911, 1041 | medium | `AllOrNothing` | `ExtCancelUnload` | yes |
-| `AddCogRace` | Both calls succeed. Listeners and checks of the first cog can never be removed | Two `add_cog` calls with one name overlap, and the cogs have no commands | `bot.py` 797-810 | medium | `AllOrNothing`, `SuccessLasts` | `CogAddCogRace` | no |
+| `AddCogRace` | Both calls succeed. Listeners and checks of the first cog can never be removed | Two `add_cog` calls with one name overlap, and the cogs have no commands | `bot.py` 797-810 | medium | `AllOrNothing`, `SuccessLasts` | `CogAddCogRace` | yes |
 | `RollbackRemnants` | Cogs of the old version stay, but the extension isn't listed | The old `setup` fails in the roll-back | `bot.py` 1148 | medium | `AllOrNothing` | `ExtRollbackRemnants` | yes |
 | `SubmodulesKept` | The next load uses an old submodule, even after the file was corrected | The extension's module raises while it is imported | `bot.py` 962-970 | medium | `AllOrNothing` | `ExtSubmodulesKept` | yes |
 | `NestedStrip` | `p.child` loses its cogs but is still listed as loaded | `p` is unloaded or reloaded while `p.child` is loaded as an extension | `bot.py` 911-954 | medium | `AllOrNothing` | `ExtNestedStrip` | no |
@@ -167,6 +167,7 @@ But `setup` doesn't bring back what decorators had added. So the roll-back remem
 - A `GroupCog` whose `cog_load` failed or was cancelled can be added again.
 - `remove_cog` removes the slash group of a `GroupCog`, whatever its name is. A slash command that has the name of the cog
   stays.
+- `add_cog` raises `ClientException` while a cog with the same name is being added, even with `override=True`.
 
 ## Looked like bugs, but aren't
 

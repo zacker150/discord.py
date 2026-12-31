@@ -326,7 +326,8 @@ class BotBase(GroupMixin[None]):
         self.__cogs: Dict[str, Cog] = {}
         self.__extensions: Dict[str, types.ModuleType] = {}
         self.__places: _Places = {}
-        # The names that an extension operation is busy with
+        # The names that add_cog, or an extension operation, is busy with
+        self.__busy_cogs: Set[str] = set()
         self.__busy_extensions: Set[str] = set()
         self._checks: List[UserCheck] = []
         self._check_once: List[UserCheck] = []
@@ -957,7 +958,7 @@ class BotBase(GroupMixin[None]):
         CommandError
             An error happened during loading.
         ClientException
-            A cog with the same name is already loaded.
+            A cog with the same name is already loaded or is being loaded.
         """
 
         if not isinstance(cog, Cog):
@@ -966,13 +967,20 @@ class BotBase(GroupMixin[None]):
         cog_name = cog.__cog_name__
         existing = self.__cogs.get(cog_name)
 
-        if existing is not None:
-            if not override:
-                raise discord.ClientException(f'Cog named {cog_name!r} already loaded')
-            await self.remove_cog(cog_name, guild=guild, guilds=guilds)
+        if cog_name in self.__busy_cogs:
+            raise discord.ClientException(f'Cog named {cog_name!r} is already being loaded')
+        if existing is not None and not override:
+            raise discord.ClientException(f'Cog named {cog_name!r} already loaded')
 
-        cog = await cog._inject(self, override=override, guild=guild, guilds=guilds)
-        self.__cogs[cog_name] = cog
+        self.__busy_cogs.add(cog_name)
+        try:
+            if existing is not None:
+                await self.remove_cog(cog_name, guild=guild, guilds=guilds)
+
+            cog = await cog._inject(self, override=override, guild=guild, guilds=guilds)
+            self.__cogs[cog_name] = cog
+        finally:
+            self.__busy_cogs.discard(cog_name)
 
     def get_cog(self, name: str, /) -> Optional[Cog]:
         """Gets the cog instance requested.
