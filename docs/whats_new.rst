@@ -71,6 +71,22 @@ validated for DAVE and emits a warning at import.
   server crash (4015) reconnects from scratch, because the resume never finished.
 - Fail a join at once when the client is kicked meanwhile, or after the voice
   server rejects it five times. Survive being moved in the middle of one.
+- Raise :exc:`ClientException` from :meth:`VoiceClient.play` while audio is paused, like
+  while it plays. Call :meth:`VoiceClient.stop` first. The paused audio was never
+  cleaned up.
+- Keep audio paused when :attr:`VoiceClient.source` is changed, and raise
+  :exc:`ValueError` once the audio has ended. The new source was never played then.
+- End playback in :meth:`VoiceClient.stop` even if ffmpeg gives no output, by killing it.
+- Pass errors of ffmpeg and of its input to the ``after`` callback, also through a
+  :class:`PCMVolumeTransformer`. Most of them looked like a normal end.
+- Continue playing after several attempts to reconnect. :meth:`VoiceClient.stop` works
+  meanwhile, and :meth:`VoiceClient.play` works again after the attempts fail.
+- Allow controlling playback from any thread, and starting the next audio in ``after``.
+  It could be forgotten, or mixed with the end of the last one.
+- Replace Opus audio by PCM audio in :attr:`VoiceClient.source`. Playback ended with an
+  error.
+- End the ffmpeg process and the threads of a source that is dropped without a cleanup,
+  and don't use a full CPU core after ffmpeg has ended if ``stderr`` is a file-like object.
 - Retry the first gateway connection if it fails.
 - Support ``davey`` 0.2. Joining an encrypted call with it left the client silent,
   because it takes new keys into use only when it's told to.
