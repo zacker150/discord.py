@@ -497,3 +497,16 @@ def test_interaction_details():
     p.message(1, interaction_metadata=inner)
     with pytest.raises(ValueError):
         p.message(1, interaction_metadata=dict(meta, triggering_interaction_metadata=inner))
+
+
+def test_numeric_ids():
+    p.message(
+        5,
+        type=19,
+        guild_id='9',
+        message_reference=dict(message_id='03', channel_id='01', guild_id='09'),
+        referenced_message=p.message(3),
+    )
+    p.guild(9, roles=[p.role('09')])
+    p.interaction(1, guild_id='09', authorizing_integration_owners={'0': '9'})
+    p.validate('resolved', dict(users={'01': p.user(1)}, members={'001': dict(roles=[], joined_at=None)}))

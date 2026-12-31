@@ -65,6 +65,7 @@ class FakeClockLoop(asyncio.SelectorEventLoop):
         self._external = 0
         self._workers = set()
         self._finalizing = {}
+        self._cancelling = None
         self.set_exception_handler(lambda _, context: self.errors.append(context))
         self._select_io = self._selector.select
         self._selector.select = self._poll
@@ -162,6 +163,8 @@ class FakeClockLoop(asyncio.SelectorEventLoop):
                 if not future.done():
                     future.set_result(None)
             self._settling.clear()
+        if self._cancelling is not None and self._drained():
+            self.stop()
 
     @contextlib.contextmanager
     def external(self):
@@ -230,43 +233,62 @@ class FakeClockLoop(asyncio.SelectorEventLoop):
             self.call_soon_threadsafe(self._start_finalizer, agen)
 
     def _start_finalizer(self, agen):
-        task = self._finalizing[agen] = self.create_task(agen.aclose())
-        task.add_done_callback(lambda _: self._finalizing.pop(agen))
+        def completed(task):
+            del self._finalizing[agen]
+            if not task.cancelled() and (error := task.exception()) is not None:
+                self.errors.append(dict(message='async generator cleanup', exception=error))
 
-    def _cancel_tasks(self, *, drain=True):
-        while True:
-            # An aclose task can await another task or drop another generator.
-            while drain and self._finalizing:
-                self.run_until_complete(until(lambda: not self._finalizing))
-            tasks = asyncio.all_tasks(self)
-            if not tasks:
-                break
-            for task in tasks:
-                task.cancel()
-            self.run_until_complete(asyncio.wait(tasks))
+        task = self._finalizing[agen] = self.create_task(agen.aclose())
+        task.add_done_callback(completed)
+
+    def _drained(self):
+        # Give cancellation and closure the same turn. Include work created
+        # during cleanup, without interrupting a task awaiting its own cleanup.
+        assert self._cancelling is not None
+        tasks = asyncio.all_tasks(self)
+        self._cancelling.intersection_update(tasks)
+        protected = set(self._finalizing.values()) | self._cancelling
+        queue = list(protected)
+        while queue:
+            waiter = getattr(queue.pop(), '_fut_waiter', None)
+            for child in getattr(waiter, '_children', (waiter,)):
+                if child in tasks and child not in protected:
+                    protected.add(child)
+                    queue.append(child)
+        for task in tasks - protected:
+            task.cancel()
+            self._cancelling.add(task)
+        for agen in list(self._asyncgens):
+            if not agen.ag_running:
+                self._asyncgens.discard(agen)
+                self._start_finalizer(agen)
+        return not (tasks or self._finalizing or self._workers)
 
     def finish(self):
-        """Cancel remaining tasks, including those started by finalizers."""
+        """Cancel ordinary tasks once and let all cleanup progress together."""
+        self._cancelling = set()
+        stalled = None
         try:
-            self._cancel_tasks()
-            while self._asyncgens or self._workers:
-                if self._asyncgens:
-                    self.run_until_complete(self.shutdown_asyncgens())
-                if self._workers:
-                    self.run_until_complete(until(lambda: not self._workers))
-                self._cancel_tasks()
+            if not self._drained():
+                self.run_forever()
             if self._default_executor is not None:
-                if hasattr(self, 'shutdown_default_executor'):
-                    with self.external():
-                        self.run_until_complete(self.shutdown_default_executor())
-                else:  # Python 3.8
-                    self._default_executor.shutdown(wait=True)
-        except Hang as exc:
-            self._cancel_tasks(drain=False)
-            raise Hang('cleanup stalled with no remaining wake-up') from exc
+                self._default_executor.shutdown(wait=True)
+        except Hang:
+            pending = asyncio.all_tasks(self)
+            stalled = Hang(f'cleanup stalled with no remaining wake-up: {list(self._finalizing)!r} {pending!r}')
+            for task in pending - self._cancelling:
+                task.cancel()
+            self.stop()
+            self.run_forever()
         finally:
+            self._cancelling = None
+            self._finalizing.clear()
             self.close()
-        self.check_errors()
+        try:
+            self.check_errors()
+        finally:
+            if stalled:
+                raise stalled
 
 
 @contextlib.contextmanager
@@ -297,9 +319,15 @@ def run(coro, *, start=0.0, patch_time=True, wall_start=1700000000.0, patch_date
     loop = FakeClockLoop(start)
     with _clocks(loop, wall_start, patch_datetime) if patch_time else contextlib.nullcontext():
         try:
-            return loop.run_until_complete(coro)
-        finally:
-            loop.finish()
+            result = loop.run_until_complete(coro)
+        except BaseException as primary:
+            try:
+                loop.finish()
+            except BaseException as cleanup:
+                raise primary from cleanup
+            raise
+        loop.finish()
+        return result
 
 
 def fake_clock(test):
@@ -334,7 +362,7 @@ def skip(seconds):
     """Expire timers on a dedicated real loop after a protocol barrier, e.g. an ACK."""
     loop: Any = asyncio.get_running_loop()
     if isinstance(loop, FakeClockLoop):
-        if loop._sockets() or loop._external or loop._workers:
+        if loop._sockets() or loop._external or any(not f.done() for f in loop._workers):
             raise UnsafeJump('a real producer is active')
         loop._now = _advance(loop.time(), seconds)
     else:
