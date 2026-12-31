@@ -39,6 +39,8 @@ Answering interactions:
   not only an :exc:`HTTPException`. A lost connection left an error in the log.
 - Set :attr:`Interaction.command_failed` for a failed context menu command, and for a
   hybrid command whose error handler raises.
+- Set :attr:`Interaction.command_failed` before the error handlers of a hybrid command run.
+  It was still ``False`` in them.
 - Run each error handler of an application command once, even if it raises the error
   again. It ran twice.
 - Call :meth:`app_commands.CommandTree.on_error` and :func:`.on_command_error` even if

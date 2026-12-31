@@ -660,6 +660,36 @@ async def test_command_failed_is_set_for_hybrid_commands(handler):
         assert interaction.command_failed
 
 
+@pytest.mark.parametrize('where', ['command', 'cog'])
+@fake_clock
+async def test_command_failed_is_set_before_the_handlers_of_a_hybrid_command(where):
+    seen = []
+
+    class Cog(commands.Cog):
+        @commands.hybrid_command()
+        async def go(self, ctx):
+            raise ValueError
+
+        async def cog_command_error(self, ctx, error):
+            seen.append(('cog', ctx.interaction.command_failed))
+
+        if where == 'command':
+
+            @go.error
+            async def go_error(self, ctx, error):
+                seen.append(('command', ctx.interaction.command_failed))
+
+    async with World() as w:
+
+        @w.bot.event
+        async def on_command_error(ctx, error):
+            pass
+
+        await w.bot.add_cog(Cog())
+        await dispatch(w.bot, w.interaction())
+        assert seen == [('command', True)] * (where == 'command') + [('cog', True)]
+
+
 @fake_clock
 async def test_command_failed_is_not_set_for_a_command_that_works():
     """Guard."""
