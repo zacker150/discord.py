@@ -326,6 +326,8 @@ Shards:
   :meth:`Client.close` is cancelled. A cleanup can call :meth:`Client.close`, too.
 - Keep a shard's address for resuming if it answered with a server error. Until the next
   new session, the shard resumed at the default gateway.
+- Try the default gateway if a shard's address for resuming ends each connection before
+  the shard is logged in. The shard tried the same address forever.
 
 .. _vp2p7p1:
 
