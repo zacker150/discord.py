@@ -191,3 +191,41 @@ async def test_waiting_command_runs_before_a_newer_one(kind):
         await app.settled()  # by now the bot waits for the next message
         app.invoke(kind, 'work', 5)
         await app.replied('start 4', 'start 5')
+
+
+@pytest.mark.parametrize(
+    'reason, error', [('limit', 'MaxConcurrencyReached'), ('check', 'CheckFailure'), ('before_invoke', 'CommandError')]
+)
+@pytest.mark.asyncio
+async def test_failed_slash_command_does_not_free_a_slot(reason, error):
+    bot = Bot()
+
+    @bot.hybrid_command()
+    @commands.max_concurrency(2)
+    @commands.check(lambda ctx: reason != 'check' or ctx.author.id != 3)
+    async def work(ctx):
+        await bot.work(ctx)
+
+    @work.before_invoke
+    async def before(ctx):
+        if reason == 'before_invoke' and ctx.author.id == 3:
+            raise commands.CommandError
+
+    async with discord_with(bot) as (app,):
+        # Text and slash commands share the two slots
+        app.message('!work', 1)
+        await app.replied('start 1')
+        if reason == 'limit':
+            app.slash('work', 2)
+            await app.replied('start 2')
+        app.slash('work', 3)
+        await app.replied(f'{error} 3')
+        if reason != 'limit':
+            app.slash('work', 2)
+            await app.replied('start 2')
+        app.slash('work', 4)
+        await app.replied('MaxConcurrencyReached 4')
+        app.message('!work', 5)
+        await app.replied('MaxConcurrencyReached 5')
+        await app.finish(1)
+        await app.finish(2)

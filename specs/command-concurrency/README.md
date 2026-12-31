@@ -14,7 +14,7 @@ The first model has that failure.
 TLC, the model checker, tries every order in which the steps can happen and checks the properties below in every state.
 `Fixed` in a config is the set of bugs that are treated as fixed. With `Fixed = {}` a model describes the library at commit
 `6a4a72e4`, which has them all. "As written" in the models and in config names means that commit.
-`Wrong` is a set of mistakes in a fix. Two configs use it to show that the properties notice them.
+`Wrong` is a set of mistakes in a fix. Three configs use it to show that the properties notice them.
 
 ## What is modeled
 
@@ -109,13 +109,33 @@ This is what each name in `Fixed` stands for.
   is still this semaphore.
 - `KeyRecomputed`: the built-in `MaxConcurrency.acquire(ctx)` remembers the limiter and the key in the context, and
   `release(ctx)` takes them from there. With a plain message, `release` computes the key.
-- `ExtraRelease` and `OverrideLeaks` have one fix. Each invocation has its own record (`_Invocation`) of the slots it
-  holds. `Command.invoke`, `Group.invoke` and `_invoke_with_namespace` create it before `prepare` and release what it
-  still holds in the end, whatever happened in between. Releasing twice does nothing. `Command.prepare` finds the record
-  in a context variable, not in the `Context`: a hook, callback or override of `prepare` can invoke other commands with
-  the same `Context`. Only one call of `prepare` can use a record at a time. A further call inside of it gets its own, so
-  if that one fails, it only gives back what it acquired itself. The record only calls `limiter.acquire(ctx)` and
-  `limiter.release(ctx)`, so subclasses of `MaxConcurrency` can override them.
+- `ExtraRelease` and `OverrideLeaks` have one fix: each acquired slot has one record (`_Slot`), and each invocation owns
+  at most one of them. `MaxConcurrency.acquire` makes the record, and `release` takes it away.
+  `Command.invoke`, `Group.invoke` and `_invoke_with_namespace` run as an `_Invocation`. A context variable says which
+  one runs, not the `Context`: a hook, callback or override of `prepare` can invoke other commands with the same
+  `Context`. The first slot of the command's own limiter that is acquired for the invocation is its own, no matter if
+  `Command.prepare` or an override acquired it, and in which task. Slots that a check acquires are not. When the
+  invocation ends, it gives its slot back if nobody did before. If the slot only comes after that, because a task that
+  an override started was still waiting or was still busy with the checks, it is given back at once. After the end the
+  invocation keeps no `Context`.
+  A call of `Command.prepare` that is not the one of the running invocation, for example in a hook, a check or for
+  another `Context`, gives the slot to its caller, who has to release it.
+  A subclass can give the base class something else than the message, for example the author, or count by itself. When
+  `Command.prepare` has called its `acquire`, the invocation then only knows that it has a slot. At the end it calls
+  `release`, which looks for the slot like for one that was acquired by hand. The `Context` finds such a slot, too, for
+  example if code calls `prepare` and `release` itself.
+  At the end, `release` gets the message that the `Context` had when `Command.prepare` called `acquire`, since code can
+  replace `ctx.message`. If `prepare` fails, `release` gets the `Context`.
+  The slot of an invocation belongs to its `Context`. Only this `Context`, its message or the end of the invocation
+  releases it. A slot that was acquired by hand belongs to the message. `release` first looks for a slot of the same
+  object, then for one of an equal message with the same key, for example one that was fetched again. Another message with
+  the same key can release a slot that was acquired by hand too, but not with the `Context` of a command that has this
+  limiter. So `release(ctx)` frees nothing for a use that was refused, failed a check, was cancelled or has given its slot
+  back, also if its key can no longer be computed, for example because the channel was deleted.
+  If a message has several slots, those of the running invocation go first, and of these the ones that were acquired by
+  hand. The latest goes first.
+  Python can collect a task that waits for something nobody refers to. Its cleanup then runs while another invocation is
+  the current one, and leaves the context variable alone.
 - `UpdateDropsLimiter`: `update` keeps the limiter and the cooldown, unless it gets a new one as an argument. After a
   replacement, whoever holds a slot of the old limiter gives it back there. The `SharedLimiter` fix needs this as well:
   otherwise `update` would bring back the limiter below `@command`, which all instances share.
@@ -132,13 +152,16 @@ This is what each name in `Fixed` stands for.
 - `StaleBucket` and `FactoryRace`: after `key` and again after the factory, use an entry only if it exists and is not
   expired. If the factory returned `None`, there is no cooldown, whatever the cache has.
 
-Three simpler fixes are wrong:
+Four simpler fixes are wrong:
 
 - A cancelled waiter that releases if `future.cancel()` returns `False`. It also returns `False` if cancelling the task
   has already cancelled the future. Then a waiter gives away a slot it never had, and too many run.
   `PendingCancelReleases.cfg` shows it.
 - One record in the `Context`. A nested invocation takes it, and the outer slot is never given back. `SharedRecord.cfg`
   shows it.
+- Taking the slot of a check for the invocation's own. A check that calls `prepare` of the same command, for example for
+  another user, gets a slot. If the invocation owns that one, the outer slot is never given back.
+  `ClaimAfterChecks.cfg` shows it.
 - `mapping.setdefault` after the factory. It can keep an entry that expired while the factory was awaited. `mutations.py`
   shows it.
 
@@ -151,6 +174,43 @@ repository with `python -m pytest tests`.
 ### Behavior that differs from `6a4a72e4`
 
 - Waiting commands run in the order they came. A new one does not get a free slot before them.
+- A command can not free the slot of somebody else's running use by releasing with its own message. It can still free one
+  that was acquired by hand.
+
+### Known limits
+
+- In a command that is limited itself, `release(ctx)` gives back the slot of that command, or does nothing if it is given
+  back already. To free a slot of the same limiter that another message acquired, call it with that message.
+- An override of `prepare` that acquires a slot itself and also calls `super().prepare` in a task that outlives the
+  invocation has to release the second slot itself.
+- An override of `prepare` that calls `super().prepare` with another `Context`, or in a task with an empty
+  `contextvars.Context`, has to release the slot itself. The invocation only gives back what was acquired for its own
+  `Context`, and finds it with a context variable.
+- An override of `prepare` that calls `acquire` itself, on a subclass of `MaxConcurrency` whose `acquire` does not call
+  the one of the base class or gives it another message, has to release the slot itself. The library does not learn of
+  that slot. With the library's own `prepare`, such subclasses get their slots back.
+- If a subclass gives the base class something that is not equal to the message, and code releases the slot of an
+  invocation by hand, the end of the invocation calls `release` again. If the subclass gives the same object, or equal
+  ones, for several invocations, that can free the slot of another one, as on `6a4a72e4`. If the subclass also protects
+  the `acquire` of the base class from being cancelled, and the invocation is cancelled while it waits, the slot that
+  comes later stays taken.
+- If a subclass acquires a slot for somebody else while `Command.prepare` calls its `acquire`, `release` with the
+  `Context` can free that slot, if both have the same key and the use has no slot itself, as on `6a4a72e4`.
+- If the key has changed, a slot that was acquired by hand is only found with the object that it was acquired with. A
+  subclass that gives the base class a new object each time can lose it then, as on `6a4a72e4`. The same holds for the
+  slot of an invocation, unless the new object is a copy of the message.
+- An override of `prepare` can go on in a task of its own after the invocation has ended, and only then call `acquire`
+  or `super().prepare`. Such a slot stays taken until the override releases it.
+- `release` with the bare message of a use without a slot can free a slot that somebody acquired by hand under the same
+  key. With the `Context` it can not, if the command has this limiter.
+- If `acquire` is called by hand and refuses, a `release` after it can also free a slot that somebody else acquired by
+  hand, as on `6a4a72e4`. It looks the same as a command that unlocks what another one has locked.
+- If a command invokes another one with a new `Context` of the same message, `release` with the bare message also finds
+  the slot of the outer one. With the new `Context` it only finds one that the outer one acquired by hand besides its own.
+- If code releases the slot of an invocation and acquires another one for the same `Context`, the end of the invocation
+  gives back that one.
+- A subclass of `MaxConcurrency` that replaces `acquire` without calling the one of the base class has to replace
+  `release`, too.
 
 ## Looked like bugs, but aren't
 
@@ -200,6 +260,7 @@ Times are TLC's own, with 2 workers on a busy PC.
 | `SharedLimiter.cfg` | 3 tasks, 2 instances, 1 key | fails `RefusedOnlyWhenFull` | 56 | 2 s |
 | `PendingCancelReleases.cfg` | 3 tasks, 2 keys, everything fixed, but one fix is wrong | fails `LimitRespected` | 7,018 | 3 s |
 | `SharedRecord.cfg` | the same, another fix is wrong | fails `SlotsAccounted` | 1,012 | 2 s |
+| `ClaimAfterChecks.cfg` | the same, another fix is wrong | fails `SlotsAccounted` | 2,254 | 5 s |
 | `CooldownAsWritten.cfg` | 3 messages, 2 instances, nothing fixed | fails (first found: `RefusedForAReason`) | 857 | 2 s |
 | `LastGoesBack.cfg` | 3 messages, 2 instances | fails `CooldownRespected` | 19,235 | 3 s |
 | `FactoryRace.cfg` | 3 messages, 2 instances | fails `CooldownRespected` | 27,879 | 3 s |
@@ -225,8 +286,8 @@ python mutations.py "java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC"    # ca
 ### Is the model empty or too small?
 
 - `-coverage 1` shows that every action is taken, in both models, except two. `Update` does nothing once
-  `UpdateDropsLimiter` is fixed, and `NestedInvoke` only does something with one shared record. So they are only enabled
-  in the configs that show those mistakes.
+  `UpdateDropsLimiter` is fixed, and `NestedInvoke` only does something if it can take the slot of the outer
+  invocation. So they are only enabled in the configs that show those mistakes.
 - `mutations.py` breaks a model in one place and checks that the right property notices. It covers `SlotsAccounted`,
   `NoLostWakeup`, `NoDeadFutures`, `EveryInvocationEnds`, `CooldownRespected` with `rate` 2, `RefusedForAReason`, and the
   plain `setdefault`. `EveryMessageDecided` and `WokenWaiterRuns` are not covered.
@@ -257,7 +318,8 @@ python mutations.py "java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC"    # ca
 
 - `after_invoke` hooks and error handlers do nothing in the model except take time.
 - Nested invocations as invocations of their own. The model has one per task, and `NestedInvoke` is only what a nested one
-  can do to the outer one.
+  can do to the outer one. If the outer one owns its slot, that slot is also given back too early, by the outer
+  one. The model does not have that, and neither a nested one that starts after the callback ended.
 - Cooldown keys that change: each use computes its key once, so nothing has to match later.
 - A local clock that is behind. The cleanup then only keeps buckets longer.
 - One limiter object or decorator object that the user gives to several commands. They share it on purpose. For

@@ -25,11 +25,15 @@ DEALINGS IN THE SOFTWARE.
 from __future__ import annotations
 
 
-from typing import Any, Callable, Deque, Dict, Optional, Union, Generic, TypeVar, TYPE_CHECKING
+from typing import Any, Callable, Deque, Dict, Iterator, List, Optional, Union, Generic, TypeVar, TYPE_CHECKING
 from discord.enums import Enum
 from discord.abc import PrivateChannel
+from discord.errors import ClientException
+from discord.utils import MISSING
 import time
 import asyncio
+import contextlib
+import contextvars
 from collections import deque
 
 from .errors import MaxConcurrencyReached
@@ -40,6 +44,7 @@ if TYPE_CHECKING:
     from typing_extensions import Self
 
     from ...message import Message
+    from .core import _Invocation
 
 __all__ = (
     'BucketType',
@@ -50,6 +55,26 @@ __all__ = (
 )
 
 T_contra = TypeVar('T_contra', contravariant=True)
+
+# The invocation that runs in this task. Not kept in the Context, since hooks, callbacks and overrides
+# of prepare can invoke other commands with the same one. Tasks that are started meanwhile inherit it,
+# and can outlive it. None during the checks.
+_invocation: contextvars.ContextVar[Optional[_Invocation]] = contextvars.ContextVar(
+    'discord_ext_commands_invocation', default=None
+)
+
+
+@contextlib.contextmanager
+def _run_as(invocation: Optional[_Invocation]) -> Iterator[None]:
+    token = _invocation.set(invocation)
+    try:
+        yield
+    finally:
+        try:
+            _invocation.reset(token)
+        except ValueError:
+            # Python collected a task that nobody referred to. This runs in the context of something else
+            pass
 
 
 class BucketType(Enum):
@@ -230,11 +255,41 @@ class _Semaphore:
         self.value += 1
 
 
+class _Slot:
+    """One slot of a MaxConcurrency, from acquire to release."""
+
+    __slots__ = ('limiter', 'message', 'key', 'invocation', 'ctx')
+
+    def __init__(self, limiter: MaxConcurrency, message: Any, key: Any, invocation: Any) -> None:
+        self.limiter: MaxConcurrency = limiter
+        # MISSING if a subclass took it without this class or for something else. Then release has to find it
+        self.message: Any = message
+        self.key: Any = key
+        # The one during which it was acquired
+        self.invocation: Optional[_Invocation] = invocation
+        # The one whose Command.prepare called acquire, if a subclass acquired this for something else then
+        self.ctx: Optional[Context[Any]] = None
+
+    @property
+    def automatic(self) -> bool:
+        """Whether the end of the invocation releases it. Otherwise whoever acquired it has to."""
+        return self.invocation is not None and self.invocation.slot is self
+
+
 class MaxConcurrency:
-    __slots__ = ('number', 'per', 'wait', '_mapping')
+    """Limits how many invocations of a command run at once.
+
+    If the ``acquire`` of a subclass does not call the one of this class, the subclass counts by itself
+    and also needs its own ``release``. An override of :meth:`Command.prepare` that calls ``acquire`` directly
+    has to call ``release`` too with such a subclass, or with one that gives this class another message.
+    """
+
+    __slots__ = ('number', 'per', 'wait', '_mapping', '_slots')
 
     def __init__(self, number: int, *, per: BucketType, wait: bool) -> None:
         self._mapping: Dict[Any, _Semaphore] = {}
+        # The taken slots by the id of their message, since different messages can be equal
+        self._slots: Dict[int, List[_Slot]] = {}
         self.per: BucketType = per
         self.number: int = number
         self.wait: bool = wait
@@ -256,6 +311,9 @@ class MaxConcurrency:
 
     async def acquire(self, message: Union[Message, Context[Any]]) -> None:
         key = self.get_key(message)
+        invocation = _invocation.get()
+        # Before waiting, since Command.update can replace the limiter meanwhile
+        own = invocation is not None and invocation.needs_slot(self, message)
 
         try:
             sem = self._mapping[key]
@@ -266,18 +324,83 @@ class MaxConcurrency:
         if not acquired:
             raise MaxConcurrencyReached(self.number, self.per)
 
+        slot = _Slot(self, message.message if isinstance(message, Context) else message, key, invocation)
+        self._slots.setdefault(id(slot.message), []).append(slot)
+        if own and invocation.ctx is None and not invocation.acquiring:  # type: ignore
+            # It ended while a task that an override started waited here
+            self._free(slot, key)
+        elif own:
+            invocation.slot, invocation.acquiring = slot, False  # type: ignore
+        elif invocation is not None and invocation.acquiring:
+            slot.ctx = invocation.ctx
+
     async def release(self, message: Union[Message, Context[Any]]) -> None:
         # Technically there's no reason for this function to be async
         # But it might be more useful in the future
-        key = self.get_key(message)
+        slot = self._find_slot(message)
+        if slot is not None:
+            self._free(slot, self.get_key(message))
 
-        try:
-            sem = self._mapping[key]
-        except KeyError:
-            # ...? peculiar
-            return
-        else:
+    def _find_slot(self, message: Union[Message, Context[Any]]) -> Optional[_Slot]:
+        invocation = _invocation.get()
+        # The one that the invocation gives back now
+        own = invocation.slot if invocation is not None and invocation.releasing is not None else None
+        if own is not None and own.limiter is not self:
+            own = None
+
+        ctx, source = (message, message.message) if isinstance(message, Context) else (None, message)
+        if own is not None and own.message is not MISSING:
+            # Also if the Context has got another message meanwhile
+            if message is invocation.releasing or own.message == source:  # type: ignore
+                return own
+
+        def usable(slot: _Slot) -> bool:
+            # The automatic slot of an invocation belongs to its Context, and other invocations never give it back
+            if not slot.automatic or slot is own:
+                return True
+            return own is None and (ctx is None or slot.invocation.ctx is ctx)  # type: ignore
+
+        # An app command of a hybrid one wraps it
+        command = None if ctx is None else getattr(ctx.command, 'wrapped', ctx.command)
+        limited = getattr(command, '_max_concurrency', None) is self
+
+        slots = [slot for slot in self._slots.get(id(source), []) if usable(slot)]
+        if not slots:
+            try:
+                key = self.get_key(message)
+            except ClientException:
+                # For example the parent channel of a thread is gone. A slot of this use would have been found already
+                if own is None and limited:
+                    return None
+                raise
+            same_key = [slot for slots in self._slots.values() for slot in slots if slot.key == key and usable(slot)]
+            # For example a message that was fetched again
+            slots = [slot for slot in same_key if slot.message == source]
+        if not slots:
+            # Another message with the same key can release a slot that was acquired by hand. But not one whose
+            # command has this limiter: it was refused, or its slot was released already. An invocation whose slot
+            # is unknown only finds those that were acquired during it, and a Context those that the acquire of its
+            # Command.prepare took for something else
+            anyones = own is None and not limited
+            unknown = invocation is not None and invocation.slot is not None and invocation.slot.message is MISSING
+            mine = lambda slot: (unknown and slot.invocation is invocation) or (ctx is not None and slot.ctx is ctx)
+            slots = [slot for slot in same_key if slot is own or not slot.automatic and (anyones or mine(slot))]
+
+        # Not the slots of other invocations with the same message, if there are any of this one. And its end releases
+        # its automatic one, so those that were acquired by hand come first. Checks don't know their invocation
+        order = lambda slot: (slot.invocation not in (None, invocation), slot.automatic)
+        return min(reversed(slots), key=order, default=None)
+
+    def _free(self, slot: _Slot, key: Any) -> None:
+        slots = self._slots[id(slot.message)]
+        slots.remove(slot)
+        if not slots:
+            del self._slots[id(slot.message)]
+        if slot.automatic:
+            slot.invocation.slot = None  # type: ignore
+
+        sem = self._mapping.get(key)
+        if sem is not None:
             sem.release()
-
-        if sem.value >= self.number:
-            del self._mapping[key]
+            if sem.value >= self.number:
+                del self._mapping[key]
