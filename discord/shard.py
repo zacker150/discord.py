@@ -527,12 +527,13 @@ class AutoShardedClient(Client):
         return SessionStartLimits(**limits)
 
     async def launch_shard(self, gateway: yarl.URL, shard_id: int, *, initial: bool = False) -> None:
-        while not self._closing.started:
+        closing = self._closing
+        while not closing.started:
             try:
                 coro = DiscordWebSocket.from_client(self, initial=initial, gateway=gateway, shard_id=shard_id)
                 ws = await asyncio.wait_for(coro, timeout=self.shard_connect_timeout)
             except Exception as exc:
-                if self._closing.started:
+                if closing.started:
                     return
 
                 error = exc.lost if isinstance(exc, ReconnectWebSocket) else exc
@@ -543,11 +544,11 @@ class AutoShardedClient(Client):
                     raise error from None
 
                 _log.exception('Failed to connect for shard_id: %s. Retrying...', shard_id)
-                await self._closing.wait(5.0)
+                await closing.wait(5.0)
                 initial = False
                 continue
 
-            if self._closing.started:
+            if closing.started:
                 await ws.close(code=1000)
                 return
 
@@ -557,7 +558,8 @@ class AutoShardedClient(Client):
             return
 
     async def launch_shards(self) -> None:
-        if self.is_closed():
+        closing = self._closing
+        if closing.started:
             return
 
         if self.shard_count is None:
@@ -573,6 +575,9 @@ class AutoShardedClient(Client):
         self._connection.shard_ids = shard_ids
 
         for shard_id in shard_ids:
+            if closing.started:
+                # Not left to launch_shard(), as clear() can have reopened the client since
+                return
             initial = shard_id == shard_ids[0]
             await self.launch_shard(gateway, shard_id, initial=initial)
 
@@ -593,11 +598,12 @@ class AutoShardedClient(Client):
 
     async def connect(self, *, reconnect: bool = True) -> None:
         self._reconnect = reconnect
+        closing = self._closing
         await self.launch_shards()
 
-        while not self.is_closed():
+        while not closing.started:
             item = await self.__queue.get()
-            if self.is_closed():
+            if closing.started:
                 return
             if item.type == EventType.close:
                 await self.close()
