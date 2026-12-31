@@ -250,6 +250,8 @@ class _Semaphore:
             if not future.cancelled():
                 # release gave us the slot, so pass it on
                 self.release()
+            elif future in self._waiters:
+                self._waiters.remove(future)
             raise
         return True
 
@@ -339,7 +341,11 @@ class MaxConcurrency:
         except KeyError:
             self._mapping[key] = sem = _Semaphore(self.number)
 
-        acquired = await sem.acquire(wait=self.wait)
+        try:
+            acquired = await sem.acquire(wait=self.wait)
+        except:
+            self._forget_unused(key, sem)
+            raise
         if not acquired:
             raise MaxConcurrencyReached(self.number, self.per)
 

@@ -102,6 +102,53 @@ HTTP requests:
   about it. A client no longer hangs if the request that waited for the global limit was
   cancelled. A global rate limit never raises :exc:`RateLimited`, as documented.
 
+Limits and cooldowns of commands:
+
+- |commands| Give each instance of a cog its own cooldowns and
+  :func:`~ext.commands.max_concurrency` limits. Instances of one cog, for example in
+  two bots, limited each other. Commands with one limiter in ``command_attrs`` still
+  share it within an instance, and those with one limiter in a group within its copy.
+- Keep the state of :func:`app_commands.checks.cooldown` in the cog instance. A new
+  instance of the cog starts without cooldowns.
+- |commands| Keep the cooldown and the ``max_concurrency`` limit of a command in
+  :meth:`Command.update <.ext.commands.Command.update>`, with their state, unless it
+  gets new ones. Hybrid commands also keep the checks of their app command, and hybrid
+  groups those of their fallback. Copies do not bring back limits that it removed.
+- |commands| Run commands that wait for a ``max_concurrency`` slot in the order they
+  came. New ones could pass them, or run in excess of the limit.
+- |commands| Forget a call that is cancelled while it waits for a ``max_concurrency``
+  slot. It could stay in the queue, and the limiter in memory.
+- |commands| Give a slot back for the role or category it was taken for, also if that
+  changed while the command ran. The slot was lost, or another one was freed.
+- |commands| Don't free the slot of another user when a slash use of a hybrid command
+  fails, and give the slot back when an overridden ``prepare`` fails. Code that already
+  releases the slot itself can stay: the library does not release it again. This does not
+  hold for a ``MaxConcurrency`` subclass whose ``acquire`` does not call the one of the base
+  class, or gives it something else than the message: its slots have to be released exactly
+  once, and an overridden ``prepare`` that calls ``acquire`` directly has to do that itself.
+- |commands| Free no slot when code releases one by hand for a use that got none, for
+  example in the error handler of a refused use. That freed the slot of another user.
+  A command can still release a slot that another one acquired by hand, but not the slot
+  of a use that runs.
+- End a cooldown exactly ``per`` seconds after its first use. At that moment, app
+  commands were still refused, and any number of text commands was accepted.
+- |commands| Don't end cooldowns early when a message is handled after a newer one, or
+  when :meth:`Command.is_on_cooldown <.ext.commands.Command.is_on_cooldown>` or a
+  similar method is called. A message that is handled late can still be accepted if
+  somebody else has used the command after the cooldown.
+- Give a use of :func:`app_commands.checks.dynamic_cooldown` its own length if the
+  cooldown before it ran out while a ``key`` coroutine was awaited. Do the same, also for
+  |commands|, if a use was refused shortly before the end of the cooldown before it.
+- Give simultaneous uses of :func:`app_commands.checks.dynamic_cooldown` one cooldown
+  when its factory or ``key`` is a coroutine.
+- |commands| Return the same class from ``copy`` of a ``CooldownMapping`` subclass, and
+  copy its cooldown too. Copies of a ``CooldownMapping`` or ``MaxConcurrency`` subclass
+  keep its other attributes, but do not copy them. A subclass that counts by itself, for
+  example with a semaphore, has to override ``copy``. Otherwise its copies, also those in
+  other instances of a cog, limit each other.
+- |commands| Let a :func:`~ext.commands.cooldown` above ``@command`` beat the one in the
+  ``command_attrs`` of the cog, like one below it.
+
 The fork requires Python 3.10 or newer and validates CI on Python 3.14.
 Install the ``voice`` extra for DAVE support. Free-threaded Python is not yet
 validated for DAVE and emits a warning at import.

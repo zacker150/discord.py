@@ -19,7 +19,7 @@ import pytest
 import pytest_asyncio
 
 from fakes.clock import settle, wall
-from limits_application import BOT, CATEGORY_A, CATEGORY_B, HIGH_ROLE, LOW_ROLE, Application, World, sent
+from limits_application import BOT, CATEGORY_A, CATEGORY_B, GUILD, HIGH_ROLE, LOW_ROLE, Application, World, sent
 
 BucketType = commands.BucketType
 
@@ -2274,6 +2274,59 @@ async def test_waiter_that_is_cancelled_after_its_turn_came_passes_the_slot_on(k
     assert bot.running == {3}
     await end(bot, 3)
     assert slots(work) == {}
+
+
+@pytest.mark.asyncio
+async def test_cancelled_waiters_leave_nothing_behind():
+    bot = await FakeBot.create()
+
+    @bot.command()
+    @commands.max_concurrency(1, BucketType.guild, wait=True)
+    async def work(ctx):
+        await bot.body(ctx)
+
+    bot.remember_tasks(work)
+    for user in (1, 2, 3):
+        await invoke(bot, 'text', 'work', user)
+    bot.finish(1)
+    asyncio.get_running_loop().call_soon(lambda: [bot.tasks[user].cancel() for user in (2, 3)])
+    await settle()
+    assert bot.order == [1]
+    assert slots(work) == {}
+
+    await invoke(bot, 'text', 'work', 1)
+    for user in range(2, 12):
+        await invoke(bot, 'text', 'work', user)
+        bot.tasks[user].cancel()
+        await settle()
+    assert len(slots(work)[GUILD]._waiters) == 0
+
+
+@pytest.mark.asyncio
+async def test_waiter_that_is_cancelled_before_the_limiter_is_used_again_keeps_the_limit():
+    bot = await FakeBot.create()
+    for user in (1, 2, 3, 4):
+        bot.app.message('hello', user)
+    await settle()
+    first, second, third, fourth = bot.cached_messages
+    limiter = commands.MaxConcurrency(1, per=BucketType.guild, wait=True)
+    await limiter.acquire(first)
+    waiter = asyncio.create_task(limiter.acquire(second))
+    await settle()
+    # All of this happens before the cancelled task runs again
+    waiter.cancel()
+    await limiter.release(first)
+    await limiter.acquire(third)
+    assert not waiter.done()
+    await settle()
+    assert waiter.cancelled()
+    last = asyncio.create_task(limiter.acquire(fourth))
+    await settle()
+    assert not last.done()
+    await limiter.release(third)
+    await last
+    await limiter.release(fourth)
+    assert limiter._mapping == {}
 
 
 class OnlyAuthor:
