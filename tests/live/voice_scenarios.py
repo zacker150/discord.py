@@ -222,6 +222,13 @@ async def moves(run: Run) -> None:
             counts == [(1, 1), (1, 1)],
             f'(state events, server events) of two moves: {counts[0]}, {counts[1]}.',
         )
+        # The other bot was still in the old channel both times. The library can also be the first to close
+        ends = [message for message in _ends(run) if message.info['by'] == 'discord']
+        run.assume(
+            'voice-old-socket',
+            all(message.info.get('code') == 4014 for message in ends),
+            f'With somebody left in the old channel, it was closed by {", ".join(map(_closed, ends))}.',
+        )
 
         mark = run.mark()
         await member.move_to(b.channel('voice-2'))
@@ -237,8 +244,11 @@ async def moves(run: Run) -> None:
         speaker.play(Tone())
         await ear.hears(speaker, 'after joining again')
 
-        ends = [m for m in run.messages('close', bot='bot-a') if m.kind == VOICE and m.info['by'] != 'program']
-        run.note(f'Old voice websockets were closed by: {", ".join(_closed(end) for end in ends)}.')
+        run.note(f'Old voice websockets were closed by: {", ".join(map(_closed, _ends(run)))}.')
+
+
+def _ends(run: Run) -> List[Message]:
+    return [m for m in run.messages('close', bot='bot-a') if m.kind == VOICE and m.info['by'] != 'program']
 
 
 def _closed(end: Message) -> str:

@@ -90,7 +90,7 @@ class Result:
         return [
             head,
             *(f'    failed: {text}' for text in self.failures),
-            *(f'    Discord behaved differently than the model assumes: {text}' for text in self.differences),
+            *(f'    Discord behaved differently than expected: {text}' for text in self.differences),
             *(f'    {text}' for text in self.notes),
         ]
 
@@ -228,11 +228,11 @@ class Run:
         self.trace.write('note', text=text)
 
     def assume(self, key: str, holds: Any, observed: str) -> None:
-        """Compare what Discord did with an assumption of a model."""
+        """Compare what Discord did with what is known about it."""
         assumption = ASSUMPTIONS[key]
         self.trace.write('assumption', key=key, holds=bool(holds), observed=observed)
         if not holds:
-            text = f'{assumption.text} (specs: {assumption.spec}) Observed: {observed}'
+            text = f'{assumption.text} (models: {assumption.models}) Observed: {observed}'
             self.result.differences.append(self.privacy.text(text))
 
     async def until(self, condition: Callable[[], Any], what: str, limit: Optional[float] = None) -> Any:

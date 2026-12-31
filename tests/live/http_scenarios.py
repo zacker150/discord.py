@@ -78,7 +78,7 @@ def _or(value: Optional[float], other: float) -> float:
 
 
 def check_headers(run: Run, calls: List[Call]) -> None:
-    """Compare the rate limit headers with what the models assume."""
+    """Compare the rate limit headers with what is known about them."""
     limited = [call for call in calls if call.number('Remaining') is not None]
     odd = [call for call in limited if not math.isfinite(_or(call.number('Reset-After'), math.nan))]
     run.assume(
@@ -106,27 +106,35 @@ def check_headers(run: Run, calls: List[Call]) -> None:
         )
 
 
-def check_windows(run: Run, calls: List[Call], what: str) -> None:
-    """Whether the replies of one bucket look like windows with a fixed end that count every request."""
-    calls = [call for call in calls if call.number('Remaining') is not None and call.number('Reset') and call.status < 300]
-    calls.sort(key=lambda call: (call.answered, -(call.number('Remaining') or 0)))
-    windows: List[List[Call]] = []
-    for call in calls:
-        if not windows or (call.number('Remaining') or 0) > (windows[-1][-1].number('Remaining') or 0):
-            windows.append([])
-        windows[-1].append(call)
-    if not windows:
+def check_steps(run: Run, calls: List[Call], what: str, step: float) -> None:
+    """Whether the replies of one bucket fit the rule that one more request is free after each step (in seconds)."""
+    calls = [
+        call for call in calls if None not in (call.number('Remaining'), call.number('Reset'), call.number('Reset-After'))
+    ]
+    calls.sort(key=lambda call: call.number('Reset') or 0)  # the order in which Discord took them
+    if not calls:
         run.note(f'{what}: no rate limit headers.')
         return
-    counts = [[int(call.number('Remaining') or 0) for call in window] for window in windows]
-    right = all(window == list(range(window[0], window[0] - len(window), -1)) for window in counts)
-    run.note(f'{what}: limit {calls[0].headers["X-RateLimit-Limit"]}, `Remaining` by window: {counts}.')
-    run.assume('http-counts', right, f'{what}: {counts}.')
-    spread = max(
-        max(call.number('Reset') or 0 for call in window) - min(call.number('Reset') or 0 for call in window)
-        for window in windows
+    left = [int(call.number('Remaining') or 0) for call in calls]
+    run.note(f'{what}: limit {calls[0].headers["X-RateLimit-Limit"]}, `Remaining` in the order of `Reset`: {left}.')
+
+    def fits(call: Call) -> bool:
+        room = (call.number('Limit') or 0) * step - (call.number('Reset-After') or 0)
+        # 20 ms, because the times are rounded and Discord's servers don't agree to the millisecond
+        return call.number('Remaining') in {math.floor((room + slack) / step) for slack in (-0.02, 0, 0.02)}
+
+    odd = sum(not fits(call) for call in calls)
+    run.assume('http-steps-left', not odd, f'{what}: `Remaining` does not fit in {odd} of {len(calls)} replies.')
+    accepted = [call for call in calls if call.status < 300]
+    moved = [
+        (after.number('Reset') or 0) - max(before.number('Reset') or 0, after.answered)
+        for before, after in zip(accepted, accepted[1:])
+    ]
+    run.assume(
+        'http-steps-end',
+        all(abs(seconds - step) <= step / 4 for seconds in moved),
+        f'{what}: the end moved by {", ".join(f"{seconds:.2f}" for seconds in moved)} s, not by {step:g} s each time.',
     )
-    run.assume('http-window', spread <= 0.1, f'{what}: the replies of one window name ends up to {spread:.2f} s apart.')
 
 
 async def together(run: Run, what: str, actions: List[Callable[[], Awaitable[Any]]]) -> List[Any]:
@@ -165,7 +173,7 @@ async def burst(run: Run) -> None:
         sent = list(calls.done)
         await run.until(lambda: all(bot.has_message(text) for text in texts), 'the events of all messages')
         check_headers(run, sent)
-        check_windows(run, sent, 'POST messages')
+        check_steps(run, sent, 'POST messages', 1.0)
 
 
 @scenario(
@@ -233,7 +241,7 @@ async def webhooks(run: Run) -> None:
             calls.done.clear()
             results = await together(run, what, actions)
             check_headers(run, calls.done)
-            check_windows(run, list(calls.done), what)
+            check_steps(run, list(calls.done), what, 0.4)
             return results
 
         messages = await step('8 webhook messages', [lambda n=n: webhook.send(f'webhook {n}', wait=True) for n in range(8)])

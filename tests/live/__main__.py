@@ -181,7 +181,7 @@ async def test(options: argparse.Namespace, scenarios: List[Scenario], privacy: 
         used = ', '.join(f'{name} {len(proxy.logins.get(name, ()))}' for name in accounts)
         counts = ', '.join(
             f'{sum(result.status == status for result in results)} {text}'
-            for status, text in (('passed', 'passed'), ('failed', 'failed'), ('differs', 'differ from the models'))
+            for status, text in (('passed', 'passed'), ('failed', 'failed'), ('differs', 'differ'))
         )
         say(f'{counts}, {len(scenarios) - len(results)} not run. Logins used: {used}.')
     return int(bool(problems) or any(result.status == 'failed' for result in results))

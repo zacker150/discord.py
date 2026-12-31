@@ -292,10 +292,11 @@ async def sessions(run: Run) -> None:
         after_cut = await raw.resume(http)
         await raw.close(4000)
         ahead = await raw.resume(http, ahead=1_000_000)
-        run.assume('bad-sequence-4007', ahead == 'close code 4007', f'Discord answered with {ahead}.')
         await raw.close(4000)
         survived = await raw.resume(http)
-        run.note(f'After that, a RESUME of the same session with the right number: {survived}.')
+        observed = f'Discord answered with {ahead}, and a RESUME with the right number got {survived}.'
+        run.note(f'RESUME with a number that is too high: {observed}')
+        run.assume('bad-sequence', (ahead, survived) == ('INVALID_SESSION', 'RESUMED'), observed)
         if survived != 'RESUMED':
             await raw.close(1000)
             if await raw.identify(http) != 'READY':
@@ -322,7 +323,7 @@ async def sessions(run: Run) -> None:
 
         without = await raw.resume(http, session_id=None)
         await raw.close(1000)
-        run.assume('null-session-4002', without == 'close code 4002', f'Discord answered with {without}.')
+        run.assume('null-session', without == 'INVALID_SESSION', f'Discord answered with {without}.')
 
 
 @scenario(
@@ -343,9 +344,10 @@ async def close_during_reconnect(run: Run) -> None:
             live(run, 'bot-a').cut()
             record = await run.until(long_pause, 'the bot to wait for 3 s or more', 2 * Times.patience)
             await run.soon(bot.close(), 'close()')
+            left = record.created + record.args[0] - time.time()
+            await asyncio.wait([bot.running], timeout=max(0.0, min(left - 0.5, Times.patience)))
+            run.expect(bot.running.done(), f'start() returned before the pause was over ({left:.1f} s were left)')
             await run.end(bot)
-            early = record.created + record.args[0] - time.time()
-            run.expect(early > 0.5, f'start() returned before the pause was over ({early:.1f} s before)')
 
     async with run.bot('bot-a') as bot:
         with run.proxy.refuse('silent', gateway_of('bot-a')) as refusal:

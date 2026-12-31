@@ -1,4 +1,6 @@
-"""What the TLA+ models in specs/ assume about Discord. The table in README.md is made from this: `python assumptions.py`."""
+"""What is known about Discord, and which TLA+ models it matters for. The table in README.md is made from this:
+`python assumptions.py`.
+"""
 
 from __future__ import annotations
 
@@ -7,7 +9,7 @@ from typing import Dict, List, NamedTuple
 
 class Assumption(NamedTuple):
     text: str
-    spec: str
+    models: str
     scenarios: str = ''  # that check it
     why_not: str = ''  # it isn't checked, or not completely
 
@@ -15,7 +17,7 @@ class Assumption(NamedTuple):
 ASSUMPTIONS: Dict[str, Assumption] = {
     # The gateway
     'resume-at-default': Assumption(
-        'Discord accepts a RESUME at the default gateway. The fix for a dead resume URL depends on it.',
+        'Discord accepts a RESUME at the default gateway, so a session can go on when its resume URL is dead.',
         'gateway-client, shard-supervisor',
         'gateway.resume-at-default',
     ),
@@ -30,19 +32,21 @@ ASSUMPTIONS: Dict[str, Assumption] = {
     'gone-session-invalidated': Assumption(
         'Discord answers a RESUME of a session that is gone with INVALID_SESSION.', 'gateway-client', 'gateway.sessions'
     ),
-    'bad-sequence-4007': Assumption(
-        'Discord answers a RESUME with a sequence number that is too high with close code 4007.',
+    'bad-sequence': Assumption(
+        'Discord answers a RESUME with a sequence number that is too high with INVALID_SESSION, not with close code 4007. The '
+        'session can still be resumed with the right number.',
         'gateway-client',
         'gateway.sessions',
     ),
     'timed-out-4009': Assumption(
-        'Discord closes with 4009 if the session timed out, and wants a new one then.',
+        'After close code 4009 Discord wants a new session. The documentation says that the session timed out then.',
         'gateway-client, shard-supervisor',
         'gateway.close-codes',
-        "Only the library's side, with a 4009 from the proxy. How to make a real session time out like this isn't known.",
+        "Only the library's side, with a 4009 from the proxy. An old session gets INVALID_SESSION, and nothing is known that "
+        'makes Discord send 4009.',
     ),
-    'null-session-4002': Assumption(
-        'Discord answers a RESUME without a session ID with close code 4002.',
+    'null-session': Assumption(
+        'Discord answers a RESUME whose session ID is null with INVALID_SESSION, not with close code 4002.',
         'gateway-client, shard-supervisor',
         'gateway.sessions',
     ),
@@ -91,10 +95,11 @@ ASSUMPTIONS: Dict[str, Assumption] = {
     ),
     # Voice
     'voice-event-order': Assumption(
-        'The state event and the server event of a join or a move can come in either order.',
+        'The state event of a join or a move came before the server event whenever it was measured. Discord promises no order, so '
+        'both have to work.',
         'voice-client-api, dave-session',
         'voice.moves, voice.events',
-        'The order is recorded each time. If only one order shows, the other one may still happen.',
+        'The order is written down each time and not compared. voice.reordered makes both orders happen.',
     ),
     'voice-events-in-order': Assumption(
         "State events arrive in the order in which things happened, and so do server events. A leave doesn't overtake them.",
@@ -115,10 +120,10 @@ ASSUMPTIONS: Dict[str, Assumption] = {
         "Leaving when the bot isn't in voice brings nothing.", 'voice-client-api', 'voice.events'
     ),
     'voice-old-socket': Assumption(
-        'After a move Discord may or may not close the old voice websocket.',
+        'After a move Discord closes the old voice websocket: with 4014 if somebody stays in the old channel, else with 4022.',
         'voice-client-api',
         'voice.moves',
-        'The close codes are in the trace.',
+        '4014 is compared. The other codes are only written down, because it depends on the timing which of them come.',
     ),
     'voice-no-endpoint': Assumption(
         'A server event can come without an endpoint, and another one follows.',
@@ -168,14 +173,18 @@ ASSUMPTIONS: Dict[str, Assumption] = {
         why_not='It needs a client without DAVE in the call. The library always offers DAVE.',
     ),
     # HTTP
-    'http-counts': Assumption(
-        'The token counts in the replies are right: each request of a window takes one.',
+    'http-steps-left': Assumption(
+        'Sending messages and all requests with the token of a webhook have a limit that comes back one request at a time: every '
+        '1 s and 0.4 s. `X-RateLimit-Remaining` is the number of these steps that fit into the limit besides '
+        '`X-RateLimit-Reset-After`.',
         'http-ratelimit, webhook-ratelimit',
         'http.burst, webhooks.burst',
+        'Other routes have windows with a fixed end. None of them is compared.',
     ),
-    'http-window': Assumption(
-        'A window has a fixed end, which every reply of the window names.',
-        'http-ratelimit',
+    'http-steps-end': Assumption(
+        'In such a bucket `X-RateLimit-Reset` is the time when all requests are free. Each accepted request moves it on by one '
+        'step, so the replies to a burst name different ends.',
+        'http-ratelimit, webhook-ratelimit',
         'http.burst, webhooks.burst',
     ),
     'http-clock': Assumption(
@@ -192,10 +201,11 @@ ASSUMPTIONS: Dict[str, Assumption] = {
         'Different routes can share a bucket. Each channel has its own.', 'http-ratelimit', 'http.shared-bucket'
     ),
     'http-429-body': Assumption(
-        'A 429 from Discord has a `Via` header and a JSON body with a finite `retry_after`.',
+        'A 429 from Discord has a `Via` header and a JSON body with a finite `retry_after`, which can be shorter than the header '
+        '`Retry-After`.',
         'http-ratelimit, webhook-ratelimit',
         'http.burst, http.shared-bucket, webhooks.burst',
-        'Only if a 429 comes. None is caused on purpose.',
+        'Only the headers, and only if a 429 comes. None is caused on purpose.',
     ),
     'http-global': Assumption(
         'A bot has a global limit, and a 429 says if it was that one.',
@@ -220,7 +230,7 @@ ASSUMPTIONS: Dict[str, Assumption] = {
         'interactive',
     ),
     'late-response': Assumption(
-        'After 3 s, Discord refuses a response with 40060 if there was one before, or with 10062. The model has both.',
+        'After 3 s, Discord refuses a response with 40060 if there was one before, or with 10062.',
         'interaction-response',
         'interactive',
     ),
@@ -250,8 +260,11 @@ ASSUMPTIONS: Dict[str, Assumption] = {
 
 
 def table() -> str:
-    lines = ['| Assumption about Discord | Spec | Checked by | Not checked, or only in part |', '| --- | --- | --- | --- |']
-    lines += [f'| {a.text} | {a.spec} | {a.scenarios or "-"} | {a.why_not or "-"} |' for a in ASSUMPTIONS.values()]
+    lines = [
+        '| Assumption about Discord | Models | Checked by | Not checked, or only in part |',
+        '| --- | --- | --- | --- |',
+    ]
+    lines += [f'| {a.text} | {a.models} | {a.scenarios or "-"} | {a.why_not or "-"} |' for a in ASSUMPTIONS.values()]
     return '\n'.join(lines) + '\n'
 
 
