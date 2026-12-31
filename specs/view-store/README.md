@@ -11,8 +11,8 @@ A view *ends* when the app calls `stop()` or its timeout runs out. `await view.w
 leaves when it ends. Most of what goes wrong here is one view's end or edit touching what belongs to another view.
 
 Three models in TLA+ describe this. TLC, their checker, tries every possible order of events. They found ten bugs in
-commit `6a4a72e4`. So far, the library here has the fix for `CancelledWait`. "Today" and "as written", in this folder,
-mean that commit.
+commit `6a4a72e4`. So far, the library here has the fixes for `CancelledWait` and `MadeOutsideLoop`. "Today" and "as
+written", in this folder, mean that commit.
 
 ## What is modeled
 

@@ -239,14 +239,12 @@ class BaseView:
         self.__timeout_expiry: Optional[float] = None
         self.__timeout_task: Optional[asyncio.Task[None]] = None
         self.__snapshot: Optional[_ViewCacheSnapshot] = None
-
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            self.__stopped: Optional[asyncio.Future[bool]] = None
-        else:
-            self.__stopped: Optional[asyncio.Future[bool]] = loop.create_future()
-
+        # What wait() returns, once the view has finished
+        self.__result: Optional[bool] = None
+        # Only created by wait(), because the view may be made without a running event loop
+        self.__stopped: Optional[asyncio.Future[bool]] = None
+        # Whether the view may be sent again after it has finished, see Modal
+        self._reusable: bool = False
         self._total_children: int = len(tuple(self.walk_children()))
 
     def _is_layout(self) -> bool:
@@ -600,6 +598,11 @@ class BaseView:
             return await self.on_error(interaction, e, item)
 
     def _start_listening_from_store(self, store: ViewStore) -> None:
+        if self.__result is not None:
+            # A reusable modal is sent again. Those who waited for the last time keep the old future.
+            self.__result = None
+            self.__stopped = None
+
         self.__cancel_callback = partial(store.remove_view)  # type: ignore
         if self.timeout:
             if self.__timeout_task is not None:
@@ -608,19 +611,22 @@ class BaseView:
             self.__timeout_expiry = time.monotonic() + self.timeout
             self.__timeout_task = asyncio.create_task(self.__timeout_task_impl())
 
-    def _dispatch_timeout(self):
-        if self.__stopped is None or self.__stopped.done():
-            return
+    def __finish(self, result: bool) -> None:
+        if self.__result is None:
+            self.__result = result
+            if self.__stopped is not None:
+                self.__stopped.set_result(result)
 
+    def _dispatch_timeout(self):
         if self.__cancel_callback:
             self.__cancel_callback(self)
             self.__cancel_callback = None
 
-        self.__stopped.set_result(True)
+        self.__finish(True)
         asyncio.create_task(self.on_timeout(), name=f'discord-ui-view-timeout-{self.id}')
 
     def _dispatch_item(self, item: Item[Any], interaction: Interaction[ClientT]) -> Optional[asyncio.Task[None]]:
-        if self.__stopped is None or self.__stopped.done():
+        if self.__result is not None:
             return None
 
         return asyncio.create_task(self._scheduled_task(item, interaction), name=f'discord-ui-view-dispatch-{self.id}')
@@ -652,8 +658,7 @@ class BaseView:
 
         This operation cannot be undone.
         """
-        if self.__stopped is not None and not self.__stopped.done():
-            self.__stopped.set_result(False)
+        self.__finish(False)
 
         self.__timeout_expiry = None
         if self.__timeout_task is not None:
@@ -666,10 +671,7 @@ class BaseView:
 
     def is_finished(self) -> bool:
         """:class:`bool`: Whether the view has finished interacting."""
-        if self.__stopped is None:
-            return False
-
-        return self.__stopped.done()
+        return self.__result is not None
 
     def is_dispatching(self) -> bool:
         """:class:`bool`: Whether the view has been added for dispatching purposes."""
@@ -697,6 +699,9 @@ class BaseView:
             If ``True``, then the view timed out. If ``False`` then
             the view finished normally.
         """
+        if self.__result is not None:
+            return self.__result
+
         if self.__stopped is None:
             self.__stopped = asyncio.get_running_loop().create_future()
 
