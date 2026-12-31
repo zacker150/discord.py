@@ -29,7 +29,7 @@ from discord.backoff import ExponentialBackoff
 from discord.gateway import DiscordVoiceWebSocket, VoiceKeepAliveHandler
 from discord.voice_state import ConnectionFlowState, SocketReader, VoiceConnectionState
 from fakes.clock import fake_clock, settle, until
-from fakes.voice import CONNECT, HELLO, SERVER, STATE, Call, Frame, VoiceRules
+from fakes.voice import CONNECT, HELLO, SERVER, STATE, Call, Frame, Link, VoiceRules
 
 A, B = 100, 101
 
@@ -1977,6 +1977,227 @@ async def test_a_protocol_without_a_channel_is_unregistered():
         vc.channel = None  # What get_channel gives for one that isn't cached.
         vc.cleanup()
         assert discord.registered is None
+
+
+# --- codes ----------------------------------------------------------------------
+
+
+FINAL = [4014, 4021, 4022]  # Discord's documentation says "Should not reconnect".
+
+
+OTHERS = [1000, 1006, 4004, 4006, 4009, 4011, 4015, 4016, 4017, 4020, 4999]
+
+
+@pytest.mark.parametrize('code', FINAL + OTHERS)
+@fake_clock
+async def test_refused_while_reconnecting(code):
+    async with Discord() as discord:
+        vc = await discord.a.connect(timeout=5)
+        await quiet(discord)
+        discord.ops.clear()
+        discord.closes_sockets = False
+        discord.gates['handshake'].clear()
+        discord.link.end(1006)
+        await soon(lambda: len(discord.links) == 2, 5)
+        moving = asyncio.ensure_future(outcome(vc.move_to(discord.a, timeout=None)))
+        await quiet(discord)
+        discord.plan.extend([code] * 5)
+        discord.link.end(code)
+        discord.gates['handshake'].set()
+        if code in FINAL:
+            assert isinstance(await moving, ClientException)
+            assert discord.ops == [None, A, A, None]  # The second A is the move.
+            await nothing_left(discord)
+            discord.plan.clear()
+            vc = await discord.a.connect(timeout=5)
+        else:
+            await soon(lambda: not discord.plan, 300)
+            assert await moving is None
+        assert discord.served(vc)
+
+
+@pytest.mark.parametrize('reconnect', [True, False])
+@pytest.mark.parametrize('code', FINAL + OTHERS)
+@fake_clock
+async def test_refused_while_joining(code, reconnect):
+    async with Discord() as discord:
+        discord.plan.append(code)
+        discord.closes_sockets = False
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        error = await outcome(discord.a.connect(timeout=5, reconnect=reconnect))
+        if code in FINAL or not reconnect:
+            assert isinstance(error, ConnectionClosed) and error.code == code
+            assert loop.time() - started < 5.1
+            assert discord.ops == [A, None]
+            await nothing_left(discord)
+            await discord.a.connect(timeout=5)
+        else:
+            assert error is None
+        assert discord.served(discord.registered)
+
+
+@pytest.mark.parametrize('code', FINAL + OTHERS)
+@fake_clock
+async def test_an_open_connection_is_closed(code):
+    async with Discord() as discord:
+        vc = await discord.a.connect(timeout=5)
+        await quiet(discord)
+        discord.link.end(code)
+        if code in FINAL or code == 1000:
+            await soon(lambda: discord.registered is None, 10)
+            assert discord.ops == [A, None]
+            await nothing_left(discord)
+            vc = await discord.a.connect(timeout=5)
+        else:
+            await soon(lambda: len(discord.links) == 2, 10)
+            await soon(lambda: discord.served(vc))
+        assert discord.served(vc)
+
+
+@pytest.mark.parametrize('code', FINAL + OTHERS)
+@fake_clock
+async def test_refused_by_the_server_of_a_move(code):
+    async with Discord() as discord:
+        vc = await discord.a.connect(timeout=5)
+        await quiet(discord)
+        discord.plan.append(code)
+        discord.closes_sockets = False
+        discord.ops.clear()
+        moving = asyncio.ensure_future(outcome(vc.move_to(discord.b, timeout=60)))
+        if code in FINAL:
+            assert isinstance(await moving, ClientException)
+            assert discord.ops == [B, None]
+            await nothing_left(discord)
+            vc = await discord.a.connect(timeout=5)
+        else:
+            assert await moving is None
+        assert discord.served(vc)
+
+
+@pytest.mark.parametrize('client', ['joins', 'reconnects', 'follows'])
+@fake_clock
+async def test_a_rate_limit_ends_the_connection_at_once(client):
+    # After 4014 or 4022, the client waits for a move first.
+    async with Discord() as discord:
+        if client != 'joins':
+            await discord.b.connect(timeout=30)
+            await quiet(discord)
+        discord.closes_sockets = False
+        discord.plan.append(4021)
+        loop = asyncio.get_running_loop()
+        refused = loop.create_future()
+        end = Link.end
+
+        def note_and_end(self, code):
+            if code == 4021:
+                refused.set_result(loop.time())
+            end(self, code)
+
+        with patch.object(Link, 'end', note_and_end):
+            if client == 'joins':
+                error = await outcome(discord.a.connect(timeout=30))
+                assert isinstance(error, ConnectionClosed) and error.code == 4021
+            elif client == 'reconnects':
+                discord.link.end(1006)
+            else:
+                discord.move(A)
+            await soon(lambda: discord.registered is None, 100)
+        assert loop.time() - await refused < 0.1
+        await nothing_left(discord)
+
+
+@pytest.mark.parametrize('code', [4014, 4022])
+@pytest.mark.parametrize('first', ['state', 'server'])
+@pytest.mark.parametrize('client', ['joins', 'joins once', 'reconnects', 'follows'])
+@fake_clock
+async def test_refused_because_of_a_move(client, first, code):
+    # The voice server closes the websocket some time before the events of the move arrive.
+    async with Discord() as discord:
+        joining = None
+        opened = 1
+        if client.startswith('joins'):
+            discord.gates['handshake'].clear()
+            joining = asyncio.ensure_future(outcome(discord.a.connect(timeout=5, reconnect=client == 'joins')))
+        else:
+            await discord.b.connect(timeout=5)
+            await quiet(discord)
+            discord.gates['handshake'].clear()
+            if client == 'follows':
+                discord.move(A)
+            else:
+                discord.ops.clear()
+                discord.link.end(1006)
+            opened = 2
+        await soon(lambda: len(discord.links) == opened, 5)
+        await quiet(discord)
+        discord.ops.clear()
+        discord.place.state_first = first == 'state'
+        discord.closes_sockets = False
+        discord.latency = 2
+        discord.move(B if discord.channel == A else A)
+        discord.link.end(code)
+        discord.gates['handshake'].set()
+        await asyncio.sleep(1)
+        assert len(discord.links) == opened and discord.registered is not None
+        assert joining is None or await joining is None
+        await soon(lambda: discord.served(discord.registered), 5)
+        assert discord.ops == []  # It never left.
+
+
+@pytest.mark.parametrize('client', ['joins', 'is connected'])
+@fake_clock
+async def test_a_final_code_without_a_timeout(client):
+    # It waits for a move for the usual 30 seconds.
+    async with Discord() as discord:
+        discord.closes_sockets = False
+        if client == 'joins':
+            discord.plan.append(4014)
+            joining = asyncio.ensure_future(outcome(discord.a.connect(timeout=None)))
+            assert isinstance(await asyncio.wait_for(joining, 31), ConnectionClosed)
+        else:
+            await discord.a.connect(timeout=None)
+            discord.link.end(4014)
+            await soon(lambda: discord.registered is None, 31)
+        await nothing_left(discord)
+
+
+@fake_clock
+async def test_a_late_refusal_does_not_extend_the_timeout():
+    async with Discord() as discord:
+        discord.closes_sockets = False
+        discord.gates['handshake'].clear()
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        joining = asyncio.ensure_future(outcome(discord.a.connect(timeout=5)))
+        await asyncio.sleep(3)
+        discord.link.end(4014)
+        error = await joining
+        assert isinstance(error, ConnectionClosed) and error.code == 4014
+        assert loop.time() - started < 5.1
+
+
+@pytest.mark.parametrize('how', ['disconnect', 'kick', 'cancel'])
+@fake_clock
+async def test_ending_the_wait_for_a_move(how):
+    async with Discord() as discord:
+        discord.plan.append(4014)
+        discord.closes_sockets = False
+        joining = asyncio.ensure_future(outcome(discord.a.connect(timeout=50)))
+        await soon(lambda: discord.links and discord.links[-1].ended.is_set())
+        await asyncio.sleep(1)
+        assert not joining.done()
+        if how == 'disconnect':
+            await discord.registered.disconnect()
+        elif how == 'kick':
+            discord.kick()
+        else:
+            joining.cancel()
+        error = await asyncio.wait_for(joining, 1)
+        assert cancelled(error) if how == 'cancel' else isinstance(error, ClientException)
+        await nothing_left(discord)
+        await discord.a.connect(timeout=5)
+        assert discord.served(discord.registered)
 
 
 # --- seqack ---------------------------------------------------------------------
