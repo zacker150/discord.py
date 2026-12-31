@@ -266,6 +266,8 @@ Connecting, reconnecting and closing:
 - Finish closing the client if a cleanup raises, for example
   :meth:`Translator.unload() <.app_commands.Translator.unload>`. :meth:`Client.close`
   still raises the error.
+- Keep trying if the first connection is lost before Discord has said hello.
+  :meth:`Client.start` raised :exc:`AttributeError`.
 
 .. _vp2p7p1:
 

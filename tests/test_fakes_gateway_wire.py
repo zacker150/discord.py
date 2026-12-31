@@ -582,7 +582,6 @@ async def test_plausible():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('memory', [True, False])
-@pytest.mark.xfail(strict=True, raises=AttributeError, reason='Client.connect reads self.ws.sequence before the first HELLO')
 async def test_prehello(memory):
     client = discord.Client(intents=discord.Intents.none(), guild_ready_timeout=0)
     async with Server(Gateway(lambda: 0), Plan(first=7)) as server:

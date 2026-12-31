@@ -409,6 +409,30 @@ async def test_closing_goes_on_when_async_with_is_cancelled(world, cls):
     await until(lambda: connection.closed, 'the connection to close')
 
 
+# NoSocketYet: connect() dies of an AttributeError if the very first connection ends before HELLO
+
+
+@pytest.mark.asyncio
+async def test_first_connection_dropped_before_hello(world):
+    world.server.plans.append(Plan(first=4000))
+    client = world.client()
+    task, _ = await world.connected(client)
+
+    assert login(world.live[0]) == IDENTIFY
+    await closed(client, task)
+
+
+@pytest.mark.asyncio
+async def test_close_while_waiting_for_the_first_hello(world):
+    world.server.hosts[DEFAULT] = Plan(first=None)
+    client = world.client()
+    task = world.start(client)
+    await (await world.connection(1)).seen()
+
+    await closed(client, task)
+    assert world.history == [DEFAULT]
+
+
 # DispatchAfterClose: connect() dies of an AttributeError if it dispatches an event after close()
 
 
