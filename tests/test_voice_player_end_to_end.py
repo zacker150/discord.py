@@ -25,22 +25,11 @@ async def until(condition, timeout=PATIENCE):
     return condition()
 
 
-class Server(Call):
-    """Loses audio that arrives before the bot says whether it is speaking, where Call counts a mistake of the bot.
-
-    The bot says so first, but over TCP. Audio goes over UDP, and can overtake it after a reconnect.
-    """
-
-    def datagram_received(self, data, addr):
-        if self.rules.speaking or data[:1] == b'\0':  # IP discovery
-            super().datagram_received(data, addr)
-
-
 class Bot:
     """A bot that has joined a call. Use it with `async with`."""
 
     def __init__(self):
-        self.call = Server(legacy=True, peer_version=0)
+        self.call = Call(legacy=True, peer_version=0)
         self.ended = []  # What the after callbacks got
 
     async def __aenter__(self):

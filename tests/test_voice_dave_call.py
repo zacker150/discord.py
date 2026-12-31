@@ -15,21 +15,28 @@ import davey
 from nacl.secret import Aead
 
 from discord.player import AudioSource
+from fakes import payloads
 from fakes.clock import fake_clock, until
 from fakes.voice import (
+    ACK,
     ALICE,
     COMMIT,
+    COMMIT_WELCOME,
     CONNECT,
+    DISCONNECT,
     DISCOVERY,
     EPOCH,
     EXECUTE,
+    HELLO,
     INVALID,
     KEY,
     PACKAGE,
     PREPARE,
     PROPOSALS,
+    READY,
     SENDER,
     SESSION_DESCRIPTION,
+    SPEAKING,
     TRANSITION_READY,
     WELCOME,
     Call,
@@ -536,8 +543,11 @@ async def test_bot_recovers_from_a_damaged_welcome_after_an_overtaken_downgrade(
 
 @pytest.fixture
 def grace(monkeypatch):
-    """The grace periods with which passthrough was closed. Set `grace.seconds` to use another one."""
-    grace = types.SimpleNamespace(seconds=None, asked=[])
+    """The grace periods with which passthrough was closed, and those with which it was opened.
+
+    Set `grace.seconds` to close it with another one.
+    """
+    grace = types.SimpleNamespace(seconds=None, asked=[], opened=[])
 
     class Session:
         def __init__(self, *args):
@@ -550,6 +560,8 @@ def grace(monkeypatch):
             if not enabled:
                 grace.asked.append(expiry)
                 expiry = expiry if grace.seconds is None else grace.seconds
+            else:
+                grace.opened.append(expiry)
             self.dave.set_passthrough_mode(enabled, expiry)
 
     original = davey.DaveSession
@@ -706,3 +718,281 @@ async def test_joining_keeps_a_channel_that_is_not_cached(state_first):
         await call.join()
         now, call.bot.channel = call.bot.channel, channel  # disconnect() needs one.
         assert now is channel
+
+
+# --- The hooks of an extension ---------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_hooks_see_every_frame():
+    # Also those from before there is a group. Otherwise an extension can't see how the encryption starts.
+    async with Call(legacy=True, peer_version=0) as call:
+        texts, binaries = [], []
+
+        async def hook(ws, message):
+            if message['op'] != ACK:  # Answers to heartbeats depend on the time.
+                texts.append(message['op'])
+
+        async def binary_hook(ws, op, seq, payload):
+            binaries.append((ws, op, seq, payload))
+
+        call.state.hook, call.state.binary_hook = hook, binary_hook
+        link = await call.join()
+        assert texts == [HELLO, READY, SESSION_DESCRIPTION]
+        assert call.state.dave_session is None
+        frame = call.rules.send(SENDER, Group(call.rules).mls.sender)
+        link.push([frame])
+        await settled(link)
+        assert binaries == [(call.state.ws, SENDER, frame.seq, frame.data)]
+        assert call.state.ws.seq_ack == frame.seq
+
+
+@pytest.mark.asyncio
+async def test_binary_hook_runs_after_the_frame_took_effect():
+    async with Call() as call:
+        epochs = {}
+
+        async def hook(ws, op, seq, payload):
+            epochs[op] = call.bot.dave_epoch
+
+        call.state.binary_hook = hook
+        await in_group(call)
+        assert epochs[WELCOME] == 1
+
+
+# --- Upgrades, downgrades and their callbacks ------------------------------
+
+
+def callbacks(call):
+    """What the bot tells the program about the encryption."""
+    events = []
+    for name in ('transition_prepared', 'transition_executed', 'epoch_prepared'):
+        setattr(call.bot, f'on_dave_{name}', lambda *args, name=name: events.append((name, *args)))
+    return events
+
+
+def prepare(call, transition_id, version):
+    call.link.push(call.rules.emit([call.rules.dave.prepare(transition_id, version)]))
+
+
+@pytest.mark.asyncio
+async def test_new_epoch_encrypts_a_call_that_was_not():
+    async with Call(legacy=True, peer_version=0) as call:
+        events = callbacks(call)
+        link = await call.join()
+        assert call.state.dave_session is None
+        link.push(call.rules.emit([call.rules.dave.prepare_epoch(1)]))
+        await settled(link)
+        assert call.bot.dave_protocol_version == 1
+        assert len(key_packages(link)) == 1
+        assert events == [('epoch_prepared', 1, 1)]
+
+
+@pytest.mark.asyncio
+async def test_transition_encrypts_a_call_that_was_not():
+    async with Call(legacy=True, peer_version=0) as call:
+        events = callbacks(call)
+        link = await call.join()
+        assert call.state.dave_session is None
+        call.rules.dave.others_ready = False
+        prepare(call, 7, 1)
+        await settled(link)
+        assert len(key_packages(link)) == 1
+        assert transitions(link, TRANSITION_READY) == [7]
+        assert events == [('transition_prepared', 7, 1)]
+        await execute(call)
+        assert events[1:] == [('transition_executed', 7, 1)]
+
+
+@pytest.mark.asyncio
+async def test_downgrade_waits_for_the_others(grace):
+    async with Call(legacy=True) as call:
+        events = callbacks(call)
+        link, group = await in_group(call)
+        events.clear()
+        generation = call.state.dave_session_generation
+        call.rules.dave.others_ready = False
+        prepare(call, 3, 0)
+        await settled(link)
+        assert grace.opened == [120]
+        assert transitions(link, TRANSITION_READY) == [1, 3]
+        assert events == [('transition_prepared', 3, 0)]
+        assert call.bot.dave_protocol_version == 1
+        assert call.state.dave_session_generation == generation
+        await execute(call)
+        assert events[1:] == [('transition_executed', 3, 0)]
+        assert call.bot.dave_protocol_version == 0 and call.state.dave_downgraded
+        # davey drops the group, so a receive extension must not retry with it.
+        assert call.state.dave_session_generation == generation + NEW_DAVEY
+
+
+@pytest.mark.parametrize('version', [0, 1])
+@pytest.mark.asyncio
+async def test_transition_zero_is_executed_at_once(version):
+    async with Call(legacy=True) as call:
+        events = callbacks(call)
+        link, group = await in_group(call)
+        events.clear()
+        generation = call.state.dave_session_generation
+        prepare(call, 0, version)
+        await settled(link)
+        assert transitions(link, TRANSITION_READY) == [1]
+        assert call.state.dave_pending_transitions == {}
+        assert call.bot.dave_protocol_version == version
+        assert events == [('transition_prepared', 0, version), ('transition_executed', 0, version)]
+        assert call.state.dave_session_generation == generation + (NEW_DAVEY and not version)
+
+
+@pytest.mark.parametrize('name', ['transition_prepared', 'transition_executed', 'epoch_prepared'])
+@pytest.mark.parametrize('transition_id', [0, 7])
+@pytest.mark.asyncio
+async def test_callback_that_fails_does_not_disturb_the_call(caplog, name, transition_id):
+    async with Call(legacy=True) as call:
+        link, group = await in_group(call)
+        events = callbacks(call)
+
+        def fail(*args):
+            raise RuntimeError('the callback failed')
+
+        setattr(call.bot, f'on_dave_{name}', fail)
+        prepare(call, transition_id, 0)
+        assert await heard(call, group) == 'plaintext'
+        link.push(call.rules.emit([call.rules.dave.prepare_epoch(1)]))
+        await settled(link)
+        assert 'the callback failed' in caplog.text
+        expected = [('transition_prepared', transition_id, 0), ('transition_executed', transition_id, 0)]
+        assert events == [event for event in [*expected, ('epoch_prepared', 1, 1)] if event[0] != name]
+        assert transitions(link, TRANSITION_READY) == ([1, 7] if transition_id else [1])
+        assert transitions(link, INVALID) == []
+        assert len(key_packages(link)) == 2
+        await admit(link, group, 8)
+        assert await heard(call, group) == 'heard'
+
+
+@pytest.mark.parametrize('transition_id', [0, 7])
+@pytest.mark.parametrize('own', [False, True], ids=['welcome', 'commit'])
+@pytest.mark.asyncio
+async def test_new_group_waits_for_its_transition(own, transition_id):
+    async with Call() as call:
+        events = callbacks(call)
+        link, group = await join(call)
+        call.rules.dave.others_ready = False
+        group.transition_id = transition_id
+        link.push(group.start())
+        if not own:
+            link.push(group.admit(transition_id))
+        await settled(link)
+        assert transitions(link, TRANSITION_READY) == ([7] if transition_id else [])
+        assert call.state.dave_pending_transitions == ({7: 1} if transition_id else {})
+        if NEW_DAVEY:
+            assert await heard(call, group) == ('silence' if transition_id else 'heard')
+        await execute(call)
+        assert await heard(call, group) == 'heard'
+        assert events == ([('transition_executed', 7, 1)] if transition_id else [])
+
+
+# --- Who is in the call ----------------------------------------------------
+
+
+def in_channel(call, user_id, channel_id=100):
+    """The gateway says that this user is in a voice channel."""
+    state = payloads.voice_state(str(user_id), guild_id=call.place.guild, channel_id=str(channel_id), session_id='other')
+    call.client._connection.parse_voice_state_update(state)
+
+
+@pytest.mark.asyncio
+async def test_members_are_known_from_the_voice_server():
+    async with Call() as call:
+        link = await call.join()
+        link.push([call.rules.send(CONNECT, {'user_ids': ['10', '11']})])
+        await settled(link)
+        assert call.state.dave_known_user_ids == {10, 11}
+        link.push([call.rules.send(CONNECT, {'user_ids': ['13']})])
+        link.push([call.rules.send(SPEAKING, {'user_id': '12', 'ssrc': 5, 'speaking': 1})])
+        await settled(link)
+        assert call.state.dave_known_user_ids == {10, 11, 12, 13}
+        link.push([call.rules.send(DISCONNECT, {'user_id': '11'})])
+        await settled(link)
+        assert call.state.dave_known_user_ids == {10, 12, 13}
+
+
+@pytest.mark.parametrize('others', [[12], [], None], ids=['somebody', 'nobody', 'unknown'])
+@pytest.mark.asyncio
+async def test_members_are_known_from_the_channel(others):
+    async with Call() as call:
+        in_channel(call, 10)
+        in_channel(call, 11)
+        await call.join()
+        assert 42 in call.bot.channel.voice_states  # The bot itself, which doesn't count.
+        assert call.state.dave_known_user_ids == {10, 11}
+
+        for user_id in others or []:
+            in_channel(call, user_id, 101)
+        if others is None:
+            # The channel can be any object that a program made.
+            call.guild._remove_channel(call.guild.get_channel(101))
+            call.bot.channel = types.SimpleNamespace(id=100, guild=call.guild)
+        call.gates[READY].clear()
+        call.queue(call.place.join(101))
+        await wait(lambda: len(call.links) == 2 and call.link.authenticated)
+        call.state.dave_known_user_ids.add(99)  # From the server before
+        call.gates[READY].set()
+        await wait(call.bot.is_connected)
+        assert call.state.dave_known_user_ids == set(others or [])
+
+
+def commits(link):
+    return sum(isinstance(raw, bytes) and raw[0] == COMMIT_WELCOME for raw in link.received)
+
+
+@pytest.mark.parametrize('known', [True, False])
+@pytest.mark.asyncio
+async def test_only_members_of_the_call_get_into_the_group(known):
+    async with Call() as call:
+        link, group = await in_group(call)
+        before = commits(link)
+        (connect, proposals), _ = add_bob(call, group)
+        link.push([connect, proposals] if known else [proposals])
+        await settled(link)
+        assert commits(link) == before + known
+        assert len(key_packages(link)) == (1 if known else 2)
+        if not known:
+            # The bot wants to join again. The fake doesn't take that from a member of the group.
+            call.expected.append('4020 unexpected or reused key package')
+
+
+@pytest.mark.asyncio
+async def test_group_starts_without_knowing_the_members():
+    # The gateway and the voice server haven't said who is there.
+    async with Call() as call:
+        link, group = await join(call)
+        link.push([call.rules.send(SENDER, group.mls.sender)])
+        link.push([call.rules.send(PROPOSALS, group.propose(add=group.alice.key_package))])
+        assert await heard(call, group) == 'heard'
+        assert len(call.rules.commits) == 1
+
+
+@pytest.mark.asyncio
+async def test_revoked_proposal_is_not_committed():
+    async with Call() as call:
+        link, group = await in_group(call)
+        link.push([call.rules.send(CONNECT, {'user_ids': [str(BOB), '12']})])
+        link.push([call.rules.send(PROPOSALS, group.propose(add=Peer(group.mls, BOB, 100).key_package))])
+        link.push([group.revoke(next(iter(group.proposals)))])
+        await settled(link)
+        assert call.rules.commits == []  # Its commit came too late.
+        link.push([call.rules.send(PROPOSALS, group.propose(add=Peer(group.mls, 12, 100).key_package))])
+        await settled(link)
+        # The server takes only a commit of exactly the proposals that are left.
+        assert len(call.rules.commits) == 1
+        assert call.bot.dave_epoch == group.epoch == 2
+
+
+@pytest.mark.asyncio
+async def test_commit_without_a_new_member_has_no_welcome():
+    async with Call() as call:
+        link, group = await in_group(call)
+        link.push([call.rules.send(PROPOSALS, group.propose(remove=0))])
+        await settled(link)
+        assert len(call.rules.commits) == 1
+        assert call.bot.dave_epoch == group.epoch == 2
