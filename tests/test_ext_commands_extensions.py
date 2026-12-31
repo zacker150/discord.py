@@ -996,6 +996,35 @@ async def test_roll_back_restores_groups_that_setup_updates(bot, ext, gates):
     assert names(bot) == before == (['admin', 'admin ban', 'mixed', 'mixed sub'], ['mixed', 'mixed sub'])
 
 
+@pytest.mark.parametrize('first', [1, 2], ids=['always', 'in the roll-back'])
+@pytest.mark.parametrize('update', ["nested.update(help='new')", "nested.update(name='other')", 'one.update()'])
+async def test_roll_back_restores_nested_groups_that_setup_updates(bot, ext, gates, update, first):
+    """An update makes a new slash half, but the group around it keeps the old one. A first load does the same."""
+    source = f"""
+@commands.hybrid_group()
+async def mixed(ctx): pass
+@mixed.group()
+async def nested(ctx): pass
+@nested.command()
+async def one(ctx): pass
+async def setup(bot):
+    gates.calls += 1
+    if gates.calls >= {first}: {update}
+    bot.add_command(mixed)
+"""
+    ext('ext_a.py', source)
+    await bot.load_extension('ext_a')
+    before = bot.tree.get_command('mixed').get_command('nested').get_command('one')
+    text, slash = names(bot)
+    ext('ext_a.py', 'raise RuntimeError')
+    assert await outcome(bot.reload_extension('ext_a')) == 'ExtensionFailed'
+    if update != "nested.update(name='other')":
+        assert names(bot)[0] == text
+    # what an interaction with "/mixed nested one" looks for
+    assert bot.tree.get_command('mixed').get_command('nested').get_command('one') is before
+    assert names(bot)[1] == slash
+
+
 async def test_roll_back_restores_the_subcommand_of_another_extension(bot, ext):
     ext('ext_a.py', GROUPS)
     ext(
@@ -1091,10 +1120,14 @@ async def teardown(bot): gates.log.append('teardown')
     else:
         await bot.load_extension('ext_a')
         before = registered(bot, 'ext_a')
+        groups = group_tree(bot)[0]
         gates.fail.add(f'{what} {when}')
         with pytest.raises(RuntimeError, match=f'{what} {when}'):
             await getattr(bot, f'{operation}_extension')('ext_a')
     assert registered(bot, 'ext_a') == (before if operation == 'reload' else {})
+    if operation == 'reload':
+        after = group_tree(bot)[0]
+        assert (sorted(after), after['mixed sub']) == (sorted(groups), groups['mixed sub'])
     assert gates.log == ['teardown']
 
 

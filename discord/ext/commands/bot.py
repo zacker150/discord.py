@@ -141,8 +141,8 @@ def _set_variable(variable: contextvars.ContextVar[Any], value: Any) -> Iterator
             variable.reset(token)
 
 
-# Some groups, each with a copy of its _get_tables
-_Subcommands = List[Tuple[GroupMixin[Any], List[Dict[str, Any]]]]
+# Some groups, each with its _get_tables and a copy of each
+_Subcommands = List[Tuple[GroupMixin[Any], List[Tuple[Dict[str, Any], Dict[str, Any]]]]]
 
 
 def _get_tables(group: GroupMixin[Any]) -> List[Dict[str, Any]]:
@@ -155,7 +155,7 @@ def _get_tables(group: GroupMixin[Any]) -> List[Dict[str, Any]]:
 
 def _copy_subcommands(group: GroupMixin[Any]) -> _Subcommands:
     # Includes the groups inside of the group
-    copies: _Subcommands = [(group, [dict(table) for table in _get_tables(group)])]
+    copies: _Subcommands = [(group, [(table, dict(table)) for table in _get_tables(group)])]
     for command in group.commands:
         if isinstance(command, GroupMixin):
             copies.extend(_copy_subcommands(command))
@@ -1387,10 +1387,12 @@ class BotBase(GroupMixin[None]):
             await lib.setup(self)
             # put back the subcommands that decorators had added, unless setup used their name for another one
             for group, copies in subcommands:
-                for current, before in zip(_get_tables(group), copies):
+                # if setup has updated the group, then the group around it still has the old slash half
+                now = [(table, copy) for table, (_, copy) in zip(_get_tables(group), copies)]
+                for table, before in now + copies:
                     for key, command in before.items():
-                        if key not in current and current.get(command.name, command) is command:
-                            current[key] = command
+                        if key not in table and table.get(command.name, command) is command:
+                            table[key] = command
 
         clean_up = _CleanUp()
         await clean_up.run(setup)
