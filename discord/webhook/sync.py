@@ -1326,7 +1326,7 @@ class SyncWebhook(BaseWebhook):
                 multipart=params.multipart,
                 files=params.files,
                 thread_id=thread_id,
-                with_components=bool(view),
+                with_components=view is not MISSING,
             )
             return self._create_message(data, thread=thread)
 

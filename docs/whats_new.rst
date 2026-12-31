@@ -34,6 +34,9 @@ Webhooks:
   instead of a :exc:`RuntimeError`.
 - Allow a logging handler or response hook to send to the :class:`SyncWebhook` that is in
   use. It waited forever.
+- Remove the buttons with ``view=None`` in :meth:`Webhook.edit_message` and
+  :meth:`SyncWebhook.edit_message` if the webhook doesn't belong to an application, too.
+  They stayed.
 
 Answering interactions:
 
