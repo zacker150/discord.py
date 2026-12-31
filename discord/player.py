@@ -36,6 +36,7 @@ import json
 import sys
 import re
 import io
+import weakref
 
 from typing import Any, Callable, Generic, IO, Optional, TYPE_CHECKING, Tuple, TypeVar, Union
 
@@ -196,7 +197,7 @@ class FFmpegAudio(AudioSource):
         if piping_stdin:
             n = f'popen-stdin-writer:pid-{self._process.pid}'
             self._stdin = self._process.stdin
-            args = (source, self._process)
+            args = (source, self._process, weakref.ref(self))
             self._pipe_writer_thread = threading.Thread(target=self._pipe_writer, args=args, daemon=True, name=n)
             self._pipe_writer_thread.start()
 
@@ -284,23 +285,37 @@ class FFmpegAudio(AudioSource):
             )
 
     @classmethod
-    def _pipe_writer(cls, source: io.BufferedIOBase, process: subprocess.Popen) -> None:
+    def _pipe_writer(cls, source: io.BufferedIOBase, process: subprocess.Popen, owner: weakref.ref[FFmpegAudio]) -> None:
         stdin: IO[bytes] = process.stdin  # type: ignore # this thread is only started when stdin is a pipe
-        while True:
-            data = source.read(cls.BLOCKSIZE)
-            if not data:
+        try:
+            while True:
                 try:
-                    stdin.close()
+                    data = source.read(cls.BLOCKSIZE)
+                except Exception as exc:
+                    _log.debug('Read error for the input of ffmpeg process %s', process.pid, exc_info=True)
+                    audio = owner()
+                    if audio is not None:
+                        audio._current_error = exc
+                    # The traceback of the error keeps this frame, and the user may keep the error.
+                    del audio
+                    return
+                if not data:
+                    return
+                try:
+                    stdin.write(data)
                 except Exception:
-                    _log.debug('Ignoring error closing the input of ffmpeg process %s', process.pid, exc_info=True)
-                return
+                    _log.debug(
+                        'Write error for ffmpeg process %s, this is probably not a problem', process.pid, exc_info=True
+                    )
+                    # at this point the source data is either exhausted or the process is fubar
+                    process.terminate()
+                    return
+        finally:
+            # Without this, ffmpeg would wait for more input forever.
             try:
-                stdin.write(data)
+                stdin.close()
             except Exception:
-                _log.debug('Write error for ffmpeg process %s, this is probably not a problem', process.pid, exc_info=True)
-                # at this point the source data is either exhausted or the process is fubar
-                process.terminate()
-                return
+                _log.debug('Ignoring error closing the input of ffmpeg process %s', process.pid, exc_info=True)
 
     @classmethod
     def _pipe_reader(cls, stderr: IO[bytes], dest: IO[bytes]) -> None:

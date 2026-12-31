@@ -2,7 +2,9 @@
 
 import contextlib
 import gc
+import random
 import shlex
+import shutil
 import sys
 import threading
 import time
@@ -261,3 +263,70 @@ def test_cleanup_does_not_crash_the_writer(crashes):
     stream.release.set()
     writer.join(PATIENCE)
     assert not crashes, f'unhandled in the writer thread: {crashes[0]}'
+
+
+# StreamError: reading the user's stream fails.
+
+
+def test_an_input_stream_error_ends_the_audio_and_reaches_after(rig, crashes):
+    code = 'd=sys.stdin.buffer.read();sys.stdout.buffer.write(d);sys.stdout.flush()'
+    source = child(code, Stream([bytes(3840 * 3)], ConnectionResetError('stream lost')), pipe=True)
+    process, writer = source._process, source._pipe_writer_thread
+    player = rig.play(source)
+    given(until(lambda: not writer.is_alive()))
+    # Unless the writer has closed the child's input, nobody will: the child waits for more, and the player for the child.
+    ended = until(lambda: rig.ended, HANG)
+    process.kill()
+    assert ended, 'the input stream failed, and playback waits forever for a child that waits forever for input'
+    assert rig.senders().count(player) >= 3
+    assert isinstance(rig.ended[0][1], ConnectionResetError), f'after got {rig.ended[0][1]!r}'
+    assert not crashes
+
+
+def test_a_stream_that_keeps_its_error_does_not_keep_the_source(crashes):
+    """The traceback of the error leads to the frame of the writer thread."""
+    stream = Stream(error=ConnectionResetError('stream lost'))
+    # The child writes more than the pipe holds, so it can't end by itself.
+    source = child('sys.stdin.buffer.read();sys.stdout.buffer.write(bytes(10_000_000))', stream, pipe=True)
+    process, writer = source._process, source._pipe_writer_thread
+    writer.join(PATIENCE)
+    given(stream.error.__traceback__ is not None and source._current_error is stream.error)
+    del source
+    gc.collect()
+    gone = until(lambda: process.poll() is not None, HANG)
+    process.kill()
+    assert gone, 'nobody can reach the source any more, but its child process goes on'
+    assert not crashes
+
+
+@pytest.mark.skipif(not shutil.which('ffmpeg'), reason='needs ffmpeg')
+@pytest.mark.parametrize('cls', [discord.FFmpegPCMAudio, discord.FFmpegOpusAudio])
+def test_real_ffmpeg(rig, cls):
+    class Noise:
+        def read(self, size):
+            return bytes(min(size, 8192))
+
+    raw = '-f s16le -ar 48000 -ac 2'
+    # Told to stop early, with input left: a normal end, not a failure.
+    for _ in range(3):
+        source = cls(Noise(), pipe=True, before_options=raw, options='-t 0.1')
+        helper = source._pipe_writer_thread
+        rig.ended.clear()
+        rig.play(source)
+        assert until(lambda: rig.ended == [('audio', None)]), rig.ended
+        assert until(lambda: not helper.is_alive())
+    # Stopped at any moment, such as in the middle of an Ogg page: no error either.
+    for _ in range(8):
+        source = cls(Noise(), pipe=True, before_options=raw)
+        process, helper = source._process, source._pipe_writer_thread
+        rig.ended.clear()
+        rig.play(source)
+        time.sleep(random.random() / 5)
+        rig.vc.stop()
+        assert until(lambda: rig.ended == [('audio', None)]), rig.ended
+        assert until(lambda: process.poll() is not None and not helper.is_alive())
+    # A failure is one.
+    rig.ended.clear()
+    rig.play(cls('no-such-file.mp3'))
+    assert until(lambda: rig.ended)
+    assert isinstance(rig.ended[0][1], discord.FFmpegProcessError)

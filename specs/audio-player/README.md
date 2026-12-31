@@ -67,7 +67,7 @@ wrong.
 | `ReaderSpins` | The thread that copies stderr uses a whole CPU: 66,554 empty writes in half a second. | From the end of ffmpeg until `cleanup()`, which is long during a pause | player.py:309 | medium | Stop at the end of stderr | `HelpersEnd` | yes |
 | `HelperOwnsSource` | A source that nobody uses any more keeps its ffmpeg process and thread forever. | It has a helper thread and was replaced through `source`, or never played | player.py:195, 201 | high | The helper threads don't refer to the source | `NothingLeft` | yes |
 | `WriterCrash` | An unhandled exception is printed from the writer thread. | `cleanup()` before the stream ends, or ffmpeg quits early | player.py:289, 297 | low | Ignore errors when closing | `NoCrash` | yes |
-| `StreamError` | The audio never ends. | Reading the user's stream raises, with `pipe=True` | player.py:286 | high | Close stdin and report the error to `after` | `SongEnds` | no |
+| `StreamError` | The audio never ends. | Reading the user's stream raises, with `pipe=True` | player.py:286 | high | Close stdin and report the error to `after` | `SongEnds` | yes |
 | `HiddenError` | `after` gets None although ffmpeg failed. | The source is a `PCMVolumeTransformer`, as in the basic_voice example | player.py:805, 711 | medium | The transformer passes on the error of its source | `FailureReported` | no |
 | `OverlappingSends` | A stopped player sends a frame and silence into the next audio. Two packets can get the same nonce, and both threads can be in the same Opus encoder. | `stop()` and `play()` right after each other, with a slow `read()` | player.py:826, 895 | medium | A lock around "am I stopped?" and the send | `OneSender`, `NoStaleFrame` | no |
 | `LostSwap` | A new source is accepted and never played, or never cleaned up. | `source` is set just as the old one ends, or later | player.py:803-810, 880 | medium | Go on with the new source; after the end, raise the ValueError that exists for "Not playing anything" | `NoLostSwap`, `Cleaned` | no |
@@ -89,6 +89,7 @@ wrong.
 - `after` gets the failures of ffmpeg.
 - `after` waits for ffmpeg to exit once its output has ended. See the known limits.
 - A source that is replaced or never played takes its ffmpeg process with it.
+- `after` gets the errors of a piped stream.
 
 ## Tests
 
@@ -200,7 +201,7 @@ configuration.
 
 - An error in `after` after an intentional `stop()`. No property covers it: the model takes for granted that a killed
   process isn't reported as failed, and has no Ogg page that is cut short.
-  `test_stop_in_the_middle_of_an_ogg_page_is_not_an_error` does.
+  `test_stop_in_the_middle_of_an_ogg_page_is_not_an_error` and `test_real_ffmpeg` do.
 - The moment between loading the source and noting it for `stop()`. The model makes that one step, and assumes that `stop()`
   reaches the source being read. `test_stop_reaches_a_source_that_is_replaced_as_its_read_begins` covers it.
 - Encryption, packet contents and timing. How the connection itself recovers.
