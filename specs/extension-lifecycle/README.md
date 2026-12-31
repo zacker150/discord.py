@@ -78,7 +78,7 @@ without its fix.
 | `InjectNoUndo` | Commands, listeners and the bot-wide check of a failed cog stay. The check can block every command | A slash command of the cog has a name that is taken | `cog.py` 709-751, `bot.py` 262 | high | `AllOrNothing`, `HooksPaired` | `CogInjectNoUndo` | yes |
 | `RemoveByName` | Cleaning up a hybrid command deletes a slash command of another cog | A hybrid command fails to load because its name or alias is taken | `bot.py` 273-287 | high | `OthersUntouched` | `CogRemoveByName` | yes |
 | `GroupNotRemoved` | `remove_cog` looks for the slash group under the cog's name. The group stays, and a command with the cog's name is deleted | The group's name differs from the cog's, which is the default, or the group is for a guild | `bot.py` 892-898 | medium | `AllOrNothing` | `CogGroupNotRemoved` | no |
-| `GroupEmptied` | Command groups of the extension come back without their subcommands, as text and as slash commands | A failed reload, if decorators at module level add the subcommands | `bot.py` 922 | medium | `GroupsIntact` | `ExtGroupEmptied` | no |
+| `GroupEmptied` | Command groups of the extension come back without their subcommands, as text and as slash commands | A failed reload, if decorators at module level add the subcommands | `bot.py` 922 | medium | `GroupsIntact` | `ExtGroupEmptied` | yes |
 | `CancelLoad` | Cogs, listeners and the module stay, but the extension isn't listed | A load or reload is cancelled in `setup` or `cog_load`, for example by a timeout | `bot.py` 974 | medium | `AllOrNothing` | `ExtCancelLoad` | yes |
 | `CancelUnload` | Half of the extension stays | An unload or reload is cancelled in `cog_unload` | `bot.py` 911, 1041 | medium | `AllOrNothing` | `ExtCancelUnload` | yes |
 | `AddCogRace` | Both calls succeed. Listeners and checks of the first cog can never be removed | Two `add_cog` calls with one name overlap, and the cogs have no commands | `bot.py` 797-810 | medium | `AllOrNothing`, `SuccessLasts` | `CogAddCogRace` | no |
@@ -161,6 +161,7 @@ But `setup` doesn't bring back what decorators had added. So the roll-back remem
   finishes before it raises the error. A reload then rolls back.
 - A cancelled load leaves nothing behind. A cancelled reload leaves the extension unloaded.
 - If a reload fails and the old `setup` fails too, then nothing of the extension is left. The error of the old `setup` is raised.
+- After a failed reload, the command groups of the old version have all their subcommands again.
 
 ## Looked like bugs, but aren't
 
@@ -271,9 +272,10 @@ From the root of the repository, with the library installed. No network is used:
 ```
 python -m pytest tests/test_ext_commands_cog_registration.py
 python -m pytest tests/test_ext_commands_extensions.py
+python -m pytest tests/test_ext_commands_extensions_end_to_end.py
 ```
 
-These are the tests of single cogs and commands, and of extensions.
+These are the tests of single cogs and commands, of extensions, and of a real bot that is connected to a fake Discord on 127.0.0.1.
 
 ## Not checked by TLC
 

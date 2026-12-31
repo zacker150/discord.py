@@ -11,7 +11,7 @@ import pytest
 
 from discord.ext import commands
 
-from extension_files import bot, cancel, ext, finish, gates, make_bot, outcome, registered  # noqa: F401
+from extension_files import bot, cancel, ext, finish, gates, make_bot, names, outcome, registered  # noqa: F401
 
 pytestmark = pytest.mark.asyncio
 
@@ -419,6 +419,44 @@ async def test_errors_that_the_caller_sees(bot, ext, gates):
     assert str(info.value.__context__.original) == 'new'
 
 
+@pytest.mark.parametrize(
+    'source',
+    [
+        pytest.param(
+            """
+            @commands.group()
+            async def admin(ctx): pass
+            @admin.command()
+            async def ban(ctx): pass
+            async def setup(bot):
+                admin.get_command('ban').hidden = True
+                bot.add_command(admin)
+            """,
+            id='looks up a subcommand',
+        ),
+        pytest.param(
+            """
+            import discord
+            admin = app_commands.Group(name='admin', description='...')
+            @app_commands.command()
+            async def ban(interaction: discord.Interaction): pass
+            async def setup(bot):
+                admin.add_command(ban)
+                bot.tree.add_command(admin)
+            """,
+            id='fills a slash group',
+        ),
+    ],
+)
+async def test_setup_that_works_only_once_makes_a_roll_back_fail(bot, ext, source):
+    """The roll-back runs setup a second time, on a text group that is empty or a slash group that isn't."""
+    ext('ext_a.py', source)
+    await bot.load_extension('ext_a')
+    ext('ext_a.py', 'raise RuntimeError')
+    assert await outcome(bot.reload_extension('ext_a')) in ('AttributeError', 'CommandAlreadyRegistered')
+    assert registered(bot, 'ext_a') == {}
+
+
 async def test_loop_of_the_module_can_make_a_roll_back_fail(bot, ext, gates):
     """teardown cancels the loop, and the old setup starts it before it could end. The new file fails at once."""
     ext(
@@ -789,6 +827,23 @@ async def setup(bot):
     bot.add_command(mixed)
 """
 
+# setup adds them
+FILLED_GROUPS = """
+@commands.group()
+async def admin(ctx): pass
+@commands.command()
+async def ban(ctx): pass
+@commands.hybrid_group()
+async def mixed(ctx): pass
+@commands.hybrid_command()
+async def sub(ctx): pass
+async def setup(bot):
+    admin.add_command(ban)
+    mixed.add_command(sub)
+    bot.add_command(admin)
+    bot.add_command(mixed)
+"""
+
 
 def group_tree(bot):
     """Every name and alias of a text command, and every slash command, with the object behind it."""
@@ -799,6 +854,188 @@ def group_tree(bot):
             yield from walk(f'{prefix}{name} ', getattr(command, 'all_commands', {}))
 
     return dict(walk('', bot.all_commands)), {c.qualified_name: c for c in bot.tree.walk_commands()}
+
+
+async def fail_to_reload(bot, ext, source):
+    """The old version has to come back with the same commands. Returns the names of the text and slash commands."""
+    ext('ext_a.py', source)
+    await bot.load_extension('ext_a')
+    before = group_tree(bot)
+    ext('ext_a.py', source + '\nraise RuntimeError\n')
+    for _ in range(2):  # a roll-back can itself be rolled back to
+        assert await outcome(bot.reload_extension('ext_a')) == 'ExtensionFailed'
+        assert group_tree(bot) == before
+        assert list(bot.extensions) == ['ext_a']
+    ext('ext_a.py', source)
+    await bot.reload_extension('ext_a')
+    after = group_tree(bot)
+    for old, new in zip(before, after):
+        assert not {id(command) for command in old.values()} & {id(command) for command in new.values()}
+    return sorted(after[0]), sorted(after[1])
+
+
+@pytest.mark.parametrize('source', [pytest.param(GROUPS, id='decorators'), pytest.param(FILLED_GROUPS, id='setup')])
+async def test_roll_back_restores_groups(bot, ext, source):
+    """The unload empties the groups of the module, and the roll-back runs setup, but not the decorators."""
+    expected = (['admin', 'admin ban', 'mixed', 'mixed sub'], ['mixed', 'mixed sub'])
+    assert await fail_to_reload(bot, ext, source) == expected
+
+
+async def test_roll_back_restores_groups_in_groups_and_aliases(bot, ext):
+    """Decorators and setup both add something to the same groups."""
+    source = """
+@commands.group(aliases=['a'])
+async def admin(ctx): pass
+@admin.command(aliases=['b', 'B2'])
+async def ban(ctx): pass
+@admin.group(aliases=['r'], case_insensitive=True)
+async def role(ctx): pass
+@role.command(aliases=['Plus'])
+async def add(ctx): pass
+@commands.command(aliases=['m'])
+async def remove(ctx): pass
+@commands.group()
+async def extra(ctx): pass
+@extra.command()
+async def one(ctx): pass
+@commands.command()
+async def two(ctx): pass
+async def setup(bot):
+    role.add_command(remove)
+    extra.add_command(two)
+    admin.add_command(extra)
+    bot.add_command(admin)
+"""
+    role = ['', ' add', ' m', ' plus', ' remove']
+    inside = ['', ' B2', ' b', ' ban', ' extra', ' extra one', ' extra two']
+    inside += [f' {name}{rest}' for name in ('r', 'role') for rest in role]
+    text = sorted(group + rest for group in ('a', 'admin') for rest in inside)
+    assert await fail_to_reload(bot, ext, source) == (text, [])
+
+
+async def test_roll_back_restores_hybrid_groups(bot, ext):
+    """The slash half also has a fallback, a subcommand without a text half, and one is text only."""
+    source = """
+import discord
+@commands.hybrid_group(fallback='show')
+async def mixed(ctx): pass
+@mixed.command(aliases=['s'])
+async def sub(ctx): pass
+@mixed.command(with_app_command=False)
+async def text(ctx): pass
+@mixed.app_command.command()
+async def slash(interaction: discord.Interaction): pass
+@mixed.group()
+async def nested(ctx): pass
+@nested.command()
+async def one(ctx): pass
+@commands.hybrid_command()
+async def two(ctx): pass
+@commands.hybrid_command()
+async def three(ctx): pass
+async def setup(bot):
+    nested.add_command(two)
+    mixed.add_command(three)
+    bot.add_command(mixed)
+"""
+    both = ['', ' nested', ' nested one', ' nested two', ' sub', ' three']
+    assert await fail_to_reload(bot, ext, source) == (
+        sorted(f'mixed{rest}' for rest in [*both, ' s', ' text']),
+        sorted(f'mixed{rest}' for rest in [*both, ' show', ' slash']),
+    )
+
+
+async def test_roll_back_keeps_subcommands_that_setup_replaced(bot, ext):
+    """setup uses the names of decorated subcommands for new objects."""
+    source = """
+@commands.group()
+async def admin(ctx): pass
+@admin.command(aliases=['b'])
+async def ban(ctx): pass
+@admin.command(aliases=['k'])
+async def kick(ctx): pass
+@admin.command()
+async def mute(ctx): pass
+async def setup(bot):
+    gates.calls += 1
+    admin.remove_command('ban')
+    @admin.command(name='ban', aliases=['b'] if gates.calls == 1 else [], extras={'call': gates.calls})
+    async def new(ctx): pass
+    if gates.calls > 1:  # takes an alias of "kick"
+        @admin.command(name='k', extras={'call': gates.calls})
+        async def other(ctx): pass
+    bot.add_command(admin)
+"""
+    ext('ext_a.py', source)
+    await bot.load_extension('ext_a')
+    before = bot.get_command('admin').all_commands.copy()
+    ext('ext_a.py', 'raise RuntimeError')
+    assert await outcome(bot.reload_extension('ext_a')) == 'ExtensionFailed'
+    after = bot.get_command('admin').all_commands
+    # "b" belonged to the first "ban", so it is gone with it
+    assert (sorted(before), sorted(after)) == (['b', 'ban', 'k', 'kick', 'mute'], ['ban', 'k', 'kick', 'mute'])
+    assert after['ban'].extras == after['k'].extras == {'call': 2}
+    assert (after['kick'], after['mute']) == (before['kick'], before['mute'])
+
+
+async def test_roll_back_restores_groups_that_setup_updates(bot, ext, gates):
+    """Command.update can give a group new dictionaries for its subcommands."""
+    source = GROUPS.replace(
+        'async def setup(bot):',
+        """async def setup(bot):
+    gates.calls += 1
+    if gates.calls > 1:
+        admin.update(help='new')
+        mixed.update(help='new')""",
+    )
+    ext('ext_a.py', source)
+    await bot.load_extension('ext_a')
+    before = names(bot)
+    ext('ext_a.py', 'raise RuntimeError')
+    assert await outcome(bot.reload_extension('ext_a')) == 'ExtensionFailed'
+    assert names(bot) == before == (['admin', 'admin ban', 'mixed', 'mixed sub'], ['mixed', 'mixed sub'])
+
+
+async def test_roll_back_restores_the_subcommand_of_another_extension(bot, ext):
+    ext('ext_a.py', GROUPS)
+    ext(
+        'ext_b.py',
+        """
+        @commands.command()
+        async def extra(ctx): pass
+        async def setup(bot): bot.get_command('admin').add_command(extra)
+        """,
+    )
+    await bot.load_extension('ext_a')
+    await bot.load_extension('ext_b')
+    before = group_tree(bot)
+    assert 'admin extra' in before[0]
+    ext('ext_a.py', 'raise RuntimeError')
+    assert await outcome(bot.reload_extension('ext_a')) == 'ExtensionFailed'
+    assert group_tree(bot) == before
+
+
+async def test_roll_back_that_can_not_restore_a_group_leaves_nothing(bot, ext, gates):
+    source = """
+class Table(dict):
+    def __setitem__(self, name, command):
+        if gates.fail: raise RuntimeError('full')
+        super().__setitem__(name, command)
+@commands.group()
+async def admin(ctx): pass
+admin.all_commands = Table()
+@admin.command()
+async def ban(ctx): pass
+async def setup(bot): bot.add_command(admin)
+"""
+    ext('ext_a.py', source)
+    await bot.load_extension('ext_a')
+    gates.fail.add('restore')
+    ext('ext_a.py', "raise ValueError('new')")
+    with pytest.raises(RuntimeError, match='full') as info:
+        await bot.reload_extension('ext_a')
+    assert str(info.value.__context__.original) == 'new'
+    assert registered(bot, 'ext_a') == {}
 
 
 @pytest.mark.parametrize('once', [True, False])
@@ -939,6 +1176,67 @@ async def test_override_of_remove_cog_that_is_cancelled(ext, gates):
     assert registered(bot, 'ext_a') == {}
 
 
+@pytest.mark.parametrize('how', ['cancelled', 'fails'])
+async def test_reload_whose_cog_unload_does_not_end_well(bot, ext, gates, how):
+    """An error brings everything back, also the groups. A cancellation brings nothing back."""
+    ext(
+        'ext_a.py',
+        GROUPS
+        + """
+class One(commands.Cog):
+    async def cog_unload(self): await gates.wait('unload')
+    async def cog_load(self): gates.log.append('load')
+_setup = setup
+async def setup(bot):
+    await _setup(bot)
+    await bot.add_cog(One())
+""",
+    )
+    remove_cog = bot.remove_cog
+
+    async def failing(name, **kwargs):
+        await remove_cog(name, **kwargs)
+        raise RuntimeError
+
+    if how == 'fails':
+        bot.remove_cog = failing
+    await bot.load_extension('ext_a')
+    before = group_tree(bot)
+    task = await gates.start(bot.reload_extension('ext_a'))
+    if how == 'fails':
+        gates.release('unload')
+        assert await outcome(task) == 'RuntimeError'
+        assert (group_tree(bot), gates.log) == (before, ['load', 'unload', 'load'])
+    else:
+        await cancel(task)
+        assert (registered(bot, 'ext_a'), gates.log) == ({}, ['load', 'unload'])
+
+
+@pytest.mark.parametrize('how', ['reload', 'unload'])
+async def test_group_that_outlives_its_module(bot, ext, gates, how):
+    """An unload empties the groups, so that setup of the next version can fill the same object again."""
+    ext(
+        'ext_a.py',
+        """
+        @commands.group()
+        async def admin(ctx): pass
+        @commands.command()
+        async def ban(ctx): pass
+        async def setup(bot):
+            gates.group = getattr(gates, 'group', admin)
+            gates.group.add_command(ban)
+            bot.add_command(gates.group)
+        """,
+    )
+    await bot.load_extension('ext_a')
+    if how == 'reload':
+        await bot.reload_extension('ext_a')
+    else:
+        await bot.unload_extension('ext_a')
+        await bot.load_extension('ext_a')
+    assert names(bot) == (['admin', 'admin ban'], [])
+
+
 # ---- modules
 
 
@@ -954,6 +1252,18 @@ async def test_reload_reads_submodules_again(bot, ext):
 
 
 # ---- memory
+
+
+@pytest.mark.parametrize('source', [pytest.param(GROUPS, id='decorators'), pytest.param(FILLED_GROUPS, id='setup')])
+async def test_groups_are_collected_after_an_unload(bot, ext, source):
+    ext('ext_a.py', source)
+    await bot.load_extension('ext_a')
+    refs = [weakref.ref(bot.get_command(name)) for name in ('admin', 'admin ban', 'mixed', 'mixed sub')]
+    refs.append(weakref.ref(bot.extensions['ext_a']))
+    await bot.unload_extension('ext_a')
+    gc.collect()
+    assert registered(bot, 'ext_a') == {}
+    assert [ref() for ref in refs] == [None] * 5
 
 
 @pytest.mark.parametrize('how', ['unload', 'fail', 'cancel'])
