@@ -9,7 +9,6 @@ import asyncio
 import contextlib
 import time
 
-import discord
 from discord import app_commands
 from discord.ext import commands
 import pytest
@@ -323,59 +322,46 @@ async def test_update_keeps_the_limits(kind, limiter):
         app.invoke(kind, 'work', 2)
         await app.replied('MaxConcurrencyReached 2' if limiter == 'max_concurrency' else 'CommandOnCooldown 2')
         await app.finish(1)
-    async with FakeDiscord.run(monkeypatch) as server, server.connected(bot) as discord_:
-        await discord_.change_roles(1, [LOW_ROLE])
-        await discord_.change_roles(2, [LOW_ROLE])
-        await discord_.message('!work', 1)
-        await discord_.replied('start 1')
-        await discord_.change_roles(1, [LOW_ROLE, HIGH_ROLE])
-        await discord_.message('!work', 2)
-        await discord_.replied('MaxConcurrencyReached 2')
-        bot.gates[1].set()
-        await discord_.message('!ping', 1)
-        await discord_.replied('pong')
-        await discord_.message('!work', 2)
-        await discord_.replied('start 2')
-        bot.gates[2].set()
 
 
 class Tools(commands.Cog):
     @commands.hybrid_command()
     @commands.max_concurrency(1)
-    async def work(self, ctx):
+    async def slot(self, ctx):
         await ctx.bot.work(ctx)
 
-    @commands.command()
+    @commands.hybrid_command()
     @commands.cooldown(1, 60)
-    async def text(self, ctx):
-        await ctx.send('done')
+    async def cooldown(self, ctx):
+        await say(ctx, 'start')
 
     @app_commands.command(description='...')
     @app_commands.checks.cooldown(1, 60)
-    async def slash(self, interaction):
-        await interaction.response.send_message('done')
+    async def app_cooldown(self, interaction):
+        await say(interaction, 'start')
 
 
+@pytest.mark.parametrize(
+    'kind, name, error',
+    [
+        ('text', 'slot', 'MaxConcurrencyReached'),
+        ('slash', 'slot', 'MaxConcurrencyReached'),
+        ('text', 'cooldown', 'CommandOnCooldown'),
+        ('slash', 'cooldown', 'CommandOnCooldown'),
+        ('slash', 'app_cooldown', 'CommandOnCooldown'),
+    ],
+)
 @pytest.mark.asyncio
-async def test_two_bots_with_the_same_cog_do_not_limit_each_other(monkeypatch):
+async def test_two_bots_with_the_same_cog_do_not_limit_each_other(kind, name, error):
     bots = Bot(), Bot()
     for bot in bots:
         await bot.add_cog(Tools())
-
-    async with FakeDiscord.run(monkeypatch) as server:
-        async with server.connected(bots[0], 'first') as first, server.connected(bots[1], 'second') as second:
-            for discord_ in (first, second):
-                await discord_.slash('work', 1)
-                await discord_.replied('start 1')
-                await discord_.message('!work', 2)
-                await discord_.replied('MaxConcurrencyReached 2')
-                await discord_.message('!text', 1)
-                await discord_.replied('done')
-                await discord_.message('!text', 1)
-                await discord_.replied('CommandOnCooldown 1')
-                await discord_.slash('slash', 1)
-                await discord_.replied('done')
-                await discord_.slash('slash', 1)
-                await discord_.replied('CommandOnCooldown 1')
-            for bot in bots:
-                bot.gates[1].set()
+    async with discord_with(*bots) as apps:
+        for app in apps:
+            app.invoke(kind, name, 1)
+            await app.replied('start 1')
+            app.invoke(kind, name, 1)
+            await app.replied(f'{error} 1')
+        if name == 'slot':
+            for app in apps:
+                await app.finish(1)
