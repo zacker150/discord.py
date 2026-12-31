@@ -200,6 +200,10 @@ These stay with all fixes. "As before" means as in the original library.
   for a hook. The subcommand then runs the code of the unloaded version.
 - A hybrid group removes a subcommand from its slash half by name, as before. `remove_command` of the group with an alias also
   removes a slash-only subcommand that has the name of the alias.
+- A roll-back brings back the old version of one extension. If its `setup` loads others, such as `p.child`, these come from
+  their present files, so parent and child can have different versions after it. If the files of the child are broken too, the
+  roll-back fails, and both are unloaded, as before. Keeping only the old submodules of the child is no solution: its main
+  file would be the new one, which may not fit them.
 - A nested extension that stays loaded while its parent is unloaded runs the parent's file again when it imports from it.
 - If someone else calls `add_cog` with a cog of an extension while that extension unloads, the cog can stay.
 - If `setup` starts `add_cog` in a task of its own and fails, that task goes on after the clean-up.

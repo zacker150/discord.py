@@ -1413,6 +1413,53 @@ async def test_extension_in_an_extension_stays_complete(bot, ext):
     assert registered(bot, 'ext_p') == {}
 
 
+@pytest.mark.parametrize('broken', [False, True])
+async def test_roll_back_reads_an_extension_in_the_extension_again(bot, ext, broken):
+    """The old setup of ext_p loads ext_p.child from its present files. None of them may come from the old version."""
+    ext(
+        'ext_p/__init__.py',
+        """
+        async def setup(bot): await bot.load_extension('ext_p.child')
+        async def teardown(bot): await bot.unload_extension('ext_p.child')
+        """,
+    )
+    ext('ext_p/child/__init__.py', 'from .part import OLD as VALUE\nasync def setup(bot): pass\n')
+    ext('ext_p/child/part.py', 'OLD = 1\n')
+    await bot.load_extension('ext_p')
+    parent = bot.extensions['ext_p']
+    ext('ext_p/__init__.py', 'raise RuntimeError')
+    ext('ext_p/child/__init__.py', 'from .part import NEW as VALUE\nasync def setup(bot): pass\n')
+    ext('ext_p/child/part.py', 'raise RuntimeError' if broken else 'NEW = 2\n')
+    with pytest.raises(commands.ExtensionFailed) as info:
+        await bot.reload_extension('ext_p')
+    if broken:
+        assert info.value.name == 'ext_p.child'
+        assert registered(bot, 'ext_p') == {}
+    else:
+        assert info.value.name == 'ext_p'
+        assert (bot.extensions['ext_p'], bot.extensions['ext_p.child'].VALUE) == (parent, 2)
+
+
+async def test_failed_load_keeps_an_extension_that_setup_has_loaded(bot, ext):
+    """ext_p.parts was imported before, so it stays. Its attribute "child" is not the module that became the extension."""
+    ext('ext_p/__init__.py', '')
+    ext('ext_p/parts/__init__.py', '')
+    ext('ext_p/parts/child.py', EMPTY)
+    parts = importlib.import_module('ext_p.parts')
+    source = """
+        from .parts import child
+        async def setup(bot):
+            await bot.load_extension('ext_p.parts.child')
+            raise RuntimeError
+        """
+    ext('ext_p/__init__.py', source)
+    assert await outcome(bot.load_extension('ext_p')) == 'ExtensionFailed'
+    assert sys.modules['ext_p.parts'] is parts
+    from ext_p.parts import child  # type: ignore
+
+    assert child is bot.extensions['ext_p.parts.child'] is sys.modules['ext_p.parts.child']
+
+
 async def test_extension_in_an_extension_that_is_being_loaded(bot, ext, gates):
     """ext_p is unloaded while ext_p.child is in setup and not listed yet."""
     gates.hold = {'load'}
