@@ -187,7 +187,7 @@ Each row groups related observations. Counts overlap. TLC applies only to the in
 | `ignore_guild_contexts` | True validates supplied global settings before omitting them from guild results. False rejects the keys after null normalization. Guild bulk parameters and global field scope differ in the tables. |
 | `locale` | None omits localized projections. A matching locale chooses translated fields on list requests. No locale negotiation is simulated. |
 | `callback_details` | True includes optional message details in callback metadata. False returns only interaction ID and type there. |
-| `append_files` | True appends files when an edit omits the attachment list. False replaces the files in this case. The same option is available on `MessageStore`. |
+| `append_files` | True appends files when an edit omits the attachment list. False replaces the files in this case. Interactions default to True. The standalone `MessageStore` defaults to False for channel edits. Incoming webhooks append. See [measured defaults](../fakes-http/README.md#measured-defaults). |
 | `channel_contexts` | Ordinary channel posts default to a bot DM when clicked. Supply a mapping from string channel IDs to delivery keywords for guilds and installation owners. Click overrides take precedence. |
 
 Duplicate delivery is documented under Consistency. The fixture chooses when to deliver or replay an event. Relative fixture clocks use Unix time 1700000000 as the base for generated IDs. Character limits count Python code points, with Unicode names approximating Thai and Devanagari script properties. The error and fixture options describe test behavior. They cannot establish how a live server handles undocumented requests.

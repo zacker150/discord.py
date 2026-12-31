@@ -86,6 +86,7 @@ class Placement:
         self.generation = 0
         self.violations = []
         self.session = ''
+        self.link: Optional[Link] = None
 
     @property
     def token(self):
@@ -98,7 +99,7 @@ class Placement:
         payloads.validate('voice_server_update', body)
         return SERVER, body
 
-    def update(self, data, *, full=False, move_members=False):
+    def update(self, data, *, full=False, move_members=False, others_stay=False):
         if not (
             isinstance(data, dict)
             and str(data.get('guild_id')) == self.guild
@@ -118,6 +119,8 @@ class Placement:
         elif self.channel is None:
             return []
         changed = channel != self.channel
+        if changed and self.channel is not None and self.link is not None:
+            self.link.end(4014 if others_stay else 4022)
         if self.channel is None:
             self.join_host = self.endpoint
         self.channel = channel
@@ -805,6 +808,8 @@ class Link:
             return
         self.ended.set()
         self.terminal = Close(code)
+        if self.server.place.link is self:
+            self.server.place.link = None
         if self is self.server.owner:
             self.server.owner = None
             if self.server.rules.closed is None:
@@ -822,6 +827,8 @@ class Link:
             return
         try:
             self.push(self.server.rules.receive(raw))
+            if self.authenticated:
+                self.server.place.link = self
         except Exception as exc:
             self.server.errors.append(exc)
             self.end(1011)
@@ -1066,7 +1073,9 @@ class VoiceServer(asyncio.DatagramProtocol):
                 raise
         finally:
             link.end(ws.close_code or 1000)
-            writer.cancel()
+            # aiohttp 3.7 wakes the reader before sending the server's close frame.
+            if link.close_code is None:
+                writer.cancel()
             result = (await asyncio.gather(writer, return_exceptions=True))[0]
             if isinstance(result, Exception) and not isinstance(result, ConnectionResetError):
                 self.errors.append(result)
