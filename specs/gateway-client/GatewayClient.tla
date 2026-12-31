@@ -394,7 +394,8 @@ Resumed(l) ==
 
 (* Discord turns the login down by closing: 4002 for a RESUME without a    *)
 (* session ID, 4007 for a bad sequence, 4009 for a session that timed out, *)
-(* or the broken resume host.                                              *)
+(* or the broken resume host. The real Discord answers the first of these  *)
+(* with INVALID_SESSION and stays connected.                               *)
 LoginRefused(l) ==
     LET w == cur[l]
         res  == ws[w].phase = "resuming"

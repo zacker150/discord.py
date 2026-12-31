@@ -83,7 +83,7 @@ production. Every bug has a config with its own name, which fixes all the others
 | `CancelledClose` | Cancelling one caller of `close()` cancels the closing itself. The socket stays open, `connect()` goes on, `is_closed()` is true, and every later `close()` raises `CancelledError`. | `client.py:802`, `818`, `359` | `wait_for(client.close(), ...)` runs out, for example while voice disconnects. | `CloseStopsConnect` | high | `cancelled_close`, `cancelled_close_hits_other_callers` |
 | `NoSocketYet` | `connect()` dies with `AttributeError: 'NoneType' object has no attribute 'sequence'`. | `client.py:735` | The very first connection is lost, or the client is closed, before HELLO. | `NoCrash` | high | `first_connection_dropped`, `close_while_waiting_for_hello` |
 | `NoBackoff` | The client reconnects with no pause, as fast as the network allows. | `client.py:738`, `767` | Discord accepts connections but drops each one. | `FailuresArePaced` | medium | `reconnect_without_backoff` |
-| `ResumeWithoutSession` | The client sends RESUME with `session_id: null`. How Discord answers is unknown. If it is with 4002, the client repeats it forever. | `client.py:735`, `788` | The connection is lost between IDENTIFY and READY, or the first attempt after INVALID_SESSION fails. | `ResumeHasSession` | medium | `resume_without_session` |
+| `ResumeWithoutSession` | The client sends RESUME with `session_id: null`. Discord answers with INVALID_SESSION at once, so the client logs in after one lost attempt. If Discord closed the connection instead, the client would repeat the RESUME forever. | `client.py:735`, `788` | The connection is lost between IDENTIFY and READY, or the first attempt after INVALID_SESSION fails. | `ResumeHasSession` | low | `resume_without_session` |
 | `RefusedSessionLoop` | The client repeats the same rejected RESUME forever. Discord documents both 4007 (invalid sequence) and 4009 (session timed out) as "reconnect and start a new session". Sharded clients do the same. | `gateway.py:678` | Discord answers RESUME with 4007 or 4009. | `Connects` | high | `invalid_seq_loop`, `expired_session_loop`, `expired_session_loop_sharded` |
 | `DispatchAfterClose` | `connect()` dies with `AttributeError: '_MissingSentinel' object has no attribute 'create_task'`. | `client.py:526`, `815` | The client has `on_disconnect`, and `close()` is called during the 5 s pause before IDENTIFY. | `NoCrash` | medium | `dispatch_after_close` |
 | `CloseCodeLost` | Discord receives 4000 instead of 1000, which leaves the session alive, so the bot can look online after it closed. | `gateway.py:670`, `256` | Any `close()` while the client is reading, which is almost always. | `CloseCodeKept` | medium | `close_code` |
@@ -298,8 +298,9 @@ with 1. A case that doesn't end within 90 s is reported as an error.
 - aiohttp 3.14 behaves as read in its source: `close()` wakes a task that is inside `receive()`, and that task sends the
   close frame. Closing the session closes every transport.
 - Discord behaves as documented: close codes 1000 and 1001 end a session, and 4007 and 4009 ask for a new one.
-- **Assumed, never observed:** that Discord answers a RESUME without a session ID with 4002. The endless repetition in
-  `ResumeWithoutSession` depends on it, the null session ID doesn't.
+- The model and `repro/` let Discord close the connection with 4002 after a RESUME without a session ID. The real Discord
+  [answers with INVALID_SESSION at once](https://github.com/zacker150/discord.py/blob/master/specs/discord-behaviour.md#4-a-wrong-resume-gives-invalid_session-not-a-close-code).
+  So the endless repetition in `ResumeWithoutSession` doesn't happen there, but the RESUME with a null session ID does.
 - **Assumed, never observed:** that Discord compresses payloads after an IDENTIFY with `compress: true` if the URL asked for
   no transport compression. The `ZstdError` crash in `BareFallbackUrl` depends on it, the missing query string doesn't.
 - The server in the reproductions is a local fake. No real Discord was contacted.

@@ -118,8 +118,8 @@ async def close_while_waiting_for_hello():
 
 
 async def resume_without_session():
-    # The connection drops between IDENTIFY and READY. RESUME needs a session ID, so a null one is an
-    # invalid payload, which is close code 4002.
+    # The connection drops between IDENTIFY and READY. This Discord closes with 4002 (invalid payload) after a
+    # RESUME with a null session ID. The real one answers with INVALID_SESSION, so there the client logs in next.
     async def on_connection(server, conn):
         await conn.hello()
         await next_login(conn)
