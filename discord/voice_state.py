@@ -545,13 +545,14 @@ class VoiceConnectionState:
     async def voice_state_update(self, data: GuildVoiceStatePayload) -> None:
         channel_id = data['channel_id']
 
-        if self._out_of_voice:
-            _log.debug('Ignoring a voice_state_update of the old session.')
+        if not self.voice_client._state._is_gateway_session(self.guild.id, data['session_id']):
+            # This is the ID of the session that joined. Discord may still have us in voice in an old one.
+            _log.debug('Ignoring a voice_state_update of another gateway session.')
             return
 
         if channel_id is None:
             if self.session_id is None:
-                # Discord confirms our join before anything else, so an earlier client left, or we did in an old session.
+                # Discord confirms our join before anything else, so an earlier client left.
                 _log.debug('Ignoring a disconnect from before we joined.')
                 return
 
@@ -1077,9 +1078,8 @@ class VoiceConnectionState:
         if self.state is not ConnectionFlowState.disconnected:
             # We were moved, so we're in voice already. Joining again could undo another move that is on its way.
             return
-        if self._out_of_voice and self.self_voice_state is not None:
-            # Discord still has the old session, and may not name a voice server if we join the same channel.
-            await self.guild.change_voice_state(channel=None)
+        # Discord may still have us in voice in the old session. A join is enough then: it brings a voice server, also in the
+        # same channel. Discord ignores a leave by the new session.
         if self.session_id is None:
             # We haven't been in voice yet, so whatever came was for an earlier client.
             self._events = VoiceEvents()
@@ -1106,8 +1106,10 @@ class VoiceConnectionState:
         while not self._closed:
             if self._awaits_guild:
                 await self._wait_until(lambda: self._closed or not self._awaits_guild)
-            elif self._gateway_is_away():
-                await asyncio.sleep(0.5)  # Nothing tells us when it's back.
+            elif self._gateway_is_away() or self.voice_client._state._is_gateway_ratelimited(self.guild.id):
+                # Nothing tells us when it's back. If we send too much, a join has to wait. With many calls, that can be longer
+                # than the timeout for connecting, and trying again sends even more.
+                await asyncio.sleep(0.5)
             else:
                 return
         raise ClientException('Disconnected from voice while connecting.')
@@ -1121,6 +1123,8 @@ class VoiceConnectionState:
         self.state = ConnectionFlowState.disconnected
         # Discord has handled our earlier moves by the time it handles the next join.
         self._requested_channel_id = None
+        if self._out_of_voice:
+            return  # Discord ignores a leave by a session that didn't join.
         # The answer can arrive before sending this returns.
         self._events.ask_to_leave()
         self._expecting_disconnect = True

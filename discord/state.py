@@ -523,6 +523,12 @@ class ConnectionState(Generic[ClientT]):
         ws = self._get_websocket(guild_id)
         return ws is None or not ws.open or not ws._logged_in
 
+    def _is_gateway_session(self, guild_id: int, session_id: Optional[str]) -> bool:
+        return self._get_websocket(guild_id).session_id == session_id
+
+    def _is_gateway_ratelimited(self, guild_id: int) -> bool:
+        return self._get_websocket(guild_id).is_ratelimited()
+
     def _forget_voice_client(self, voice: VoiceProtocol) -> None:
         # Not by its channel, which may be unknown by now. Another client may have taken its place, and stays.
         for key_id, other in list(self._voice_clients.items()):

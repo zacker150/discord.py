@@ -20,7 +20,6 @@ from fakes.clock import settle
 from fakes.gateway import Plan
 from real_client import (
     DEFAULT,
-    IDENTIFY,
     INVALID_SESSION,
     LIMIT,
     RECONNECT,
@@ -390,7 +389,7 @@ async def test_closing_the_client_ends_a_call_from_before_the_session(world):
 
 @pytest.mark.parametrize('away', ['gateway', 'login', 'guild'])
 @pytest.mark.asyncio
-async def test_a_call_waits_for_the_gateway_and_its_guild(world, away):
+async def test_a_call_waits_for_the_gateway_and_its_guild(world, away, caplog):
     """However long they are away. The voice client gives up on a new server much sooner."""
     client = world.client()
     voice = await world.joined(client, cls=VoiceClient, timeout=5)
@@ -420,6 +419,7 @@ async def test_a_call_waits_for_the_gateway_and_its_guild(world, away):
     else:
         world.plan.refuse = None
     await world.back(voice)
+    assert 'Could not join voice' not in caplog.text
 
 
 @pytest.mark.parametrize('away', ['login', 'guild', 'nothing'])
@@ -502,7 +502,7 @@ async def test_a_late_leave_of_the_old_session_is_not_a_kick(world):
     await world.new_session()
     await until(lambda: len(world.ops) == 2, 'the next join')
     await world.send((STATE, {**world.place().state, 'channel_id': None}))
-    await world.move(GUILD, A)
+    await world.move(GUILD, A, session=world.session(GUILD).id)
     await world.back(voice)
 
 
@@ -529,7 +529,7 @@ async def test_a_call_in_a_session_that_discord_still_has_moves_to_the_new_one(w
     world.zombies = True
     await world.new_session()
     await world.back(voice)
-    assert [op[1] for op in world.ops] == [A, None, A]
+    assert [op[1] for op in world.ops] == [A, A]  # The join is enough. Discord would ignore a leave.
 
 
 @pytest.mark.asyncio
@@ -543,9 +543,48 @@ async def test_a_player_goes_on_in_the_new_session(world):
     await until(lambda: len(world.ops) == 2, 'the next join')
     await asyncio.sleep(0.05)
     assert player.goes_on is None
-    await world.move(GUILD, A)
+    await world.move(GUILD, A, session=world.session(GUILD).id)
     await until(lambda: player.goes_on is not None, 'the player')
     assert player.goes_on
+
+
+class Tone(discord.AudioSource):
+    """Audio without an end."""
+
+    frames = 0
+
+    def is_opus(self):
+        return True
+
+    def read(self):
+        self.frames += 1
+        return b'\xf8\xff\xfe'
+
+
+@pytest.mark.parametrize('soon', [True, False])
+@pytest.mark.asyncio
+async def test_a_player_goes_on_if_the_call_is_back_within_its_timeout(world, soon):
+    """With the real player, whose thread waits in real time."""
+    client = world.client()
+    voice = await world.joined(client, cls=VoiceClient, timeout=LIMIT if soon else 0.2)
+    sound, results = Tone(), []
+    voice.play(sound, after=results.append)
+    await until(lambda: sound.frames > 2, 'the player')
+    world.creates = False
+    await world.new_session()
+    if soon:
+        await asyncio.sleep(0.05)
+        assert voice.is_playing()
+    else:
+        await until(lambda: results, 'the player to give up')
+    await world.create(GUILD)
+    await world.back(voice)
+    if soon:
+        frames = sound.frames
+        await until(lambda: sound.frames > frames + 2, 'the player to go on')
+        voice.stop()
+        await until(lambda: results, 'the end of the player')
+    assert results == [None] and not voice.is_playing()
 
 
 @pytest.mark.asyncio
@@ -561,6 +600,89 @@ async def test_a_call_tries_again_if_the_first_join_fails(world):
     world.answers = True
     await world.back(voice)
     assert client.voice_clients == [voice]
+
+
+@CLIENTS
+@pytest.mark.asyncio
+async def test_many_calls_come_back_despite_the_send_limit(world, cls, shards, monkeypatch):
+    """A join that waits for the limit would time out, and trying again would use up the limit once more."""
+    guilds = [GUILD, *(guild << 22 for guild in range(2, 11))]
+    for guild in guilds[1:]:
+        await world.add(guild, [A + (guild >> 22) * 100])
+    client = world.client(cls, shards=shards)
+    await world.started(client)
+    voices = [await world.join(client, guild, cls=VoiceClient, timeout=1) for guild in guilds]
+    joins = len(world.ops)
+    monkeypatch.setattr('discord.gateway.GatewayRatelimiter.__init__.__defaults__', (4, 2.0))
+    await world.new_session()
+    for guild, voice in zip(guilds, voices):
+        await world.back(voice, guild)
+    assert sorted(op[0] for op in world.ops[joins:]) == guilds and all(op[1] for op in world.ops)
+    limiter = client._get_websocket(GUILD)._rate_limiter
+    limiter.max = limiter.remaining = 110  # So that the end of the test takes no time
+
+
+async def held_up(world, client, guild_id=GUILD):
+    """A new session, in which the client has sent as much as it may in this minute. Returns its limiter."""
+    world.creates = False
+    await world.new_session(guild_id)
+    limiter = client._get_websocket(guild_id)._rate_limiter
+    limiter.remaining, limiter.window = 0, time.time()
+    world.creates = True
+    await world.create(guild_id)
+    await until(lambda: client.get_guild(guild_id).channels, 'the guild')
+    await settle()
+    return limiter
+
+
+@pytest.mark.asyncio
+async def test_a_call_waits_for_the_send_limit_of_its_shard(world):
+    await world.add(OTHER, [A + 100])
+    client = world.client(ShardedClient, shards=2)
+    voice = await world.joined(client, cls=VoiceClient, timeout=5)
+    other = await world.join(client, OTHER, cls=VoiceClient, timeout=5)
+    limiter = await held_up(world, client)
+    joins = len(world.ops)
+    clock.skip(20)
+    await settle()
+    assert len(world.ops) == joins and client.voice_clients == [voice, other]
+
+    await world.new_session(OTHER)
+    await world.back(other, OTHER)
+    assert GUILD not in [op[0] for op in world.ops[joins:]]
+    limiter.remaining = limiter.max
+    clock.skip(1)
+    await world.back(voice)
+
+
+@pytest.mark.parametrize('zombies', [False, True])
+@pytest.mark.parametrize('ending', ['disconnect', 'close'])
+@pytest.mark.asyncio
+async def test_a_call_that_waits_for_the_send_limit_can_end_at_once(world, ending, zombies):
+    client = world.client()
+    voice = await world.joined(client, cls=VoiceClient)
+    world.zombies = zombies
+    limiter = await held_up(world, client)
+    await ended(asyncio.create_task(getattr(voice if ending == 'disconnect' else client, ending)()), f'{ending}()')
+    assert limiter.is_ratelimited() and voice not in client.voice_clients and voice._runner_ended()
+    assert [op[1] for op in world.ops] == [A]
+    limiter.remaining = limiter.max
+
+
+@pytest.mark.asyncio
+async def test_a_first_join_that_waits_for_the_send_limit_times_out(world):
+    client = world.client()
+    await world.started(client)
+    world.answers = False
+    joining = asyncio.create_task(world.join(client, cls=VoiceClient, timeout=5))
+    await until(lambda: world.ops, 'the join')
+    limiter = await held_up(world, client)
+    assert not joining.done()
+    clock.skip(5)
+    with pytest.raises(asyncio.TimeoutError):
+        await ended(joining, 'connect()')
+    assert limiter.is_ratelimited() and client.voice_clients == []
+    limiter.remaining = limiter.max
 
 
 # The call ends
@@ -848,7 +970,7 @@ async def test_a_handshake_starts_over_in_the_new_session(world, zombies):
     world.finish_handshakes()
     voice = await ended(joining, 'connect()')
     await world.back(voice)
-    assert [op[1] for op in world.ops] == ([A, None, A] if zombies else [A, A])
+    assert [op[1] for op in world.ops] == [A, A]
 
 
 class Paused(Client):

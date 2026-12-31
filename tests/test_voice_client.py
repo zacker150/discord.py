@@ -47,7 +47,6 @@ class Discord(Call):
         self.closes_sockets = True
         self.away = None  # What the gateway does with requests between two sessions: 'refuses' or 'swallows' them.
         self.refused = 0  # Requests.
-        self.gateway_session = None  # The ID of the gateway session, once the first one was replaced.
         self.told = 0  # The voice server of the channel that the client was last told of.
         self._servers = []  # The same for the state events that are on their way.
         self._allocations = {}  # Of each voice server that Discord has named.
@@ -59,7 +58,7 @@ class Discord(Call):
             if not self.closes_sockets:
                 self.place.link = None
             if 'requested' not in options:
-                options['session'] = self.gateway_session
+                options['session'] = self.session_id
             return update(data, **{'full': self.full, **options})
 
         self.place.update = update_place
@@ -163,7 +162,7 @@ class Discord(Call):
     def ready(self):
         """The client logs in again."""
         self.away, self.open = None, True
-        self.gateway_session = f'after {self.gateway_session}'
+        self.session_id = f'after {self.session_id}'
         self.client._ready = asyncio.Event()  # As after start()
         guild = {'id': self.place.guild, 'unavailable': True}
         self.client._connection.parse_ready({'user': payloads.user(self.place.user), 'guilds': [guild]})
@@ -3177,6 +3176,64 @@ async def test_what_is_left_of_the_old_session_does_not_count():
             closing.set()
             await settle()
         await works(discord, vc, A)
+
+
+@pytest.mark.parametrize('first', ['state', 'server'])
+@pytest.mark.parametrize('during', ['connect', 'move_to', 'reconnect'])
+@fake_clock
+async def test_a_move_just_before_the_new_session_joins_does_not_count(during, first):
+    """Discord still has the bot in voice in the old session. Somebody moves it there, and then the join arrives."""
+    async with Discord() as discord:
+        discord.place.state_first = first == 'state'
+        waiting = None
+        if during == 'connect':
+            discord.hold = True
+            waiting = asyncio.ensure_future(outcome(discord.a.connect(timeout=5)))
+            await settle()
+            discord.hold = False
+        else:
+            await discord.a.connect(timeout=5)
+        discord.lose_session(knows=False)
+        discord.ready()
+        await settle()
+        discord.hold = True
+        discord.create()
+        if during == 'move_to':
+            waiting = asyncio.ensure_future(outcome(discord.registered.move_to(discord.a, timeout=5)))
+        moved, _ = sorted(discord.place.join(B, move_members=True), key=lambda event: event[0] != STATE)
+        discord.queue([moved])  # Only the old session gets the voice server.
+        await settle()
+        assert [name for name, _ in discord.pending] == (
+            [STATE, STATE, SERVER] if first == 'state' else [STATE, SERVER, STATE]
+        )
+        discord.hold = False
+        while discord.pending:
+            await discord.deliver()
+        assert waiting is None or await waiting is None
+        await soon(lambda: discord.served(discord.registered), 5)
+        await moves_work(discord, discord.registered)
+
+
+@fake_clock
+async def test_the_end_of_the_old_session_is_not_a_kick_for_a_new_client():
+    """Its events arrive between connect() and the answer to that, the last move for the same channel."""
+    async with Discord() as discord:
+        vc = await discord.a.connect(timeout=5)
+        discord.lose_session(knows=False)
+        discord.ready()
+        await vc.disconnect()
+        discord.create()
+        discord.hold = True
+        discord.move(B)
+        discord.move(A)
+        discord.kick()
+        waiting = asyncio.ensure_future(outcome(discord.a.connect(timeout=5)))
+        await settle()
+        discord.hold = False
+        while discord.pending:
+            await discord.deliver()
+        assert await waiting is None
+        await works(discord, discord.registered, A)
 
 
 @fake_clock

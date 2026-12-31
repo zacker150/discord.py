@@ -1069,7 +1069,8 @@ def test_dropped_session():
     first.out.clear()
     assert ask(second, None) == [] and not first.out and place.channel == '100'
 
-    # Not measured: the call belongs to the session that asked for it last, also in the same channel.
+    # Measured: a join by another session brings a voice server, also in the same channel. Not measured: the call then
+    # belongs to the session that asked last.
     assert ask(second, 100) == ['VOICE_STATE_UPDATE', 'VOICE_SERVER_UPDATE'] and place.session == '2'
     assert ask(second, 100) == ['VOICE_STATE_UPDATE']
     assert ask(first, 100) == ['VOICE_STATE_UPDATE', 'VOICE_SERVER_UPDATE'] and place.session == '1'
