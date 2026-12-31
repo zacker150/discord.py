@@ -1194,26 +1194,26 @@ def test_modal_source_and_optional_fields():
             assert not api.messages
 
 
-@pytest.mark.parametrize('guild', [True, False])
-def test_deprecated_interaction(guild):
+def test_deprecated_interaction():
     command = dict(
         id='2', name='tag', type=1, options=[dict(name='edit', type=2, options=[dict(name='title', type=1, options=[])])]
     )
-    options = dict(guild_id=5, channel_id=1) if guild else dict(context=1, channel_id=1)
-    with Interactions() as api:
-        event = api.deliver(lambda: 0, data=command, user_id=7, **options)
-        callback, hook = paths(event)[:2]
-        components = [dict(type=1, components=[dict(type=2, style=1, label='x', custom_id='x')])]
-        send(api, 'POST', callback, dict(type=5), with_response='1')
-        reply = send(api, 'PATCH', hook + '/messages/@original', dict(content='hi', components=components))
-        info = reply['interaction']
-        assert (info['id'], info['type'], info['name'], info['user']['id']) == (event['id'], 2, 'tag edit title', '7')
-        assert ('member' in info) == guild and not {'user', 'permissions'} & set(info.get('member', ()))
-        payloads.validate('message', reply)
-        assert 'interaction' not in send(api, 'POST', hook, dict(content='follow-up'))
-        click = api.click(lambda: 0, reply['id'], 'x', user_id=7)
-        answer = send(api, 'POST', paths(click)[0], dict(type=4, data=dict(content='clicked')), with_response='1')
-        assert 'interaction' not in answer['resource']['message']
+    for guild in (True, False):
+        options = dict(guild_id=5, channel_id=1) if guild else dict(context=1, channel_id=1)
+        with Interactions() as api:
+            event = api.deliver(lambda: 0, data=command, user_id=7, **options)
+            callback, hook = paths(event)[:2]
+            components = [dict(type=1, components=[dict(type=2, style=1, label='x', custom_id='x')])]
+            send(api, 'POST', callback, dict(type=5), with_response='1')
+            reply = send(api, 'PATCH', hook + '/messages/@original', dict(content='hi', components=components))
+            info = reply['interaction']
+            assert (info['id'], info['type'], info['name'], info['user']['id']) == (event['id'], 2, 'tag edit title', '7')
+            assert ('member' in info) == guild and not {'user', 'permissions'} & set(info.get('member', ()))
+            payloads.validate('message', reply)
+            assert 'interaction' not in send(api, 'POST', hook, dict(content='follow-up'))
+            click = api.click(lambda: 0, reply['id'], 'x', user_id=7)
+            answer = send(api, 'POST', paths(click)[0], dict(type=4, data=dict(content='clicked')), with_response='1')
+            assert 'interaction' not in answer['resource']['message']
 
 
 def test_interaction_fields():
