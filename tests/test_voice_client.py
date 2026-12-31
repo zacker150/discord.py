@@ -677,6 +677,61 @@ async def test_closing_while_somebody_waits_for_the_leave():
         assert discord.registered is None
 
 
+# --- rejoin ---------------------------------------------------------------------
+
+
+@pytest.mark.parametrize('moves', ['one after the other', 'at once'])
+@fake_clock
+async def test_a_move_while_joining_sends_nothing(moves):
+    async with Discord(latency=0.02) as discord:
+        discord.gates['handshake'].clear()
+        asyncio.ensure_future(outcome(discord.a.connect(timeout=5)))
+        await soon(lambda: discord.links)
+        discord.move(B)
+        if moves == 'at once':
+            discord.move(A)
+        await asyncio.sleep(0.5)
+        discord.gates['handshake'].set()
+        await asyncio.sleep(0.5)
+        assert discord.ops == [A]  # Discord has moved the bot already, so there's nothing to ask for.
+        assert discord.served(discord.registered)
+
+
+@fake_clock
+async def test_a_new_server_before_the_state_event():
+    async with Discord() as discord:
+        discord.place.state_first = False
+        discord.hold = True  # The test delivers the events.
+        joining = asyncio.ensure_future(discord.a.connect(timeout=5))
+        await soon(lambda: discord.pending)
+        state = discord.pending.pop()
+        discord.new_server()
+        discord.pending.append(state)
+        await discord.deliver(2)
+        assert discord.links == []  # The voice server wants the session, which only the state event has.
+        await discord.deliver()
+        await joining
+        assert len(discord.links) == 1 and discord.ops == [A]
+
+
+@pytest.mark.parametrize('step', ['open', 'handshake'])
+@pytest.mark.parametrize('count', [1, 3])
+@fake_clock
+async def test_a_new_server_while_joining(step, count):
+    async with Discord() as discord:
+        discord.gates[step].clear()
+        joining = asyncio.ensure_future(outcome(discord.a.connect(timeout=2)))
+        await soon(lambda: discord.registered and discord.registered._connection.state.value > 3)
+        await quiet(discord)
+        for _ in range(count):  # The channel stays the same, so no state event comes.
+            discord.new_server()
+        await quiet(discord)
+        discord.gates[step].set()
+        assert await joining is None
+        assert discord.served(discord.registered)
+        assert discord.ops == [A]
+
+
 # --- silent ---------------------------------------------------------------------
 
 
@@ -839,6 +894,91 @@ async def test_moving_on_from_a_channel_whose_server_is_still_to_come():
         assert discord.served(vc)
 
 
+@pytest.mark.parametrize('first', ['state', 'server'])
+@pytest.mark.parametrize('client', ['joins', 'reconnects'])
+@pytest.mark.parametrize('who', ['moderator', 'program'])
+@pytest.mark.parametrize('at_once', [True, False])
+@fake_clock
+async def test_a_move_during_a_join(who, client, first, at_once):
+    async with Discord() as discord:
+        discord.place.state_first = first == 'state'
+        joining = None
+        if client == 'reconnects':
+            await discord.a.connect(timeout=5)
+        discord.gates['handshake'].clear()
+        if client == 'reconnects':
+            discord.link.end(1006)
+            await soon(lambda: len(discord.links) == 2, 5)
+        else:
+            joining = asyncio.ensure_future(outcome(discord.a.connect(timeout=5)))
+            await soon(lambda: discord.links)
+        await quiet(discord)
+        vc, moving = discord.registered, None
+        discord.ops.clear()
+        discord.hold = True
+        if who == 'moderator':
+            discord.move(B)
+        else:
+            moving = asyncio.ensure_future(outcome(vc.move_to(discord.b, timeout=5)))
+            await settle()
+        if at_once:
+            await discord.deliver(2)
+        else:
+            opened = len(discord.links)
+            await discord.deliver()
+            await asyncio.sleep(0.5)
+            if first == 'state':
+                assert len(discord.links) == opened  # The old server wouldn't let it in.
+            await discord.deliver()
+        discord.gates['handshake'].set()
+        for call in (joining, moving):
+            assert call is None or await call is None
+        await soon(lambda: discord.served(vc))
+        assert discord.ops == ([] if who == 'moderator' else [B])  # It never leaves.
+
+
+@pytest.mark.parametrize('first', ['state', 'server'])
+@fake_clock
+async def test_a_move_in_the_middle_of_a_join(first):
+    async with Discord() as discord:
+        discord.place.state_first = first == 'state'
+        discord.hold = True
+        joining = asyncio.ensure_future(outcome(discord.a.connect(timeout=5)))
+        await soon(lambda: discord.pending)
+        await discord.deliver()  # One of the two events of the join.
+        moving = asyncio.ensure_future(outcome(discord.registered.move_to(discord.b, timeout=5)))
+        await settle()
+        discord.gates['handshake'].clear()
+        for _ in range(3):
+            await discord.deliver()
+            await settle()
+        discord.gates['handshake'].set()
+        assert await moving is None and await joining is None
+        assert discord.served(discord.registered) and discord.channel == B
+
+
+@fake_clock
+async def test_a_new_server_and_a_move_while_joining():
+    # The server's event comes while the first websocket still closes. Only one connector may go on, with a socket.
+    async with Discord() as discord:
+        discord.place.state_first = False
+        discord.closes_sockets = False
+        discord.gates['handshake'].clear()
+        joining = asyncio.ensure_future(outcome(discord.a.connect(timeout=5)))
+        await soon(lambda: discord.links)
+        await quiet(discord)
+        discord.gates['close'].clear()
+        discord.move(B)
+        await quiet(discord)
+        discord.gates['handshake'].set()
+        await soon(lambda: discord.served(discord.registered))
+        discord.gates['close'].set()
+        assert await joining is None
+        await asyncio.sleep(10)
+        assert discord.served(discord.registered)
+        assert discord.ops == [A]
+
+
 @pytest.mark.parametrize('client', ['connected', 'joining', 'moving'])
 @fake_clock
 async def test_a_voice_server_that_is_not_ready(client):
@@ -872,6 +1012,27 @@ async def test_a_voice_server_that_is_not_ready(client):
         for call in (joining, moving):
             assert call is None or await call is None
         await soon(lambda: discord.served(discord.registered))
+
+
+@pytest.mark.parametrize('first', ['state', 'server'])
+@fake_clock
+async def test_a_move_during_a_join_to_the_same_voice_server(first):
+    # Both events look like the ones from before, except for the channel.
+    async with Discord() as discord:
+        discord.place.state_first = first == 'state'
+        discord.closes_sockets = False
+        discord.gates['handshake'].clear()
+        joining = asyncio.ensure_future(outcome(discord.a.connect(timeout=5)))
+        await soon(lambda: discord.links)
+        await quiet(discord)
+        state, (kind, data) = sorted(discord.place.join(B, move_members=True), key=lambda event: event[0] != STATE)
+        discord.place.generation -= 1
+        events = [state, (kind, {**data, 'token': discord.place.token})]
+        discord.queue(events if first == 'state' else events[::-1])
+        await quiet(discord)
+        discord.gates['handshake'].set()
+        assert await joining is None
+        assert discord.served(discord.registered) and discord.ops == [A]
 
 
 @fake_clock
@@ -1203,6 +1364,43 @@ async def test_ignored_leaves_are_forgotten():
         await soon(lambda: discord.served(vc), 1000)
         await vc.move_to(discord.b, timeout=5)
         assert discord.served(vc) and discord.channel == B
+
+
+@fake_clock
+async def test_a_reconnect_during_a_move_keeps_an_old_voice_server_change():
+    async with Discord() as discord:
+        vc = await discord.a.connect(timeout=5)
+        discord.new_server()
+        await quiet(discord)
+        discord.closes_sockets = False
+        discord.gates['handshake'].clear()
+        first = asyncio.ensure_future(outcome(vc.move_to(discord.b, timeout=60)))  # Notes the change.
+        await soon(lambda: len(discord.links) == 3)
+        discord.hold = True
+        second = asyncio.ensure_future(outcome(vc.move_to(discord.a, timeout=60)))
+        await soon(lambda: len(discord.pending) == 2)
+        discord.arrive(discord.pending[0])
+        await soon(lambda: len(discord.links) == 4)
+        discord.link.end(4006)
+        discord.gates['handshake'].set()
+        # The server event of the second move arrives after the client has asked to join again.
+        await soon(lambda: discord.ops[-2:] == [None, A], 10)
+        events = list(discord.pending)
+        discord.hold = False
+        for event in events:
+            discord.arrive(event)
+        assert await second is None
+        discord.hold = True
+        discord.move(B)
+        state, server = discord.pending
+        discord.hold = False
+        discord.arrive(state)
+        await settle()
+        assert not first.done()  # The new voice server is still to come.
+        discord.arrive(server)
+        assert await first is None
+        assert discord.served(vc)
+        await moves_work(discord, vc)
 
 
 @fake_clock
