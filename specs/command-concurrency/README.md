@@ -491,13 +491,13 @@ every graph, and nothing else.
 
 | Config | States of TLC | Steps of TLC | Different states | Different steps | Taken | Walks | Moves | Time |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `CommandConcurrency.cfg` | 82,670 | 668,586 | 28,424 | 206,712 | all | 20 | 15,580,021 | 3.7 h |
-| `FourTasks.cfg` | 208,692 | 1,968,800 | 51,702 | 458,472 | all | 20 | 9,920,151 | 6.9 h |
-| `TwoInstances.cfg` | 82,670 | 668,586 | 28,424 | 206,712 | all | 20 | 15,580,021 | 3.8 h |
-| `CommandCooldown.cfg` | 357,352 | 2,121,288 | 357,352 | 1,791,712 | all | 20 | 26,327,768 | 3.0 h |
-| `CooldownRateTwo.cfg` | 131,458 | 797,208 | 131,458 | 765,908 | all | 10 | 11,043,778 | 77 min |
-| `CooldownDynamic.cfg` | 417,768 | 2,433,956 | 417,768 | 2,302,396 | all | 6 | 22,875,282 | 2.1 h |
-| `CooldownKeys.cfg` | 92,330 | 566,617 | 92,330 | 468,811 | all | 5 | 7,197,834 | 44 min |
+| `CommandConcurrency.cfg` | 82,670 | 668,586 | 28,424 | 206,712 | all | 20 | 15,580,021 | 2.7 h |
+| `FourTasks.cfg` | 208,692 | 1,968,800 | 51,702 | 458,472 | all | 20 | 9,920,151 | 2.4 h |
+| `TwoInstances.cfg` | 82,670 | 668,586 | 28,424 | 206,712 | all | 20 | 15,580,021 | 3.2 h |
+| `CommandCooldown.cfg` | 357,352 | 2,121,288 | 357,352 | 1,791,712 | all | 20 | 26,327,768 | 2.8 h |
+| `CooldownRateTwo.cfg` | 131,458 | 797,208 | 131,458 | 765,908 | all | 10 | 11,043,778 | 65 min |
+| `CooldownDynamic.cfg` | 417,768 | 2,433,956 | 417,768 | 2,302,396 | all | 6 | 22,875,282 | 42 min |
+| `CooldownKeys.cfg` | 92,330 | 566,617 | 92,330 | 468,811 | all | 5 | 7,197,834 | 45 min |
 
 States and steps are "different" if more than the numbers of semaphores differs. A step counts once for each action, task
 and result. A move is one thing that the walk makes happen: many are needed again to get somewhere. Times are the sum of
