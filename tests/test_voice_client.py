@@ -258,6 +258,23 @@ async def test_a_leave_that_is_not_confirmed(timeout):
         assert discord.registered is None
 
 
+# --- late -----------------------------------------------------------------------
+
+
+@fake_clock
+async def test_the_old_socket_closes_slowly():
+    async with Discord() as discord:
+        vc = await discord.a.connect(timeout=0.5)
+        discord.closes_sockets = False
+        discord.gates['close'].clear()
+        server = discord.allocate()
+        discord.queue([server, server])
+        await soon(lambda: len(discord.links) >= 2 and vc.is_connected())
+        discord.gates['close'].set()  # The old server answers the close.
+        await asyncio.sleep(0.2)
+        assert discord.served(vc)
+
+
 # --- endpoint -------------------------------------------------------------------
 
 
