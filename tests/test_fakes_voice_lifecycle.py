@@ -1,6 +1,7 @@
 """Ownership, fault controls and recovery across wire and adapter boundaries."""
 
 import asyncio
+import contextlib
 import json
 import socket
 import threading
@@ -862,9 +863,9 @@ def test_dropped_session():
     gw.check()
 
 
-@pytest.mark.asyncio
-async def test_client_on_both_gateways():
-    """A real client joins with the websocket and the UDP socket of a voice server, and its session ends."""
+@contextlib.asynccontextmanager
+async def both_gateways(now=lambda: 0.0):
+    """A real client with the websocket of the main gateway, and those and the UDP socket of a voice server."""
 
     class Bot(discord.Client):
         async def before_identify_hook(self, shard_id, *, initial=False):
@@ -877,8 +878,7 @@ async def test_client_on_both_gateways():
         member_count=1,
     )
     place = Placement(guild=1)
-    now = [0.0]
-    gw = Gateway(lambda: now[0], [guild], bot_id=BOT, voice=[place])
+    gw = Gateway(now, [guild], bot_id=BOT, voice=[place])
     bot = Bot(intents=discord.Intents(guilds=True, voice_states=True), guild_ready_timeout=0)
     async with VoiceServer(place=place) as voice, Server(gw) as server:
         async with server.running(bot, voice=[voice]):
@@ -887,11 +887,27 @@ async def test_client_on_both_gateways():
             assert isinstance(channel, discord.VoiceChannel)
             client = await channel.connect(reconnect=False, timeout=20)
             assert client.is_connected() and voice.rules.chosen['address'] == HOST and place.channel == '100'
-            link = voice.link
-            now[0] = 5
-            gw.connections[0].signal(9, False)
-            await server.flush()
-            await asyncio.wait_for(wait(lambda: link.close_code == 4014), 10)
-            assert place.channel is None
-            # The client can't tell this from a move, and would wait for another server.
-            await client.disconnect(force=True)
+            yield server, voice, client
+
+
+@pytest.mark.asyncio
+async def test_session_with_a_call_ends():
+    now = [0.0]
+    async with both_gateways(lambda: now[0]) as (server, voice, client):
+        link = voice.link
+        now[0] = 5
+        server.gateway.connections[0].signal(9, False)
+        await server.flush()
+        await asyncio.wait_for(wait(lambda: link.close_code == 4014), 10)
+        assert voice.place.channel is None
+        # The client can't tell this from a move, and would wait for another server.
+        await client.disconnect(force=True)
+
+
+@pytest.mark.asyncio
+async def test_client_closes_during_a_call(caplog):
+    caplog.set_level('DEBUG', 'discord.voice_state')
+    async with both_gateways() as (_, voice, _):
+        pass
+    assert voice.place.channel is None
+    assert 'Timed out waiting for voice disconnection confirmation' not in caplog.messages

@@ -1253,6 +1253,11 @@ class Server:
                 self.check = None
                 for wire in self.wires:
                     wire.check = None
+                if voice and not task.done():
+                    # client.close() waits for Discord to confirm each leave, so the client must still read then.
+                    self.unblock()
+                    leaves = [call.disconnect(force=True) for call in client.voice_clients]
+                    await asyncio.gather(*leaves, return_exceptions=True)
                 if not task.done() and not client.is_closed():
                     task.cancel()
                     # wait_for may own a separate connection task on older Python.
