@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import importlib
 import sys
 import weakref
 
@@ -1271,6 +1272,79 @@ async def test_group_that_outlives_its_module(bot, ext, gates, how):
 
 
 # ---- modules
+
+
+async def test_failed_import_drops_the_submodules(bot, ext):
+    """The next load has to read files that were corrected meanwhile."""
+    ext('ext_p/__init__.py', 'from . import good, bad\nVALUE = good.VALUE\nasync def setup(bot): pass\n')
+    ext('ext_p/good.py', 'VALUE = 1\n')
+    ext('ext_p/bad.py', 'raise RuntimeError\n')
+    assert await outcome(bot.load_extension('ext_p')) == 'ExtensionFailed'
+    assert registered(bot, 'ext_p') == {}
+    ext('ext_p/good.py', 'VALUE = 2\n')
+    ext('ext_p/bad.py', '')
+    await bot.load_extension('ext_p')
+    assert bot.extensions['ext_p'].VALUE == 2
+
+
+@pytest.mark.parametrize('failure', ['raise RuntimeError', '', 'async def setup(bot): raise RuntimeError'])
+async def test_failed_load_keeps_what_was_imported_before(bot, ext, failure):
+    ext('ext_p/__init__.py', '')
+    ext('ext_p/tool.py', '')
+    tool = importlib.import_module('ext_p.tool')
+    package = sys.modules['ext_p']
+    ext('ext_p/__init__.py', failure)
+    assert await outcome(bot.load_extension('ext_p')) in ('ExtensionFailed', 'NoEntryPointError')
+    assert (sys.modules.get('ext_p'), sys.modules.get('ext_p.tool')) == (package, tool)
+
+
+@pytest.mark.parametrize('failure', ['import', 'no setup', 'setup', 'teardown', 'cancelled'])
+async def test_failed_load_leaves_no_submodules_in_packages_that_stay(bot, ext, gates, failure):
+    """The import system makes a submodule an attribute of its package, where the next import would find it."""
+    ext('ext_p/__init__.py', '')
+    ext('ext_p/parts/__init__.py', 'def remember(x):\n    global value\n    value = x\n')
+    ext('ext_p/parts/tool.py', '')
+    ext('ext_p/parts/good.py', 'VALUE = 1\nfrom . import remember\nremember(commands)\n')
+    ext('ext_p/parts/bad.py', 'raise RuntimeError\n')
+    tool = importlib.import_module('ext_p.parts.tool')
+    parts = sys.modules['ext_p.parts']
+    sys.modules['ext_p.parts.blocked'] = None  # Python allows this, to make an import fail
+    source = {
+        'import': 'from .parts import good, bad\n',
+        'no setup': 'from .parts import good\n',
+        'setup': 'from .parts import good\nasync def setup(bot): raise RuntimeError\n',
+        'teardown': """
+            async def setup(bot): raise RuntimeError
+            async def teardown(bot): from .parts import good
+            """,
+        'cancelled': 'from .parts import good\nasync def setup(bot): await gates.wait("setup")\n',
+    }[failure]
+    ext('ext_p/__init__.py', source)
+    task = await gates.start(bot.load_extension('ext_p'))
+    if failure == 'cancelled':
+        await cancel(task)
+    else:
+        assert await outcome(task) in ('ExtensionFailed', 'NoEntryPointError')
+    assert sys.modules['ext_p.parts'] is parts
+    assert (sys.modules['ext_p.parts.tool'], parts.tool, parts.value) == (tool, tool, commands)
+    ext('ext_p/parts/good.py', 'VALUE = 2\n')
+    ext('ext_p/__init__.py', 'from .parts import good\nasync def setup(bot): pass\n')
+    await bot.load_extension('ext_p')
+    assert bot.extensions['ext_p'].good.VALUE == 2
+
+
+async def test_failed_load_keeps_the_attribute_of_a_module_that_stays(bot, ext):
+    """ext_p.parts gets its attribute "child" back during the load. That module was imported before, so both stay."""
+    ext('ext_p/__init__.py', '')
+    ext('ext_p/parts/__init__.py', '')
+    ext('ext_p/parts/child.py', '')
+    child = importlib.import_module('ext_p.parts.child')
+    parts = sys.modules['ext_p.parts']
+    del parts.child
+    ext('ext_p/__init__.py', 'from . import parts\nfrom .parts import child\nparts.child = child\nraise RuntimeError\n')
+    assert await outcome(bot.load_extension('ext_p')) == 'ExtensionFailed'
+    assert sys.modules['ext_p.parts.child'] is child
+    assert getattr(parts, 'child', None) is child
 
 
 async def test_reload_reads_submodules_again(bot, ext):

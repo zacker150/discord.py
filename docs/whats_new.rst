@@ -187,6 +187,8 @@ Extensions and cogs:
   start again either. Some of its cogs stayed.
 - |commands| Bring back the subcommands of the old command groups when a reload fails. Those
   that decorators had added were missing.
+- |commands| Forget the submodules of an extension that can't be imported. The next load used
+  them again, even if the files had been corrected.
 
 The fork requires Python 3.10 or newer and validates CI on Python 3.14.
 Install the ``voice`` extra for DAVE support. Free-threaded Python is not yet
