@@ -542,8 +542,9 @@ class VoiceConnectionState:
 
         elif self.state is ConnectionFlowState.connected:
             _log.debug('Voice server update, closing old voice websocket')
-            await self.ws.close(4014)
+            # Closing takes a while, and we may be connected to the new server by then.
             self.state = ConnectionFlowState.got_voice_server_update
+            await self.ws.close(4014)
 
         elif self.state is not ConnectionFlowState.disconnected:
             # eventual consistency
