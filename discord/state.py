@@ -2063,6 +2063,11 @@ class AutoShardedConnectionState(ConnectionState[ClientT]):
                 self.application_id: Optional[int] = utils._get_as_snowflake(application, 'id')
                 self.application_flags: ApplicationFlags = ApplicationFlags._from_value(application['flags'])
 
+        # The same as Guild.shard_id, which would be slow for this many guilds
+        count = self.shard_count or 1
+        for guild in [guild for guild_id, guild in self._guilds.items() if (guild_id >> 22) % count == shard_id]:
+            self._remove_guild(guild)
+
         for guild_data in data['guilds']:
             self._add_guild_from_data(guild_data)  # type: ignore # _add_guild_from_data requires a complete Guild payload
 

@@ -147,6 +147,7 @@ The first two use the real client, state, `DiscordWebSocket` and send limit. Onl
   to come with the old one, or `on_guild_available` came instead.
 - If a guild goes down or is left while its members load, `on_guild_available` doesn't come. `on_guild_join` still comes
   for a guild that goes down, if the bot has just joined it.
+- With shards, a guild that a new READY doesn't list leaves the cache. As without shards, `on_guild_remove` doesn't come.
 
 ### Known limits
 
@@ -157,6 +158,8 @@ The first two use the real client, state, `DiscordWebSocket` and send limit. Onl
 - **A connection that is down.** `chunk()` raises the connection's error if its request is due while no connection is open.
 - **Slow answers.** If an answer takes longer than 30 s and the session is resumed meanwhile, the request starts over.
 - **`query_members()`** isn't sent again. It keeps its 30 s timeout.
+- **Many guilds.** With shards, each READY goes through the IDs of all cached guilds. It takes about 0.1 s longer for
+  400,000 guilds in one process.
 
 ## Looked like bugs, but aren't
 

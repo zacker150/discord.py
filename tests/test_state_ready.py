@@ -6,7 +6,7 @@ import asyncio
 
 import pytest
 
-from fakes.clock import fake_clock, settle
+from fakes.clock import fake_clock, settle, until
 from state_world import BIG, HUGE, OTHER_SHARD, World, guild
 
 either_client = pytest.mark.parametrize('shards', [None, 1])  # Client and AutoShardedClient
@@ -260,3 +260,19 @@ async def test_clear_forgets_a_join_that_was_not_announced():
         await w.reopen()
         await w.log_in()
         assert w.count('guild_join', 7) == 0 and w.count('guild_available', 7) == 1
+
+
+@fake_clock
+async def test_guild_that_a_new_session_does_not_list():
+    """The bot is removed from guild 1 while shard 0 is offline. The other shard's guilds stay."""
+    async with World(1, 2, OTHER_SHARD, shards=2) as w:
+        await w.log_in()
+        w.next(login=9)  # The session can't be resumed
+        await w.wire(0).abort()
+        await w.gone(1)
+        await until(lambda: w.seen['connect'] == 3)
+        await w.up(2)
+        await asyncio.sleep(10)
+        assert sorted(guild.id for guild in w.client.guilds) == [2, OTHER_SHARD]
+        assert not w.client.get_guild(OTHER_SHARD).unavailable
+        assert w.count('guild_remove', 1) == 0

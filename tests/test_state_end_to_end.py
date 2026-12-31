@@ -98,3 +98,14 @@ async def test_connection_is_lost_with_the_member_request():
         await w.answer(w.requests()[0])
         await w.until(w.client.is_ready)
         assert w.client.get_guild(1).get_member(2)
+
+
+@pytest.mark.asyncio
+async def test_guild_that_a_new_session_does_not_list():
+    async with Online(1, 2, shards=1) as w:
+        await w.up(1)
+        await w.up(2)
+        await w.until(w.client.is_ready)
+        del w.gateway.guilds['1']  # The event is lost
+        await w.new_session()
+        assert [guild.id for guild in w.client.guilds] == [2]
