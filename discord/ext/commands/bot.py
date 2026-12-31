@@ -1162,18 +1162,19 @@ class BotBase(GroupMixin[None]):
 
     async def _load_from_module_spec(self, spec: importlib.machinery.ModuleSpec, key: str) -> None:
         # precondition: key not in self.__extensions
+        modules = self._get_modules(key)
         lib = importlib.util.module_from_spec(spec)
         sys.modules[key] = lib
         try:
             spec.loader.exec_module(lib)  # type: ignore
         except Exception as e:
-            del sys.modules[key]
+            self._restore_modules(key, modules)
             raise errors.ExtensionFailed(key, e) from e
 
         try:
             setup = getattr(lib, 'setup')
         except AttributeError:
-            del sys.modules[key]
+            self._restore_modules(key, modules)
             raise errors.NoEntryPointError(key)
 
         clean_up = _CleanUp()
@@ -1183,6 +1184,7 @@ class BotBase(GroupMixin[None]):
             return
 
         await self._unload_module(lib, key, clean_up)
+        self._restore_modules(key, modules)
         if isinstance(clean_up.error, Exception):
             raise errors.ExtensionFailed(key, clean_up.error) from clean_up.error
         clean_up.finish()

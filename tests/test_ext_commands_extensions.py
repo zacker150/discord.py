@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import importlib
 import sys
 import weakref
 
@@ -1271,6 +1272,30 @@ async def test_group_that_outlives_its_module(bot, ext, gates, how):
 
 
 # ---- modules
+
+
+async def test_failed_import_drops_the_submodules(bot, ext):
+    """The next load has to read files that were corrected meanwhile."""
+    ext('ext_p/__init__.py', 'from . import good, bad\nVALUE = good.VALUE\nasync def setup(bot): pass\n')
+    ext('ext_p/good.py', 'VALUE = 1\n')
+    ext('ext_p/bad.py', 'raise RuntimeError\n')
+    assert await outcome(bot.load_extension('ext_p')) == 'ExtensionFailed'
+    assert registered(bot, 'ext_p') == {}
+    ext('ext_p/good.py', 'VALUE = 2\n')
+    ext('ext_p/bad.py', '')
+    await bot.load_extension('ext_p')
+    assert bot.extensions['ext_p'].VALUE == 2
+
+
+@pytest.mark.parametrize('failure', ['raise RuntimeError', '', 'async def setup(bot): raise RuntimeError'])
+async def test_failed_load_keeps_what_was_imported_before(bot, ext, failure):
+    ext('ext_p/__init__.py', '')
+    ext('ext_p/tool.py', '')
+    tool = importlib.import_module('ext_p.tool')
+    package = sys.modules['ext_p']
+    ext('ext_p/__init__.py', failure)
+    assert await outcome(bot.load_extension('ext_p')) in ('ExtensionFailed', 'NoEntryPointError')
+    assert (sys.modules.get('ext_p'), sys.modules.get('ext_p.tool')) == (package, tool)
 
 
 async def test_reload_reads_submodules_again(bot, ext):
