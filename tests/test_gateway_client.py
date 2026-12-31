@@ -1164,6 +1164,37 @@ async def test_sharded_client_restarts_after_a_cancelled_start(world):
     await closed(client, task)
 
 
+def test_sharded_client_in_a_second_event_loop(monkeypatch):
+    client = ShardedClient(intents=discord.Intents.none(), guild_ready_timeout=0.01, shard_count=1)
+
+    async def use():
+        async with World.running(monkeypatch) as world:
+            world.serve(client)
+            if client.is_closed():
+                reopen(client)
+            async with client:
+                task = world.start(client)
+                await ended(asyncio.create_task(client.wait_until_ready()), 'wait_until_ready()')
+                await closed(client, task)
+
+    for _ in range(2):
+        asyncio.run(use())
+
+
+@pytest.mark.parametrize(('cls', 'options'), [(Client, {}), (ShardedClient, {'shard_count': 1})], ids=['client', 'sharded'])
+@pytest.mark.asyncio
+async def test_wait_for_between_clear_and_start(world, cls, options):
+    client = world.client(cls, **options)
+    task, _ = await world.connected(client)
+    await closed(client, task)
+    client.clear()
+
+    waiting = asyncio.create_task(client.wait_for('song_end'))
+    await settle()
+    client.dispatch('song_end')
+    await ended(waiting, 'wait_for()')
+
+
 @pytest.mark.asyncio
 async def test_wait_until_ready_from_before_close(world):
     client = world.client()

@@ -888,6 +888,7 @@ class Client:
         if self._closing_task is not None:
             # Only a closed client gets a new opening. One that is connected goes on with an empty cache.
             self._closing_task = None
+            self.loop = self._connection.loop  # so that wait_for() works before start(), too
             self._closing = _Closing()
         self._ready.clear()
         self._connection.clear()
