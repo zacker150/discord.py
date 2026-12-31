@@ -360,6 +360,17 @@ async def test_closing_while_somebody_waits_for_the_leave():
         assert discord.registered is None
 
 
+# --- silent ---------------------------------------------------------------------
+
+
+@fake_clock
+async def test_a_move_that_times_out_raises():
+    async with Discord() as discord:
+        vc = await discord.a.connect(timeout=0.5)
+        discord.full = True
+        assert isinstance(await outcome(vc.move_to(discord.b, timeout=0.05)), asyncio.TimeoutError)
+
+
 # --- swallow --------------------------------------------------------------------
 
 

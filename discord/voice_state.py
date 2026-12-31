@@ -731,6 +731,7 @@ class VoiceConnectionState:
             if self.state is last_state:
                 _log.debug('Reverting to previous state %s', previous_state.name)
                 self.state = previous_state
+            raise
 
     def wait(self, timeout: Optional[float] = None) -> bool:
         return self._connected.wait(timeout)
