@@ -19,6 +19,10 @@ class Hang(RuntimeError):
     """No work or timer can wake this loop."""
 
 
+class EndlessLoop(RuntimeError):
+    """Something keeps this loop busy without ever letting its time go on."""
+
+
 class UnsafeJump(RuntimeError):
     """A real producer could still beat the timer."""
 
@@ -54,9 +58,16 @@ class FakeClockLoop(asyncio.SelectorEventLoop):
     _default_executor: Any
     _asyncgens: Any
 
+    # So many turns at one moment are an endless loop, such as a task that starts itself again without a pause.
+    # Without this a regression would hang. A run can have any number of turns if its time goes on.
+    endless = 1_000_000
+
     def __init__(self, start=0.0):
         super().__init__()
         self._now = _advance(0, float(start))
+        self._turns = 0  # at this moment
+        self._moment = self._now
+        self._busy: dict[str, None] = {}
         self.wall_offset = 0.0
         # Real timers fire a little after their deadline. Exactly on time, code can wait for the date to pass forever.
         self.late = 0.0
@@ -140,12 +151,27 @@ class FakeClockLoop(asyncio.SelectorEventLoop):
                 self._now = min(deadline, self.now + elapsed)
         else:
             self._now = now + self.late if now > self.now else now
+        self._watch(events)
         # asyncio selects handles strictly below time() + _clock_resolution.
         if hasattr(math, 'ulp'):
             self._clock_resolution = math.ulp(self.now)
         else:
             self._clock_resolution = math.ldexp(1.0, max(-1074, math.frexp(self.now)[1] - 53)) if self.now else 5e-324
         return events
+
+    def _watch(self, events):
+        if events or self._external or self._workers or self._now != self._moment:
+            self._turns, self._moment = 0, self._now
+            return
+        self._turns += 1
+        if self._turns > self.endless - 10:
+            for handle in self._ready:
+                owner = getattr(handle._callback, '__self__', None)
+                self._busy[repr(owner if isinstance(owner, asyncio.Task) else handle)] = None
+        if self._turns >= self.endless:
+            busy, self._busy = ', '.join(self._busy), {}
+            self._turns = 0
+            raise EndlessLoop(f'{self.endless} turns at {self.now} s, and still busy with {busy}')
 
     def _run_once(self):
         getattr(super(), '_run_once')()
@@ -356,10 +382,18 @@ def run(coro, *, start=0.0, patch_time=True, wall_start=1700000000.0, patch_date
         return result
 
 
-def fake_clock(test):
+def fake_clock(test=None, **options):
+    """Give a test function to run(). The options are those of run().
+
+    Without patch_datetime=True the library's dates stay at the real time, while snowflakes that follow time.time()
+    don't. Interactions then count as expired, and Context.send() silently sends a message to the channel instead.
+    """
+    if test is None:
+        return functools.partial(fake_clock, **options)
+
     @functools.wraps(test)
     def wrapper(*args, **kwargs):
-        return run(test(*args, **kwargs))
+        return run(test(*args, **kwargs), **options)
 
     return wrapper
 

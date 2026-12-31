@@ -15,7 +15,7 @@ import pytest
 from discord.ext import tasks
 from hypothesis import given, settings, strategies as st
 
-from fakes.clock import FakeClockLoop, Hang, ThreadClock, UnsafeJump, fake_clock, run, settle, skip, until, wall
+from fakes.clock import EndlessLoop, FakeClockLoop, Hang, ThreadClock, UnsafeJump, fake_clock, run, settle, skip, until, wall
 
 fuzz = settings(max_examples=1000 if os.getenv('FAKES_LONG') else 40, deadline=None, derandomize=True)
 
@@ -89,6 +89,57 @@ def test_hang():
         run(stuck())
     with pytest.raises(Hang):
         run(until(lambda: False))
+
+
+@pytest.mark.parametrize('restarts', [False, True])
+def test_endless_loop(monkeypatch, restarts):
+    monkeypatch.setattr(FakeClockLoop, 'endless', 1000)
+
+    async def spinning():
+        while not restarts:
+            await asyncio.sleep(0)
+
+    def start(_=None):
+        asyncio.get_running_loop().create_task(spinning()).add_done_callback(start)
+
+    async def scenario():
+        await asyncio.sleep(5)
+        start()
+        await asyncio.sleep(100)
+
+    with pytest.raises(EndlessLoop, match=r'1000 turns at 5.0 s.*spinning'):
+        run(scenario())
+
+
+def test_long_runs(monkeypatch):
+    monkeypatch.setattr(FakeClockLoop, 'endless', 1000)
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        for turn in range(5000):
+            await asyncio.sleep(turn % 500 == 0)
+        for _ in range(5):
+            for _ in range(400):
+                await asyncio.sleep(0)
+            skip(1)
+        job = loop.run_in_executor(None, threading.Event().wait, 0.2)
+        turns = 0
+        while not job.done():
+            await asyncio.sleep(0)
+            turns += 1
+        assert turns > 1000
+
+    run(scenario())
+
+
+def test_dates_of_a_decorated_test():
+    async def trace():
+        start = discord.utils.utcnow().timestamp()
+        await asyncio.sleep(7)
+        return start, time.time() - discord.utils.utcnow().timestamp()
+
+    assert fake_clock(patch_datetime=True, wall_start=1e9)(trace)() == (1e9, 0)
+    assert fake_clock(trace)()[0] > 1.7e9 + 7
 
 
 @fake_clock
