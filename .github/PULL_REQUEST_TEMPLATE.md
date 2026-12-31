@@ -43,7 +43,7 @@ something a reviewer could rerun. Aim for as many of these as apply:
   line) and show which test catches it.
 - **Old vs new.** For a refactor or migration, run `master` and this branch
   on the same input and compare the outputs.
-- **No case missed.** A comparison with something independent, such as a formal model or
+- **Cases nobody thought of.** A comparison with something independent, such as a formal model or
   Python's own behaviour, and the limits within which it holds.
 -->
 
