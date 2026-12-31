@@ -264,6 +264,30 @@ async def test_the_basics():
         assert discord.served(await discord.a.connect(timeout=0.5))
 
 
+# --- cancel ---------------------------------------------------------------------
+
+
+@pytest.mark.parametrize('during', ['join', 'open', 'handshake'])
+@fake_clock
+async def test_cancelling_connect_does_not_wait_for_discord(during):
+    async with Discord(latency=0.1) as discord:
+        discord.full = during == 'join'
+        discord.gates[during].clear()
+        joining = asyncio.ensure_future(discord.a.connect(timeout=5))
+        await asyncio.sleep(0.2)
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        joining.cancel()
+        assert cancelled(await outcome(joining))
+        assert loop.time() - started < 0.1
+        discord.full = False
+        discord.gates[during].set()
+        await discord.a.connect(timeout=5)
+        sent = len(discord.ops)
+        await asyncio.sleep(5)
+        assert discord.served(discord.registered) and len(discord.ops) == sent  # The first client is gone.
+
+
 # --- evict ----------------------------------------------------------------------
 
 

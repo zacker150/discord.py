@@ -599,9 +599,10 @@ class VoiceConnectionState:
             await self._connect(*args)
         except asyncio.CancelledError:
             _log.debug('Cancelling voice connection')
-            # If another connector has taken over, the state and the sockets are its own.
+            # If another connector has taken over, the state and the sockets are its own. Otherwise, connect() was
+            # cancelled, and nobody else will clean up.
             if self._connector is asyncio.current_task():
-                await self.soft_disconnect()
+                await self.disconnect()
             raise
         except asyncio.TimeoutError:
             _log.info('Timed out connecting to voice')
