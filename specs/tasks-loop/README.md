@@ -3,7 +3,7 @@
 `@tasks.loop(...)` turns a coroutine (the *body*) into a background job that runs again and again. A `Loop` object owns at
 most one asyncio task and steers it with a handful of flags. This folder holds a TLA+ model of that object and the 15 bugs
 that it has in `discord/ext/tasks/__init__.py` at c9cd76e6, called the original library here.
-The library has none of the fixes yet.
+A pull request of its own fixes each bug, except where one covers two.
 
 | File | Content |
 |---|---|
@@ -122,7 +122,7 @@ are from a busy machine.
 | AfterErrorHidden | every other bug fixed | ErrorsReported violated | 1,661 | 5s |
 | CancelInError | every other bug fixed | AfterLoopSeesCancel violated | 13,408 | 7s |
 | YieldOutsideTry | every other bug fixed | AfterLoopRuns violated | 1,065 | 2s |
-| CheckOneTask | mistake: a restart ignores the check in `start()` | OneTask violated | 1,451 | 4s |
+| CheckOneTask | mistake: a restart ignores the check in `start()`; also without the fix `DoubleRestart` | OneTask violated | 1,451 | 4s |
 | CheckNoBodyAfterCancel | mistake: no `sleep(0)` after `before_loop` | NoBodyAfterCancel violated | 554 | 2s |
 | CheckBacklogKept | mistake: `change_interval()` always starts from now | BacklogKept violated | 9,113 | 6s |
 | CheckKeepsRunning | mistake: `change_interval()` loses the timer | KeepsRunning violated | 7,226 | 6s |
