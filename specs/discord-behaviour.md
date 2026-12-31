@@ -1,10 +1,13 @@
 # Where Discord differs from its documentation
 
-What the real Discord does in places where its public documentation says something else, or nothing. For readers of the
-models in `specs/`, for authors of the test fakes, and for the design of the rate limiters.
+What the real Discord does in places where its public documentation says something else, or nothing. For anyone who models
+Discord, for authors of the test fakes in `tests/fakes`, and for the design of the rate limiters.
 
-- **Measured** on 2026-12-30 (31 December, 00:33 to 01:15 UTC) with two bots in one small server, from one place. API v10 and
-  gateway v10 unless the text says otherwise. Limits can differ between bots and change at any time.
+- **Measured** on 2026-12-30 (31 December, 00:33 to 01:15 UTC) with two bots in one small server, from one place. The logins
+  without the guilds intent came later the same day. API v10 and gateway v10 unless the text says otherwise. Limits can differ between
+  bots and change at any time.
+- **Library** and **fakes** mean `discord/` and `tests/fakes` next to this file. [The fakes](#the-fakes) lists where the fakes do
+  something else.
 - **Documentation** as of 2026-12-30, from [docs.discord.com](https://docs.discord.com/developers/intro).
 - **"3 of 3"** means that each of 3 tries gave this result. *Certain* means that many replies fit and none contradicts.
   *Likely* means few tries that all agree. *Once* means a single try.
@@ -27,7 +30,7 @@ models in `specs/`, for authors of the test fakes, and for the design of the rat
 
 **Documentation** ([Rate Limits](https://docs.discord.com/developers/topics/rate-limits#header-format)): `X-RateLimit-Reset` is the
 time "at which the rate limit resets", `X-RateLimit-Remaining` "the number of remaining requests that can be made". It doesn't
-say how a limit counts. A window with a fixed end is the usual reading, and the models have it.
+say how a limit counts. A window with a fixed end is the usual reading.
 
 **Discord** has both kinds. Most routes for messages count by *steps*. This is known as a leaky bucket or GCRA. The bucket
 stores a single time, `full`, when all requests are free again:
@@ -85,11 +88,11 @@ shows in the second one: either `Reset` moved by a step or it didn't.
 
 **What it means**
 
-- Library: `Ratelimit` (`discord/http.py`) resets its count when the end that the *last* reply named is over. If an early reply is
-  handled late, that end is too early. Too many requests go out and get 429s.
-- Models: `http-ratelimit` assumes "token counts in replies are correct" and one end per window. Both hold only for the second
-  half of the table. See [The rate limiters](#the-rate-limiters).
-- Fakes: `fakes-http` needs a bucket that counts by steps, and should use it for messages, reactions, webhooks and commands.
+- Library: when a reply leaves no request free, `Ratelimit` (`discord/http.py`) sleeps until the end that this reply named, and then
+  counts all requests as free. The replies to the other requests on their way name later ends, but they don't prolong the sleep. So too
+  many requests go out and get 429s. See [The rate limiters](#the-rate-limiters).
+- Models: a model of a limiter needs both kinds of bucket. "`Remaining` goes down by one per request" and "all replies of a window
+  name the same end" hold only for the right half of the table.
 
 ### 2. `Retry-After` is not the time to wait
 
@@ -109,9 +112,8 @@ to be free. The body names the time until *one* is free, but never less than 0.3
 **How sure:** certain that they differ (these three, and 3 more in an earlier run: 5 in the header, 0.69 to 0.84 in the body). The
 minimum of 0.3 s is likely (3 of 3). A request after `retry_after` was accepted.
 
-**What it means:** the library uses the body, which is right. The patch for the HTTP limiter waits for the later of `retry_after`
-and `Reset-After` after a 429. That is up to `limit - 1` steps too long: 4.9 s where 0.9 s are enough. Fakes should send
-different values.
+**What it means:** the library uses the body, for bots and for webhooks, which is right. Waiting for `Reset-After` or the header after a
+429 takes up to `limit - 1` steps too long: 4.9 s where 0.9 s are enough.
 
 ### 3. One route can have several limits
 
@@ -132,9 +134,10 @@ different values.
 **How sure:** the limit of 2 is likely (2 channels, one with names and one with topics). The second bucket was seen once. The shared
 window for threads is certain for one window, whose first request is only known from the count.
 
-**What it means:** a limiter can't foresee the limits that no header names. A 429 can name a bucket that isn't the route's usual one, so a client shouldn't
-replace the known bucket because of it. `Remaining > 0` in a 429 is normal here. The library counts threads for each channel, so a
-bot that creates more than 50 in 5 minutes in several channels gets 429s that it could foresee.
+**What it means:** a limiter can't foresee the limits that no header names. A 429 can name a bucket that isn't the route's usual
+one, so a client shouldn't replace the known bucket because of it. The library does. `Remaining > 0` in a 429 is normal here. The
+library counts threads for each channel, so a bot that creates more than 50 in 5 minutes in several channels gets 429s that it could
+foresee.
 
 ### Smaller facts about limits
 
@@ -172,9 +175,8 @@ A RESUME at the default gateway works (2 of 2). After an opcode 9 with `false`, 
 
 **How sure:** certain, two rounds with the same results, and two earlier runs of the live tests.
 
-**What it means:** `gateway-client` assumes 4007 and 4002 here. The library starts a new session in all of these cases, so it only
-loses the events that a correct RESUME would have brought. In the gateway fake, a wrong RESUME should not end the session, and
-`malformed_resume` should not close with 4001. A client must allow for 6 s until the answer.
+**What it means:** a model should have opcode 9 here, not 4007 or 4002. The library starts a new session after every opcode 9 with
+`false`, so it only loses the events that a correct RESUME would have brought. A client must allow for 6 s until the answer.
 
 ### 5. A session forgets events that count as delivered
 
@@ -194,8 +196,7 @@ order". It doesn't say how far back a session goes or how long it lives.
   still gets heartbeat ACKs, and got an opcode 9. It was still open after 20 s.
 
 **What it means:** the library can't avoid the loss. It should not treat "resumed" as "nothing was missed" if a RESUME broke off
-before. In the gateway fake: `lifetime` about 115 s, `concurrent_resume=True` without closing the old connection, a number for
-RESUMED, and no second replay of the same events.
+before.
 
 ### Close codes and payloads
 
@@ -209,13 +210,26 @@ RESUMED, and no second replay of the same events.
 | Voice state for a server that the bot isn't in | - | Nothing happens | 3 of 3 |
 | Heartbeat with a number that is too high | - | ACK (3 of 3), and the session can be resumed | once |
 
+### Logins without the guilds intent
+
+**Documentation:** the [list of intents](https://docs.discord.com/developers/events/gateway#list-of-intents) puts GUILD_CREATE under
+GUILDS. The [event itself](https://docs.discord.com/developers/events/gateway-events#guild-create) is sent "when a user is initially
+connecting, to lazily load and backfill information for all unavailable guilds sent in the Ready event". It doesn't say that this
+needs the intent.
+
+**Discord:** no GUILD_CREATE at all came within 12 s after READY (2 of 2, one login without intents and one with only the members
+intent). READY still lists the servers, by ID.
+
+**What it means:** the library only knows the IDs then. Its servers stay `unavailable`, without a name, channels or members. Nothing may
+wait for a GUILD_CREATE without a timeout.
+
 ### Presence
 
 - **The limit is a fixed window, and Discord says nothing.** The docs only say "Clients may only update their game status 5 times
   per 20 seconds" ([Activity](https://docs.discord.com/developers/events/gateway-events#activity-object)). The window begins with the
   first update and ends 20 s later. More updates in it are lost without an error, and Discord doesn't catch up on them. Five updates
-  at 0 to 16 s and four more at 20.6 to 22.4 s all arrived. A window that rolls along would have lost three. The gateway fake has
-  a rolling one.
+  at 0 to 16 s and four more at 20.6 to 22.4 s all arrived. A window that rolls along would have lost three. Two other plans fit
+  as well.
 - **Types aren't checked, but fields must be there.** `since` may be 0.0, 1.5 or a text, `afk` a text, and an unknown `status`
   counts as online. A missing `since`, `afk` or `status` closes with 4002 (once each). The docs have `since` as "?integer".
 - **The old field `game`** still works in place of `activities`, in IDENTIFY and in a presence update.
@@ -226,7 +240,7 @@ These match the docs, or the docs say nothing (once each, the first two also in 
 
 - A second request for all members gets RATE_LIMITED with `retry_after`, `opcode` and `meta`, as documented.
 - An invalid `nonce` (33 bytes, or a number) is left out of the answer, as documented.
-- `query` ignores upper and lower case. With `limit: 0` a name still finds members. The gateway fake returns none.
+- `query` ignores upper and lower case. With `limit: 0` a name still finds members.
 - An ID that is asked for twice comes back as a member and in `not_found`.
 - No match, unknown IDs and an empty list each bring one chunk without members.
 - Neither `query` nor `user_ids` closes with 4002. A server that the bot isn't in brings no answer.
@@ -252,13 +266,13 @@ If the main gateway connection closes with 4000, the voice connection stays for 
 **How sure:** certain, 28 of 28, and an earlier run agrees.
 
 **What it means:** after a move the bot must connect again, whatever the code. Only the state event says whether it was a move. The
-library waits for a new server event after both codes, which is right. The voice fake should send the code that fits.
+library waits for a new server event after both codes, which is right.
 
 ### Order of the events
 
 The docs promise two events and no order. The state event always came first: 28 of 28 joins and moves, and 24 of 24 joins on the same
-day. The server event followed 0.07 to 0.36 s later, 0.18 s in the middle. This matches the default of the voice fake, now also for
-moves. A model should still allow both orders, because Discord promises none.
+day. The server event followed 0.07 to 0.36 s later, 0.18 s in the middle. A model should still allow both orders, because Discord
+promises none.
 
 Asking for the channel that the bot is in brings one state event, and the voice websocket stays. Leaving without being in voice
 brings nothing (4 of 4 each).
@@ -293,7 +307,7 @@ without DAVE.
 
 - **`owner`** is there in the application object for both bots. The docs call it optional, so this is no contradiction.
 - **Undocumented fields are common.** `fields.py` finds 29 in the application, 13 in a server, 23 in GUILD_CREATE and 10 in READY. No
-  required field was missing, and none was null against the docs. The fakes' schema checks should allow unknown fields.
+  required field was missing, and none was null against the docs.
 
 ## Matches the documentation
 
@@ -308,34 +322,51 @@ without DAVE.
 
 ## The rate limiters
 
-`simulate.py` runs the real `HTTPClient.request` against a server that counts by steps. Averages of 100 runs, requests that take 0.15 to
-0.4 s:
+`simulate.py` runs the real `HTTPClient.request` against a server that counts by steps. Averages of 100 runs with the library as of
+ad366594, requests that take 0.15 to 0.4 s. With "latest end" the limiter is changed so that it sleeps until the latest end that any
+reply named, also if that reply came after the sleep began.
 
-| Load on 5 × 1 s | 429s: `master` (6a4a72e4) | 429s: `fix/http-ratelimit` (34d44077) | Last one sent after | Best possible |
-|---|---|---|---|---|
-| 12 at once | 4.3 | 0 | 7.6 s, 7.6 s | 7 s |
-| 30 at once | 40.2 | 0 | 25.4 s, 26.3 s | 25 s |
-| 60 in 60 s | 13.8 | 0 | 61.0 s, 61.2 s | - |
+| Load on 5 × 1 s | 429s | 429s, latest end | Last one sent after | The same, latest end | Best possible |
+|---|---|---|---|---|---|
+| 12 at once | 4.3 | 0 | 7.6 s | 10.6 s | 7 s |
+| 30 at once | 40.2 | 0 | 25.4 s | 26.4 s | 25 s |
+| 60 in 60 s | 13.8 | 2.0 | 61.0 s | 62.9 s | - |
 
 The real Discord gave 3 429s for 12 messages at once. With a fixed window the first two loads cause no 429s in either version. At the
-speed of a webhook (5 × 0.4 s) it is 3.2 and 0.1 for 12 at once.
+speed of a webhook (5 × 0.4 s) it is 3.2 and 0 for 12 at once.
 
-**HTTP limiter, model and patch**
+**HTTP limiter**
 
-- The patch copes with steps in these runs, although its model doesn't have them. That isn't a proof: only the model could give one.
-- `HttpRatelimit.tla` should get a second kind of bucket with one variable, `full`. `NoPointlessWait` then needs a new meaning, because a
-  request becomes free before `Reset`.
-- Waiting for the latest `Reset` is always safe, for both kinds. It costs time and no 429s.
-- The step can be learned while the bucket isn't full: it is the difference of `Reset` between two requests in a row. If that is 0,
-  it is a window.
-- After a 429 the patch should wait for `retry_after` alone (see [2](#2-retry-after-is-not-the-time-to-wait)).
+- After the latest `Reset` of all replies, every request is free, for both kinds of bucket, as long as none is still on its way.
+  Waiting for it causes no 429s but costs time.
+- One request is free earlier in a bucket that counts by steps. The step can be learned while the bucket isn't full: it is the
+  difference of `Reset` between two requests in a row. If that is 0, it is a window.
+- After a 429, `retry_after` alone is enough (see [2](#2-retry-after-is-not-the-time-to-wait)).
 - `max_ratelimit_timeout` compares with `Reset-After`. For replacing all commands that says 60 s where 30 s are enough.
 
 **Webhook limiter**
 
 - One lock for all routes with the same token is right, because they share one bucket.
 - After "0 left" it sleeps until `Reset`, up to 2 s. One step of 0.4 s is enough. The sleep causes no 429s, it only takes longer.
-- Its patch has the same rule as above for the time after a 429.
+
+## The fakes
+
+The defaults of the fakes in `tests/fakes` follow these measurements where they cover the same thing. The known differences:
+
+| Fake | Discord | Fake |
+|---|---|---|
+| Gateway | A wrong RESUME is answered after 2 to 6 s, unless the session is unknown. | At once |
+| Gateway | A request for an empty list of IDs brings an empty `not_found`. | No `not_found` |
+| HTTP | All limits in [1](#1-many-limits-count-by-steps-not-by-windows) | Those for sending, editing and getting messages, reactions, webhooks with a token, server commands and GET gateway/bot. A test adds others with `Limits.bind`. |
+| HTTP | The limits in [3](#3-one-route-can-have-several-limits) that no header names | Only if a test adds them with `shared=` |
+| Voice | A wrong token closes with 4006. | 4004 |
+| Voice | Nothing happens after an unknown opcode. | 4001 |
+| Voice | Text that isn't JSON closes with 4002. | 4020 |
+| Voice | Version 3 gets READY. | 4020 |
+| Voice | A second login with the same data closes the older connection with 4006. | 1000, as soon as the second one connects |
+| Voice | A RESUME before a protocol was selected, or after a close with 1000, closes with 4006. | RESUMED |
+
+The voice fake closes with 4022 after a move or leave. A test that has somebody else in the channel passes `others_stay=True` for 4014.
 
 ## Not measured
 
@@ -352,7 +383,8 @@ speed of a webhook (5 × 0.4 s) it is 3.2 and 0.1 for 12 at once.
 
 - The global limit, the ban after 10,000 invalid requests, 4008 after 120 messages and 1000 logins: only by breaking them.
 - 4009 for a session that timed out: an old session gave opcode 9, and nothing else is known that causes 4009.
-- Limits of big bots, sharding, more than one chunk of members: they need thousands of servers or members.
+- Limits of big bots, a login that Discord refuses because it needs shards, more than one chunk of members: they need thousands of
+  servers or members.
 - A voice server that fails, a server event without an endpoint, a call without DAVE: a bot can't cause them.
 - Events that come twice, late or in another order: the docs allow them, but none showed up.
 
@@ -365,14 +397,14 @@ administrators, and a file with the token of each bot. They never print a token,
 cd specs/discord-behaviour
 python rate_limits.py a.txt SERVER --out data      # 1, 2, 3
 python fit.py data                                 # does the rule fit all replies?
-python gateway.py a.txt b.txt SERVER               # 4, 5, close codes, presence, members
+python gateway.py a.txt b.txt SERVER               # 4, 5, close codes, intents, presence, members
 python voice.py a.txt b.txt SERVER                 # 6
 python accepts.py a.txt SERVER                     # REST
 python fields.py a.txt SERVER                      # fields that the docs don't list
-PYTHONPATH=../.. python simulate.py                # the library's limiter, without Discord
+PYTHONPATH=../.. python simulate.py                # the library's limiter, without Discord. Also with --latest-end
 ```
 
-`--only NAME` runs a single part. `gateway.py` needs about 40 logins of the first bot in all, so run its parts one by one and look at
+`--only NAME` runs a single part. `gateway.py` needs about 45 logins of the first bot in all, so run its parts one by one and look at
 the number of logins left that it prints. Don't run two scripts for the same bot at once: they share limits and disturb each
 other. `messages` and `rename` in `rate_limits.py` cause one 429 each on purpose. After a second one in the same part a script sends
 nothing but deletions.
