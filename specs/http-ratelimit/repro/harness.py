@@ -1,6 +1,6 @@
 """Runs the real discord.http code against a fake Discord, on a clock that jumps instead of waiting.
 
-Only two things are fake: the aiohttp session (no network) and the clock of the event loop and `time.monotonic`.
+Only two things are fake: the aiohttp session (no network) and the clock of the event loop.
 """
 
 from __future__ import annotations
@@ -9,7 +9,6 @@ import asyncio
 import json
 import math
 import selectors
-import time
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 import discord.http
@@ -31,13 +30,16 @@ class _JumpingSelector(selectors.DefaultSelector):
 
 
 class FakeClockLoop(asyncio.SelectorEventLoop):
-    def __init__(self, start: float) -> None:
+    def __init__(self, start: float, tick: float) -> None:
         self._jumping = _JumpingSelector()
         super().__init__(self._jumping)
         self._clock_resolution = 1e-12
+        self._tick = tick
         self._jumping.now = start
 
     def time(self) -> float:
+        if self._tick:
+            return math.floor(self._jumping.now / self._tick) * self._tick
         return self._jumping.now
 
     # A real loop opens a pair of sockets to be woken by other threads. Thousands of loops use up the ports of a machine.
@@ -75,7 +77,7 @@ def bucket_headers(limit: int, remaining: int, reset_after: Any, bucket: str = '
     }
     if isinstance(reset_after, (int, float)):
         headers['X-Ratelimit-Reset-After'] = f'{reset_after:.3f}'
-        headers['X-Ratelimit-Reset'] = f'{DISCORD_CLOCK + time.monotonic() + reset_after:.3f}'
+        headers['X-Ratelimit-Reset'] = f'{DISCORD_CLOCK + asyncio.get_running_loop().time() + reset_after:.3f}'
     return headers
 
 
@@ -183,12 +185,14 @@ def send(channel: int = 1) -> Route:
     return Route('POST', '/channels/{channel_id}/messages', channel_id=channel)
 
 
-def run(main: Callable[[], Awaitable[Any]], *, start: float = 0.0, cancel: bool = True) -> Any:
-    """Like asyncio.run. With ``cancel=False`` the loop is closed while tasks still wait."""
-    loop = FakeClockLoop(start)
+def run(main: Callable[[], Awaitable[Any]], *, start: float = 0.0, cancel: bool = True, tick: float = 0.0) -> Any:
+    """Like asyncio.run. With ``cancel=False`` the loop is closed while tasks still wait.
+
+    The clock shows only multiples of ``tick``. On Windows that is 1/64 s before Python 3.13.
+    """
+    loop = FakeClockLoop(start, tick)
     errors: List[Dict[str, Any]] = []  # exceptions in callbacks, for example in a timer. Nothing awaits those.
     loop.set_exception_handler(lambda loop, context: errors.append(context))
-    real, time.monotonic = time.monotonic, loop.time
     try:
         result = loop.run_until_complete(main())
         assert not [e for e in errors if 'handle' in e], errors
@@ -199,4 +203,3 @@ def run(main: Callable[[], Awaitable[Any]], *, start: float = 0.0, cancel: bool 
         loop.call_later(1000, lambda: None)
         loop.run_until_complete(asyncio.sleep(0))
         loop.close()
-        time.monotonic = real

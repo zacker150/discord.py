@@ -9,9 +9,10 @@ goes through them. Webhooks have their own limiter, see `specs/webhook-ratelimit
 
 Result: 17 bugs. Each one is reproduced against the real code. Two can make requests wait forever. Today's
 code also doesn't know that most buckets free their tokens one by one. The proposed design
-passes every check of the models, and in no kind of traffic that was measured did more calls fail with it than today. What the
-models leave out is listed under [Assumptions](#assumptions-that-tlc-does-not-check) and [Left out](#left-out). `fix.patch`
-holds the proposed fixes. It is not applied to `discord/`, and it needs the helpers of the webhook patch (see [Fixes](#fixes)).
+passes every check of the models, and in no kind of traffic that was measured did more calls fail with it than today. With slow
+replies some calls wait longer, see [Known limits](#known-limits). What the models leave out is listed under
+[Assumptions](#assumptions-that-tlc-does-not-check) and [Left out](#left-out). `fix.patch` holds the proposed fixes. It is not
+applied to `discord/`, and it needs the helpers of the webhook fixes (see [Fixes](#fixes)).
 
 ## How the code works
 
@@ -82,7 +83,7 @@ believes, so they can't notice that it believes something wrong.
 | `TokensAreReturned` | `outgoing` is exactly the number of requests that hold a token. None leaks, also in a merge. | safety |
 | `NoSendDuringGlobal` | Nothing is sent while the client knows that the global limit is on. | safety |
 | `CancelIsPrompt` | A cancelled request ends at once. | safety |
-| `NoWaitBeyondMaximum` | Nobody waits for a window that is longer than `max_ratelimit_timeout`. | safety |
+| `NoWaitBeyondMaximum` | Nobody waits if the next token comes later than `max_ratelimit_timeout`. | safety |
 | `RefusedOnlyWhenEmpty` | `RateLimited` is raised in advance only if no token is left. | safety |
 | `GlobalNeverRaises` | A global limit never raises `RateLimited`, as its documentation says. | safety |
 | `HarmlessResetsAreRetried` | A GET or DELETE is retried after a connection reset while there are tries left. | safety |
@@ -104,11 +105,12 @@ believes, so they can't notice that it believes something wrong.
 The code tolerates 429s that it can't foresee, and so does `NoForeseeable429`. It makes an exception (the variable `excused`) once
 Discord has counted a request whose headers never reached the client, or once a request is retried although its first try was
 counted. `NoPointlessWait` allows for tokens that the client holds back for requests whose outcome it doesn't know yet (`kept`).
-In a bucket with steps it only counts if the client has learned that there are steps, and not in a window with a 429. If both
-kinds are possible, it makes the exception `excused` too in a fixed window: a 429 for a hidden limit can look like proof of steps,
-see [Known limits](#known-limits). Nothing else needs that: `BothKinds.cfg` with `Failures = 0` passes without the exception too
-(225,015 distinct states). After a wrong time, `NoForeseeable429` makes an exception until a later reply is right and the next
-window begins (`misled`). `No429OnceShared` also allows for a request that was given up before its route knew the hash.
+In a bucket with steps it only counts once replies have shown that there are steps (`proof`), and not in a window with a 429.
+If both kinds are possible, it makes the exception `excused` too in a fixed window: a 429 for a hidden limit can look like
+proof of steps, see [Known limits](#known-limits). Nothing else needs that: `BothKinds.cfg` with `Failures = 0` passes without
+the exception too (403,127 distinct states). After a wrong time, `NoForeseeable429` makes an exception until a later reply is
+right and the next window begins (`misled`). `No429OnceShared` also allows for a request that was given up before its route
+knew the hash.
 
 In `HttpBuckets.tla` no behavior goes on forever, because the requests are finite and each window serves one of them. So
 `NobodyIsStranded` is enough to show there that every waiting request ends.
@@ -154,13 +156,12 @@ Without a global limit and without infinite times nobody waits forever in the co
 
 ## Fixes
 
-The model contains exactly these changes. `fix.patch` has them all: 416 lines added and 150 removed. It changes only
-`discord/http.py`.
+The model contains these changes. [Where model and code differ](#where-model-and-code-differ) has the exceptions. `fix.patch` has
+all changes: 411 lines added and 149 removed. It changes only `discord/http.py`.
 
-**`fix.patch` depends on the webhook patch**: `specs/webhook-ratelimit/fix.patch` at commit b6275b8a on the branch
-`tla/webhook-ratelimit`. Apply that one first.
+**`fix.patch` depends on the webhook fixes.** It applies to the branch `stack/webhook-ratelimit/09-reset-errno` at d6625aa5.
 
-| Needed from the webhook patch | Used by |
+| Needed from the webhook fixes | Used by |
 |---|---|
 | `utils._parse_ratelimit_header` that returns 0 for an unusable time | `EndlessDelay` (headers) |
 | `utils._parse_retry_after` | `EndlessDelay` (body) |
@@ -192,7 +193,8 @@ The other fixes don't depend on it.
 `InFlight` and `StaleReset` need the answer. Without it, tokens used in one window also count in the next one, and requests
 wait for nothing. `X-RateLimit-Reset` minus `X-RateLimit-Reset-After` is the time on Discord's own clock when it answered.
 The client keeps that time and the end of the last known window. It also keeps when it learned about them, on its own clock. A
-request that was sent after that is **news**: Discord answered it later, so it can't be late, whatever its times say.
+request that was sent then or later is **news**: Discord answered it later, so it can't be late, whatever its times say. *Then*
+counts too, because the clock of Windows moves in steps of 1/64 s before Python 3.13.
 
 `Ratelimit._judge` compares, from the top:
 
@@ -226,18 +228,23 @@ request that was sent after that is **news**: Discord answered it later, so it c
 
 - **Learning the kind.** The client believes in a fixed window until it has proof. Two replies of one window prove steps if their
   ends are at least one step apart, and one length of a step explains both (`_learn_step`). So does a 429 whose `retry_after` is
-  at most the length of a step (`refuse`). Two replies that name the same end, but not the same number of tokens, prove a fixed
-  window.
+  at most the length of a step, or 0.3 s if a step is shorter than that (`refuse`). Two replies that name the same end, but not the
+  same number of tokens, prove a fixed window.
+- **Wrong proof.** If the first reply of a later window shows that a step must be longer than the client thinks, then the
+  client forgets the steps and learns again. Without that, 3,000 calls whose `Reset-After` is off by up to 300 ms wait for
+  19,007 s together. With it they wait for 11,531 s, and today for 14,187 s.
 - **The end.** With steps, all ends are right, and the latest one counts. No reply contradicts another one.
 - **The length of a step.** With `used` tokens in use, the last one was free again after `Reset-After`, so a step is at least
   `Reset-After / used` long. The client uses that. It can be a bit short. Then the client counts too many steps until the end, and
   requests wait longer than they have to.
 - **Sending.** The timer runs at each step and not only at the end. The number of free tokens is the limit, minus the steps
-  until the end, minus the requests on their way.
+  until the end, minus the requests on their way. Each reply and each request that ends count them again.
 - **After a 429** somebody else uses the bucket too. If every object sent at each step, most of these requests would be refused.
   So only the refused request uses the next step. The rest wait until all tokens are free, see
   [Others who use the bucket](#others-who-use-the-bucket).
-- **`max_ratelimit_timeout`** is compared with the time until one token is free.
+- **`max_ratelimit_timeout`** is compared with the time until one token is free. After a 429 only the refused request uses the next
+  step, so the others compare the time until all tokens are free, and raise `RateLimited` at once if that is too long. When the
+  refused request takes its token, the others compare again.
 - **A 5xx that says "0 left"** names no `retry_after`. Its retry waits until all tokens are free.
 
 Seconds that a call takes on average, on one client that has the bucket for itself, and 429s per run. This is the
@@ -279,20 +286,19 @@ after five of them. Four rules see to it that a refused request gets its turn fi
    whoever was refused more often is next. It doesn't sleep beside the limiter, where new requests would take the tokens of the
    next window. If `retry_after` is later than the reset, the 429 is about another limit. Then the request sleeps for that long
    first, and the others don't wait for it. In a bucket with steps, a request that was refused for the first time goes again after
-   its `retry_after`, alone. If it is refused again, then others were faster, and it waits until all tokens are free too.
+   its `retry_after`, whatever the client counts. Only one request of an object does that at a time. If it is refused again, then
+   others were faster, and it waits until all tokens are free, like the rest.
 2. **After a window with a 429, one request asks first.** The limit is what it was, but only one request is sent. Its reply says how
    many tokens the others have left. If it takes more than a second, the rest are sent without it. If all refused
    requests went at once, most would be refused again. In the row "3 processes, 20 to 60 ms" of the table below, 271 calls
    would fail, and with 4 processes 972. With steps it would be 181 and 818. If everybody used each step after a 429, it would be
    271 and 1,035.
 3. **The same holds after two replies that named different ends.** The client took the earlier end, which can be too early.
-   No call fails without this rule, but there are more 429s: 1,931 instead of 601 in 3,000 calls whose times are all off by up
+   No call fails without this rule, but there are more 429s: 1,729 instead of 567 in 3,000 calls whose times are all off by up
    to 300 ms. Today there are 1,064.
 4. **An object whose requests were not refused begins its next window 10 ms late.** So the refused requests of the others reach
-   Discord before its new ones. Each window starts 10 ms later for that, also for a bot that has the bucket for itself. This rule
-   is for buckets that allow one request per window, where the one that asks takes the only token: with 2 processes, 23 of 3,600
-   calls fail and not 95. Today 97 do. It helps less if the time that a request needs varies by much more than 10 ms: 67 fail
-   then, and today 89.
+   Discord before its new ones. Each window starts 10 ms later for that, also for a bot that has the bucket for itself. The
+   table after the next one shows what it is good for.
 
 A request is still sent at most five times. New requests don't starve: each refused one goes in front four times at most. With
 `max_ratelimit_timeout`, a refused request raises `RateLimited` as before if the wait is too long.
@@ -310,50 +316,75 @@ that a request needs in each direction.
 | window | 3 processes | 50 to 300 ms | 5,400 | 209 | 0 | 6,205 | 5,690 |
 | window | 4 processes | 20 to 60 ms | 7,200 | 615 | 0 | 10,626 | 10,521 |
 | window | 4 processes | 50 to 300 ms | 7,200 | 636 | 13 | 10,898 | 9,910 |
-| steps | 3 routes, no hash | 20 to 60 ms | 5,400 | 2,079 | 2 | 15,562 | 4,195 |
-| steps | 3 routes, no hash | 50 to 300 ms | 5,400 | 2,061 | 2 | 15,489 | 4,133 |
-| steps | 2 processes | 20 to 60 ms | 3,600 | 790 | 0 | 7,712 | 2,006 |
-| steps | 2 processes, 30 calls each | 20 to 60 ms | 9,000 | 3,182 | 0 | 25,556 | 4,088 |
-| steps | 3 processes | 20 to 60 ms | 5,400 | 2,079 | 2 | 15,562 | 4,195 |
-| steps | 3 processes | 50 to 300 ms | 5,400 | 2,061 | 2 | 15,489 | 4,133 |
-| steps | 4 processes | 20 to 60 ms | 7,200 | 3,576 | 35 | 23,745 | 6,880 |
-| steps | 4 processes | 50 to 300 ms | 7,200 | 3,582 | 36 | 23,644 | 6,591 |
+| steps | 3 routes, no hash | 20 to 60 ms | 5,400 | 2,079 | 1 | 15,562 | 4,922 |
+| steps | 3 routes, no hash | 50 to 300 ms | 5,400 | 2,061 | 1 | 15,489 | 4,753 |
+| steps | 2 processes | 20 to 60 ms | 3,600 | 790 | 0 | 7,712 | 2,102 |
+| steps | 2 processes, 30 calls each | 20 to 60 ms | 9,000 | 3,182 | 0 | 25,556 | 5,346 |
+| steps | 3 processes | 20 to 60 ms | 5,400 | 2,079 | 1 | 15,562 | 4,922 |
+| steps | 3 processes | 50 to 300 ms | 5,400 | 2,061 | 1 | 15,489 | 4,753 |
+| steps | 4 processes | 20 to 60 ms | 7,200 | 3,576 | 37 | 23,745 | 7,095 |
+| steps | 4 processes | 50 to 300 ms | 7,200 | 3,582 | 34 | 23,644 | 6,954 |
 
 3 routes without a hash behave exactly like 3 processes, so their rows are the same.
 
+Failed calls with and without the head start of 10 ms (rule 4). The last six rows are a bucket of 1 per second, 12 calls on each
+object, 150 runs:
+
+| Traffic | Current code | Fixed, no head start | Fixed |
+|---|---|---|---|
+| `fuzz.py`, window, no faults | 463 | 110 | 27 |
+| `fuzz.py`, window, faults | 398 | 69 | 36 |
+| `fuzz.py`, window, faults and maximum | 475 | 130 | 66 |
+| `fuzz.py`, steps, no faults | 1,634 | 100 | 25 |
+| `fuzz.py`, steps, faults | 1,113 | 63 | 25 |
+| `fuzz.py`, steps, faults and maximum | 1,136 | 111 | 53 |
+| 1 per second, 2 processes, 20 to 22 ms | 99 | 89 | 0 |
+| 1 per second, 2 processes, 20 to 60 ms | 97 | 95 | 23 |
+| 1 per second, 2 processes, 50 to 300 ms | 89 | 89 | 67 |
+| 1 per second, 3 processes, 20 to 22 ms | 559 | 573 | 278 |
+| 1 per second, 3 processes, 50 to 300 ms | 559 | 557 | 544 |
+| 1 per second, 4 processes, 50 to 300 ms | 1,433 | 1,442 | 1,436 |
+
+With one token per window and more than two processes, the fix gains little: about 20% of the calls fail in both versions if the
+delays vary. The 3 more failures in the last row are chance. In 1,600 other runs of the same traffic 15,368 of 76,800 calls fail
+today, and 15,115 with the fix.
+
 `repro/fuzz.py` sends random traffic over 2 to 5 routes that share buckets, with hashes that arrive late, change, flip or are
-missing. 300 runs each:
+missing. 300 runs each. The delays of each request come from the seed of the run, so the same seeds always give the same
+numbers. The rows without faults use the seeds from 0, those with faults the seeds from 1000, and those with a maximum the seeds
+from 2000:
 
 | Bucket | Traffic | Failed, current code | Failed, fixed | 429s, current code | 429s, fixed | Seconds until the calls return, current code | Fixed |
 |---|---|---|---|---|---|---|---|
-| window | no faults, 27,824 calls | 463 | 25 | 13,458 | 4,601 | 515,735 | 597,135 |
-| window | timeouts, connection resets, 502s and slow bodies | 398 | 41 | 11,668 | 4,503 | 327,192 | 373,272 |
-| window | the same, `max_ratelimit_timeout`, and no hash ever changes | 475 | 64 | 12,238 | 4,809 | 428,852 | 449,352 |
-| steps | no faults, 27,824 calls | 1,634 | 23 | 21,387 | 3,730 | 435,933 | 566,905 |
-| steps | timeouts, connection resets, 502s and slow bodies | 1,113 | 28 | 16,274 | 3,112 | 276,630 | 349,310 |
-| steps | the same, `max_ratelimit_timeout`, and no hash ever changes | 1,136 | 57 | 17,985 | 3,550 | 373,433 | 432,169 |
+| window | no faults, 27,824 calls | 463 | 27 | 13,458 | 4,583 | 515,735 | 597,663 |
+| window | timeouts, connection resets, 502s and slow bodies | 398 | 36 | 11,668 | 4,507 | 327,192 | 373,611 |
+| window | the same, `max_ratelimit_timeout`, and no hash ever changes | 475 | 66 | 12,238 | 4,806 | 428,852 | 449,442 |
+| steps | no faults, 27,824 calls | 1,634 | 25 | 21,387 | 3,786 | 435,933 | 567,010 |
+| steps | timeouts, connection resets, 502s and slow bodies | 1,113 | 25 | 16,274 | 3,250 | 276,630 | 349,527 |
+| steps | the same, `max_ratelimit_timeout`, and no hash ever changes | 1,136 | 53 | 17,985 | 3,533 | 373,433 | 432,194 |
 
-In the runs without faults in which some replies name no hash, 194 calls fail today and 20 with the fix (with steps 722 and 19).
-The calls wait longer in total: those that fail today wait for their turn. In the runs with faults a call also gives up after some
-time. That happens about as often as today: 1,884 and 2,026 calls do today in a fixed window, and 1,906 and 1,993 with the fix.
-With steps it is 1,775 and 1,932 today, and 1,797 and 1,886 with the fix.
+In the runs without faults in which some replies name no hash, 194 calls fail today and 22 with the fix (with steps 722 and
+22). The calls wait longer in total: those that fail today wait for their turn. In the runs with faults a call also gives up
+after some time. That happens about as often as today: 1,884 and 2,026 calls do today in a fixed window, and 1,903 and
+1,993 with the fix. With steps it is 1,775 and 1,932 today, and 1,784 and 1,887 with the fix.
 
-The delays are random, so single runs can differ in both directions. In 5 of the 900 runs with a fixed window, and in 1 of the 900
-with steps, one to three more calls fail than today. With other draws of the delays, 30 for a fixed window and 480 for steps,
-each of these 6 kinds of traffic has fewer failed calls than today.
+Single runs can differ in both directions. In 4 of the 900 runs with a fixed window, and in 2 of the 900 with steps,
+one to 3 more calls fail than today.
 
 If Discord gives a bucket a new hash while 4 routes use it (`repro/rename.py`, 200 runs, 14,400 calls), today 381 calls
 fail with 9,513 429s. With the fix none fails, and there are 610 429s. With steps, 2,584 fail with 29,626 429s today, and with the
-fix none does, with 376 429s.
+fix none does, with 381 429s.
 
 ### A second event loop
 
-`Client.clear()` allows a client to be used again, also in another `asyncio.run()`. Today that fails for other reasons. The
-branch `fix/gateway-client` makes it work, and then the same `HTTPClient` lives on in a new loop. So all times are on
-`time.monotonic()`, which goes on across loops. On first use in a new loop, `get_ratelimit` replaces each `Ratelimit` by a
-copy: it keeps the limit, the tokens and the end of the window, and has its own timer, an empty queue and no outgoing
-requests. The end of the global limit is just a time, so it stays. **The model does not cover this**, `repro/test_reopen.py`
-does. Those tests also pass with `fix/gateway-client` (97bcce84) merged in, and its `http.py` changes apply cleanly.
+All times are on the clock of the event loop, as today. So the code also works on a loop with its own clock, such as the one in
+`tests/fakes/clock.py`.
+
+`Client.clear()` allows a client to be used again, also in another `asyncio.run()`. Today its limiters from the first loop stay.
+If a window was open then, requests in the second loop wait for a time on the wrong clock, or raise `RuntimeError: Event loop is
+closed`. With the fix, `static_login` forgets all limiters and the end of the global limit, because their timers and times belong
+to the first loop. The second loop starts without knowledge, like a new client, so it can get one 429 for a bucket that is still
+in use. It never waits for the first loop. **The model does not cover this**, `repro/test_reopen.py` does.
 
 ### What users would notice
 
@@ -379,19 +410,20 @@ does. Those tests also pass with `fix/gateway-client` (97bcce84) merged in, and 
 The tests run the real library code with a fake network and a fake clock. An exception in a callback of the event loop, where
 no caller would see it, fails the test.
 
-| File | Tests | Current code | With both patches |
+| File | Tests | Current code | With the fix |
 |---|---|---|---|
 | `repro/test_repro.py`: the bugs. Each test states the correct behavior. | 44 | 43 fail | all pass |
 | `repro/test_shared.py`: routes that share a bucket. | 10 | 9 fail | all pass |
 | `repro/test_guards.py`: behavior that works today and that a fix must keep. | 17 | all pass | all pass |
-| `repro/test_window.py`: which window is a reply about, and when does it end? | 71 | 41 fail | all pass |
-| `repro/test_reopen.py`: a second event loop. | 7 | 6 fail | all pass |
-| `repro/test_steps.py`: buckets that count by steps, the same traffic in a fixed window, and 429s that name another bucket. | 37 | 27 fail | all pass |
+| `repro/test_window.py`: which window is a reply about, and when does it end? | 102 | 67 fail | all pass |
+| `repro/test_reopen.py`: a second event loop. | 5 | 4 fail | all pass |
+| `repro/test_steps.py`: buckets that count by steps, the same traffic in a fixed window, and 429s that name another bucket. | 49 | 37 fail | all pass |
 | `repro/test_strangers.py`: others who use the bucket, objects that are merged more than once, and short runs of `hang.py`, `rename.py`, `dup.py` and `fuzz.py`. | 96 | 68 fail | all pass |
 
-`repro/mutate.py` removes or changes one piece of the patch at a time. Each of these 159 changes makes a test fail.
+`repro/mutate.py` removes or changes one piece of the patch at a time. Each of these 170 changes makes a test fail.
 
-With both patches the 591 tests in `tests/` pass too. ruff 0.12 reports nothing, and pyright 1.1.394 reports 0 errors.
+The 1,064 tests in `tests/` of the branch that the patch applies to pass too, also those with a fake clock. ruff 0.12 reports
+nothing, and pyright 1.1.394 reports 0 errors.
 
 `repro/stress.py` sends random traffic on the fake clock, with lost requests, global limits, and `X-RateLimit-Reset` in
 milliseconds, in whole seconds or missing. 1,500 runs each:
@@ -405,7 +437,7 @@ milliseconds, in whole seconds or missing. 1,500 runs each:
 | steps | Runs that got stuck | 79 | 0 | 0 | 0 |
 | steps | Cancellations that came late | 22 | 0 | - | - |
 | steps | Buckets that couldn't be removed | 139 | 0 | 0 | 0 |
-| steps | 429s for a bucket | 1,265 | 124 | 1,545 | 140 |
+| steps | 429s for a bucket | 1,265 | 126 | 1,545 | 135 |
 
 A timeout cancels a request. If that happens in flight, its headers are lost. That explains the last 37 in a fixed window. With
 steps, any lost reply can lead to a 429 later, because the request may have moved the end.
@@ -432,8 +464,18 @@ steps, any lost reply can lead to a 429 later, because the request may have move
 | steps | one of 4 requests takes 3 s | current | 25,717 | 33,278 | 1,658 |
 | steps | one of 4 requests takes 3 s | fixed | 23,567 | 23,807 | 0 |
 
-With very slow replies, requests to a fixed window wait longer than today. The client keeps a token for each request whose window
-it doesn't know. Today it sends instead, and gets the 429s.
+With very slow replies, requests wait longer than today if new ones keep coming. The client keeps a token for each request whose
+window it doesn't know. Today it sends instead, and gets the 429s. One bot, a bucket of 5 per second, 0.3 to 1.0 s in each
+direction, 100 runs, average seconds per call:
+
+| Traffic | Window, current code | Window, fixed | Steps, current code | Steps, fixed |
+|---|---|---|---|---|
+| 30 requests at once | 7.4 | 6.8 | 6.5 | 6.1 |
+| 60 requests at once | 13.1 | 12.2 | 11.0 | 10.6 |
+| 60 requests spread over 20 s | 2.5 | 2.9 | 1.9 | 1.9 |
+| 60 requests spread over 12 s | 5.8 | 6.5 | 4.4 | 4.9 |
+| 100 requests spread over 30 s | 3.8 | 5.2 | 2.3 | 2.6 |
+| 100 requests spread over 20 s | 8.2 | 9.8 | 6.0 | 6.9 |
 
 ```
 uv pip install -p .venv -e '.[voice,test]'
@@ -448,10 +490,12 @@ These use `HttpRatelimit.tla`. If nothing else is said, the bucket has a fixed w
 |---|---|---|---|
 | `HttpRatelimit.cfg` | all bugs fixed, 2 cancellations, 2 odd replies | no error | 15,012,700 (60 min) |
 | `WrongReset.cfg` | all fixed, 5 requests, 1 wrong time, 1 odd reply | no error | 6,969,282 (60 min) |
-| `FixedGlobal.cfg` | all fixed, 2 global limits | no error | 12,762,911 (59 min) |
+| `FixedGlobal.cfg` | all fixed, 2 global limits | no error | 12,762,944 (64 min) |
 | `NoResetHeader.cfg` | all fixed, but the client can never tell two windows apart | no error, but `NoPointlessWait` is left out | 2,223,530 (8 min) |
 | `FixedTimeout.cfg` | all fixed, with `max_ratelimit_timeout` | no error | 1,419,900 (5 min) |
-| `FixedLive.cfg` | all fixed, 3 requests, `EveryRequestEnds` | no error | 3,359,895 (60 min) |
+| `TimeoutThree.cfg` | all fixed, 3 tokens, 3 ticks per window, 1 cancellation, and a maximum of 1 tick | no error | 419,797 |
+| `ThreeTries.cfg` | all fixed, 3 tries, 3 requests, 1 cancellation, 2 odd replies | no error | 7,278,521 (17 min) |
+| `FixedLive.cfg` | all fixed, 3 requests, `EveryRequestEnds` | no error | 3,359,895 (100 min) |
 | `AsWrittenNoGlobal.cfg` | only `EndlessDelay` fixed, no global limit, `EveryRequestEnds` | no error | 1,187,994 (27 min) |
 | `AsWritten.cfg` | nothing fixed | fails: `HarmlessResetsAreRetried` (the first one found) | 135 |
 | `AsWrittenHang.cfg` | nothing fixed | fails: `EveryRequestEnds` | 2,120 |
@@ -482,18 +526,24 @@ These use `HttpRatelimit.tla`. If nothing else is said, the bucket has a fixed w
 | `CarelessKeepToken.cfg` | all fixed, but a cancelled request keeps its token | fails: `TokensAreReturned` | 26 |
 | `EarlyReset.cfg` | all fixed, 1 reply that names an end that is too early | no error | 149,420 |
 | `CarelessEverybodyAsks.cfg` | the same, but all waiting requests are sent when two replies named different ends | fails: `OneAsks` | 8,241 |
-| `BothKinds.cfg` | all fixed, 3 requests, 2 cancellations, 2 odd replies, both kinds of buckets | no error | 15,671,851 (27 min) |
-| `Steps.cfg` | all fixed, a bucket with steps, no faults | no error | 106,363 |
-| `StepsThree.cfg` | the same with 3 tokens and 3 steps | no error | 1,844,780 (5 min) |
-| `StepsCoarse.cfg` | the same with 3 requests and 2 ticks per step | no error, but `NoPointlessWait` and `RetryAfterIsEnough` are left out | 129,038 |
-| `StepsGlobal.cfg` | steps, 3 requests, 1 cancellation, 1 global limit | no error | 496,252 |
-| `StepsTimeout.cfg` | steps, 3 requests, 1 cancellation, 1 odd reply, and `max_ratelimit_timeout` is one step | no error | 1,512,000 |
-| `StepsWrongReset.cfg` | steps, 3 requests, 1 reply that names a wrong end | no error | 187,252 |
-| `StepsLive.cfg` | steps, 3 requests, `EveryRequestEnds` | no error | 187,483 (6 min) |
-| `CarelessLastEnd.cfg` | like `Steps.cfg`, but the end in the last reply counts, as today | fails: `NoForeseeable429` | 3,567 |
-| `CarelessEarlierEnd.cfg` | like `Steps.cfg`, but the earlier of two ends counts, as if one were wrong | fails: `NoForeseeable429` | 1,136 |
-| `CarelessForgetSent.cfg` | like `Steps.cfg`, but the requests on their way are not subtracted at a step | fails: `NoForeseeable429` | 1,132 |
-| `CarelessIgnoreRetryAfter.cfg` | like `Steps.cfg`, but a refused request waits until all tokens are free | fails: `RetryAfterIsEnough` | 884 |
+| `BothKinds.cfg` | all fixed, 3 requests, 2 cancellations, 2 odd replies, both kinds of buckets | no error | 38,206,431 (67 min) |
+| `Steps.cfg` | all fixed, a bucket with steps, no faults | no error | 515,743 |
+| `StepsThree.cfg` | the same with 3 tokens and 3 steps | no error | 8,005,594 (48 min) |
+| `StepsThreeTries.cfg` | steps, 3 tokens, 3 steps, 3 tries, 3 requests, 1 cancellation | no error | 980,458 |
+| `StepsCoarse.cfg` | the same with 3 requests and 2 ticks per step | no error, but `NoPointlessWait` and `RetryAfterIsEnough` are left out | 853,830 |
+| `StepsGlobal.cfg` | steps, 3 requests, 1 cancellation, 1 global limit | no error | 1,166,018 |
+| `StepsTimeout.cfg` | steps, 3 requests, 1 cancellation, 1 odd reply, and `max_ratelimit_timeout` is one step | no error | 4,347,214 (10 min) |
+| `StepsTimeoutThree.cfg` | the same with 3 tokens, 3 steps and 4 requests, and no faults | no error | 8,237,247 (52 min) |
+| `StepsWrongReset.cfg` | steps, 3 requests, 1 reply that names a wrong end | no error | 764,149 |
+| `StepsLive.cfg` | steps, 3 requests, `EveryRequestEnds` | no error | 747,563 (38 min) |
+| `StepsLiveFault.cfg` | the same, but the limit is known at first, and 1 odd or lost reply | no error | 204,500 (5 min) |
+| `CarelessLastEnd.cfg` | like `Steps.cfg`, but the end in the last reply counts, as today | fails: `NoForeseeable429` | 3,552 |
+| `CarelessEarlierEnd.cfg` | like `Steps.cfg`, but the earlier of two ends counts, as if one were wrong | fails: `NoForeseeable429` | 554 |
+| `CarelessForgetSent.cfg` | like `Steps.cfg`, but the requests on their way are not subtracted at a step | fails: `NoForeseeable429` | 1,093 |
+| `CarelessIgnoreRetryAfter.cfg` | like `Steps.cfg`, but a refused request waits until all tokens are free | fails: `RetryAfterIsEnough` | 892 |
+| `CarelessNeverLearn.cfg` | like `Steps.cfg`, but the client never learns that there are steps | fails: `NoPointlessWait` | 1,134 |
+| `CarelessReleaseIgnoresSteps.cfg` | like `Steps.cfg`, but a request that ends wakes nobody | fails: `NoPointlessWait` | 487 |
+| `CarelessEverybodyCountsSteps.cfg` | like `StepsTimeoutThree.cfg` with 3 requests, but after a 429 everybody expects to go at the next step | fails: `NoWaitBeyondMaximum` | 757 |
 | `CarelessKeepLock.cfg` | nothing fixed, and a cancelled request keeps the lock | fails: `LockIsHeldBySleeper` | 341 |
 
 These use `HttpBuckets.tla`:
@@ -524,9 +574,9 @@ These use `TwoLimiters.tla`:
 | `TwoLimitersLive.cfg` | 2 requests on each object, 1 token per window, `EveryRequestEnds` | no error | 1,451 |
 | `CarelessRetryBeside.cfg` | like `TwoLimiters.cfg`, but a refused request sleeps beside the limiter, as today | fails: `NoCallFails` | 39,142 |
 | `CarelessAllRetry.cfg` | like `TwoLimiters.cfg`, but all refused requests go at once | fails: `NoCallFails` | 35,235 |
-| `TwoLimitersSteps.cfg` | 3 requests on each object, a bucket with steps | no error | 9,875 |
-| `TwoLimitersStepsLive.cfg` | 2 requests on each object, a bucket with steps, `EveryRequestEnds` | no error | 4,183 |
-| `CarelessEveryStep.cfg` | like `TwoLimitersSteps.cfg`, but after a 429 every object goes on using each step | fails: `NoCallFails` | 10,501 |
+| `TwoLimitersSteps.cfg` | 3 requests on each object, a bucket with steps | no error | 9,574 |
+| `TwoLimitersStepsLive.cfg` | 2 requests on each object, a bucket with steps, `EveryRequestEnds` | no error | 4,093 |
+| `CarelessEveryStep.cfg` | like `TwoLimitersSteps.cfg`, but after a 429 every object goes on using each step | fails: `NoCallFails` | 10,351 |
 | `CarelessNoHeadStart.cfg` | like `TwoLimitersUneven.cfg`, but new requests get no later start | fails: `NoCallFails` | 440 |
 
 A failing run stops at the first error, so its count changes a little from run to run. The
@@ -552,11 +602,13 @@ Every other step is taken in both designs.
 ### Why these sizes are enough
 
 - 2 tokens per window is the smallest number where one can be used while another is free. With 2 steps, one token can be free
-  before the rest are. `StepsThree.cfg` has a step in the middle too.
+  before the rest are. The configs with `Three` in their names have a step in the middle too. A third token matters for
+  `max_ratelimit_timeout`: only then can one request take the next step while another one still waits for a later one.
 - A step of one tick is enough because everything that the client does depends on how many steps are left, not on their length.
 - 4 requests give one that is answered, one that is late, one that waits and one that arrives later. Every bug shows up with
   4 requests or fewer.
-- 2 tries give a first and a last one. The code treats all tries before the last one alike, except for the backoff time.
+- 2 tries give a first and a last one. The code treats all tries before the last one alike, except for the backoff time. With steps,
+  a second refusal is treated differently from the first one. `StepsThreeTries.cfg` and `ThreeTries.cfg` have 3 tries for that.
 - Faults and steps need no more than 3 requests at once: one whose reply is lost or late, one that is refused, and one that waits.
   `Steps.cfg` has 4 requests, so that 2 replies can overtake each other while others wait.
 - 4 requests in `HttpBuckets.tla` can create a bucket, wait with it, push it out and use it again.
@@ -567,13 +619,28 @@ Every other step is taken in both designs.
   1 request against 3 is the smallest case of that: 1 token per window, 3 tries.
 - That `TwoLimiters.cfg` passes doesn't prove that no call can ever fail. With 2 requests against 5 and 3 tries, one can: it loses
   each try in another way. With 4 or 5 tries that size passes (9,033 distinct states), and so do 3 against 6 with 5 tries
-  (33,247). With steps, 4 requests on each object need 4 tries or more: with 3 a call fails, with 5 none does (39,150). There can
+  (33,247). With steps, 4 requests on each object need 4 tries or more: with 3 a call fails, with 5 none does (37,862). There can
   be traffic with more requests that uses up 5 tries as well, and `repro/dup.py` has a few such calls.
 
 `HttpRatelimit.tla` also passes with other sizes: 5 requests and 1 cancellation (247,716 distinct states), 3 ticks per window, 3
-tries, 1 cancellation and 2 odd replies (3 requests, 5,640,139), and 2 cancellations with 2 global limits (3 requests, 353,359).
-With steps it passes with 4 requests and 2 cancellations (761,618), 2 odd replies (13,112,948) or one of each (6,463,383), with 3
-requests, 2 cancellations and 2 odd replies (9,408,159), and with 3 tokens, 3 steps, 3 requests and 1 cancellation (629,952).
+tries, 1 cancellation and 2 odd replies (3 requests, 5,640,139), 2 cancellations with 2 global limits (3 requests, 353,359), and 3
+tokens, 3 ticks per window, a maximum of 2 ticks and 1 odd reply (3 requests, 5,003,318). With steps it passes with 3 tokens
+and a maximum of 2 ticks (3 requests, 493,943), with 3 tries (3 requests, 134,890), and with both 3 tries and a maximum of
+1 tick (3 tokens, 3 requests, 523,376). `EveryRequestEnds` with steps was only checked with one fault, and then only from a
+bucket whose limit is known, or with 2 requests from every start (210,341).
+
+### Where model and code differ
+
+None of these can hide a problem that was found, but they are not checked:
+
+- After a 429 that names an unknown bucket, the code leaves the route where it is. In `HttpBuckets.tla` the route follows it.
+  `repro/test_steps.py` has such 429s.
+- While a refused request sleeps because `retry_after` is later than the reset (or to let its own `retry_after` pass), the code
+  still remembers that its token wasn't used. If it is cancelled then, the token is free at once. That is right, because
+  it wasn't sent again.
+- The code learns steps from the body of a 429 even if its headers were about a window that is over. The length of a step belongs to
+  the bucket and not to a window. The model does the same, but there both parts are never from different kinds of buckets.
+- In `HttpRatelimit.tla`, a `retry_after` is never shorter than a tick, and the check that it is at most a step isn't needed.
 
 ## Assumptions that TLC does not check
 
@@ -608,10 +675,14 @@ These are real, but the fix would cost more than it gives.
   await.
 - **A route can have hidden limits, and only a 429 names their buckets.** Such a 429 says nothing about the usual bucket, so that
   one keeps its hash and its tokens, and only the refused request waits. Other requests can run into the same limit. A 429 that
-  names a bucket which the client already knows for this channel or guild counts as a new hash of the route.
+  names a bucket which the client already knows for this channel or guild counts as a new hash of the route. If the route followed
+  each such 429, all its requests would wait for the hidden limit: with 2 per 600 s for one in ten requests, the others would wait
+  for 13,185 s together instead of 3,912 s in a fixed window (today 5,335 s), and for 19,832 s instead of 2,378 s with steps (today
+  3,891 s). If the hidden limit is short and counts all requests, it would be better to follow it: 102 calls would fail and not 942.
+  Today 2,388 do.
 - **A 429 for a hidden limit can look like proof of steps.** That takes a fixed window with 0 tokens left, and a `retry_after`
   that is much shorter than the window. The client then waits for steps that don't exist, for up to one window too long, or gets
-  one more 429. Two replies that name the same end put it right.
+  one more 429. The first reply of the next window, or two replies that name the same end, put it right.
 - **Creating threads from messages has one window for all channels**: 50 per 300 s. The client has one `Ratelimit` object for each
   channel, so after 50 threads the first request in each other channel gets a 429. It isn't known whether the window is per server
   or per bot, so the fix leaves the keys of the buckets as they are.
@@ -621,7 +692,7 @@ These are real, but the fix would cost more than it gives.
   Discord names the hash only in the first reply. These requests are retried, and count on the shared object from then on.
 - **Routes whose replies never name a hash, and several processes with one token, go on getting 429s.** Nothing tells the client
   that the bucket is shared. Fewer calls fail than today, but not always none, see [Others who use the
-  bucket](#others-who-use-the-bucket).
+  bucket](#others-who-use-the-bucket). If the bucket has one token and 3 or 4 processes use it, about as many fail as today.
 - **Some requests wait longer than today if several objects count one bucket.** The calls that fail today don't wait any more, and
   with the fix they do. After a window with a 429 only one request asks first, which takes as long as its reply does.
 - **A request that is cancelled in flight can cause a 429 later.** Its headers never arrive. If Discord counted it in a
@@ -629,23 +700,24 @@ These are real, but the fix would cost more than it gives.
   the same.
 - **A retry isn't counted as another request.** If tokens are left and the first try was counted, one 429 can follow.
 - **The client holds back a token for each unfinished request when a window begins.** It is free again only when the reply
-  arrives and turns out to be late. With very slow replies this takes longer than today, see [Tests of the fix](#tests-of-the-fix).
+  arrives and turns out to be late. With slow replies this takes longer than today, see [Tests of the fix](#tests-of-the-fix).
 - **Without `X-RateLimit-Reset` a late reply can make the client wait for up to one window longer than needed.** Nothing
   else in the headers says which window it is about.
 - **A finite but absurd time is taken at its word if nothing contradicts it.** After `retry_after: 1e12` the request waits that
   long. If the last reply of a window says "0 left, resets in a year", then no other reply comes that could correct it. Today's
   code does the same.
 - **If `X-RateLimit-Reset-After` is often too short, there are more 429s than today.** The earliest end counts. With random
-  errors of up to 300 ms there were 1,916 instead of 1,064 in 3,000 calls. If only `X-RateLimit-Reset` is wrong, which today's code
+  errors of up to 300 ms there were 2,037 instead of 1,064 in 3,000 calls. If only `X-RateLimit-Reset` is wrong, which today's code
   doesn't use, there were 469 instead of 178. None of the calls failed.
 
 ## Looked like bugs, but aren't
 
-- **A route that changes back and forth between two buckets.** A comment in the code says that 429s are unavoidable then. With the
-  fix there are fewer, but requests can wait longer than today. A refused request never goes before its own `retry_after` is over,
-  also if the last reply was about the other bucket. In 5,400 runs with 432,000 calls none failed, and today 37 do. If only the
-  hash changes and the window stays the same, then the fix keeps counting. There are no 429s if one route uses the bucket. If
-  several do, their objects are merged again and again, and there are fewer 429s than today, but not none.
+- **A route that changes back and forth between two buckets.** A comment in the code says that 429s are unavoidable then. With
+  the fix there are fewer, but requests can wait longer than today. A refused request never goes before its own `retry_after`
+  is over, also if the last reply was about the other bucket. Without that check, 18 of 216,000 calls failed. With it none did,
+  and today 21 do. If only the hash changes and the window stays the same, then the fix keeps counting. There are no 429s if
+  one route uses the bucket. If several do, their objects are merged again and again, and there are fewer 429s than today, but
+  not none.
 - **A 429 with tokens left doesn't stop other requests.** It is about a hidden limit of that request. This stays.
 - **A 429 without a `Via` header is not retried.** On purpose: it means a Cloudflare ban.
 - **POST is retried after a 5xx, and after errno 54 and 10054.** That can post a message twice, but it is a decision of the

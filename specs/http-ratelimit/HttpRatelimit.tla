@@ -40,7 +40,8 @@ AllBugs == {"GlobalCancel", "GlobalOverlap", "GlobalIgnored", "GlobalRaises",
             "LimitHeaderLost", "RetryBeforeReset", "EndlessDelay", "ResetErrno"}
 AllMistakes == {"RetryAnyReset", "KeepToken", "KeepLock", "OneLongWindow", "RoundedIsLate",
                 "WakeJudgesDelay", "KeepLateToken", "RetryAnyWindow", "EdgeForgotten", "TrustForGood", "EverybodyAsks",
-                "LastEnd", "EarlierEnd", "IgnoreRetryAfter", "ForgetSent"}
+                "LastEnd", "EarlierEnd", "IgnoreRetryAfter", "ForgetSent", "NeverLearn", "ReleaseIgnoresSteps",
+                "EverybodyCountsSteps"}
 ASSUME Fixed \subseteq AllBugs /\ Careless \subseteq AllMistakes
 ASSUME Kinds # {} /\ Kinds \subseteq {"window", "steps"} /\ ("steps" \in Kinds => Window % Limit = 0)
 
@@ -86,6 +87,7 @@ Idle == [pc |-> "new", tm |-> None, resp |-> <<"none">>, tries |-> 0,
    flight   sent, waits for the reply's headers
    body     has the headers, reads the body
    backoff  sleeps before a retry (429 or 5xx)
+   retry    was refused for the first time: sleeps until the next step, and holds no token
    gback    sleeps because of a global 429
    xlock    in `__aexit__` > `_refresh`, waits for the lock
    xref     in `__aexit__` > `_refresh`, sleeps, holds the lock
@@ -97,7 +99,8 @@ Idle == [pc |-> "new", tm |-> None, resp |-> <<"none">>, tries |-> 0,
    refused  how many 429s it got because the bucket was empty.  Such a request goes back into
             the queue, before those that got fewer.
    reset    ticks until the window ends that the last reply calls empty.  A retry waits for that.
-            In the queue: ticks until `retry_after` is over, if the request may go then
+            In the queue: ticks until `retry_after` is over, if the request should have gone then.  Only
+            with the mistake `IgnoreRetryAfter`, and for `RetryAfterIsEnough`
    news     sent after everything that the client knows about the window arrived.  Only wrong
             replies make a difference here, so it is FALSE in the configs without them.
 
@@ -118,7 +121,7 @@ Idle == [pc |-> "new", tm |-> None, resp |-> <<"none">>, tries |-> 0,
 HoldsToken == {"gate2", "gate2Open", "flight", "body", "backoff", "gback"}
 Waiting    == {"wait", "wlock", "wref"}
 Exiting    == {"xlock", "xref", "xsleep"}
-Suspended  == {"gate", "gateOpen"} \cup HoldsToken \cup Waiting \cup Exiting
+Suspended  == {"gate", "gateOpen", "retry"} \cup HoldsToken \cup Waiting \cup Exiting
 
 -----------------------------------------------------------------------------
 (* The Ratelimit object: pure functions on the record b *)
@@ -143,14 +146,16 @@ WakeNext(x) == Wake(x, 1)
 
 TooLong(ticks) == MaxTimeout > 0 /\ ticks > MaxTimeout
 
-\* The proposed design: does the client send again as each step ends?  After a 429 only the
-\* refused request may, and only once.
-HasSteps(x) == x.step > 0 /\ x.exp # None /\ x.exp # Inf /\ (x.retry \/ ~x.unsure)
+\* The proposed design: does the client send again as each step ends?  Not after a 429: then only the
+\* refused request uses the next step, see `GoBack`.
+HasSteps(x) == x.step > 0 /\ x.exp # None /\ x.exp # Inf /\ ~x.unsure
 Free(x) == x.limit - CeilDiv(x.exp, x.step) - (IF "ForgetSent" \in Careless THEN 0 ELSE x.out)
 CountSteps(x) == IF HasSteps(x) THEN [x EXCEPT !.rem = Free(x)] ELSE x
 
 \* Ratelimit.time_left: when is one request free?
 TimeLeft(x) == IF HasSteps(x) THEN x.exp - Max(x.limit - x.out - 1, 0) * x.step ELSE x.exp
+\* Mistake: after a 429, everybody expects to go at the next step
+Expected(x) == IF "EverybodyCountsSteps" \in Careless THEN TimeLeft([x EXCEPT !.unsure = FALSE]) ELSE TimeLeft(x)
 
 \* The proposed design: how many requests may be sent now?
 Available(x) == IF x.quota = None THEN x.rem ELSE Min(x.rem, x.quota)
@@ -158,7 +163,7 @@ Available(x) == IF x.quota = None THEN x.rem ELSE Min(x.rem, x.quota)
 \* The proposed design: wake one waiter per token.  If the window is too long to
 \* wait for, wake everybody: who finds no token raises RateLimited.
 \* Mistake: a request needn't wait while a token is left, so it looks like a short wait.
-WakeUp(x) == LET long == TooLong(TimeLeft(x)) /\ ("WakeJudgesDelay" \in Careless => x.rem <= 0)
+WakeUp(x) == LET long == TooLong(Expected(x)) /\ ("WakeJudgesDelay" \in Careless => x.rem <= 0)
                  n == IF Fx("TimeoutIgnored") /\ long THEN Len(x.pend) ELSE Available(x)
              IN IF n > 0 THEN Wake(x, n) ELSE x
 
@@ -226,9 +231,10 @@ Update(x, hrem, hreset, w0, off, base, news, refused) ==
         \* Ratelimit._learn_step.  Each request has moved the end by one step, so the end is known on
         \* the client's clock from both replies.  `shortest`: no step is shorter than that.
         shortest == IF reset = 0 THEN 0 ELSE reset \div Max(Limit - hrem, 1)
-        step == IF ~Compares \/ w = 0 THEN x.step
+        step == IF ~Compares \/ w = 0 \/ "NeverLearn" \in Careless THEN x.step
                 ELSE IF moved THEN Max(shortest, 1)
                 ELSE IF what = "same" /\ hrem # x.said THEN 0
+                ELSE IF what # "same" /\ shortest > x.step THEN 0    \* what the client knows is wrong
                 ELSE x.step
         rem == IF what = "next" THEN Min(hrem, Limit - x.out)
                ELSE IF Fx("InFlight") THEN Min(hrem, own)
@@ -251,14 +257,16 @@ Update(x, hrem, hreset, w0, off, base, news, refused) ==
                        !.win = IF w = 0 /\ Compares /\ x.exp # None THEN @ ELSE IF what = "same" THEN Max(@, w) ELSE w,
                        !.base = IF w = 0 /\ Compares /\ x.exp # None THEN @
                                 ELSE IF what = "same" THEN Max(@, base) ELSE base,
-                       !.said = IF "steps" \notin Kinds \/ (what = "same" /\ w < x.win) THEN @ ELSE hrem,
+                       !.said = IF "steps" \notin Kinds \/ (what = "same" /\ w < x.win)
+                                   \/ (w = 0 /\ Compares /\ x.exp # None) THEN @ ELSE hrem,
                        !.step = IF "steps" \in Kinds THEN step ELSE 0,
+                       !.proof = @ \/ (moved /\ srv.kind = "steps"),
                        !.kept = kept,
                        !.off = IF what = "same" THEN Max(@, off) ELSE off, !.quota = None, !.doubt = 0,
                        !.unsure = refused \/ (what = "same" /\ off # x.off) \/ (what # "next" /\ @),
                        !.edge = "EdgeForgotten" \in Careless /\ (IF what = "same" THEN @ ELSE w0 < 0 /\ x.exp = None)]
     IN IF what = "late" THEN x
-       ELSE IF Fx("SleeperOwnsReset") THEN WakeUp(y) ELSE y
+       ELSE IF Fx("SleeperOwnsReset") THEN WakeUp(CountSteps(y)) ELSE y
 
 \* The headers of a reply, as HTTPClient.request uses them.  The code as it is
 \* skips those of a 429, although they can say that the bucket is empty.
@@ -308,10 +316,10 @@ WaitTime(x) == IF Fx("SleeperOwnsReset") THEN None ELSE IF x.exp # None THEN x.e
 TryTake(t, x, k, again) ==
     IF Available(x) > 0
     THEN LET sent == Attempt([x EXCEPT !.rem = @ - 1, !.left = @ - 1, !.out = @ + 1, !.fut[t] = "none",
-                                       !.quota = IF @ = None THEN None ELSE @ - 1, !.retry = FALSE,
+                                       !.quota = IF @ = None THEN None ELSE @ - 1,
                                        !.doubt = IF @ = 1 THEN 2 ELSE @], k, IsOpen)
          IN IF x.doubt = 2 THEN [sent EXCEPT !.e = @ \cup {"several requests asked although one is enough"}] ELSE sent
-    ELSE IF Fx("TokensRefused") /\ x.exp # None /\ TooLong(TimeLeft(x))
+    ELSE IF Fx("TokensRefused") /\ x.exp # None /\ TooLong(Expected(x))
     THEN Done([x EXCEPT !.fut[t] = "none"], k, {})
     ELSE R(Enqueue(x, t, k.refused, again),
            [k EXCEPT !.pc = "wait", !.tm = WaitTime(x)], {})
@@ -363,7 +371,7 @@ Exit(t, x0, k0, cancel, ev) ==
         told == k0.resp[1] = "ok" /\ k0.pc = "body" /\ k0.resp[4] \in {x0.win, -x0.win}
         \* the proposed design: the client counts a token for this request, but Discord didn't
         back == k0.late /\ "KeepLateToken" \notin Careless
-        x == IF HasSteps(y) THEN WakeUp(CountSteps(y))
+        x == IF HasSteps(y) THEN (IF "ReleaseIgnoresSteps" \in Careless THEN y ELSE WakeUp(CountSteps(y)))
              ELSE IF back THEN (IF y.rem < y.left THEN WakeUp([y EXCEPT !.rem = @ + 1]) ELSE y)
              ELSE IF told \/ k0.late \/ ~Numbers \/ srv.kind = "steps" THEN y
              ELSE [y EXCEPT !.kept = Min(@ + 1, Limit)]
@@ -389,12 +397,7 @@ Exit(t, x0, k0, cancel, ev) ==
 \* sent before that
 Put(t, r) == /\ b' = r.b
              /\ task' = LET old == r.b.win # b.win \/ r.b.exp # b.exp
-                            \* the refused request had its chance, or the window is over
-                            gone == ~r.b.retry /\ b.retry
-                        IN [u \in Tasks |-> IF u = t THEN r.k
-                                            ELSE [task[u] EXCEPT
-                                                    !.news = @ /\ ~old,
-                                                    !.reset = IF gone /\ task[u].pc = "wait" THEN None ELSE @]]
+                        IN [u \in Tasks |-> IF u = t THEN r.k ELSE [task[u] EXCEPT !.news = @ /\ ~old]]
              /\ seen' = seen \cup r.e
 
 \* asyncio.Event.set wakes everybody who waits for the gate
@@ -456,10 +459,10 @@ WindowTimer ==
     /\ UNCHANGED <<gate, known, until, srv, budget, misled, excused, seen>>
 
 \* The proposed design: the same timer, at the end of a step
-StepOver == HasSteps(b) /\ b.exp > 0 /\ CountSteps(b).rem > b.rem
+StepOver == b.stepped /\ HasSteps(b) /\ b.exp > 0
 StepTimer ==
     /\ StepOver
-    /\ b' = WakeUp(CountSteps(b))
+    /\ b' = WakeUp([CountSteps(b) EXCEPT !.stepped = FALSE])
     /\ UNCHANGED <<task, gate, known, until, srv, budget, misled, excused, seen>>
 
 \* The proposed design: the request that asks takes too long.  The others needn't wait for it.
@@ -497,17 +500,29 @@ Backoff(t, x, k0, d, empty) ==
 \* The proposed design: a 429 says "0 left".  The request gives its token back and waits for
 \* another one, before those that were never sent.  `retry_after` is never longer than the window here.
 \* Ratelimit.refuse: if it is shorter, then the bucket has steps.  (The code also checks that it isn't longer
-\* than a step.  With the sizes used here that makes no difference.)  The request can try again after it,
-\* but only once: if it is refused again then others were faster, and it waits until all are free.
+\* than a step.  With the sizes used here that makes no difference.)  A request that was refused for the first
+\* time sleeps until the next step, unless another one does that already.  If it is refused again then others
+\* were faster, and it waits until all are free.
 GoBack(t, x0, k0) ==
     LET k == [k0 EXCEPT !.resp = <<"none">>, !.tries = @ + 1, !.reset = None]
-        first == k0.refused = 0 /\ x0.exp # None /\ Limit > 1
-        x == IF "steps" \notin Kinds \/ x0.exp = None \/ Limit = 1 \/ "IgnoreRetryAfter" \in Careless THEN x0
-             ELSE [x0 EXCEPT !.step = (k0.resp[4] - k0.resp[2]) \div (Limit - 1), !.retry = first]
+        steps == "steps" \in Kinds /\ Limit > 1 /\ k0.resp[2] < k0.resp[4]
+        x == IF "steps" \notin Kinds \/ Limit = 1 \/ "NeverLearn" \in Careless THEN x0
+             ELSE [x0 EXCEPT !.step = (k0.resp[4] - k0.resp[2]) \div (Limit - 1),
+                             !.proof = @ \/ (steps /\ srv.kind = "steps")]
         out == Exit(t, x, k, FALSE, {})
-        after == IF first /\ "steps" \in Kinds /\ k0.resp[2] < k0.resp[4] THEN k0.resp[2] ELSE None
+        next == steps /\ k0.refused = 0 /\ ~x0.retry
     IN IF TooLong(k0.resp[2]) THEN out
-       ELSE TryTake(t, out.b, [k EXCEPT !.late = FALSE, !.refused = @ + 1, !.reset = after], FALSE)
+       ELSE IF next /\ "IgnoreRetryAfter" \notin Careless
+       THEN R([out.b EXCEPT !.retry = TRUE], [k EXCEPT !.pc = "retry", !.tm = k0.resp[2], !.refused = @ + 1], {})
+       ELSE TryTake(t, out.b, [k EXCEPT !.refused = @ + 1, !.reset = IF next THEN k0.resp[2] ELSE None], FALSE)
+
+\* _RatelimitToken.acquire_again: that sleep is over.  Whatever the client knows, Discord said that the
+\* request can go now.  The others then have to wait for one more step, and that can be too long.
+RetryDone(t) ==
+    /\ task[t].pc = "retry" /\ task[t].tm = 0
+    /\ Put(t, Attempt(WakeUp([b EXCEPT !.rem = @ - 1, !.left = @ - 1, !.out = @ + 1, !.retry = FALSE,
+                                       !.quota = IF @ \in {None, 0} THEN @ ELSE @ - 1]), task[t], IsOpen))
+    /\ UNCHANGED <<gate, known, until, srv, budget, misled, excused>>
 
 \* HTTPClient.request: the body arrived too
 Body(t) ==
@@ -689,6 +704,7 @@ Cancel(t) ==
        IN CASE pc \in {"gate", "gateOpen"} -> Put(t, Done(b, k, {}))
             [] pc \in Waiting -> Put(t, Done(LeaveQueue(t, free), k, {}))
             [] pc \in Exiting -> Put(t, Done(free, k, {}))
+            [] pc = "retry" -> Put(t, Done([free EXCEPT !.retry = FALSE], k, {}))
             [] OTHER -> Put(t, Exit(t, b, k, TRUE, {}))
     \* A request that is cancelled in flight may have reached Discord.  Then its
     \* headers never arrive.  In the state "body" they have arrived.
@@ -723,26 +739,24 @@ Overdue == /\ \E t \in Tasks : task[t].pc \in Waiting
 \* a reply about Discord's current window has arrived.  Requests that hold a token may
 \* still use up the window.  `kept` are tokens that the client held back for requests
 \* which weren't finished when the window began, but turned out not to use it.
-\* With steps, the client must have learned that there are steps, and that depends on time too: if every
-\* reply was slow, then it believes that the end is later.  After a 429 it waits on purpose.
+\* With steps, replies must have shown that there are steps (`proof`), and what the client knows depends on
+\* time too: if every reply was slow, then it believes that the end is later.  After a 429 it waits on purpose.
 Pointless == /\ \E t \in Tasks : task[t].pc \in Waiting
              /\ srv.left > 0 /\ b.win = srv.win
              /\ srv.used + b.kept + Cardinality({t \in Tasks : task[t].pc \in HoldsToken}) < Limit
-             /\ srv.kind = "steps" => b.step > 0 /\ ~b.unsure /\ b.exp = srv.left
+             /\ srv.kind = "steps" => b.proof /\ ~b.unsure /\ b.exp = srv.left
              \* a 429 for a hidden limit can look like proof of steps, see `Fail`.  The client then counts
              \* too few tokens until the window ends, even if it learns before that there are no steps.
              /\ srv.kind = "window" => "steps" \notin Kinds \/ ~excused
 
-\* A request that was refused for the first time waits longer than Discord told it to.  `retry`: it is
-\* still first, but requests on their way may take what is free.
-RetryLate == /\ \E t \in Tasks : task[t].pc = "wait" /\ task[t].reset = 0
-             /\ ~b.retry
+\* A request that was refused for the first time waits longer than Discord told it to
+RetryLate == \E t \in Tasks : task[t].pc = "wait" /\ task[t].reset = 0
 
 Tick ==
     /\ ~Due
     /\ \/ \E t \in Tasks : Runs(task[t].tm)
        \/ Runs(b.exp) \/ known > 0 \/ srv.left > 0 \/ srv.glob > 0
-    /\ b' = [b EXCEPT !.exp = Dec(@)]
+    /\ b' = [b EXCEPT !.exp = Dec(@), !.stepped = HasSteps(b) /\ (b.exp - 1) % b.step = 0]
     /\ task' = [t \in Tasks |-> [task[t] EXCEPT !.tm = Dec(@), !.reset = Dec(@)]]
     /\ known' = Dec(known)
     /\ until' = Dec(until)
@@ -771,9 +785,9 @@ Bucket(limit, rem, exp, win) ==
      \* 2 = and a request has got a token since
      unsure |-> FALSE, quota |-> None, off |-> 0, doubt |-> 0,
      \* base: like in `srv`, for the last known window.  step: length of a step, 0 = none or not known.
-     \* said: `Remaining` in the reply that named the known end.  retry: the refused request may use
-     \* the next step, but nobody else.
-     base |-> win, step |-> 0, said |-> rem, retry |-> FALSE]
+     \* said: `Remaining` in the reply that named the known end.  retry: a refused request sleeps until
+     \* the next step.  stepped: a step ends in this tick.  proof: replies have shown that there are steps
+     base |-> win, step |-> 0, said |-> rem, retry |-> FALSE, stepped |-> FALSE, proof |-> FALSE]
 Discord(kind, used, left, win) ==
     [kind |-> kind, used |-> used, left |-> left, win |-> win, base |-> win, glob |-> 0, edge |-> FALSE]
 
@@ -788,7 +802,7 @@ Init ==
         \/ "warm" \in Starts /\ b = Bucket(Limit, Limit, None, 1) /\ srv = Discord(kind, 0, 0, 1)
         \/ "mid" \in Starts /\ b = Bucket(Limit, Limit - 1, 1, 1) /\ srv = Discord(kind, 1, 1, 1)
         \/ "steps" \in Starts /\ kind = "steps"
-           /\ b = [Bucket(Limit, Limit, None, 1) EXCEPT !.step = Step] /\ srv = Discord(kind, 0, 0, 1)
+           /\ b = [Bucket(Limit, Limit, None, 1) EXCEPT !.step = Step, !.proof = TRUE] /\ srv = Discord(kind, 0, 0, 1)
         \/ "full" \in Starts /\ b = Bucket(Limit, Limit, None, 1) /\ srv = Discord(kind, Limit, Window, 2)
     /\ task = [t \in Tasks |-> Idle]
     /\ gate = TRUE /\ known = 0 /\ until = 0
@@ -797,7 +811,7 @@ Init ==
 
 \* What the event loop does for task t
 Run(t) == \/ PassGate(t) \/ Woken(t) \/ WaitTimeout(t) \/ GetLock(t)
-          \/ SleepDone(t) \/ BackoffDone(t)
+          \/ SleepDone(t) \/ BackoffDone(t) \/ RetryDone(t)
 
 Next == \/ \E t \in Tasks : \/ Start(t) \/ Run(t) \/ Headers(t) \/ Body(t) \/ Raises(t)
                             \/ Handle(t) \/ Fail(t) \/ Wrong(t) \/ GlobalHit(t) \/ Cancel(t)
@@ -816,7 +830,7 @@ Spec == Init /\ [][Next]_vars /\ Fairness
 (* Properties *)
 
 TypeOK ==
-    /\ b.limit \in {1, Limit} /\ b.rem \in -Cardinality(Tasks)..Limit /\ b.left \in (-MaxTries * Cardinality(Tasks))..Limit
+    /\ b.limit \in {1, Limit} /\ b.rem \in -(Window + Cardinality(Tasks))..Limit /\ b.left \in (-MaxTries * Cardinality(Tasks))..Limit
     /\ b.out \in 0..Cardinality(Tasks)
     /\ b.exp \in (None..Window) \cup {Inf} /\ b.ra \in (0..Window) \cup {Inf}
     /\ \A i \in 1..Len(b.pend) : b.fut[b.pend[i]] \in {"pending", "cancelled"}

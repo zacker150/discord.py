@@ -232,7 +232,7 @@ def test_who_was_refused_more_often_goes_first():
             users.append((name, token(bucket)))
             async with users[-1][1] as user:
                 for _ in range(refusals):
-                    await user.acquire_again()
+                    await user.acquire_again(0, has_steps=False)
         async with token(bucket):
             tasks = [asyncio.create_task(use(*user)) for user in users]
             await asyncio.sleep(1)

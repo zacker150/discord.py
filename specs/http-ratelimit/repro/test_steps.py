@@ -11,9 +11,7 @@ from typing import List
 
 import pytest
 
-from discord.http import Ratelimit
-
-from harness import FakeDiscord, FakeResponse, bucket_headers, client, ok, run, send, too_many
+from harness import FakeDiscord, FakeResponse, bucket_headers, client, ok, run, send, token, too_many
 from test_repro import now, outcome
 from test_shared import PINS, SEND, route
 
@@ -110,6 +108,38 @@ def test_latest_end_counts():
         assert bucket.expires == pytest.approx(5, abs=0.2)
         assert not bucket._is_unsure
         assert bucket._step == pytest.approx(1, abs=0.1)
+
+    run(main)
+
+
+def test_reply_that_shows_the_steps():
+    """Its headers show that requests are free since then, so one that waits goes at once. The body takes longer."""
+
+    async def main():
+        server = FakeDiscord(5, 5, steps=True)
+        http = client(delayed(server))
+        await http.request(send())
+        await asyncio.sleep(50)
+        start = now()
+        for _ in range(4):
+            server.handle('POST /channels/1/messages')  # another program
+
+        delays = iter([(0, 0.05, 0), (2, 1.5, 5)])  # until Discord has it, until the headers arrive, until the body does
+
+        async def handler(url):
+            there, back, body = next(delays, (0, 0.05, 0))
+            await asyncio.sleep(there)
+            reply = server.handle(url)
+            reply._body_delay = body
+            await asyncio.sleep(back)
+            return reply
+
+        http._HTTPClient__session.handler = handler  # type: ignore
+        first, second = (asyncio.create_task(http.request(send())) for _ in range(2))
+        await asyncio.sleep(3)
+        await http.request(send())
+        assert accepted(server)[-1] - start == pytest.approx(3.5, abs=0.05)
+        await asyncio.gather(first, second)
 
     run(main)
 
@@ -224,6 +254,23 @@ def test_lost_request_frees_its_step():
     run(main)
 
 
+def test_error_after_the_steps_are_over():
+    """The client knows the steps, and all requests are free. Then a request fails without a reply."""
+
+    async def main():
+        server = FakeDiscord(5, 5, steps=True)
+        http = client(delayed(server))
+        await learn(http)
+
+        async def broken(url):
+            raise OSError('connection lost')
+
+        http._HTTPClient__session.handler = broken  # type: ignore
+        assert await outcome(http.request(send())) == 'OSError'
+
+    run(main)
+
+
 def test_slow_requests():
     """Discord counts a request when it arrives, up to 1 s after it was sent. The limiter waits for the reply."""
 
@@ -263,7 +310,10 @@ def test_times_of_a_429_that_differ_a_bit():
     async def main():
         handler, sent = limits(too_many(4.8, bucket_headers(5, 0, 5)), *(ok(5, left, 5) for left in (4, 3, 2, 1, 0)))
         http = client(handler)
-        await asyncio.gather(*(http.request(send()) for _ in range(5)))
+        tasks = [asyncio.create_task(http.request(send())) for _ in range(5)]
+        await asyncio.sleep(1)
+        assert http._buckets['H:1']._step == 0
+        await asyncio.gather(*tasks)
         assert http._buckets['H:1']._step == 0
         assert sent == pytest.approx([0, *[5] * 5], abs=0.05)
 
@@ -290,6 +340,25 @@ def test_bucket_that_changes_its_kind():
     run(main)
 
 
+def test_two_replies_show_that_the_steps_are_gone():
+    """The first one could still be about steps: 5 requests are used, for 5 s. The second one names the same end for 4."""
+
+    async def main():
+        server = FakeDiscord(5, 5, steps=True)
+        http = client(delayed(server))
+        await learn(http)
+        server.steps = False
+        server.buckets['POST /channels/1/messages'] = (3, now() + 5)  # another program
+        http._HTTPClient__session.handler = delayed(server, 0.05, [0.2])  # type: ignore
+        start = now()
+        await asyncio.gather(*(http.request(send()) for _ in range(2)))
+        await http.request(send())
+        assert now() - start == pytest.approx(5, abs=0.2)
+        assert server.count('429') == 0, server.log
+
+    run(main)
+
+
 def full(server, seconds=0.0):
     """Another program has used all requests of channel 1, and ``seconds`` have passed since then."""
     server.buckets['POST /channels/1/messages'] = (0, now() + server.window - seconds)
@@ -305,6 +374,27 @@ def test_refused_request_goes_alone():
         await asyncio.gather(*(http.request(send()) for _ in range(4)))
         assert server.count('429') == 1, server.log
         assert accepted(server) == pytest.approx([1, 6, 6, 6], abs=0.05)
+        await asyncio.sleep(50)
+        start = now()
+        full(server)
+        await http.request(send())  # it works more than once
+        assert now() - start == pytest.approx(1, abs=0.05)
+
+    run(main)
+
+
+def test_two_refused_requests():
+    """Both are refused before the client knows the bucket. One goes at the next step, and the other one doesn't race it."""
+
+    async def main():
+        server = FakeDiscord(5, 5, steps=True)
+        http = client(delayed(server, 0.05))
+        await learn(http)
+        start = now()
+        full(server)
+        await asyncio.gather(*(http.request(send()) for _ in range(2)))
+        assert [round(when - start) for when, _, what in server.log if when >= start and what == '429'] == [0, 0]
+        assert [when - start for when in accepted(server) if when >= start] == pytest.approx([1, 6], abs=0.1)
 
     run(main)
 
@@ -357,6 +447,154 @@ def test_shortest_retry_after():
         full(server, 0.1)
         await client(delayed(server, 0)).request(send())
         assert [when for when, _, _ in server.log] == pytest.approx([0, 0.3], abs=0.02)
+
+    run(main)
+
+
+def test_shortest_retry_after_of_short_steps():
+    """One request is free after 0.05 s, and Discord says 0.3 s. That is still before all of them are free."""
+
+    async def main():
+        server = FakeDiscord(5, 1.25, steps=True)
+        http = client(delayed(server, 0))
+        full(server, 0.2)
+        await asyncio.gather(*(http.request(send()) for _ in range(3)))
+        assert accepted(server) == pytest.approx([0.3, 1.3, 1.3], abs=0.05)
+        assert 0 < http._buckets['H:1']._step <= 0.25
+
+    run(main)
+
+
+def test_rounded_retry_after():
+    """6 requests per 5 s: a step lasts 0.8333 s, and Discord rounds that up."""
+
+    async def main():
+        handler, sent = limits(too_many(0.834, bucket_headers(6, 0, 5)))
+        await client(handler).request(send())
+        assert sent == pytest.approx([0, 0.834], abs=0.01)
+
+    run(main)
+
+
+def test_wrong_proof_of_steps():
+    """The times of a 429 near the end of a fixed window are wrong, and seem to prove short steps. The next reply shows that
+    a step can't be that short. The client forgets it, and uses all tokens at once."""
+
+    async def main():
+        server = FakeDiscord(5, 5)
+        wrong = iter([True])
+
+        async def handler(url):
+            await asyncio.sleep(0.05)
+            reply = too_many(0.3, bucket_headers(5, 0, 0.35)) if next(wrong, False) else server.handle(url)
+            await asyncio.sleep(0.05)
+            return reply
+
+        http = client(handler)
+        await asyncio.gather(*(http.request(send()) for _ in range(5)))
+        assert now() < 1
+        assert server.count('429') == 0, server.log
+
+    run(main)
+
+
+def test_window_that_ends_in_less_than_a_step():
+    """A 429 near the end of a fixed window. `retry_after` is 0.3 s, but all are free after 0.302 s. That is no step."""
+
+    async def main():
+        handler, _ = limits(too_many(0.3, bucket_headers(5, 0, 0.302)))
+        http = client(handler)
+        request = asyncio.create_task(http.request(send()))
+        await asyncio.sleep(0.1)
+        assert http._buckets['H:1']._step == 0
+        await request
+
+    run(main)
+
+
+def test_maximum_after_a_429():
+    """Another program has used 3 requests per 60 s, and the maximum is 30 s. One request can go after 20 s. The other one
+    would have to wait for longer than 30 s, so it raises at once, and doesn't wait until the first one has gone."""
+
+    async def main():
+        server = FakeDiscord(3, 60, steps=True)
+        http = client(delayed(server), max_ratelimit_timeout=30)
+        full(server)
+        first = asyncio.create_task(http.request(send()))
+        await asyncio.sleep(1)
+        assert await outcome(http.request(send())) == 'RateLimited'
+        assert now() == pytest.approx(1, abs=0.01)
+        await first
+        assert accepted(server) == pytest.approx([20], abs=0.2)
+
+    run(main)
+
+
+def test_maximum_and_two_refused_requests():
+    """The same, but Discord refuses both. Only one can use the next step."""
+
+    async def main():
+        server = FakeDiscord(3, 60, steps=True)
+        http = client(delayed(server), max_ratelimit_timeout=30)
+        await learn(http)
+        start = now()
+        full(server)
+        results = await asyncio.gather(*(outcome(http.request(send())) for _ in range(2)))
+        assert sorted(results) == ['RateLimited', 'ok']
+        assert now() - start == pytest.approx(20, abs=0.3)
+
+    run(main)
+
+
+def test_maximum_after_a_refused_request_has_gone():
+    """A request waits for the next token. Then a refused one takes it, because Discord told it to go at this time. The next
+    token after that is over 30 s away, so the first one raises right then."""
+
+    async def main():
+        server = FakeDiscord(3, 90, steps=True)
+        delays = iter([(0, 0, 70), (75, 16, 100)])  # until Discord has it, until the headers arrive, until the body does
+
+        async def handler(url):
+            there, back, body = next(delays, (0, 0, 0))
+            await asyncio.sleep(there)
+            reply = server.handle(url)
+            reply._body_delay = body
+            await asyncio.sleep(back)
+            return reply
+
+        http = client(delayed(server), max_ratelimit_timeout=30)
+        await learn(http)
+        await asyncio.sleep(200)
+        http._HTTPClient__session.handler = handler  # type: ignore
+        start = now()
+        full(server)
+        refused, slow = (asyncio.create_task(http.request(send())) for _ in range(2))
+        await asyncio.sleep(92)
+        assert await outcome(http.request(send())) == 'RateLimited'
+        assert now() - start == pytest.approx(100, abs=0.1)
+        await asyncio.gather(refused, slow)
+
+    run(main)
+
+
+def test_maximum_after_a_merge():
+    """The same, but meanwhile the limiter of the refused request was merged into the one where the other request waits."""
+
+    async def main():
+        http = client(lambda url: None, max_ratelimit_timeout=30)  # type: ignore
+        old, new = http.get_ratelimit('old'), http.get_ratelimit('new')
+        refused, slow, waits = token(old), token(new), token(new)
+        await refused.acquire()
+        await slow.acquire()
+        new.limit, new._step, new.expires = 3, 30, now() + 55
+        retry = asyncio.create_task(refused.acquire_again(10, has_steps=True))
+        waiting = asyncio.create_task(outcome(waits.acquire()))
+        await asyncio.sleep(1)
+        old.merge_into(new)
+        assert await waiting == 'RateLimited'
+        assert now() == pytest.approx(10, abs=0.01)
+        await retry
+        assert new.outgoing == 2
 
     run(main)
 
@@ -420,7 +658,7 @@ def test_maximum_and_a_request_on_its_way():
 
 
 def test_cancelled_refused_request():
-    """The refused request is cancelled while it waits for the next step. The next one in the queue goes instead."""
+    """The refused request is cancelled while it waits for the next step. The others still wait until all are free."""
 
     async def main():
         server = FakeDiscord(5, 5, steps=True)
@@ -428,12 +666,28 @@ def test_cancelled_refused_request():
         full(server)
         tasks = [asyncio.create_task(outcome(http.request(send()))) for _ in range(3)]
         await asyncio.sleep(0.5)
+        assert http._buckets['H:1']._step == pytest.approx(1, abs=0.01)  # the body of the 429 has shown it
         tasks[0].cancel()
         assert await asyncio.gather(*tasks) == ['CancelledError', 'ok', 'ok']
-        assert accepted(server)[0] == pytest.approx(1, abs=0.02)
+        assert accepted(server) == pytest.approx([5, 5], abs=0.05)
         assert server.count('429') == 1, server.log
         await asyncio.sleep(1000)
         assert http._buckets['H:1'].is_inactive()
+        start = now()
+        full(server)
+        await http.request(send())  # the next one can do the same
+        assert now() - start == pytest.approx(1, abs=0.05)
+
+    run(main)
+
+
+def test_one_request_is_all_requests():
+    """The body of a 429 names a bit less than its headers. In a bucket for a single request that can't be a step."""
+
+    async def main():
+        handler, sent = limits(too_many(4.8, bucket_headers(1, 0, 5)), ok(1, 0, 5))
+        await client(handler).request(send())
+        assert sent == pytest.approx([0, 5], abs=0.02)
 
     run(main)
 
@@ -449,28 +703,6 @@ def test_routes_that_share_a_bucket(steps):
         await asyncio.gather(*(http.request(route(kind)) for kind in (SEND, PINS) for _ in range(8)))
         assert server.count('429') == 0, server.log
         assert accepted(server)[-1] == pytest.approx(11 if steps else 15, abs=0.3)
-
-    run(main)
-
-
-def test_reopened_client_knows_the_steps():
-    """The client gets a new event loop. Requests go on with the steps where they were."""
-
-    async def main():
-        server = FakeDiscord(5, 5, steps=True)
-        http = client(delayed(server))
-        await learn(http)
-        start = now()
-        await asyncio.gather(*(http.request(send()) for _ in range(5)))
-        await asyncio.sleep(1.5)
-        bucket = http._buckets['H:1'].reopen()
-        assert isinstance(bucket, Ratelimit)
-        assert bucket.remaining == 1
-        http._buckets['H:1']._timer.cancel()
-        http._buckets['H:1'] = bucket
-        await asyncio.gather(*(http.request(send()) for _ in range(3)))
-        assert now() - start == pytest.approx(3, abs=0.2)
-        assert server.count('429') == 0, server.log
 
     run(main)
 

@@ -576,7 +576,8 @@ def test_window_without_times():
     run(main)
 
 
-def test_no_reset_header_and_a_wrong_reset_after():
+@pytest.mark.parametrize('tick', [0, 1 / 64], ids=['exact clock', 'coarse clock'])
+def test_no_reset_header_and_a_wrong_reset_after(tick):
     """Discord's clock is never named, and one reply has an absurd time. The next request was answered later: it is right."""
 
     async def main():
@@ -590,11 +591,10 @@ def test_no_reset_header_and_a_wrong_reset_after():
         http = client(delayed(server, [0.02], remove))
         for _ in range(12):
             await http.request(send())
-            await asyncio.sleep(0.01)
         assert now() < 11
         assert server.count('429') == 0, server.log
 
-    run(main)
+    run(main, tick=tick)
 
 
 def test_route_moves_to_a_bucket_that_has_tokens():
@@ -638,7 +638,8 @@ WRONG = {
 
 @pytest.mark.parametrize('number', [1, 3])
 @pytest.mark.parametrize('wrong', WRONG.values(), ids=WRONG)
-def test_one_wrong_reply(wrong, number):
+@pytest.mark.parametrize('tick', [0, 1 / 64], ids=['exact clock', 'coarse clock'])
+def test_one_wrong_reply(wrong, number, tick):
     """One reply names wrong times. Later ones are right, so nothing changes: 5 requests every 5 s and no 429."""
 
     async def main():
@@ -657,6 +658,35 @@ def test_one_wrong_reply(wrong, number):
             await http.request(send())
         await asyncio.gather(*(http.request(send()) for _ in range(26)))
         assert now() < 26
+        assert server.count('429') == 0, server.log
+
+    run(main, tick=tick)
+
+
+def test_late_reply_and_another_program():
+    """In the new window, 2 requests of another program and 3 of ours use the bucket up. The late reply frees no token."""
+
+    async def main():
+        server = FakeDiscord(5, 5)
+        delays = iter([0.0, 2.0, 0.0])
+
+        async def handler(url):
+            reply = server.handle(url)
+            await asyncio.sleep(next(delays, 1.0))
+            return reply
+
+        http = client(handler)
+
+        async def at(when):
+            await asyncio.sleep(when)
+            await http.request(send())
+
+        calls = [asyncio.ensure_future(at(when)) for when in (0, 4, 5.1, 5.2, 5.2, 5.3)]
+        await asyncio.sleep(5.05)
+        for _ in range(2):  # the other program
+            server.take(server.bucket_of('POST /channels/1/messages')[1])
+        await asyncio.gather(*calls)
+        assert server.count('ok') == 6
         assert server.count('429') == 0, server.log
 
     run(main)
@@ -785,5 +815,116 @@ def test_request_without_headers_keeps_its_token():
         await asyncio.sleep(0.4)
         assert calls == 6  # 5 in the new window, and one waits
         await asyncio.gather(*tasks)
+
+    run(main)
+
+
+def test_lowest_number_counts():
+    """Another program shares the window. The reply that says "0 left" overtakes the one that says "2 left"."""
+
+    async def main():
+        server = FakeDiscord(3, 5)
+        delays = iter([0.0, 8.0, 1.0, 0.1, 0.0])
+
+        async def handler(url):
+            reply, delay = server.handle(url), next(delays)
+            await asyncio.sleep(delay)
+            return reply
+
+        http = client(handler)
+        await http.request(send())
+        slow = asyncio.create_task(http.request(send()))  # its reply is about the first window, and arrives at 8 s
+        await asyncio.sleep(5.5)
+        first = asyncio.create_task(http.request(send()))
+        await asyncio.sleep(0.1)
+        server.handle('POST /channels/1/messages')  # the other program
+        await http.request(send())
+        await asyncio.gather(first, slow)
+        await http.request(send())
+        assert server.count('429') == 0, server.log
+
+    run(main)
+
+
+def test_cancelled_after_a_502():
+    """Two requests reach Discord in the next window. It counts the first one, which gets a 502 and is cancelled, and the
+    other one is slow. So only 3 of 5 tokens are left."""
+
+    async def main():
+        server = FakeDiscord(5, 5)
+        delays = iter([0.0, 0.2, 3.0])
+
+        async def handler(url):
+            delay = next(delays, 0.0)
+            await asyncio.sleep(delay)
+            reply = server.handle(url)
+            return FakeResponse(502, reply.headers, {}) if delay == 0.2 else reply
+
+        http = client(handler)
+        await http.request(send())
+        await asyncio.sleep(4.9)
+        broken, slow = (asyncio.create_task(http.request(send())) for _ in range(2))
+        await asyncio.sleep(0.5)
+        broken.cancel()
+        await asyncio.gather(slow, *(http.request(send()) for _ in range(4)))
+        assert server.count('429') == 0, server.log
+
+    run(main)
+
+
+def test_cancelled_after_a_late_502():
+    """A 502 is about the last window, so its token is free in this one, also if the request is cancelled before its retry."""
+
+    async def main():
+        server = FakeDiscord(2, 5)
+        delays = iter([0.0, 6.0, 0.0, 0.0])
+
+        async def handler(url):
+            reply, delay = server.handle(url), next(delays)
+            await asyncio.sleep(delay)
+            return FakeResponse(502, reply.headers, {}) if delay else reply
+
+        http = client(handler)
+        await http.request(send())
+        slow = asyncio.create_task(http.request(send()))
+        await asyncio.sleep(5.5)
+        await http.request(send())
+        await asyncio.sleep(1)
+        slow.cancel()
+        await http.request(send())
+        assert now() < 7
+        assert server.count('429') == 0, server.log
+
+    run(main)
+
+
+def test_reset_header_is_text():
+    async def main():
+        async def handler(url):
+            return FakeResponse(200, {**bucket_headers(5, 4, 1), 'X-Ratelimit-Reset': 'soon'}, {'ok': True})
+
+        assert await outcome(client(handler).request(send())) == 'ok'
+
+    run(main)
+
+
+def answers(server):
+    async def handler(url):
+        return server.handle(url)
+
+    return handler
+
+
+def test_bucket_that_was_used_lately_stays():
+    """Only a bucket that nobody has used for 5 minutes can be removed: it still knows the limit."""
+
+    async def main():
+        http = client(answers(FakeDiscord(5, 5)))
+        await http.request(send())
+        await asyncio.sleep(400)
+        assert http._buckets['H:1'].is_inactive()
+        await http.request(send())
+        await asyncio.sleep(200)
+        assert not http._buckets['H:1'].is_inactive()
 
     run(main)

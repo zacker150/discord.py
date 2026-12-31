@@ -20,7 +20,9 @@ M = [
         'judge: no comparison at all',
         [("        if window is None or known is None:\n            return 'unknown'\n", "        return 'unknown'\n")],
     ),
-    ('judge: nothing is news', [('        is_news = sent > self._since\n', '        is_news = False\n')]),
+    ('judge: nothing is news', [('        is_news = sent >= self._since\n', '        is_news = False\n')]),
+    ('judge: sent in the same moment is no news', [('is_news = sent >= self._since', 'is_news = sent > self._since')]),
+    ('update: sent in the same moment is no news', [('(sent < self._since or', '(sent <= self._since or')]),
     (
         'judge: older reply is used',
         [
@@ -121,9 +123,9 @@ M = [
     ('StaleReset: no max()', [('            expires = max(expires, self.expires)\n', '            pass\n')]),
     (
         'update: a wrong end stays for good',
-        [('elif self.expires is not None and (sent <= self._since or expires <= now):', 'elif self.expires is not None:')],
+        [('elif self.expires is not None and (sent < self._since or expires <= now):', 'elif self.expires is not None:')],
     ),
-    ('update: reply without times ends the window', [('(sent <= self._since or expires <= now)', 'sent <= self._since')]),
+    ('update: reply without times ends the window', [('(sent < self._since or expires <= now)', 'sent < self._since')]),
     (
         'update: time of the news is not stored',
         [('        self._since = now\n        self._quota = None\n', '        self._quota = None\n')],
@@ -161,7 +163,7 @@ M = [
     ),
     (
         'reset: time is not stored',
-        [('        self.expires = None\n        self._since = time.monotonic()\n', '        self.expires = None\n')],
+        [('        self.expires = None\n        self._since = self._loop.time()\n', '        self.expires = None\n')],
     ),
     ('reset: many ask after an unsure window', [('self._is_unsure, self._quota = False, 1', 'self._is_unsure = False')]),
     (
@@ -200,7 +202,7 @@ M = [
     ),
     (
         'release: earlier late reply still counts',
-        [('token.sent, token.is_unused = time.monotonic(), False', 'token.sent = time.monotonic()')],
+        [('token.sent, token.is_unused = loop.time(), False', 'token.sent = loop.time()')],
     ),
     (
         '_wake: cancelled ones count',
@@ -225,12 +227,12 @@ M = [
         'retry: waits for the window that is there after the body',
         [
             (
-                'reset_after = 0.0 if reset_at is None else reset_at - time.monotonic()',
+                'reset_after = 0.0 if reset_at is None else reset_at - loop.time()',
                 'reset_after = 0.0 if reset_at is None else ratelimit.time_left()',
             )
         ],
     ),
-    ('retry: length measured before the body', [('reset_at - time.monotonic()', 'reset_at - token.sent')]),
+    ('retry: length measured before the body', [('reset_at - loop.time()', 'reset_at - token.sent')]),
     (
         'merge: duplicate stays',
         [
@@ -275,13 +277,12 @@ M = [
         'hash change: old key stays',
         [
             (
-                '                                    if self._buckets.get(key) is ratelimit:\n                                        del self._buckets[key]\n',
+                '                                    if self._buckets.get(key) is token.ratelimit:\n                                        del self._buckets[key]\n',
                 '',
             )
         ],
     ),
-    ('hash change: other limiter removed', [('if self._buckets.get(key) is ratelimit:', 'if key in self._buckets:')]),
-    ('reopen: old remaining', [('            new.remaining = new._left = new.limit\n', '            pass\n')]),
+    ('hash change: other limiter removed', [('if self._buckets.get(key) is token.ratelimit:', 'if key in self._buckets:')]),
     ('ResetErrno: Windows numbers not retried', [('e.errno in (54, 10054) or (reset and', '(reset and')]),
     (
         'update: no _wake()',
@@ -337,8 +338,8 @@ M = [
         'GlobalOverlap: later reply wins',
         [
             (
-                'self._global_until = max(self._global_until, time.monotonic() + retry_after)',
-                'self._global_until = time.monotonic() + retry_after',
+                'self._global_until = max(self._global_until, loop.time() + retry_after)',
+                'self._global_until = loop.time() + retry_after',
             )
         ],
     ),
@@ -346,8 +347,8 @@ M = [
         'GlobalIgnored: gate checked on first try only',
         [
             (
-                '                while self._global_until > time.monotonic():',
-                '                while tries == 0 and self._global_until > time.monotonic():',
+                '                while self._global_until > loop.time():',
+                '                while tries == 0 and self._global_until > loop.time():',
             )
         ],
     ),
@@ -355,8 +356,8 @@ M = [
         'Global: looked at only once',
         [
             (
-                '                while self._global_until > time.monotonic():',
-                '                if self._global_until > time.monotonic():',
+                '                while self._global_until > loop.time():',
+                '                if self._global_until > loop.time():',
             )
         ],
     ),
@@ -377,7 +378,7 @@ M = [
             )
         ],
     ),
-    ('global limit lasts as long as the bucket wait', [('time.monotonic() + retry_after)', 'time.monotonic() + delay)')]),
+    ('global limit lasts as long as the bucket wait', [('loop.time() + retry_after)', 'loop.time() + delay)')]),
     ('ResetErrno: POST retried too', [("(reset and method in ('GET', 'DELETE'))", 'reset')]),
     ('ResetErrno: cause not looked at', [(' or isinstance(e.__cause__, ConnectionResetError)', '')]),
     ('EndlessDelay: retry_after None not checked', [(' or retry_after is None:', ':')]),
@@ -399,24 +400,6 @@ M = [
             )
         ],
     ),
-    ('reopen: not done', [('        if self._buckets_loop is not loop:', '        if False:')]),
-    (
-        'reopen: everything forgotten',
-        [('        new = copy.copy(self)\n', '        new = Ratelimit(self._max_ratelimit_timeout)\n')],
-    ),
-    ('reopen: old loop', [('        new._loop = asyncio.get_running_loop()\n', '')]),
-    ('reopen: old queue', [('        new._pending_requests = []\n        new._quota', '        new._quota')]),
-    ('reopen: old outgoing', [('        new.outgoing = 0\n', '')]),
-    ('reopen: no timer', [('            new._start_window()\n', '            pass\n')]),
-    (
-        'reopen: shared object split',
-        [
-            (
-                '{key: reopened[bucket] for key, bucket in self._buckets.items()}',
-                '{key: bucket.reopen() for key, bucket in self._buckets.items()}',
-            )
-        ],
-    ),
     (
         'body read before headers are used',
         [
@@ -434,12 +417,12 @@ M = [
         'global wait before the token',
         [
             (
-                '                # The global rate limit can be extended while we wait for it\n                while self._global_until > time.monotonic():\n                    await asyncio.sleep(self._global_until - time.monotonic())\n\n',
+                '                # The global rate limit can be extended while we wait for it\n                while self._global_until > loop.time():\n                    await asyncio.sleep(self._global_until - loop.time())\n\n',
                 '',
             ),
             (
                 '        async with _RatelimitToken(ratelimit) as token:\n',
-                '        # The global rate limit can be extended while we wait for it\n        while self._global_until > time.monotonic():\n            await asyncio.sleep(self._global_until - time.monotonic())\n\n        async with _RatelimitToken(ratelimit) as token:\n',
+                '        # The global rate limit can be extended while we wait for it\n        while self._global_until > loop.time():\n            await asyncio.sleep(self._global_until - loop.time())\n\n        async with _RatelimitToken(ratelimit) as token:\n',
             ),
         ],
     ),
@@ -459,16 +442,6 @@ M = [
     (
         'merge: time of the last request forgotten',
         [('        other._last_request = max(other._last_request, self._last_request)\n', '')],
-    ),
-    (
-        'refused: sleeps beside the limiter',
-        [
-            (
-                '                            if is_refused:\n                                await token.acquire_again()\n',
-                '',
-            ),
-            ('if not is_refused or retry_after > window + 0.01:', 'if True:'),
-        ],
     ),
     ('refused: goes to the end of the queue', [('(refusals - 1, number)', '(0, next(self._numbers))')]),
     ('refused: every refused request is alike', [('(refusals - 1, number)', '(-1, number)')]),
@@ -506,15 +479,8 @@ M = [
     ),
     ('no head start for the refused requests of others', [('(0.0 if self._is_unsure else 0.01)', '0.0')]),
     ('head start after a refusal too', [('(0.0 if self._is_unsure else 0.01)', '0.01')]),
-    ('reopen: old quota', [('        new._quota = None\n', '')]),
     ('judge: rounded times make two windows one', [('>= known.end - 0.005 or', '>= known.end or')]),
     ('parse: a full bucket has used nothing', [('max(used, 1)) if', 'used) if')]),
-    (
-        'steps: never used',
-        [('        return self._step > 0 and self.expires is not None and (', '        return False and (')],
-    ),
-    ('steps: used although others are there', [('(self._can_retry or not self._is_unsure)', 'True')]),
-    ('steps: refused request waits for all', [('(self._can_retry or not self._is_unsure)', 'not self._is_unsure')]),
     (
         'steps: requests on their way forgotten',
         [('self.remaining = self.limit - max(steps, 0) - self.outgoing', 'self.remaining = self.limit - max(steps, 0)')],
@@ -523,8 +489,8 @@ M = [
         'steps: rounded down',
         [
             (
-                'steps = math.ceil((self.expires - time.monotonic() - 0.01) / self._step)',
-                'steps = math.floor((self.expires - time.monotonic() - 0.01) / self._step)',
+                'steps = math.ceil((self.expires - self._loop.time() - 0.01) / self._step)',
+                'steps = math.floor((self.expires - self._loop.time() - 0.01) / self._step)',
             )
         ],
     ),
@@ -593,16 +559,6 @@ M = [
         [('        self._step = (reset_after - retry_after) / (self.limit - 1) if has_steps else 0.0\n', '')],
     ),
     ('refuse: any difference is a step', [('(self.limit - 1) if has_steps else 0.0', '(self.limit - 1)')]),
-    ('refuse: every 429 allows a retry', [('        self._can_retry = is_first\n', '        self._can_retry = True\n')]),
-    (
-        'refuse: timer stays',
-        [('        self._can_retry = is_first\n        self._start_window()\n', '        self._can_retry = is_first\n')],
-    ),
-    (
-        'refuse: one request is all requests',
-        [('        if self.expires is None or self.limit == 1:\n', '        if self.expires is None:\n')],
-    ),
-    ('refuse: window is over', [('        if self.expires is None or self.limit == 1:\n', '        if self.limit == 1:\n')]),
     (
         'refused: goes before its own time is over',
         [('                                if early > 0:\n', '                                if False:\n')],
@@ -633,7 +589,6 @@ M = [
             )
         ],
     ),
-    ('acquire: permission to retry stays', [('        self.ratelimit._can_retry = False\n', '')]),
     (
         '429: waits for all requests',
         [('max(retry_after, reset_after) if is_global else retry_after', 'max(retry_after, reset_after)')],
@@ -660,6 +615,119 @@ M = [
             )
         ],
     ),
+    (
+        'restart: old limiters stay',
+        [('        self._buckets = {}\n        self._global_until = 0.0\n', '        self._global_until = 0.0\n')],
+    ),
+    (
+        'restart: old global limit stays',
+        [('        self._buckets = {}\n        self._global_until = 0.0\n', '        self._buckets = {}\n')],
+    ),
+    (
+        'refused: sleeps beside the limiter',
+        [
+            (
+                '                                await token.acquire_again(retry_after, has_steps=has_steps)\n',
+                '                                pass\n',
+            ),
+            ('if not is_refused or retry_after > window + 0.01:', 'if True:'),
+        ],
+    ),
+    (
+        'steps: never used',
+        [('        return self._step > 0 and self.expires is not None and not self._is_unsure\n', '        return False\n')],
+    ),
+    (
+        'steps: used although others are there',
+        [(' and self.expires is not None and not self._is_unsure\n', ' and self.expires is not None\n')],
+    ),
+    (
+        'steps: used without a window',
+        [
+            (
+                '        return self._step > 0 and self.expires is not None and not self._is_unsure\n',
+                '        return self._step > 0 and not self._is_unsure\n',
+            )
+        ],
+    ),
+    (
+        'retry: refused request waits for all',
+        [('if has_steps and refusals == 0 and not ratelimit._is_retrying:', 'if False:')],
+    ),
+    ('retry: also after a second refusal', [('if has_steps and refusals == 0 and not', 'if has_steps and not')]),
+    ('retry: several at once', [(' and refusals == 0 and not ratelimit._is_retrying:', ' and refusals == 0:')]),
+    ('retry: also in a window', [('if has_steps and refusals == 0', 'if refusals == 0')]),
+    ('retry: never again', [('                ratelimit._is_retrying = False\n', '                pass\n')]),
+    (
+        'retry: never again after a cancellation',
+        [
+            (
+                '            ratelimit._is_retrying = True\n            try:\n                await asyncio.sleep(retry_after)\n            finally:\n                ratelimit._is_retrying = False\n',
+                '            ratelimit._is_retrying = True\n            await asyncio.sleep(retry_after)\n            ratelimit._is_retrying = False\n',
+            )
+        ],
+    ),
+    (
+        'retry: asks for a token',
+        [
+            (
+                '                ratelimit._is_retrying = False\n            self._take()\n',
+                '                ratelimit._is_retrying = False\n            await self.acquire()\n',
+            )
+        ],
+    ),
+    (
+        'retry: the others wait for too long',
+        [
+            (
+                '            # Then the others have to wait for one more step, and that can be too long\n            self.ratelimit._wake()\n',
+                '',
+            )
+        ],
+    ),
+    (
+        'retry: only the old limiter knows',
+        [
+            (
+                '            # Then the others have to wait for one more step, and that can be too long\n            self.ratelimit._wake()\n',
+                '            ratelimit._wake()\n',
+            )
+        ],
+    ),
+    ('refuse: one request is all requests', [('        if self.limit == 1:\n            return False\n', '')]),
+    ('refuse: a step is never shorter than 0.3 s', [('max(reset_after / self.limit, 0.3)', 'reset_after / self.limit')]),
+    ('refuse: 0.3 s until the end prove a step', [('0.3), reset_after - 0.01) + 0.005', '0.3), reset_after) + 0.005')]),
+    (
+        'refuse: 0.3 s prove a step',
+        [
+            (
+                'min(max(reset_after / self.limit, 0.3), reset_after - 0.01) + 0.005',
+                'max(reset_after / self.limit, 0.3) + 0.005',
+            )
+        ],
+    ),
+    ('refuse: no tolerance', [('reset_after - 0.01) + 0.005\n', 'reset_after - 0.01)\n')]),
+    (
+        'update: steps that are too short stay',
+        [
+            (
+                "        if meaning != 'same' and window is not None and window.shortest_step > self._step + 0.005:\n",
+                '        if False:\n',
+            )
+        ],
+    ),
+    (
+        'update: steps not counted',
+        [('        self._count_steps()\n        self._start_window()\n', '        self._start_window()\n')],
+    ),
+    ('left: last number counts', [('self._left = min(self._left, left)', 'self._left = left')]),
+    (
+        'is_inactive: time of the last request is not stored',
+        [('        self.ratelimit._last_request = self.ratelimit._loop.time()\n', '')],
+    ),
+    ('parse: times that are no numbers', [('except (KeyError, ValueError):', 'except KeyError:')]),
+    ('release: a late 5xx counts as used', [('is_late or response.status == 429', 'response.status == 429')]),
+    ('release: a 5xx never counts as used', [('is_late or response.status == 429', 'is_late or response.status >= 429')]),
 ]
 
 
