@@ -60,6 +60,7 @@ from .cooldowns import (
     CooldownMapping,
     DynamicCooldownMapping,
     MaxConcurrency,
+    _called_limiter,
     _invocation,
     _run_as,
     _Slot,
@@ -270,14 +271,13 @@ def wrap_callback(coro: Callable[P, Coro[T]], /) -> Callable[P, Coro[Optional[T]
 class _Invocation:
     """One invocation of a command. It owns one max_concurrency slot, and gives it back at the end if nobody did before."""
 
-    __slots__ = ('command', 'ctx', 'slot', 'releasing', '_previous')
+    __slots__ = ('command', 'ctx', 'slot', '_previous')
 
     def __init__(self, command: Command[Any, ..., Any], ctx: Context[Any]) -> None:
         # None after the end, since tasks that were started meanwhile keep the invocation
         self.command: Optional[Command[Any, ..., Any]] = command
         self.ctx: Optional[Context[Any]] = ctx
         self.slot: Optional[_Slot] = None
-        self.releasing: bool = False
         self._previous: Optional[_Invocation] = None
 
     async def __aenter__(self) -> Self:
@@ -298,7 +298,7 @@ class _Invocation:
         if self.ctx is not None:
             ctx, self.ctx = self.ctx, None
             try:
-                await self.release(ctx)
+                await self.release(ctx.message)
             finally:
                 self.command = None
 
@@ -308,7 +308,11 @@ class _Invocation:
 
     def needs_slot(self, limiter: Optional[MaxConcurrency], message: Union[Message, Context[Any]]) -> bool:
         """Whether a slot that is acquired now, or a call of Command.prepare, is the one of this invocation."""
-        if self.ctx is None or self.has_slot or self.command._max_concurrency is not limiter:  # type: ignore
+        if self.has_slot:
+            return False
+        if limiter is not None and limiter is _called_limiter.get():
+            return True
+        if self.ctx is None or self.command._max_concurrency is not limiter:  # type: ignore
             return False
         return self.ctx.message == (message.message if isinstance(message, Context) else message)
 
@@ -322,23 +326,23 @@ class _Invocation:
 
     async def acquire(self, limiter: MaxConcurrency, ctx: Context[Any]) -> None:
         before = self.slot
-        with _run_as(self):
+        with _run_as(self, limiter):
             await limiter.acquire(ctx)
         if self.slot is before:
             # A subclass that does not call the acquire of MaxConcurrency
             self.slot = _Slot(limiter, None, None, self)
-            if self.ctx is None:
-                await self.release(ctx)
+        if self.ctx is None:
+            await self.release(ctx)
 
-    async def release(self, ctx: Context[Any]) -> None:
-        if self.has_slot:
-            self.releasing = True
-            try:
-                with _run_as(self):
-                    await self.slot.limiter.release(ctx.message)  # type: ignore
-            finally:
-                self.releasing = False
-                self.slot = None
+    async def release(self, message: Union[Message, Context[Any]]) -> None:
+        try:
+            if self.has_slot:
+                limiter = self.slot.limiter  # type: ignore
+                with _run_as(self, limiter):
+                    await limiter.release(message)
+        finally:
+            # Also if it was released by hand, since tasks that were started meanwhile keep the invocation
+            self.slot = None
 
 
 def hooked_wrapped_callback(
@@ -1057,7 +1061,8 @@ class Command(_BaseCommand, Generic[CogT, P, T]):
                 await self._prepare(ctx, invocation)
                 if invocation.slot is not None:
                     # Whoever called this has to release it
-                    invocation.slot.invocation, invocation.slot = outer, None
+                    invocation.slot.message, invocation.slot.invocation = ctx.message, outer
+                    invocation.slot = None
             finally:
                 await invocation.end()
 

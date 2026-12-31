@@ -114,9 +114,12 @@ This is what each name in `Fixed` stands for.
   `Command.invoke`, `Group.invoke` and `_invoke_with_namespace` run as an `_Invocation`. A context variable says which
   one runs, not the `Context`: a hook, callback or override of `prepare` can invoke other commands with the same
   `Context`. The first slot of the command's own limiter that is acquired for the invocation is its own, no matter if
-  `Command.prepare` or an override acquired it, and in which task. Slots that a check acquires are not. When the
+  `Command.prepare` or an override acquired it, and in which task. Slots that a check acquires are not. When
+  `Command.prepare` calls `acquire`, a subclass can give the base class something else than the `Context`, for example
+  another message or the author. The slot is the one of the invocation then, too. When the
   invocation ends, it gives its slot back if nobody did before. If the slot only comes after that, because a task that
-  an override started was still waiting, it is given back at once. After the end the invocation keeps no `Context`.
+  an override started was still waiting or was still busy with the checks, it is given back at once. After the end the
+  invocation keeps no `Context`.
   A call of `Command.prepare` that is not the one of the running invocation, for example in a hook, a check or for
   another `Context`, gives the slot to its caller, who has to release it.
   The slot of an invocation belongs to its `Context`. Only this `Context`, its message or the end of the invocation
@@ -178,8 +181,10 @@ repository with `python -m pytest tests`.
   `contextvars.Context`, has to release the slot itself. The invocation only gives back what was acquired for its own
   `Context`, and finds it with a context variable.
 - An override of `prepare` that calls `acquire` itself, on a subclass of `MaxConcurrency` whose `acquire` does not call
-  the one of the base class, has to release the slot itself. The library does not learn of that call. With the library's
-  own `prepare`, such a subclass gets its slots back.
+  the one of the base class or gives it another message, has to release the slot itself. The library does not learn of
+  that slot. With the library's own `prepare`, such subclasses get their slots back.
+- An override of `prepare` can go on in a task of its own after the invocation has ended, and only then call `acquire`
+  or `super().prepare`. Such a slot stays taken until the override releases it.
 - `release` with the bare message of a use without a slot can free a slot that somebody acquired by hand under the same
   key. With the `Context` it can not, if the command has this limiter.
 - If `acquire` is called by hand and refuses, a `release` after it can also free a slot that somebody else acquired by
