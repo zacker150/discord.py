@@ -153,6 +153,11 @@ Starting up and loading members:
   and request them again after the session is resumed.
 - Dispatch the event of a guild that arrives after :func:`on_ready` if its members
   can't be requested, and request them again after the session is resumed.
+- Call :func:`on_guild_join` once for each guild that the client joins, also before
+  :func:`on_ready`, or if a new session starts while its members load.
+- Don't call :func:`on_guild_join` for other guilds, or :func:`on_guild_available`
+  for one that became unavailable while its members loaded. Call neither for one
+  that the client left meanwhile.
 
 .. _vp2p7p1:
 

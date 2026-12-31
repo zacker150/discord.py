@@ -40,6 +40,7 @@ from typing import (
     TypeVar,
     Coroutine,
     Sequence,
+    Set,
     Generic,
     Tuple,
     Deque,
@@ -331,6 +332,8 @@ class ConnectionState(Generic[ClientT]):
         self._guilds: Dict[int, Guild] = {}
         if views:
             self._view_store: ViewStore = ViewStore(self)
+            # Those whose on_guild_join is still to come, even if a new session starts before that
+            self._joined_guilds: Set[int] = set()
 
         self._voice_clients: Dict[int, VoiceProtocol] = {}
 
@@ -693,10 +696,7 @@ class ConnectionState(Generic[ClientT]):
                     future = await self.chunk_guild(guild, wait=False)
                     states.append((guild, future))
                 else:
-                    if guild.unavailable is False:
-                        self.dispatch('guild_available', guild)
-                    else:
-                        self.dispatch('guild_join', guild)
+                    self._announce_guild(guild)
 
             for guild, future in states:
                 timeout = self._chunk_timeout(guild)
@@ -706,10 +706,7 @@ class ConnectionState(Generic[ClientT]):
                 except asyncio.TimeoutError:
                     _log.warning('Shard ID %s timed out waiting for chunks for guild_id %s.', guild.shard_id, guild.id)
 
-                if guild.unavailable is False:
-                    self.dispatch('guild_available', guild)
-                else:
-                    self.dispatch('guild_join', guild)
+                self._announce_guild(guild)
 
         except asyncio.CancelledError:
             pass
@@ -1367,7 +1364,18 @@ class ConnectionState(Generic[ClientT]):
     def _chunk_timeout(self, guild: Guild) -> float:
         return max(5.0, (guild.member_count or 0) / 10000)
 
-    async def _chunk_and_dispatch(self, guild, unavailable):
+    def _announce_guild(self, guild: Guild) -> None:
+        # The guild may have changed while its members were loading. If a new session has replaced it,
+        # then its next GUILD_CREATE leads to the event.
+        if self._get_guild(guild.id) is not guild:
+            return
+        if guild.id in self._joined_guilds:
+            self._joined_guilds.remove(guild.id)
+            self.dispatch('guild_join', guild)
+        elif not guild.unavailable:
+            self.dispatch('guild_available', guild)
+
+    async def _chunk_and_dispatch(self, guild: Guild) -> None:
         timeout = self._chunk_timeout(guild)
 
         async def load() -> None:
@@ -1378,10 +1386,7 @@ class ConnectionState(Generic[ClientT]):
         except asyncio.TimeoutError:
             _log.warning('Somehow timed out waiting for chunks for guild ID %s.', guild.id)
 
-        if unavailable is False:
-            self.dispatch('guild_available', guild)
-        else:
-            self.dispatch('guild_join', guild)
+        self._announce_guild(guild)
 
     def _add_ready_state(self, guild: Guild) -> bool:
         try:
@@ -1398,6 +1403,8 @@ class ConnectionState(Generic[ClientT]):
             # joined a guild with unavailable == True so..
             return
 
+        if unavailable is not False and self._get_guild(int(data['id'])) is None:
+            self._joined_guilds.add(int(data['id']))
         guild = self._get_create_guild(data)
 
         request = self._chunk_requests.get(guild.id)
@@ -1410,14 +1417,10 @@ class ConnectionState(Generic[ClientT]):
 
         # check if it requires chunking
         if self._guild_needs_chunking(guild):
-            asyncio.create_task(self._chunk_and_dispatch(guild, unavailable))
+            asyncio.create_task(self._chunk_and_dispatch(guild))
             return
 
-        # Dispatch available if newly available
-        if unavailable is False:
-            self.dispatch('guild_available', guild)
-        else:
-            self.dispatch('guild_join', guild)
+        self._announce_guild(guild)
 
     def parse_guild_update(self, data: gw.GuildUpdateEvent) -> None:
         guild = self._get_guild(int(data['id']))
@@ -1448,6 +1451,7 @@ class ConnectionState(Generic[ClientT]):
             )
 
         self._remove_guild(guild)
+        self._joined_guilds.discard(guild.id)
         self.dispatch('guild_remove', guild)
 
     def parse_guild_ban_add(self, data: gw.GuildBanAddEvent) -> None:
@@ -2015,10 +2019,7 @@ class AutoShardedConnectionState(ConnectionState[ClientT]):
                     future = await self.chunk_guild(guild, wait=False)
                     states.append((guild, future))
                 else:
-                    if guild.unavailable is False:
-                        self.dispatch('guild_available', guild)
-                    else:
-                        self.dispatch('guild_join', guild)
+                    self._announce_guild(guild)
 
             for guild, future in states:
                 timeout = self._chunk_timeout(guild)
@@ -2028,10 +2029,7 @@ class AutoShardedConnectionState(ConnectionState[ClientT]):
                 except asyncio.TimeoutError:
                     _log.warning('Shard ID %s timed out waiting for chunks for guild_id %s.', guild.shard_id, guild.id)
 
-                if guild.unavailable is False:
-                    self.dispatch('guild_available', guild)
-                else:
-                    self.dispatch('guild_join', guild)
+                self._announce_guild(guild)
 
         except asyncio.CancelledError:
             pass
@@ -2049,8 +2047,7 @@ class AutoShardedConnectionState(ConnectionState[ClientT]):
             self._ready_tasks[shard_id].cancel()
 
         self.clear_chunk_requests(shard_id)
-        if shard_id not in self._ready_states:
-            self._ready_states[shard_id] = asyncio.Queue()
+        self._ready_states[shard_id] = asyncio.Queue()
 
         self.user: Optional[ClientUser]
         self.user = user = ClientUser(state=self, data=data['user'])
