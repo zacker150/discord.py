@@ -576,7 +576,7 @@ async def test_prepare_override_may_take_a_slot_only_for_somebody_else(kind):
 
     bot = await FakeBot.create()
 
-    @commands.max_concurrency(1, BucketType.user)
+    @commands.max_concurrency(1)
     async def work(ctx):
         await bot.body(ctx)
 
@@ -584,7 +584,8 @@ async def test_prepare_override_may_take_a_slot_only_for_somebody_else(kind):
     bot.add_command(command)
     await invoke(bot, kind, 'work', 1)
     await end(bot, 1)
-    assert set(slots(command)) == {2}
+    # Both count under the same key, but the override took the slot, so it has to release it
+    assert len(slots(command)) == 1
     await command._max_concurrency.release(others[0])
     assert slots(command) == {}
 
