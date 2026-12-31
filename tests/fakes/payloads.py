@@ -154,7 +154,9 @@ def _value(spec, value, path, partial=None):
         for key, entry in value.items():
             _id(key, path)
             _value(spec.split(' to ')[1], entry, f'{path}.{key}', partial)
-            _require(entry.get('id', key) == key, path, 'key equal to object ID')
+            if 'id' in entry:
+                _id(entry['id'], f'{path}.{key}.id')
+                _require(_number(entry['id']) == _number(key), path, 'key equal to object ID')
     elif spec.startswith('dictionary with keys'):
         _require(isinstance(value, dict), path, spec)
         for key, entry in value.items():
@@ -254,11 +256,16 @@ def _attribution(data, path, partial):
             same = _number(reference['channel_id']) == _number(data['channel_id'])
             _require(same == (kind != 21), field, 'parent channel for starters, same channel otherwise')
         if 'guild_id' in data:
-            _require(reference.get('guild_id') == data['guild_id'], field, 'matching guild')
+            _require(
+                'guild_id' in reference and _number(reference['guild_id']) == _number(data['guild_id']),
+                field,
+                'matching guild',
+            )
     target = data.get('referenced_message')
     if target is not None:
         _require(
-            reference['message_id'] == target['id'] and reference['channel_id'] == target['channel_id'],
+            _number(reference['message_id']) == _number(target['id'])
+            and _number(reference['channel_id']) == _number(target['channel_id']),
             field,
             'matching target',
         )
@@ -273,7 +280,11 @@ def _rules(kind, base, data, path, partial):
             'snowflake creation millisecond',
         )
     if base == 'guild' and 'roles' in data and 'id' in data:
-        _require(any(role['id'] == data['id'] for role in data['roles']), path + '.roles', '@everyone with the guild ID')
+        _require(
+            any(_number(role['id']) == _number(data['id']) for role in data['roles']),
+            path + '.roles',
+            '@everyone with the guild ID',
+        )
     if base == 'guild' and 'features' in data and 'ENHANCED_ROLE_COLORS' not in data['features']:
         for role_data in data.get('roles', []):
             colors = role_data['colors']
@@ -343,7 +354,11 @@ def _rules(kind, base, data, path, partial):
             _require((data['context'] == 0) == ('guild_id' in data), path + '.context', 'matching interaction context')
         owners = data['authorizing_integration_owners']
         if '0' in owners:
-            _require(owners['0'] == data.get('guild_id', '0'), path, 'guild installation owner or bot DM sentinel')
+            _require(
+                _number(owners['0']) == _number(data.get('guild_id', '0')),
+                path,
+                'guild installation owner or bot DM sentinel',
+            )
             _require(data.get('context') != 2, path, 'guild installation in guild or bot DM')
         if 'guild_id' in data:
             _require('user' not in data, path + '.user', 'member instead of DM user')
@@ -354,8 +369,9 @@ def _rules(kind, base, data, path, partial):
         if 'guild_id' in data:
             _require('user' in data['member'], path + '.member.user', 'invoking user')
     if kind == 'resolved_data':
+        users = {_number(key) for key in data.get('users', {})}
         for key, member_data in data.get('members', {}).items():
-            _require(key in data.get('users', {}), path + '.members', 'corresponding user')
+            _require(_number(key) in users, path + '.members', 'corresponding user')
             _require(not {'deaf', 'mute', 'user'}.intersection(member_data), path + '.members', 'partial member')
         for entry in data.get('channels', {}).values():
             allowed = 'id name type permissions app_permissions last_message_id last_pin_timestamp nsfw parent_id guild_id flags rate_limit_per_user topic position'.split()

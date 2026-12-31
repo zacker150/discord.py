@@ -4,7 +4,7 @@ import io
 import json
 import re
 from email import policy
-from email.parser import BytesParser
+from email.parser import BytesHeaderParser
 from typing import Any, cast
 from urllib.parse import parse_qsl, urlencode
 
@@ -18,6 +18,28 @@ def oversized(method, path, size):
     return size > (25 << 20) and method == 'POST' and re.fullmatch(r'/channels/\d+/messages', path) is not None
 
 
+def _parts(content_type, raw):
+    # Parse only headers. A file labelled message/* or multipart/* is still opaque.
+    parser = BytesHeaderParser(policy=cast(Any, policy.default))
+    boundary = parser.parsebytes(b'Content-Type: ' + content_type.encode() + b'\r\n\r\n').get_boundary()
+    if not boundary:
+        raise ValueError('Missing multipart boundary')
+    delimiter = rb'(?:\A|\r\n)--' + re.escape(boundary.encode('ascii')) + rb'(--)?[ \t]*(?:\r\n|\Z)'
+    start = None
+    for match in re.finditer(delimiter, raw):
+        if start is not None:
+            headers, separator, value = raw[start : match.start()].partition(b'\r\n\r\n')
+            if not separator:
+                raise ValueError('Missing multipart headers')
+            yield parser.parsebytes(headers), value
+            if match[1]:
+                return
+        elif match[1]:
+            break
+        start = match.end()
+    raise ValueError('Invalid multipart body')
+
+
 def decode(headers, raw):
     if not raw:
         return None, {}
@@ -29,17 +51,12 @@ def decode(headers, raw):
         fields = dict(parse_qsl(raw.decode(), keep_blank_values=True))
         files = {}
     elif mime == 'multipart/form-data':
-        envelope = b'Content-Type: ' + content_type.encode() + b'\r\n\r\n' + raw
-        parts: Any = BytesParser(policy=cast(Any, policy.default)).parsebytes(envelope)
-        if not parts.is_multipart() or parts.defects:
-            raise ValueError('Invalid multipart body')
         fields, files = {}, {}
-        for part in parts.iter_parts():
+        for part, value in _parts(content_type, raw):
             name = part.get_param('name', header='Content-Disposition')
             filename = part.get_filename()
-            if not name or part.get_content_disposition() != 'form-data' or part.is_multipart():
+            if not isinstance(name, str) or not name or part.get_content_disposition() != 'form-data':
                 raise ValueError('Invalid Content-Disposition')
-            value = part.get_payload(decode=True)
             match = re.fullmatch(r'files\[([0-9]+)\]', name)
             if match:
                 if not filename or match[1] in files:
