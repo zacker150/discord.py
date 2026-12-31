@@ -277,6 +277,8 @@ Connecting, reconnecting and closing:
   to resume a session, the pause is 1 to 5 seconds.
 - Keep the address for resuming a session after an outage. Until the next new session,
   the client resumed at the default gateway, which can disconnect it more often.
+- Try the default gateway if the address for resuming a session can't be reached. The
+  client tried the same address forever.
 
 .. _vp2p7p1:
 
