@@ -198,6 +198,8 @@ Extensions and cogs:
 - |commands| Keep the commands, listeners and cogs of an extension when one that contains it,
   such as ``cogs`` for ``cogs.admin``, is unloaded or reloaded. If ``setup`` loads the
   inner extension then ``teardown`` has to unload it.
+- |commands| Keep a cog that replaced one of another extension while that extension was being
+  unloaded.
 
 The fork requires Python 3.10 or newer and validates CI on Python 3.14.
 Install the ``voice`` extra for DAVE support. Free-threaded Python is not yet
