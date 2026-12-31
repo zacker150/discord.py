@@ -372,7 +372,8 @@ class Cog(metaclass=CogMeta):
                     if isinstance(app_command, app_commands.Group):
                         for child in app_command.walk_commands():
                             app_command_refs[child.qualified_name] = child
-                            if hasattr(child, '__commands_is_hybrid_app_command__') and child.qualified_name in lookup:
+                            # Hybrid groups and the commands in them
+                            if hasattr(child, 'wrapped') and child.qualified_name in lookup:
                                 child.wrapped = lookup[child.qualified_name]  # type: ignore
 
                     if self.__cog_app_commands_group__:
@@ -760,18 +761,12 @@ class Cog(metaclass=CogMeta):
         cls = self.__class__
 
         try:
-            for command in self.__cog_commands__:
-                if command.parent is None:
-                    bot.remove_command(command.name)
+            bot._remove_commands([command for command in self.__cog_commands__ if command.parent is None])
 
             if not self.__cog_app_commands_group__:
                 for command in self.__cog_app_commands__:
                     guild_ids = guild_ids or command._guild_ids
-                    if guild_ids is None:
-                        bot.tree.remove_command(command.name)
-                    else:
-                        for guild_id in guild_ids:
-                            bot.tree.remove_command(command.name, guild=discord.Object(id=guild_id))
+                    bot.tree._remove_exact(command, guild_ids)
 
             for name, method_name in self.__cog_listeners__:
                 bot.remove_listener(getattr(self, method_name), name)

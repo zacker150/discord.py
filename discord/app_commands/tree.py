@@ -34,6 +34,7 @@ from typing import (
     Dict,
     Generator,
     Generic,
+    Iterable,
     List,
     Literal,
     Optional,
@@ -62,6 +63,7 @@ from .installs import AppCommandContext, AppInstallationType
 from .translator import Translator, locale_str
 from ..errors import ClientException, HTTPException
 from ..enums import AppCommandType, InteractionType
+from ..object import Object
 from ..utils import MISSING, _get_as_snowflake, _iscoroutinefunction, _is_submodule, _shorten
 from .._types import ClientT
 
@@ -765,6 +767,31 @@ class CommandTree(Generic[ClientT]):
                 guild_id = guild.id
                 base.extend(cmd for ((_, g, _), cmd) in self._context_menus.items() if g == guild_id)
                 return base
+
+    def _remove_exact(self, command: Union[Command[Any, ..., Any], Group], guild_ids: Optional[Iterable[int]]) -> None:
+        # Leaves a different command with the same name alone
+        targets = [None] if guild_ids is None else [Object(id=guild_id) for guild_id in guild_ids]
+        for target in targets:
+            if self.get_command(command.name, guild=target) is command:
+                self.remove_command(command.name, guild=target)
+
+    def _find_hybrids(self, commands: Iterable[Any]) -> Dict[Any, List[Tuple[str, Optional[Object], Any]]]:
+        # Where the slash halves of these hybrid commands are registered. That can be an older one than
+        # command.app_command, since Command.update makes a new one, and its name can have changed.
+        found: Dict[Any, List[Tuple[str, Optional[Object], Any]]] = {command: [] for command in commands}
+        if not found:
+            return found
+        owners = {command.app_command: command for command in found if command.app_command}
+        for guild_id, mapping in ((None, self._global_commands), *self._guild_commands.items()):
+            for name, app_command in mapping.items():
+                owner = owners.get(app_command) or getattr(app_command, 'wrapped', None)
+                if owner in found:
+                    guild_ids = app_command._guild_ids
+                    if guild_id is None and guild_ids is None:
+                        found[owner].append((name, None, app_command))
+                    elif guild_id is not None and guild_id in (guild_ids or ()):
+                        found[owner].append((name, Object(id=guild_id), app_command))
+        return found
 
     def _remove_with_module(self, name: str) -> None:
         remove: List[Any] = []

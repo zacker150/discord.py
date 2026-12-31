@@ -1,0 +1,416 @@
+"""Adding cogs and commands to a bot, and removing them again: all of it, and nothing that belongs to others."""
+
+from __future__ import annotations
+
+import pytest
+
+import discord
+from discord import app_commands
+from discord.ext import commands
+
+from extension_files import GUILD, bot, ext, gates, make_bot, names, outcome, registered, slash_command  # noqa: F401
+
+pytestmark = pytest.mark.asyncio
+
+
+@commands.command(name='taken')
+async def text_command(ctx): ...
+
+
+# ---- commands and slash commands with the same names
+
+
+async def test_failed_extension_keeps_the_slash_command_of_others(bot, ext, gates):
+    taken = slash_command('taken')
+    bot.tree.add_command(taken)
+    ext(
+        'ext_a.py',
+        """
+        class Loses(commands.Cog):
+            @commands.hybrid_command()
+            async def taken(self, ctx): pass
+        async def setup(bot): await bot.add_cog(Loses())
+        """,
+    )
+    assert await outcome(bot.load_extension('ext_a')) == 'ExtensionFailed'
+    assert bot.tree.get_command('taken') is taken
+    assert registered(bot, 'ext_a') == {'global slash commands': ['taken']}
+
+
+async def test_failed_alias_keeps_the_slash_command_of_others(bot):
+    taken = slash_command('one')
+    bot.tree.add_command(taken)
+    bot.add_command(text_command)
+
+    @commands.hybrid_command(name='one', aliases=['taken'])
+    async def loses(ctx): ...
+
+    with pytest.raises(commands.CommandRegistrationError):
+        bot.add_command(loses)
+    assert bot.tree.get_command('one') is taken
+    assert registered(bot) == {'commands': ['taken'], 'global slash commands': ['one']}
+
+
+async def test_removing_a_cog_keeps_the_command_that_overrode_its_own(bot):
+    class First(commands.Cog):
+        @app_commands.command()
+        async def slash(self, interaction): ...
+
+    class Second(commands.Cog):
+        @app_commands.command()
+        async def slash(self, interaction): ...
+
+    await bot.add_cog(First())
+    second = Second()
+    await bot.add_cog(second, override=True)
+    await bot.remove_cog('First')
+    assert bot.tree.get_command('slash') is second.slash
+
+
+async def test_removing_an_alias_keeps_the_slash_commands(bot):
+    @bot.hybrid_command(aliases=['short'])
+    async def long(ctx): ...
+
+    short = slash_command('short')
+    bot.tree.add_command(short)
+    hybrid = bot.get_command('long')
+    assert bot.remove_command('short') is hybrid
+    assert bot.tree.get_command('short') is short
+    assert bot.get_command('long') is hybrid
+    assert bot.tree.get_command('long') is hybrid.app_command
+
+
+async def test_removing_a_command_keeps_what_was_put_into_a_guild_by_hand(bot):
+    """Only the guilds of the command itself count."""
+    _, remove = await add_hybrids(bot, 'command')
+    bot.tree.copy_global_to(guild=GUILD)
+    await remove()
+    assert registered(bot) == {'guild slash commands': ['many', 'one']}
+
+
+async def test_slash_half_that_the_user_made_is_removed(bot):
+    @commands.hybrid_command()
+    async def one(ctx): ...
+
+    one.app_command = slash_command('one')
+    bot.add_command(one)
+    bot.remove_command('one')
+    assert registered(bot) == {}
+
+
+# ---- Command.update, which can give a hybrid command a new slash half while the command tree keeps the old one
+
+
+class Hybrids(commands.Cog):
+    @commands.hybrid_command(aliases=['o'])
+    async def one(self, ctx): ...
+
+    @commands.hybrid_group(aliases=['m'], fallback='show')
+    async def many(self, ctx): ...
+
+    @commands.hybrid_command(aliases=['l'])
+    @app_commands.guilds(GUILD)
+    async def local(self, ctx): ...
+
+
+HYBRIDS = ('one', 'many', 'local')
+
+
+async def add_hybrids(bot, how):
+    """Add new hybrid commands. Returns them, and a coroutine function that removes them all."""
+    cog = Hybrids()
+    if how == 'cog':
+        await bot.add_cog(cog)
+        return cog.get_commands(), lambda: bot.remove_cog('Hybrids')
+
+    async def remove():
+        for name in HYBRIDS:
+            bot.remove_command(name)
+
+    for command in cog.get_commands():
+        bot.add_command(command)
+    return cog.get_commands(), remove
+
+
+@pytest.mark.parametrize('how', ['command', 'cog'])
+@pytest.mark.parametrize('updates', [1, 2])
+async def test_removal_after_update(bot, how, updates):
+    updated, remove = await add_hybrids(bot, how)
+    before = registered(bot)
+    assert (before['global slash commands'], before['guild slash commands']) == (['many', 'one'], ['local'])
+    for _ in range(updates):
+        for command in updated:
+            command.update(help='new')
+    for alias in 'oml':
+        bot.remove_command(alias)
+    assert registered(bot) == {**before, 'commands': sorted(HYBRIDS)}
+    await remove()
+    assert registered(bot) == {}
+    await add_hybrids(bot, how)
+    assert registered(bot) == before
+
+
+@pytest.mark.parametrize('how', ['command', 'cog'])
+async def test_removal_after_update_without_a_slash_half(bot, how):
+    """The command has none any more, but the one from before is still in the tree."""
+    updated, remove = await add_hybrids(bot, how)
+    for command in updated:
+        command.update(with_app_command=False)
+    assert not any(command.app_command for command in updated)
+    await remove()
+    assert registered(bot) == {}
+
+
+@pytest.mark.parametrize('how', ['command', 'cog'])
+async def test_removal_after_update_keeps_the_slash_commands_of_others(bot, how):
+    """Somebody replaced the slash halves by commands of their own."""
+    updated, remove = await add_hybrids(bot, how)
+    foreign = {}
+    for command in updated:
+        command.update(help='new')
+        foreign[command.name] = slash_command(command.name)
+        bot.tree.add_command(foreign[command.name], guild=GUILD if command.name == 'local' else None, override=True)
+    await remove()
+    assert registered(bot) == {'global slash commands': ['many', 'one'], 'guild slash commands': ['local']}
+    for name, command in foreign.items():
+        assert bot.tree.get_command(name, guild=GUILD if name == 'local' else None) is command
+
+
+@pytest.mark.parametrize('how', ['command', 'cog'])
+async def test_removal_after_the_new_slash_half_was_registered(bot, how):
+    """The usual way to show an update in Discord. A second update then makes a third slash half."""
+    updated, remove = await add_hybrids(bot, how)
+    for command in updated:
+        command.update(help='new')
+        guild = GUILD if command.name == 'local' else None
+        bot.tree.add_command(command.app_command, guild=guild, override=True)
+        command.update(help='newer')
+    await remove()
+    assert registered(bot) == {}
+
+
+@pytest.mark.parametrize('changes', [{'name': 'new'}, {'name': 'new', 'aliases': ['one']}, {'aliases': ['x']}])
+async def test_removal_by_the_registered_name(bot, changes):
+    """The bot keeps the names that a command had when it was added."""
+    (command, *_), _ = await add_hybrids(bot, 'command')
+    command.update(**changes)
+    if changes.get('aliases') != ['one']:
+        bot.remove_command('o')
+        assert bot.get_command('one') is command and bot.tree.get_command('one')
+    bot.remove_command('one')
+    assert bot.get_command('one') is None and bot.tree.get_command('one') is None
+
+
+async def test_removal_by_the_registered_name_leaves_old_aliases(bot):
+    (command, *_), _ = await add_hybrids(bot, 'command')
+    command.update(aliases=[])
+    bot.remove_command('one')
+    assert bot.get_command('o') is command and bot.tree.get_command('one') is None
+
+
+async def test_removal_from_a_case_insensitive_bot():
+    bot = make_bot(case_insensitive=True)
+    await add_hybrids(bot, 'command')
+    bot.remove_command('ONE')
+    assert bot.get_command('one') is None and bot.tree.get_command('one') is None
+
+
+@pytest.mark.parametrize('how', ['remove_cog', 'fails', 'unload', 'reload'])
+async def test_renamed_commands_are_removed(bot, ext, gates, how):
+    """The names of the commands changed after they were added, so only the objects tell who owns what."""
+    ext(
+        'ext_a.py',
+        """
+        import discord
+        @commands.hybrid_command(aliases=['t'])
+        async def top(ctx): pass
+        class Names(commands.Cog):
+            @commands.hybrid_command(aliases=['o'])
+            async def one(self, ctx): pass
+            @commands.hybrid_group(aliases=['m'])
+            async def many(self, ctx): pass
+            @commands.command(aliases=['p'])
+            async def plain(self, ctx): pass
+            @app_commands.command()
+            async def slash(self, interaction: discord.Interaction): pass
+        async def setup(bot):
+            bot.add_command(top)
+            await bot.add_cog(Names())
+        """,
+    )
+    if how == 'fails':
+        # the slash command of the cog is taken, and its other commands are renamed before that is noticed
+        add_command = bot.tree.add_command
+
+        def rename_and_fail(command, **kwargs):
+            if command.name == 'slash':
+                for name in ('one', 'many', 'plain'):
+                    bot.get_command(name).update(name=f'new-{name}', aliases=[])
+                raise app_commands.CommandAlreadyRegistered('slash', None)
+            add_command(command, **kwargs)
+
+        bot.tree.add_command = rename_and_fail
+        assert await outcome(bot.load_extension('ext_a')) == 'ExtensionFailed'
+        assert registered(bot, 'ext_a') == {}
+        return
+    await bot.load_extension('ext_a')
+    before = registered(bot, 'ext_a')
+    for name in ('one', 'many', 'plain', 'top'):
+        bot.get_command(name).update(name=f'new-{name}', aliases=[])
+
+    @bot.command(name='new-plain')
+    async def foreign(ctx): ...
+
+    if how == 'remove_cog':
+        await bot.remove_cog('Names')
+        assert registered(bot)['commands'] == ['new-plain', 't', 'top']
+        assert registered(bot)['global slash commands'] == ['top']
+    elif how == 'unload':
+        await bot.unload_extension('ext_a')
+        assert registered(bot, 'ext_a') == {'commands': ['new-plain']}
+    else:
+        await bot.reload_extension('ext_a')
+        assert registered(bot, 'ext_a') == {**before, 'commands': sorted([*before['commands'], 'new-plain'])}
+    assert bot.get_command('new-plain') is foreign
+
+
+async def test_renamed_group_that_was_added_twice_is_removed_with_its_cog(bot):
+    """It is registered under both names then, as text and as a slash command."""
+
+    class Many(commands.Cog):
+        @commands.hybrid_group(guild_ids=[GUILD.id])
+        async def many(self, ctx): ...
+
+        @many.command()
+        async def leaf(self, ctx): ...
+
+    cog = Many()
+    await bot.add_cog(cog)
+    before = registered(bot)
+    cog.many.update(name='new')
+    bot.add_command(cog.many)
+    assert registered(bot) == {**before, 'commands': ['many', 'new'], 'guild slash commands': ['many', 'new']}
+    await bot.remove_cog('Many')
+    assert registered(bot) == {}
+    await bot.add_cog(Many())
+    assert registered(bot) == before
+
+
+async def test_update_of_subcommands(bot):
+    """A hybrid group removes the slash half of a subcommand itself."""
+
+    @bot.hybrid_group()
+    async def outer(ctx): ...
+
+    @outer.group()
+    async def inner(ctx): ...
+
+    @inner.command()
+    async def deep(ctx): ...
+
+    @outer.command()
+    async def leaf(ctx): ...
+
+    leaf.update(help='new')
+    deep.update(help='new')
+    inner.remove_command('deep')
+    outer.remove_command('leaf')
+    assert names(bot) == (['outer', 'outer inner'], ['outer', 'outer inner'])
+    inner.update(help='new')
+    outer.remove_command('inner')
+    assert names(bot) == (['outer'], ['outer'])
+    outer.update(help='new')
+    bot.remove_command('outer')
+    assert registered(bot) == {}
+
+
+@pytest.mark.parametrize('attrs', [{}, {'command_attrs': {'hidden': True}}])
+async def test_slash_halves_belong_to_the_commands_of_their_cog_instance(attrs):
+    """Each instance of a cog has copies of its commands."""
+
+    class Nested(commands.Cog, **attrs):
+        @commands.hybrid_command()
+        async def top(self, ctx): ...
+
+        @commands.hybrid_group()
+        async def outer(self, ctx): ...
+
+        @outer.group()
+        async def inner(self, ctx): ...
+
+        @inner.command()
+        async def deep(self, ctx): ...
+
+    for cog in (Nested(), Nested()):
+        for command in (cog.top, cog.outer, cog.inner, cog.deep):
+            assert command.app_command.wrapped is command
+
+
+# ---- many commands
+
+
+def make_large_cog():
+    """A cog with ten hybrid commands."""
+    body = {}
+    for number in range(10):
+
+        @commands.hybrid_command(name=f'hybrid{number}', aliases=[f'h{number}'])
+        async def callback(self, ctx): ...
+
+        body[f'hybrid{number}'] = callback
+    return type('Large', (commands.Cog,), body)()
+
+
+async def test_removing_a_cog_looks_through_the_command_tree_once(bot, monkeypatch):
+    """A tree can have commands for thousands of guilds."""
+    looked = []
+    find = bot.tree._find_hybrids
+    monkeypatch.setattr(bot.tree, '_find_hybrids', lambda commands: looked.append(None) or find(commands))
+    await bot.add_cog(make_large_cog())
+    await bot.remove_cog('Large')
+    assert (registered(bot), len(looked)) == ({}, 1)
+
+
+async def test_remove_command_can_be_overridden():
+    """It is called for each command of a cog, and may change the command tree meanwhile."""
+    own = slash_command('hybrid5')
+    removed = []
+
+    class Bot(commands.Bot):
+        def remove_command(self, name, /):
+            if not removed:
+                self.tree.add_command(own, override=True)
+            removed.append(name)
+            return super().remove_command(name)
+
+    bot = make_bot(Bot)
+    await bot.add_cog(make_large_cog())
+    await bot.remove_cog('Large')
+    assert removed == [f'hybrid{number}' for number in range(10)]
+    assert registered(bot) == {'global slash commands': ['hybrid5']}
+    assert bot.tree.get_command('hybrid5') is own
+
+
+# ---- a cog that can't be added
+
+
+class Loses(commands.Cog):
+    """The name of its slash command is taken."""
+
+    def __init__(self, gates):
+        self.gates = gates
+
+    async def cog_unload(self):
+        self.gates.log.append('unload')
+
+    async def bot_check(self, ctx):
+        return False
+
+    @commands.Cog.listener()
+    async def on_x(self): ...
+
+    @commands.command()
+    async def text(self, ctx): ...
+
+    @app_commands.command()
+    async def taken(self, interaction): ...

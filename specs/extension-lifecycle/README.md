@@ -22,8 +22,8 @@ Code covered:
 
 ## Result
 
-The original library, commit 6a4a72e4, has 17 bugs here. All were reproduced with the real library. None of them is
-fixed yet.
+The original library, commit 6a4a72e4, has 17 bugs here. All were reproduced with the real library. The last column of
+the table under "Bugs" says which of them are fixed.
 
 ## What is modeled
 
@@ -68,31 +68,32 @@ except those of the task named by `Hang`. `HangIn` says which of its hooks may n
 
 ## Bugs
 
-Lines are those of the original library. "Config" fixes every bug except this one.
+Lines are those of the original library. "Config" fixes every bug except this one. Each fixed bug has tests that fail
+without its fix.
 
-| Name | What goes wrong | Trigger | Where | Severity | Violates | Config |
-|---|---|---|---|---|---|---|
-| `Overlap` | A successful load is wiped, or a successful reload is reverted to the old version | Two operations on one extension overlap, for example `!reload` typed twice | `bot.py` 956, 1041, 1088 | high | `OwnCode`, `LastSuccessWins` | `ExtOverlap` |
-| `RollbackNewCode` | The roll-back runs the old `setup` with the new, broken submodule. The extension is lost | A failed reload, if `setup` itself imports a submodule | `bot.py` 1148-1152 | high | `OwnCode` | `ExtRollbackNewCode` |
-| `InjectNoUndo` | Commands, listeners and the bot-wide check of a failed cog stay. The check can block every command | A slash command of the cog has a name that is taken | `cog.py` 709-751, `bot.py` 262 | high | `AllOrNothing`, `HooksPaired` | `CogInjectNoUndo` |
-| `RemoveByName` | Cleaning up a hybrid command deletes a slash command of another cog | A hybrid command fails to load because its name or alias is taken | `bot.py` 273-287 | high | `OthersUntouched` | `CogRemoveByName` |
-| `GroupNotRemoved` | `remove_cog` looks for the slash group under the cog's name. The group stays, and a command with the cog's name is deleted | The group's name differs from the cog's, which is the default, or the group is for a guild | `bot.py` 892-898 | medium | `AllOrNothing` | `CogGroupNotRemoved` |
-| `GroupEmptied` | Command groups of the extension come back without their subcommands, as text and as slash commands | A failed reload, if decorators at module level add the subcommands | `bot.py` 922 | medium | `GroupsIntact` | `ExtGroupEmptied` |
-| `CancelLoad` | Cogs, listeners and the module stay, but the extension isn't listed | A load or reload is cancelled in `setup` or `cog_load`, for example by a timeout | `bot.py` 974 | medium | `AllOrNothing` | `ExtCancelLoad` |
-| `CancelUnload` | Half of the extension stays | An unload or reload is cancelled in `cog_unload` | `bot.py` 911, 1041 | medium | `AllOrNothing` | `ExtCancelUnload` |
-| `AddCogRace` | Both calls succeed. Listeners and checks of the first cog can never be removed | Two `add_cog` calls with one name overlap, and the cogs have no commands | `bot.py` 797-810 | medium | `AllOrNothing`, `SuccessLasts` | `CogAddCogRace` |
-| `RollbackRemnants` | Cogs of the old version stay, but the extension isn't listed | The old `setup` fails in the roll-back | `bot.py` 1148 | medium | `AllOrNothing` | `ExtRollbackRemnants` |
-| `SubmodulesKept` | The next load uses an old submodule, even after the file was corrected | The extension's module raises while it is imported | `bot.py` 962-970 | medium | `AllOrNothing` | `ExtSubmodulesKept` |
-| `NestedStrip` | `p.child` loses its cogs but is still listed as loaded | `p` is unloaded or reloaded while `p.child` is loaded as an extension | `bot.py` 911-954 | medium | `AllOrNothing` | `ExtNestedStrip` |
-| `GroupLeak` | The slash group of a `GroupCog` stays, so adding the cog again fails | `cog_load` raises or is cancelled | `bot.py` 806-809 | medium | `AllOrNothing` | `CogGroupLeak` |
-| `StickyGuild` | A global slash command stays after `remove_cog` | The cog has a guild slash command before it | `cog.py` 763 | medium | `AllOrNothing` | `CogStickyGuild` |
-| `StaleSnapshot` | An unload removes a cog of another extension | While `A` unloads, `B` replaces one of `A`'s cogs | `bot.py` 914-916 | low | `AllOrNothing` | `ExtStaleSnapshot` |
-| `SwallowedCancel` | The task goes on as if it wasn't cancelled | Cancelled in `cog_unload` after a failed `add_cog` | `cog.py` 726-729 | low | `CancelIsRaised` | `CogSwallowedCancel` |
-| `GuildArguments` | The call raises `TypeError`, but the cog's listeners and checks stay, or the cog is gone from `bot.cogs` | `add_cog` or `remove_cog` gets both `guild` and `guilds` | `bot.py` 797, 884 | low | - | not modeled |
+| Name | What goes wrong | Trigger | Where | Severity | Violates | Config | Fixed |
+|---|---|---|---|---|---|---|---|
+| `Overlap` | A successful load is wiped, or a successful reload is reverted to the old version | Two operations on one extension overlap, for example `!reload` typed twice | `bot.py` 956, 1041, 1088 | high | `OwnCode`, `LastSuccessWins` | `ExtOverlap` | no |
+| `RollbackNewCode` | The roll-back runs the old `setup` with the new, broken submodule. The extension is lost | A failed reload, if `setup` itself imports a submodule | `bot.py` 1148-1152 | high | `OwnCode` | `ExtRollbackNewCode` | no |
+| `InjectNoUndo` | Commands, listeners and the bot-wide check of a failed cog stay. The check can block every command | A slash command of the cog has a name that is taken | `cog.py` 709-751, `bot.py` 262 | high | `AllOrNothing`, `HooksPaired` | `CogInjectNoUndo` | no |
+| `RemoveByName` | Cleaning up a hybrid command deletes a slash command of another cog | A hybrid command fails to load because its name or alias is taken | `bot.py` 273-287 | high | `OthersUntouched` | `CogRemoveByName` | yes |
+| `GroupNotRemoved` | `remove_cog` looks for the slash group under the cog's name. The group stays, and a command with the cog's name is deleted | The group's name differs from the cog's, which is the default, or the group is for a guild | `bot.py` 892-898 | medium | `AllOrNothing` | `CogGroupNotRemoved` | no |
+| `GroupEmptied` | Command groups of the extension come back without their subcommands, as text and as slash commands | A failed reload, if decorators at module level add the subcommands | `bot.py` 922 | medium | `GroupsIntact` | `ExtGroupEmptied` | no |
+| `CancelLoad` | Cogs, listeners and the module stay, but the extension isn't listed | A load or reload is cancelled in `setup` or `cog_load`, for example by a timeout | `bot.py` 974 | medium | `AllOrNothing` | `ExtCancelLoad` | no |
+| `CancelUnload` | Half of the extension stays | An unload or reload is cancelled in `cog_unload` | `bot.py` 911, 1041 | medium | `AllOrNothing` | `ExtCancelUnload` | no |
+| `AddCogRace` | Both calls succeed. Listeners and checks of the first cog can never be removed | Two `add_cog` calls with one name overlap, and the cogs have no commands | `bot.py` 797-810 | medium | `AllOrNothing`, `SuccessLasts` | `CogAddCogRace` | no |
+| `RollbackRemnants` | Cogs of the old version stay, but the extension isn't listed | The old `setup` fails in the roll-back | `bot.py` 1148 | medium | `AllOrNothing` | `ExtRollbackRemnants` | no |
+| `SubmodulesKept` | The next load uses an old submodule, even after the file was corrected | The extension's module raises while it is imported | `bot.py` 962-970 | medium | `AllOrNothing` | `ExtSubmodulesKept` | no |
+| `NestedStrip` | `p.child` loses its cogs but is still listed as loaded | `p` is unloaded or reloaded while `p.child` is loaded as an extension | `bot.py` 911-954 | medium | `AllOrNothing` | `ExtNestedStrip` | no |
+| `GroupLeak` | The slash group of a `GroupCog` stays, so adding the cog again fails | `cog_load` raises or is cancelled | `bot.py` 806-809 | medium | `AllOrNothing` | `CogGroupLeak` | no |
+| `StickyGuild` | A global slash command stays after `remove_cog` | The cog has a guild slash command before it | `cog.py` 763 | medium | `AllOrNothing` | `CogStickyGuild` | no |
+| `StaleSnapshot` | An unload removes a cog of another extension | While `A` unloads, `B` replaces one of `A`'s cogs | `bot.py` 914-916 | low | `AllOrNothing` | `ExtStaleSnapshot` | no |
+| `SwallowedCancel` | The task goes on as if it wasn't cancelled | Cancelled in `cog_unload` after a failed `add_cog` | `cog.py` 726-729 | low | `CancelIsRaised` | `CogSwallowedCancel` | no |
+| `GuildArguments` | The call raises `TypeError`, but the cog's listeners and checks stay, or the cog is gone from `bot.cogs` | `add_cog` or `remove_cog` gets both `guild` and `guilds` | `bot.py` 797, 884 | low | - | test only | no |
 
 ## Fixes
 
-Four mechanisms fix all of the bugs. None of them is in the library yet. The models check the library with all of them, and other designs that don't work.
+Four mechanisms fix all of the bugs. Not all of them are in the library yet. The models check the library with all of them, and other designs that don't work.
 
 | Mechanism | What it does | Fixes |
 |---|---|---|
@@ -124,6 +125,16 @@ But `setup` doesn't bring back what decorators had added. So the roll-back remem
 - This includes nested groups, aliases, the slash half of hybrid groups, and subcommands from other extensions.
 - If `setup` used the name of a subcommand for a new object, the new one stays, and the old one doesn't come back.
 - If putting back raises, the roll-back has failed, and the extension is unloaded.
+
+## What users notice
+
+- A slash command that somebody else registered stays if a cog or hybrid command with the same name fails to load or is removed.
+- A command that was renamed while it was registered, by `Command.update` or by setting `name`, is removed with its cog or
+  extension. Before, it stayed under its old name. An overridden `remove_command` is called with each name that it is
+  registered under.
+- Finding the slash halves of hybrid commands takes one look through all slash commands of the bot, for each removed cog or
+  extension and for each call of `remove_command`. In a bot with 50 slash commands in each of 2,000 guilds, removing a cog
+  with 100 hybrid commands takes about 70 ms instead of less than 1 ms, and one `remove_command` about 40 ms.
 
 ## Looked like bugs, but aren't
 
@@ -229,6 +240,14 @@ java -cp tla2tools.jar tlc2.TLC -workers 2 -config ExtensionLifecycle.cfg Extens
 
 `Cog*.cfg` belong to `CogRegistration.tla`, the others to `ExtensionLifecycle.tla`.
 
+From the root of the repository, with the library installed. No network is used:
+
+```
+python -m pytest tests/test_ext_commands_cog_registration.py
+```
+
+These are the tests of single cogs and commands.
+
 ## Not checked by TLC
 
 Tests have to cover these parts, which TLC doesn't:
@@ -249,4 +268,5 @@ Nothing checks these:
 
 - Hooks that ignore a cancellation.
 - Context menus, message commands with several aliases, the help command, and other threads. The bot isn't thread-safe.
-- That each fix works without the others. The models fix all bugs but one, or none.
+- That each fix works without the others. The models fix all bugs but one, or none. The tests ran after each fix, in the order
+  in which they were made.
