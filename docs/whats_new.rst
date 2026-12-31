@@ -180,6 +180,9 @@ Extensions and cogs:
   A command with the name of the cog was removed instead.
 - |commands| Refuse to add a cog while another one with the same name is being added. Both
   calls could succeed, and then the listeners of one could never be removed.
+- |commands| Keep the commands, listeners and cogs of an extension when one that contains it,
+  such as ``cogs`` for ``cogs.admin``, is unloaded or reloaded. If ``setup`` loads the
+  inner extension then ``teardown`` has to unload it.
 
 The fork requires Python 3.10 or newer and validates CI on Python 3.14.
 Install the ``voice`` extra for DAVE support. Free-threaded Python is not yet

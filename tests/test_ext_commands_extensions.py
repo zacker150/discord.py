@@ -1378,6 +1378,69 @@ async def test_reload_reads_submodules_again(bot, ext):
     assert registered(bot, 'ext_p') == {}
 
 
+async def test_extension_in_an_extension_stays_complete(bot, ext):
+    """ext_p is reloaded and unloaded while ext_p.child is loaded as an extension of its own."""
+    ext('ext_p/__init__.py', 'from . import tool\nVALUE = tool.VALUE\nasync def setup(bot): pass\n')
+    ext('ext_p/tool.py', 'VALUE = 1\n')
+    ext(
+        'ext_p/child/__init__.py',
+        """
+        from . import part
+        @commands.hybrid_command()
+        async def hybrid(ctx): pass
+        async def on_x(): pass
+        class Child(commands.Cog): pass
+        async def setup(bot):
+            bot.add_command(hybrid)
+            bot.add_listener(on_x)
+            await bot.add_cog(Child())
+        """,
+    )
+    ext('ext_p/child/part.py', '')
+    await bot.load_extension('ext_p')
+    await bot.load_extension('ext_p.child')
+    child, part = sys.modules['ext_p.child'], sys.modules['ext_p.child.part']
+    before = registered(bot, 'ext_p')
+    ext('ext_p/tool.py', 'VALUE = 2\n')
+    await bot.reload_extension('ext_p')
+    assert bot.extensions['ext_p'].VALUE == 2
+    assert registered(bot, 'ext_p') == before
+    await bot.unload_extension('ext_p')
+    modules = ['ext_p.child', 'ext_p.child.part']
+    assert registered(bot, 'ext_p') == {**before, 'extensions': ['ext_p.child'], 'modules': modules}
+    assert (sys.modules['ext_p.child'], sys.modules['ext_p.child.part']) == (child, part)
+    await bot.unload_extension('ext_p.child')
+    assert registered(bot, 'ext_p') == {}
+
+
+async def test_extension_in_an_extension_that_is_being_loaded(bot, ext, gates):
+    """ext_p is unloaded while ext_p.child is in setup and not listed yet."""
+    gates.hold = {'load'}
+    ext('ext_p/__init__.py', EMPTY)
+    ext('ext_p/child.py', TWO_COGS.format(version=1))
+    await bot.load_extension('ext_p')
+    task = await gates.start(bot.load_extension('ext_p.child'))
+    gates.release('one.load')
+    await gates.until('two.load')
+    await bot.unload_extension('ext_p')
+    gates.release('two.load')
+    await finish(task)
+    assert sorted(bot.cogs) == ['One', 'Two']
+    assert sys.modules['ext_p.child'] is bot.extensions['ext_p.child']
+
+
+async def test_module_that_two_extensions_use_belongs_to_the_inner_one(bot, ext):
+    """ext_p adds a cog from ext_p.part, which is an extension too."""
+    ext('ext_p/__init__.py', 'from .part import Shared\nasync def setup(bot): await bot.add_cog(Shared())\n')
+    ext('ext_p/part.py', 'class Shared(commands.Cog): pass\n' + EMPTY)
+    await bot.load_extension('ext_p')
+    await bot.load_extension('ext_p.part')
+    await bot.unload_extension('ext_p')
+    assert list(bot.cogs) == ['Shared']
+    await bot.unload_extension('ext_p.part')
+    assert registered(bot, 'ext_p') == {}
+
+
 # ---- memory
 
 
