@@ -61,7 +61,7 @@ wrong.
 | `UnlockedPlayer` | The bot shows as speaking when nothing plays, or not while audio plays. Or the player hangs in a pause that nobody can end. | `stop()` right after `play()`; `resume()` after the end; a stopped source that ends late; `pause()` on one thread during `stop()` on another | player.py:857-874, 790 | medium | Change and announce the state under the lock, and never after the end | `SpeakingOff`, `SpeakingOn`, `StopEnds` | yes |
 | `ReconnectWait` | Playback ends although the bot is still reconnecting; or `stop()` has no effect until the reconnect timeout, 30 s. | A second attempt to reconnect; `stop()` during an outage | player.py:816, voice_state.py:599 | high | Wait on the condition "stopped or connected". Once connected, go on, even if the connection is lost again before the player wakes | `SurvivesReconnect`, `StopEnds` | yes |
 | `AbortedStillPlaying` | `is_playing()` stays true after the thread has ended, so every `play()` raises, also in `after`. | The reconnect timeout passes | player.py:819 | high | Stop the player on that path too | `FinishedIsNotPlaying` | yes |
-| `StuckRead` | `stop()` can't end the player: no `after`, and ffmpeg stays. | ffmpeg stalls, for example on a dead network stream | player.py:801, 857 | high | `stop()` kills the ffmpeg process of the source | `StopEnds`, `CloseEnds` | no |
+| `StuckRead` | `stop()` can't end the player: no `after`, and ffmpeg stays. | ffmpeg stalls, for example on a dead network stream | player.py:801, 857 | high | `stop()` kills the ffmpeg process of the source | `StopEnds`, `CloseEnds` | yes |
 | `CleanupBeforeSpawn` | "Exception ignored in `__del__`" is printed. Not modeled. | `FFmpegPCMAudio('file', pipe=True)`, which rightly raises TypeError | player.py:219, 244 | low | `cleanup()` no longer checks the exit code, whose result it ignored | none | no |
 | `ExitRace` | `after` gets None although ffmpeg failed. | Nearly always: 50 of 50 runs with a real ffmpeg and a missing file, on Windows and on Linux | player.py:222 | high | Wait for the exit once the output has ended | `FailureReported` | no |
 | `ReaderSpins` | The thread that copies stderr uses a whole CPU: 66,554 empty writes in half a second. | From the end of ffmpeg until `cleanup()`, which is long during a pause | player.py:309 | medium | Stop at the end of stderr | `HelpersEnd` | no |
@@ -85,11 +85,13 @@ wrong.
   `if vc.is_playing() or vc.is_paused(): vc.stop()`. Calling `stop()` without a check works too.
 - Playback goes on after a reconnect that takes several attempts, and `stop()` works during an outage.
 - After an outage that lasts too long, `play()` works again.
+- `stop()` ends ffmpeg at once, also when it stalls.
 
 ## Tests
 
-The tests of each fixed bug are under its name in `tests/test_voice_player.py`. They use real
-threads, and hold a thread at a chosen point, so that each run has the order of events that shows the bug.
+The tests of each fixed bug are under its name in `tests/test_voice_player.py` and
+`tests/test_voice_ffmpeg.py` with a Python program in place of ffmpeg. They use real
+threads and processes, and hold a thread at a chosen point, so that each run has the order of events that shows the bug.
 `tests/audio_rig.py` has a real `VoiceClient` whose websocket, UDP socket and libopus are fake.
 
 `tests/test_voice_player_end_to_end.py` joins a voice server on 127.0.0.1 over a real websocket and UDP. The bot plays, pauses,
@@ -100,8 +102,10 @@ reconnects, stops and plays the next source, with a real child process in place 
 - `LostStderr`: with a `stderr` object, `FFmpegProcessError` says `<no stderr>`, because the reader thread took the text. The
   text is in the user's object. A fix would have to keep a copy and wait for the reader, which can block in the user's `write()`.
   `FFmpeg-LostStderr.cfg` shows it.
-- A custom source whose `read()` never returns keeps its player after `stop()`.
+- A custom source whose `read()` never returns keeps its player after `stop()`. The same goes for a custom source that wraps
+  an FFmpeg source, because `stop()` can't see the inner one. `PCMVolumeTransformer` is handled.
 - If the user's stream blocks in `read()`, the writer thread stays until that returns. The ffmpeg process does end.
+- If `stop()` comes during the last `read()` of a source that was just replaced, that source is stopped too.
 
 ## Looked like bugs, but aren't
 
@@ -189,8 +193,9 @@ configuration.
 
 - An error in `after` after an intentional `stop()`. No property covers it: the model takes for granted that a killed
   process isn't reported as failed, and has no Ogg page that is cut short.
+  `test_stop_in_the_middle_of_an_ogg_page_is_not_an_error` does.
 - The moment between loading the source and noting it for `stop()`. The model makes that one step, and assumes that `stop()`
-  reaches the source being read.
+  reaches the source being read. `test_stop_reaches_a_source_that_is_replaced_as_its_read_begins` covers it.
 - Encryption, packet contents and timing. How the connection itself recovers.
 - The user's `stderr` object failing. Child processes that ffmpeg itself starts.
 - Exceptions that aren't `Exception`, such as SystemExit, raised in a source or in `after`.
