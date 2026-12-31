@@ -3365,6 +3365,26 @@ async def test_app_command_cooldown_is_shared_within_a_cog_instance():
         assert bot.order == mine
 
 
+@pytest.mark.asyncio
+async def test_app_commands_of_a_cog_have_their_own_cooldowns():
+    class Cog(commands.Cog):
+        @app_commands.command(description='...')
+        @app_commands.checks.cooldown(1, 60)
+        async def first(self, interaction):
+            await use(interaction)
+
+        @app_commands.command(description='...')
+        @app_commands.checks.cooldown(1, 60)
+        async def second(self, interaction):
+            await use(interaction)
+
+    bot = await FakeBot.create()
+    await bot.add_cog(Cog())
+    for name in ('first', 'second', 'first', 'second'):
+        await invoke(bot, 'slash', name, 1)
+    assert bot.order == ['first', 'second']
+
+
 def test_copy_of_an_app_command_without_its_cog_has_no_cooldown_state():
     class Cog(commands.Cog):
         @app_commands.command(description='...')
