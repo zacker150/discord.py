@@ -308,9 +308,10 @@ are taken in `ShardSupervisor.cfg`. `Reopens` is taken in `Reopen.cfg`, and `Clo
 With everything fixed, `AttemptBackoffEnds`, `SocketGone`, `CloseRaises`, `CloseWaitsForItself` and `UserShuts` can't happen:
 they are parts of bugs.
 
-**Every property can fail.** Each one is broken by a bug's config or by a `Breaks...` config, except `TypeOK`. That one fails
-if a value is misspelled in an action. For `LaunchFinishes` and `UserCallsEnd`, the failing config drops a fairness assumption
-instead of a fix: no bug here is known to break them.
+**Every property can fail.** Each one is broken by a bug's config or by a `Breaks...` config, except `TypeOK`. That one
+fails if an action writes a misspelled value into any field of any variable. A misspelled value in a condition isn't
+caught that way. Then the action is never taken, which the run with `-coverage 1` shows. For `LaunchFinishes` and
+`UserCallsEnd`, the failing config drops a fairness assumption instead of a fix: no bug here is known to break them.
 
 **Bounds.**
 
