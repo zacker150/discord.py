@@ -260,6 +260,9 @@ Connecting, reconnecting and closing:
   long. It stayed open and kept sending heartbeats.
 - Don't raise :exc:`AttributeError` from :meth:`Client.start` if the client is closed
   just before it logs in and has an :func:`on_disconnect` handler.
+- Finish closing the client if a task that waits for :meth:`Client.close` is cancelled,
+  for example by :func:`asyncio.wait_for`. A cleanup that runs while the client closes
+  can call :meth:`Client.close`, which returns at once there.
 
 .. _vp2p7p1:
 
