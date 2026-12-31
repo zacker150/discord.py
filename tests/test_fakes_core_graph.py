@@ -105,7 +105,9 @@ def replay(path, rows, reader, writer):
                     emit('hang')
             elif action == 'close':
                 try:
-                    loop.finish()
+                    # Close models terminal queue disposal, after scenario shutdown.
+                    loop.close()
+                    loop.check_errors()
                 except AssertionError as exc:
                     assert errors and exc.args == (errors,)
                     emit('fail')

@@ -1,5 +1,6 @@
 import asyncio
 import concurrent.futures
+import contextlib
 import contextvars
 import datetime
 import math
@@ -497,7 +498,7 @@ def test_running_finalizers(turns):
             yield 1
         finally:
             seen.append(label)
-            await asyncio.create_task(asyncio.sleep(0.001))
+            await asyncio.sleep(0.001)
             if label == 'outer':
                 nested = stream('inner')
                 await nested.__anext__()
@@ -517,21 +518,52 @@ def test_running_finalizers(turns):
     assert len(spawned) == 2 and all(task.cancelled() for task in spawned)
 
 
+def test_existing_finalizer_child():
+    async def main(events):
+        async def stream():
+            try:
+                yield
+            finally:
+                events.append('closing')
+                await asyncio.create_task(asyncio.sleep(0.001))
+                events.append('closed')
+
+        gen = stream()
+        await gen.__anext__()
+        del gen
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+
+    for runner in (asyncio.run, run):
+        events = []
+        runner(main(events))
+        assert events == ['closing']
+
+
 @pytest.mark.parametrize('keep', [False, True])
 def test_stalled_finalizer(keep):
     async def stream():
         try:
             yield 1
         finally:
-            await asyncio.Event().wait()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                await asyncio.sleep(0)
+                sock.close()
 
     async def main():
         gen = stream()
         await gen.__anext__()
+        loops.append(asyncio.get_running_loop())
         return gen if keep else None
 
-    with pytest.raises(Hang, match='cleanup.*stream'):
-        run(main())
+    loops = []
+    with socket.socket() as sock:
+        with pytest.raises(Hang, match='cleanup.*stream'):
+            run(main())
+        assert sock.fileno() == -1
+        assert loops[0].is_closed() and not asyncio.all_tasks(loops[0])
 
 
 @fake_clock
@@ -598,7 +630,8 @@ def test_initial_state_and_nested_promises():
             with pytest.raises(UnsafeJump):
                 skip(10)
 
-    run(main(), start=2)
+    with contextlib.closing(FakeClockLoop(start=2)) as loop:
+        loop.run_until_complete(main())
 
 
 @fake_clock
@@ -752,3 +785,329 @@ async def test_completed_executor():
             await loop.run_in_executor(pool, pytest.fail)
         skip(1)
     assert loop.time() == 3
+
+
+_OPERATIONS = ['task', 'gather', 'nested', 'shield', 'wait', 'as_completed', 'wait_for']
+if sys.version_info >= (3, 11):
+    _OPERATIONS.extend(['group', 'timeout'])
+
+
+async def _flush(mode, events):
+    async def send():
+        events.append('send')
+        await asyncio.sleep(0.0001)
+        events.append('sent')
+
+    if mode == 'task':
+        await asyncio.create_task(send())
+    elif mode == 'gather':
+        await asyncio.gather(send())
+    elif mode == 'nested':
+        await asyncio.gather(asyncio.gather(send()))
+    elif mode == 'shield':
+        await asyncio.shield(send())
+    elif mode == 'wait':
+        task = asyncio.create_task(send())
+        await asyncio.wait([task])
+        task.result()
+    elif mode == 'as_completed':
+        for future in asyncio.as_completed([send()]):
+            await future
+    elif mode == 'wait_for':
+        await asyncio.wait_for(send(), 1)
+    elif mode == 'group':
+        async with getattr(asyncio, 'TaskGroup')() as group:
+            group.create_task(send())
+    elif mode == 'timeout':
+        async with getattr(asyncio, 'timeout')(1):
+            await asyncio.create_task(send())
+    elif mode == 'thread':
+        loop = asyncio.get_running_loop()
+
+        def worker():
+            asyncio.run_coroutine_threadsafe(send(), loop).result(timeout=5)
+
+        await loop.run_in_executor(None, worker)
+    else:
+        raise AssertionError(mode)
+
+
+@pytest.mark.parametrize('mode', _OPERATIONS + ['thread'])
+def test_retained_flush(mode):
+    events = []
+
+    async def stream():
+        try:
+            yield
+        finally:
+            await _flush(mode, events)
+            pytest.fail('flush invariant')
+
+    async def main():
+        gen = stream()
+        await gen.__anext__()
+        return gen
+
+    with pytest.raises(AssertionError) as caught:
+        run(main())
+    assert isinstance(caught.value.__cause__, pytest.fail.Exception)
+    assert events == ['send', 'sent']
+
+
+def test_background_context_manager():
+    events = []
+
+    @contextlib.asynccontextmanager
+    async def session():
+        try:
+            yield
+        finally:
+            await asyncio.sleep(0)
+            events.append('closed')
+
+    async def worker():
+        async with session():
+            await asyncio.Event().wait()
+
+    async def main():
+        task = asyncio.create_task(worker())
+        await asyncio.sleep(0)
+        return task
+
+    assert run(main()).cancelled()
+    assert events == ['closed']
+
+
+@pytest.mark.parametrize('observe', [True, False])
+def test_completion_callback(observe):
+    events = []
+
+    def done(task):
+        events.append('done')
+        if observe:
+            assert isinstance(task.exception(), ValueError)
+        else:
+            pytest.fail('not released')
+
+    async def worker():
+        try:
+            await asyncio.Event().wait()
+        finally:
+            asyncio.get_running_loop().call_soon(events.append, 'soon')
+            if observe:
+                raise ValueError('observed')
+
+    async def main():
+        task = asyncio.create_task(worker())
+        task.add_done_callback(done)
+        await asyncio.sleep(0)
+        return task
+
+    if observe:
+        run(main())
+    else:
+        with pytest.raises(AssertionError, match='not released'):
+            run(main())
+    assert events == ['soon', 'done']
+
+
+@pytest.mark.skipif(sys.version_info < (3, 10), reason='discord.py requires Python 3.10')
+def test_view_store_shutdown():
+    import discord
+    from discord.ui.view import ViewStore
+
+    async def main():
+        store = ViewStore(discord.Client(intents=discord.Intents.none())._connection)
+        task = asyncio.create_task(asyncio.sleep(60))
+        store.add_task(task)
+        await asyncio.sleep(0)
+        return store
+
+    assert not getattr(run(main()), '_ViewStore__tasks')
+
+
+def test_ready_cleanup_heartbeat():
+    events = []
+
+    async def heartbeat():
+        try:
+            while True:
+                await asyncio.sleep(0)
+        finally:
+            events.append('stopped')
+
+    async def worker():
+        try:
+            await asyncio.Event().wait()
+        finally:
+            asyncio.create_task(heartbeat())
+
+    async def main():
+        loop = asyncio.get_running_loop()
+        loop.call_later(1, pytest.fail)
+        asyncio.create_task(worker())
+        await asyncio.sleep(0)
+
+    run(main())
+    assert events == ['stopped']
+
+
+def test_last_ready_callback():
+    events = []
+
+    async def main():
+        loop = asyncio.get_running_loop()
+        loop.call_soon(lambda: loop.call_soon(lambda: loop.call_soon(events.append, 'ready')))
+        loop.call_later(1, pytest.fail)
+
+    run(main())
+    assert events == ['ready']
+
+
+@pytest.mark.parametrize('runner', [asyncio.run, run])
+def test_overdue_timer(runner):
+    events = []
+
+    async def main():
+        loop = asyncio.get_running_loop()
+        loop.call_soon(loop.call_later, 0, events.append, 'late')
+
+    runner(main())
+    assert events == ['late']
+
+
+@pytest.mark.parametrize('runner', [asyncio.run, run])
+def test_cleanup_waits_for_peers(runner):
+    events = []
+
+    async def worker():
+        try:
+            await asyncio.Event().wait()
+        finally:
+            peers = asyncio.all_tasks() - {asyncio.current_task()}
+            events.append(len(peers))
+            if peers:
+                await asyncio.wait(peers)
+            events.append('closed')
+
+    async def main():
+        task = asyncio.create_task(worker())
+        await asyncio.sleep(0)
+        return task
+
+    assert runner(main()).cancelled()
+    assert events == [0, 'closed']
+
+
+def test_interrupted_cleanup():
+    async def worker():
+        try:
+            await asyncio.Event().wait()
+        finally:
+            raise KeyboardInterrupt
+
+    async def main():
+        task = asyncio.create_task(worker())
+        await asyncio.sleep(0)
+        return asyncio.get_running_loop(), task
+
+    loops = []
+
+    async def scenario():
+        loops.append((await main())[0])
+
+    with pytest.raises(KeyboardInterrupt):
+        run(scenario())
+    assert loops[0].is_closed() and not asyncio.all_tasks(loops[0])
+
+
+def test_explicit_cause():
+    async def stream():
+        try:
+            yield
+        finally:
+            raise RuntimeError('cleanup')
+
+    async def main():
+        gen = stream()
+        await gen.__anext__()
+        raise ValueError('main') from LookupError('source')
+
+    with pytest.raises(ValueError, match='main') as caught:
+        run(main())
+    assert isinstance(caught.value.__cause__, LookupError)
+    assert isinstance(caught.value.__context__, AssertionError)
+    assert isinstance(caught.value.__context__.__cause__, RuntimeError)
+
+
+async def _owner(kind, modes, events):
+    loop = asyncio.get_running_loop()
+    closed = asyncio.Event()
+
+    async def cleanup():
+        events.append('closing')
+        if kind == 'cancelled':
+            # The caller has cancelled once. The runner cancels again.
+            await asyncio.Event().wait()
+        for mode in modes:
+            await _flush(mode, events)
+        events.append('closed')
+        loop.call_soon(events.append, 'soon')
+        closed.set()
+
+    async def stream():
+        try:
+            yield
+        finally:
+            await cleanup()
+
+    async def worker():
+        if kind == 'context':
+            async with contextlib.asynccontextmanager(stream)():
+                await asyncio.Event().wait()
+        else:
+            try:
+                await asyncio.Event().wait()
+            finally:
+                if kind == 'dropped':
+                    gen = stream()
+                    await gen.__anext__()
+                    del gen
+                    await closed.wait()
+                else:
+                    await cleanup()
+
+    if kind == 'retained':
+        gen = stream()
+        await gen.__anext__()
+        return gen
+    task = asyncio.create_task(worker())
+    task.add_done_callback(lambda _: events.append('done'))
+    await asyncio.sleep(0)
+    if kind == 'cancelled':
+        task.cancel()
+        await asyncio.sleep(0)
+    return task
+
+
+@fuzz
+@given(
+    st.lists(
+        st.tuples(
+            st.sampled_from(['task', 'retained', 'dropped', 'context', 'cancelled']),
+            st.lists(st.sampled_from(_OPERATIONS), min_size=1, max_size=3),
+        ),
+        min_size=1,
+        max_size=4,
+    )
+)
+def test_asyncio_shutdown(program):
+    async def main(traces):
+        return [await _owner(kind, modes, trace) for (kind, modes), trace in zip(program, traces)]
+
+    # Different owners race. Check every event in order within each owner.
+    expected = [[] for _ in program]
+    actual = [[] for _ in program]
+    asyncio.run(main(expected))
+    run(main(actual))
+    assert actual == expected
