@@ -1,12 +1,13 @@
 """Drive one real session along each path from the bounded model's initial states."""
 
 import json
+import random
 from collections import deque
 from copy import deepcopy
 from pathlib import Path
 
 from fakes.voice import BOT, HOST, KEY, MODE, STATE, Close, Frame, Group, Peer, Placement, VoiceRules
-from test_fakes_voice import audio, check_events, login, schema, select, speak
+from test_fakes_voice import audio, check_events, login, schema, select
 
 
 ACKS = ['none', 'one', 'two', 'three']
@@ -19,9 +20,13 @@ class Trace:
         self.place = Placement()
         self.rules = VoiceRules(self.place, lambda: 0, legacy=area == 'dave')
         self.waiting = {}
-        self.old_token = None
+        self.credentials = {}
+        self.generation = 0
+        self.session_id = ''
+        self.inputs, self.errors, self.packets, self.nonces = [], [], [], []
         self.audio_start = 0
         self.opened = False
+        self.history = []
         if area != 'place':
             events = self.place.join(100)
             check_events(events)
@@ -29,22 +34,36 @@ class Trace:
 
     def state(self):
         r, t = self.rules, self.rules.dave
+        assert r.received == self.inputs and r.violations == self.errors
+        assert r.datagrams == self.packets and not r.dropped
+        assert r.nonces == self.nonces and r.audio == [b'\xf8\xff\xfe'] * len(self.nonces)
         if self.area == 'place':
             p = self.place
+            assert p.generation == self.generation and p.token == f't{self.generation}'
+            assert p.session == self.session_id
             socket = (1 if r.generation == p.generation else 2) if r.authenticated and p.channel else 0
             return [
                 int(p.channel or 0),
                 int(1 in self.waiting),
                 int(2 in self.waiting),
                 socket,
-                {HOST: 0, None: 1, 'new': 2}[p.endpoint] if p.channel else 0,
+                {HOST: 0, None: 1, 'new': 2}[p.endpoint],
             ]
         if not self.opened:
             return START
         if self.area == 'session':
             buf = r.buffer
             assert t.pending == (7 if buf.sent >= 2 else None)
+            assert not r.wants and not r.commits and not r.package
+            if r.authenticated:
+                assert r.generation == self.place.generation and t.version == 1
+            if r.closed is not None:
+                assert not r.authenticated
             assert list(buf.history) == [event(i) for i in range(buf.floor + 1, buf.sent + 1)]
+            assert r.speaking in ([], [1])
+            if r.mode:
+                assert r.mode == MODE and r.source == (HOST, 5555)
+                assert r.chosen == dict(address=HOST, port=5555, mode=MODE)
             phase = 4 if r.speaking else 3 if r.mode else 2
             if r.closed is not None:
                 phase = 8
@@ -62,6 +81,8 @@ class Trace:
         g = r.group
         assert g is not None and t.version == 1 and r.package is None
         assert not g.proposals and not g.additions
+        assert t.membership_ids == ({t.epoch} if t.epoch and not t.readd else set())
+        assert not t.readd or t.pending is None
         assert g.epoch == t.epoch == g.alice.dave.epoch
         if t.epoch:
             assert sorted(map(int, g.alice.dave.get_user_ids())) == [10, BOT]
@@ -92,7 +113,7 @@ class Trace:
                 if host == 1:
                     result.append('host')
             if socket == 2:
-                result += ['oldBeat', 'oldResume', 'oldToken']
+                result += ['oldBeat', 'oldResume', 'oldToken', 'mixed', 'newResume']
             if host == 1 and not socket:
                 result.append('unavailable')
             return result
@@ -147,31 +168,39 @@ class Trace:
                 assert data['token'] == p.token and data['endpoint'] == p.endpoint
             return [tag]
         if action in ('attach', 'unavailable'):
-            return r.open() + r.receive(login(p))
+            self.credentials = {'oldToken': login(p), 'oldResume': login(p, 7)}
+            return r.open() + self.receive(self.credentials['oldToken'])
         if action == 'oldBeat':
-            return r.receive(Frame(3, dict(t=42)).wire())
-        if action in ('oldResume', 'oldToken'):
-            raw = login(p, 7) if action == 'oldResume' else login(p, token=self.old_token)
-            return r.close(4015) + r.open() + r.receive(raw)
+            return self.receive(Frame(3, dict(t=42)).wire())
+        if action in ('oldResume', 'oldToken', 'mixed', 'newResume'):
+            if action == 'mixed':
+                raw = login(p, token=json.loads(self.credentials['oldToken'])['d']['token'])
+            elif action == 'newResume':
+                raw = login(p, 7)
+            else:
+                raw = self.credentials[action]
+            return r.close(4015) + r.open() + self.receive(raw)
         if action == 'full':
             assert p.join(2, full=True) == []
             return []
+        if action != 'same':
+            self.generation += 1
+            if action in ('join', 'move', 'override', 'reverse'):
+                self.session_id = f's{self.generation}'
         if action == 'same':
             events = p.join(p.channel)
         elif action == 'leave':
             events = p.join(None)
             if r.authenticated:
                 assert r.close(4014) == [Close(4014)]
-            p.endpoint = HOST
         else:
-            if action != 'host':
-                self.old_token = p.token
+            prior = p.token
             if action in ('null', 'host'):
                 events = [p.allocate(None if action == 'null' else 'new')]
             else:
                 p.state_first = action != 'reverse'
                 events = p.join(2 if p.channel else 1, full=action == 'override', move_members=action == 'override')
-            assert p.token != self.old_token
+            assert p.token != prior
             self.waiting = {1 if name == STATE else 2: (name, data) for name, data in events}
         check_events(events)
         return [1 if name == STATE else 2 for name, _ in events]
@@ -183,7 +212,7 @@ class Trace:
             return r.open()
         if action == 'restart':
             self.audio_start = len(r.audio)
-            return r.open() + r.receive(login(p))
+            return r.open() + self.receive(login(p))
         if action == 'cut':
             return r.close(4015) + r.open()
         if action == 'emit':
@@ -197,7 +226,7 @@ class Trace:
             r.buffer.evict(r.buffer.floor + 1)
             return []
         if action in ACKS:
-            replies = r.receive(login(p, 7, seq_ack=ACKS.index(action) or -1))
+            replies = self.receive(login(p, 7, seq_ack=ACKS.index(action) or -1))
             if isinstance(replies[0], Close):
                 assert len(replies) == 1 and r.generation is None
                 return replies
@@ -207,14 +236,17 @@ class Trace:
             return [9] + [f.seq for f in replies[1:]]
         if action == 'audio':
             count = len(r.audio)
-            replies = r.udp(audio(MODE, b'\xf8\xff\xfe', count), (HOST, 5555))
+            nonce = count - self.audio_start
+            self.packets.append(audio(MODE, b'\xf8\xff\xfe', nonce))
+            replies = r.udp(self.packets[-1], (HOST, 5555))
             if replies:
                 assert len(r.audio) == count
                 return replies
             assert len(r.audio) == count + 1 and r.audio[-1] == b'\xf8\xff\xfe'
+            self.nonces.append(nonce.to_bytes(4, 'big'))
             return [100]
         if action == 'speak':
-            return speak(r)
+            return self.receive(Frame(5, dict(ssrc=1, delay=0, speaking=1)).wire())
         raw = {
             'identify': login(p),
             'duplicate': login(p),
@@ -229,14 +261,15 @@ class Trace:
             'unknown': Frame(500, {}).wire(),
             'beat': Frame(3, dict(t=42, seq_ack=r.buffer.sent or -1)).wire(),
         }[action]
-        return r.receive(raw)
+        return self.receive(raw)
 
     def membership(self, action):
         r, t = self.rules, self.rules.dave
         frames: list = []
         if action in ('welcome', 'commit', 'downgrade'):
             self.opened = True
-            frames = r.open() + r.receive(login(r.place)) + r.receive(select())
+            self.history = []
+            frames = r.open() + self.receive(login(r.place)) + self.receive(select())
             assert not r.group
             if action == 'downgrade':
                 return frames + r.emit([r.dave.prepare(5, 0)])
@@ -245,13 +278,13 @@ class Trace:
             g = r.group
             assert g is not None
             bot = Peer(g.mls, BOT, 100)
-            assert r.receive(b'\x1a' + bot.key_package) == [] and r.package == bot.key_package
+            assert self.receive(b'\x1a' + bot.key_package) == [] and r.package == bot.key_package
             if action == 'commit':
                 proposals = g.propose(add=g.alice.key_package)
                 frames.append(r.send(27, proposals))
                 result = bot.commit(proposals)
                 assert result and result.welcome
-                replies = r.receive(b'\x1c' + result.commit + result.welcome)
+                replies = self.receive(b'\x1c' + result.commit + result.welcome)
                 assert replies[0].data == b'\0\1' + result.commit
             else:
                 tid = g.epoch + 1
@@ -276,12 +309,51 @@ class Trace:
             raise AssertionError('overlapping transition')
         tid = 99 if action in ('unknownID', 'wrong') else 5 if self.area == 'dave' else t.epoch
         op = 31 if action in ('unknownID', 'invalid') else 23
-        return r.receive(Frame(op, dict(transition_id=tid)).wire())
+        return self.receive(Frame(op, dict(transition_id=tid)).wire())
+
+    def receive(self, raw):
+        self.inputs.append(raw)
+        return self.rules.receive(raw)
+
+    def expected_violation(self, action):
+        phase, _, _, ack, host = self.state()
+        if action in ACKS and ACKS.index(action) < ack:
+            return '4006 invalid resume sequence'
+        if action in ('oldToken', 'oldResume', 'mixed', 'newResume', 'unavailable'):
+            if host == 1 or (action in ('oldToken', 'oldResume') and host == 0):
+                return '4006 unknown session or unavailable server'
+            if action == 'newResume':
+                return '4006 no session to resume'
+            return '4004 incorrect token or user'
+        return {
+            'oldBeat': '4006 stale voice allocation',
+            'token': '4004 incorrect token or user',
+            'unknown': '4001 unknown JSON opcode',
+            'premature': '4003 identify first',
+            'legacy': '4017 DAVE required',
+            'missing': '4006 no session to resume',
+            'duplicate': '4005 already authenticated',
+            'tcp': '4012 unknown transport',
+            'mode': '4016 unavailable encryption mode',
+            'again': '4006 second protocol selection',
+            'speak': '4020 select protocol first' if phase == 2 else None,
+            'audio': '4020 audio before speaking' if phase == 3 else None,
+            'wrong': '4020 unannounced transition',
+            'unknownID': '4020 unannounced transition',
+        }.get(action)
 
     def step(self, action):
+        error = self.expected_violation(action)
+        if error:
+            self.errors.append(error)
         before = self.rules.buffer.sent
         replies = {'place': self.placement, 'session': self.session}.get(self.area, self.membership)(action)
         output = []
+        if self.area in ('dave', 'group'):
+            history = self.rules.buffer
+            assert history.sent == len(history.history)
+            assert list(history.history) == self.history + [f for f in replies if isinstance(f, Frame) and f.seq is not None]
+            self.history = list(history.history)
         for f in replies:
             if isinstance(f, int):
                 output.append(f)
@@ -354,3 +426,33 @@ def test_complete_graph(areas=None):
             assert actual == rows[j][:5], (path, actual, rows[j][:5])
             queue.append((j, branch, path + [j]))
     assert visited == wanted and visited
+    walks(rows, wanted)
+
+
+def walks(rows, wanted):
+    # Revisit cycles with the same concrete object. Bias toward retained sessions
+    # and long runs of heartbeats, which breadth-first replay merges early.
+    rng = random.Random(42)
+    for start in sorted(wanted):
+        area = rows[start][0]
+        if rows[start][3] != 'start':
+            continue
+        prefixes = ['']
+        if area == 'session':
+            prefixes += ['open identify select speak emit emit emit ' + 'cut one ' * n for n in range(2, 5)]
+            prefixes += ['open identify select speak ' + 'cut none ' * n for n in range(3, 6)]
+            prefixes += ['open identify select ' + 'beat ' * n + 'speak' for n in (8, 16, 32)]
+        if area == 'place':
+            prefixes += [
+                'join state server attach null server ' + middle + 'leave join state server attach'
+                for middle in ('', 'host server ')
+            ]
+        for prefix in prefixes:
+            index, trace = start, Trace(area)
+            for label in prefix.split() + [None] * (8 if area == 'group' else 96):
+                edges = {rows[j][3]: j for j in rows[index][5]}
+                index = edges[label or rng.choice(list(edges))]
+                _, target, before, action, output, _ = rows[index]
+                assert trace.state() == before
+                assert trace.step(action) == output
+                assert trace.state() == target

@@ -31,8 +31,10 @@ Place ==
              \/ /\ s[5]=1 /\ Step("host",[s EXCEPT ![5]=2,![3]=1],<<2>>)
        \/ /\ s[4]=2
           /\ \/ Step("oldBeat",[s EXCEPT ![4]=0],<<4006>>)
-             \/ Step("oldResume",[s EXCEPT ![4]=0],IF Bad("stale") THEN <<4015,8,9>> ELSE <<4015,8,4006>>)
-             \/ Step("oldToken",[s EXCEPT ![4]=0],<<4015,8,IF s[5]=1 THEN 4006 ELSE 4004>>)
+             \/ Step("oldResume",[s EXCEPT ![4]=0],IF Bad("stale") THEN <<4015,8,9>> ELSE <<4015,8,IF s[5]=2 THEN 4004 ELSE 4006>>)
+             \/ Step("oldToken",[s EXCEPT ![4]=0],<<4015,8,IF s[5]=2 THEN 4004 ELSE 4006>>)
+             \/ Step("mixed",[s EXCEPT ![4]=0],<<4015,8,IF s[5]=1 THEN 4006 ELSE 4004>>)
+             \/ Step("newResume",[s EXCEPT ![4]=0],<<4015,8,4006>>)
        \/ /\ s[5]=1 /\ s[4]=0 /\ Step("unavailable",s,<<8,4006>>)
 
 \* A1-A4, H1-H2, R1-R3, U2, S1. Phase, sent, evicted, acknowledged,
@@ -134,6 +136,92 @@ Readiness == input \in {"ready","release"} => P=3 /\ out= <<22>>
 AdvanceEpoch == input="replace" => s[2]=before[2]+1 /\ P=1
 RecoveryEpoch == input="invalid" => s[2]=before[2]
 Retain == Restored => Sent=before[2] /\ Ack=Floor /\ input=Names[Ack+1]
-StaleAllocation == input="oldResume" => out= <<4015,8,4006>>
+StaleAllocation == input="oldResume" => out= <<4015,8,IF before[5]=2 THEN 4004 ELSE 4006>>
 EventuallyExecute == (area="dave" /\ P \in {1,2}) ~> (P=3 /\ out= <<22>>)
+
+\* Check availability in both directions and every successor, including self-loops.
+\* The contracts do not call Step, Reject, Pair, Replay or Phase.
+Matches(i, guard, target, reply) ==
+    /\ (ENABLED (Next /\ input'=i)) = guard
+    /\ ~ENABLED (Next /\ input'=i /\ <<area',before',s',out'>> # <<area,s,target,reply>>)
+
+Idle == s[2]=0 /\ s[3]=0
+Move == P=1 /\ s[4]=1 /\ s[5]=0
+AfterJoin == <<P+1,1,1,IF P=0 THEN 0 ELSE 2,0>>
+Detached == [s EXCEPT ![4]=0]
+PlaceContracts ==
+    /\ Matches("full", TRUE, s, <<>>)
+    /\ Matches("state", s[2]=1, [s EXCEPT ![2]=0], <<1>>)
+    /\ Matches("server", s[3]=1, [s EXCEPT ![3]=0], <<2>>)
+    /\ Matches("join", Idle /\ P=0, AfterJoin, <<1,2>>)
+    /\ Matches("override", Idle /\ P=0, AfterJoin, <<1,2>>)
+    /\ Matches("reverse", Idle /\ (P=0 \/ Move), AfterJoin, <<2,1>>)
+    /\ Matches("move", Idle /\ Move, AfterJoin, <<1,2>>)
+    /\ Matches("leave", Idle /\ P#0, Zero, <<1>>)
+    /\ Matches("same", Idle /\ P#0, s, <<1>>)
+    /\ Matches("attach", Idle /\ P#0 /\ s[4]=0 /\ s[5]#1, [s EXCEPT ![4]=1], <<8,2>>)
+    /\ Matches("null", Idle /\ s[4]=1 /\ s[5]=0, <<P,0,1,2,1>>, <<2>>)
+    /\ Matches("host", Idle /\ s[5]=1, <<P,0,1,s[4],2>>, <<2>>)
+    /\ Matches("oldBeat", s[4]=2, Detached, <<4006>>)
+    /\ Matches("oldResume", s[4]=2, Detached, <<4015,8,IF s[5]=2 THEN 4004 ELSE 4006>>)
+    /\ Matches("oldToken", s[4]=2, Detached, <<4015,8,IF s[5]=2 THEN 4004 ELSE 4006>>)
+    /\ Matches("mixed", s[4]=2, Detached, <<4015,8,IF s[5]=1 THEN 4006 ELSE 4004>>)
+    /\ Matches("newResume", s[4]=2, Detached, <<4015,8,4006>>)
+    /\ Matches("unavailable", s[5]=1 /\ s[4]=0, s, <<8,4006>>)
+
+At(n) == <<n,Sent,Floor,Ack,s[5]>>
+Denied(i,guard,code) == Matches(i,guard,At(8),<<code>>)
+ResumeContract(a) ==
+    LET ok == a>=Ack /\ a>=Floor
+        suffix == SubSeq(<<1,2,3>>, a+1, Sent)
+    IN Matches(Names[a+1], P \in 5..7 /\ a<=Sent,
+               IF ok THEN <<P-3,Sent,a,a,s[5]>> ELSE At(8),
+               IF ok THEN <<9>> \o suffix ELSE <<4006>>)
+SessionContracts ==
+    /\ Matches("open", P=0, At(1), <<8>>)
+    /\ Matches("restart", P=8, <<2,0,0,0,0>>, <<8,2>>)
+    /\ Matches("identify", P=1, At(2), <<2>>)
+    /\ Denied("premature", P=1, 4003)
+    /\ Denied("unknown", P=1, 4001)
+    /\ Denied("token", P=1, 4004)
+    /\ Denied("legacy", P=1, 4017)
+    /\ Denied("missing", P=1, 4006)
+    /\ Denied("duplicate", P=2, 4005)
+    /\ Denied("tcp", P=2, 4012)
+    /\ Denied("mode", P=2, 4016)
+    /\ Matches("select", P=2, At(3), <<4>>)
+    /\ Matches("speak", P \in {2,3}, At(IF P=2 THEN 8 ELSE 4), IF P=2 THEN <<4020>> ELSE <<>>)
+    /\ Matches("audio", P=3 \/ (P=4 /\ s[5]<2), IF P=3 THEN At(8) ELSE [s EXCEPT ![5]=@+1],
+               IF P=3 THEN <<4020>> ELSE <<100>>)
+    /\ Matches("cut", P \in 2..4, At(P+3), <<4015,8>>)
+    /\ Denied("again", P \in {3,4}, 4006)
+    /\ Matches("beat", P \in 2..4, [s EXCEPT ![4]=s[2]], <<6>>)
+    /\ Matches("emit", P \in {4,7} /\ Sent<3, [s EXCEPT ![2]=@+1], <<Sent+1>>)
+    /\ Matches("evict", P \in {4,7} /\ Floor<Sent, [s EXCEPT ![3]=Floor+1], <<>>)
+    /\ \A a \in 0..3 : ResumeContract(a)
+
+DaveContracts ==
+    /\ Matches("downgrade", P=0, At(1), <<8,2,4,21>>)
+    /\ Matches("ready", P=1, At(3), <<22>>)
+    /\ Matches("hold", P=1, At(2), <<>>)
+    /\ Matches("duplicateReady", P=2, s, <<>>)
+    /\ Matches("release", P=2, At(3), <<22>>)
+    /\ Matches("overlap", P \in {1,2}, s, <<-1>>)
+    /\ Matches("upgrade", P=3, At(4), <<24,21>>)
+    /\ Matches("wrong", P=4, Zero, <<4020>>)
+    /\ Matches("timeout", P \in {1,2}, At(3), <<22>>)
+GroupContracts ==
+    /\ Matches("welcome", P=0, <<1,1,0,0,0>>, <<8,2,4,30>>)
+    /\ Matches("commit", P=0, <<1,1,0,0,0>>, <<8,2,4,27,29>>)
+    /\ Matches("accept", P=1, At(2), <<22>>)
+    /\ Matches("expire", P=1, At(2), <<22>>)
+    /\ Matches("invalid", P \in {1,2}, At(3), <<>>)
+    /\ Matches("replace", P=3 /\ s[2]<3, <<1,s[2]+1,0,0,0>>, <<30>>)
+    /\ Matches("sole", P=2, <<4,0,0,0,0>>, <<24,21>>)
+    /\ Matches("fresh", P=4, <<1,1,0,0,0>>, <<30>>)
+    /\ Matches("unknownID", P \in {2,3}, Zero, <<4020>>)
+Contracts == CASE area="place" -> PlaceContracts
+               [] area="session" -> SessionContracts
+               [] area="group" -> GroupContracts
+               [] area="dave" -> DaveContracts
 =========================================================================

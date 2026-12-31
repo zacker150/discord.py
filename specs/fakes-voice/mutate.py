@@ -39,7 +39,7 @@ EDITS = [
     ('H3', 'deadline', 'self.now() >= self.last_beat', 'self.now() > self.last_beat'),
     ('U1', 'udp_and_sinks', 'DISCOVERY.pack(2, 70', 'DISCOVERY.pack(2, 74'),
     ('U1', 'udp_and_sinks', '(1, 70, self.ssrc)', '(1, size, ssrc)'),
-    ('U1', 'udp_and_sinks', 'if self.discovered and', 'if False and'),
+    ('U1', 'udp_and_sinks', 'if self.candidates and', 'if False and'),
     ('U2', 'complete_graph', 'if self.mode is not None:', 'if False:'),
     ('U2', 'complete_graph', "4012, 'unknown transport'", "4004, 'unknown transport'"),
     ('U3', 'complete_graph', 'if mode not in self.modes:', 'if False:'),
@@ -51,8 +51,8 @@ EDITS = [
         'packet[header:-4], None, nonce + bytes(20)',
     ),
     ('U4', 'strict_wire', 'or packet[1] != 120', 'or packet[1] != 121'),
-    ('U4', 'strict_wire', 'if self.contiguous_nonce and', 'if False and'),
-    ('S1', 'complete_graph', 'if not self.speaking or', 'if self.speaking and'),
+    ('U4', 'strict_wire', 'if self.last_nonce is not None and', 'if False and'),
+    ('S1', 'complete_graph', 'if not self.speaking:', 'if False:'),
     ('S1', 'strict_wire', "data['ssrc'] != self.ssrc", 'False'),
     ('S1', 'strict_wire', '0 <= mask <= 7', '0 <= mask <= 8'),
     ('S1', 'strict_wire', "data['delay'] != 0", 'False'),
@@ -62,16 +62,16 @@ EDITS = [
     ('R1', 'replay', 'if code in (4006, 4009', 'if code in (4009'),
     ('R2', 'complete_graph', 'if self.acked < self.floor:', 'if False:'),
     ('R2', 'complete_graph', '*replay]', '*reversed(replay)]'),
-    ('R3', 'replay', 'self.first + self.sent) % 65536', 'self.first + self.sent) % 65535'),
+    ('R3', 'replay', 'self.buffer.sent + 1) % 65536', 'self.buffer.sent + 1) % 65535'),
     ('C1', 'advice', "4021: 'stop'", "4021: 'resume'"),
     ('C1', 'advice', "4015: 'resume'", "4015: 'stop'"),
-    ('D1', 'package_and_recovery', "struct.pack('>H', self.seq)", "struct.pack('<H', self.seq)"),
+    ('D1', 'package_and_recovery', "struct.pack('>H', seq)", "struct.pack('<H', seq)"),
     ('D2', 'transport', 'if self.dave.version and', 'if False and'),
-    ('D3', 'complete_graph', 'tid != self.pending', 'False'),
+    ('D3', 'complete_graph', 'if tid != self.pending:', 'if False:'),
     ('D3', 'epochs', 'self.ready and self.others_ready', 'self.ready'),
     ('D4', 'complete_graph', 'if self.pending == 0:', 'if False:'),
     ('D5', 'epochs', 'self.now() >= self.started', 'self.now() > self.started'),
-    ('D6', 'complete_graph', 'self.readd = True', 'self.readd = False'),
+    ('D6', 'complete_graph', '            self.readd = True', '            self.readd = False'),
     ('D7', 'complete_graph', 'self.epoch += 1\n            self.readd', 'self.epoch += 2\n            self.readd'),
     ('D8', 'complete_graph', 'self.prepare_epoch(1), self.prepare(0, 1)', 'self.prepare(0, 1)'),
     ('D9', 'package_and_recovery', "r.vector() != struct.pack('>Q', user)", 'not r.vector()'),
@@ -80,17 +80,15 @@ EDITS = [
     ('D9', 'wire_key_package', 'if r.take(17) !=', 'if False and r.take(17) !='),
     ('D10', 'package_and_recovery', 'self.mls = Mls(channel)', 'self.mls = Mls(channel + 1)'),
     ('D11', 'first_valid_commit', 'del self.proposals[ref]', 'pass'),
-    ('D12', 'first_valid_commit', 'sorted(seen) != sorted(self.proposals)', 'False'),
-    ('D12', 'first_valid_commit', 'if r.number(8) != self.epoch:', 'if r.number(8) < 0:'),
-    ('D12', 'first_valid_commit', 'if self.additions:', 'if self.additions and r.pos < len(data):'),
+    ('D12', 'commit_fields', 'sorted(seen) != sorted(self.proposals)', 'False'),
+    ('D12', 'commit_fields', 'if r.number(8) != self.epoch:', 'if r.number(8) < 0:'),
+    ('D12', 'commit_fields', 'if self.additions:', 'if self.additions and r.pos < len(data):'),
     ('D13', 'package_and_recovery', 'self.bot_leaf if r.dave.readd else None', 'None'),
     # Independent substitutions. Preserve their numbers for reproducibility.
     ('M02', 'graph_place', 'if self.generation != p.generation:', 'if self.generation is None:'),
     ('M03', 'policy', '4009, 4014, 4021, 4022', '4009, 4014, 4022'),
     ('M05', 'graph_session', 'self.buffer.acknowledge(ack)', 'self.buffer.acked=0; self.buffer.acknowledge(ack)'),
-    ('M06', 'history', 'return self.close(self.missed)', 'return self.close(4006)'),
-    ('M07', 'policy', 'if self.version < 8 and not', 'if False and not'),
-    ('M10', 'history', 'if self.newest:', 'if False:'),
+    ('M07', 'policy', 'self.version >= 8 and op not in UNNUMBERED', 'op not in UNNUMBERED'),
     ('M12', 'transition_history', 'if not self.version:', 'if False:'),
     ('M13', 'transition_history', 'self.pending = tid', 'self.pending = tid if tid != 0 else 1'),
     ('M14', 'transition_history', 'if op == INVALID and tid in self.membership_ids:', 'if op == INVALID:'),
@@ -98,8 +96,8 @@ EDITS = [
     (
         'M18',
         'transition_history',
-        'self.operation, self.preparing = op, version',
-        'self.operation, self.preparing = op, (0 if op == WELCOME and tid == 0 else version)',
+        'self.preparing = version\n        self.started',
+        'self.preparing = 0 if op == WELCOME and tid == 0 else version\n        self.started',
     ),
     ('M19', 'transition_history', 'if self.mode is None:', 'if self.mode is None and op != PACKAGE:'),
     (
@@ -110,16 +108,15 @@ EDITS = [
     ),
     ('M21', 'delivery', 'if ssrc is None or self.rules.wanted(ssrc):', 'if True:'),
     ('M22', 'host_change', 'self.udp.sendto(packet, address)', 'pass'),
-    ('M23', 'delivery', 'if self.server.loss[frame.op]:', 'if False:'),
     ('M24', 'delivery', "self.gates['sent'].wait()", 'asyncio.sleep(0)'),
     (
         'M25',
         'policy',
-        'if self.heartbeat_timeout is not None and',
-        'if self.authenticated and self.heartbeat_timeout is not None and',
+        'and self.heartbeat_timeout is not None',
+        'and self.authenticated and self.heartbeat_timeout is not None',
     ),
     ('M26', 'policy', 'if code in (4006, 4009, 4014, 4021, 4022):', 'if code in (4006, 4014, 4021, 4022):'),
-    ('M28', 'media', 'or self.generation != self.place.generation', 'or False'),
+    ('M28', 'media', 'or self.generation != self.place.generation or self.source', 'or False or self.source'),
     ('M29', 'media', 'if self.mode == AES:', 'if self.mode == AES and len(self.audio) == 0:'),
     ('M30', 'history', 'self.acked = absolute', 'self.acked = 0 if self.sent > 500 else absolute'),
     (
@@ -138,14 +135,114 @@ EDITS = [
     (
         'M34',
         'delivery',
-        'self.place.update(\n                dict(guild_id=guild_id, channel_id=channel_id, self_deaf=self_deaf',
-        'self.place.update(\n                dict(guild_id=guild_id, channel_id=channel_id, self_deaf=False',
+        'self.place.update(dict(guild_id=guild_id, channel_id=channel_id, self_deaf=self_deaf',
+        'self.place.update(dict(guild_id=guild_id, channel_id=channel_id, self_deaf=False',
     ),
     ('cut', 'graph_session', 'return [Close(code)]', 'return [Close(4014 if code == 4015 else code)]'),
     ('audio', 'graph_session', 'self.audio.append(frame)', 'if not self.audio:self.audio.append(frame)'),
     ('reply', 'graph_dave', "return self.emit(self.dave.answer(op, data['transition_id']))", 'return []'),
-    ('hello', 'graph_session', 'return [self.hello()] if self.hello_first else []', 'return [self.hello(),Frame(6,{})]'),
-    ('snapshot', 'history', 'return self._wire', 'return self._encode()'),
+    ('hello', 'graph_session', 'return [Frame(HELLO,', 'return [Frame(6,{}),Frame(HELLO,'),
+    ('snapshot', 'history', 'return self._wire\n', 'return self._wire + " "\n'),
+    # Remaining second-review cases. IDs refer to the table of survivors.
+    ('R04', 'socket_gates', "self.gates['open'].wait()", 'asyncio.sleep(0)'),
+    ('R05', 'socket_gates', "self.server.gates['close'].wait()", 'asyncio.sleep(0)'),
+    (
+        'R08',
+        'socket_gates',
+        "if parsed.netloc != self.place.endpoint or parsed.netloc != self.endpoint or parsed.scheme != 'wss':",
+        'if False:',
+    ),
+    ('R10', 'discovery_order', 'self.delayed.popleft()', 'self.delayed.pop()'),
+    ('R12', 'graph_place', 'self.received.append(raw)\n        if isinstance(raw, bytes):', 'if isinstance(raw, bytes):'),
+    ('R13', 'host_change', 'self.asked.set()', 'pass'),
+    (
+        'R15',
+        'deadline_reset',
+        'if self.version >= 8:\n                ack',
+        'if self.version >= 8 and self.buffer.sent:\n                ack',
+    ),
+    ('R22', 'policy', 'if self.version < 8 else dict(t=nonce)', 'if self.version < 7 else dict(t=nonce)'),
+    ('R24', 'script', 'self.membership_ids.discard(tid)\n            if self.pending', 'pass\n            if self.pending'),
+    ('R25', 'script', 'self.membership_ids.discard(tid)\n        elif op', 'pass\n        elif op'),
+    ('R32', 'source_binding', 'self.speaking.append(mask)', 'self.speaking.append(1)'),
+    (
+        'R34',
+        'deadline_reset',
+        'self.last_beat = self.now()\n        return [Frame(HELLO',
+        "self.last_beat = getattr(self,'last_beat',self.now())\n        return [Frame(HELLO",
+    ),
+    ('R35', 'policy', '4014, 4021, 4022):', '4014, 4021):'),
+    (
+        'R37',
+        'nonce',
+        'self.speaking, self.wants, self.commits = [], {}, []',
+        "self.speaking, self.wants, self.commits = [], getattr(self,'wants',{}), []",
+    ),
+    ('R38', 'group_ownership', 'self.dave.package = data', 'self.dave.package = self.dave.package or data'),
+    ('R39', 'group_ownership', 'self.additions.pop(ref, None)', 'pass'),
+    (
+        'leave',
+        'gateway',
+        'self.generation += 1\n            self.endpoint = self.join_host',
+        'self.endpoint = self.join_host',
+    ),
+    ('initial_sequence', 'replay', '(self.buffer.sent + 1) % 65536', 'self.buffer.sent % 65536'),
+    (
+        'credential_reuse',
+        'gateway',
+        'if channel is not None and changed:',
+        'if channel is not None and changed and not self.session:',
+    ),
+    ('null', 'gateway', 'self.endpoint = endpoint\n        body', 'self.endpoint = endpoint or HOST\n        body'),
+    (
+        'peer_ready',
+        'graph_group',
+        'self.others_ready, self.ready, self.readd = True',
+        'self.others_ready, self.ready, self.readd = False',
+    ),
+    ('wrapper', 'wire_key_package', 'data = data[4:]', 'pass'),
+    ('legacy_echo', 'policy', 'nonce if self.version < 8 else', '0 if self.version < 8 else'),
+    ('validate', 'envelope', 'validate_event(frame, self.server.rules.version)', 'pass'),
+    ('early_speak', 'graph_session', 'if self.mode is None:', 'if self.mode is None and op != SPEAKING:'),
+    ('history_ack', 'strict_wire', 'if not self.acked <= absolute <= self.sent:', 'if absolute > self.sent:'),
+    ('upper_tid', 'script', 'not 0 <= tid < 65536:', 'not 0 <= tid <= 65536:'),
+    ('fresh_nonce', 'nonce', 'self.last_nonce = None', 'self.last_nonce = getattr(self,"last_nonce",None)'),
+    (
+        'repeated_ack',
+        'graph_session',
+        'self.buffer.evict(self.buffer.acked)',
+        """self.buffer.evict(self.buffer.acked)
+                if self.buffer.acked==1 and self.buffer.sent==3 and getattr(self,'once',False):
+                    self.buffer.evict(2)
+                self.once=True""",
+    ),
+    (
+        'third_resume',
+        'graph_session',
+        'self.gap = True\n            return [Frame(RESUMED',
+        """self.gap = True
+            if getattr(self,'resumes',0)>1:
+                self.mode=None
+                self.speaking=[]
+            self.resumes=getattr(self,'resumes',0)+1
+            return [Frame(RESUMED""",
+    ),
+    (
+        'late_speaking',
+        'graph_session',
+        'self.speaking.append(mask)',
+        """self.speaking.append(mask)
+                if len(self.received)>10:
+                    self.speaking.clear()""",
+    ),
+    ('violation', 'graph_session', "self.violations.append(f'{code} {reason}')", 'pass'),
+    ('initial_package', 'commit_fields', 'if not self.dave.epoch and not self.package:', 'if False:'),
+    ('ownership', 'group_ownership', 'self.check_owner()\n        return [', 'return ['),
+    ('late_ready', 'group_ownership', 'tid in self.finished and', 'False and'),
+    ('detached', 'detached_tick', 'return frames if self.authenticated else []', 'return frames'),
+    ('gap', 'nonce', 'counter <= self.last_nonce if self.gap else', 'False if self.gap else'),
+    ('media_owner', 'say_requires_current_transport', 'or self.rules.generation != self.place.generation', 'or False'),
+    ('held_writes', 'socket_gates', 'self.pending.clear()\n        self.outbox', 'self.outbox'),
 ]
 
 
@@ -161,7 +258,26 @@ def check(sources, name):
         '_model'
         if graph
         else '_lifecycle'
-        if name in {'history', 'policy', 'transition_history', 'delivery', 'host_change', 'media', 'reset_group'}
+        if name
+        in {
+            'history',
+            'policy',
+            'transition_history',
+            'delivery',
+            'host_change',
+            'media',
+            'reset_group',
+            'deadline_reset',
+            'discovery_order',
+            'script',
+            'envelope',
+            'group_ownership',
+            'nonce',
+            'source_binding',
+            'socket_gates',
+            'detached_tick',
+            'say_requires_current_transport',
+        }
         else ''
     )
     tests = runpy.run_path(str(TESTS / f'test_fakes_voice{suffix}.py'))
