@@ -530,6 +530,36 @@ async def test_older_cancellations_do_not_interrupt_hooks(bot, ext, gates):
     assert registered(bot, 'ext_a') == {}
 
 
+@pytest.mark.parametrize('earlier', [0, 1, 2])
+async def test_only_cancellations_during_the_unload_count(bot, ext, gates, earlier):
+    """The caller ignored some cancellations before. The next one ends one hook, and only the one after that ends the others.
+
+    The second half happens in another unload inside of teardown, which has to know about the first one."""
+    ext('ext_a.py', "NAMES = ['A', 'B']\n" + WAITING_COGS + "async def teardown(bot): await bot.unload_extension('ext_b')\n")
+    ext('ext_b.py', "NAMES = ['C', 'D', 'E', 'F']\n" + WAITING_COGS)
+    await bot.load_extension('ext_a')
+    await bot.load_extension('ext_b')
+
+    async def caller():
+        for _ in range(earlier):
+            asyncio.current_task().cancel()
+            try:
+                await asyncio.sleep(0)
+            except asyncio.CancelledError:
+                pass
+        await bot.unload_extension('ext_a')
+
+    task = await gates.start(caller())
+    task.cancel()
+    for name in 'BC':
+        await gates.until(name)
+        gates.release(name)
+    await gates.until('D')
+    await cancel(task)
+    assert gates.log == ['A', 'B', 'B ends', 'C', 'C ends', 'D', 'E', 'F']
+    assert registered(bot, 'ext_a') == registered(bot, 'ext_b') == {}
+
+
 async def test_overrides_of_add_cog_and_remove_cog_are_called_and_may_fail(ext, gates):
     class Bot(commands.Bot):
         async def add_cog(self, cog, /, **kwargs):
@@ -580,24 +610,103 @@ def group_tree(bot):
     return dict(walk('', bot.all_commands)), {c.qualified_name: c for c in bot.tree.walk_commands()}
 
 
-async def test_group_survives_an_unload_that_fails_halfway(ext, gates):
-    """An overridden remove_command refuses the group. The extension stays loaded, so the group has to stay whole."""
+@pytest.mark.parametrize('once', [True, False])
+@pytest.mark.parametrize('when', ['before', 'after'])
+@pytest.mark.parametrize('what', ['remove_cog', 'remove_command'])
+@pytest.mark.parametrize('operation', ['unload', 'reload', 'load'])
+async def test_overrides_that_fail_do_not_stop_an_unload(ext, gates, operation, what, when, once):
+    """The error comes before or after the override has called the original. Nothing may stay, or everything has to come back."""
+
+    def fail(place):
+        if place in gates.fail:
+            if once:
+                gates.fail.clear()
+            raise RuntimeError(place)
 
     class Bot(commands.Bot):
+        async def remove_cog(self, name, /, **kwargs):
+            fail('remove_cog before')
+            await super().remove_cog(name, **kwargs)
+            fail('remove_cog after')
+
         def remove_command(self, name, /):
-            if gates.fail:
-                raise RuntimeError(name)
-            return super().remove_command(name)
+            fail('remove_command before')
+            super().remove_command(name)
+            fail('remove_command after')
 
     bot = make_bot(Bot)
-    ext('ext_a.py', GROUPS)
+    source = (
+        GROUPS
+        + """
+class One(commands.Cog):
+    def bot_check(self, ctx): return True
+    @commands.Cog.listener()
+    async def on_one(self): pass
+    @commands.command()
+    async def one(self, ctx): pass
+    @commands.hybrid_command()
+    async def both(self, ctx): pass
+class Two(commands.Cog): pass
+_setup = setup
+async def setup(bot):
+    await _setup(bot)
+    await bot.add_cog(One())
+    await bot.add_cog(Two())
+    if 'setup' in gates.fail: raise ValueError
+async def teardown(bot): gates.log.append('teardown')
+"""
+    )
+    ext('ext_a.py', source)
+    if operation == 'load':
+        gates.fail.update({'setup', f'{what} {when}'})
+        assert await outcome(bot.load_extension('ext_a')) == 'ExtensionFailed'
+    else:
+        await bot.load_extension('ext_a')
+        before = registered(bot, 'ext_a')
+        gates.fail.add(f'{what} {when}')
+        with pytest.raises(RuntimeError, match=f'{what} {when}'):
+            await getattr(bot, f'{operation}_extension')('ext_a')
+    assert registered(bot, 'ext_a') == (before if operation == 'reload' else {})
+    assert gates.log == ['teardown']
+
+
+async def test_group_that_can_not_be_emptied_does_not_stop_an_unload(bot, ext, gates):
+    source = """
+class Refuses(commands.Group):
+    def remove_command(self, name, /): raise RuntimeError(name)
+@commands.group(cls=Refuses)
+async def admin(ctx): pass
+@admin.command()
+async def ban(ctx): pass
+async def on_x(): pass
+async def setup(bot):
+    bot.add_command(admin)
+    bot.add_listener(on_x)
+async def teardown(bot): gates.log.append('teardown')
+"""
+    ext('ext_a.py', source)
     await bot.load_extension('ext_a')
-    before = group_tree(bot)
-    for operation in (bot.unload_extension, bot.reload_extension):
-        gates.fail.add('remove')
-        assert await outcome(operation('ext_a')) == 'RuntimeError'
-        gates.fail.clear()
-        assert (list(bot.extensions), group_tree(bot)) == (['ext_a'], before)
+    with pytest.raises(RuntimeError, match='ban'):
+        await bot.unload_extension('ext_a')
+    assert (registered(bot, 'ext_a'), gates.log) == ({}, ['teardown'])
+
+
+async def test_override_of_remove_cog_that_is_cancelled(ext, gates):
+    class Bot(commands.Bot):
+        async def remove_cog(self, name, /, **kwargs):
+            await gates.wait(name)
+            await super().remove_cog(name, **kwargs)
+
+    bot = make_bot(Bot)
+    ext('ext_a.py', TWO_COGS.format(version=1))
+    await bot.load_extension('ext_a')
+    task = await gates.start(bot.unload_extension('ext_a'))
+    task.cancel()
+    await gates.until('Two')
+    gates.release('Two')
+    await asyncio.wait([task], timeout=5)
+    assert task.cancelled()
+    assert registered(bot, 'ext_a') == {}
 
 
 # ---- modules

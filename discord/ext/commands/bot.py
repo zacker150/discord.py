@@ -147,20 +147,24 @@ class _CleanUp:
     nobody wants to wait any more: each step that is left is cancelled where it first has to wait.
     """
 
-    __slots__ = ('error', '_cancellations')
+    __slots__ = ('error', '_cancellations', '_before')
 
     def __init__(self) -> None:
         # What to raise in the end: a cancellation, or else the first error
         self.error: Optional[BaseException] = None
+        current: Any = asyncio.current_task()
         task, cancellations = _cancelled_before.get()
-        self._cancellations: int = cancellations if task is asyncio.current_task() else 0
+        self._cancellations: int = cancellations if task is current else 0
+        # The cancellations that asyncio counts too, but that the caller has caught before
+        self._before: int = current.cancelling() - self._cancellations if hasattr(current, 'cancelling') else 0
 
-    async def run(self, func: Callable[..., Any], *args: Any, ignore_errors: bool = False) -> None:
+    async def run(self, func: Callable[..., Any], *args: Any, ignore_errors: bool = False) -> bool:
+        """Returns whether the step has ended without an error."""
         task: Any = asyncio.current_task()
         cancellations = self._cancellations
         if cancellations and hasattr(task, 'cancelling'):
             # More exact (Python 3.11+), since a step can also raise CancelledError without being cancelled
-            cancellations = task.cancelling()
+            cancellations = task.cancelling() - self._before
         interrupted = False
 
         def interrupt() -> None:
@@ -171,8 +175,9 @@ class _CleanUp:
         # This runs as soon as the step waits, and never if it doesn't
         handle = asyncio.get_running_loop().call_soon(interrupt) if cancellations > 1 else None
         try:
-            with _set_variable(_cancelled_before, (task, self._cancellations)):
+            with _set_variable(_cancelled_before, (task, cancellations)):
                 await func(*args)
+            return True
         except asyncio.CancelledError as e:
             self._cancellations += 1
             if not self.cancelled:
@@ -185,6 +190,16 @@ class _CleanUp:
                 handle.cancel()
             if interrupted and hasattr(task, 'uncancel'):
                 task.uncancel()
+        return False
+
+    @contextlib.contextmanager
+    def step(self) -> Iterator[None]:
+        """For a step that never waits."""
+        try:
+            yield
+        except Exception as e:
+            if self.error is None:
+                self.error = e
 
     @property
     def cancelled(self) -> bool:
@@ -387,15 +402,26 @@ class BotBase(GroupMixin[None]):
         # Removes these commands, but no others with the same names. Command.update can have changed the name and
         # aliases of a command, but not the names that the bot knows it by.
         # A bot can have thousands of commands, so remove_command uses what was found here instead of looking again.
+        # They are all removed, also if an override of remove_command fails. Its first error is raised after that.
+        error: Optional[Exception] = None
         self.__places = self._find_places(commands)
         try:
             for command in commands:
                 # The first remove_command is enough, unless the names have changed
                 for name in (command.name, *self.__places[command][0]):
                     if self.all_commands.get(name) is command:
-                        self.remove_command(name)
+                        try:
+                            self.remove_command(name)
+                        except Exception as e:
+                            if error is None:
+                                error = e
+                            if self.all_commands.get(name) is command:
+                                # it has failed before it called this
+                                BotBase.remove_command(self, name)
         finally:
             self.__places = {}
+        if error is not None:
+            raise error
 
     def hybrid_command(
         self,
@@ -1048,16 +1074,20 @@ class BotBase(GroupMixin[None]):
         # remove the cogs registered from the module
         for cogname, cog in self.__cogs.copy().items():
             if _is_submodule(name, cog.__module__):
-                await clean_up.run(self.remove_cog, cogname)
+                if not await clean_up.run(self.remove_cog, cogname) and self.__cogs.get(cogname) is cog:
+                    # an override has failed before it called this
+                    await clean_up.run(BotBase.remove_cog, self, cogname)
 
         # remove all the commands from the module
         owned = {
             cmd: None for cmd in self.all_commands.values() if cmd.module is not None and _is_submodule(name, cmd.module)
         }
-        self._remove_commands(owned)
+        with clean_up.step():
+            self._remove_commands(owned)
         for cmd in owned:
             if isinstance(cmd, GroupMixin):
-                cmd.recursively_remove_all_commands()
+                with clean_up.step():
+                    cmd.recursively_remove_all_commands()
 
         # remove all the listeners from the module
         for event_list in self.extra_events.copy().values():

@@ -154,7 +154,8 @@ But `setup` doesn't bring back what decorators had added. So the roll-back remem
   waits for something outside needs a time limit of its own.
 - Python before 3.11 can't tell a cancellation from a hook that raises `CancelledError` by itself, for example by awaiting a
   task it cancelled. There, two such hooks also end the hooks that are left.
-- If an overridden `remove_cog` raises, the unload finishes before it raises the error.
+- If an overridden `remove_cog` or `remove_command` raises, the cog or command is removed nevertheless, and the unload
+  finishes before it raises the error. A reload then rolls back.
 
 ## Looked like bugs, but aren't
 
