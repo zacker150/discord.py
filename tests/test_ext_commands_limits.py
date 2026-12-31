@@ -5,6 +5,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from typing import List
+import gc
+import weakref
+from types import SimpleNamespace
 
 import discord
 from discord.ext import commands
@@ -339,6 +342,214 @@ async def test_failed_prepare_inside_prepare_keeps_the_outer_slot(kind, same_con
     assert bot.error_types == [commands.MaxConcurrencyReached]
     for user in (1, 2):
         await end(bot, user)
+    assert slots(work) == {}
+
+
+@pytest.mark.parametrize('with_message', [False, True])
+@pytest.mark.parametrize('place', ['prepare', 'error handler', 'callback', 'after hook'])
+@pytest.mark.parametrize('kind', ['slash'])
+@pytest.mark.asyncio
+async def test_slot_may_be_released_by_hand(kind, place, with_message):
+    async def release(ctx, here):
+        if ctx.author.id == 2 and place == here:
+            await command._max_concurrency.release(ctx.message if with_message else ctx)
+
+    class Careful(commands.HybridCommand):
+        async def prepare(self, ctx):
+            await super().prepare(ctx)
+            if ctx.author.id == 2 and place in ('prepare', 'error handler'):
+                await release(ctx, 'prepare')
+                raise commands.CommandError
+
+    bot = await FakeBot.create()
+
+    @commands.max_concurrency(2)
+    async def work(ctx):
+        await release(ctx, 'callback')
+        if ctx.author.id != 2:
+            await bot.body(ctx)
+
+    command = Careful(work, name='work')
+    bot.add_command(command)
+
+    @command.error
+    async def on_error(ctx, error):
+        await release(ctx, 'error handler')
+
+    @command.after_invoke
+    async def after(ctx):
+        await release(ctx, 'after hook')
+
+    # 1 runs all the time, so it would be noticed if a slot were given back twice
+    for user in (1, 2, 3, 4):
+        await invoke(bot, kind, 'work', user)
+    assert bot.running == {1, 3}
+    for user in (1, 3):
+        await end(bot, user)
+    assert slots(command) == {}
+
+
+@pytest.mark.parametrize('kind', ['slash'])
+@pytest.mark.asyncio
+async def test_task_of_a_prepare_override_that_waits_gives_the_slot_back(kind):
+    tasks = {}
+
+    class Shielded(commands.HybridCommand):
+        async def prepare(self, ctx):
+            tasks[ctx.author.id] = asyncio.current_task()
+            await asyncio.shield(asyncio.ensure_future(super().prepare(ctx)))
+
+    bot = await FakeBot.create()
+
+    @commands.max_concurrency(1, wait=True)
+    async def work(ctx):
+        await bot.body(ctx)
+
+    command = Shielded(work, name='work')
+    bot.add_command(command)
+    for user in (1, 2):
+        await invoke(bot, kind, 'work', user)
+    # The shielded task goes on waiting, although the command has ended
+    tasks[2].cancel()
+    await settle()
+    await end(bot, 1)
+    assert slots(command) == {}
+    await invoke(bot, kind, 'work', 3)
+    assert bot.running == {3}
+
+
+@pytest.mark.parametrize('limited', [False, True])
+@pytest.mark.parametrize('kind', ['slash'])
+@pytest.mark.asyncio
+async def test_task_that_outlives_the_command_does_not_keep_the_context(kind, limited):
+    bot = await FakeBot.create()
+    contexts, tasks = [], []
+    over = asyncio.Event()
+
+    @bot.hybrid_command()
+    async def work(ctx):
+        contexts.append(weakref.ref(ctx))
+
+    if limited:
+        commands.max_concurrency(1)(work)
+
+    @work.before_invoke
+    async def before(ctx):
+        tasks.append(asyncio.create_task(over.wait()))
+
+    await invoke(bot, kind, 'work', 1)
+    gc.collect()
+    kept = [ref() for ref in contexts]
+    over.set()
+    await tasks[0]
+    assert kept == [None]
+
+
+@pytest.mark.parametrize('kind', ['slash'])
+@pytest.mark.asyncio
+async def test_hook_may_release_and_prepare_for_itself(kind):
+    bot = await FakeBot.create()
+    contexts = []
+
+    @bot.hybrid_command()
+    @commands.max_concurrency(1)
+    async def work(ctx):
+        await bot.body(ctx)
+
+    @work.before_invoke
+    async def before(ctx):
+        contexts.append(ctx)
+        if len(contexts) == 1:
+            await work._max_concurrency.release(ctx)
+            await work.prepare(ctx)
+
+    await invoke(bot, kind, 'work', 1)
+    await end(bot, 1)
+    # The hook called prepare, so it has to release
+    await invoke(bot, kind, 'work', 2)
+    assert bot.running == set()
+    await work._max_concurrency.release(contexts[0])
+    assert slots(work) == {}
+
+
+@pytest.mark.parametrize('kind', ['slash'])
+@pytest.mark.asyncio
+async def test_prepare_override_may_release_and_prepare_again(kind):
+    class Twice(commands.HybridCommand):
+        async def prepare(self, ctx):
+            await super().prepare(ctx)
+            await self._max_concurrency.release(ctx)
+            await super().prepare(ctx)
+
+    bot = await FakeBot.create()
+
+    @commands.max_concurrency(1)
+    async def work(ctx):
+        await bot.body(ctx)
+
+    command = Twice(work, name='work')
+    bot.add_command(command)
+    for user in (1, 2):
+        await invoke(bot, kind, 'work', user)
+    assert bot.running == {1}
+    await end(bot, 1)
+    assert slots(command) == {}
+
+
+@pytest.mark.parametrize('kind', ['slash'])
+@pytest.mark.asyncio
+async def test_prepare_override_that_acquires_itself_may_invoke_a_command_with_the_same_limiter(kind):
+    class Early(WrittenOut):
+        async def _parse_arguments(self, ctx):
+            await helper.invoke(ctx)
+            ctx.command = self
+            await super()._parse_arguments(ctx)
+            if ctx.author.id == 2:
+                raise commands.CommandError
+
+    bot = await FakeBot.create()
+    limiter = commands.MaxConcurrency(3, per=BucketType.default, wait=False)
+
+    @bot.command(max_concurrency=limiter)
+    async def helper(ctx):
+        bot.order.append('helper')
+
+    async def work(ctx):
+        await bot.body(ctx)
+
+    command = Early(work, name='work', max_concurrency=limiter)
+    bot.add_command(command)
+    # 1 runs all the time, so it would be noticed if a slot were given back twice
+    for user in (1, 2, 3):
+        await invoke(bot, kind, 'work', user)
+    assert bot.order == ['helper', 1, 'helper', 'helper', 3]
+    (semaphore,) = slots(command).values()
+    assert semaphore.value == 1
+    await end(bot, 3)
+    assert semaphore.value == 2
+    await end(bot, 1)
+    assert slots(command) == {}
+
+
+@pytest.mark.parametrize('kind', ['slash'])
+@pytest.mark.asyncio
+async def test_limiter_subclass_that_fails_after_acquiring_gives_the_slot_back(kind):
+    class Limiter(commands.MaxConcurrency):
+        async def acquire(self, message):
+            await super().acquire(message)
+            if message.author.id == 1:
+                raise commands.CommandError
+
+    bot = await FakeBot.create()
+
+    @bot.hybrid_command(max_concurrency=Limiter(1, per=BucketType.default, wait=False))
+    async def work(ctx):
+        await bot.body(ctx)
+
+    for user in (1, 2, 3):
+        await invoke(bot, kind, 'work', user)
+    assert bot.running == {2}
+    await end(bot, 2)
     assert slots(work) == {}
 
 
@@ -680,4 +891,16 @@ async def test_limiter_accepts_messages():
     await limiter.release(message)
     await limiter.acquire(message)
     await limiter.release(message)
+    assert limiter._mapping == {}
+
+
+@pytest.mark.asyncio
+async def test_limiter_accepts_other_objects():
+    # They have what the key needs, but cannot be referenced weakly
+    source = SimpleNamespace(guild=SimpleNamespace(id=1))
+    limiter = commands.MaxConcurrency(1, per=BucketType.guild, wait=False)
+    await limiter.acquire(source)
+    with pytest.raises(commands.MaxConcurrencyReached):
+        await limiter.acquire(source)
+    await limiter.release(source)
     assert limiter._mapping == {}

@@ -506,34 +506,33 @@ class HybridAppCommand(discord.app_commands.Command[CogT, P, T]):
         command = self.wrapped
         bot.dispatch('command', ctx)
         value = None
-        invocation = _Invocation(command, ctx)
         callback_completed = False
-        try:
-            await invocation.prepare()
-            # This lies and just always passes a Context instead of an Interaction.
-            value = await self._do_call(ctx, ctx.kwargs)  # type: ignore
-            callback_completed = True
-        except app_commands.CommandSignatureMismatch:
-            raise
-        except (app_commands.TransformerError, app_commands.CommandInvokeError) as e:
-            if isinstance(e.__cause__, CommandError):
-                exc = e.__cause__
-            else:
+        async with _Invocation(command, ctx) as invocation:
+            try:
+                await invocation.prepare()
+                # This lies and just always passes a Context instead of an Interaction.
+                value = await self._do_call(ctx, ctx.kwargs)  # type: ignore
+                callback_completed = True
+            except app_commands.CommandSignatureMismatch:
+                raise
+            except (app_commands.TransformerError, app_commands.CommandInvokeError) as e:
+                if isinstance(e.__cause__, CommandError):
+                    exc = e.__cause__
+                else:
+                    exc = HybridCommandError(e)
+                    exc.__cause__ = e
+                await command.dispatch_error(ctx, exc.with_traceback(e.__traceback__))
+            except app_commands.AppCommandError as e:
                 exc = HybridCommandError(e)
                 exc.__cause__ = e
-            await command.dispatch_error(ctx, exc.with_traceback(e.__traceback__))
-        except app_commands.AppCommandError as e:
-            exc = HybridCommandError(e)
-            exc.__cause__ = e
-            await command.dispatch_error(ctx, exc.with_traceback(e.__traceback__))
-        except CommandError as e:
-            await command.dispatch_error(ctx, e)
-        finally:
-            await invocation.release()
+                await command.dispatch_error(ctx, exc.with_traceback(e.__traceback__))
+            except CommandError as e:
+                await command.dispatch_error(ctx, e)
+            finally:
+                interaction.command_failed = ctx.command_failed
 
-            interaction.command_failed = ctx.command_failed
-            if callback_completed:
-                await command.call_after_hooks(ctx)
+        if callback_completed:
+            await command.call_after_hooks(ctx)
 
         if not ctx.command_failed:
             bot.dispatch('command_completion', ctx)
