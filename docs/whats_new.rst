@@ -268,6 +268,8 @@ Connecting, reconnecting and closing:
   still raises the error.
 - Keep trying if the first connection is lost before Discord has said hello.
   :meth:`Client.start` raised :exc:`AttributeError`.
+- Start a new session at the default gateway, not at the address for resuming the old
+  one.
 
 .. _vp2p7p1:
 
