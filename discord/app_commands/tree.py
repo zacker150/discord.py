@@ -64,7 +64,7 @@ from .translator import Translator, locale_str
 from ..errors import ClientException, HTTPException
 from ..enums import AppCommandType, InteractionType
 from ..object import Object
-from ..utils import MISSING, _get_as_snowflake, _iscoroutinefunction, _is_submodule, _shorten
+from ..utils import MISSING, _get_as_snowflake, _iscoroutinefunction, _shorten
 from .._types import ClientT
 
 
@@ -799,10 +799,10 @@ class CommandTree(Generic[ClientT]):
                         found[owner].append((name, Object(id=guild_id), app_command))
         return found
 
-    def _remove_with_module(self, name: str) -> None:
+    def _remove_with_module(self, owns_module: Callable[[Optional[str]], bool]) -> None:
         remove: List[Any] = []
         for key, cmd in self._context_menus.items():
-            if cmd.module is not None and _is_submodule(name, cmd.module):
+            if owns_module(cmd.module):
                 remove.append(key)
 
         for key in remove:
@@ -810,7 +810,7 @@ class CommandTree(Generic[ClientT]):
 
         remove = []
         for key, cmd in self._global_commands.items():
-            if cmd.module is not None and _is_submodule(name, cmd.module):
+            if owns_module(cmd.module):
                 remove.append(key)
 
         for key in remove:
@@ -819,7 +819,7 @@ class CommandTree(Generic[ClientT]):
         for mapping in self._guild_commands.values():
             remove = []
             for key, cmd in mapping.items():
-                if cmd.module is not None and _is_submodule(name, cmd.module):
+                if owns_module(cmd.module):
                     remove.append(key)
 
             for key in remove:

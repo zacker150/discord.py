@@ -84,7 +84,7 @@ without its fix.
 | `AddCogRace` | Both calls succeed. Listeners and checks of the first cog can never be removed | Two `add_cog` calls with one name overlap, and the cogs have no commands | `bot.py` 797-810 | medium | `AllOrNothing`, `SuccessLasts` | `CogAddCogRace` | yes |
 | `RollbackRemnants` | Cogs of the old version stay, but the extension isn't listed | The old `setup` fails in the roll-back | `bot.py` 1148 | medium | `AllOrNothing` | `ExtRollbackRemnants` | yes |
 | `SubmodulesKept` | The next load uses an old submodule, even after the file was corrected | The extension's module raises while it is imported | `bot.py` 962-970 | medium | `AllOrNothing` | `ExtSubmodulesKept` | yes |
-| `NestedStrip` | `p.child` loses its cogs but is still listed as loaded | `p` is unloaded or reloaded while `p.child` is loaded as an extension | `bot.py` 911-954 | medium | `AllOrNothing` | `ExtNestedStrip` | no |
+| `NestedStrip` | `p.child` loses its cogs but is still listed as loaded | `p` is unloaded or reloaded while `p.child` is loaded as an extension | `bot.py` 911-954 | medium | `AllOrNothing` | `ExtNestedStrip` | yes |
 | `GroupLeak` | The slash group of a `GroupCog` stays, so adding the cog again fails | `cog_load` raises or is cancelled | `bot.py` 806-809 | medium | `AllOrNothing` | `CogGroupLeak` | yes |
 | `StickyGuild` | A global slash command stays after `remove_cog` | The cog has a guild slash command before it | `cog.py` 763 | medium | `AllOrNothing` | `CogStickyGuild` | yes |
 | `StaleSnapshot` | An unload removes a cog of another extension | While `A` unloads, `B` replaces one of `A`'s cogs | `bot.py` 914-916 | low | `AllOrNothing` | `ExtStaleSnapshot` | no |
@@ -168,6 +168,9 @@ But `setup` doesn't bring back what decorators had added. So the roll-back remem
 - `remove_cog` removes the slash group of a `GroupCog`, whatever its name is. A slash command that has the name of the cog
   stays.
 - `add_cog` raises `ClientException` while a cog with the same name is being added, even with `override=True`.
+- Unloading `p` no longer removes the cogs of `p.child` if that was loaded as an extension. If `setup` of `p` loads
+  `p.child`, then `teardown` has to unload it. Without that, `p.child` keeps working after `p` is unloaded. Reloading such a
+  `p` fails with `ExtensionAlreadyLoaded`, as before.
 
 ## Looked like bugs, but aren't
 
@@ -197,6 +200,10 @@ These stay with all fixes. "As before" means as in the original library.
   for a hook. The subcommand then runs the code of the unloaded version.
 - A hybrid group removes a subcommand from its slash half by name, as before. `remove_command` of the group with an alias also
   removes a slash-only subcommand that has the name of the alias.
+- A roll-back brings back the old version of one extension. If its `setup` loads others, such as `p.child`, these come from
+  their present files, so parent and child can have different versions after it. If the files of the child are broken too, the
+  roll-back fails, and both are unloaded, as before. Keeping only the old submodules of the child is no solution: its main
+  file would be the new one, which may not fit them.
 - A nested extension that stays loaded while its parent is unloaded runs the parent's file again when it imports from it.
 - If someone else calls `add_cog` with a cog of an extension while that extension unloads, the cog can stay.
 - If `setup` starts `add_cog` in a task of its own and fails, that task goes on after the clean-up.

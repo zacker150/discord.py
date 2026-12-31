@@ -1089,15 +1089,24 @@ class BotBase(GroupMixin[None]):
         finally:
             self.__busy_extensions.discard(name)
 
+    def _owns_module(self, name: str, module: Optional[str]) -> bool:
+        # An extension owns its submodules, except those that belong to an extension nested in it
+        if module is None or not _is_submodule(name, module):
+            return False
+        return not any(
+            other != name and _is_submodule(name, other) and _is_submodule(other, module)
+            for other in (*self.__extensions, *self.__busy_extensions)
+        )
+
     def _get_modules(self, name: str) -> Dict[str, types.ModuleType]:
-        return {key: module for key, module in list(sys.modules.items()) if _is_submodule(name, key)}
+        return {key: module for key, module in list(sys.modules.items()) if self._owns_module(name, key)}
 
     def _restore_modules(
         self, name: str, modules: Dict[str, types.ModuleType], attributes: Mapping[str, Set[str]] = {}
     ) -> None:
         for key in self._get_modules(name):
             del sys.modules[key]
-        sys.modules.update(modules)
+        sys.modules.update({key: module for key, module in modules.items() if self._owns_module(name, key)})
 
         # An import also makes a module an attribute of its package, and "from package import module" looks there first.
         # So packages that stay may not keep the modules that have just been removed.
@@ -1112,16 +1121,14 @@ class BotBase(GroupMixin[None]):
         # find all references to the module
         # remove the cogs registered from the module
         for cogname, cog in self.__cogs.copy().items():
-            if _is_submodule(name, cog.__module__):
+            if self._owns_module(name, cog.__module__):
                 if not await clean_up.run(self.remove_cog, cogname) and self.__cogs.get(cogname) is cog:
                     # an override has failed before it called this
                     await clean_up.run(BotBase.remove_cog, self, cogname)
 
         # remove all the commands from the module
         subcommands: _Subcommands = []
-        owned = {
-            cmd: None for cmd in self.all_commands.values() if cmd.module is not None and _is_submodule(name, cmd.module)
-        }
+        owned = {cmd: None for cmd in self.all_commands.values() if self._owns_module(name, cmd.module)}
         with clean_up.step():
             self._remove_commands(owned)
         for cmd in owned:
@@ -1135,14 +1142,14 @@ class BotBase(GroupMixin[None]):
         for event_list in self.extra_events.copy().values():
             remove = []
             for index, event in enumerate(event_list):
-                if event.__module__ is not None and _is_submodule(name, event.__module__):
+                if self._owns_module(name, event.__module__):
                     remove.append(index)
 
             for index in reversed(remove):
                 del event_list[index]
 
         # remove all relevant application commands from the tree
-        self.__tree._remove_with_module(name)
+        self.__tree._remove_with_module(lambda module: self._owns_module(name, module))
         return subcommands
 
     async def _call_module_finalizers(self, lib: types.ModuleType, key: str, clean_up: _CleanUp) -> None:
@@ -1155,10 +1162,7 @@ class BotBase(GroupMixin[None]):
         finally:
             self.__extensions.pop(key, None)
             sys.modules.pop(key, None)
-            name = lib.__name__
-            for module in list(sys.modules.keys()):
-                if _is_submodule(name, module):
-                    del sys.modules[module]
+            self._restore_modules(lib.__name__, {})
 
     async def _unload_module(self, lib: types.ModuleType, key: str, clean_up: _CleanUp) -> _Subcommands:
         # Always leaves nothing behind. The caller has to raise the error in clean_up.
@@ -1272,6 +1276,9 @@ class BotBase(GroupMixin[None]):
 
         When the extension is unloaded, all commands, listeners, and cogs are
         removed from the bot and the module is un-imported.
+
+        This includes the submodules of the extension, except for those that were loaded as
+        extensions themselves. Unload these separately, for example in ``teardown``.
 
         The extension can provide an optional global function, ``teardown``,
         to do miscellaneous clean-up if necessary. This function takes a single
