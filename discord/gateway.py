@@ -1080,19 +1080,19 @@ class DiscordVoiceWebSocket:
                     protocol_version,
                 )
                 with state.dave_lock:
-                    state.dave_pending_transitions[transition_id] = protocol_version
                     needs_session = protocol_version > 0 and state.dave_session is None
                     if protocol_version == 0 and state.dave_session is not None:
                         state.dave_session.set_passthrough_mode(True, 120)
                     elif needs_session:
                         state.dave_protocol_version = protocol_version
+                    state._prepare_transition(transition_id, protocol_version)
                 if needs_session:
                     await state.reinit_dave_session()
 
                 self._call_dave_callback(state.voice_client.on_dave_transition_prepared, transition_id, protocol_version)
 
                 if transition_id == 0:
-                    await state._execute_transition(transition_id)
+                    state._transition_executed(protocol_version)
                     self._call_dave_callback(
                         state.voice_client.on_dave_transition_executed, transition_id, state.dave_protocol_version
                     )
@@ -1195,15 +1195,15 @@ class DiscordVoiceWebSocket:
                         state.dave_session.process_commit(msg[5:])
                     finally:
                         self.dave_mls_processing_ms = (time.perf_counter() - started) * 1000
+                    state._prepare_transition(transition_id, state.dave_protocol_version)
             except Exception:
                 _log.exception('Failed to process MLS commit for transition id %d', transition_id)
                 await state._recover_from_invalid_commit(transition_id)
             else:
-                state._log_dave_ready()
                 # A transport failure must not invalidate an already applied commit.
-                if transition_id != 0:
-                    with state.dave_lock:
-                        state.dave_pending_transitions[transition_id] = state.dave_protocol_version
+                if transition_id == 0:
+                    state._log_dave_ready()
+                else:
                     await self.send_transition_ready(transition_id)
                 _log.debug('MLS commit processed for transition id %d', transition_id)
         elif op == self.MLS_WELCOME:
@@ -1218,15 +1218,15 @@ class DiscordVoiceWebSocket:
                         state.dave_session.process_welcome(msg[5:])
                     finally:
                         self.dave_mls_processing_ms = (time.perf_counter() - started) * 1000
+                    state._prepare_transition(transition_id, state.dave_protocol_version)
             except Exception:
                 _log.exception('Failed to process MLS welcome for transition id %d', transition_id)
                 await state._recover_from_invalid_commit(transition_id)
             else:
-                state._log_dave_ready()
                 # A transport failure must not invalidate an already applied welcome.
-                if transition_id != 0:
-                    with state.dave_lock:
-                        state.dave_pending_transitions[transition_id] = state.dave_protocol_version
+                if transition_id == 0:
+                    state._log_dave_ready()
+                else:
                     await self.send_transition_ready(transition_id)
                 _log.debug('MLS welcome processed for transition id %d', transition_id)
 

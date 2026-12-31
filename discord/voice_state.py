@@ -288,7 +288,22 @@ class VoiceConnectionState:
     @property
     def can_encrypt(self) -> bool:
         with self.dave_lock:
-            return self.dave_protocol_version != 0 and self.dave_session is not None and self.dave_session.ready
+            return (
+                self.dave_protocol_version != 0 and self.dave_session is not None and self._dave_has_key(self.dave_session)
+            )
+
+    @staticmethod
+    def _dave_has_key(session: davey.DaveSession) -> bool:
+        # Since davey 0.2.0 a ready session can be without a key.
+        return getattr(session, 'can_encrypt', session.ready)
+
+    def _prepare_transition(self, transition_id: int, protocol_version: int) -> None:
+        """Get ready for a transition. Must be called with ``dave_lock`` held."""
+        if transition_id != 0:
+            self.dave_pending_transitions[transition_id] = protocol_version
+        # davey before 0.2.0 installs the keys as soon as it processes a commit or welcome.
+        if self.dave_session is not None and hasattr(self.dave_session, 'prepare_transition'):
+            self.dave_session.prepare_transition(transition_id, protocol_version)
 
     def _reset_dave_state(self) -> None:
         with self.dave_lock:
@@ -358,8 +373,19 @@ class VoiceConnectionState:
                 _log.warning("Received execute transition, but we don't have a pending transition for id %d", transition_id)
                 return
 
+            protocol_version = self.dave_pending_transitions.pop(transition_id)
+            if self.dave_session is not None and hasattr(self.dave_session, 'execute_transition'):
+                self.dave_session.execute_transition(transition_id)
+            self._transition_executed(protocol_version)
+            _log.debug('Transition id %d executed', transition_id)
+            self._log_dave_ready()
+
+    def _transition_executed(self, protocol_version: int) -> None:
+        with self.dave_lock:
             old_version = self.dave_protocol_version
-            self.dave_protocol_version = self.dave_pending_transitions.pop(transition_id)
+            self.dave_protocol_version = protocol_version
+            if protocol_version == 0 and hasattr(self.dave_session, 'execute_transition'):
+                self.dave_session_generation += 1  # davey dropped the group.
 
             if old_version != self.dave_protocol_version and self.dave_protocol_version == 0:
                 self.dave_downgraded = True
@@ -369,9 +395,6 @@ class VoiceConnectionState:
                 if self.dave_session:
                     self.dave_session.set_passthrough_mode(False, 10)
                 _log.info('DAVE Session upgraded')
-
-            # In the future, the session should be signaled too, but for now theres just v1
-            _log.debug('Transition id %d executed', transition_id)
 
     async def voice_state_update(self, data: GuildVoiceStatePayload) -> None:
         channel_id = data['channel_id']

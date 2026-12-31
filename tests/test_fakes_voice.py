@@ -483,12 +483,6 @@ class MissingTransition(Exception):
 
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(
-    hasattr(davey.DaveSession, 'prepare_transition'),
-    strict=True,
-    raises=MissingTransition,
-    reason='discord.py does not prepare and execute davey 0.2 transitions after an MLS welcome',
-)
 async def test_bot_audio():
     async with Call() as c:
         link = await c.join()

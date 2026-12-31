@@ -39,6 +39,8 @@ validated for DAVE and emits a warning at import.
 - Fail a join at once when the client is kicked meanwhile, or after the voice
   server rejects it five times. Survive being moved in the middle of one.
 - Retry the first gateway connection if it fails.
+- Support ``davey`` 0.2. Joining an encrypted call with it left the client silent,
+  because it takes new keys into use only when it's told to.
 
 Task loops:
 
