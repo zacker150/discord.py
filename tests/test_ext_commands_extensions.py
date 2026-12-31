@@ -443,6 +443,23 @@ async def test_second_cancellation_ends_all_hooks(bot, ext, gates):
     assert registered(bot, 'ext_p') == {}
 
 
+async def test_second_cancellation_of_a_load_ends_all_hooks(bot, ext, gates):
+    """The first one ends setup, and the clean-up has to remember it. Every hook waits forever."""
+    ext(
+        'ext_a.py',
+        "NAMES = ['A', 'B', 'C']\n"
+        + WAITING_COGS
+        + "    await gates.wait('setup')\nasync def teardown(bot): await gates.wait('teardown')\n",
+    )
+    task = await gates.start(bot.load_extension('ext_a'))
+    await gates.until('setup')
+    task.cancel()
+    await gates.until('A')
+    await cancel(task)
+    assert gates.log == ['setup', 'A', 'B', 'C', 'teardown']
+    assert registered(bot, 'ext_a') == {}
+
+
 async def test_second_cancellation_in_another_unload_inside_of_teardown(bot, ext, gates):
     ext('ext_a.py', "NAMES = ['A']\n" + WAITING_COGS + "async def teardown(bot): await bot.unload_extension('ext_b')\n")
     ext('ext_b.py', "NAMES = ['B', 'C', 'D']\n" + WAITING_COGS)
