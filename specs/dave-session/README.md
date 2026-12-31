@@ -210,7 +210,7 @@ Add `-coverage 1` to count how often each action was taken.
   this. `AssumptionCrossing.cfg` shows that without it the chase can start with just a downgrade and an upgrade within one
   round trip, and no fault. An unusable welcome and everybody else leaving are enough too.
 - The external sender is the same for a whole connection. The model only knows whether the client has it. A sender that
-  changes is not covered.
+  changes is covered by a test in `tests/test_voice_dave_call.py` instead.
 - A failed send means that the websocket is closing. That is when aiohttp raises.
 - When a move's state event is late, the server tries to add the client at most twice before it arrives.
 - "Sent" means the moment the player decides under the lock. A frame built just before a change can still leave after it.

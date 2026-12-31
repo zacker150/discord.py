@@ -43,6 +43,8 @@ validated for DAVE and emits a warning at import.
   because it takes new keys into use only when it's told to.
 - Rejoin an encrypted call after a damaged welcome while somebody else joins,
   instead of asking for another welcome every time one is on its way.
+- Join an encrypted call when the voice server sent its external sender before the
+  call was encrypted, or a new one while the client was in the group.
 
 Task loops:
 

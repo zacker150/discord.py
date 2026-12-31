@@ -35,6 +35,7 @@ class StubConnectionState:
         self.dave_session = dave_session
         self.dave_protocol_version = 1
         self.dave_pending_transitions = {}
+        self.dave_external_sender = None
         self.voice_client = types.SimpleNamespace(_dave_state_changed=Mock())
 
 
@@ -246,6 +247,7 @@ def harness(monkeypatch):
     state.dave_pending_transitions = {}
     state.dave_downgraded = False
     state.dave_known_user_ids = set()
+    state.dave_external_sender = None
 
     ws = DiscordVoiceWebSocket(None, None)  # type: ignore
     ws._connection = state  # type: ignore
