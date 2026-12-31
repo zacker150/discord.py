@@ -253,8 +253,9 @@ the real Discord. `KeepsVoice` and `ByShard` are the fix:
 
 No config breaks `EndsForAReason`. It does fail if `reconnect=False` is taken out of its reasons.
 
-A call is one step here: joining, the voice server and the audio are left out. `tests/test_voice_new_session.py` tests
-those with the real library.
+A call is one step here: joining, the voice server and the audio are left out. The model of
+[the voice client](../voice-client-api/README.md) has the steps of joining, moving and leaving, for one guild.
+`tests/test_voice_new_session.py` tests all of it with the real library.
 
 ## How to run
 
