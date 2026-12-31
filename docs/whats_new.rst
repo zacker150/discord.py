@@ -127,6 +127,7 @@ validated for DAVE and emits a warning at import.
 - Call ``on_dave_transition_executed`` only for transitions that were executed.
 - Update :attr:`VoiceClient.channel` when the voice server event of a move comes
   before the voice state event. The client couldn't join the encrypted call there.
+- Voice heartbeats no longer acknowledge messages of an earlier voice session.
 
 Task loops:
 

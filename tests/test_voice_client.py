@@ -5,6 +5,7 @@ Discord is `Call` of tests/fakes. The sections have the names of the bugs in spe
 
 import asyncio
 import collections
+import json
 import threading
 import time
 import weakref
@@ -21,7 +22,7 @@ from discord.backoff import ExponentialBackoff
 from discord.gateway import DiscordVoiceWebSocket, VoiceKeepAliveHandler
 from discord.voice_state import SocketReader
 from fakes.clock import fake_clock, settle, until
-from fakes.voice import SERVER, STATE, Call, VoiceRules
+from fakes.voice import CONNECT, SERVER, STATE, Call, Frame, VoiceRules
 
 A, B = 100, 101
 
@@ -243,6 +244,50 @@ async def test_a_leave_that_is_not_confirmed(timeout):
         assert await outcome(asyncio.wait_for(vc.disconnect(), 100)) is None
         assert loop.time() - started < 31
         assert discord.registered is None
+
+
+# --- seqack ---------------------------------------------------------------------
+
+
+@pytest.mark.parametrize('how', ['moves', 'reconnects'])
+@fake_clock
+async def test_a_new_voice_session_has_no_sequence_number(how):
+    async with Discord() as discord:
+        vc = await discord.a.connect(timeout=5)
+        await send_numbered(discord)
+        assert vc._connection.ws.seq_ack == 1
+        if how == 'moves':
+            await vc.move_to(discord.b, timeout=5)
+        else:
+            discord.link.end(1006)
+        await soon(lambda: len(discord.links) == 2 and discord.served(vc), 5)
+        assert vc._connection.ws.seq_ack == -1
+
+
+@pytest.mark.parametrize('resume', [False, True])
+@fake_clock
+async def test_heartbeats_acknowledge_messages_of_their_session(resume):
+    async with Discord() as discord:
+        connection = (await discord.a.connect(timeout=5))._connection
+        await send_numbered(discord)
+
+        async def acknowledged():
+            await connection.ws.send_heartbeat(VoiceKeepAliveHandler(ws=connection.ws, interval=5).get_payload())
+            return json.loads(discord.link.received[-1])['d']['seq_ack']
+
+        assert await acknowledged() == 1
+        await settle()  # Python 3.10 can lose a cancellation that comes together with a message.
+        connection._runner.cancel()
+        await settle()
+        await connection.ws.close(4015)
+        connection.ws = await connection._connect_websocket(resume)
+        assert await acknowledged() == (1 if resume else -1)
+
+
+async def send_numbered(discord):
+    """The voice server sends an event with a sequence number."""
+    discord.link.push(discord.rules.emit([Frame(CONNECT, {'user_ids': ['10']})]))
+    await settle()
 
 
 # --- Other clients --------------------------------------------------------------

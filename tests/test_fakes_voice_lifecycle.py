@@ -356,7 +356,6 @@ class CarriedSequence(Exception):
 
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(strict=True, raises=CarriedSequence, reason='Fresh Identify after a move inherits the previous seq_ack')
 async def test_fresh_identify_ack():
     async with Call(memory=True, legacy=True, peer_version=0) as c:
         link = await c.join()
