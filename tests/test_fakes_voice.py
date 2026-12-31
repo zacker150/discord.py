@@ -302,6 +302,14 @@ def test_transport(mode):
         assert ('before speaking' if mask is None else 'unencrypted') in r.violations[-1]
 
 
+def test_early_stop():
+    r = session()
+    assert speak(r, 0) == [] and r.speaking == [0]
+    assert r.receive(select())[0].op == 4
+    assert not r.violations
+    assert speak(session(), 1) == [Close(4020)]
+
+
 def test_epochs():
     now = [1.0]
     t = Transitions(lambda: now[0], 1, timeout=1.5, allow_legacy=True)

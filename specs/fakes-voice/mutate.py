@@ -99,7 +99,7 @@ EDITS = [
         'self.preparing = version\n        self.started',
         'self.preparing = 0 if op == WELCOME and tid == 0 else version\n        self.started',
     ),
-    ('M19', 'transition_history', 'if self.mode is None:', 'if self.mode is None and op != PACKAGE:'),
+    ('M19', 'transition_history', 'if self.mode is None and not', 'if self.mode is None and op != PACKAGE and not'),
     (
         'M20',
         'transition_history',
@@ -203,7 +203,8 @@ EDITS = [
     ('wrapper', 'wire_key_package', 'data = data[4:]', 'pass'),
     ('legacy_echo', 'policy', 'nonce if self.version < 8 else', '0 if self.version < 8 else'),
     ('validate', 'envelope', 'validate_event(frame, self.server.rules.version)', 'pass'),
-    ('early_speak', 'graph_session', 'if self.mode is None:', 'if self.mode is None and op != SPEAKING:'),
+    ('early_speak', 'graph_session', 'if self.mode is None and not', 'if self.mode is None and op != SPEAKING and not'),
+    ('stop_during_move', 'early_stop', "op == SPEAKING and data.get('speaking') == 0", 'False'),
     ('history_ack', 'strict_wire', 'if not self.acked <= absolute <= self.sent:', 'if absolute > self.sent:'),
     ('upper_tid', 'script', 'not 0 <= tid < 65536:', 'not 0 <= tid <= 65536:'),
     ('fresh_nonce', 'nonce', 'self.last_nonce = None', 'self.last_nonce = getattr(self,"last_nonce",None)'),

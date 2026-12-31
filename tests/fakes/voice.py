@@ -483,7 +483,8 @@ class VoiceRules:
                         raise ValueError('invalid sink map')
                 self.wants = data
                 return []
-            if self.mode is None:
+            # A player stopping during a move can clear its speaking mask on the new socket.
+            if self.mode is None and not (op == SPEAKING and data.get('speaking') == 0):
                 raise ValueError('select protocol first')
             if op == SPEAKING:
                 mask = data['speaking']

@@ -197,7 +197,9 @@ and voice keepalives. It does not depend on the event loop shutting down.
   audio goes to `rules.dropped`. Identical reused source, SSRC and test key
   make delayed media indistinguishable. Normal `say` requires a selected,
   current transport. Zero is a valid sink SSRC and a zero speaking mask
-  counts as a speaking indication. A complete sender trace advances the
+  counts as a speaking indication. A player stopping during a move may send
+  that zero mask after Identify and before Select Protocol. A nonzero mask
+  still requires selection. A complete sender trace advances the
   nonce by one modulo 2^32. The first packet after a resume or drop must
   exceed the previous accepted nonce. Wrap during such a gap is ambiguous.
   `aes` advertises optional AES on capable CPUs. Ports, SSRC and keys are
@@ -278,7 +280,7 @@ the named properties in isolation from `Contracts`. The combined mutation
 violates `EventOrder`. All 18 independent action substitutions fail
 `Contracts`, including lost outputs, unexpected updates and missing
 rejections. The Python runner changes one source fragment per case and
-first runs each targeted test on the unchanged module. Its 132 substitutions
+first runs each targeted test on the unchanged module. Its 133 substitutions
 include four divergent replay histories or observations, a fresh nonce,
 and 27 applicable behaviors from a separate 40-case set. The other 13 target
 removed controls. The mutation results only cover those substitutions.
