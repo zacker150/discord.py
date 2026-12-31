@@ -536,7 +536,10 @@ class HTTPClient:
         # one shot requests that don't have a bucket hash
         # When this reaches 256 elements, it will try to evict based off of expiry
         self._buckets: Dict[str, Ratelimit] = {}
-        self._global_over: asyncio.Event = MISSING
+        # When the global rate limit ends, on the clock of the event loop
+        self._global_until: float = 0.0
+        # The event loop of these limits. `loop` can already be the next one.
+        self._ratelimit_loop: Optional[asyncio.AbstractEventLoop] = None
         self.token: Optional[str] = None
         self.proxy: Optional[str] = proxy
         self.proxy_auth: Optional[aiohttp.BasicAuth] = proxy_auth
@@ -638,14 +641,15 @@ class HTTPClient:
         if self.proxy_auth is not None:
             kwargs['proxy_auth'] = self.proxy_auth
 
-        if not self._global_over.is_set():
-            # wait until the global lock is complete
-            await self._global_over.wait()
-
+        loop = asyncio.get_running_loop()
         response: Optional[aiohttp.ClientResponse] = None
         data: Optional[Union[Dict[str, Any], str]] = None
         async with ratelimit:
             for tries in range(5):
+                # The global rate limit can be extended while we wait for it
+                while self._global_until > loop.time():
+                    await asyncio.sleep(self._global_until - loop.time())
+
                 if files:
                     for f in files:
                         f.reset(seek=tries)
@@ -729,7 +733,8 @@ class HTTPClient:
                                     ratelimit.remaining,
                                 )
 
-                            if self.max_ratelimit_timeout and retry_after > self.max_ratelimit_timeout:
+                            is_global = data.get('global', False)
+                            if not is_global and self.max_ratelimit_timeout and retry_after > self.max_ratelimit_timeout:
                                 _log.warning(
                                     'We are being rate limited. %s %s responded with 429. Timeout of %.2f was too long, erroring instead.',
                                     method,
@@ -748,19 +753,12 @@ class HTTPClient:
                             )
 
                             # check if it's a global rate limit
-                            is_global = data.get('global', False)
                             if is_global:
                                 _log.warning('Global rate limit has been hit. Retrying in %.2f seconds.', retry_after)
-                                self._global_over.clear()
+                                self._global_until = max(self._global_until, loop.time() + retry_after)
 
                             await asyncio.sleep(retry_after)
                             _log.debug('Done sleeping for the rate limit. Retrying...')
-
-                            # release the global lock now that the
-                            # global rate limit has passed
-                            if is_global:
-                                self._global_over.set()
-                                _log.debug('Global rate limit is now over.')
 
                             continue
 
@@ -843,8 +841,11 @@ class HTTPClient:
             trace_configs=None if self.http_trace is None else [self.http_trace],
             cookie_jar=aiohttp.DummyCookieJar(),
         )
-        self._global_over = asyncio.Event()
-        self._global_over.set()
+        loop = asyncio.get_running_loop()
+        if self._ratelimit_loop is not loop:
+            # After a restart in another event loop, the clock of the last one is gone
+            self._ratelimit_loop = loop
+            self._global_until = 0.0
 
         old_token = self.token
         self.token = token

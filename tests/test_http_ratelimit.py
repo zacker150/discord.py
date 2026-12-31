@@ -113,8 +113,6 @@ def client(server: Server, trips: Iterable[Trip] = (), then: Trip = Trip(), *, m
     """`trips` are for the first requests, and `then` is for all others."""
     http: Any = HTTPClient(asyncio.get_running_loop(), max_ratelimit_timeout=maximum)
     http.token = 'bot'
-    http._global_over = asyncio.Event()
-    http._global_over.set()
     change_trips(http, server, trips, then)
     return http
 
@@ -262,3 +260,140 @@ async def test_cloudflare_ban_is_not_retried():
     http = client(server, then=Trip(reply=lambda: (429, {}, {'retry_after': 1})))
     assert await outcome(send(http)) == 'HTTPException'
     assert len(server.requests) == 1
+
+
+# -- GlobalCancel, GlobalOverlap, GlobalIgnored, GlobalRaises
+
+
+@fake_clock
+async def test_caller_gives_up_during_the_global_limit():
+    server = Server()
+    server.limits.global_until = EPOCH + 10
+    http = client(server)
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(send(http), 3)
+    await asyncio.wait_for(send(http, channel=2), 3600)
+    assert server.times() == close(10)
+
+
+@pytest.mark.parametrize('first, second', [(2, 10), (10, 2)])
+@fake_clock
+async def test_two_ends_of_the_global_limit(first, second):
+    """Two requests are told different ends. Nobody sends before the later one."""
+    server = Server()
+    trips = [Trip(back=0.1, reply=refusal(first, is_global=True)), Trip(back=0.2, reply=refusal(second, is_global=True))]
+    http = client(server, trips)
+    await asyncio.gather(*(send(http, at=at, channel=channel) for channel, at in enumerate([0, 0, 0.15, 1])))
+    # The third request is sent before anybody knows of the second end
+    assert [when for when in server.times(None) if 0.2 < when < 10] == []
+
+
+@fake_clock
+async def test_waiting_requests_respect_the_global_limit():
+    """They wait for a token when another request is told about the global limit."""
+    server = Server(1, 2)
+    http = client(server, then=Trip(there=0.1))
+    waiting = start(send(http, 3))
+    await asyncio.sleep(1)
+    server.limits.global_until = EPOCH + 30
+    await asyncio.gather(waiting, send(http, channel=2))
+    assert server.count(429) == 1
+
+
+@fake_clock
+async def test_global_limit_never_raises():
+    """RateLimited's docs: "This is not raised during global ratelimits." """
+    server = Server()
+    server.limits.global_until = EPOCH + 40
+    http = client(server, maximum=30)
+    results = asyncio.gather(outcome(send(http)), outcome(send(http, at=1, channel=2)))
+    assert await results == ['ok', 'ok']
+    assert server.count(429) == 1
+
+
+@fake_clock
+async def test_waiting_for_the_global_limit_uses_the_bucket():
+    """So the limiter isn't removed as unused, and all requests of the bucket use the same one."""
+    server = Server()
+    http = client(server, then=Trip(there=1))
+    await send(http)
+    bucket = http._buckets['H:1']
+    await asyncio.sleep(301)
+    server.limits.global_until = EPOCH + now() + 10
+    limited = start(send(http, channel=2))
+    await asyncio.sleep(2)
+    first = start(send(http))
+    await asyncio.sleep(1)
+    for channel in range(260):
+        http.get_ratelimit(f'other:{channel}')
+    await asyncio.gather(limited, first, send(http))
+    assert http._buckets['H:1'] is bucket
+
+
+@fake_clock
+async def test_global_limit_ends_on_time():
+    """An empty bucket (600 s) doesn't make the global limit (2 s) longer for other buckets."""
+    server = Server()
+    http = client(server, [Trip(reply=refusal(2, 0, 600, is_global=True))])
+    first = start(outcome(send(http)))
+    await send(http, at=1, channel=2)
+    assert now() == pytest.approx(2, abs=0.02)
+    first.cancel()
+
+
+class Restarted:
+    """Runs functions in one event loop after the other, all with the same HTTPClient."""
+
+    def __init__(self, server: Server) -> None:
+        self.server = server
+        self.http: Any = None
+
+    async def login(self) -> None:
+        if self.http is None:
+            self.http = client(self.server)
+            self.http.connector = Mock(closed=False)
+        self.http.loop = asyncio.get_running_loop()
+        session = Session(self.server, [Trip(reply=(200, {}, {}))], Trip(there=0.1))
+        with patch('aiohttp.ClientSession', lambda **kwargs: session):
+            await self.http.static_login('bot')
+
+    def run(self, main: Any, start: float = 0) -> None:
+        async def inner():
+            await self.login()
+            await main(self.http)
+
+        clock.run(inner(), start=start, patch_time=False)
+
+
+def test_global_limit_of_the_last_loop():
+    """The clock of the next loop can start anywhere, so the end of the old limit means nothing there."""
+    server = Server()
+    bot = Restarted(server)
+
+    async def first(http):
+        server.limits.global_until = EPOCH + 1000
+        assert await outcome(asyncio.wait_for(send(http), 2)) == 'TimeoutError'
+
+    async def second(http):
+        server.limits.global_until = 0
+        await send(http, channel=2)
+        assert now() < 1
+
+    bot.run(first)
+    bot.run(second)
+
+
+def test_global_limit_after_a_second_login():
+    """In the same loop the client still knows it, so the login waits too."""
+    server = Server()
+    bot = Restarted(server)
+
+    async def main(http):
+        server.limits.global_until = EPOCH + 5
+        assert await outcome(asyncio.wait_for(send(http), 2)) == 'TimeoutError'
+        await bot.login()
+        assert now() == pytest.approx(5, abs=0.5)
+        await send(http)
+
+    bot.run(main)
+    assert server.count(429) == 1

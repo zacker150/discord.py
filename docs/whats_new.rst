@@ -98,6 +98,9 @@ HTTP requests:
 - Raise :exc:`HTTPException` for a 429 without a usable ``retry_after``, instead of
   waiting forever or raising a :exc:`KeyError`. Ignore times in the rate limit headers
   that are not finite numbers.
+- Respect the global rate limit before every try, also if several requests were told
+  about it. A client no longer hangs if the request that waited for the global limit was
+  cancelled. A global rate limit never raises :exc:`RateLimited`, as documented.
 
 The fork requires Python 3.10 or newer and validates CI on Python 3.14.
 Install the ``voice`` extra for DAVE support. Free-threaded Python is not yet
