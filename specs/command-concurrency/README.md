@@ -209,7 +209,8 @@ Five simpler fixes are wrong:
 
 ## The library with the fixes
 
-`tests/test_ext_commands_limits.py` tests each fix with a real `Bot` and fake events.
+Discord's side of all tests comes from the shared fakes in `tests/fakes`, and `tests/limits_application.py` puts them
+together. `tests/test_ext_commands_limits.py` tests each fix with a real `Bot`.
 `tests/test_ext_commands_limits_model.py` compares the library with the models, and
 `tests/test_ext_commands_limits_fuzz.py` uses it at random. `tests/test_ext_commands_end_to_end.py` logs a `Bot` in to a
 fake Discord on 127.0.0.1. Run them from the root of the repository with `python -m pytest tests`.
@@ -399,10 +400,12 @@ python walk.py full "java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC"    # th
 TLC only checks the models. `walk.py` checks the step from there to the Python code, within the bounds of the configs that
 have every fix. It reads the graph of all states and steps from TLC, and makes real commands take every step of
 it, from the initial state on. After each step it compares the state of the library with that of the model. Nothing of the
-library is set or replaced, except the clock of the cooldown modules.
+library is set or replaced, except the clocks: `time.time()` and the library's datetimes give the time of the test.
 
-- Messages and interactions come in as gateway events of a `Bot`. Checks, converters, hooks, callbacks, error handlers and
-  cooldown coroutines are user code that waits until the walk lets it go on, raise or be cancelled.
+- Messages, edits and interactions come in as gateway events of a `Bot`. The fakes in `tests/fakes` make each event once.
+  Then the walk repeats it with a new ID and time, and calls the library's parser itself, because a connection would
+  choose the moment. Checks, converters, hooks, callbacks, error handlers and cooldown coroutines are user code that waits
+  until the walk lets it go on, raise or be cancelled.
 - The walk decides which task runs next, because the models allow every order. A second test uses the order of a stock
   event loop, with several events in one iteration.
 - What Discord, user code and the event loop can do in a state does not come from the steps of the model. Each of these
@@ -590,8 +593,8 @@ Mistakes in earlier versions of the fixes, which are corrected:
   after the end of its invocation was lost.
 
 A mistake in the walk, which is corrected: message IDs have 22 bits for a serial number, and the walk sends more messages
-than that. Then the number ran into the time of the message, and the walk stopped at "a time that nobody asked for". The
-serial number starts again now.
+than that. Then the number ran into the time of the message, and the walk stopped at "a time that nobody asked for". Now
+each millisecond has serial numbers of its own.
 
 ### What the walk does not show
 
