@@ -12,7 +12,7 @@ breaks a rule.
 ## The most important result
 
 **With davey 0.2.0 or later, the bot joins an encrypted call but never sends any audio.** `pyproject.toml` allows
-`davey>=0.1.0`, so a fresh install gets 0.2.2 and has this bug. davey is the package that does the encryption.
+`davey>=0.1.0`, so a fresh install gets 0.2.x and has this bug. davey is the package that does the encryption.
 
 This is what another person in the call hears. That person was a real davey session, and the server was a fake one on the
 same computer.
