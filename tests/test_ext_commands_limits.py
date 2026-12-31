@@ -3808,27 +3808,27 @@ async def test_dynamic_cooldown_that_expired_while_waiting_is_not_used(slow, end
     accepted = []
 
     async def key(interaction):
-        if slow == 'key' and seconds(interaction) == end:
+        if slow == 'key' and sent(interaction) == end:
             await second.wait()
         return 1
 
     async def factory(interaction):
-        if seconds(interaction) == 0:
+        if sent(interaction) == 0:
             await first.wait()
             return app_commands.Cooldown(1, 1)
-        if slow == 'factory' and seconds(interaction) == end:
+        if slow == 'factory' and sent(interaction) == end:
             await second.wait()
         return app_commands.Cooldown(1, 60)
 
     @bot.tree.command(description='...')
     @app_commands.checks.dynamic_cooldown(factory, key=key)
     async def work(interaction):
-        accepted.append(seconds(interaction))
+        accepted.append(sent(interaction))
 
     for at in (0, end):
-        await invoke(bot, 'slash', 'work', 1, at=NOW + at)
+        await invoke(bot, 'slash', 'work', 1, at=at)
     for event in (first, second):
         event.set()
         await settle()
-    await invoke(bot, 'slash', 'work', 1, at=NOW + 12)
+    await invoke(bot, 'slash', 'work', 1, at=12)
     assert accepted == [0, end]

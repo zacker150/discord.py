@@ -471,3 +471,38 @@ async def test_cooldown_for_everybody_ends_after_exactly_its_length(kind):
         for user, at, reply in ((1, 0, 'done'), (2, 59, None), (2, 60, 'done'), (1, 60, None), (1, 120, 'done')):
             app.invoke(kind, 'work', user, at=at)
             await app.replied(f'{reply or "CommandOnCooldown"} {user}')
+
+
+@pytest.mark.asyncio
+async def test_dynamic_cooldown_that_expired_while_waiting_is_not_used():
+    """The use of second 0 gets a cooldown of 1 second, and later ones get 60 seconds."""
+    bot = Bot()
+    first, second = asyncio.Event(), asyncio.Event()
+
+    async def key(interaction):
+        if sent(interaction) == 10:
+            await defer(interaction)
+            await second.wait()
+        return interaction.user.id
+
+    async def factory(interaction):
+        if sent(interaction) == 0:
+            await defer(interaction)
+            await first.wait()
+            return app_commands.Cooldown(1, 1)
+        return app_commands.Cooldown(1, 60)
+
+    @bot.tree.command(description='...')
+    @app_commands.checks.dynamic_cooldown(factory, key=key)
+    async def work(interaction):
+        await say(interaction, 'done')
+
+    async with discord_with(bot) as (app,):
+        for at in (0, 10):
+            app.slash('work', 1, at=at)
+            await app.settled()
+        for event in (first, second):
+            event.set()
+            await app.replied('done 1')
+        app.slash('work', 1, at=12)
+        await app.replied('CommandOnCooldown 1')
