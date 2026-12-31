@@ -65,6 +65,7 @@ class FakeDiscord:
         channel.guild.voice_client = None  # Not registered, so there's no leave to wait for.
         self.answer_joins = True
         self.voice_client = Mock(loop=asyncio.get_running_loop(), channel=channel, guild=channel.guild)
+        self.voice_client.client.is_closed.return_value = False
         self.state = VoiceConnectionState(self.voice_client)
         monkeypatch.setattr(DiscordVoiceWebSocket, 'from_connection_state', self.open_socket)
         monkeypatch.setattr('discord.voice_state.ExponentialBackoff.delay', lambda _: 0.01)

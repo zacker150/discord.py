@@ -691,9 +691,8 @@ class VoiceConnectionState:
             self.ip = MISSING
             self.port = MISSING
 
-            # Skip this part if disconnect was called from the poll loop task
-            # or if the client isn't registered anymore, because then it won't be told.
-            if wait and not self._inside_runner() and self.guild.voice_client is self.voice_client:
+            # Skip this part if the client isn't registered anymore, because then it won't be told.
+            if wait and self._can_wait_for_events() and self.guild.voice_client is self.voice_client:
                 # Wait for the voice_state_update event confirming the bot left the voice channel.
                 # This prevents a race condition caused by disconnecting and immediately connecting again.
                 # The new VoiceConnectionState object receives the voice_state_update event containing channel=None while still
@@ -708,6 +707,10 @@ class VoiceConnectionState:
 
             if cleanup:
                 self.voice_client.cleanup()
+
+    def _can_wait_for_events(self) -> bool:
+        # The poll loop task would hold itself up. When the client closes, nobody may be reading the gateway.
+        return not self._inside_runner() and not self.voice_client.client.is_closed()
 
     async def soft_disconnect(self, *, with_state: ConnectionFlowState = ConnectionFlowState.got_both_voice_updates) -> None:
         _log.debug('Soft disconnecting from voice')

@@ -241,6 +241,10 @@ async def outcome(awaitable):
         return exc
 
 
+def cancelled(error):
+    return isinstance(error, asyncio.CancelledError)
+
+
 @fake_clock
 async def test_the_basics():
     async with Discord() as discord:
@@ -309,6 +313,20 @@ async def test_connecting_while_a_reconnect_is_unanswered():
         if discord.registered:
             await discord.registered.disconnect()
         await discord.a.connect(timeout=0.5)
+
+
+# --- shutdown -------------------------------------------------------------------
+
+
+@fake_clock
+async def test_closing_the_client_does_not_wait_for_events():
+    async with Discord() as discord:
+        await discord.a.connect(timeout=1)
+        discord.hold = True  # Ctrl+C has cancelled the task that reads the gateway.
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        await discord.client.close()
+        assert loop.time() - started < 0.5
 
 
 # --- oldpython ------------------------------------------------------------------

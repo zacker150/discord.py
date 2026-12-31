@@ -129,6 +129,7 @@ validated for DAVE and emits a warning at import.
   before the voice state event. The client couldn't join the encrypted call there.
 - Keep working after being moved to a channel that isn't cached. The client
   couldn't disconnect there, and stayed registered.
+- :meth:`Client.close` no longer waits for voice events that nobody reads.
 - Voice heartbeats no longer acknowledge messages of an earlier voice session.
 
 Task loops:
