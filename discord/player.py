@@ -218,13 +218,12 @@ class FFmpegAudio(AudioSource):
             return process
 
     def _check_process_returncode(self) -> None:
-        """Set _current_error if FFmpeg exited with a non-zero code."""
+        """Set _current_error if FFmpeg exits with a non-zero code. To be called when its output has ended."""
         if self._process is MISSING:
             return
 
-        ret = self._process.poll()
-        if ret is None:
-            return  # still running
+        # The output ends a moment before the process does.
+        ret = self._process.wait()
 
         if self._stopped:
             return  # intentionally stopped
@@ -705,14 +704,15 @@ class FFmpegOpusAudio(FFmpegAudio):
 
     def read(self) -> bytes:
         try:
-            data = next(self._packet_iter, b'')
+            data = next(self._packet_iter, None)
         except Exception:
             if self._stopped:  # killed in the middle of a page
                 return b''
             raise
-        if not data:
-            # Check for FFmpeg process failure when read returns empty
+        if data is None:
+            # Check for FFmpeg process failure when the output has ended
             self._check_process_returncode()
+            return b''
         return data
 
     def is_opus(self) -> bool:

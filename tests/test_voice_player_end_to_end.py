@@ -170,3 +170,18 @@ async def test_a_bot_goes_on_after_a_stream_that_stalled():
         process.kill()
         assert heard and gone, 'the stalled stream blocks the bot'
         assert bot.ended == [None]
+
+
+# ExitRace: ffmpeg fails.
+
+
+@pytest.mark.asyncio
+async def test_a_bot_hears_about_a_failure_and_goes_on():
+    async with Bot() as bot:
+        failing = ffmpeg('out.write(bytes([1])*3840*5);out.flush();os.close(1);time.sleep(1);os._exit(1)')
+        bot.play(failing, then=endless(2))
+        assert await until(lambda: bot.ended)
+        assert await bot.is_heard(2)
+        assert isinstance(bot.ended[0], discord.FFmpegProcessError), f'after got {bot.ended[0]!r}'
+        nonces = bot.call.rules.nonces
+        assert len(set(nonces)) == len(nonces)
