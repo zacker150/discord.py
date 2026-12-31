@@ -143,6 +143,124 @@ async def outcome(coro):
     return 'returned'
 
 
+async def dispatch(bot, interaction, raises=()):
+    """Runs the command as the gateway would, and returns the errors that end its tasks. `raises` are their types."""
+    errors = []
+    before = asyncio.all_tasks()
+    bot.tree._from_interaction(interaction)
+    while tasks := asyncio.all_tasks() - before:
+        errors += [r for r in await asyncio.gather(*tasks, return_exceptions=True) if isinstance(r, BaseException)]
+    assert [type(error) for error in errors] == list(raises), errors
+    return errors
+
+
+# ---- commands that fail ----
+
+
+async def fail(interaction):
+    raise ValueError
+
+
+async def fail_menu(interaction, user: discord.User):
+    raise ValueError
+
+
+class Failing:
+    """A command that fails, and a record of the errors that its handlers get."""
+
+    def __init__(self, world, kind, handler, tree_handler=None):
+        self.world, self.bot = world, world.bot
+        self.heard, self.tree_heard = [], []
+        self.kind = kind
+        if kind == 'menu':
+            command = self.bot.tree.context_menu(name='go')(fail_menu)
+        else:
+            command = self.bot.tree.command(name='go', description='go')(fail)
+
+        @command.error
+        async def on_error(interaction, error):
+            self.heard.append(error)
+            await handler(error)
+
+        @self.bot.tree.error
+        async def on_tree_error(interaction, error):
+            self.tree_heard.append(error)
+            if tree_handler is not None:
+                await tree_handler(error)
+
+    async def run(self, raises=()):
+        self.interaction = self.world.interaction(self.kind)
+        return await dispatch(self.bot, self.interaction, raises)
+
+
+async def ignore(error):
+    pass
+
+
+async def break_down(error):
+    raise RuntimeError('could not answer')
+
+
+class Hybrid:
+    """The same for a hybrid command, which reports to on_command_error."""
+
+    def __init__(self, world, handler):
+        self.bot = world.bot
+        self.heard = []
+
+        @self.bot.hybrid_command()
+        async def go(ctx):
+            raise ValueError
+
+        @go.error
+        async def go_error(ctx, error):
+            await handler(error)
+
+        @self.bot.event
+        async def on_command_error(ctx, error):
+            self.heard.append(type(error))
+
+
+# ---- Interaction.command_failed (FailedFlag) ----
+
+
+@fake_clock
+async def test_command_failed_is_set_for_context_menus():
+    async with World() as w:
+        failing = Failing(w, 'menu', ignore)
+        await failing.run()
+        assert failing.interaction.command_failed
+
+
+@pytest.mark.parametrize('handler', [ignore, break_down])
+@fake_clock
+async def test_command_failed_is_set_for_hybrid_commands(handler):
+    async with World() as w:
+        hybrid = Hybrid(w, handler)
+        interaction = w.interaction()
+        await dispatch(hybrid.bot, interaction, raises=[commands.CommandInvokeError] * (handler is break_down))
+        assert interaction.command_failed
+
+
+@fake_clock
+async def test_command_failed_is_not_set_for_a_command_that_works():
+    """Guard."""
+    async with World() as w:
+
+        @w.bot.tree.context_menu(name='menu')
+        async def menu(interaction, user: discord.User):
+            pass
+
+        @w.bot.hybrid_command()
+        async def go(ctx):
+            pass
+
+        for name, kind in (('menu', 'menu'), ('go', 'command')):
+            interaction = w.interaction(kind, name)
+            await dispatch(w.bot, interaction)
+            assert not interaction.command_failed
+
+
 # ---- delete_after (DeleteNoise) ----
 
 
