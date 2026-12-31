@@ -18,6 +18,7 @@ from discord.http import HTTPClient, Route
 
 from fakes import clock, payloads
 from fakes.interactions import Interactions
+from fakes.messages import Ids
 from fakes.http import AGENT, JSON, MIB, Bucket, FakeSession, FakeSyncSession, Fault, Limits, Rest, server
 
 NOW = 1700000000
@@ -1182,3 +1183,25 @@ async def test_peer_timeout():
         async with server(rest) as base, aiohttp.ClientSession() as session:
             async with session.get(base + '/gateway') as response:
                 assert response.status == 500
+
+
+def test_mount_caller():
+    class Caller:
+        def handle(self, method, path, query, body, now, files=None, bot='untold'):
+            return 200, {}, bot
+
+    with Rest(bots={'one': '1', 'two': '2'}) as rest:
+        rest.mount(Caller(), ('*', '/told'), caller=True)
+        rest.mount(Caller(), ('*', '/untold'))
+        for token, bot in (('one', '1'), ('two', '2'), ('three', None)):
+            assert call(rest, '/told', headers={'Authorization': 'Bot ' + token})[2] == bot
+        assert call(rest, '/untold', headers={'Authorization': 'Bot one'})[2] == 'untold'
+
+
+def test_shared_ids():
+    """Applications with a store of their own next to the one of Rest."""
+    ids = Ids()
+    api = Interactions(ids=ids)
+    with Rest(ids=ids) as rest:
+        message = call(rest, CHANNEL, 'POST', {'content': 'x'})[2]
+        assert api.deliver(lambda: NOW)['id'] != message['id']

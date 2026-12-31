@@ -277,6 +277,7 @@ class Rest:
         clock_epoch=1700000000,
         require_thread=True,
         save_quiet=True,
+        ids=None,
     ):
         self.limits = limits if limits is not None else Limits.measured()
         if agent not in ('strict', 'allow'):
@@ -293,7 +294,8 @@ class Rest:
         self.hooks = {}
         self.forums = set()
         self.threads = {}
-        self.store = MessageStore()
+        self.store = MessageStore(ids=ids)
+        self.ids = self.store.ids
         self.messages = self.store.messages
         self.nonces = {}
         self.replies = defaultdict(list)
@@ -302,7 +304,6 @@ class Rest:
         self.violations = []
         self.expected = deque()
         self.plans = deque()
-        self._last_id = 0
         self._lock = threading.Lock()
 
     def __enter__(self):
@@ -328,15 +329,14 @@ class Rest:
         self.hooks[str(id)] = hook
         return hook
 
-    def mount(self, handler, *routes, interaction=False, auth=False):
-        """Delegate (method, path regex) pairs. Mark followup routes interaction=True."""
+    def mount(self, handler, *routes, interaction=False, auth=False, caller=False):
+        """Delegate (method, path regex) pairs. Mark followup routes interaction=True.
+
+        With caller=True, the handler gets the ID of the calling bot as bot=. It is None without a valid bot token.
+        """
         handle = handler.handle
         for method, pattern in routes:
-            self.mounts.append((method, re.compile(pattern), handle, interaction, auth))
-
-    def _new_id(self, at):
-        self._last_id = max(self._last_id + 1, int(payloads.snowflake(at)))
-        return str(self._last_id)
+            self.mounts.append((method, re.compile(pattern), handle, interaction, auth, caller))
 
     def handle(self, method, path, query, body, now, **kwargs) -> Tuple[Optional[int], CIMultiDict, Any]:
         return self.exchange(method, path, query, body, now, **kwargs)[1]
@@ -435,7 +435,8 @@ class Rest:
         if (mount[4] if mount else not public) and bot is None:
             return _error(401, 40001, 'Unauthorized')
         if mount:
-            return mount[2](m, path, deepcopy(req.query), deepcopy(req.body), now, files=deepcopy(req.files))
+            told = {'bot': bot} if mount[5] else {}
+            return mount[2](m, path, deepcopy(req.query), deepcopy(req.body), now, files=deepcopy(req.files), **told)
         if m == 'GET':
             if path == '/gateway':
                 return 200, {}, dict(url=GATEWAY)
@@ -509,7 +510,7 @@ class Rest:
             if name:
                 if not isinstance(name, str):
                     return _invalid('thread_name')
-                thread = self._new_id(req.at)
+                thread = self.ids(req.at)
         if thread and not (name and req.method == 'POST') and self.threads.get(thread, {}).get('parent_id') != channel:
             return _invalid('thread_id')
         if message_id and thread is None and not self.require_thread and message_id in self.messages:
@@ -571,7 +572,7 @@ class Rest:
                 body,
                 req.at,
                 channel,
-                self._new_id,
+                self.ids,
                 previous=old,
                 author=author,
                 fields=fields,

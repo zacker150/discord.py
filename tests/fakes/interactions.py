@@ -1,5 +1,8 @@
 """Discord's side of interactions. One instance per application, no transport or clock.
 
+Give the applications of one test the same Ids. Their tokens contain the application ID, so a
+transport can find the instance that a callback belongs to. Discord's own tokens are opaque.
+
 Use 'with Interactions() as api' to fail at cleanup on unexpected client errors.
 Pass the same clock to event creation and handle(). Send the returned dictionaries
 through the gateway parser whenever (and as often as) the test wants.
@@ -269,6 +272,7 @@ class Interactions:
         pre_ack_code=10015,
         post_after_delete=True,
         channel_contexts=None,
+        ids=None,
     ):
         check(late_code in (40060, 10062) and expired_code in (10015, 50027), 'Unknown error policy')
         self.app = str(application_id)
@@ -293,7 +297,8 @@ class Interactions:
         self.pre_ack_code = pre_ack_code
         self.post_after_delete = post_after_delete
         self.channel_contexts = channel_contexts or {}
-        self.store = MessageStore(append_files=append_files)
+        self.store = MessageStore(append_files=append_files, ids=ids)
+        self.ids = self.store.ids
         self.allow_blank_optional = allow_blank_optional
         self.use_deleted_snapshot = use_deleted_snapshot
         self.messages = self.store.messages
@@ -303,7 +308,6 @@ class Interactions:
         self.events = self.store.events
         self.requests = []
         self.violations = []
-        self._last = 0
 
     def __enter__(self):
         return self
@@ -317,10 +321,7 @@ class Interactions:
         self.violations.clear()
 
     def _id(self, at):
-        # Relative clocks start at a fixed Unix time.
-        base = int(payloads.snowflake(at if at >= 1420070400 else 1700000000 + at))
-        self._last = max(base, self._last + 1)
-        return str(self._last)
+        return self.ids(at)
 
     def deliver(
         self,
@@ -347,7 +348,7 @@ class Interactions:
             application_id=self.app,
             channel_id=str(channel_id),
             channel=channel,
-            token=f'interaction-{ident}',
+            token=f'interaction-{self.app}-{ident}',
             authorizing_integration_owners=owners if owners is not None else {'0': str(guild_id) if guild else '0'},
             app_permissions='0' if guild else str(0x4000 | 0x8000 | 0x20000 | 0x40000),
             context=0 if guild else 1,
