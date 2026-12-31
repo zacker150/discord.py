@@ -123,7 +123,10 @@ class _ResetTimes:
 
 class AsyncWebhookAdapter:
     def __init__(self):
-        self._locks: weakref.WeakValueDictionary[Any, asyncio.Lock] = weakref.WeakValueDictionary()
+        # An asyncio.Lock belongs to one event loop
+        self._locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, weakref.WeakValueDictionary[Any, asyncio.Lock]] = (
+            weakref.WeakKeyDictionary()
+        )
         self._resets = _ResetTimes()
 
     async def request(
@@ -145,10 +148,11 @@ class AsyncWebhookAdapter:
         to_send: Optional[Union[str, aiohttp.FormData]] = None
         bucket = (route.webhook_id, route.webhook_token)
 
+        locks = self._locks.setdefault(asyncio.get_running_loop(), weakref.WeakValueDictionary())
         try:
-            lock = self._locks[bucket]
+            lock = locks[bucket]
         except KeyError:
-            self._locks[bucket] = lock = asyncio.Lock()
+            locks[bucket] = lock = asyncio.Lock()
 
         if payload is not None:
             headers['Content-Type'] = 'application/json'

@@ -6,11 +6,16 @@ The sections have the names of the bugs in specs/webhook-ratelimit/README.md.
 from __future__ import annotations
 
 import asyncio
+import functools
+import gc
 import itertools
 import json
+import sys
 import threading
 import time
 import types
+import weakref
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from unittest import mock
 
@@ -18,8 +23,8 @@ import pytest
 
 import discord
 from discord.webhook import async_ as async_module
-from discord.webhook.async_ import async_context
-from fakes.clock import ThreadClock, fake_clock
+from discord.webhook.async_ import AsyncWebhookAdapter, async_context
+from fakes.clock import FakeClockLoop, ThreadClock, fake_clock, settle
 from fakes.http import Bucket, FakeSession, FakeSyncSession, Fault, Limits, Rest
 
 TOKEN = 'a' * 68
@@ -520,3 +525,99 @@ def test_hook_may_wait_for_another_thread(new_api, clock):
     during_first_request(webhook, send_and_wait)
     assert isinstance(in_thread(webhook.fetch), discord.SyncWebhook)
     assert api.statuses == [200, 200]
+
+
+# -- CrossLoopLock: threads, each with its own event loop and session, and one webhook
+
+
+@pytest.mark.parametrize('loops', [2, 3])
+def test_event_loops_share_a_webhook(new_api, loops):
+    """The first loop gets its reply when each of the others has its own one, or waits for the first."""
+    api = new_api()
+    results = ['HANG'] * loops
+    stopped = [threading.Event() for _ in range(loops)]
+    replies = []
+
+    async def main(n):
+        if n == 0:
+            gate = asyncio.Event()
+            api.plans.append(Fault(gate=gate))
+            replies.append(functools.partial(asyncio.get_running_loop().call_soon_threadsafe, gate.set))
+        call = asyncio.ensure_future(fetch(api))
+        await settle()
+        stopped[n].set()
+        return await call
+
+    def loop_thread(n):
+        try:
+            results[n] = asyncio.run(main(n))
+        except Exception as exc:
+            results[n] = exc
+
+    threads = [threading.Thread(target=loop_thread, args=(n,), daemon=True) for n in range(loops)]
+    for thread, event in zip(threads, stopped):
+        thread.start()
+        assert event.wait(30)
+    replies[0]()
+    for thread in threads:
+        thread.join(10)
+    assert [type(result) for result in results] == [discord.Webhook] * loops, results
+
+
+@pytest.mark.parametrize('close', [True, False])
+def test_abandoned_loop_is_freed(new_api, close):
+    """The adapter lives as long as the process. It must not keep a loop alive, not even an unclosed one."""
+    api = new_api(limit=3, seconds=60)
+    loop = FakeClockLoop()
+    ref = weakref.ref(loop)
+
+    # Two calls: the second one has to wait, which ties the lock to the loop. The third one uses up the limit.
+    async def main():
+        await asyncio.gather(fetch(api), fetch(api))
+        await fetch(api)
+
+    loop.run_until_complete(main())
+    if close:
+        loop.close()
+    del loop
+    gc.collect()
+    assert ref() is None
+
+
+def test_loops_in_many_threads(new_api):
+    """Threads add loops to the shared dictionary, and drop them, all at the same time."""
+    adapter, loops = AsyncWebhookAdapter(), []
+    api = new_api(limit=4, seconds=3600)
+    api.limits.global_limit = 800  # This is about threads, not about the limit of 50 requests per second for all webhooks
+    webhooks = [int(api.webhook(next(webhook_ids), TOKEN)['id']) for _ in range(200)]
+
+    async def main(webhook_id):
+        async_context.set(adapter)
+        webhook = webhook_of(api, webhook_id)
+        await asyncio.gather(*(webhook.fetch() for _ in range(3)))
+        await webhook.fetch()
+
+    def worker(n):
+        for i in range(25):
+            # A real loop connects two sockets. On Windows that can wait forever if the machine has too many connections.
+            loop = FakeClockLoop()
+            loops.append(weakref.ref(loop))
+            loop.run_until_complete(main(webhooks[25 * n + i]))
+            if i % 2:
+                loop.close()
+            del loop
+            if i % 5 == n % 5:
+                gc.collect()
+
+    interval = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    try:
+        with ThreadPoolExecutor(8) as pool:
+            list(pool.map(worker, range(8)))
+    finally:
+        sys.setswitchinterval(interval)
+    gc.collect()
+    assert len(loops) == 200 and not any(ref() for ref in loops)
+    assert not len(adapter._locks)
+    assert len(adapter._resets._times) == 200
+    assert api.statuses == [200] * 800
