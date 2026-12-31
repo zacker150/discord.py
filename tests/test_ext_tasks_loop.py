@@ -883,3 +883,31 @@ def test_an_error_in_before_loop_is_reported():
         assert seen == [job.get_task().exception()]
 
     run(scenario)
+
+
+# AfterErrorHidden
+
+
+def test_an_error_in_after_loop_is_reported():
+    async def scenario(loop):
+        seen = []
+
+        @tasks.loop(seconds=5, count=1)
+        async def job():
+            pass
+
+        @job.after_loop
+        async def after():
+            raise ValueError('cleanup failed')
+
+        @job.error
+        async def error(exc):
+            seen.append(exc)
+
+        job.start()
+        await asyncio.sleep(60)
+        assert not job.is_running()
+        assert seen and job.failed(), f'error handler calls: {seen}, failed(): {job.failed()}'
+        assert seen == [job.get_task().exception()]
+
+    run(scenario)

@@ -76,7 +76,7 @@ Lines are those of the original library. Each bug has a config of the same name.
 | ChangeIgnored | The loop keeps waiting for the old time | `change_interval()` before the first iteration of a `time=` loop | 790 | medium | recompute then too | ChangeTakesEffect | yes |
 | ChangeBurst | Many iterations at once: 720 for a change from 24 h to 60 s after 12 h | `change_interval()` to an interval that is already over | 791 | medium | next iteration = the later of "last + interval" and now | NoInventedBacklog | yes |
 | BeforeErrorHidden | No error handler call, no log, `failed()` is False | `before_loop` raises | 210 | medium | report it like an error in the body | ErrorsReported | yes |
-| AfterErrorHidden | No error handler call, no log, `failed()` is False | `after_loop` raises | 281 | medium | report it like an error in the body | ErrorsReported | no |
+| AfterErrorHidden | No error handler call, no log, `failed()` is False | `after_loop` raises | 281 | medium | report it like an error in the body | ErrorsReported | yes |
 | CancelInError | `after_loop` is told that nothing was cancelled. If it calls `restart()`, the cancel is lost | `cancel()` while the error handler waits | 278 | medium | set the flag there too | AfterLoopSeesCancel | no |
 | YieldOutsideTry | `after_loop` is skipped, though it runs for a `time=` loop | `before_loop` cancels its own `seconds=` loop, or a cancel arrives right after it | 216 | low | move that `sleep(0)` into the `try` (it was there in 1.x) | AfterLoopRuns | no |
 
@@ -102,6 +102,7 @@ counts as a bug here because the new interval never had those iterations, and th
   catch up on is filled with the new interval.
 - Errors in `before_loop` reach the error handler, which logs them by default. A handler that calls `restart()` can spin
   if `before_loop` keeps failing, because nothing waits between the attempts. A body that keeps failing does the same.
+- Errors in `after_loop` reach the error handler too. It is called twice in one run if both the body and `after_loop` fail.
 
 ## Known limits, also with every fix
 
