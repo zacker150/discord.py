@@ -42,6 +42,7 @@ from __future__ import annotations
 import select
 import socket
 import asyncio
+import copy
 import logging
 import threading
 
@@ -454,7 +455,8 @@ class VoiceConnectionState:
             return
 
         if self.state is ConnectionFlowState.connected:
-            self._update_voice_channel(channel_id)
+            if channel_id != self.voice_client.channel.id:
+                self._update_voice_channel(channel_id)
 
         elif self.state is not ConnectionFlowState.disconnected:
             if channel_id != self.voice_client.channel.id:
@@ -701,7 +703,7 @@ class VoiceConnectionState:
             await self.disconnect(wait=True)
             return
 
-        if self.voice_client.channel and channel.id == self.voice_client.channel.id:
+        if channel.id == self.voice_client.channel.id:
             return
 
         previous_state = self.state
@@ -920,5 +922,10 @@ class VoiceConnectionState:
         await self.voice_client.channel.guild.change_voice_state(channel=channel)
         self.state = ConnectionFlowState.set_guild_voice_state
 
-    def _update_voice_channel(self, channel_id: Optional[int]) -> None:
-        self.voice_client.channel = channel_id and self.guild.get_channel(channel_id)  # type: ignore
+    def _update_voice_channel(self, channel_id: int) -> None:
+        channel = self.guild.get_channel(channel_id)
+        if channel is None:
+            # It isn't cached, for example because the guild was fetched. We still need its ID and its guild.
+            channel = copy.copy(self.voice_client.channel)
+            channel.id = channel_id
+        self.voice_client.channel = channel  # type: ignore
