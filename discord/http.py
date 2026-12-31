@@ -421,6 +421,8 @@ class Ratelimit:
         self._loop: asyncio.AbstractEventLoop = asyncio.get_running_loop()
         # A heap of the waiting requests, each with its place in the queue
         self._pending_requests: List[Tuple[Tuple[int, int], asyncio.Future[Any]]] = []
+        # The limiter that has replaced this one
+        self.merged_into: Optional[Ratelimit] = None
         # Ends the current window. It belongs to no request, so no cancellation can stop it.
         self._timer: Optional[asyncio.TimerHandle] = None
         self._last_request: float = self._loop.time()
@@ -429,6 +431,18 @@ class Ratelimit:
         return (
             f'<RateLimitBucket limit={self.limit} remaining={self.remaining} pending_requests={len(self._pending_requests)}>'
         )
+
+    def merge_into(self, other: Ratelimit) -> None:
+        """Both are about the same bucket. From now on, whoever uses this limiter uses ``other``."""
+        if self._timer is not None:
+            self._timer.cancel()
+        self.merged_into = other
+        other.outgoing += self.outgoing
+        other.remaining -= self.outgoing
+        other._last_request = max(other._last_request, self._last_request)
+        other._pending_requests += self._pending_requests
+        heapq.heapify(other._pending_requests)
+        other._wake()
 
     def reset(self) -> None:
         """Ends the current window."""
@@ -633,17 +647,23 @@ class Ratelimit:
 class _RatelimitToken:
     """What one request holds while it uses a :class:`Ratelimit`."""
 
-    __slots__ = ('ratelimit', '_place', '_is_held', 'sent', 'is_unused')
+    __slots__ = ('_ratelimit', '_place', '_is_held', 'sent', 'is_unused')
 
     _numbers: ClassVar[Iterator[int]] = itertools.count()
 
     def __init__(self, ratelimit: Ratelimit) -> None:
-        self.ratelimit: Ratelimit = ratelimit
+        self._ratelimit: Ratelimit = ratelimit
         # The lowest place is next: whoever was refused most often, and then whoever has waited longest
         self._place: Tuple[int, int] = (0, next(self._numbers))
         self._is_held: bool = False
         self.sent: float = 0.0
         self.is_unused: bool = False
+
+    @property
+    def ratelimit(self) -> Ratelimit:
+        while self._ratelimit.merged_into is not None:
+            self._ratelimit = self._ratelimit.merged_into
+        return self._ratelimit
 
     async def acquire(self) -> None:
         self.ratelimit._last_request = self.ratelimit._loop.time()
@@ -792,6 +812,15 @@ class HTTPClient:
             self._try_clear_expired_ratelimits()
         return value
 
+    def _share_ratelimit(self, key: str, ratelimit: Ratelimit) -> None:
+        """Uses the rate limit for this key. If another route already has one there, then both become one."""
+        other = self._buckets.setdefault(key, ratelimit)
+        if other is not ratelimit:
+            ratelimit.merge_into(other)
+            for name, value in self._buckets.items():
+                if value is ratelimit:
+                    self._buckets[name] = other
+
     async def request(
         self,
         route: Route,
@@ -897,13 +926,18 @@ class HTTPClient:
                                     _log.debug(fmt, route_key, bucket_hash, discord_hash)
 
                                     self._bucket_hashes[route_key] = discord_hash
-                                    self._buckets[f'{discord_hash}:{route.major_parameters}'] = ratelimit
-                                    self._buckets.pop(key, None)
+                                    if self._buckets.get(key) is token.ratelimit:
+                                        del self._buckets[key]
+                                    self._share_ratelimit(f'{discord_hash}:{route.major_parameters}', token.ratelimit)
                                 elif route_key not in self._bucket_hashes:
                                     fmt = '%s has found its initial rate limit bucket hash (%s).'
                                     _log.debug(fmt, route_key, discord_hash)
                                     self._bucket_hashes[route_key] = discord_hash
-                                    self._buckets[f'{discord_hash}:{route.major_parameters}'] = ratelimit
+                                    # This holds for the other major parameters of the route too
+                                    for name in list(self._buckets):
+                                        first_key, _, major = name.rpartition(':')
+                                        if first_key == route_key:
+                                            self._share_ratelimit(f'{discord_hash}:{major}', self._buckets.pop(name))
 
                         is_exhausted = response.headers.get('X-Ratelimit-Remaining') == '0' and not is_other
                         # When a retry finds a new window. After the last try there is no retry.
@@ -911,11 +945,11 @@ class HTTPClient:
                         if has_ratelimit_headers:
                             # A 429 with tokens left is about a sub ratelimit
                             if response.status != 429 or is_exhausted:
-                                is_late = not ratelimit.update(response, token.sent, use_clock=self.use_clock)
+                                is_late = not token.ratelimit.update(response, token.sent, use_clock=self.use_clock)
                                 token.is_unused = is_late or response.status == 429
                                 if is_exhausted and not is_late and tries < 4:
-                                    reset_at = ratelimit.expires
-                                if ratelimit.remaining == 0:
+                                    reset_at = token.ratelimit.expires
+                                if token.ratelimit.remaining == 0:
                                     _log.debug(
                                         'A rate limit bucket (%s) has been exhausted. Pre-emptively rate limiting...',
                                         discord_hash or route_key,
@@ -939,7 +973,7 @@ class HTTPClient:
                                 # Banned by Cloudflare more than likely.
                                 raise HTTPException(response, data if isinstance(data, dict) else str(data or ''))
 
-                            if ratelimit.remaining > 0:
+                            if token.ratelimit.remaining > 0:
                                 # According to night
                                 # https://github.com/discord/discord-api-docs/issues/2190#issuecomment-816363129
                                 # Remaining > 0 and 429 means that a sub ratelimit was hit.
@@ -949,13 +983,13 @@ class HTTPClient:
                                     '%s %s received a 429 despite having %s remaining requests. This is a sub-ratelimit.',
                                     method,
                                     url,
-                                    ratelimit.remaining,
+                                    token.ratelimit.remaining,
                                 )
 
                             is_global = data.get('global', False)
                             # The headers say when all requests of the bucket are free, and `retry_after` when one is
                             delay = max(retry_after, reset_after) if is_global else retry_after
-                            if not is_global and ratelimit.is_too_long(delay):
+                            if not is_global and token.ratelimit.is_too_long(delay):
                                 _log.warning(
                                     'We are being rate limited. %s %s responded with 429. Timeout of %.2f was too long, erroring instead.',
                                     method,
@@ -985,7 +1019,7 @@ class HTTPClient:
                             if not is_refused or retry_after > window + 0.01:
                                 await asyncio.sleep(delay)
                             else:
-                                has_steps = ratelimit.refuse(retry_after, window)
+                                has_steps = token.ratelimit.refuse(retry_after, window)
                             if is_refused:
                                 await token.acquire_again(retry_after, has_steps=has_steps)
                                 # If the limiter has followed another bucket of this route meanwhile, then this is too early
@@ -999,7 +1033,7 @@ class HTTPClient:
                         # we've received a 500, 502, 504, or 524, unconditional retry
                         if response.status in {500, 502, 504, 524}:
                             delay = max(1 + tries * 2, reset_after)
-                            if ratelimit.is_too_long(delay):
+                            if token.ratelimit.is_too_long(delay):
                                 raise RateLimited(delay)
                             await asyncio.sleep(delay)
                             continue

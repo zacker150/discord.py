@@ -114,6 +114,8 @@ HTTP requests:
 - Ignore the rate limit headers of late replies, which are about a window that is over.
 - Send each request as soon as Discord accepts it in buckets that free one request at a
   time, which most do. ``max_ratelimit_timeout`` is compared with the time until then.
+- Count the requests of all routes that share a bucket together. Requests that wait for
+  either route move to the shared limit.
 
 The fork requires Python 3.10 or newer and validates CI on Python 3.14.
 Install the ``voice`` extra for DAVE support. Free-threaded Python is not yet

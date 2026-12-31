@@ -816,7 +816,7 @@ async def test_429_that_names_another_bucket(left):
     refused = start(send(http))
     await asyncio.sleep(1)
     assert http._bucket_hashes == {route().key: 'H'}
-    assert http._buckets['H:1'] is bucket
+    assert http._buckets == {'H:1': bucket}
     assert (bucket.limit, bucket.remaining, bucket.outgoing) == (5, 3, 1)
     await send(http, 3)  # the other limit doesn't stop them
     assert now() == pytest.approx(1, abs=0.01)
@@ -846,6 +846,8 @@ async def test_429_that_names_a_bucket_of_another_route():
     await asyncio.sleep(1)  # it was refused, and waits
     assert set(http._bucket_hashes.values()) == {'NEW'}
     await call
+    assert list(http._buckets) == ['NEW:1']
+    assert server.times(None) == close(0, 0, 0, 5)
 
 
 @fake_clock
@@ -855,6 +857,7 @@ async def test_success_that_names_another_bucket():
     for _ in range(2):
         await send(http)
     assert http._bucket_hashes == {route().key: 'NEW'}
+    assert list(http._buckets) == ['NEW:1']
 
 
 # -- The order after a 429
@@ -1962,3 +1965,335 @@ async def test_maximum_after_a_refused_request_has_gone():
     assert await outcome(send(http, at=begin + 92)) == 'RateLimited'
     assert now() - begin == pytest.approx(100, abs=0.1)
     await both
+
+
+# -- DiscoveryLost, SharedBucketReplaced
+
+
+ITEM = ('DELETE', '/channels/{channel_id}/messages/last')
+
+
+@fake_clock
+async def test_two_channels_use_a_new_route():
+    """Each keeps the limiter that it started with, also after the other one has found the hash."""
+    server = Server(1)
+    http = client(server, then=Trip(back=0.1))
+    await asyncio.gather(send(http), send(http, 2, channel=2), send(http, at=1, channel=2))
+    assert server.count(429) == 0
+
+
+@fake_clock
+async def test_limiter_in_use_is_not_replaced():
+    """Another route finds out that it uses the same bucket."""
+    http = client(Server(), then=Trip(back=0.1))
+    await send(http)
+    busy = http._buckets['H:1']
+    slow, other = start(send(http)), start(send(http, kind=PINS))
+    await asyncio.sleep(0.05)
+    assert busy.outgoing == 1
+    await asyncio.sleep(0.1)
+    assert http._buckets['H:1'] is busy
+    await asyncio.gather(slow, other)
+
+
+@BOTH
+@fake_clock
+async def test_routes_that_share_a_bucket(steps):
+    """12 calls on each of 3 routes at once. 429s are possible only until the routes know their hash."""
+    server = Server(steps=steps)
+    http = client(server, [Trip(back=0.1), Trip(back=0.2), Trip(back=0.3)], Trip(back=0.1))
+    await asyncio.gather(*(send(http, 12, kind=kind) for kind in (SEND, PINS, TYPING)))
+    assert max(server.times(429), default=0) < 0.35
+    assert server.times()[-1] == pytest.approx(31 if steps else 35, abs=1)
+
+
+@fake_clock
+async def test_routes_that_share_a_bucket_in_another_channel():
+    """Two routes learn their hash in channel 1. In channel 2, requests already wait on both routes: they share too."""
+    server = Server(1)
+    http = client(server, [Trip(back=0.5)] * 2)
+    waiting = asyncio.gather(send(http, 3, channel=2), send(http, 3, channel=2, kind=PINS))
+    await asyncio.sleep(0.01)
+    await asyncio.gather(send(http), send(http, kind=PINS))
+    await waiting
+    # The first request on each route was sent before anybody knew
+    assert [when for when in server.times(429) if when > 0.1] == []
+
+
+@fake_clock
+async def test_waiting_requests_move_in_a_fair_order():
+    """Requests on both limiters wait in turns. Once they share one, whoever has waited longest is next."""
+    server = Server(1)
+    http = client(server, then=Trip(back=0.5))
+    await send(http, kind=PINS)
+    calls = []
+    for name in 'abc':
+        for kind in (SEND, PINS):
+            calls.append(start(send(http, kind=kind, name=name)))
+            await asyncio.sleep(0.01)
+    # The first POST learns about the bucket from a 429, and goes again
+    await asyncio.gather(*calls)
+    order = [(request.method, request.path[-1]) for request in server.requests if request.status == 200]
+    assert order[1:] == [('POST', 'a'), ('GET', 's'), ('POST', 'b'), ('GET', 's'), ('POST', 'c'), ('GET', 's')]
+    assert server.count(429) == 1
+
+
+@fake_clock
+async def test_moved_request_can_be_cancelled():
+    server = Server(1)
+    http = client(server, then=Trip(back=0.1))
+    await send(http, kind=PINS)
+    calls = [start(outcome(send(http, kind=kind))) for kind in (SEND, PINS) * 3]
+    await asyncio.sleep(1)  # they share one limiter now
+    calls[2].cancel()
+    await asyncio.sleep(0.01)
+    assert [call.done() for call in calls] == [False, False, True, False, False, False]
+    await asyncio.gather(*calls)
+    assert server.count(200) == 6
+    assert now() < 26
+    assert server.count(429) == 1
+    await asyncio.sleep(1000)
+    assert all(bucket.is_inactive() for bucket in http._buckets.values())
+
+
+@fake_clock
+async def test_moved_request_respects_the_maximum():
+    """The shared bucket is empty for 600 s, more than the maximum of 30 s. Requests that move there raise at once."""
+    server = Server(1, 600)
+    http = client(server, then=Trip(back=0.1), maximum=30)
+    await send(http, kind=PINS)
+    assert await asyncio.gather(*(outcome(send(http)) for _ in range(3))) == ['RateLimited'] * 3
+    assert now() < 1
+    assert server.count(429) == 1
+
+
+@fake_clock
+async def test_requests_on_their_way_count_on_the_shared_limiter():
+    """A SEND is on its way when PINS finds the bucket. Together they use 3 tokens, now and in the next window."""
+    server = Server(3)
+    http = client(server, [Trip(back=1)], Trip(back=0.1))
+    first = start(send(http))
+    await send(http, at=0.5, kind=PINS)
+    await asyncio.sleep(1)  # both are known now
+    assert len({id(bucket) for bucket in http._buckets.values()}) == 1
+    await asyncio.gather(first, send(http, 4), send(http, 4, kind=PINS))
+    assert server.count(429) == 0
+
+
+@fake_clock
+async def test_requests_that_move_find_tokens():
+    """A reply in channel 1 shows that two routes share their buckets. In channel 2 that helps those who wait, at once."""
+    server = Server()
+    http = client(server, [Trip(), Trip(back=3)])
+    await send(http, channel=2, kind=PINS)
+    calls = [start(send(http, channel=2)) for _ in range(3)]  # one is on its way, two wait
+    await asyncio.sleep(0.5)
+    await send(http)
+    await asyncio.sleep(0.1)
+    assert [call.done() for call in calls] == [False, True, True]
+    await asyncio.gather(*calls)
+
+
+@pytest.mark.parametrize('limit, last', [(1, 40), (2, 20)])
+@BOTH
+@fake_clock
+async def test_merged_twice(limit, last, steps):
+    """SEND and PINS share a bucket, and TYPING has another one. PINS moves there while its reply is on its way. So requests
+    wait on a limiter that becomes a second one, and that one becomes a third. Everybody follows."""
+    server = Server(limit, steps=steps)
+    new = Bucket('NEW', limit, 5 / limit if steps else 5, fixed=not steps)
+    server.use(new, '.*/typing')
+    http = client(server, then=Trip(back=0.1))
+    await send(http, kind=PINS)
+    await send(http, kind=TYPING)
+    server.use(new, '.*/pins')
+    change_trips(http, server, [Trip(back=2)], Trip(back=0.1))
+    pins = start(send(http, kind=PINS))
+    await asyncio.sleep(0.1)
+    await asyncio.gather(pins, send(http, 3))
+    await asyncio.gather(*(send(http, kind=kind) for kind in (SEND, PINS, TYPING)))
+    assert now() < last
+    await asyncio.sleep(1000)
+    assert all(bucket.is_inactive() for bucket in http._buckets.values())
+
+
+@fake_clock
+async def test_hash_that_changes_to_a_known_one():
+    """A route moves to the bucket of another route. The limiter that is there stays, and both use it."""
+    server = Server(2)
+    server.use(Bucket('OLD', 2, 5, fixed=True), '/channels/1/messages.*')
+    http = client(server, then=Trip(back=0.1))
+    await asyncio.gather(send(http), send(http, kind=PINS))
+    server.use(Bucket('H', 2, 5, fixed=True))
+    await send(http)
+    assert list(http._buckets) == ['H:1']
+    await asyncio.gather(send(http, 3), send(http, 3, kind=PINS))
+    assert server.count(429) == 0
+
+
+@fake_clock
+async def test_window_of_the_old_bucket_ends():
+    """A route moves to a bucket of another route. When the window of its old bucket ends, the new one's goes on."""
+    server = Server(3)
+    server.use(Bucket('OLD', 3, 5, fixed=True), '/channels/1/messages.*')
+    http = client(server, then=Trip(back=0.01))
+    await send(http)  # 0 to 5 s
+    server.use(Bucket('H', 3, 5, fixed=True))
+    await send(http, at=2, kind=PINS)  # 2 to 7 s
+    await send(http)
+    await send(http, 3, at=6)
+    assert server.count(429) == 0
+
+
+@fake_clock
+async def test_old_bucket_is_used_by_another_route():
+    """SEND has left the bucket OLD, and PINS uses a new limiter for it. A slow reply on SEND doesn't remove that one."""
+    server = Server()
+    server.use(Bucket('OLD', 5, 5, fixed=True))
+    http = client(server, then=Trip(back=0.01))
+    await send(http)
+    await send(http, kind=PINS)
+    server.use(Bucket('H', 5, 5, fixed=True), '/channels/1/messages.*')
+    change_trips(http, server, [Trip(back=1)], Trip(back=0.01))
+    late = start(send(http))
+    await asyncio.sleep(0)
+    await send(http)
+    await send(http, kind=PINS)
+    bucket = http._buckets['OLD:1']
+    await late
+    assert http._buckets['OLD:1'] is bucket
+
+
+@pytest.mark.parametrize('seed', range(10))
+@BOTH
+def test_random_traffic(seed, steps):
+    """4 routes in 2 channels share a bucket that gets a new hash now and then. No call fails, and no token is lost."""
+
+    async def main():
+        rnd = random.Random(seed)
+        server = Server(steps=steps)
+
+        def rename(headers):
+            headers['X-RateLimit-Bucket'] = f'H{now() // 20}'
+
+        trips = (Trip(rnd.uniform(0.01, 0.1), rnd.uniform(0.01, 0.5), change=rename) for _ in iter(int, 1))
+        http = client(server, trips)
+        calls = (
+            send(http, at=rnd.uniform(0, 60), channel=rnd.randint(1, 2), kind=kind) for kind in KINDS for _ in range(20)
+        )
+        assert collections.Counter(await asyncio.gather(*map(outcome, calls))) == {'ok': 80}
+        await asyncio.sleep(1000)
+        assert all(bucket.is_inactive() for bucket in http._buckets.values())
+
+    clock.run(main(), patch_time=False)
+
+
+KINDS = (SEND, PINS, TYPING, ITEM)
+
+
+# -- Merging two limiters
+
+
+@pytest.mark.parametrize('seed', range(40))
+@fake_clock
+async def test_merges_in_any_order(seed):
+    """Limiters become one in any order, while requests use them, wait, are woken and are cancelled."""
+    rnd = random.Random(seed)
+    http = client(Server())
+    first = [http.get_ratelimit(str(i)) for i in range(5)]
+    used: List[Any] = []
+    waiting: List[Any] = []
+
+    async def use(user):
+        waiting.append(user)
+        try:
+            await user.acquire()
+            used.append(user)
+        finally:
+            waiting.remove(user)
+
+    tasks: List[Any] = []
+    everybody = [token(bucket) for bucket in first]  # one for each limiter, only to see where it leads
+    for _ in range(60):
+        what = rnd.choice(['use', 'use', 'use', 'end', 'cancel', 'merge', 'move'])
+        if what == 'use':
+            tasks.append(start(use(token(rnd.choice(first)))))
+        elif what == 'end' and used:
+            used.pop(rnd.randrange(len(used))).release()
+        elif what == 'cancel' and tasks:
+            rnd.choice(tasks).cancel()
+        elif what in ('merge', 'move'):
+            # Someone who uses one limiter learns that its bucket has the key of another one, or a new key
+            key = str(rnd.randrange(5) if what == 'merge' else rnd.randrange(5, 8))
+            http._share_ratelimit(key, rnd.choice(everybody).ratelimit)
+        if rnd.random() < 0.6:
+            await asyncio.sleep(0)  # else the next step comes while somebody is being woken
+        for bucket in http._buckets.values():
+            assert bucket.merged_into is None
+            assert bucket.outgoing == sum(user.ratelimit is bucket for user in used)
+    while used or waiting:
+        while used:
+            used.pop().release()
+        await asyncio.sleep(0.01)
+        assert now() < 10, 'somebody waits forever'
+    await asyncio.sleep(1000)
+    assert all(bucket.is_inactive() for bucket in http._buckets.values())
+
+
+@fake_clock
+async def test_merge_counts_the_requests_on_their_way():
+    """3 requests are on their way, on two limiters of the same bucket of 5. Then 2 more may be sent."""
+    http = client(Server())
+    first, second = (http.get_ratelimit(key) for key in 'ab')
+    for bucket in (first, second):
+        bucket.limit = bucket.remaining = bucket._left = 5
+    async with token(first), token(first), token(second):
+        http._share_ratelimit('b', first)
+        assert (second.outgoing, second.available) == (3, 2)
+    assert second.outgoing == 0
+
+
+@fake_clock
+async def test_merged_limiter_was_used_lately():
+    """One limiter was used 400 s ago, the other one just now. Together they are in use, so the table keeps them."""
+    http = client(Server())
+    http.get_ratelimit('old')
+    await asyncio.sleep(400)
+    http._share_ratelimit('old', http.get_ratelimit('new'))
+    assert not http.get_ratelimit('old').is_inactive()
+
+
+@fake_clock
+async def test_merged_limiter_stays_in_the_table():
+    """A request holds a token of a limiter that was merged. The survivor is not removed as unused."""
+    http = client(Server())
+    user = token(http.get_ratelimit('a'))
+    async with user:
+        await asyncio.sleep(1000)
+        http._share_ratelimit('b', http.get_ratelimit('a'))
+        http.get_ratelimit('c')
+        http._share_ratelimit('c', user.ratelimit)
+        await asyncio.sleep(1000)
+        for i in range(300):
+            http.get_ratelimit(f'other {i}')
+        assert http._buckets['a'] is http._buckets['b'] is http._buckets['c'] is user.ratelimit
+
+
+@fake_clock
+async def test_maximum_after_a_merge():
+    """The limiter of a refused request is merged into the one where another request waits. That one still raises when the
+    refused one has taken the next step."""
+    http = client(Server(), maximum=30)
+    old, new = http.get_ratelimit('old'), http.get_ratelimit('new')
+    refused, slow, waits = token(old), token(new), token(new)
+    await refused.acquire()
+    await slow.acquire()
+    new.limit, new._step, new.expires = 3, 30, now() + 55
+    retry = start(refused.acquire_again(10, has_steps=True))
+    waiting = start(outcome(waits.acquire()))
+    await asyncio.sleep(1)
+    old.merge_into(new)
+    assert await waiting == 'RateLimited'
+    assert now() == pytest.approx(10, abs=0.01)
+    await retry
+    assert new.outgoing == 2
