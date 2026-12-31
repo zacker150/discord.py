@@ -111,13 +111,14 @@ class ByHand(Application):
     connection in a task of its own, at a time that the loop chooses, and that task then starts all commands. So `hand_over`
     calls what the library's reader calls. The events are those that the fake gateway has for the connection.
 
-    A walk repeats a few events very often. The fakes make each of them once. Then `repeat` only changes its ID and time.
+    A walk repeats a few events very often. The fakes make each of them once. `repeat` only changes its ID and time.
     """
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.connection = self.gateway.connect()
-        self.last = '', ''  # the event that was handed over last, as (name, JSON)
+        self.last = '', ''  # the last event of the connection, as (name, JSON)
+        self.publishing = True  # whether the bot gets the events
         self.events: Dict[Any, Tuple[str, str]] = {}  # see `repeat`
 
     async def log_in(self):
@@ -145,7 +146,8 @@ class ByHand(Application):
         while self.connection.out:
             event = self.connection.out.pop(0)
             self.last = event['t'], json.dumps(event['d'])
-            self.bot._connection.parsers[event['t']](event['d'])
+            if self.publishing:
+                self.bot._connection.parsers[event['t']](event['d'])
 
     def edit_old(self, content, user):
         self.edit(self.old[user], content)
@@ -161,9 +163,10 @@ class ByHand(Application):
         """Do what `act` does, one of the methods of Application. Returns the ID of the event."""
         key = (act.__name__, args, *kwargs.items())
         if key not in self.events:
+            self.publishing = False
             act(*args, **kwargs)
-            self.events[key] = name, text = self.last
-            return json.loads(text)['id']
+            self.publishing = True
+            self.events[key] = self.last
         name, text = self.events[key]
         data = json.loads(text)
         if act.__name__ in ('message', 'slash', 'edit_old'):
