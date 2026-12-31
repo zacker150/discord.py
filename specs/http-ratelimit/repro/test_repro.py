@@ -384,7 +384,7 @@ def test_LimitHeaderLost_429():
 
 @pytest.mark.parametrize('is_global', [False, True])
 def test_LimitHeaderLost_later_deadline(is_global):
-    """A 429 for another limit names 1 s, but its headers say that the bucket is empty for 5 s. Wait for both."""
+    """A 429 names 1 s, and its headers 5 s. After a global one wait for both. Else one request is free after 1 s."""
 
     async def main():
         sent: List[float] = []
@@ -396,7 +396,7 @@ def test_LimitHeaderLost_later_deadline(is_global):
             return ok(5, 4, 5)
 
         await client(handler).request(send())
-        assert sent == pytest.approx([0, 5], abs=0.01)
+        assert sent == pytest.approx([0, 5 if is_global else 1], abs=0.01)
 
     run(main)
 

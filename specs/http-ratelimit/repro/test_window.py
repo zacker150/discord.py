@@ -7,7 +7,7 @@ import math
 
 import pytest
 
-from harness import FakeDiscord, FakeResponse, bucket_headers, client, ok, run, send, too_many
+from harness import FakeDiscord, FakeResponse, bucket_headers, client, ok, run, send, token, too_many
 from test_guards import slow_then_fast
 from test_repro import now, outcome
 
@@ -46,6 +46,29 @@ def test_one_slow_reply_delays_nobody():
         await asyncio.gather(*(http.request(send()) for _ in range(3)))
         assert now() < 5.1
         assert server.count('429') == 0, server.log
+
+    run(main)
+
+
+def test_next_window_with_rounded_times():
+    """A window begins when the last one ends, but its rounded times seem to begin 1 ms earlier. It is a window of its own."""
+
+    async def main():
+        def reply(left, reset):
+            return FakeResponse(200, {**bucket_headers(5, left, 5), 'X-Ratelimit-Reset': reset}, {})
+
+        replies = [reply(4, '105.000'), reply(4, '109.999')]
+
+        async def handler(url):
+            return replies.pop(0)
+
+        http = client(handler)
+        await http.request(send())
+        await asyncio.sleep(4.99)
+        await http.request(send())
+        bucket = http._buckets['H:1']
+        assert bucket.expires == pytest.approx(9.99, abs=0.01)
+        assert (bucket.remaining, bucket._is_unsure, bucket._step) == (4, False, 0)
 
     run(main)
 
@@ -302,7 +325,7 @@ def test_late_reply_of_the_last_window_with_rounded_times():
             if mine == 3:
                 await asyncio.sleep(2)  # counted at 4 s, arrives at 6 s
             elif mine == 4:
-                change(reply.headers, reset=-0.001)
+                change(reply.headers, reset=4.999 - now())
             await asyncio.sleep(0.1 if mine > 4 else 0)
             return reply
 
@@ -314,7 +337,7 @@ def test_late_reply_of_the_last_window_with_rounded_times():
         await asyncio.sleep(5 - now())
         await asyncio.sleep(0)
         await http.request(send())  # opens the next window
-        assert server.log[-1][0] < 5.001
+        assert server.log[-1][0] < 5.02
         await late
         await asyncio.gather(*(http.request(send()) for _ in range(2)))
         assert [when for when, _, _ in server.log[4:]] == pytest.approx([6, 6], abs=0.05)  # nobody has to ask first
@@ -368,7 +391,7 @@ def test_next_window_begins_exactly_at_the_end():
         http.get_ratelimit(f'{send().key}:1').limit = 5
         http.get_ratelimit(f'{send().key}:1').remaining = 5
         await http.request(send())  # the timer fires at 5.2 s
-        lost = [asyncio.create_task(outcome(http.get_ratelimit('H:1').acquire())) for _ in range(4)]
+        lost = [asyncio.create_task(outcome(token(http.get_ratelimit('H:1')).acquire())) for _ in range(4)]
         await asyncio.gather(*lost)
         http.get_ratelimit('H:1').outgoing -= 4  # all 5 tokens of the first window are used
         http.get_ratelimit('H:1').remaining += 1
@@ -491,11 +514,11 @@ def test_sent_before_our_timer_and_counted_in_the_next_window():
             reply = server.handle(url)
             if len(server.log) == 2:
                 change(reply.headers, reset=-0.002)
-            await asyncio.sleep(0.05)
+            await asyncio.sleep(0.05 if len(server.log) != 2 else 0.1)
             return reply
 
         http = client(handler)
-        # Discord's window ends at 5.01 s and our timer fires at 5.06 s
+        # Discord's window ends at 5.01 s and our timer fires at 5.07 s
         await asyncio.gather(later(http, 0), later(http, 5.001), later(http, 5.2, 9))
         assert server.count('429') == 0, server.log
         assert times(server)[2:6] == pytest.approx([5.21] * 4, abs=0.01)

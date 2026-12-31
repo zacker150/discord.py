@@ -7,10 +7,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import selectors
 import time
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
+import discord.http
 from discord.http import HTTPClient, Route
 
 
@@ -25,7 +27,7 @@ class _JumpingSelector(selectors.DefaultSelector):
         if timeout > 0 and self.now > 1e7:
             raise RuntimeError('every task has been stuck for months')
         self.now += max(1e-9, timeout)  # a real clock never stands still
-        return super().select(0)
+        return []  # there are no sockets
 
 
 class FakeClockLoop(asyncio.SelectorEventLoop):
@@ -37,6 +39,13 @@ class FakeClockLoop(asyncio.SelectorEventLoop):
 
     def time(self) -> float:
         return self._jumping.now
+
+    # A real loop opens a pair of sockets to be woken by other threads. Thousands of loops use up the ports of a machine.
+    def _make_self_pipe(self) -> None:
+        self._ssock = self._csock = None
+
+    def _close_self_pipe(self) -> None:
+        pass
 
 
 class FakeResponse:
@@ -82,11 +91,16 @@ ROUNDING = 0.001  # the headers are that exact. A real request is on its way for
 
 
 class FakeDiscord:
-    """Counts requests per bucket like Discord does. ``bucket_of`` maps a URL to (hash, full bucket key)."""
+    """Counts requests per bucket like Discord does. ``bucket_of`` maps a URL to (hash, full bucket key).
 
-    def __init__(self, limit: int, window: float) -> None:
-        self.limit, self.window = limit, window
-        self.buckets: Dict[str, Tuple[int, float]] = {}  # key -> used, window end
+    Discord has two kinds of buckets, see https://github.com/zacker150/discord.py/pull/235. Usually all requests are free
+    again when the window ends. With ``steps``, one is free after each `window / limit` seconds, and every request moves
+    the end by that much.
+    """
+
+    def __init__(self, limit: int, window: float, *, steps: bool = False) -> None:
+        self.limit, self.window, self.steps = limit, window, steps
+        self.buckets: Dict[Any, Tuple[int, float]] = {}  # key -> used, window end. With steps, `used` isn't.
         self.global_until = 0.0
         self.log: List[Tuple[float, str, str]] = []  # when it arrived, url, outcome
 
@@ -99,15 +113,30 @@ class FakeDiscord:
             self.log.append((now, url, 'global 429'))
             return too_many(self.global_until - now, is_global=True)
         name, key = self.bucket_of(url)
+        left, reset_after, retry_after = self.take(key)
+        self.log.append((now, url, 'ok' if retry_after is None else '429'))
+        if retry_after is not None:
+            return too_many(retry_after, bucket_headers(self.limit, left, reset_after, name))
+        return ok(self.limit, left, reset_after, name)
+
+    def take(self, key: Any) -> Tuple[int, float, Optional[float]]:
+        """Counts a request. Returns Remaining, Reset-After, and `retry_after` if Discord refuses it."""
+        now, retry_after = asyncio.get_running_loop().time(), None
         used, end = self.buckets.get(key, (0, 0.0))
+        if self.steps:
+            step = self.window / self.limit
+            if max(end, now) + step > now + self.window + ROUNDING:
+                retry_after = max(end + step - now - self.window, 0.3)
+            else:
+                end = max(end, now) + step
+                self.buckets[key] = (0, end)
+            return max(math.floor((now + self.window - end + ROUNDING) / step), 0), end - now, retry_after
         if now >= end - ROUNDING:
             used, end = 0, now + self.window
         if used >= self.limit:
-            self.log.append((now, url, '429'))
-            return too_many(end - now, bucket_headers(self.limit, 0, end - now, name))
+            return 0, end - now, end - now
         self.buckets[key] = (used + 1, end)
-        self.log.append((now, url, 'ok'))
-        return ok(self.limit, self.limit - used - 1, end - now, name)
+        return self.limit - used - 1, end - now, None
 
     def count(self, outcome: str) -> int:
         return sum(1 for _, _, o in self.log if o == outcome)
@@ -145,6 +174,11 @@ def client(handler: Handler, *, max_ratelimit_timeout: Optional[float] = None) -
     return http
 
 
+def token(bucket: Any) -> Any:
+    """What a request holds while it uses a bucket. In today's code, that is the bucket itself."""
+    return getattr(discord.http, '_RatelimitToken', lambda bucket: bucket)(bucket)
+
+
 def send(channel: int = 1) -> Route:
     return Route('POST', '/channels/{channel_id}/messages', channel_id=channel)
 
@@ -152,10 +186,13 @@ def send(channel: int = 1) -> Route:
 def run(main: Callable[[], Awaitable[Any]], *, start: float = 0.0, cancel: bool = True) -> Any:
     """Like asyncio.run. With ``cancel=False`` the loop is closed while tasks still wait."""
     loop = FakeClockLoop(start)
-    loop.set_exception_handler(lambda loop, context: None)
+    errors: List[Dict[str, Any]] = []  # exceptions in callbacks, for example in a timer. Nothing awaits those.
+    loop.set_exception_handler(lambda loop, context: errors.append(context))
     real, time.monotonic = time.monotonic, loop.time
     try:
-        return loop.run_until_complete(main())
+        result = loop.run_until_complete(main())
+        assert not [e for e in errors if 'handle' in e], errors
+        return result
     finally:
         for task in asyncio.all_tasks(loop) if cancel else ():
             task.cancel()

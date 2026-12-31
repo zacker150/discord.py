@@ -9,7 +9,7 @@ import pytest
 
 from discord.http import Route
 
-from harness import FakeDiscord, FakeResponse, bucket_headers, client, ok, run, send, too_many
+from harness import FakeDiscord, FakeResponse, bucket_headers, client, ok, run, send, token, too_many
 from test_repro import now, outcome
 
 
@@ -40,7 +40,9 @@ def test_sub_ratelimit_blocks_nobody_else():
 
         async def handler(url):
             sent.append(now())
-            return replies.pop() if replies else ok(5, 0, 5)
+            reply = replies.pop() if replies else ok(5, 0, 5)
+            await asyncio.sleep(0.3)
+            return reply
 
         http = client(handler)
         http.get_ratelimit(f'{send().key}:1').limit = 5
@@ -48,9 +50,9 @@ def test_sub_ratelimit_blocks_nobody_else():
         limited = asyncio.create_task(http.request(send()))
         await asyncio.sleep(1)
         await http.request(send())
-        await http.request(send())
+        await asyncio.gather(*(http.request(send()) for _ in range(2)))
         await limited
-        assert sent == pytest.approx([0, 1, 6, 50], abs=0.1)
+        assert sent == pytest.approx([0, 1, 6.3, 6.3, 50.3], abs=0.1)
 
     run(main)
 
@@ -152,13 +154,9 @@ def test_woken_waiter_passes_its_token_on():
     async def main():
         http = client(lambda url: None)  # type: ignore
         bucket = http.get_ratelimit('x')
-        await bucket.acquire()
-        first, second = (asyncio.create_task(bucket.acquire()) for _ in range(2))
-        await asyncio.sleep(1)
-        if hasattr(bucket, 'release'):
-            bucket.release()
-        else:  # today's code
-            await bucket.__aexit__(None, None, None)  # type: ignore
+        async with token(bucket):
+            first, second = (asyncio.create_task(token(bucket).acquire()) for _ in range(2))
+            await asyncio.sleep(1)
         first.cancel()
         await asyncio.sleep(0.1)
         assert second.done()

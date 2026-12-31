@@ -114,6 +114,26 @@ def test_requests_of_the_old_loop_are_gone(cancel):
     assert server.count('429') == 0, server.log
 
 
+def test_new_loop_waits_for_nobody_of_the_old_one():
+    """After a 429, one request asks how many are left. The old loop ends before its reply comes."""
+    server = FakeDiscord(2, 5)
+    server.bucket_of = lambda url: ('H', 'x')  # type: ignore
+    server.buckets['x'] = (2, 5.0)  # somebody else has used the first window
+    bot = Reopened(server)
+    left = []
+
+    async def first(http):
+        left.append(asyncio.create_task(outcome(http.request(send()))))
+        await asyncio.sleep(5.05)
+
+    async def second(http):
+        await asyncio.gather(*(http.request(send()) for _ in range(2)))
+        assert now() < 101
+
+    bot.run(first)
+    bot.run(second, start=100)
+
+
 def test_two_routes_keep_sharing_one_bucket():
     """When a hash changes while requests are on their way, two keys can lead to one object. Don't split it."""
     server = FakeDiscord(5, 60)

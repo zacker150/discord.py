@@ -3,6 +3,7 @@
 python stress.py            with timeouts, which cancel requests
 python stress.py no-cancel  without
 python stress.py waiting    how long do requests wait, for different delays of the network?
+With `steps` as another argument, one request is free after each step, see harness.py.
 Run it from the root of the repository, with PYTHONPATH=. to pick the library.
 """
 
@@ -18,13 +19,13 @@ import discord
 from harness import FakeDiscord, client, run, send
 
 
-def one(seed: int, cancel: bool) -> collections.Counter:
+def one(seed: int, cancel: bool, *, steps: bool = False) -> collections.Counter:
     rnd = random.Random(seed)
     stats: collections.Counter = collections.Counter()
 
     async def main():
         loop = asyncio.get_running_loop()
-        server = FakeDiscord(rnd.choice([1, 2, 5]), 5)
+        server = FakeDiscord(rnd.choice([1, 2, 5]), 5, steps=steps)
         style = rnd.choice(['milliseconds', 'whole seconds', 'missing'])  # of X-RateLimit-Reset
 
         sent = {}
@@ -85,7 +86,7 @@ NETWORKS = {
 }
 
 
-def waiting(seed: int, network) -> collections.Counter:
+def waiting(seed: int, network, *, steps: bool = False) -> collections.Counter:
     """60 requests in 60 s on a bucket of 5 per 5 s. Each version of the library gets the same requests and delays."""
     rnd = random.Random(seed)
     plan = [(rnd.random() * 60, [network(rnd) for _ in range(5)]) for _ in range(60)]
@@ -93,7 +94,7 @@ def waiting(seed: int, network) -> collections.Counter:
 
     async def main():
         loop = asyncio.get_running_loop()
-        server = FakeDiscord(5, 5)
+        server = FakeDiscord(5, 5, steps=steps)
         delays, accepted = {}, {}
 
         async def handler(url):
@@ -127,10 +128,10 @@ def waiting(seed: int, network) -> collections.Counter:
 if __name__ == '__main__':
     if 'waiting' in sys.argv:
         for name, network in NETWORKS.items():
-            sums = sum((waiting(seed, network) for seed in range(200)), collections.Counter())
+            sums = sum((waiting(seed, network, steps='steps' in sys.argv) for seed in range(200)), collections.Counter())
             print(name, {key: round(value) for key, value in sums.items()})
         sys.exit()
     total: collections.Counter = collections.Counter()
     for seed in range(1500):
-        total += one(seed, 'no-cancel' not in sys.argv)
+        total += one(seed, 'no-cancel' not in sys.argv, steps='steps' in sys.argv)
     print(discord.__file__, dict(total), sep='\n')

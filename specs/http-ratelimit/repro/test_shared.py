@@ -6,8 +6,6 @@ import asyncio
 import collections
 from typing import List
 
-import pytest
-
 from discord.http import Route
 
 from harness import FakeDiscord, client, run
