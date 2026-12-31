@@ -25,6 +25,7 @@ DEALINGS IN THE SOFTWARE.
 from __future__ import annotations
 
 
+import asyncio
 import collections
 import collections.abc
 import contextlib
@@ -122,6 +123,11 @@ _reloading: contextvars.ContextVar[Optional[Tuple[Any, str]]] = contextvars.Cont
     'discord_ext_commands_reloading', default=None
 )
 
+# The task that runs a step of a _CleanUp, and how often it was cancelled before. For operations inside of the step.
+_cancelled_before: contextvars.ContextVar[Tuple[Any, int]] = contextvars.ContextVar(
+    'discord_ext_commands_cancelled_before', default=(None, 0)
+)
+
 
 @contextlib.contextmanager
 def _set_variable(variable: contextvars.ContextVar[Any], value: Any) -> Iterator[None]:
@@ -132,6 +138,61 @@ def _set_variable(variable: contextvars.ContextVar[Any], value: Any) -> Iterator
         # Not possible when Python closes a task that never ended, since that happens in another context
         with contextlib.suppress(ValueError):
             variable.reset(token)
+
+
+class _CleanUp:
+    """Runs steps of user code that all have to happen, although each of them can raise or be cancelled.
+
+    A cancellation ends the step that is running, and the next ones still run. After a second one
+    nobody wants to wait any more: each step that is left is cancelled where it first has to wait.
+    """
+
+    __slots__ = ('error', '_cancellations')
+
+    def __init__(self) -> None:
+        # What to raise in the end: a cancellation, or else the first error
+        self.error: Optional[BaseException] = None
+        task, cancellations = _cancelled_before.get()
+        self._cancellations: int = cancellations if task is asyncio.current_task() else 0
+
+    async def run(self, func: Callable[..., Any], *args: Any, ignore_errors: bool = False) -> None:
+        task: Any = asyncio.current_task()
+        cancellations = self._cancellations
+        if cancellations and hasattr(task, 'cancelling'):
+            # More exact (Python 3.11+), since a step can also raise CancelledError without being cancelled
+            cancellations = task.cancelling()
+        interrupted = False
+
+        def interrupt() -> None:
+            nonlocal interrupted
+            interrupted = True
+            task.cancel()
+
+        # This runs as soon as the step waits, and never if it doesn't
+        handle = asyncio.get_running_loop().call_soon(interrupt) if cancellations > 1 else None
+        try:
+            with _set_variable(_cancelled_before, (task, self._cancellations)):
+                await func(*args)
+        except asyncio.CancelledError as e:
+            self._cancellations += 1
+            if not self.cancelled:
+                self.error = e
+        except Exception as e:
+            if self.error is None and not ignore_errors:
+                self.error = e
+        finally:
+            if handle is not None:
+                handle.cancel()
+            if interrupted and hasattr(task, 'uncancel'):
+                task.uncancel()
+
+    @property
+    def cancelled(self) -> bool:
+        return isinstance(self.error, asyncio.CancelledError)
+
+    def finish(self) -> None:
+        if self.error is not None:
+            raise self.error
 
 
 def when_mentioned(bot: _Bot, msg: Message, /) -> List[str]:
@@ -982,12 +1043,12 @@ class BotBase(GroupMixin[None]):
             del sys.modules[key]
         sys.modules.update(modules)
 
-    async def _remove_module_references(self, name: str) -> None:
+    async def _remove_module_references(self, name: str, clean_up: _CleanUp) -> None:
         # find all references to the module
         # remove the cogs registered from the module
         for cogname, cog in self.__cogs.copy().items():
             if _is_submodule(name, cog.__module__):
-                await self.remove_cog(cogname)
+                await clean_up.run(self.remove_cog, cogname)
 
         # remove all the commands from the module
         owned = {
@@ -1011,16 +1072,13 @@ class BotBase(GroupMixin[None]):
         # remove all relevant application commands from the tree
         self.__tree._remove_with_module(name)
 
-    async def _call_module_finalizers(self, lib: types.ModuleType, key: str) -> None:
+    async def _call_module_finalizers(self, lib: types.ModuleType, key: str, clean_up: _CleanUp) -> None:
         try:
             func = getattr(lib, 'teardown')
         except AttributeError:
             pass
         else:
-            try:
-                await func(self)
-            except Exception:
-                pass
+            await clean_up.run(func, self, ignore_errors=True)
         finally:
             self.__extensions.pop(key, None)
             sys.modules.pop(key, None)
@@ -1028,6 +1086,11 @@ class BotBase(GroupMixin[None]):
             for module in list(sys.modules.keys()):
                 if _is_submodule(name, module):
                     del sys.modules[module]
+
+    async def _unload_module(self, lib: types.ModuleType, key: str, clean_up: _CleanUp) -> None:
+        # Always leaves nothing behind. The caller has to raise the error in clean_up.
+        await self._remove_module_references(lib.__name__, clean_up)
+        await self._call_module_finalizers(lib, key, clean_up)
 
     async def _load_from_module_spec(self, spec: importlib.machinery.ModuleSpec, key: str) -> None:
         # precondition: key not in self.__extensions
@@ -1048,10 +1111,12 @@ class BotBase(GroupMixin[None]):
         try:
             await setup(self)
         except Exception as e:
-            del sys.modules[key]
-            await self._remove_module_references(lib.__name__)
-            await self._call_module_finalizers(lib, key)
-            raise errors.ExtensionFailed(key, e) from e
+            clean_up = _CleanUp()
+            clean_up.error = e
+            await self._unload_module(lib, key, clean_up)
+            if not clean_up.cancelled:
+                raise errors.ExtensionFailed(key, e) from e
+            clean_up.finish()
         else:
             self.__extensions[key] = lib
 
@@ -1168,8 +1233,9 @@ class BotBase(GroupMixin[None]):
             if lib is None:
                 raise errors.ExtensionNotLoaded(name)
 
-            await self._remove_module_references(lib.__name__)
-            await self._call_module_finalizers(lib, name)
+            clean_up = _CleanUp()
+            await self._unload_module(lib, name, clean_up)
+            clean_up.finish()
 
     async def reload_extension(self, name: str, *, package: Optional[str] = None) -> None:
         """|coro|
@@ -1217,12 +1283,15 @@ class BotBase(GroupMixin[None]):
             # get the previous module states from sys modules
             modules = self._get_modules(lib.__name__)
 
-            try:
-                # Unload and then load the module...
-                await self._remove_module_references(lib.__name__)
-                await self._call_module_finalizers(lib, name)
+            # Unload and then load the module...
+            clean_up = _CleanUp()
+            await self._unload_module(lib, name, clean_up)
+            if clean_up.error is None:
                 with _set_variable(_reloading, (self, name)):
-                    await self.load_extension(name)
+                    await clean_up.run(self.load_extension, name)
+
+            try:
+                clean_up.finish()
             except Exception:
                 # if the load failed, the remnants should have been
                 # cleaned from the load_extension function call

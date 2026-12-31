@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 
 import pytest
 
@@ -132,7 +133,7 @@ async def test_second_unload_is_refused(bot, ext, gates):
     assert registered(bot, 'ext_a') == before
 
 
-@pytest.mark.parametrize('where', ['one.load'])
+@pytest.mark.parametrize('where', ['one.load', 'one.unload'])
 async def test_refusal_says_why(bot, ext, gates, where):
     ext('ext_a.py', TWO_COGS.format(version=1))
     await bot.load_extension('ext_a')
@@ -283,6 +284,19 @@ async def test_override_of_load_extension_that_waits_first(ext, gates):
     assert registered(bot, 'ext_a') == before
 
 
+@pytest.mark.parametrize('where', ['one.load', 'one.unload', 'teardown'])
+async def test_task_that_never_ends_is_closed(bot, ext, gates, where):
+    """When the program ends, Python closes the coroutines that are left, outside of the context of their task."""
+    ext('ext_a.py', TWO_COGS.format(version=1))
+    await bot.load_extension('ext_a')
+    gates.hold = {where.rpartition('.')[2]}
+    task = await gates.start(bot.reload_extension('ext_a'))
+    task.get_coro().close()  # raises what Python would print
+    task.cancel()  # so that asyncio forgets the task, which can not run anymore
+    await asyncio.wait([task], timeout=5)
+    assert isinstance(task.exception(), RuntimeError)
+
+
 # ---- a failed reload
 
 
@@ -306,6 +320,284 @@ async def test_roll_back_uses_the_old_submodules(bot, ext):
     assert await outcome(bot.reload_extension('ext_p')) == 'ExtensionFailed'
     assert list(bot.extensions) == ['ext_p']
     assert bot.cogs['Core'].version == 1
+
+
+# ---- cancellation
+
+
+async def test_cancelled_unload_is_complete(bot, ext, gates):
+    ext('ext_a.py', TWO_COGS.format(version=1))
+    for hook in ('unload', 'teardown'):
+        await bot.load_extension('ext_a')
+        gates.hold = {hook}
+        task = await gates.start(bot.unload_extension('ext_a'))
+        await cancel(task)
+        assert registered(bot, 'ext_a') == {}
+
+
+@pytest.mark.parametrize('where', ['one.unload', 'teardown'])
+async def test_cancelled_reload_unloads_the_extension(bot, ext, gates, where):
+    """It doesn't run the old setup, since whatever made the new one hang can also hang the old one."""
+    ext('ext_a.py', TWO_COGS.format(version=1))
+    await bot.load_extension('ext_a')
+    gates.hold = {where.rpartition('.')[2]}
+    task = await gates.start(bot.reload_extension('ext_a'))
+    await cancel(task)
+    assert gates.log == [where]
+    assert registered(bot, 'ext_a') == {}
+
+
+# Cogs whose cog_unload waits at a gate
+WAITING_COGS = """
+def waiting(name):
+    async def cog_unload(self):
+        await gates.wait(name)
+        gates.log.append(f'{name} ends')
+    return type(name, (commands.Cog,), {'cog_unload': cog_unload, '__module__': __name__})
+async def setup(bot):
+    for name in NAMES: await bot.add_cog(waiting(name)())
+"""
+
+
+async def test_first_cancellation_ends_one_hook(bot, ext, gates):
+    """The hooks after it run to their end. An error of teardown is ignored, as always."""
+    ext(
+        'ext_a.py',
+        "NAMES = ['A', 'B']\n"
+        + WAITING_COGS
+        + """
+async def teardown(bot):
+    await gates.wait('teardown')
+    gates.log.append('teardown ends')
+    raise RuntimeError
+""",
+    )
+    await bot.load_extension('ext_a')
+    task = await gates.start(bot.unload_extension('ext_a'))
+    task.cancel()
+    for name in ('B', 'teardown'):
+        await gates.until(name)
+        gates.release(name)
+    await asyncio.wait([task], timeout=5)
+    assert task.cancelled()
+    assert gates.log == ['A', 'B', 'B ends', 'teardown', 'teardown ends']
+    assert registered(bot, 'ext_a') == {}
+
+
+async def test_second_cancellation_ends_all_hooks(bot, ext, gates):
+    """Every hook waits forever. Each one still begins, so that it can stop its background tasks."""
+    ext(
+        'ext_p/__init__.py',
+        "NAMES = ['A', 'B', 'C']\n" + WAITING_COGS + "async def teardown(bot): await bot.unload_extension('ext_p.child')\n",
+    )
+    ext('ext_p/child.py', "NAMES = ['D', 'E']\n" + WAITING_COGS + "async def teardown(bot): await gates.wait('teardown')\n")
+    await bot.load_extension('ext_p')
+    await bot.load_extension('ext_p.child')
+    task = await gates.start(bot.unload_extension('ext_p'))
+    task.cancel()
+    await gates.until('B')
+    await cancel(task)
+    assert gates.log == ['A', 'B', 'C', 'D', 'E', 'teardown']
+    assert registered(bot, 'ext_p') == {}
+
+
+async def test_second_cancellation_in_another_unload_inside_of_teardown(bot, ext, gates):
+    ext('ext_a.py', "NAMES = ['A']\n" + WAITING_COGS + "async def teardown(bot): await bot.unload_extension('ext_b')\n")
+    ext('ext_b.py', "NAMES = ['B', 'C', 'D']\n" + WAITING_COGS)
+    await bot.load_extension('ext_a')
+    await bot.load_extension('ext_b')
+    task = await gates.start(bot.unload_extension('ext_a'))
+    task.cancel()
+    await gates.until('B')
+    await cancel(task)
+    assert gates.log == ['A', 'B', 'C', 'D']
+    assert registered(bot, 'ext_a') == registered(bot, 'ext_b') == {}
+
+
+async def test_clean_up_leaves_the_task_as_it_was(bot, ext, gates):
+    """The clean-up cancels its own task to interrupt hooks. The caller must not notice."""
+    ext('ext_a.py', "NAMES = ['A', 'B', 'C']\n" + WAITING_COGS + "async def teardown(bot): gates.log.append('teardown')\n")
+    await bot.load_extension('ext_a')
+
+    async def caller():
+        try:
+            await bot.unload_extension('ext_a')
+        except asyncio.CancelledError:
+            gates.calls = getattr(asyncio.current_task(), 'cancelling', lambda: 2)()
+            await gates.wait('caller')
+
+    task = await gates.start(caller())
+    task.cancel()
+    await gates.until('B')
+    task.cancel()
+    await gates.until('caller')
+    gates.release('caller')
+    await finish(task)
+    assert gates.calls == 2
+    assert gates.log == ['A', 'B', 'C', 'teardown', 'caller']
+
+
+@pytest.mark.skipif(sys.version_info < (3, 11), reason='asyncio can not tell these from real cancellations')
+async def test_hooks_that_raise_cancelled_error_do_not_interrupt_others(bot, ext, gates):
+    """cog_unload often cancels a task of its own and awaits it."""
+    ext(
+        'ext_a.py',
+        """
+        import asyncio
+        def worker(name):
+            async def cog_load(self):
+                self.task = asyncio.create_task(asyncio.Event().wait())
+            async def cog_unload(self):
+                self.task.cancel()
+                await self.task
+            return type(name, (commands.Cog,), {'cog_load': cog_load, 'cog_unload': cog_unload, '__module__': __name__})
+        async def setup(bot):
+            for name in 'ABC': await bot.add_cog(worker(name)())
+        async def teardown(bot):
+            await gates.wait('teardown')
+            gates.log.append('teardown ends')
+        """,
+    )
+    await bot.load_extension('ext_a')
+    task = await gates.start(bot.unload_extension('ext_a'))
+    gates.release('teardown')
+    assert await outcome(task) == 'CancelledError'
+    assert gates.log == ['teardown', 'teardown ends']
+    assert registered(bot, 'ext_a') == {}
+
+
+async def test_hook_that_raises_cancelled_error_stops_close(bot, gates):
+    """close can't tell this from a cancellation. A second close works."""
+
+    class Worker(commands.Cog):
+        async def cog_load(self):
+            self.task = asyncio.create_task(gates.wait('worker'))
+            await gates.until('worker')
+
+        async def cog_unload(self):
+            self.task.cancel()
+            await self.task
+
+    await bot.add_cog(Worker())
+    assert await outcome(bot.close()) == 'CancelledError'
+    assert not bot.is_closed()
+    await bot.close()
+    assert bot.is_closed()
+
+
+async def test_task_of_a_hook_has_its_own_cancellations(bot, ext, gates):
+    """teardown is cancelled twice and leaves the unload of another extension to a task."""
+    ext('ext_a.py', "NAMES = ['A', 'B']\n" + WAITING_COGS + 'async def teardown(bot): gates.unload()\n')
+    ext('ext_b.py', "NAMES = ['C', 'D']\n" + WAITING_COGS)
+    await bot.load_extension('ext_a')
+    await bot.load_extension('ext_b')
+    started = []
+    gates.unload = lambda: started.append(asyncio.create_task(bot.unload_extension('ext_b')))
+    task = await gates.start(bot.unload_extension('ext_a'))
+    task.cancel()
+    await gates.until('B')
+    await cancel(task)
+    await gates.until('C')
+    started[0].cancel()
+    await gates.until('D')
+    gates.release('D')
+    assert await outcome(started[0]) == 'CancelledError'
+    assert gates.log == ['A', 'B', 'C', 'D', 'D ends']
+
+
+async def test_older_cancellations_do_not_interrupt_hooks(bot, ext, gates):
+    """asyncio still counts a task that ignored two cancellations as cancelled twice."""
+    ext('ext_a.py', "NAMES = ['A', 'B']\n" + WAITING_COGS)
+    await bot.load_extension('ext_a')
+
+    async def caller():
+        for name in ('first', 'second'):
+            try:
+                await gates.wait(name)
+            except asyncio.CancelledError:
+                pass
+        await bot.unload_extension('ext_a')
+
+    task = await gates.start(caller())
+    task.cancel()
+    await gates.until('second')
+    task.cancel()
+    for name in 'AB':
+        await gates.until(name)
+        gates.release(name)
+    await finish(task)
+    assert gates.log == ['first', 'second', 'A', 'A ends', 'B', 'B ends']
+    assert registered(bot, 'ext_a') == {}
+
+
+async def test_overrides_of_add_cog_and_remove_cog_are_called_and_may_fail(ext, gates):
+    class Bot(commands.Bot):
+        async def add_cog(self, cog, /, **kwargs):
+            gates.log.append(f'add {cog.qualified_name}')
+            await super().add_cog(cog, **kwargs)
+
+        async def remove_cog(self, name, /, **kwargs):
+            gates.log.append(f'remove {name}')
+            await super().remove_cog(name, **kwargs)
+            raise RuntimeError(name)
+
+    bot = make_bot(Bot)
+    ext('ext_a.py', TWO_COGS.format(version=1))
+    await bot.load_extension('ext_a')
+    with pytest.raises(RuntimeError, match='One'):
+        await bot.unload_extension('ext_a')
+    assert gates.log == ['add One', 'add Two', 'remove One', 'remove Two']
+    assert registered(bot, 'ext_a') == {}
+
+
+# ---- command groups
+
+
+# Decorators at module level add the subcommands
+GROUPS = """
+@commands.group()
+async def admin(ctx): pass
+@admin.command()
+async def ban(ctx): pass
+@commands.hybrid_group()
+async def mixed(ctx): pass
+@mixed.command()
+async def sub(ctx): pass
+async def setup(bot):
+    bot.add_command(admin)
+    bot.add_command(mixed)
+"""
+
+
+def group_tree(bot):
+    """Every name and alias of a text command, and every slash command, with the object behind it."""
+
+    def walk(prefix, table):
+        for name, command in table.items():
+            yield f'{prefix}{name}', command
+            yield from walk(f'{prefix}{name} ', getattr(command, 'all_commands', {}))
+
+    return dict(walk('', bot.all_commands)), {c.qualified_name: c for c in bot.tree.walk_commands()}
+
+
+async def test_group_survives_an_unload_that_fails_halfway(ext, gates):
+    """An overridden remove_command refuses the group. The extension stays loaded, so the group has to stay whole."""
+
+    class Bot(commands.Bot):
+        def remove_command(self, name, /):
+            if gates.fail:
+                raise RuntimeError(name)
+            return super().remove_command(name)
+
+    bot = make_bot(Bot)
+    ext('ext_a.py', GROUPS)
+    await bot.load_extension('ext_a')
+    before = group_tree(bot)
+    for operation in (bot.unload_extension, bot.reload_extension):
+        gates.fail.add('remove')
+        assert await outcome(operation('ext_a')) == 'RuntimeError'
+        gates.fail.clear()
+        assert (list(bot.extensions), group_tree(bot)) == (['ext_a'], before)
 
 
 # ---- modules
