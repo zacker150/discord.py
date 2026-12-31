@@ -266,14 +266,17 @@ class VoiceConnectionState:
         if state is not self._state:
             _log.debug('Connection state changed to %s', state.name)
         self._state = state
-        for waiter in self._state_waiters:
-            if not waiter.done():
-                waiter.set_result(None)
+        self._wake_waiters()
 
         if state is ConnectionFlowState.connected:
             self._connected.set()
         else:
             self._connected.clear()
+
+    def _wake_waiters(self) -> None:
+        for waiter in self._state_waiters:
+            if not waiter.done():
+                waiter.set_result(None)
 
     @property
     def guild(self) -> Guild:
@@ -751,16 +754,32 @@ class VoiceConnectionState:
         self, state: ConnectionFlowState, *other_states: ConnectionFlowState, timeout: Optional[float] = None
     ) -> None:
         states = (state, *other_states)
-        while True:
-            if self.state in states:
-                return
-            # Registered before anything else can run, so a change can't slip past unseen.
-            waiter = asyncio.get_running_loop().create_future()
-            self._state_waiters.add(waiter)
-            try:
-                await asyncio.wait_for(waiter, timeout=timeout)
-            finally:
-                self._state_waiters.discard(waiter)
+        await self._wait_until(lambda: self.state in states, timeout=timeout)
+
+    async def _wait_until(self, predicate: Callable[[], bool], *, timeout: Optional[float] = None) -> None:
+        # asyncio.wait_for would do, but before Python 3.12 it can lose a cancellation.
+        loop = asyncio.get_running_loop()
+        expired = asyncio.Event()
+
+        def expire() -> None:
+            expired.set()
+            self._wake_waiters()
+
+        timer = None if timeout is None else loop.call_later(timeout, expire)
+        try:
+            while not predicate():
+                if expired.is_set():
+                    raise asyncio.TimeoutError()
+                # Registered before anything else can run, so a change can't slip past unseen.
+                waiter = loop.create_future()
+                self._state_waiters.add(waiter)
+                try:
+                    await waiter
+                finally:
+                    self._state_waiters.discard(waiter)
+        finally:
+            if timer is not None:
+                timer.cancel()
 
     async def _voice_connect(self, *, self_deaf: bool = False, self_mute: bool = False) -> None:
         # The answer can arrive before sending the join returns.
