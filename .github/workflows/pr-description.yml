@@ -1,0 +1,59 @@
+name: PR description
+
+# Fails a PR whose description lacks a section of the PR template, or leaves one
+# empty. Background may be left out. Editing the description reruns it.
+on:
+  pull_request:
+    types: [ opened, reopened, synchronize, edited ]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  template:
+    name: follows the template
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check the description against the template
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const fs = require("fs");
+            const TEMPLATE = ".github/PULL_REQUEST_TEMPLATE.md";
+            const OPTIONAL = ["Background"];
+
+            // Read the description as GitHub renders it, so that comments are gone.
+            const { data: pull } = await github.rest.pulls.get({
+              ...context.repo,
+              pull_number: context.payload.pull_request.number,
+              mediaType: { format: "full" },
+            });
+            const sections = new Map(
+              (pull.body_html ?? "").split(/(?=<h[12][ >])/).map((part) => {
+                const [heading, title] = part.match(/^<h2[^>]*>(.*?)<\/h2>/s) ?? ["", ""];
+                return [title.replace(/<[^>]*>/g, "").trim(), part.slice(heading.length)];
+              }),
+            );
+            const isEmpty = (html) =>
+              !/<(img|video)\b/.test(html) && !/[^\s-]/.test(html.replace(/<[^>]*>/g, ""));
+
+            const required = [...fs.readFileSync(TEMPLATE, "utf8").matchAll(/^## (.+?)\s*$/gm)]
+              .map((match) => match[1])
+              .filter((header) => !OPTIONAL.includes(header));
+            const list = (headers) => headers.map((header) => `## ${header}`).join(", ");
+            const missing = required.filter((header) => !sections.has(header));
+            const empty = required.filter((header) => sections.has(header) && isEmpty(sections.get(header)));
+
+            const problems = [];
+            if (missing.length) problems.push(`The PR description is missing: ${list(missing)}.`);
+            if (empty.length) problems.push(`These sections are empty: ${list(empty)}. Say so in a line if there is nothing to tell.`);
+            if (problems.length) {
+              core.setFailed(`${problems.join(" ")} Read ${TEMPLATE} in full, then rewrite the description to follow it.`);
+            }
