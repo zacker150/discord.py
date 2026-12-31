@@ -16,7 +16,7 @@ import pytest
 from fakes import payloads
 from fakes.clock import until
 from fakes.gateway import Gateway, Server
-from fakes.http import Fault, Rest, server
+from fakes.http import Bucket, Fault, Limits, Rest, server
 from fakes.interactions import Interactions
 
 APP, GUILD, CHANNEL = 20, 10, 22
@@ -127,6 +127,27 @@ async def connect(bot, *, raises=(), refused=0, limits=None):
             yield w
             await end()
     w.api.assert_clean(*[40060] * refused)
+
+
+@pytest.mark.parametrize('fault', ['drop', 'hang'])
+@pytest.mark.asyncio
+async def test_error_message_arrives_after_a_lost_defer(fault):
+    bot = Bot()
+
+    @bot.hybrid_command()
+    async def work(ctx):
+        await asyncio.wait_for(ctx.defer(), 0.5)
+
+    @work.error
+    async def work_error(ctx, error):
+        await ctx.send('sorry')
+
+    async with connect(bot, refused=1) as w:
+        w.rest.plans.append(Fault(fault, after=True))
+        w.interact(w.slash('work'))
+        await w.shows('sorry')
+        await end()
+        assert w.requests() == [('callback', 200), ('callback', 400), ('followup', 200)]
 
 
 @pytest.mark.parametrize('private', [False, True])
@@ -302,3 +323,24 @@ async def test_delete_after(fault):
         assert [request for request in w.rest.requests if request.method == 'DELETE']
         assert w.shown() == ([] if fault is None else ['bye'])
         w.rest.plans.clear()  # aiohttp may send a deletion again by itself if the server hangs up
+
+
+@pytest.mark.asyncio
+async def test_timeout_during_the_rate_limit_keeps_the_answer():
+    """The reply to the defer says that the next request has to wait. That must not hold up the defer itself."""
+    bot = Bot()
+    done = []
+
+    @bot.hybrid_command()
+    async def work(ctx):
+        await asyncio.wait_for(ctx.defer(), 1)
+        done.append(ctx.interaction.response.is_done())
+        await ctx.send('the answer')
+
+    limits = Limits()
+    limits.bind(Bucket('callback', 1, 5, fixed=True), CALLBACK)
+    limits.bind(Bucket('followup', 1, 5, fixed=True), ('POST', '/webhooks/.*'))
+    async with connect(bot, limits=limits) as w:
+        w.interact(w.slash('work'))
+        await w.shows('the answer')
+        assert done == [True]

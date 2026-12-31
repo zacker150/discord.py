@@ -84,10 +84,13 @@ def is_cog(obj: Any) -> TypeGuard[Cog]:
 
 
 async def _defer(response: discord.InteractionResponse[Any], *, ephemeral: bool) -> None:
+    # Whether some response was accepted, maybe an earlier one whose reply got lost, is all that matters
+    # for a public defer: followups work then.
+    if response.type is None and not ephemeral and response._allows_public_followup():
+        return
     try:
         await response.defer(ephemeral=ephemeral)
     except discord.HTTPException:
-        # That some response was accepted is all that matters for a public defer: followups work then.
         if ephemeral or not response._allows_public_followup():
             raise
 
@@ -1146,7 +1149,7 @@ class Context(discord.abc.Messageable, Generic[BotT]):
 
         response = None
         may_follow_up = self.interaction.response._allows_public_followup
-        if not self.interaction.response.is_done():
+        if not self.interaction.response.is_done() and (ephemeral or not may_follow_up()):
             try:
                 response = await self.interaction.response.send_message(**kwargs)
             except discord.HTTPException:

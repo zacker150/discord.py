@@ -139,6 +139,13 @@ class World:
         return found
 
 
+def lost(kind):
+    """Discord does the work, but the reply doesn't arrive."""
+    if kind == 'reset':
+        kind = ConnectionResetError(10054, 'Connection reset by peer')  # the library only repeats a POST for this number
+    return Fault(kind, after=True)
+
+
 async def outcome(coro):
     """What the caller of `coro` sees: 'returned' or the exception."""
     try:
@@ -166,6 +173,11 @@ def is_plain_refusal(result):
 
 def is_responded(result):
     return isinstance(result, discord.InteractionResponded)
+
+
+async def cut_off(coro):
+    """The caller gives up after a second."""
+    assert isinstance(await outcome(asyncio.wait_for(coro, 1)), asyncio.TimeoutError)
 
 
 class Modal(discord.ui.Modal, title='modal'):
@@ -380,6 +392,96 @@ async def test_private_typing_that_loses_does_not_run():
         _, error = await asyncio.gather(ctx.defer(), outcome(work()))
         assert is_plain_refusal(error)
         assert w.shown() == []
+
+
+# ---- an accepted response whose reply is lost (LostAck) ----
+
+TOO_MANY = (429, {**JSON, 'Via': '1.1 google'}, {'code': 0, 'message': 'Slow down.', 'retry_after': 0.1, 'global': False})
+LOST = {
+    # how the first response fails: the faults, and the call
+    'timeout': (lambda: [lost('hang')], lambda defer: asyncio.wait_for(defer, 1)),
+    'disconnect': (lambda: [lost('drop')], lambda defer: defer),
+    'server errors': (lambda: [lost(502)] + [Fault(502) for _ in range(4)], lambda defer: defer),
+    # asked again until the attempts are used up, and the last reply is not a server error
+    'server error, then rate limits': (lambda: [lost(502)] + [Fault(TOO_MANY) for _ in range(4)], lambda defer: defer),
+}
+
+
+@pytest.mark.parametrize('how', LOST)
+@fake_clock
+async def test_send_after_a_lost_defer_reaches_the_user(how):
+    faults, call = LOST[how]
+    async with World(*faults(), refused=[40060]) as w:
+        ctx = await w.context()
+        assert await outcome(call(ctx.interaction.response.defer())) != 'returned'
+        assert not w.rest.plans
+        # The library cannot know the type of the accepted response
+        assert ctx.interaction.response.type is None
+        assert not ctx.interaction.response.is_done()
+        assert await outcome(ctx.send('sorry')) == 'returned'
+        assert await outcome(ctx.send('details')) == 'returned'
+        assert w.shown() == ['sorry', 'details']
+        # Discord refused only one request. The second message knew about the refusal of the first one
+        assert w.requests() == [('callback', 200), ('callback', 400), ('followup', 200), ('followup', 200)]
+
+
+@pytest.mark.parametrize('call', [lambda ctx: ctx.typing()])
+@fake_clock
+async def test_public_defers_after_a_lost_defer_succeed(call):
+    async with World(lost('hang'), refused=[40060]) as w:
+        ctx = await w.context()
+        await cut_off(ctx.interaction.response.defer())
+        assert await outcome(call(ctx)) == 'returned'
+        assert await outcome(call(ctx)) == 'returned'  # now without a request
+        assert w.requests() == [('callback', 200), ('callback', 400)]
+
+
+@fake_clock
+async def test_private_answers_after_a_lost_defer_are_held_back():
+    """Guard. Nobody knows what was accepted. After a public defer, the first follow-up is public."""
+    async with World(lost('hang'), refused=[40060] * 4) as w:
+        ctx = await w.context()
+        await cut_off(ctx.interaction.response.defer())
+        for _ in range(2):
+            assert is_plain_refusal(await outcome(ctx.send('secret', ephemeral=True)))
+        assert is_plain_refusal(await outcome(ctx.typing(ephemeral=True)))
+        assert is_plain_refusal(await outcome(ctx.defer(ephemeral=True)))
+        assert w.shown() == []
+
+
+@pytest.mark.parametrize('kind', [502, 'reset', 'hang'])
+@fake_clock
+async def test_lost_private_defer_keeps_its_private_followup(kind):
+    """Guard. Its owner may still follow up and rely on it."""
+    # The library asks again after the first two
+    async with World(lost(kind), refused=[40060] * (1 if kind == 'hang' else 2)) as w:
+        ctx = await w.context()
+        result = await outcome(asyncio.wait_for(ctx.defer(ephemeral=True), 5))
+        assert result != 'returned'
+        assert isinstance(await outcome(ctx.send('sorry')), discord.HTTPException)
+        assert w.shown() == []
+
+
+@fake_clock
+async def test_user_code_that_asks_is_done_after_a_lost_defer_publishes_nothing():
+    """Guard. is_done() does not become true: a follow-up would take the defer's place and be public."""
+    async with World(lost('hang'), refused=[40060]) as w:
+        response = w.interaction().response
+        await cut_off(response.defer())
+        assert is_plain_refusal(await outcome(response.send_message('secret', ephemeral=True)))
+        assert not response.is_done()
+        assert w.shown() == []
+
+
+@fake_clock
+async def test_refused_response_changes_nothing():
+    """Guard. Discord refused the first one for its content, so nothing was accepted."""
+    async with World(refused=[50035]) as w:
+        response = w.interaction().response
+        assert (await outcome(response.send_message('x' * 2001))).code == 50035
+        assert response.type is None
+        assert await outcome(response.defer()) == 'returned'
+        assert response.type is discord.InteractionResponseType.deferred_channel_message
 
 
 # ---- one event that is delivered twice ----
@@ -730,6 +832,17 @@ async def test_deletion_survives_garbage_collection():
 # ---- the webhook rate limit. The fixes above need that a reply is handed over at once ----
 
 
+@fake_clock
+async def test_accepted_defer_is_known_if_the_rate_limit_is_used_up():
+    """Guard."""
+    limits = Limits()
+    limits.bind(Bucket('callback', 1, 1, fixed=True), CALLBACK)
+    async with World(limits=limits) as w:
+        ctx = await w.context()
+        assert await outcome(asyncio.wait_for(ctx.defer(), 0.6)) == 'returned'
+        assert ctx.interaction.response.is_done()
+
+
 @pytest.mark.parametrize('timeout', [0.05, 0.5])  # before and after the reply, which says to wait 5 seconds
 @fake_clock
 async def test_cancelled_followup_does_not_block_the_deletion(timeout):
@@ -759,3 +872,35 @@ async def test_translator_that_answers_does_not_hang():
         choice = app_commands.Choice(name=app_commands.locale_str('x'), value='x')
         error = await outcome(asyncio.wait_for(interaction.response.autocomplete([choice]), 60))
         assert isinstance(error, discord.HTTPException) and error.code == 40060
+
+
+# ---- known limits. See specs/interaction-response/README.md ----
+
+
+@pytest.mark.parametrize('kind', [502, 'reset'])
+@fake_clock
+async def test_message_is_shown_twice_if_the_reply_to_it_is_lost(kind):
+    """Nobody can tell whether the accepted response was this message."""
+    async with World(lost(kind), refused=[40060]) as w:
+        await (await w.context()).send('the answer')
+        assert w.shown() == ['the answer', 'the answer']
+
+
+@fake_clock
+async def test_message_is_lost_if_discord_no_longer_knows_the_interaction():
+    async with World(lost('hang'), refused=[10062], late_code=10062) as w:
+        ctx = await w.context()
+        await outcome(asyncio.wait_for(ctx.defer(), 5))
+        assert isinstance(await outcome(ctx.send('sorry')), discord.NotFound)
+
+
+@fake_clock
+async def test_second_delivery_with_a_lost_reply_can_use_up_a_private_followup():
+    async with World(refused=[40060]) as w:
+        ctx = await w.context()
+        twin = await w.bot.get_context(w.again(ctx.interaction))
+        await ctx.defer(ephemeral=True)
+        w.rest.plans.append(Fault(502))
+        await twin.send('sorry')
+        await ctx.send('secret')
+        assert w.shown() == ['(private) sorry', 'secret']
