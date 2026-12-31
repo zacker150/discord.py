@@ -878,20 +878,49 @@ Up(o) == /\ IsOpen(o)
          /\ conn[o].logged
          /\ \E w \in Slots : work[o][w] = Reading(ws[o])
 
+\* What a record can hold, field by field. An action that writes a misspelled
+\* value breaks this, also where nothing else would notice.
+SupTypes == [pc    : {"none", "launch", "launch_sleep", "get", "lock", "attempt",
+                      "backoff", "close", "wait", "done"},
+             shard : {0} \cup Objs,
+             kind  : {"", "reconnect", "reidentify", "resume", "identify"},
+             dial  : {"", "identify", "default", "url"},
+             sid   : {0} \cup Socks,
+             net   : {0} \cup Gens,
+             depth : 0..MaxDepth,
+             then  : {"", "reconnect", "resume", "twice"},
+             why   : {"", "closed", "cancelled", "fatal", "lost", "hidden",
+                      "internal", "unwanted", "cut"}]
+UserTypes == [pc    : {"idle", "lock", "shut", "disconnect", "attempt", "backoff", "done"},
+              op    : {"", "disconnect", "connect", "reconnect"},
+              shard : {0} \cup Objs,
+              net   : {0} \cup Gens,
+              then  : {"", "reconnect", "resume"}]
+WorkTypes == [pc   : {"none", "read", "backoff"},
+              sid  : {0} \cup Socks,
+              then : {"", "reconnect", "resume", "identify"}]
+ConnTypes == [logged : BOOLEAN, session : BOOLEAN, gate : {"default", "url"}]
+EventRecords == [type  : EventTypes,
+                 shard : {0} \cup Objs,
+                 sid   : {0} \cup Socks,
+                 why   : {"", "fatal", "lost", "internal", "rushed", "unwanted"}]
+
 TypeOK ==
     /\ cur \in Gens
-    /\ \A g \in Gens :
-          /\ sup[g].pc \in {"none", "launch", "launch_sleep", "get", "lock",
-                            "attempt", "backoff", "close", "wait", "done"}
-          /\ sup[g].why \in {"", "closed", "cancelled", "fatal", "lost",
-                             "hidden", "internal", "unwanted", "cut"}
-          /\ closing[g] \in {"no", "voice", "shards", "http", "done", "late", "broken", "stuck"}
-          /\ \A q \in 1..Len(queue[g]) : queue[g][q].type \in EventTypes
-    /\ ws \in [Objs -> 0..MaxSock]
+    /\ sup \in [Gens -> SupTypes]
+    /\ ws \in [Objs -> {0} \cup Socks]
     /\ sock \in [Objs -> [Socks -> SockStates]]
-    /\ task \in [Objs -> 0..MaxWork]
+    /\ conn \in [Objs -> ConnTypes]
+    /\ task \in [Objs -> {0} \cup Slots]
+    /\ work \in [Objs -> [Slots -> WorkTypes]]
+    /\ DOMAIN queue = Gens
+    /\ \A g \in Gens : \A q \in 1..Len(queue[g]) : queue[g][q] \in EventRecords
     /\ want \in [Objs -> BOOLEAN]
+    /\ user \in [Users -> UserTypes]
     /\ lock \in [Objs -> BOOLEAN]
+    /\ closing \in [Gens -> {"no", "voice", "shards", "http", "done", "late", "broken", "stuck"}]
+    /\ closer \in BOOLEAN
+    /\ cancelled \in {0} \cup Gens
 
 \* The bounds never get in the way: there is always a free id and slot.
 BoundsAreEnough == \A o \in Objs : FreeSocks(o) # {} /\ FreeSlots(o) # {}
