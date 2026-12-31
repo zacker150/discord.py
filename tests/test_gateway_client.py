@@ -701,6 +701,22 @@ async def test_pause_when_the_network_resets_each_attempt(world, errno):
     await closed(client, task)
 
 
+@pytest.mark.parametrize('during', ['connecting', 'login'])
+@pytest.mark.asyncio
+async def test_first_connection_is_tried_again(world, monkeypatch, during):
+    connector = FlakyConnector()
+    client = world.client(connector=connector)
+    if during == 'connecting':
+        connector.failures = [aiohttp.ClientError('no route')]
+    else:
+        fail_next_send(monkeypatch, ConnectionResetError(10054, 'reset'))
+    task = world.start(client)
+    await until(lambda: world.live)
+    assert steps(world) == (['pause', 'attempt'] if during == 'connecting' else ['attempt', 'pause', 'attempt'])
+    assert login(world.live[0]) == IDENTIFY
+    await closed(client, task)
+
+
 # ResumeWithoutSession: the client sends RESUME with a session ID of null
 
 

@@ -22,178 +22,89 @@ FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 """
 
-from __future__ import annotations
-
+# Slash commands that a user runs, from the interaction on the gateway to the command and the error handler.
 
 from functools import wraps
+import time
+
 import pytest
-from typing import Awaitable, TYPE_CHECKING, Callable, Coroutine, Optional, TypeVar, Any, Type, List, Union
 
 import discord
+from discord import app_commands
 
-if TYPE_CHECKING:
-
-    from typing_extensions import ParamSpec
-    from discord.types.interactions import (
-        ApplicationCommandInteraction as ApplicationCommandInteractionPayload,
-        ChatInputApplicationCommandInteractionData as ChatInputApplicationCommandInteractionDataPayload,
-        ApplicationCommandInteractionDataOption as ApplicationCommandInteractionDataOptionPayload,
-    )
-
-    P = ParamSpec('P')
+from fake_views import CHANNEL, GUILD, World
+from fakes.clock import fake_clock
 
 
-T = TypeVar('T')
-
-
-class MockCommandInteraction(discord.Interaction):
-    @classmethod
-    def _get_command_options(cls, **options: str) -> List[ApplicationCommandInteractionDataOptionPayload]:
-        return [
-            {
-                'type': discord.AppCommandOptionType.string.value,
-                'name': name,
-                'value': value,
-            }
-            for name, value in options.items()
-        ]
-
-    @classmethod
-    def _get_command_data(
-        cls,
-        command: Union[discord.app_commands.Command[Any, ..., Any], discord.app_commands.Group],
-        options: List[ApplicationCommandInteractionDataOptionPayload],
-    ) -> ChatInputApplicationCommandInteractionDataPayload:
-
-        data: Union[ChatInputApplicationCommandInteractionDataPayload, ApplicationCommandInteractionDataOptionPayload] = {
-            'type': discord.AppCommandType.chat_input.value,
-            'name': command.name,
-            'options': options,
-        }
-
-        if command.parent is None:
-            data['id'] = hash(command)  # type: ignore # narrowing isn't possible
-            return data  # type: ignore # see above
-        else:
-            return cls._get_command_data(command.parent, [data])
-
-    def __init__(
-        self,
-        client: discord.Client,
-        command: discord.app_commands.Command[Any, ..., Any],
-        **options: str,
-    ) -> None:
-
-        data: ApplicationCommandInteractionPayload = {
-            "id": 0,
-            "application_id": 0,
-            "token": "",
-            "version": 1,
-            "type": 2,
-            "data": self._get_command_data(command, self._get_command_options(**options)),
-            "attachment_size_limit": 0,
-        }
-        super().__init__(data=data, state=client._connection)
-
-
-client = discord.Client(intents=discord.Intents.default())
-
-
-class MockTree(discord.app_commands.CommandTree):
-    last_exception: Optional[discord.app_commands.AppCommandError]
-
-    async def _call(self, interaction: discord.Interaction) -> None:
-        self.last_exception = None
-        return await super()._call(interaction)
-
-    async def on_error(self, interaction: discord.Interaction, error: discord.app_commands.AppCommandError) -> None:
-        self.last_exception = error
-
-
-tree = MockTree(client)
-
-
-@tree.command()
-async def test_command(interaction: discord.Interaction, foo: str) -> None:
-    pass
-
-
-def wrapper(func: Callable[P, Awaitable[T]]) -> Callable[P, Coroutine[Any, Any, T]]:
+def wrapper(func):
     @wraps(func)
-    async def deco(*args: P.args, **kwargs: P.kwargs) -> T:
+    async def deco(*args, **kwargs):
         return await func(*args, **kwargs)
 
     return deco
 
 
-@tree.command()
-@wrapper
-async def test_wrapped_command(interaction: discord.Interaction, foo: str) -> None:
-    pass
+class Tree(app_commands.CommandTree):
+    """Has each command on its own and in a group. Records what they got and what went wrong."""
+
+    def __init__(self, client):
+        super().__init__(client)
+        self.got, self.errors = [], []
+        group = app_commands.Group(name='group', description='...')
+
+        async def works(interaction: discord.Interaction, foo: str):
+            self.got.append(foo)
+
+        async def fails(interaction: discord.Interaction, foo: str):
+            self.got.append(foo)
+            raise TypeError
+
+        for parent in (self, group):
+            parent.command(name='works')(works)
+            parent.command(name='fails')(fails)
+            parent.command(name='wrapped-works')(wrapper(works))
+            parent.command(name='wrapped-fails')(wrapper(fails))
+        self.add_command(group)
+
+    async def on_error(self, interaction, error):
+        self.errors.append(error)
 
 
-@tree.command()
-async def test_command_raises(interaction: discord.Interaction, foo: str) -> None:
-    raise TypeError
+async def run_command(name, **options):
+    """A user runs the command with these options, all of them strings. Returns the tree."""
+    client = discord.Client(intents=discord.Intents(guilds=True), guild_ready_timeout=0)
+    tree = Tree(client)
+    given: list = [{'type': 3, 'name': key, 'value': value} for key, value in options.items()]
+    name, _, sub = name.partition(' ')
+    if sub:
+        given = [{'type': 1, 'name': sub, 'options': given}]
+    data = {'id': '5', 'type': 1, 'name': name, 'options': given}
+    async with World(client).running() as d:
+        await d.interact(d.api.deliver(time.time, data=data, guild_id=GUILD, channel_id=CHANNEL))
+    return tree
 
 
-@tree.command()
-@wrapper
-async def test_wrapped_command_raises(interaction: discord.Interaction, foo: str) -> None:
-    raise TypeError
+COMMANDS = [prefix + name for prefix in ('', 'group ') for name in ('works', 'fails', 'wrapped-works', 'wrapped-fails')]
 
 
-group = discord.app_commands.Group(name='group', description='...')
-test_subcommand = group.command()(test_command.callback)
-test_wrapped_subcommand = group.command()(test_wrapped_command.callback)
-test_subcommand_raises = group.command()(test_command_raises.callback)
-test_wrapped_subcommand_raises = group.command()(test_wrapped_command_raises.callback)
-tree.add_command(group)
-
-
-@pytest.mark.parametrize(
-    ('command', 'raises'),
-    [
-        (test_command, None),
-        (test_wrapped_command, None),
-        (test_command_raises, TypeError),
-        (test_wrapped_command_raises, TypeError),
-        (test_subcommand, None),
-        (test_wrapped_subcommand, None),
-        (test_subcommand_raises, TypeError),
-        (test_wrapped_subcommand_raises, TypeError),
-    ],
-)
-@pytest.mark.asyncio
-async def test_valid_command_invoke(
-    command: discord.app_commands.Command[Any, ..., Any], raises: Optional[Type[BaseException]]
-):
-    interaction = MockCommandInteraction(client, command, foo='foo')
-    await tree._call(interaction)
-
-    if raises is None:
-        assert tree.last_exception is None
+@pytest.mark.parametrize('name', COMMANDS)
+@fake_clock(patch_datetime=True)
+async def test_valid_command_invoke(name):
+    tree = await run_command(name, foo='bar')
+    assert tree.got == ['bar']
+    if 'works' in name:
+        assert tree.errors == []
     else:
-        assert isinstance(tree.last_exception, discord.app_commands.CommandInvokeError)
-        assert isinstance(tree.last_exception.original, raises)
+        (error,) = tree.errors
+        assert isinstance(error, app_commands.CommandInvokeError)
+        assert isinstance(error.original, TypeError)
 
 
-@pytest.mark.parametrize(
-    ('command',),
-    [
-        (test_command,),
-        (test_wrapped_command,),
-        (test_command_raises,),
-        (test_wrapped_command_raises,),
-        (test_subcommand,),
-        (test_subcommand_raises,),
-        (test_wrapped_subcommand,),
-        (test_wrapped_subcommand_raises,),
-    ],
-)
-@pytest.mark.asyncio
-async def test_invalid_command_invoke(command: discord.app_commands.Command[Any, ..., Any]):
-    interaction = MockCommandInteraction(client, command, bar='bar')
-    await tree._call(interaction)
-
-    assert isinstance(tree.last_exception, discord.app_commands.CommandSignatureMismatch)
+@pytest.mark.parametrize('name', COMMANDS)
+@fake_clock(patch_datetime=True)
+async def test_invalid_command_invoke(name):
+    # The program has another version of the command than Discord.
+    tree = await run_command(name, bar='bar')
+    assert tree.got == []
+    (error,) = tree.errors
+    assert isinstance(error, app_commands.CommandSignatureMismatch)
