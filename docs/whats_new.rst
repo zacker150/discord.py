@@ -189,6 +189,8 @@ Extensions and cogs:
   that decorators had added were missing.
 - |commands| Forget the submodules of an extension that can't be imported. The next load used
   them again, even if the files had been corrected.
+- |commands| Remove the slash command group of a :class:`.ext.commands.GroupCog` if its
+  ``cog_load`` fails or is cancelled.
 
 The fork requires Python 3.10 or newer and validates CI on Python 3.14.
 Install the ``voice`` extra for DAVE support. Free-threaded Python is not yet

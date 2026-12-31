@@ -8,7 +8,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from extension_files import GUILD, bot, ext, gates, make_bot, names, outcome, registered, slash_command  # noqa: F401
+from extension_files import GUILD, bot, cancel, ext, gates, make_bot, names, outcome, registered, slash_command  # noqa: F401
 
 pytestmark = pytest.mark.asyncio
 
@@ -508,3 +508,49 @@ async def test_cog_that_was_overridden_does_not_come_back(bot, gates):
     gates.fail.add('load')
     assert await outcome(bot.add_cog(Same(), override=True)) == 'RuntimeError'
     assert registered(bot) == {}
+
+
+# ---- the slash group of a GroupCog
+
+
+class Group(commands.GroupCog, name='name', group_name='group'):
+    def __init__(self, gates):
+        self.gates = gates
+
+    async def cog_load(self):
+        if 'load' in self.gates.hold:
+            await self.gates.wait('load')
+        if 'load' in self.gates.fail:
+            raise RuntimeError
+
+    async def cog_unload(self):
+        self.gates.log.append('unload')
+
+    @app_commands.command()
+    async def sub(self, interaction): ...
+
+    @commands.command()
+    async def taken(self, ctx): ...
+
+
+async def test_group_cog_whose_cog_load_fails_leaves_no_group(bot, gates):
+    gates.fail.add('load')
+    assert await outcome(bot.add_cog(Group(gates))) == 'RuntimeError'
+    assert registered(bot) == {}
+    gates.fail.clear()
+    await bot.add_cog(Group(gates))
+    assert gates.log == []
+
+
+async def test_group_cog_whose_cog_load_is_cancelled_leaves_no_group(bot, gates):
+    gates.hold.add('load')
+    task = await gates.start(bot.add_cog(Group(gates)))
+    await cancel(task)
+    # cog_load did not finish, so there is nothing for cog_unload to undo
+    assert (registered(bot), gates.log) == ({}, ['load'])
+
+
+async def test_group_cog_with_a_taken_text_command_leaves_no_group(bot, gates):
+    bot.add_command(text_command)
+    assert await outcome(bot.add_cog(Group(gates))) == 'CommandRegistrationError'
+    assert (registered(bot), gates.log) == ({'commands': ['taken']}, ['unload'])
