@@ -97,8 +97,9 @@ async def resume(http, args, b_file):
     start = time.monotonic()
     await link.send(6, {'token': bot.token, 'session_id': None, 'seq': None})
     print('nothing to resume          ->', await link.answer(start), end=', ')
+    start = time.monotonic()
     await link.identify()
-    print('then IDENTIFY on the same connection:', await link.answer(start + 0.5, 10))
+    print('then IDENTIFY on the same connection:', await link.answer(start, 10))
     await link.close()
 
 
@@ -387,7 +388,22 @@ async def members(http, args, b_file):
     await bot.close()
 
 
-PARTS = {f.__name__: f for f in (resume, replay, twice, closes, silent, presence_limit, presence_fields, members, lifetime)}
+async def intents(http, args, b_file):
+    """Does READY get followed by GUILD_CREATE without the guilds intent? The last login has the intent, as a control.
+
+    Prints only the names of the events, because the bot can be in other servers, too."""
+    for label, value in (('no intents', 0), ('only the members intent', 1 << 1), ('only the guilds intent', 1)):
+        bot = await Gateway(http, args.token, value).open()
+        await bot.identify()
+        await asyncio.sleep(12)
+        print(f'  {label}: {sorted({e[2] for e in bot.log if e[1] == 0})}')
+        await bot.close()
+
+
+PARTS = {
+    f.__name__: f
+    for f in (resume, replay, twice, closes, silent, presence_limit, presence_fields, members, intents, lifetime)
+}
 
 
 async def main():
