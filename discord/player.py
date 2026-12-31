@@ -243,9 +243,6 @@ class FFmpegAudio(AudioSource):
             self._current_error = FFmpegProcessError(f'FFmpeg exited with code {ret}. Stderr: {stderr_info}')
 
     def _kill_process(self) -> None:
-        # check if FFmpeg process failed
-        self._check_process_returncode()
-
         # this function gets called in __del__ so instance attributes might not even exist
         proc = getattr(self, '_process', MISSING)
         # Only proceed if proc is a subprocess.Popen instance
