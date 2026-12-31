@@ -287,6 +287,23 @@ def test_update_to_case_insensitive_refuses_conflicts(aliases):
     assert not group.case_insensitive
 
 
+@pytest.mark.parametrize('names, alias', [(('Name', []), False), (('second', ['Name']), True)])
+def test_error_says_whether_an_alias_is_the_conflict(names, alias):
+    @commands.group()
+    async def group(ctx):
+        ...
+
+    async def child(ctx):
+        ...
+
+    group.command(name='name')(child)
+    group.command(name=names[0], aliases=names[1])(child)
+    with pytest.raises(commands.CommandRegistrationError) as raised:
+        group.update(case_insensitive=True)
+    assert raised.value.name == 'Name'
+    assert raised.value.alias_conflict == alias
+
+
 def test_update_can_make_a_group_case_sensitive():
     @commands.group(case_insensitive=True)
     async def group(ctx):
@@ -997,12 +1014,17 @@ async def test_updates_after_a_new_name_reach_the_slash_group_of_a_group_cog(loa
     assert slash_paths(bot.tree) == {'cog group child', 'cog group later'}
 
 
-def test_new_slash_group_knows_its_parent():
+@pytest.mark.parametrize('how', ['decorator', 'add_command'])
+def test_new_slash_group_knows_its_parent(how):
     outer = make_hybrid_group()
+    make = outer.group if how == 'decorator' else commands.hybrid_group
 
-    @outer.group(with_app_command=False)
+    @make(with_app_command=False)
     async def inner(ctx):
         ...
+
+    if how == 'add_command':
+        outer.add_command(inner)
 
     @inner.command()
     async def child(ctx):
@@ -1025,3 +1047,112 @@ def test_new_name_applies_at_once_if_the_group_was_never_added(guild):
     paths = {'new get', 'new child', 'new nested show', 'new nested leaf'}
     assert slash_paths(bot.tree, guild) == paths
     assert {find_slash_command(bot, path, guild).qualified_name for path in paths} == paths
+
+
+@pytest.mark.parametrize('kwargs', [{'name': 'new'}, {'guild_ids': [7]}])
+def test_a_change_waits_only_once(kwargs):
+    """After that, the group keeps its slash group when it is added again."""
+    bot = commands.Bot('!', intents=discord.Intents.none(), help_command=None)
+    group = make_hybrid_group()
+    bot.add_command(group)
+    group.update(**kwargs)
+    bot.remove_command('group')
+    bot.add_command(group)
+    slash = group.app_command
+    bot.remove_command(group.name)
+    bot.add_command(group)
+    assert group.app_command is slash
+
+
+def test_copies_in_the_tree_get_later_subcommands():
+    """copy_global_to() puts the same slash group into the tree of a server."""
+    bot = commands.Bot('!', intents=discord.Intents.none(), help_command=None)
+    group = make_hybrid_group()
+    bot.add_command(group)
+    bot.tree.copy_global_to(guild=discord.Object(7))
+    group.update(name='new')
+    bot.remove_command('group')
+    bot.add_command(group)
+    group.update(name='new', fallback='other')
+    children = {'other', 'child', 'nested show', 'nested leaf'}
+    assert slash_paths(bot.tree) == {f'new {child}' for child in children}
+    assert slash_paths(bot.tree, 7) == {f'group {child}' for child in children}
+    for path in slash_paths(bot.tree, 7):
+        assert find_slash_command(bot, path, 7).name == path.split()[-1]
+
+
+def test_new_slash_group_is_for_the_guilds_that_it_says():
+    """New guilds that wait are for the slash group that the group had, not for one that is made later."""
+    bot = commands.Bot('!', intents=discord.Intents.none(), help_command=None)
+    group = make_hybrid_group()
+    bot.add_command(group)
+    group.update(guild_ids=[7])
+    group.update(with_app_command=False)
+    bot.remove_command('group')
+    group.update(with_app_command=True, guild_ids=[8])
+    slash = group.app_command
+    bot.add_command(group)
+    assert group.app_command is slash
+    assert [guild for guild in (None, 7, 8) if slash_paths(bot.tree, guild)] == [8]
+
+
+def test_update_keeps_translations():
+    """A locale_str is what the translator gets."""
+    group = make_hybrid_group()
+    slash = group.app_command
+    texts = {key: app_commands.locale_str(key) for key in ('description', 'fallback')}
+    group.update(**texts)
+    fallback = slash.get_command('fallback')
+    assert slash._locale_description is fallback._locale_description is texts['description']
+    assert fallback._locale_name is texts['fallback']
+    group.update(description='plain', fallback='get')
+    assert slash._locale_description.message == fallback._locale_description.message == 'plain'
+    assert fallback._locale_name.message == 'get'
+
+
+def test_update_keeps_a_group_case_insensitive():
+    @commands.group(case_insensitive=True)
+    async def group(ctx):
+        ...
+
+    @group.command(name='Child')
+    async def child(ctx):
+        ...
+
+    group.update(help='new')
+    assert group.get_command('CHILD') is group.get_command('child') is child
+
+
+def test_a_renamed_subcommand_keeps_its_place_when_the_group_becomes_case_sensitive():
+    """The group knows it by its old name until it is added again, but not how that was written."""
+
+    @commands.group(case_insensitive=True)
+    async def group(ctx):
+        ...
+
+    @group.command(name='Child')
+    async def child(ctx):
+        ...
+
+    child.update(name='New')
+    group.update(case_insensitive=False)
+    assert group.all_commands == {'child': child}
+
+
+@pytest.mark.parametrize('kind', [commands.hybrid_command, commands.hybrid_group])
+def test_update_keeps_the_checks_of_the_slash_command(kind):
+    def allow(interaction):
+        return True
+
+    @kind()
+    async def command(ctx):
+        ...
+
+    if kind is commands.hybrid_group:
+        command.update(fallback='get')
+    get_slash = lambda: command._fallback_command if kind is commands.hybrid_group else command.app_command
+    get_slash().add_check(allow)
+    get_slash()._cooldowns = cooldowns = {}  # where app_commands.checks.cooldown counts, in a cog
+    command.update(help='new', **({'fallback': 'get'} if kind is commands.hybrid_group else {}))
+    assert get_slash().checks == [allow]
+    assert get_slash()._cooldowns is cooldowns
