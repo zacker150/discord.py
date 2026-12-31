@@ -5,7 +5,10 @@ Discord is `Call` of tests/fakes. The sections have the names of the bugs in spe
 
 import asyncio
 import collections
+import gc
 import json
+import logging
+import socket
 import threading
 import time
 import weakref
@@ -17,10 +20,10 @@ import pytest
 pytest.importorskip('nacl')
 pytest.importorskip('davey')
 
-from discord import VoiceClient
+from discord import ConnectionClosed, VoiceClient
 from discord.backoff import ExponentialBackoff
 from discord.gateway import DiscordVoiceWebSocket, VoiceKeepAliveHandler
-from discord.voice_state import ConnectionFlowState, SocketReader
+from discord.voice_state import ConnectionFlowState, SocketReader, VoiceConnectionState
 from fakes.clock import fake_clock, settle, until
 from fakes.voice import CONNECT, SERVER, STATE, Call, Frame, VoiceRules
 
@@ -267,6 +270,33 @@ async def test_the_basics():
 # --- cancel ---------------------------------------------------------------------
 
 
+@pytest.mark.parametrize('when', ['before it starts', 'while joining', 'as it finishes'])
+@fake_clock
+async def test_cancelling_connect_disconnects(when, monkeypatch):
+    async with Discord() as discord:
+        joining = asyncio.ensure_future(discord.a.connect(timeout=0.5))
+        if when == 'as it finishes':
+            speak = DiscordVoiceWebSocket.speak
+
+            async def speak_and_cancel(*args):  # The last step of the handshake.
+                # The library's own task ends in this turn of the loop. The caller hears of it in the next one.
+                asyncio.get_running_loop().call_soon(joining.cancel)
+                await speak(*args)
+
+            monkeypatch.setattr(DiscordVoiceWebSocket, 'speak', speak_and_cancel)
+        else:
+            await asyncio.sleep(0 if when == 'before it starts' else 0.005)
+            joining.cancel()
+        error = await outcome(joining)
+        monkeypatch.undo()
+        if when == 'as it finishes' and error is None:
+            assert discord.served(discord.registered)  # It had finished.
+            return
+        assert cancelled(error)
+        await nothing_left(discord)
+        await discord.a.connect(timeout=0.5)
+
+
 @pytest.mark.parametrize('during', ['join', 'open', 'handshake'])
 @fake_clock
 async def test_cancelling_connect_does_not_wait_for_discord(during):
@@ -286,6 +316,47 @@ async def test_cancelling_connect_does_not_wait_for_discord(during):
         sent = len(discord.ops)
         await asyncio.sleep(5)
         assert discord.served(discord.registered) and len(discord.ops) == sent  # The first client is gone.
+
+
+@pytest.mark.parametrize('twice', [None, 0, 1, 2, 3, 5])
+@fake_clock
+async def test_cancel_connect_anywhere(twice):
+    finished = 0
+    for count in range(60):
+        async with Discord(latency=0) as discord:
+            joining = asyncio.ensure_future(discord.a.connect(timeout=5))
+            await turns(count)
+            joining.cancel()
+            if twice is not None:
+                await turns(twice)
+                joining.cancel()
+            error = await outcome(joining)
+            if error is None:
+                finished += 1
+                assert discord.served(discord.registered)
+                await discord.registered.disconnect()
+            else:
+                assert cancelled(error)
+            await nothing_left(discord)
+            # The bot can join again at once.
+            await discord.a.connect(timeout=5)
+    assert 0 < finished < 60
+
+
+# --- restart --------------------------------------------------------------------
+
+
+@fake_clock
+async def test_a_move_does_not_end_connect():
+    async with Discord() as discord:
+        discord.gates['handshake'].clear()
+        joining = asyncio.ensure_future(discord.a.connect(timeout=1))
+        await soon(lambda: discord.links)
+        discord.move(B)
+        await quiet(discord)
+        discord.gates['handshake'].set()
+        assert await outcome(joining) is None  # Nobody cancelled it.
+        assert discord.served(discord.registered)
 
 
 # --- evict ----------------------------------------------------------------------
@@ -393,6 +464,36 @@ async def test_a_move_that_times_out_raises():
         vc = await discord.a.connect(timeout=0.5)
         discord.full = True
         assert isinstance(await outcome(vc.move_to(discord.b, timeout=0.05)), asyncio.TimeoutError)
+
+
+# --- halves ---------------------------------------------------------------------
+
+
+@fake_clock
+async def test_starting_over_opens_one_udp_socket(monkeypatch):
+    opened = []
+
+    class Socket(socket.socket):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            opened.append(self)
+
+    async with Discord() as discord:
+        monkeypatch.setattr('discord.voice_state.socket.socket', Socket)
+        discord.gates['handshake'].clear()
+        joining = asyncio.ensure_future(outcome(discord.a.connect(timeout=5)))
+        await soon(lambda: discord.links)
+        discord.hold = True
+        discord.move(B)
+        for event in list(discord.pending):
+            discord.arrive(event)
+            await settle()
+            assert sum(sock.fileno() != -1 for sock in opened) <= 1
+        discord.hold = False
+        discord.gates['handshake'].set()
+        assert await joining is None
+        assert discord.served(discord.registered)
+        assert sum(sock.fileno() != -1 for sock in opened) == 1
 
 
 # --- swallow --------------------------------------------------------------------
@@ -683,6 +784,30 @@ class Wrapped:
         return getattr(self.vc, name)
 
 
+@pytest.mark.parametrize('method', ['stop', 'cleanup'])
+@fake_clock
+async def test_a_failing_subclass_does_not_hang_connect(method):
+    def fail(self):
+        getattr(VoiceClient, method)(self)
+        raise RuntimeError('bug in a subclass')
+
+    def create_connection_state(self):
+        connections.append(VoiceConnectionState(self))
+        return connections[-1]
+
+    connections = []
+
+    Client = type('Client', (VoiceClient,), {method: fail, 'create_connection_state': create_connection_state})
+
+    async with Discord() as discord:
+        discord.plan.append(4006)
+        error = await outcome(asyncio.wait_for(discord.a.connect(cls=Client, reconnect=False), 2))
+        assert isinstance(error, ConnectionClosed)
+        assert discord.registered is None
+        await settle()
+        assert isinstance(connections[0]._connector.exception(), RuntimeError)  # asyncio logs it.
+
+
 # --- Other clients --------------------------------------------------------------
 
 
@@ -735,3 +860,45 @@ async def test_a_subclass_sees_every_call():
             'cleanup',
             'disconnected',
         ]
+
+
+@pytest.fixture
+def no_logs():
+    # pytest keeps logged errors, and those refer to the client.
+    logging.disable()
+    yield
+    logging.disable(logging.NOTSET)
+
+
+@pytest.mark.parametrize('how', ['failed', 'moved'])
+@fake_clock
+async def test_an_ended_client_can_be_deleted(no_logs, how):
+    async with Discord() as discord:
+        if how == 'failed':
+            discord.plan.append(4006)
+        vc = None
+
+        class Client(VoiceClient):
+            def __init__(self, *args):
+                nonlocal vc
+                super().__init__(*args)
+                vc = weakref.ref(self)
+
+        error = await outcome(discord.a.connect(cls=Client, reconnect=False, timeout=1000))
+        assert (error is not None) == (how == 'failed')
+        del error
+        if how == 'moved':
+            await vc().move_to(discord.b, timeout=1000)
+            assert not vc()._connection._state_waiters
+            await vc().disconnect()
+        await nothing_left(discord)
+        discord.links.clear()
+        discord.tasks.clear()
+        discord.state = discord.bot._connection
+        await asyncio.sleep(0.5)
+        for thread in threading.enumerate():
+            if isinstance(thread, (SocketReader, VoiceKeepAliveHandler)):
+                thread.join(10)
+        del thread
+        gc.collect()
+        assert vc() is None

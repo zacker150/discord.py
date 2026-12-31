@@ -206,6 +206,9 @@ class ConnectionFlowState(Enum):
 class VoiceConnectionState:
     """Represents the internal state of a voice connection."""
 
+    _cleaned_up: bool = False
+    _connector: Optional[asyncio.Task] = None
+
     def __init__(
         self,
         voice_client: VoiceClient,
@@ -253,7 +256,8 @@ class VoiceConnectionState:
         self._state_waiters: Set[asyncio.Future[None]] = set()
         self._disconnected = asyncio.Event()
         self._runner: Optional[asyncio.Task] = None
-        self._connector: Optional[asyncio.Task] = None
+        # What ended the connection attempt that connect() waits for.
+        self._connect_error: Optional[Exception] = None
         self._socket_reader = SocketReader(self)
         self._socket_reader.start()
 
@@ -553,27 +557,33 @@ class VoiceConnectionState:
         self._connector = self.voice_client.loop.create_task(
             self._wrap_connect(reconnect, timeout, self_deaf, self_mute, resume), name='Voice connector'
         )
-        if wait:
-            await self._connector
+        if not wait:
+            return
+
+        # Not for the connector itself, because another one takes over if we're moved meanwhile.
+        try:
+            await self._wait_until(lambda: self._runner is not None or self._cleaned_up)
+        except asyncio.CancelledError:
+            # Nobody else will clean up.
+            if self._connector:
+                self._connector.cancel()
+            await self.disconnect()
+            raise
+
+        if self._cleaned_up:
+            raise self._connect_error or ClientException('Disconnected from voice while connecting.')
 
     async def _wrap_connect(self, *args: Any) -> None:
         try:
             await self._connect(*args)
-        except asyncio.CancelledError:
-            _log.debug('Cancelling voice connection')
-            # If another connector has taken over, the state and the sockets are its own. Otherwise, connect() was
-            # cancelled, and nobody else will clean up.
-            if self._connector is asyncio.current_task():
-                await self.disconnect()
-            raise
-        except asyncio.TimeoutError:
+        except asyncio.TimeoutError as exc:
             _log.info('Timed out connecting to voice')
+            self._connect_error = exc
             await self.disconnect()
-            raise
-        except Exception:
+        except Exception as exc:
             _log.exception('Error connecting to voice... disconnecting')
+            self._connect_error = exc
             await self.disconnect()
-            raise
 
     async def _inner_connect(self, reconnect: bool, self_deaf: bool, self_mute: bool, resume: bool) -> None:
         for i in range(5):
@@ -594,18 +604,13 @@ class VoiceConnectionState:
                 await self._handshake_websocket()
                 break
             except ConnectionClosed:
-                if reconnect:
-                    # Give up after five attempts, or if we were disconnected from voice meanwhile.
-                    if i == 4 or self.state is ConnectionFlowState.disconnected:
-                        raise
-                    wait = 1 + i * 2.0
-                    _log.exception('Failed to connect to voice... Retrying in %ss...', wait)
-                    await self.disconnect(cleanup=False)
-                    await asyncio.sleep(wait)
-                    continue
-                else:
-                    await self.disconnect()
+                # Give up after five attempts, or if we were disconnected from voice meanwhile.
+                if not reconnect or i == 4 or self.state is ConnectionFlowState.disconnected:
                     raise
+                wait = 1 + i * 2.0
+                _log.exception('Failed to connect to voice... Retrying in %ss...', wait)
+                await self.disconnect(cleanup=False)
+                await asyncio.sleep(wait)
 
     async def _connect(self, reconnect: bool, timeout: float, self_deaf: bool, self_mute: bool, resume: bool) -> None:
         _log.info('Connecting to voice...')
@@ -677,7 +682,11 @@ class VoiceConnectionState:
                         _log.debug('Timed out waiting for voice disconnection confirmation')
             finally:
                 if cleanup:
-                    self.voice_client.cleanup()
+                    try:
+                        self.voice_client.cleanup()
+                    finally:
+                        self._cleaned_up = True
+                        self._wake_waiters()
 
     def _can_wait_for_events(self) -> bool:
         # The poll loop task would hold itself up. When the client closes, nobody may be reading the gateway.

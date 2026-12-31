@@ -59,7 +59,8 @@ validated for DAVE and emits a warning at import.
 - :meth:`VoiceClient.move_to` raises :exc:`asyncio.TimeoutError` when the move
   times out, as documented.
 - :meth:`VoiceClient.disconnect` passes on a cancellation.
-- Cancelling ``channel.connect()`` disconnects the client.
+- Cancelling ``channel.connect()`` disconnects the client. Being moved in the
+  middle of it no longer raises :exc:`asyncio.CancelledError`.
 - Keep working after being moved to a channel that isn't cached. The client
   couldn't disconnect there, and stayed registered.
 - :meth:`Client.close` no longer waits for voice events that nobody reads.
