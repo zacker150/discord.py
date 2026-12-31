@@ -62,6 +62,8 @@ validated for DAVE and emits a warning at import.
   itself while it handles that packet.
 - Drop packets of the previous voice server after a move. An old answer to IP
   discovery could be taken for the new server's.
+- End the thread that reads voice packets when connecting fails before it has
+  started, and don't miss a socket that is opened before that.
 - Keep reconnecting to voice until it works or someone else disconnects the
   client, instead of giving up on the first error that isn't a timeout. A voice
   server crash (4015) reconnects from scratch, because the resume never finished.

@@ -107,7 +107,10 @@ class SocketReader(threading.Thread):
         self._running = threading.Event()
         self._end = threading.Event()
         # If we have paused reading due to having no callbacks
-        self._idle_paused: bool = True
+        self._idle_paused: bool = False
+        # Not in run(), which can come after the first calls.
+        if not start_paused:
+            self._running.set()
 
     def register(self, callback: SocketReaderCallback) -> None:
         with self._lock:
@@ -151,10 +154,6 @@ class SocketReader(threading.Thread):
             self._running.set()
 
     def run(self) -> None:
-        self._end.clear()
-        self._running.set()
-        if self.start_paused:
-            self.pause()
         try:
             self._do_run()
         except Exception:

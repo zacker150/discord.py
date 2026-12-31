@@ -387,3 +387,21 @@ def test_only_host_and_port_tell_servers_apart(make_reader, sender, arrives):
     reader.register(got.append)
     reader._deliver(b'audio', sender)
     assert bool(got) == arrives
+
+
+def test_a_stop_before_the_thread_runs_ends_it(make_reader):  # StartupReset
+    reader = make_reader()
+    reader.stop()
+    reader.start()
+    reader.join(2)
+    assert not reader.is_alive()
+
+
+def test_a_resume_before_the_thread_runs_is_kept(server, client, make_reader):  # StartupReset
+    got = []
+    reader = make_reader(client)
+    reader.register(got.append)
+    reader.resume()
+    reader.start()
+    server.sendto(b'audio', client.getsockname())
+    assert wait_for(lambda: got) == [b'audio']
