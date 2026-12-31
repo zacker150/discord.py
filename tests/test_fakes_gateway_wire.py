@@ -951,6 +951,16 @@ async def test_pause():
                     assert not wire.conn.received
                 await asyncio.wait_for(closing, 5)
 
+        async with http.ws_connect(server.gateway.url) as ws:
+            await message(ws)
+            wire = server.wires[-1]
+            await asyncio.sleep(0.05)  # The server waits for a message by now, and the next one is the close frame.
+            wire.pause()
+            closing = asyncio.ensure_future(ws.close())
+            assert not (await asyncio.wait({closing}, timeout=0.05))[0]
+            wire.resume()
+            await asyncio.wait_for(closing, 5)
+
         now[0] = 5
         wire = await server.memory()
         wire.pause()
