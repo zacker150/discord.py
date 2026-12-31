@@ -549,13 +549,6 @@ class HybridAppCommand(discord.app_commands.Command[CogT, P, T]):
         return value
 
 
-def _keep_checks(old: Optional[HybridAppCommand[Any, Any, Any]], new: Optional[HybridAppCommand[Any, Any, Any]]) -> None:
-    """Command.update makes a new app command. Decorators above the command and add_check can have changed the old one."""
-    if old is not None and new is not None:
-        new.checks = old.checks
-        new._cooldowns = old._cooldowns
-
-
 class HybridCommand(Command[CogT, P, T]):
     r"""A class that is both an application command and a regular text command.
 
@@ -633,10 +626,13 @@ class HybridCommand(Command[CogT, P, T]):
         elif self.app_command:
             ctx.kwargs = await self.app_command._transform_arguments(interaction, interaction.namespace)
 
-    def update(self, **kwargs: Unpack[_HybridCommandKwargs]) -> None:
-        app_command = self.app_command
-        super().update(**kwargs)
-        _keep_checks(app_command, self.app_command)
+    def _apply_update(self, kwargs: Mapping[str, Any]) -> None:
+        old = self.app_command
+        super()._apply_update(kwargs)
+        if old is not None and self.app_command is not None:
+            # Decorators above the command and add_check can have changed these
+            self.app_command.checks = old.checks
+            self.app_command._cooldowns = old._cooldowns
 
     def _ensure_assignment_on_copy(self, other: Self) -> Self:
         copy = super()._ensure_assignment_on_copy(other)
@@ -788,11 +784,6 @@ class HybridGroup(Group[CogT, P, T]):
     @property
     def __discord_app_commands_unwrap__(self) -> Optional[app_commands.Group]:
         return self.app_command
-
-    def update(self, **kwargs: Unpack[_HybridGroupKwargs]) -> None:
-        fallback = self._fallback_command
-        super().update(**kwargs)
-        _keep_checks(fallback, self._fallback_command)
 
     @property
     def cog(self) -> CogT:
