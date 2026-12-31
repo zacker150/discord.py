@@ -1316,7 +1316,7 @@ class InteractionResponse(Generic[ClientT]):
         params = interaction_response_params(InteractionResponseType.modal.value, modal.to_dict())
         response = await self._respond(InteractionResponseType.modal, params)
         if modal._reusable or not modal.is_finished():
-            self._parent._state.store_view(modal)
+            self._parent._state.store_modal(modal, self._parent.user.id)
 
         return InteractionCallbackResponse(
             data=response,

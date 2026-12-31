@@ -1,18 +1,21 @@
 """Which view answers a click, which modal a submission, and how they end.
 
-Each section but the last has the name of a bug in specs/view-store/README.md, and so have its tests. They fail without
-the bug's fix. The last section shows behavior that must stay.
+Most sections have the names of bugs in specs/view-store/README.md, and so have their tests. These fail without the
+bug's fix. The section about a mistake that a fix could make comes right after that fix. The last one shows behavior
+that must stay.
 """
 
 from __future__ import annotations
 
 import asyncio
+import gc
+import weakref
 
 import aiohttp
 import discord
 import pytest
 
-from fake_views import APP, CHANNEL, Clicks, Counter, Form, in_a_thread, on_fake_clock
+from fake_views import APP, CHANNEL, Clicks, Counter, Form, World, in_a_thread, on_fake_clock
 from fakes.clock import settle, until
 from fakes.http import Fault
 
@@ -198,6 +201,188 @@ async def test_end_takes_others_a_form_that_was_opened_twice(d):
     assert old.timeouts == 1
     await d.submit()
     assert new.submitted_by == [1]
+
+
+# ModalCrossUser
+
+
+@pytest.mark.parametrize('made', ['in the loop', 'at import time'])
+@on_fake_clock
+async def test_modal_cross_user_each_user_has_an_own_form(d, made):
+    """Two modals with one custom_id. Those made at import time could be a form in two languages."""
+    one, two = (Form() if made == 'in the loop' else in_a_thread(Form) for _ in range(2))
+    await d.send_modal(one)
+    await d.send_modal(two, 2)
+    for user_id in (1, 2):
+        await d.submit(user_id)
+    assert (one.submitted_by, two.submitted_by) == ([1], [2])
+
+
+@pytest.mark.parametrize('made', ['in the loop', 'at import time'])
+@on_fake_clock
+async def test_modal_cross_user_a_late_form_does_not_reach_the_form_of_another_user(d, made):
+    one, two = Form(timeout=10), Form() if made == 'in the loop' else in_a_thread(Form)
+    await d.send_modal(one)
+    await asyncio.sleep(11)
+    assert one.is_finished()
+    await d.send_modal(two, 2)
+    await d.submit(1)
+    assert two.submitted_by == []
+
+
+@on_fake_clock
+async def test_modal_cross_user_a_modal_for_everyone_stays_after_a_form_of_one_user(d):
+    everyone, own = Form(), Form()
+    d.client.add_view(everyone)
+    await d.send_modal(own)
+    await d.submit(1)
+    d.form_from_before_a_restart(everyone, 2)
+    await d.submit(2)
+    assert (own.submitted_by, everyone.submitted_by) == ([1], [2])
+
+
+@on_fake_clock
+async def test_modal_cross_user_a_modal_for_everyone_answers_the_same_user_later(d):
+    """The user submits their own form, and then one that was open on another device since before a restart."""
+    everyone, own = Form(), Form()
+    d.client.add_view(everyone)
+    old_form = d.form_from_before_a_restart(everyone)
+    await d.send_modal(own)
+    await d.submit()
+    await d.submit(form=old_form)
+    assert (own.submitted_by, everyone.submitted_by) == ([1], [1])
+
+
+# KeptModals. The library keeps a modal as long as a submission can reach it.
+
+
+@on_fake_clock
+async def test_kept_modals_a_modal_that_only_a_user_has_open(d):
+    submitted = []
+
+    class Kept(Form):
+        async def on_submit(self, interaction):
+            submitted.append(interaction.user.id)
+
+    await d.send_modal(Kept())
+    gc.collect()
+    await d.submit()
+    assert submitted == [1]
+
+
+@on_fake_clock
+async def test_kept_modals_modals_with_an_id_of_their_own(d):
+    """`id` is an attribute of the library, but a subclass may use the name too."""
+    submitted = []
+
+    class EditRecord(discord.ui.Modal, title='Edit'):
+        text = discord.ui.Label(text='Text', component=discord.ui.TextInput(custom_id='text'))
+
+        def __init__(self, record_id):
+            super().__init__()
+            self.id = record_id
+
+        async def on_submit(self, interaction):
+            submitted.append(interaction.user.id)
+
+    for user_id in (1, 2):
+        modal = EditRecord(42)
+        await d.send_modal(modal, user_id)
+        del modal
+    gc.collect()
+    for user_id in (1, 2):
+        await d.submit(user_id)
+    assert submitted == [1, 2]
+    assert d.anything_stored() == {}
+
+
+@on_fake_clock
+async def test_kept_modals_a_closed_form_goes_when_the_user_gets_another_one(d):
+    forms = []
+    for _ in range(3):
+        form = Form()
+        await d.send_modal(form)
+        forms.append(weakref.ref(form))
+        del form
+    await settle()
+    gc.collect()
+    assert [form() is not None for form in forms] == [False, False, True]
+    assert len(d.store._modals) == 1
+
+
+@on_fake_clock
+async def test_kept_modals_a_closed_form_still_times_out(d):
+    ended = []
+
+    class Ends(Form):
+        async def on_timeout(self):
+            ended.append(self.timeout)
+
+    for timeout in (10, 20):
+        await d.send_modal(Ends(timeout=timeout))
+    gc.collect()
+    await asyncio.sleep(21)
+    assert ended == [10, 20]
+    assert d.anything_stored() == {}
+
+
+@pytest.mark.parametrize('before', ['Client.clear', 'another client'])
+@on_fake_clock
+async def test_kept_modals_a_form_that_another_view_store_had_goes(d, before):
+    form = Form()
+    other = World() if before == 'another client' else d
+    other.client.add_view(form)
+    older_store = weakref.ref(other.store)
+    if other is d:
+        await d.restart()
+    await d.send_modal(form)
+    newer = Form()
+    await d.send_modal(newer)
+    assert list(d.store._modals.values()) == [newer]
+    gc.collect()
+    assert (older_store() is None) == (other is d)
+
+
+@pytest.mark.parametrize('other_way', ['sent to another user', 'added for everyone'])
+@on_fake_clock
+async def test_kept_modals_a_form_that_can_be_reached_in_another_way_stays(d, other_way):
+    submitted = []
+
+    class Shared(Form):
+        async def on_submit(self, interaction):
+            submitted.append(interaction.user.id)
+
+    form = Shared()
+    await d.send_modal(form)
+    if other_way == 'added for everyone':
+        d.client.add_view(form)
+        d.form_from_before_a_restart(form, 2)
+    else:
+        await d.send_modal(form, 2)
+    del form
+    own = Form()
+    await d.send_modal(own)
+    gc.collect()
+    await d.submit(2)
+    assert submitted == [2]
+
+
+@on_fake_clock
+async def test_kept_modals_a_form_that_was_let_go_can_be_sent_again(d):
+    submitted = []
+
+    class Again(Form):
+        async def on_submit(self, interaction):
+            submitted.append(interaction.user.id)
+
+    form = Again()
+    await d.send_modal(form)
+    await d.send_modal(Form())
+    await d.send_modal(form, 2)
+    del form
+    gc.collect()
+    await d.submit(2)
+    assert submitted == [2]
 
 
 # Known limits, and behavior that looks like a bug

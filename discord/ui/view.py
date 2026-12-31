@@ -48,6 +48,7 @@ import logging
 import sys
 import time
 import os
+import weakref
 
 from .item import Item, ItemCallbackType, _ItemCallback
 from .select import Select
@@ -908,8 +909,12 @@ class ViewStore:
         self._views: Dict[Optional[int], Dict[Tuple[int, str], Tuple[BaseView, Item[BaseView]]]] = {}
         # message_id: View
         self._synced_message_views: Dict[int, BaseView] = {}
-        # custom_id: Modal
-        self._modals: Dict[str, Modal] = {}
+        # id(modal): Modal, for the modals that are listening and that a submission can still reach
+        self._modals: Dict[int, Modal] = {}
+        # (custom_id, user_id): the last Modal sent to that user, where a user_id of None is for anyone.
+        # Finished modals stay here as long as the app keeps them, since a reusable one may be sent again
+        # while other users still have it open.
+        self._sent_modals: weakref.WeakValueDictionary[Tuple[str, Optional[int]], Modal] = weakref.WeakValueDictionary()
         # component_type is the key
         self._dynamic_items: Dict[re.Pattern[str], Type[DynamicItem[Item[Any]]]] = {}
         self._state: ConnectionState = state
@@ -954,12 +959,26 @@ class ViewStore:
         if not dispatch_info:
             del self._views[message_id]
 
+    def add_modal(self, modal: Modal, user_id: Optional[int] = None) -> None:
+        modal._start_listening_from_store(self)
+        self._modals[id(modal)] = modal
+
+        key = (modal.custom_id, user_id)
+        older = self._sent_modals.get(key)
+        self._sent_modals[key] = modal
+        modal._sent_counts[self] = modal._sent_counts.get(self, 0) + 1
+        if older is not None:
+            older._sent_counts[self] -= 1
+            if not older._sent_counts[self]:
+                # No submission can reach it any more, so only the app or its timeout keeps it alive
+                self._modals.pop(id(older), None)
+
     def add_view(self, view: BaseView, message_id: Optional[int] = None) -> None:
-        view._start_listening_from_store(self)
         if view.__discord_ui_modal__:
-            self._modals[view.custom_id] = view  # type: ignore
+            self.add_modal(view)  # type: ignore
             return
 
+        view._start_listening_from_store(self)
         dispatch_info = self._views.get(message_id, {})
         is_fully_dynamic = True
         removed = view._get_snapshot_diff()
@@ -985,9 +1004,7 @@ class ViewStore:
 
     def remove_view(self, view: BaseView) -> None:
         if view.__discord_ui_modal__:
-            custom_id: str = view.custom_id  # type: ignore
-            if self._modals.get(custom_id) is view:
-                del self._modals[custom_id]
+            self._modals.pop(id(view), None)
             return
 
         message_id = view._cache_key
@@ -1109,8 +1126,12 @@ class ViewStore:
         components: List[ModalSubmitComponentInteractionDataPayload],
         resolved: ResolvedDataPayload,
     ) -> None:
-        modal = self._modals.get(custom_id)
-        if modal is None:
+        modal = self._sent_modals.get((custom_id, interaction.user.id))
+        if modal is None or modal.is_finished():
+            # Fallback to a modal that was added without being sent to a user
+            modal = self._sent_modals.get((custom_id, None))
+
+        if modal is None or modal.is_finished():
             _log.debug('Modal interaction referencing unknown custom_id %s. Discarding', custom_id)
             return
 

@@ -78,6 +78,7 @@ class World:
         self.gateway = Gateway(time.monotonic, [guild], bot_id=APP)
         self.server = Server(self.gateway)
         self.server.link(self.api.store)
+        self.restarts = []
         self.rest = Rest(gateways=[self.gateway])
         self.rest.mount(self.api, ('POST', '/interactions/.*/callback'))
         self.rest.mount(self.api, ('*', f'/webhooks/{APP}/.*'), interaction=True)
@@ -90,12 +91,26 @@ class World:
             async with self.server.running(self.client, memory=True, login=False):
                 await self.ready()
                 yield self
+            await asyncio.gather(*self.restarts)
         await self.server.cleanup()
         self.api.assert_clean()
 
     async def ready(self):
         await asyncio.wait_for(until(self.client.is_ready), 60)
         self.channel = self.client.get_channel(CHANNEL)
+
+    async def restart(self):
+        """Closes the client and starts it again, which needs Client.clear."""
+        await self.client.close()
+        self.client.clear()
+        await self.client._async_setup_hook()  # Client.login doesn't do this again, so client.loop would be missing
+        await asyncio.sleep(5)  # Discord allows one login in 5 seconds
+        self.restarts.append(asyncio.create_task(self.client.start(self.gateway.token)))
+        await self.ready()
+
+    @property
+    def store(self):
+        return self.state._view_store  # Client.clear makes a new one
 
     def anything_stored(self):
         return stored(self.client)

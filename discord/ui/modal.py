@@ -27,6 +27,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import weakref
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any, Dict, Optional, Sequence, ClassVar, List
 
@@ -47,6 +48,7 @@ if TYPE_CHECKING:
         ResolvedData as ResolvedDataPayload,
     )
     from ..app_commands.namespace import ResolveKey
+    from .view import ViewStore
 
 
 # fmt: off
@@ -143,6 +145,9 @@ class Modal(BaseView):
         self.custom_id: str = os.urandom(16).hex() if custom_id is MISSING else custom_id
 
         super().__init__(timeout=timeout)
+        # How many entries of ViewStore._sent_modals refer to this modal, for each store.
+        # Client.clear makes a new store, and the modal may be sent again after it.
+        self._sent_counts: weakref.WeakKeyDictionary[ViewStore, int] = weakref.WeakKeyDictionary()
 
         try:
             asyncio.get_running_loop()
