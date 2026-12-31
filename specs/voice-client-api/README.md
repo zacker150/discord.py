@@ -313,12 +313,11 @@ end.
 
 `tests/test_voice_client.py` has a section for each bug, with at least one test that fails without the fix. The one for
 `oldpython` fails that way on Python 3.10, and on newer versions for `connect(timeout=None)`. Only the two sockets are fake
-(`tests/fake_voice_gateway.py`): `Client`, `Guild` and everything in `voice_state.py` is the real code. Time passes by
+(`tests/fakes`): `Client`, `Guild` and everything in `voice_state.py` is the real code. Time passes by
 itself, so a timeout of 30 s takes no time.
 
-- 345 tests pass on Python 3.14, and one is skipped, because it's about `asyncio.wait_for` before 3.12. On 3.10, all 346
+- 347 tests pass on Python 3.14, and one is skipped, because it's about `asyncio.wait_for` before 3.12. On 3.10, all 348
   pass.
-- In the original library, 277 of them fail on 3.14 if each test function runs in its own process.
 - With one piece of the fixes removed, some test fails, for each of 114 pieces in `discord/`. Two of them, which put
   `asyncio.wait_for` back, are only noticed before Python 3.12.
 
