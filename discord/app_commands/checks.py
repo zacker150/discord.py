@@ -393,7 +393,7 @@ def _create_cooldown_decorator(
             del mapping[k]
 
         def get_live_bucket() -> Optional[Cooldown]:
-            # An entry can expire while the key is awaited
+            # An entry can expire or appear while the key or the factory is awaited
             bucket = mapping.get(k)
             if bucket is None or current >= bucket._window + bucket.per:
                 return None
@@ -402,9 +402,12 @@ def _create_cooldown_decorator(
         k = await maybe_coroutine(key, interaction)
         bucket = get_live_bucket()
         if bucket is None:
-            bucket = await maybe_coroutine(factory, interaction)
-            if bucket is not None:
-                mapping[k] = bucket
+            created: Optional[Cooldown] = await maybe_coroutine(factory, interaction)
+            if created is None:
+                return None
+            bucket = get_live_bucket()
+            if bucket is None:
+                bucket = mapping[k] = created
 
         return bucket
 

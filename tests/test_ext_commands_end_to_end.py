@@ -506,3 +506,25 @@ async def test_dynamic_cooldown_that_expired_while_waiting_is_not_used():
             await app.replied('done 1')
         app.slash('work', 1, at=12)
         await app.replied('CommandOnCooldown 1')
+
+
+@pytest.mark.asyncio
+async def test_simultaneous_uses_share_a_dynamic_cooldown():
+    bot = Bot()
+    ready = asyncio.Event()
+
+    async def factory(interaction):
+        await ready.wait()
+        return app_commands.Cooldown(1, 60)
+
+    @bot.tree.command(description='...')
+    @app_commands.checks.dynamic_cooldown(factory)
+    async def work(interaction):
+        await say(interaction, 'done')
+
+    async with discord_with(bot) as (app,):
+        for _ in range(3):
+            app.slash('work', 1)
+        await app.settled()
+        ready.set()
+        await app.replied('done 1', 'CommandOnCooldown 1', 'CommandOnCooldown 1')

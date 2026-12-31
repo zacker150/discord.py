@@ -3798,6 +3798,33 @@ async def test_message_that_waited_is_measured_by_the_time_it_was_sent():
     assert bot.error_types == [commands.CommandOnCooldown]
 
 
+@pytest.mark.asyncio
+async def test_simultaneous_uses_share_a_dynamic_cooldown():
+    bot = await FakeBot.create()
+    ready = asyncio.Event()
+    errors = []
+
+    @bot.tree.error
+    async def on_error(interaction, error):
+        errors.append(type(error))
+
+    async def factory(interaction):
+        await ready.wait()
+        return app_commands.Cooldown(1, 60)
+
+    @bot.tree.command(description='...')
+    @app_commands.checks.dynamic_cooldown(factory)
+    async def work(interaction):
+        await use(interaction)
+
+    for _ in range(5):
+        await invoke(bot, 'slash', 'work', 1)
+    ready.set()
+    await settle()
+    assert bot.order == ['work']
+    assert errors == [app_commands.CommandOnCooldown] * 4
+
+
 @pytest.mark.parametrize('slow', ['key', 'factory'])
 @pytest.mark.parametrize('end', [1, 10])
 @pytest.mark.asyncio
@@ -3832,3 +3859,25 @@ async def test_dynamic_cooldown_that_expired_while_waiting_is_not_used(slow, end
         await settle()
     await invoke(bot, 'slash', 'work', 1, at=12)
     assert accepted == [0, end]
+
+
+@pytest.mark.asyncio
+async def test_dynamic_cooldown_of_none_accepts_although_another_use_has_one():
+    bot = await FakeBot.create()
+    accepted = []
+    ready = asyncio.Event()
+
+    async def factory(interaction):
+        await ready.wait()
+        return app_commands.Cooldown(1, 60) if sent(interaction) == 0 else None
+
+    @bot.tree.command(description='...')
+    @app_commands.checks.dynamic_cooldown(factory)
+    async def work(interaction):
+        accepted.append(sent(interaction))
+
+    for at in (0, 1):
+        await invoke(bot, 'slash', 'work', 1, at=at)
+    ready.set()
+    await settle()
+    assert accepted == [0, 1]
