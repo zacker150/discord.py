@@ -337,8 +337,8 @@ These happen with and without the fixes. `repro/limits.py` shows those without a
   `start()` waits for the closing. Without the fixes that hangs only while the client is connected.
 - **An overridden `close()` can still run twice** if the connection is lost with `reconnect=False` while the override does
   its own work, before it calls `super().close()`. Until then the library can't know that the client is closing.
-- **`AutoShardedClient.connect()` and `close()`** still have the bugs of `Client.connect()` and `close()` that aren't in
-  `gateway.py` or `http.py`. So does `Shard`, for example `ResumeUrlForgotten`.
+- **`AutoShardedClient.connect()` and `close()`** still have some of the bugs of `Client.connect()` and `close()`. The
+  [shard supervisor model](../shard-supervisor/README.md) lists them.
 - **`AutoShardedClient.launch_shard()` repeats the first connection of a shard** until it logs in, also with
   `reconnect=False`.
 - With `reconnect=False`, close code 4014 raises `ConnectionClosed`, not `PrivilegedIntentsRequired`, as before.

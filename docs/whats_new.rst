@@ -324,6 +324,8 @@ Shards:
   tried to launch them forever.
 - Finish closing an :class:`AutoShardedClient` if a task that waits for
   :meth:`Client.close` is cancelled. A cleanup can call :meth:`Client.close`, too.
+- Keep a shard's address for resuming if it answered with a server error. Until the next
+  new session, the shard resumed at the default gateway.
 
 .. _vp2p7p1:
 
