@@ -845,17 +845,17 @@ class AudioPlayer(threading.Thread):
                     break
                 source = self._reading = self.source
             data = source.read()
-            # If it was replaced, this may clean it up. That mustn't wait for a pause to end.
-            source = self._reading = None
+            self._reading = None
 
             if not data:
                 # Check if the source has an error (e.g., from FFmpegAudio process failure)
-                if self._current_error is None:
-                    source_error = getattr(self.source, '_current_error', None)
-                    if source_error:
-                        self._current_error = source_error
-                self._finish()
-                break
+                error = getattr(source, '_current_error', None)
+                if self._finish(source, error):
+                    break
+                source = None
+                continue  # it was replaced just as it ended
+            # If it was replaced, this may clean it up. That mustn't wait for a pause to end.
+            source = None
 
             # are we disconnected from voice?
             if not client.is_connected():
@@ -910,16 +910,21 @@ class AudioPlayer(threading.Thread):
         elif error:
             _log.exception('Exception in voice thread %s', self.name, exc_info=error)
 
-    def _finish(self) -> None:
-        """Ends playback."""
+    def _finish(self, source: Optional[AudioSource] = None, error: Optional[Exception] = None) -> bool:
+        """Ends playback, unless ``source`` is given and was replaced. Returns whether playback has ended."""
         with self._lock:
             if self._end.is_set():
-                return
+                return True
+            if source is not None and source is not self.source:
+                return False
+            if self._current_error is None:
+                self._current_error = error
             # Before the end is set, because the next player may start right after that.
             self._speak(SpeakingState.none)
             self._end.set()
             self._resumed.set()
             self._lock.notify_all()
+            return True
 
     def stop(self) -> None:
         self._finish()
@@ -956,6 +961,8 @@ class AudioPlayer(threading.Thread):
 
     def set_source(self, source: AudioSource) -> None:
         with self._lock:
+            if self._end.is_set():
+                raise ValueError('Not playing anything.')
             self.pause(update_speaking=False)
             # dropping the old source may clean it up, so keep it until the lock is free
             _old, self.source = self.source, source
