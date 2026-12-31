@@ -6,7 +6,8 @@ Discord, for authors of the test fakes in `tests/fakes`, and for the design of t
 - **Measured** on 2026-12-30 (31 December, 00:33 to 01:15 UTC) with two bots in one small server, from one place. The logins
   without the guilds intent, refused logins, [the order of a message and its reply](#a-message-and-the-reply-to-its-request),
   [voice session IDs](#session-id-token-and-endpoint) and [the end of a session in a call](#when-the-gateway-session-ends) came later
-  the same day. API v10 and gateway v10 unless the text says otherwise. Limits can differ between bots and change at any time.
+  the same day, and [the order of messages](#the-order-of-messages) on 2026-12-31. API v10 and gateway v10 unless the
+  text says otherwise. Limits can differ between bots and change at any time.
 - **Library** and **fakes** mean `discord/` and `tests/fakes` next to this file. [The fakes](#the-fakes) lists where the fakes do
   something else.
 - **Documentation** as of 2026-12-30, from [docs.discord.com](https://docs.discord.com/developers/intro).
@@ -235,6 +236,26 @@ over the reply a little later than it arrives, so the shortest of these times sa
 **What it means:** code that waits for the event of its own message has to start before it sends. A model or a fake should allow both
 orders, because Discord promises none.
 
+### The order of messages
+
+**Documentation:** nothing about messages that are sent at the same moment.
+
+**Discord:** they can arrive in another order than their times (`timestamp`), also two messages of one author.
+
+| Sent at the same moment, in one channel | Arrived after a newer one | How much newer |
+|---|---|---|
+| 12 messages of one bot | 4 of 12 | 1, 10, 27 and 43 ms |
+| 3 messages of one bot | 1 of 3 | 71 ms |
+| A message of one bot and a reply of another bot to an earlier message | once | 68 ms |
+
+The last two rows come from one scenario with 17 messages, where both bots were connected. Both got all of them in the same order.
+
+This was counted in the traces of one full run of the [live tests](../tests/live). It had 56 messages, and no others arrived after a
+newer one. The scenarios `http.burst` and `messages.commands` print these numbers in each run.
+
+**What it means:** the time of the last message isn't always the latest time. A cooldown that goes by the times of messages must not
+go back with an older one ([#31](https://github.com/zacker150/discord.py/pull/31)). Models and fakes should allow both orders.
+
 ### Presence
 
 - **The limit is a fixed window, and Discord says nothing.** The docs only say "Clients may only update their game status 5 times
@@ -286,6 +307,8 @@ The docs promise two events and no order. The state event always came first: 28 
 joins and moves on the same day. The server event followed 0.07 to 0.38 s later, 0.18 s in the middle of the first 28. A model should
 still allow both orders, because Discord promises none.
 
+Two moves by requests right after each other brought two state events, but only one server event (once).
+
 Asking for the channel that the bot is in brings one state event, and the voice websocket stays. Leaving without being in voice
 brings nothing (4 of 4 each).
 
@@ -300,10 +323,11 @@ event, token and endpoint with the server event. It doesn't say how long each of
   11 steps of each login: joins, moves, moves by a request, another region, mute, leaves and being disconnected.
 - **The token is new after each join and each move that the bot asks for itself.** After a move by a request of the REST API it stayed
   the same (4 of 4).
-- **The endpoint was another one after each join and move** (14 of 14).
+- **The endpoint belongs to the call.** A bot that joins or moves to a channel where another bot is gets the endpoint of that bot
+  (17 of 17 server events). A channel that was empty had another endpoint each time (14 of 14, and 2 of 2 in the live tests).
 
-**What it means:** a session ID can't tell an old voice connection from a new one, and neither can the token alone. The endpoint did
-each time.
+**What it means:** a session ID can't tell an old voice connection from a new one. Neither can the token alone, nor the endpoint alone:
+a bot that leaves and comes back while somebody else stays in the channel gets the same endpoint.
 
 ### When the gateway session ends
 
@@ -403,7 +427,7 @@ The defaults of the fakes in `tests/fakes` follow these measurements where they 
 | HTTP | All limits in [1](#1-many-limits-count-by-steps-not-by-windows) | Those for sending, editing and getting messages, reactions, webhooks with a token, server commands and GET gateway/bot. A test adds others with `Limits.bind`. |
 | HTTP | The limits in [3](#3-one-route-can-have-several-limits) that no header names | Only if a test adds them with `shared=` |
 | Voice | The session ID stays the same in all joins and moves. | New with each join and move |
-| Voice | The endpoint changes with each join and move, the token doesn't in a move by request. | The token changes each time, the endpoint only if the test changes it |
+| Voice | The endpoint changes unless somebody stays in the channel, the token doesn't change in a move by request. | The token changes each time, the endpoint only if the test changes it |
 | Voice | A wrong token closes with 4006. | 4004 |
 | Voice | Nothing happens after an unknown opcode. | 4001 |
 | Voice | Text that isn't JSON closes with 4002. | 4020 |
@@ -431,7 +455,8 @@ The voice fake closes with 4022 after a move or leave. A test that has somebody 
 - Limits of big bots, a login that Discord refuses because it needs shards, more than one chunk of members: they need thousands of
   servers or members.
 - A voice server that fails, a server event without an endpoint, a call without DAVE: a bot can't cause them.
-- Events that come twice, late or in another order: the docs allow them, but none showed up.
+- Events that come twice or late: the docs allow them, but none showed up. Only [messages](#the-order-of-messages) came in another
+  order.
 
 ## Measuring again
 
