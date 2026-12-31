@@ -1780,7 +1780,7 @@ async def test_clear_while_connected_keeps_the_connection(world):
     task, first = await world.connected(client)
 
     client.clear()
-    assert client.user is None
+    assert client.user is not None  # It's still logged in
     await settle()
     assert not first.closed
     await send(first, RECONNECT)

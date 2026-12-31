@@ -7,9 +7,9 @@ import contextlib
 
 import pytest
 
-from fakes import clock, http
+from fakes import clock, http, payloads
 from fakes.clock import until
-from state_world import BIG, OTHER_SHARD, World
+from state_world import BIG, BOT, OTHER_SHARD, World, guild, member
 
 GUILD_GAP = 0.5  # After this long without another guild, the client is ready
 MILLION = 1_000_000  # Members. The library waits 100 seconds for them.
@@ -119,3 +119,33 @@ async def test_close_during_the_start_up(shards):
         await w.task
         await asyncio.sleep(1)
         assert not w.client.is_ready() and w.count('ready') == 0
+
+
+@pytest.mark.parametrize('shards', [None, 1])
+@pytest.mark.asyncio
+async def test_clear_while_connected(shards):
+    """The connection goes on with an empty cache."""
+    async with Online(1, shards=shards) as w:
+        await w.up(1)
+        await w.until(w.client.is_ready)
+        w.client.clear()
+        assert len(w.client.guilds) == 0
+        voice = payloads.voice_state(2, guild_id='1', member=member(2))
+        w.wire().conn.session.emit('VOICE_STATE_UPDATE', voice)
+        w.gateway.available(guild(1))
+        await w.server.flush()
+        await w.until(lambda: w.client.get_guild(1) or w.task.done())
+        if w.task.done():
+            w.task.result()  # Raises what has ended the client
+        assert not w.task.done()
+        assert w.client.user.id == w.client.get_guild(1).me.id == BOT
+        assert len(w.server.wires) == 1
+
+
+@pytest.mark.asyncio
+async def test_clear_after_close_forgets_the_user():
+    async with Online(1) as w:
+        await w.client.close()
+        await w.task
+        w.client.clear()
+        assert w.client.user is None

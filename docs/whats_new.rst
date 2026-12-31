@@ -296,6 +296,8 @@ Connecting, reconnecting and closing:
   once.
 - Return from :meth:`Client.start` only when the client has finished closing. It
   couldn't be cleared safely right after.
+- Keep :attr:`Client.user` if :meth:`Client.clear` is called while the client is connected.
+  The next voice state event ended :meth:`Client.start` with an :exc:`AttributeError`.
 - Raise :exc:`ClientException` from :meth:`Client.clear` while the client is closing.
   The closing went on in the reopened client and broke it.
 - Start a new session after :meth:`Client.clear`. A reopened client could resume the

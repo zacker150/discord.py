@@ -914,6 +914,8 @@ class Client:
         ClientException
             The client is still closing. Wait for :meth:`close` first.
         """
+        # A client that is connected needs its user to handle events
+        user = self._connection.user if self._closing_task is None else None
         if self._closing_task is not None:
             if not self._closing_task.done():
                 raise ClientException('Cannot clear the client while it is closing, wait for close() to finish first')
@@ -924,6 +926,7 @@ class Client:
             self.ws = None  # type: ignore
         self._ready.clear()
         self._connection.clear()
+        self._connection.user = user
         self.http.clear()
 
     async def start(self, token: str, *, reconnect: bool = True) -> None:
