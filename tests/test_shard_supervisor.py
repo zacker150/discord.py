@@ -443,6 +443,75 @@ async def test_call_during_an_automatic_reconnect_opens_no_connection(world):
     await closed(client, task)
 
 
+# LockWaitIgnoresClose: start() goes on after close() while a call of the user connects a shard
+
+
+@pytest.mark.asyncio
+async def test_close_ends_start_while_a_call_connects_the_shard(world):
+    client, task = await started(world)
+    busy, hook = world.gate(), world.gate()
+    world.server.plans.extend([Plan(hello_gate=busy)])
+    await world.connections[1].abort()
+    await busy.reached()
+    await send(world.connections[0], INVALID_SESSION, False)  # an IDENTIFY has a hook, a RESUME doesn't
+    await until(client.get_shard(0).is_closed, 'shard 0 to be lost')
+    await settle()
+
+    # The call has the lock of shard 0 when the client gets to the shard
+    client.held[0] = hook
+    call = asyncio.create_task(client.get_shard(0).connect())
+    await hook.reached()
+    busy.set()
+    await up(world, client, 1, task=task)
+    await settle()
+
+    await closed(client, task)
+    assert not call.done()
+    hook.set()
+    await ended(call, 'connect()')
+
+
+@pytest.mark.parametrize('steps', range(5))
+@pytest.mark.asyncio
+async def test_start_that_is_cancelled_while_it_locks_a_shard_gives_the_lock_back(world, steps):
+    client, task = await started(world)
+    lock = client.get_shard(0)._parent._lock
+    locking = asyncio.create_task(client._lock_shard(client.get_shard(0)._parent))
+    for _ in range(steps):
+        await asyncio.sleep(0)
+    if locking.done():
+        lock.release()  # that is the caller's part
+    else:
+        locking.cancel()
+    await settle()
+    assert not lock.locked()
+    await closed(client, task)
+
+
+@pytest.mark.parametrize('steps', [None, 1, 2, 3], ids=['open', 'closes 1', 'closes 2', 'closes 3'])
+@pytest.mark.asyncio
+async def test_start_that_is_cancelled_while_a_call_connects_the_shard_takes_no_lock(world, steps):
+    client, task = await started(world)
+    lock = client.get_shard(0)._parent._lock
+    async with lock:
+        locking = asyncio.create_task(client._lock_shard(client.get_shard(0)._parent))
+        await settle()
+        assert not locking.done()
+        if steps is not None:
+            closing = asyncio.create_task(client.close())
+            for _ in range(steps):
+                await asyncio.sleep(0)
+        locking.cancel()
+        await settle()
+        assert locking.done()
+        assert lock.locked()
+    if steps is not None:
+        await ended(closing, 'close()')
+    await settle()
+    assert not lock.locked()
+    await closed(client, task)
+
+
 # BackoffInSupervisor: the pause of one shard holds up all others, and the end of start()
 
 
@@ -506,6 +575,11 @@ async def reconnected(world, client, connection, task):
     connection = await world.connection(number, login=True)
     await up(world, client, shard, task=task)
     return connection
+
+
+def steps(world):
+    """What the shards did, without the addresses that they dialled."""
+    return [step if 'pause' in step else 'attempt' for step in world.history]
 
 
 # ClearDuringClose: the closing goes on in a client that was cleared meanwhile. The gateway client's fixes cover it
