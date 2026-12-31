@@ -670,7 +670,7 @@ async def test_expired_rejoin(memory):
             now = 6
             gw.tick()
             hello.set()
-            await asyncio.wait_for(until(lambda: len(gw.sessions) > 1), 5)
+            await asyncio.wait_for(until(lambda: len(gw.sessions) > 1), 30)  # The client waits up to 5 s before it logs in again
             _, retry, fresh = gw.connections
             assert retry.data(1) == [1] and retry.data(6)[0]['seq'] == 1
             assert [(m['op'], m['d']) for m in replies] == [(9, False)]
