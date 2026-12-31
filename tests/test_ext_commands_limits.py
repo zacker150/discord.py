@@ -3865,17 +3865,19 @@ async def test_dynamic_cooldown_that_expired_while_waiting_is_not_used(slow, end
 async def test_dynamic_cooldown_of_none_accepts_although_another_use_has_one():
     bot = await FakeBot.create()
     accepted = []
+    ready = asyncio.Event()
 
     async def factory(interaction):
-        await asyncio.sleep(0)
-        return app_commands.Cooldown(1, 60) if seconds(interaction) == 0 else None
+        await ready.wait()
+        return app_commands.Cooldown(1, 60) if sent(interaction) == 0 else None
 
     @bot.tree.command(description='...')
     @app_commands.checks.dynamic_cooldown(factory)
     async def work(interaction):
-        accepted.append(seconds(interaction))
+        accepted.append(sent(interaction))
 
-    bot.slash('work', 1, at=NOW)
-    bot.slash('work', 1, at=NOW + 1)
+    for at in (0, 1):
+        await invoke(bot, 'slash', 'work', 1, at=at)
+    ready.set()
     await settle()
     assert accepted == [0, 1]
