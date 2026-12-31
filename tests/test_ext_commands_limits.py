@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from typing import List
 import copy
 import gc
 import sys
 import weakref
+from typing import List
 from types import SimpleNamespace
 
 import discord
@@ -18,8 +18,6 @@ import pytest_asyncio
 
 from fakes.clock import settle, wall
 from limits_application import BOT, Application, World
-from fake_discord import CHANNEL, FakeBot, message_data, settle
-from fake_discord import CHANNEL, THREAD, FakeBot, message_data, settle
 
 BucketType = commands.BucketType
 
@@ -93,6 +91,12 @@ class FakeBot(commands.Bot):
 
         command.add_check(check)
 
+    # Changes in Discord. They return when the bot has noticed
+
+    async def delete_channel(self):
+        self.app.delete_channel(0)
+        await self.wait_for('guild_channel_delete')
+
 
 async def invoke(bot, kind, name, user, **kwargs):
     if kind == 'slash' and name.split()[0] not in bot.app.registered():
@@ -108,8 +112,9 @@ async def end(bot, user):
 
 async def make_context(bot, name, user):
     """A context for code that calls prepare itself."""
-    data = message_data('!' + name, user)
-    return await bot.get_context(discord.Message(state=bot._connection, channel=bot.get_channel(CHANNEL), data=data))
+    data = bot.app.message_data('!' + name, user)
+    channel = bot.get_channel(int(data['channel_id']))
+    return await bot.get_context(discord.Message(state=bot._connection, channel=channel, data=data))
 
 
 @pytest_asyncio.fixture(autouse=True)
@@ -597,7 +602,7 @@ async def test_release_by_hand_without_a_slot_does_nothing_if_the_channel_is_gon
     @work.error
     async def on_error(ctx, error):
         # A thread has no category without its parent
-        bot.delete_channel()
+        await bot.delete_channel()
         await work._max_concurrency.release(ctx)
         released.append(ctx)
         # That could be meant for a slot that somebody has acquired by hand
@@ -605,7 +610,7 @@ async def test_release_by_hand_without_a_slot_does_nothing_if_the_channel_is_gon
             await work._max_concurrency.release(ctx.message)
         released.append(ctx.message)
 
-    await invoke(bot, 'text', 'work', 1, channel=THREAD)
+    await invoke(bot, 'text', 'work', 1, thread=True)
     assert len(released) == 2
 
 
@@ -956,20 +961,20 @@ async def test_command_that_python_collects_during_a_check_raises_nothing(kind, 
 
     @forgotten.add_check
     async def check(ctx):
+        tasks.append(weakref.ref(asyncio.current_task()))
         # Nobody refers to the future, so nobody refers to the task that waits for it
         await asyncio.get_running_loop().create_future()
 
-    errors = []
+    errors, tasks = [], []
     # Python must not collect it by itself, before the check below
     gc.collect()
     gc.disable()
     try:
         monkeypatch.setattr(sys, 'unraisablehook', lambda error: errors.append(repr(error.exc_value)))
-        waiting = asyncio.all_tasks()
         await invoke(bot, kind, 'forgotten', 1)
-        assert len(asyncio.all_tasks()) == len(waiting) + 1
+        assert [task() is None for task in tasks] == [False]
         gc.collect()
-        assert asyncio.all_tasks() == waiting
+        assert [task() is None for task in tasks] == [True]
         assert errors == []
     finally:
         gc.enable()
@@ -1666,9 +1671,9 @@ class PassesOn(commands.MaxConcurrency):
     def __init__(self, bot, per, acquired, released):
         super().__init__(1, per=per, wait=False)
         self.acquired, self.released = acquired.split(), released.split()
-        # The one of user 50
-        data = message_data('', 50)
-        self.other = discord.Message(state=bot._connection, channel=bot.get_channel(CHANNEL), data=data)
+        # The one of user 20
+        data = bot.app.message_data('', 20)
+        self.other = discord.Message(state=bot._connection, channel=bot.get_channel(int(data['channel_id'])), data=data)
 
     def get_key(self, message):
         return message.id if isinstance(message, discord.Member) else super().get_key(message)

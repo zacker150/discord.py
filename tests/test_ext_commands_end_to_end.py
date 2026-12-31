@@ -133,37 +133,6 @@ text_and_slash = pytest.mark.parametrize('kind', ['text', 'slash'])
 
 @text_and_slash
 @pytest.mark.asyncio
-async def test_text_and_slash_invocations_share_a_limit(monkeypatch):
-    bot = Bot()
-
-    @bot.hybrid_command()
-    @commands.max_concurrency(1, commands.BucketType.guild)
-    async def work(ctx):
-        await bot.work(ctx)
-
-    async with FakeDiscord.run(monkeypatch) as server, server.connected(bot) as discord_:
-        assert server.synced == {'bot': ['work']}
-        await discord_.message('!work', 1)
-        await discord_.replied('start 1')
-        # Whoever is refused must not free the slot of user 1
-        for user in (2, 3):
-            await discord_.slash('work', user)
-            await discord_.replied(f'MaxConcurrencyReached {user}')
-        await discord_.message('!work', 4)
-        await discord_.replied('MaxConcurrencyReached 4')
-
-        bot.gates[1].set()
-        await discord_.message('!ping', 1)
-        await discord_.replied('pong')
-        await discord_.slash('work', 5)
-        await discord_.replied('start 5')
-        await discord_.message('!work', 6)
-        await discord_.replied('MaxConcurrencyReached 6')
-        bot.gates[5].set()
-
-
-@pytest.mark.parametrize('kind', ['text', 'slash'])
-@pytest.mark.asyncio
 async def test_limit_holds_after_somebody_waited(kind):
     bot = Bot()
 
@@ -222,3 +191,41 @@ async def test_waiting_command_runs_before_a_newer_one(kind):
         await app.settled()  # by now the bot waits for the next message
         app.invoke(kind, 'work', 5)
         await app.replied('start 4', 'start 5')
+
+
+@pytest.mark.parametrize(
+    'reason, error', [('limit', 'MaxConcurrencyReached'), ('check', 'CheckFailure'), ('before_invoke', 'CommandError')]
+)
+@pytest.mark.asyncio
+async def test_failed_slash_command_does_not_free_a_slot(reason, error):
+    bot = Bot()
+
+    @bot.hybrid_command()
+    @commands.max_concurrency(2)
+    @commands.check(lambda ctx: reason != 'check' or ctx.author.id != 3)
+    async def work(ctx):
+        await bot.work(ctx)
+
+    @work.before_invoke
+    async def before(ctx):
+        if reason == 'before_invoke' and ctx.author.id == 3:
+            raise commands.CommandError
+
+    async with discord_with(bot) as (app,):
+        # Text and slash commands share the two slots
+        app.message('!work', 1)
+        await app.replied('start 1')
+        if reason == 'limit':
+            app.slash('work', 2)
+            await app.replied('start 2')
+        app.slash('work', 3)
+        await app.replied(f'{error} 3')
+        if reason != 'limit':
+            app.slash('work', 2)
+            await app.replied('start 2')
+        app.slash('work', 4)
+        await app.replied('MaxConcurrencyReached 4')
+        app.message('!work', 5)
+        await app.replied('MaxConcurrencyReached 5')
+        await app.finish(1)
+        await app.finish(2)
