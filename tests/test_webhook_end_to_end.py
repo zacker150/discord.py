@@ -20,6 +20,7 @@ from fakes.http import Bucket, Fault, Limits, Rest, server
 TOKEN = 'a' * 68
 JSON = {'Content-Type': 'application/json'}
 VIA = {**JSON, 'Via': '1.1 google'}
+HTML_429 = (429, {'Content-Type': 'text/html', 'Via': '1.1 google'}, b'<html>slow down</html>')
 # asyncio may fire a timer one tick of the clock early. The way to the real Discord takes longer than a tick, but here
 # the request would arrive before the reset. A tick is 15.6 ms on Windows before Python 3.13, and tiny elsewhere.
 LATENCY = 2.5 * time.get_clock_info('monotonic').resolution
@@ -200,3 +201,12 @@ async def test_error_with_an_odd_body(kind, body):
     async with running(api := WebhookAPI(Fault((404, JSON, body)))):
         error = await send(kind, api, 'hi')
     assert type(error) is discord.NotFound, repr(error)
+
+
+@both
+@pytest.mark.asyncio
+async def test_429_from_a_proxy(kind):
+    async with running(api := WebhookAPI(Fault(HTML_429))):
+        error = await send(kind, api, 'hi')
+    assert type(error) is discord.HTTPException and error.text == HTML_429[2].decode(), repr(error)
+    assert api.statuses == [429]

@@ -32,6 +32,7 @@ TOKEN = 'a' * 68
 JSON = {'Content-Type': 'application/json'}
 VIA = {**JSON, 'Via': '1.1 google'}  # The library retries a 429 only with this header
 BODY = json.dumps({'id': '1', 'type': 1, 'token': TOKEN})
+HTML_429 = (429, {'Content-Type': 'text/html', 'Via': '1.1 google'}, '<html>slow down</html>')
 # The library remembers the limits of a webhook as long as the process runs. So each test has its own webhook.
 webhook_ids = itertools.count(1000)
 native_sleep = asyncio.sleep
@@ -772,3 +773,25 @@ def test_text_of_normal_errors(body, text):
     code = body.get('code', 0) if isinstance(body, dict) else 0
     assert (error.text, error.code) == (text, code)
     assert str(error) == f'400 Bad Request (error code: {code})' + (f': {text}' if text else '')
+
+
+# -- Bad429Body
+
+
+BAD_429 = [
+    HTML_429,
+    *((429, VIA, body) for body in ('{"retry_after": null}', '{"retry_after": "1"}', '{}', *ODD_BODIES)),
+]
+
+
+@pytest.mark.parametrize('reply', BAD_429, ids=lambda reply: reply[2])
+@fake_clock
+async def test_429_without_a_time_async(new_api, reply):
+    with pytest.raises(discord.HTTPException):
+        await fetch(new_api(reply))
+
+
+@pytest.mark.parametrize('reply', BAD_429, ids=lambda reply: reply[2])
+def test_429_without_a_time_sync(new_api, clock, reply):
+    result = in_thread(sync_webhook(new_api(reply), clock).fetch)
+    assert isinstance(result, discord.HTTPException), repr(result)
