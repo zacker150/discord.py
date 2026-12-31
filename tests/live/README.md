@@ -1,0 +1,123 @@
+# Tests against the real Discord
+
+This program runs the library with two bots in a real server. It breaks their connections on purpose and compares what
+Discord does with what the models in `specs/` assume.
+
+## What it needs
+
+- The library's dependencies: `pip install -e .[voice]`. For the voice scenarios also the Opus library (on Windows it comes
+  with discord.py). Without them these scenarios aren't run, and the output says so.
+- Two bots with all three privileged intents, and a file with the token for each.
+- A test server where both bots are administrators.
+
+## Running it
+
+From the root of the repository, with `PYTHONPATH` set to it (in PowerShell `$env:PYTHONPATH = '.'`):
+
+```sh
+export PYTHONPATH=.
+python tests/live --list
+python tests/live --bot-a ../a.txt --bot-b ../b.txt --server 123            # everything but "interactive"
+python tests/live --bot-a ../a.txt --bot-b ../b.txt --server 123 gateway    # all that begin with "gateway."
+python tests/live --bot-a ../a.txt --bot-b ../b.txt --server 123 long-run --minutes 120 --seed 7
+python tests/live --bot-a ../a.txt --bot-b ../b.txt --server 123 interactive
+```
+
+`PYTHONPATH` decides which library is tested. To compare two of them, run the same command with `PYTHONPATH` set to another
+checkout. The first line of the output says which library and commit it was.
+
+A full run takes about 16 minutes plus `--minutes` (10 by default) and needs 37 logins of the first bot and 11 of the second
+one. The program first reads how many logins Discord still allows, says how many it needs, and refuses to use more than half
+of what is left. A run can need more than it says if a scenario fails.
+
+`interactive` needs a person who presses the buttons and uses the commands that it posts in `text-1`. It replaces the first
+bot's commands in the test server, so it refuses to run if there are any, and deletes its own at the end.
+
+## What it does in the server
+
+It creates a category `live-tests-…` with two text and two voice channels, uses only these, and deletes them at the end, also
+after an error or Ctrl+C. If the process is killed or the computer goes down, delete the category by hand. Events from other
+servers, other channels and other people are ignored. Nobody but administrators can join the voice channels.
+
+## Results
+
+Each scenario ends in one of these:
+
+- `passed`.
+- `failed`: the library did not do what the scenario expects, or left tasks, threads or sockets behind. `voice.new-session` is
+  known to fail: the library forgets its voice clients when a new session begins.
+- `differs`: Discord behaved differently than a model assumes. The output names the assumption and the spec.
+
+The exit code is 1 if something failed, 2 if the program could not start and 130 after Ctrl+C. `results/` has a folder for each
+run, with `summary.txt` and one trace for each scenario: a JSON object per line, with the time in seconds since the scenario
+began. The traces hold no tokens, message texts of other people, addresses or paths. IDs are replaced by short names.
+
+## How it works
+
+`proxy.py` stands between the library and Discord for the gateway, the voice websocket and voice UDP. It can cut a connection,
+close it with a code, stall it in either direction, delay or reorder messages and packets, and refuse new connections. The
+library itself isn't changed: the program wraps `HTTPClient.ws_connect` of its clients. From the proxy to Discord the
+connections use TLS with the usual certificate checks. HTTP requests don't go through the proxy.
+
+The program's own tests run every scenario against a small fake of Discord on 127.0.0.1. A plain `pytest` doesn't collect
+them:
+
+```sh
+pytest tests/live -o python_files='check_*.py'
+```
+
+## Assumptions
+
+This table comes from `assumptions.py`; `python tests/live/assumptions.py` prints it. The specs `http-ratelimit` and
+`voice-client-api` are on the branches `tla/…`. Assumptions that aren't about Discord are left out.
+
+| Assumption about Discord | Spec | Checked by | Not checked, or only in part |
+| --- | --- | --- | --- |
+| Discord accepts a RESUME at the default gateway. The fix for a dead resume URL depends on it. | gateway-client, shard-supervisor | gateway.resume-at-default | - |
+| Discord replays the missed events, then sends RESUMED. | ready-chunking | gateway.resume | - |
+| Close codes 1000 and 1001 from the client end the session. After 4000 or a lost connection it goes on. | gateway-client | gateway.sessions | - |
+| Discord answers a RESUME of a session that is gone with INVALID_SESSION. | gateway-client | gateway.sessions | - |
+| Discord answers a RESUME with a sequence number that is too high with close code 4007. | gateway-client | gateway.sessions | - |
+| Discord closes with 4009 if the session timed out, and wants a new one then. | gateway-client, shard-supervisor | gateway.close-codes | Only the library's side, with a 4009 from the proxy. How to make a real session time out like this isn't known. |
+| Discord answers a RESUME without a session ID with close code 4002. | gateway-client, shard-supervisor | gateway.sessions | - |
+| Discord compresses payloads after an IDENTIFY with `compress: true` if the URL asks for no compression. | gateway-client | gateway.sessions | - |
+| Resuming elsewhere than at the resume URL leads to more disconnects. | gateway-client | - | Discord documents it without a number. It would take days with many sessions to measure. |
+| Discord closes a connection that sends more than 120 messages in 60 s. | gateway-client | - | Checking it means breaking the limit on purpose. |
+| A bot may IDENTIFY once in 5 s (`max_concurrency` is 1), so the shards of one bot start one after the other. | shard-supervisor | shards.drops | - |
+| Discord answers a request for all members with chunks that arrive in order on one connection. | ready-chunking | members.chunking | The order only shows in a server with more than 1000 members. |
+| Discord allows one request for all members per server in 30 s. It answers another one with RATE_LIMITED. | ready-chunking | members.chunking | - |
+| A request for members can get lost if the connection breaks before the answer. Nobody has observed it. | ready-chunking | members.lost-request | One try per run. That it wasn't lost once doesn't show that it can't be. |
+| A chunk may be older than an event that came before it. | ready-chunking | - | Somebody would have to join or change in the same moment, and two bots can't do that. |
+| The state event and the server event of a join or a move can come in either order. | voice-client-api, dave-session | voice.moves, voice.events | The order is recorded each time. If only one order shows, the other one may still happen. |
+| State events arrive in the order in which things happened, and so do server events. A leave doesn't overtake them. | voice-client-api | voice.events | - |
+| A move to another channel always brings one state event and one server event. | voice-client-api | voice.moves | - |
+| Joining the channel the bot is in already brings a state event but no server event. | voice-client-api | voice.events | - |
+| Leaving when the bot isn't in voice brings nothing. | voice-client-api | voice.events | - |
+| After a move Discord may or may not close the old voice websocket. | voice-client-api | voice.moves | The close codes are in the trace. |
+| A server event can come without an endpoint, and another one follows. | voice-client-api | - | It happens when a voice server fails. A bot can't cause that. |
+| If the bot keeps asking, an answer to IP discovery gets through. | socket-reader | voice.play | - |
+| The voice server follows the protocol text: a change is announced, both sides get ready, then it is executed. | dave-session | dave.rejoin | - |
+| The external sender is the same for a whole voice connection. It may come before the session description. | dave-session | dave.rejoin | - |
+| The server adds a client again when it sends a new key package. | dave-session | dave.rejoin | - |
+| Proposals go only to clients that the server counts as members, or to all before the first group exists. | dave-session | dave.rejoin | - |
+| After it announced a new group, the server doesn't use a key package from before. | dave-session | - | The server doesn't say which key package it used, and only an upgrade in mid-call would show it. |
+| What the server does with a key package that arrives while an earlier one is committed: revoke or finish the old one. | dave-session | - | It takes two key packages within one round trip, with a commit between them. That can't be timed from outside. |
+| When the state event of a move is late, the server tries to add the client at most twice before it arrives. | dave-session | - | The server's delays can't be controlled from outside. |
+| A call is downgraded with a numbered transition, and upgraded with a new epoch and another one. | dave-session | - | It needs a client without DAVE in the call. The library always offers DAVE. |
+| The token counts in the replies are right: each request of a window takes one. | http-ratelimit, webhook-ratelimit | http.burst, webhooks.burst | - |
+| A window has a fixed end, which every reply of the window names. | http-ratelimit | http.burst, webhooks.burst | - |
+| `X-RateLimit-Reset` minus `X-RateLimit-Reset-After` is Discord's time when it answered. | http-ratelimit | http.burst, http.shared-bucket | - |
+| A reply with `X-RateLimit-Remaining` always has `X-RateLimit-Reset-After` too, as a finite number. | http-ratelimit, webhook-ratelimit | http.burst, http.shared-bucket, webhooks.burst | - |
+| Different routes can share a bucket. Each channel has its own. | http-ratelimit | http.shared-bucket | - |
+| A 429 from Discord has a `Via` header and a JSON body with a finite `retry_after`. | http-ratelimit, webhook-ratelimit | http.burst, http.shared-bucket, webhooks.burst | Only if a 429 comes. None is caused on purpose. |
+| A bot has a global limit, and a 429 says if it was that one. | http-ratelimit | - | Reaching it takes a flood of requests. |
+| A connection can break after Discord handled the request. | http-ratelimit, webhook-ratelimit, interaction-response | - | HTTP doesn't go through the proxy, so nothing can break it at the right moment. |
+| The times of messages never go back. | command-concurrency | messages.commands | - |
+| An edit brings MESSAGE_UPDATE, which can come before or after the reply to the request. | view-store | messages.basic | - |
+| Within 3 s, Discord refuses a second response to an interaction with code 40060. | interaction-response | interactive | - |
+| After 3 s, Discord refuses a response with 40060 if there was one before, or with 10062. The model has both. | interaction-response | interactive | - |
+| The first follow-up after a defer is private exactly if the defer was. | interaction-response | interactive | - |
+| Updates of replies to commands and clicks carry the deprecated field `interaction`. | view-store | interactive | - |
+| Follow-ups work for 15 minutes after an interaction. | interaction-response | - | The person would have to wait that long. |
+| Discord may deliver an interaction twice. | interaction-response | interactive | It is reported if it happens. Nothing can make it happen. |
+| Discord delivers the events of one user in order. | view-store | - | The program doesn't know in which order a person really clicked. |
