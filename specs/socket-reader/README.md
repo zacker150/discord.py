@@ -66,7 +66,7 @@ it, `select()` is used, with its limit.
 
 ## The library with the fixes
 
-The library has none of these fixes.
+A pull request of its own brings each of these fixes.
 
 ## Properties
 
@@ -88,7 +88,7 @@ The library has none of these fixes.
 |---|---|---|---|---|
 | `SocketReader` | all fixed: two sockets, two voice servers | passes | 740,169 | 25 min 24 s |
 | `OneSocket` | all fixed: one socket, three listener calls | passes | 133,610 | 5 min 16 s |
-| `Safety` | all fixed: also a second listener and audio. The first four properties only. | passes | 14,095,389 | 29 min 44 s |
+| `Safety` | all fixed: also a second listener and audio. Only `NoSpin`, `EveryListenerGetsIt`, `OwnAnswer` and `TypeOK`. | passes | 14,095,389 | 29 min 44 s |
 | `AsWritten` | nothing fixed | `NoSpin` fails | 10,742 | 30 s |
 | `StartupReset_Stop` | all but `StartupReset` | `ReaderEnds` fails | 48,838 | 38 s |
 | `StartupReset_Resume` | all but `StartupReset` | `DiscoveryFinishes` fails | 48,838 | 40 s |
