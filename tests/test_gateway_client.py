@@ -589,6 +589,93 @@ async def test_connection_is_closed_if_a_reply_fails(world, monkeypatch, errno):
     await closed(client, task)
 
 
+# CloseStepRaises: closing stops halfway if a cleanup raises
+
+
+@pytest.mark.asyncio
+async def test_closing_goes_on_if_a_cleanup_raises(world):
+    async def fail():
+        raise ValueError('unload failed')
+
+    client = world.client()
+    await clean_up_with(client, fail)
+    task, connection = await world.connected(client)
+
+    with pytest.raises(ValueError, match='unload failed'):
+        await close(client)
+
+    await ended(task, 'start() to return')  # the error was for the caller of close()
+    await until(lambda: connection.closed, 'the connection to close')
+    assert connection.conn.client_code == 1000
+    assert all(session.closed for session in world.http_sessions)
+    assert not client.is_ready()
+
+
+@pytest.mark.asyncio
+async def test_closing_goes_on_if_it_is_cancelled(world, monkeypatch):
+    # The network stalls while the client answers Discord. Then every task is cancelled, as at the end of asyncio.run()
+    client, gate = world.client(), world.gate()
+    task, connection = await world.connected(client)
+    send_str = aiohttp.ClientWebSocketResponse.send_str
+
+    async def stall(self, *args, **kwargs):
+        await gate()
+        return await send_str(self, *args, **kwargs)
+
+    monkeypatch.setattr(aiohttp.ClientWebSocketResponse, 'send_str', stall)
+    await send(connection, HEARTBEAT)
+    await gate.reached()
+    connection.pause()
+    closing = asyncio.create_task(client.close())
+    await settle()
+    assert not closing.done()  # it waits for Discord's close frame
+
+    client._closing_task.cancel()
+    await until(closing.done, 'close() to end')
+    assert closing.cancelled()
+    assert all(session.closed for session in world.http_sessions)
+    assert not client.is_ready()
+    gate.open()
+    await ended(task, 'start() to return')
+    await connection.abort()
+
+
+@pytest.mark.asyncio
+async def test_closing_goes_on_if_the_http_session_fails_to_close(world, monkeypatch):
+    client = world.client()
+    task, _ = await world.connected(client)
+    close_http = client.http.close
+
+    async def fail():
+        await close_http()
+        raise OSError('close failed')
+
+    monkeypatch.setattr(client.http, 'close', fail)
+    with pytest.raises(OSError, match='close failed'):
+        await close(client)
+    assert not client.is_ready()
+    await ended(task, 'start() to return')
+
+
+@pytest.mark.asyncio
+async def test_start_up_ends_if_a_cleanup_raises(world):
+    async def fail():
+        raise ValueError('unload failed')
+
+    client = world.client(guild_ready_timeout=1000.0)
+    await clean_up_with(client, fail)
+    task = world.start(client)
+    await until(lambda: client._connection._ready_task, 'READY')
+    ready = client._connection._ready_task
+
+    with pytest.raises(ValueError, match='unload failed'):
+        await close(client)
+
+    await until(ready.done, 'the ready task to end')
+    assert not client.is_ready()
+    await ended(task, 'start() to return')
+
+
 # ThreadOutlivesLoop: the heartbeat thread waits forever for an event loop that is closed
 
 

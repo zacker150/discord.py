@@ -810,18 +810,22 @@ class Client:
             return await asyncio.shield(self._closing_task)
 
         async def _close():
-            await self._connection.close()
+            try:
+                await self._connection.close()
+            finally:
+                # Each of these can be cancelled, for example when asyncio.run() ends
+                try:
+                    if self.ws is not None and self.ws.open:
+                        await self.ws.close(code=1000)
+                finally:
+                    try:
+                        await self.http.close()
+                    finally:
+                        self._connection.stop()
+                        if self._ready is not MISSING:
+                            self._ready.clear()
 
-            if self.ws is not None and self.ws.open:
-                await self.ws.close(code=1000)
-
-            await self.http.close()
-
-            self._connection.stop()
-            if self._ready is not MISSING:
-                self._ready.clear()
-
-            self.loop = MISSING
+                        self.loop = MISSING
 
         self._closing_task = asyncio.create_task(_close())
         await asyncio.shield(self._closing_task)

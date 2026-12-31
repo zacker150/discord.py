@@ -8,7 +8,7 @@ described [below](#fixes), TLC finds no error within the limits listed under [Re
 
 So far, the library here has the fixes for `CloseCodeLost`, `BareFallbackUrl`, `HeartbeatReplyQueued`,
 `ThreadOutlivesLoop`, `PrivilegedLeavesOpen`, `CloseCalledTwice`, `OrphanConnection`, `DispatchAfterClose`,
-`CancelledClose` and `CloseWaitsForItself`.
+`CancelledClose`, `CloseWaitsForItself` and `CloseStepRaises`.
 
 ## How it works
 
@@ -134,7 +134,7 @@ The model's `Fix(...)` branches describe exactly these.
 | `CloseCodeLost` | `DiscordClientWebSocketResponse.close` remembers the first code and always sends that. A change in `poll_event` alone isn't enough: aiohttp's `receive()` can also be the one that closes. |
 | `HeartbeatReplyQueued` | Answer with `send_heartbeat`, which skips the limit, as the thread does. With `enable_debug_events`, `socket_raw_send` is still dispatched for the answer. |
 | `OrphanConnection` | Close the socket if `from_client` fails after opening it, and in `connect()`'s error branch. `from_client` sends the close frame and doesn't wait for the answer, because the failure may be a cancellation. |
-| `CloseStepRaises` | Put the rest of `_close` in a `finally`. |
+| `CloseStepRaises` | Put each later step of `_close` in a `finally`. It also runs if the closing itself is cancelled, as at the end of `asyncio.run()`. |
 | `IdentifyAtResumeUrl` | Forget the resume URL together with the session, and use it only after an attempt that logged in. |
 | `ThreadOutlivesLoop` | When waiting times out, stop if the loop is closed. |
 | `ReopenClosedConnector` | `HTTPClient.clear` also forgets the closed connector, if the library made it. With a closed connector from the user, logging in raises a `RuntimeError` that says to set a new one. |

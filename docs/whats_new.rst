@@ -263,6 +263,9 @@ Connecting, reconnecting and closing:
 - Finish closing the client if a task that waits for :meth:`Client.close` is cancelled,
   for example by :func:`asyncio.wait_for`. A cleanup that runs while the client closes
   can call :meth:`Client.close`, which returns at once there.
+- Finish closing the client if a cleanup raises, for example
+  :meth:`Translator.unload() <.app_commands.Translator.unload>`. :meth:`Client.close`
+  still raises the error.
 
 .. _vp2p7p1:
 
