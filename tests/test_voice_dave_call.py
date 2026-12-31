@@ -19,9 +19,12 @@ from fakes.voice import (
     COMMIT,
     CONNECT,
     DISCOVERY,
+    EPOCH,
+    EXECUTE,
     INVALID,
     KEY,
     PACKAGE,
+    PREPARE,
     PROPOSALS,
     SENDER,
     SESSION_DESCRIPTION,
@@ -483,3 +486,43 @@ async def test_sending_while_not_connected_does_not_blame_the_group(caplog):
         assert 'DAVE' not in caplog.text
         assert call.bot._dave_frames_dropped == 0
         assert call.bot.timestamp == timestamp + 960
+
+
+# --- A downgrade that the next upgrade overtakes ---------------------------
+
+
+async def downgrade_overtaken(call):
+    script(
+        call,
+        (PREPARE, {'transition_id': 3, 'protocol_version': 0}),
+        (EPOCH, {'epoch': 1, 'protocol_version': 1}),
+        (EXECUTE, {'transition_id': 3}),
+    )
+    await settled(call.link)
+
+
+@pytest.mark.asyncio
+async def test_downgrade_executed_after_the_next_upgrade_was_announced():
+    async with Call(legacy=True) as call:
+        link, group = await join(call)
+        link.push([call.rules.send(SENDER, group.mls.sender)])
+        await downgrade_overtaken(call)
+        await admit(link, group, 4)
+        assert transitions(link, INVALID) == []
+        assert call.bot.dave_protocol_version == 1
+        assert await heard(call, group) == 'heard'
+
+
+@pytest.mark.asyncio
+async def test_bot_recovers_from_a_damaged_welcome_after_an_overtaken_downgrade():
+    async with Call(legacy=True) as call:
+        link, group = await join(call)
+        link.push([call.rules.send(SENDER, group.mls.sender)])
+        await downgrade_overtaken(call)
+        packages = len(key_packages(link))
+        link.push(group.admit(4, corrupt=True))
+        await settled(link)
+        assert transitions(link, INVALID) == [4]
+        assert len(key_packages(link)) == packages + 1
+        await admit(link, group, 5)
+        assert await heard(call, group) == 'heard'

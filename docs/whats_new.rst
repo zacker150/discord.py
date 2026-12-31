@@ -47,6 +47,8 @@ validated for DAVE and emits a warning at import.
   call was encrypted, or a new one while the client was in the group.
 - Never send a frame without DAVE when the client is moved or disconnected while
   playing. Frames sent while not connected are dropped.
+- Forget announced transitions when a new DAVE group is created. An old downgrade
+  executed after that turned off encryption for a call that needs it.
 
 Task loops:
 
