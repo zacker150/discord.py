@@ -9,7 +9,7 @@ import pytest
 
 from fakes import clock, http
 from fakes.clock import until
-from state_world import OTHER_SHARD, World
+from state_world import BIG, OTHER_SHARD, World
 
 GUILD_GAP = 0.5  # After this long without another guild, the client is ready
 
@@ -56,3 +56,15 @@ async def test_shards_become_ready_when_one_starts_over():
         await w.until(w.client.is_ready)
         assert w.count('shard_ready', 0) == w.count('shard_ready', 1) == 1
         assert w.count('guild_available', 1) == w.count('guild_available', OTHER_SHARD) == 1
+
+
+@pytest.mark.asyncio
+async def test_guild_that_arrives_late():
+    async with Online(1, 2) as w:
+        await w.up(1, members=BIG)
+        await w.until(w.requests)
+        await asyncio.sleep(1)
+        await w.up(2)
+        await w.answer(w.requests()[0])
+        await w.until(w.client.is_ready)
+        assert w.count('guild_available', 1) == w.count('guild_available', 2) == 1

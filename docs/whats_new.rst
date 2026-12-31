@@ -138,6 +138,8 @@ Starting up and loading members:
 
 - Keep starting the other shards when one of them gets a new session before
   :func:`on_ready`.
+- Dispatch the event of a guild that arrives while the members of others load, and
+  load its members. The guild was ignored.
 
 .. _vp2p7p1:
 

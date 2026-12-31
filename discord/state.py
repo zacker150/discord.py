@@ -612,16 +612,21 @@ class ConnectionState(Generic[ClientT]):
                 try:
                     guild = await asyncio.wait_for(self._ready_state.get(), timeout=self.guild_ready_timeout)
                 except asyncio.TimeoutError:
-                    break
+                    # A guild can arrive at the same moment
+                    if self._ready_state.empty():
+                        # From here on parse_guild_create handles new guilds itself
+                        del self._ready_state
+                        break
+                    guild = self._ready_state.get_nowait()
+
+                if self._guild_needs_chunking(guild):
+                    future = await self.chunk_guild(guild, wait=False)
+                    states.append((guild, future))
                 else:
-                    if self._guild_needs_chunking(guild):
-                        future = await self.chunk_guild(guild, wait=False)
-                        states.append((guild, future))
+                    if guild.unavailable is False:
+                        self.dispatch('guild_available', guild)
                     else:
-                        if guild.unavailable is False:
-                            self.dispatch('guild_available', guild)
-                        else:
-                            self.dispatch('guild_join', guild)
+                        self.dispatch('guild_join', guild)
 
             for guild, future in states:
                 timeout = self._chunk_timeout(guild)
@@ -635,12 +640,6 @@ class ConnectionState(Generic[ClientT]):
                     self.dispatch('guild_available', guild)
                 else:
                     self.dispatch('guild_join', guild)
-
-            # remove the state
-            try:
-                del self._ready_state
-            except AttributeError:
-                pass  # already been deleted somehow
 
         except asyncio.CancelledError:
             pass
@@ -1907,16 +1906,21 @@ class AutoShardedConnectionState(ConnectionState[ClientT]):
                 try:
                     guild = await asyncio.wait_for(self._ready_states[shard_id].get(), timeout=self.guild_ready_timeout)
                 except asyncio.TimeoutError:
-                    break
+                    # A guild can arrive at the same moment
+                    if self._ready_states[shard_id].empty():
+                        # From here on parse_guild_create handles new guilds itself
+                        del self._ready_states[shard_id]
+                        break
+                    guild = self._ready_states[shard_id].get_nowait()
+
+                if self._guild_needs_chunking(guild):
+                    future = await self.chunk_guild(guild, wait=False)
+                    states.append((guild, future))
                 else:
-                    if self._guild_needs_chunking(guild):
-                        future = await self.chunk_guild(guild, wait=False)
-                        states.append((guild, future))
+                    if guild.unavailable is False:
+                        self.dispatch('guild_available', guild)
                     else:
-                        if guild.unavailable is False:
-                            self.dispatch('guild_available', guild)
-                        else:
-                            self.dispatch('guild_join', guild)
+                        self.dispatch('guild_join', guild)
 
             for guild, future in states:
                 timeout = self._chunk_timeout(guild)
@@ -1930,12 +1934,6 @@ class AutoShardedConnectionState(ConnectionState[ClientT]):
                     self.dispatch('guild_available', guild)
                 else:
                     self.dispatch('guild_join', guild)
-
-            # remove the state
-            try:
-                del self._ready_states[shard_id]
-            except KeyError:
-                pass  # already been deleted somehow
 
         except asyncio.CancelledError:
             pass
