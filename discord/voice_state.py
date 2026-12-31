@@ -206,6 +206,8 @@ class ConnectionFlowState(Enum):
 class VoiceConnectionState:
     """Represents the internal state of a voice connection."""
 
+    # Set once by disconnect(), before it awaits anything. From then on, nothing may join voice again.
+    _closed: bool = False
     _cleaned_up: bool = False
     _connector: Optional[asyncio.Task] = None
 
@@ -565,8 +567,6 @@ class VoiceConnectionState:
             await self._wait_until(lambda: self._runner is not None or self._cleaned_up)
         except asyncio.CancelledError:
             # Nobody else will clean up.
-            if self._connector:
-                self._connector.cancel()
             await self.disconnect()
             raise
 
@@ -626,9 +626,12 @@ class VoiceConnectionState:
         if not force and not self.is_connected():
             return
 
-        # It may be reconnecting, which would bring us back.
-        if cleanup and self._runner and not self._inside_runner():
-            self._runner.cancel()
+        if cleanup:
+            self._closed = True
+            # They would bring us back.
+            for task in (self._runner, self._connector):
+                if task is not None and task is not asyncio.current_task():
+                    task.cancel()
 
         try:
             try:
@@ -838,6 +841,8 @@ class VoiceConnectionState:
         self.state = ConnectionFlowState.got_ip_discovery
         while self.ws.secret_key is None:
             await self.ws.poll_event()
+        if self._closed:
+            raise ClientException('Disconnected from voice while connecting.')
         # Reconnecting leaves voice first. Having heard about that mustn't make the next close look like a kick.
         self._disconnected.clear()
         self._expecting_disconnect = False
@@ -850,7 +855,7 @@ class VoiceConnectionState:
 
     async def _poll_voice_ws(self, reconnect: bool) -> None:
         backoff = ExponentialBackoff()
-        while True:
+        while not self._closed:
             try:
                 await self.ws.poll_event()
             except asyncio.CancelledError:
@@ -912,7 +917,7 @@ class VoiceConnectionState:
                 await asyncio.sleep(1.0)
 
     async def _reconnect_until_connected(self, backoff: ExponentialBackoff) -> None:
-        while True:
+        while not self._closed:
             retry = backoff.delay()
             _log.info('Reconnecting to voice in %.2fs.', retry)
             await asyncio.sleep(retry)

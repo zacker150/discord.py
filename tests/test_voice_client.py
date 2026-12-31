@@ -20,7 +20,7 @@ import pytest
 pytest.importorskip('nacl')
 pytest.importorskip('davey')
 
-from discord import ConnectionClosed, VoiceClient
+from discord import ClientException, ConnectionClosed, VoiceClient
 from discord.backoff import ExponentialBackoff
 from discord.gateway import DiscordVoiceWebSocket, VoiceKeepAliveHandler
 from discord.voice_state import ConnectionFlowState, SocketReader, VoiceConnectionState
@@ -357,6 +357,30 @@ async def test_a_move_does_not_end_connect():
         discord.gates['handshake'].set()
         assert await outcome(joining) is None  # Nobody cancelled it.
         assert discord.served(discord.registered)
+
+
+# --- joining --------------------------------------------------------------------
+
+
+@pytest.mark.parametrize('during', ['retry', 'open'])
+@fake_clock
+async def test_disconnecting_ends_the_first_join(during):
+    async with Discord() as discord:
+        if during == 'retry':
+            discord.plan.append(4006)
+        else:
+            discord.gates['open'].clear()
+        joining = asyncio.ensure_future(outcome(discord.a.connect(timeout=5)))
+        if during == 'retry':
+            await soon(lambda: discord.ops == [A, None])
+        else:
+            await soon(lambda: discord.registered and discord.registered._connection.state.name == 'got_both_voice_updates')
+        await discord.registered.disconnect(force=True)
+        discord.gates['open'].set()
+        discord.ops.clear()
+        await asyncio.sleep(2.2)
+        assert A not in discord.ops
+        assert joining.done()
 
 
 # --- evict ----------------------------------------------------------------------
@@ -736,6 +760,22 @@ async def send_numbered(discord):
 # --- Other orders and errors ----------------------------------------------------
 
 
+@pytest.mark.parametrize('during', ['open', 'handshake'])
+@fake_clock
+async def test_a_kick_while_joining(during):
+    async with Discord() as discord:
+        discord.gates[during].clear()
+        joining = asyncio.ensure_future(outcome(discord.a.connect(timeout=30)))
+        await soon(lambda: discord.ops)
+        await quiet(discord)
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        discord.kick()
+        assert isinstance(await joining, ClientException)
+        assert loop.time() - started < 0.1
+        await nothing_left(discord)
+
+
 @pytest.mark.parametrize('what', ['join', 'open', 'leave', 'close', 'stop'])
 @pytest.mark.parametrize('error', [ConnectionResetError('down'), RuntimeError('bug')])
 @fake_clock
@@ -806,6 +846,29 @@ async def test_a_failing_subclass_does_not_hang_connect(method):
         assert discord.registered is None
         await settle()
         assert isinstance(connections[0]._connector.exception(), RuntimeError)  # asyncio logs it.
+
+
+@fake_clock
+async def test_a_client_that_gives_up_closes_its_websocket():
+    async with Discord() as discord:
+        discord.closes_sockets = False
+        discord.gates['handshake'].clear()
+        discord.gates['close'].clear()
+        joining = asyncio.ensure_future(outcome(discord.a.connect(timeout=0.2)))
+        await soon(lambda: discord.links)
+        close, finished = discord.link.close, []
+
+        async def close_and_note(code):
+            await close(code)
+            finished.append(code)
+
+        discord.link.close = close_and_note
+        await soon(lambda: discord.ops == [A, None])
+        await settle()
+        discord.gates['close'].set()
+        assert isinstance(await joining, asyncio.TimeoutError)
+        await nothing_left(discord)
+        assert finished
 
 
 # --- Other clients --------------------------------------------------------------
