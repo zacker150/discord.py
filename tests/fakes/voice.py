@@ -619,8 +619,13 @@ class VoiceRules:
     def wanted(self, ssrc):
         return self.wants.get(str(ssrc), self.wants.get('any', 100)) > 0
 
+    def expects(self, address):
+        """Is this where the bot of the current connection sends its audio from?"""
+        return self.authenticated and self.generation == self.place.generation and self.source == address
+
     def udp(self, packet, address):
         """Return a discovery response, a close, or nothing for an accepted audio packet."""
+        packet = bytes(packet)  # discord.py sends a bytearray
         self.datagrams.append(packet)
         if packet[:1] == b'\0':
             if len(packet) != DISCOVERY.size:
@@ -632,7 +637,7 @@ class VoiceRules:
             port = self.sees_port if self.sees_port is not None else source
             self.candidates[ip, port] = address
             return [DISCOVERY.pack(2, 70, self.ssrc, ip.encode('ascii'), port)]
-        if not self.authenticated or self.generation != self.place.generation or self.source != address:
+        if not self.expects(address):
             self.dropped.append((packet, address))
             return []
         if not self.speaking:
@@ -819,6 +824,8 @@ class Link:
         self.close_code = None
         self.ended = asyncio.Event()
         self.received, self.sent, self.pending = [], [], []
+        self.early = []  # audio that arrived before SPEAKING
+        self.left = False  # The bot closed the websocket, so everything it sent has arrived.
         self.processor = None
         self.allocation = server.place.generation
         if server.owner is not None:
@@ -867,6 +874,10 @@ class Link:
             return
         try:
             self.push(self.server.rules.receive(raw))
+            if self.early and self.server.rules.speaking:
+                early, self.early = self.early, []
+                for packet, address in early:
+                    self.server.datagram_received(packet, address)
             if self.authenticated:
                 self.server.place.link = self
         except Exception as exc:
@@ -950,6 +961,7 @@ class Link:
 
     async def close(self, code=1000):
         if self.close_code is None:
+            self.left = not self.ended.is_set()
             self.end(code)
             self.close_code = self.terminal.code
             await self.server.gates['close'].wait()
@@ -987,6 +999,7 @@ class VoiceServer(asyncio.DatagramProtocol):
         self.errors, self.expected = [], []
         self.delayed, self.incoming = collections.deque(), asyncio.Queue()
         self.asked = asyncio.Event()
+        self.judging = set()
 
     @property
     def link(self):
@@ -1031,10 +1044,12 @@ class VoiceServer(asyncio.DatagramProtocol):
     async def shutdown(self):
         for gate in self.gates.values():
             gate.set()
+        if self.judging:
+            await asyncio.wait(self.judging, timeout=0.1)  # A bot that doesn't read may never answer.
         for link in self.links:
             link.end(1000)
         processors = (link.processor for link in self.links if link.processor)
-        results = await asyncio.gather(*processors, return_exceptions=True)
+        results = await asyncio.gather(*processors, *self.judging, return_exceptions=True)
         self.errors.extend(error for error in results if isinstance(error, Exception))
         if hasattr(self, 'session'):
             await self.session.close()
@@ -1080,6 +1095,13 @@ class VoiceServer(asyncio.DatagramProtocol):
 
     def datagram_received(self, data, addr):
         try:
+            if data[:1] != b'\0' and self.owner and self.rules.expects(addr) and not self.rules.speaking:
+                self.owner.early.append((data, addr))
+                if len(self.owner.early) == 1:
+                    task = asyncio.ensure_future(self.judge(self.owner))
+                    self.judging.add(task)
+                    task.add_done_callback(self.judging.discard)
+                return
             for reply in self.discovery(data, addr):
                 if isinstance(reply, Close):
                     if self.owner is not None:
@@ -1088,6 +1110,24 @@ class VoiceServer(asyncio.DatagramProtocol):
                     self.deliver(reply, addr)
         except Exception as exc:
             self.errors.append(exc)
+
+    async def judge(self, link):
+        """Audio came before SPEAKING. Is that the bot's mistake?
+
+        UDP can overtake the websocket. But the websocket keeps its order: what the bot sent there before the
+        audio arrives before its answer to a ping that is sent now. A close by the bot comes last, too.
+        """
+        await link.seen()
+        early, link.early = link.early, []
+        if not early:
+            return
+        if link.ended.is_set() and not link.left:
+            self.rules.dropped.extend(early)  # Nobody knows if SPEAKING was on its way.
+            return
+        if self.owner is link:
+            link.push(self.rules.reject(4020, 'audio before speaking'))
+        else:
+            self.place.violations.append('4020 audio before speaking')
 
     def say(self, packet, *, ssrc=None):
         if (
@@ -1158,6 +1198,7 @@ class VoiceServer(asyncio.DatagramProtocol):
             if not link.ended.is_set():
                 raise
         finally:
+            link.left = not link.ended.is_set() and ws.close_code not in (None, 1006)
             link.end(ws.close_code or 1000)
             # aiohttp 3.7 wakes the reader before sending the server's close frame.
             if link.close_code is None:

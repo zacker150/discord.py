@@ -353,7 +353,7 @@ def test_transport(mode):
     r = session(legacy=True, peer_version=0, aes=True)
     schema(r.receive(select(mode))[0])
     assert speak(r) == []
-    assert r.udp(packet, addr) == []
+    assert r.udp(bytearray(packet), addr) == []  # as discord.py sends it
     assert r.audio == [b'hello'] and r.nonces == [packet[-4:]]
     assert r.udp(packet[:-4] + bytes(4), addr) == [Close(4020)]
     for mask in (None, 0, 1):

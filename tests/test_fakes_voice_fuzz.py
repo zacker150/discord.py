@@ -182,7 +182,7 @@ async def exchange(memory, reverse, nonce, port):
     async with Call(memory=memory, sees_port=port, place=Placement(state_first=not reverse)) as call:
         link = await call.join()
         await call.state.ws.send_as_json({'op': 3, 'd': dict(t=nonce, seq_ack=-1)})
-        await asyncio.wait_for(until(lambda: any(f.op == 6 for f in link.sent)), 10)
+        await asyncio.wait_for(until(lambda: any(f.op == 6 and f.data['t'] == nonce for f in link.sent)), 10)
         assert call.bot.is_connected() and call.rules.speaking == [0]
         assert not call.place.violations and call.rules.chosen is not None
         return (

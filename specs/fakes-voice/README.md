@@ -24,7 +24,10 @@ A transport-only call takes **both** `legacy=True, peer_version=0`. Setting only
 The in-memory option `Call(memory=True)` goes through the same gateway dispatch,
 voice JSON and binary handlers. It substitutes the discovery round trip for
 discord.py's UDP I/O. In memory, `say` delivers to registered packet listeners
-on the event loop. Real RTP playback uses the loopback adapter. Set `hold`
+on the event loop. The bot's own audio isn't carried in memory: its UDP socket
+leads nowhere, and discord.py drops the packets. Use loopback, or replace
+`call.state.send_packet` with a function that passes each packet to
+`loop.call_soon_threadsafe(call.datagram_received, packet, call.rules.source)`. Set `hold`
 and call `arrive(event)` on entries of `pending` to choose exact order. Use
 `queue(place.join(101))` for a move by somebody else,
 `queue([place.allocate(None)])` for a lost server and `queue(place.join(None))`
@@ -86,7 +89,7 @@ identifies scope limits. The short quoted field or phrase locates each rule.
 | U2 | V Establishing a Voice UDP Connection “once” | Select UDP at most once per session, even after resume. A duplicate gives 4006, unknown protocol 4012. | TLC |
 | U3 | V Transport Encryption Modes “secret_key” | Offer XChaCha20-Poly1305, optionally AES-256-GCM. Reject unavailable and retired modes with 4016. Return chosen mode, 32 bytes and DAVE version. | Schema |
 | U4 | V Transport Encryption and Sending Voice “RTP” | Authenticate the variable header, strip the incremental four-byte nonce, and decrypt transport audio. Check version, payload type and SSRC. | Fuzz |
-| S1 | V Speaking “delay” | Require a speaking message before audio. Accept masks 0–7. Bot delay is zero. Invalid SSRC disconnects. | TLC |
+| S1 | V Speaking “delay” | Require a speaking message before audio. A server on loopback can get the audio first although the bot sent it later, so it keeps early audio until the bot has answered a ping. Accept masks 0–7. Bot delay is zero. Invalid SSRC disconnects. | TLC |
 | S2 | V Media Sink Wants “any” | From v5 after Ready, replace the map. Default all, range 0–100, zero blocks the SSRC. | Conformance |
 | S3 | V Speaking “user_id”, D Voice Gateway Opcodes “user_ids” | Peer speaking identifies user and stream. Connect lists users and disconnect names one. | Schema |
 | R1 | V Resuming Voice Connection “Resumed” | Resume authenticates a live session. Opcode 9 has null data and retains selection. Failure requires a fresh connection. | TLC |
@@ -313,7 +316,7 @@ the named properties in isolation from `Contracts`. The combined mutation
 violates `EventOrder`. All 19 independent action substitutions fail
 `Contracts`, including lost outputs, unexpected updates and missing
 rejections. The Python runner changes one source fragment per case and
-first runs each targeted test on the unchanged module. Its 141 substitutions
+first runs each targeted test on the unchanged module. Its 149 substitutions
 include four divergent replay histories or observations, a fresh nonce,
 and 27 applicable behaviors from a separate 40-case set. The other 13 target
 removed controls. The mutation results only cover those substitutions.

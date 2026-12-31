@@ -62,6 +62,14 @@ EDITS = [
     ('U4', 'strict_wire', 'or packet[1] != 120', 'or packet[1] != 121'),
     ('U4', 'strict_wire', 'if self.last_nonce is not None and', 'if False and'),
     ('S1', 'complete_graph', 'if not self.speaking:', 'if False:'),
+    ('S1', 'audio_overtakes_speaking', 'self.rules.expects(addr) and not self.rules.speaking:', 'False:'),
+    ('S1', 'audio_overtakes_speaking', 'await link.seen()\n        early', 'early'),
+    ('S1', 'audio_overtakes_speaking', 'for packet, address in early:', 'for packet, address in []:'),
+    ('S1', 'audio_without_speaking', "link.push(self.rules.reject(4020, 'audio before speaking'))", 'pass'),
+    ('S1', 'audio_without_speaking_until_the_end', "self.place.violations.append('4020 audio before speaking')", 'pass'),
+    ('S1', 'audio_without_speaking_until_the_end', 'if link.ended.is_set() and not link.left:', 'if False:'),
+    ('S1', 'transport', 'packet = bytes(packet)', 'pass'),
+    ('seen', 'link_seen', 'self.reading and self.outbox.empty()', 'self.outbox.empty()'),
     ('S1', 'strict_wire', "data['ssrc'] != self.ssrc", 'False'),
     ('S1', 'strict_wire', '0 <= mask <= 7', '0 <= mask <= 8'),
     ('S1', 'strict_wire', "data['delay'] != 0", 'False'),
@@ -125,7 +133,7 @@ EDITS = [
         'and self.authenticated and self.heartbeat_timeout is not None',
     ),
     ('M26', 'policy', 'if code in (4006, 4009, 4014, 4021, 4022):', 'if code in (4006, 4014, 4021, 4022):'),
-    ('M28', 'media', 'or self.generation != self.place.generation or self.source', 'or False or self.source'),
+    ('M28', 'media', 'and self.generation == self.place.generation and self.source', 'and self.source'),
     ('M29', 'media', 'if self.mode == AES:', 'if self.mode == AES and len(self.audio) == 0:'),
     ('M30', 'history', 'self.acked = absolute', 'self.acked = 0 if self.sent > 500 else absolute'),
     (
@@ -258,7 +266,7 @@ EDITS = [
         'self.candidates[ip, port] = address',
         'if self.sees_port is not None: self.candidates[ip, port] = address',
     ),
-    ('udp_error', 'udp_error', 'self.errors.append(exc)\n\n    def say', 'pass\n\n    def say'),
+    ('udp_error', 'udp_error', 'self.errors.append(exc)\n\n    async def judge', 'pass\n\n    async def judge'),
     ('media_owner', 'say_requires_current_transport', 'or self.rules.generation != self.place.generation', 'or False'),
     ('held_writes', 'socket_gates', 'self.pending.clear()\n        self.outbox', 'self.outbox'),
 ]
@@ -280,6 +288,10 @@ def check(sources, name):
         in {
             'history',
             'policy',
+            'audio_overtakes_speaking',
+            'audio_without_speaking',
+            'audio_without_speaking_until_the_end',
+            'link_seen',
             'transition_history',
             'delivery',
             'host_change',
@@ -309,6 +321,10 @@ def check(sources, name):
         tests['test_identity'](name + '_id', dict(user=4004, session=4006, server=4011)[name])
     elif name == 'transport':
         tests['test_transport'](tests['MODE'])
+    elif name == 'link_seen':
+        asyncio.run(tests['test_link_seen'](memory=True))
+    elif name == 'audio_without_speaking':
+        asyncio.run(tests['test_audio_without_speaking'](late=False))
     elif name == 'cancel_exit':
         asyncio.run(tests['test_cancel_exit'](memory=True, move=True))
     elif name == 'wrong_discovery_port':
