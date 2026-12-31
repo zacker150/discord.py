@@ -1460,6 +1460,16 @@ async def test_failed_load_keeps_an_extension_that_setup_has_loaded(bot, ext):
     assert child is bot.extensions['ext_p.parts.child'] is sys.modules['ext_p.parts.child']
 
 
+async def test_failed_load_keeps_the_extension_and_not_its_module_from_before(bot, ext):
+    """ext_p.child was imported before. Then setup of ext_p loads it as an extension, and fails."""
+    ext('ext_p/__init__.py', '')
+    ext('ext_p/child.py', EMPTY)
+    importlib.import_module('ext_p.child')
+    ext('ext_p/__init__.py', "async def setup(bot):\n    await bot.load_extension('ext_p.child')\n    raise RuntimeError\n")
+    assert await outcome(bot.load_extension('ext_p')) == 'ExtensionFailed'
+    assert sys.modules['ext_p.child'] is bot.extensions['ext_p.child']
+
+
 async def test_extension_in_an_extension_that_is_being_loaded(bot, ext, gates):
     """ext_p is unloaded while ext_p.child is in setup and not listed yet."""
     gates.hold = {'load'}
