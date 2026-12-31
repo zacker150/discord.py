@@ -17,7 +17,7 @@ models in `specs/`, for authors of the test fakes, and for the design of the rat
 | [1](#1-many-limits-count-by-steps-not-by-windows) | Rate limits | A limit "resets" at `X-RateLimit-Reset`. | On many routes one request becomes free after every step. `Reset` is when *all* are free, and each request moves it. |
 | [2](#2-retry-after-is-not-the-time-to-wait) | 429 | Use the `Retry-After` header or `retry_after`. | They differ: 5 s and 0.917 s for the same 429. The body is right. |
 | [3](#3-one-route-can-have-several-limits) | Rate limits | A bucket header names the limit. | A route can have more limits that no header names until they are hit. |
-| [4](#4-a-wrong-resume-gives-invalid-session-not-a-close-code) | RESUME | A wrong sequence number closes with 4007. | Opcode 9 with `false`. The session is still there. |
+| [4](#4-a-wrong-resume-gives-invalid_session-not-a-close-code) | RESUME | A wrong sequence number closes with 4007. | Opcode 9 with `false`. The session is still there. |
 | [5](#5-a-session-forgets-events-that-count-as-delivered) | RESUME | Missed events are replayed. | Not after a RESUME that broke off: the same RESUME is refused then, and the events are lost. |
 | [6](#6-a-voice-server-can-close-with-4022-when-the-bot-only-moves) | Voice | After 4014 and 4022, don't reconnect. | Every move closes the old websocket with one of them. |
 
