@@ -1214,6 +1214,27 @@ async def test_wait_until_ready_from_before_close(world):
         await closed(client, task)
 
 
+# ReopenResumesOldSession: the reopened client resumes the session from before, so it never becomes ready
+
+
+@pytest.mark.asyncio
+async def test_reopened_client_starts_a_new_session(world):
+    client = world.client()
+    async with client:
+        task, _ = await world.connected(client)
+        await closed(client, task)
+    reopen(client)
+    world.gateway.sessions['1'].alive = True  # Discord hasn't noticed the end of the old session yet
+
+    world.server.plans.append(Plan(refuse=0))
+    async with client:
+        task = world.start(client)
+        second = await world.connection(2, logged_in=True)
+        assert login(second) == IDENTIFY
+        await world.ready(client, task)
+        await closed(client, task)
+
+
 # ClearDuringClose: clear() while the client is closing lets the old closing end the reopened client
 
 
