@@ -1251,3 +1251,36 @@ def test_limit_clock():
             assert limited() == [200, 200, 429]  # though the transport's clock stands still
     with Rest() as rest:
         assert limited() == [200, 200, 429] and limited() == [429] * 3
+
+
+def test_fault_for_one_route():
+    rest = Rest(limits=Limits())
+    hook = rest.webhook()
+    rest.plans.extend([Fault(502, only=('POST', '/webhooks/.*')), Fault(503, only=('*', HOOK)), Fault(500)])
+    assert call(rest, '/api/v10/users/@me')[0] == 500
+    assert call(rest, '/users/@me')[0] == 200
+    assert call(rest, '/webhooks/1', 'GET')[0] == 200
+    assert call(rest)[0] == 503
+    assert call(rest)[2]['id'] == hook['id']
+    with pytest.raises(AssertionError, match='Unused plans'):
+        rest.assert_clean()
+    assert call(rest, HOOK, 'POST', {'content': 'x'})[0] == 502
+    assert call(rest, HOOK, 'POST', {'content': 'x'})[0] == 204
+    rest.assert_clean()
+
+
+def test_slow_server():
+    async def scenario():
+        rest = Rest(limits=Limits(), delay=2)
+        rest.webhook()
+        rest.plans.extend([Fault(), Fault(delay=1)])
+        async with FakeSession(rest, headers=UA) as session:
+            took = []
+            for _ in range(4):
+                start = time.monotonic()
+                async with session.request('GET', 'https://discord.com' + HOOK):
+                    took.append(time.monotonic() - start)
+            assert took == [0, 1, 2, 2]
+            assert [request.at - rest.requests[0].at for request in rest.requests] == [0, 0, 1, 3]
+
+    clock.run(scenario())

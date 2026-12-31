@@ -50,13 +50,20 @@ class Bucket:
 
 @dataclass
 class Fault:
-    """A one-shot plan. An Event gate holds the reply after work. A script can supply any response triple."""
+    """A one-shot plan. An Event gate holds the reply after work. A script can supply any response triple.
+
+    It is for the next request, or for the next one that fits only=(method, full path regex), as in Rest.mount.
+    """
 
     kind: Any = None  # status, exception, triple, 'drop', 'reset', 'hang', 'html', 'type', 'json'
     after: bool = False
     gate: Any = None
     body_delay: float = 0
     delay: float = 0
+    only: Optional[tuple] = None
+
+    def fits(self, method, path):
+        return self.only is None or self.only[0] in (method, '*') and re.fullmatch(self.only[1], path) is not None
 
 
 @dataclass
@@ -284,6 +291,7 @@ class Rest:
 
     Give it the Gateways of the bots to let them log in with their tokens. Get Gateway Bot then has the
     URL and the session start limit of the calling bot's gateway instead of an unreachable address.
+    With delay each reply takes that many seconds after the work, unless a Fault says something else.
     """
 
     def __init__(
@@ -299,7 +307,9 @@ class Rest:
         save_quiet=True,
         ids=None,
         gateways=(),
+        delay=0,
     ):
+        self.delay = delay
         self.limits = limits if limits is not None else Limits.measured()
         if agent not in ('strict', 'allow'):
             raise ValueError(agent)
@@ -372,7 +382,12 @@ class Rest:
             if prefix:
                 version = prefix[1] or '6'
                 path = path[prefix.end() :]
-            plan = self.plans.popleft() if self.plans else Fault()
+            index = next((i for i, plan in enumerate(self.plans) if plan.fits(method, path)), None)
+            if index is None:
+                plan = Fault(delay=self.delay)
+            else:
+                plan = self.plans[index]
+                del self.plans[index]
             req = Exchange(
                 method,
                 path,
@@ -458,8 +473,8 @@ class Rest:
         public = path == '/gateway' or (hook and hook[2])
         if (mount[4] if mount else not public) and bot is None:
             return _error(401, 40001, 'Unauthorized')
+        told = {'bot': bot} if mount and mount[5] else {}
         if mount:
-            told = {'bot': bot} if mount[5] else {}
             return mount[2](m, path, deepcopy(req.query), deepcopy(req.body), now, files=deepcopy(req.files), **told)
         if m == 'GET':
             gateway = self.gateways.get(str(bot))
@@ -470,14 +485,14 @@ class Rest:
                         return 200, {}, dict(url=any_gateway.url)
                 return 200, {}, dict(url=GATEWAY)
             if path == '/gateway/bot':
-                url = gateway.url if gateway else GATEWAY
-                session_start = gateway.limit() if gateway else self.session_start
                 for field in ('total', 'remaining', 'reset_after', 'max_concurrency'):
-                    if type(session_start[field]) is not int:
+                    if type(self.session_start[field]) is not int:
                         raise ValueError(f'Expected integer session_start_limit.{field}')
                 if type(self.shards) is not int:
                     raise ValueError('Invalid gateway metadata')
-                return 200, {}, dict(url=url, shards=self.shards, session_start_limit=session_start)
+                if gateway:
+                    return 200, {}, dict(url=gateway.url, shards=self.shards, session_start_limit=gateway.limit())
+                return 200, {}, dict(url=GATEWAY, shards=self.shards, session_start_limit=self.session_start)
             if path == '/users/@me':
                 return 200, {}, payloads.user(bot, bot=True)
             if path in ('/applications/@me', '/oauth2/applications/@me'):
