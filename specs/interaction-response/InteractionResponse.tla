@@ -562,11 +562,11 @@ DeferIsTrue ==      \* a defer that returns: follow-ups work, and stay private
   \A t \in Tasks : out[t] = "ok" => /\ Defers(op[t]) => acc # No
                                     /\ op[t] = "pdefer" => acc = "pdefer"
 \* What goes on after a refusal, but would not as written, neither publishes
-\* something private nor uses up the
-\* private follow-up that another task was promised.
+\* something private (leak) nor uses up the private follow-up that another task
+\* was promised (thief).
 \* The exception is OneAnswerPerEvent's: a second delivery that takes the first
 \* one's private defer for its own.
-FallbackKeepsPrivate == leak => twin /\ intruder = "doubt"
+FallbackKeepsPrivate == leak \/ thief => twin /\ intruder = "doubt"
 \* An object whose requests all got clear answers never goes on after another
 \* object's response.
 DuplicateStaysSilent == intruder # "clean"

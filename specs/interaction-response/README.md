@@ -277,59 +277,60 @@ fault, a timeout, the passing of time, or a call by the other task.
 
 ## Results
 
-Every config gave the expected result. A failing run stops early, so its state count varies a little.
+Every config gives the expected result with TLC 1.8.0. A failing run stops early, so its state count varies. The times are from
+several configs running at once.
 
 | Config | What it checks | Expected and observed | Distinct states | Time |
 | --- | --- | --- | ---: | ---: |
-| `InteractionResponse` | every bug fixed; slash and hybrid commands | no error | 425,701 | 03min 46s |
-| `Privacy` | every bug fixed; private and public calls; hybrid commands | no error | 509,931 | 04min 32s |
-| `ContextMenu` | every bug fixed; context menus | no error | 67,712 | 58s |
-| `DuplicateEvent` | every bug fixed; Discord delivers the event twice; hybrid commands | no error | 209,363 | 05min 43s |
-| `LateUnknown` | every bug fixed; Discord answers 10062 after 3 seconds | no error | 260,776 | 06min 52s |
-| `UserCode` | every bug fixed; user code that catches errors and follows up; safety only | no error | 1,991,525 | 59s |
-| `DuplicateEveryCall` | every bug fixed; the event is delivered twice; public and private calls, all kinds of command; safety only | no error | 1,383,719 | 01min 07s |
-| `DuplicateUserCode` | every bug fixed; the event is delivered twice; user code that catches errors and follows up; safety only | no error | 2,064,234 | 01min 02s |
-| `LimiterToday` | every bug fixed, but not the limiter's; safety without `KnownIsRecorded` | no error | 294,070 | 11s |
-| `AsWrittenCoverage` | nothing fixed; only types and termination are checked, so the whole state space is visited | no error | 226,473 | 01min 08s |
+| `InteractionResponse` | every bug fixed; slash and hybrid commands | no error | 425,701 | 03min 34s |
+| `Privacy` | every bug fixed; private and public calls; hybrid commands | no error | 509,931 | 03min 53s |
+| `ContextMenu` | every bug fixed; context menus | no error | 67,712 | 22s |
+| `DuplicateEvent` | every bug fixed; Discord delivers the event twice; hybrid commands | no error | 209,363 | 01min 22s |
+| `LateUnknown` | every bug fixed; Discord answers 10062 after 3 seconds | no error | 260,776 | 02min 14s |
+| `UserCode` | every bug fixed; user code that catches errors and follows up; safety only | no error | 1,991,525 | 50s |
+| `DuplicateEveryCall` | every bug fixed; the event is delivered twice; public and private calls, all kinds of command; safety only | no error | 1,383,719 | 36s |
+| `DuplicateUserCode` | every bug fixed; the event is delivered twice; user code that catches errors and follows up; safety only | no error | 2,064,234 | 54s |
+| `LimiterToday` | every bug fixed, but not the limiter's; safety without `KnownIsRecorded` | no error | 294,070 | 10s |
+| `AsWrittenCoverage` | nothing fixed; only types and termination are checked, so the whole state space is visited | no error | 226,473 | 01min 30s |
 | `AsWrittenKeeps` | nothing fixed; the three properties that the code as written has and the fixes must keep | no error | 790,684 | 17s |
-| `AsWrittenUserCode` | nothing fixed; the two rules for going on after a refusal, with user code, one and two deliveries | no error | 1,927,597 | 41s |
-| `AsWritten` | nothing fixed (several properties fail; which one TLC meets first varies) | fails | 1,097 | 03s |
-| `MissingLostAck` | all but `LostAck` | fails `KnownIsRecorded` | 3,838 | 05s |
-| `MissingLostAckAnswer` | all but `LostAck` | fails `UserGetsAnswer` | 183,134 | 01min 03s |
-| `MissingRetryReported` | all but `RetryReported` | fails `DeferCarriesOn` | 3,936 | 02s |
-| `MissingSendRoute` | all but `SendRoute` | fails `SendNotLost` | 5,764 | 02s |
-| `MissingTypingRoute` | all but `TypingRoute` | fails `TypingNotRefused` | 4,233 | 02s |
-| `MissingInFlight` | all but `InFlight` | fails `RightException` | 12,684 | 02s |
-| `MissingHandlerTwice` | all but `HandlerTwice` | fails `HandlersRunOnce` | 16,474 | 10s |
-| `MissingOnErrorSkipped` | all but `OnErrorSkipped` | fails `GlobalHandlerHears` | 4,773 | 02s |
-| `MissingFailedFlag` | all but `FailedFlag` | fails `FlagIsRight` | 10,975 | 02s |
-| `MissingFailedFlagMenu` | all but `FailedFlag` | fails `FlagIsRight` | 12,651 | 12s |
-| `MissingDeleteNoise` | all but `DeleteNoise` | fails `DeleteIsQuiet` | 14,775 | 02s |
-| `LimitUserCodeAnswerLost` | every bug fixed; a limit of the design | fails `UserGetsAnswerAnyway` | 68,691 | 08s |
-| `LimitShownTwice` | every bug fixed; a limit of the design | fails `NeverTwice` | 9,899 | 02s |
-| `LimitLateUnknown` | every bug fixed; a limit of the design | fails `UserGetsAnswer` | 260,776 | 18s |
-| `LimitNeverPublic` | every bug fixed; a limit of the design | fails `NeverPublic` | 1,066 | 01s |
-| `LimitDuplicateAfterFault` | every bug fixed; a limit of the design | fails `OneAnswerPerEvent` | 8,480 | 02s |
-| `LimitDuplicateTakesPrivate` | every bug fixed; a limit of the design | fails `FallbackNeverPublic` | 133,574 | 04s |
-| `LimitPrivateAnswerHeldBack` | every bug fixed; a limit of the design | fails `UserGetsAnswerAnyway` | 164,953 | 14s |
-| `LimiterDelete` | every bug fixed, but not the limiter's | fails `DeleteEnds` | 31,047 | 05s |
-| `LimiterCall` | every bug fixed, but not the limiter's | fails `EveryCallReturns` | 19,124 | 04s |
-| `LimiterCommand` | every bug fixed, but not the limiter's | fails `CommandEnds` | 32,333 | 04s |
-| `LimiterForgets` | every bug fixed, but not the limiter's | fails `KnownIsRecorded` | 568 | 01s |
-| `MutantTrust40060` | every bug fixed, plus a wrong idea | fails `SuccessIsReal` | 1,821 | 01s |
-| `MutantAlwaysOurs` | every bug fixed, plus a wrong idea | fails `DuplicateStaysSilent` | 2,756 | 02s |
-| `MutantRefusalIsDoubt` | every bug fixed, plus a wrong idea | fails `DuplicateStaysSilent` | 65,236 | 03s |
-| `MutantPrivateCarriesOn` | every bug fixed, plus a wrong idea | fails `FallbackKeepsPrivate` | 26,106 | 03s |
-| `MutantEatsPrivateDefer` | every bug fixed, plus a wrong idea | fails `FallbackKeepsPrivate` | 156,978 | 04s |
-| `MutantAlwaysResponded` | every bug fixed, plus a wrong idea | fails `DuplicateStaysSilent` | 2,423 | 02s |
-| `MutantAlwaysRespondedPrivate` | every bug fixed, plus a wrong idea | fails `FallbackKeepsPrivate` | 6,009 | 02s |
-| `MutantRespondedAfterDefer` | every bug fixed, plus a wrong idea | fails `FallbackKeepsPrivate` | 14,434 | 02s |
-| `MutantDoneWhenLost` | every bug fixed, plus a wrong idea | fails `FallbackKeepsPrivate` | 52,994 | 03s |
-| `MutantDeferIsTrue` | every bug fixed, plus a wrong idea | fails `DeferIsTrue` | 4,369 | 01s |
-| `MutantMenuHearsChecks` | every bug fixed, plus a wrong idea | fails `MenuHandlerHearsMenu` | 364 | 04s |
-| `MutantGuessType` | every bug fixed, plus a wrong idea | fails `RecordedTypeIsRight` | 4,636 | 02s |
+| `AsWrittenUserCode` | nothing fixed; the two rules for going on after a refusal, with user code, one and two deliveries | no error | 1,927,597 | 38s |
+| `AsWritten` | nothing fixed (several properties fail; which one TLC meets first varies) | fails | 2,969 | 04s |
+| `MissingLostAck` | all but `LostAck` | fails `KnownIsRecorded` | 4,090 | 04s |
+| `MissingLostAckAnswer` | all but `LostAck` | fails `UserGetsAnswer` | 183,134 | 38s |
+| `MissingRetryReported` | all but `RetryReported` | fails `DeferCarriesOn` | 3,854 | 03s |
+| `MissingSendRoute` | all but `SendRoute` | fails `SendNotLost` | 4,502 | 03s |
+| `MissingTypingRoute` | all but `TypingRoute` | fails `TypingNotRefused` | 4,298 | 03s |
+| `MissingInFlight` | all but `InFlight` | fails `RightException` | 12,144 | 05s |
+| `MissingHandlerTwice` | all but `HandlerTwice` | fails `HandlersRunOnce` | 16,178 | 05s |
+| `MissingOnErrorSkipped` | all but `OnErrorSkipped` | fails `GlobalHandlerHears` | 3,935 | 05s |
+| `MissingFailedFlag` | all but `FailedFlag` | fails `FlagIsRight` | 9,706 | 04s |
+| `MissingFailedFlagMenu` | all but `FailedFlag` | fails `FlagIsRight` | 9,619 | 05s |
+| `MissingDeleteNoise` | all but `DeleteNoise` | fails `DeleteIsQuiet` | 16,304 | 04s |
+| `LimitUserCodeAnswerLost` | every bug fixed; a limit of the design | fails `UserGetsAnswerAnyway` | 68,691 | 18s |
+| `LimitShownTwice` | every bug fixed; a limit of the design | fails `NeverTwice` | 11,186 | 04s |
+| `LimitLateUnknown` | every bug fixed; a limit of the design | fails `UserGetsAnswer` | 260,776 | 58s |
+| `LimitNeverPublic` | every bug fixed; a limit of the design | fails `NeverPublic` | 778 | 04s |
+| `LimitDuplicateAfterFault` | every bug fixed; a limit of the design | fails `OneAnswerPerEvent` | 11,771 | 05s |
+| `LimitDuplicateTakesPrivate` | every bug fixed; a limit of the design | fails `FallbackNeverPublic` | 131,240 | 13s |
+| `LimitPrivateAnswerHeldBack` | every bug fixed; a limit of the design | fails `UserGetsAnswerAnyway` | 164,953 | 40s |
+| `LimiterDelete` | every bug fixed, but not the limiter's | fails `DeleteEnds` | 36,725 | 14s |
+| `LimiterCall` | every bug fixed, but not the limiter's | fails `EveryCallReturns` | 4,761 | 06s |
+| `LimiterCommand` | every bug fixed, but not the limiter's | fails `CommandEnds` | 8,039 | 07s |
+| `LimiterForgets` | every bug fixed, but not the limiter's | fails `KnownIsRecorded` | 121 | 03s |
+| `MutantTrust40060` | every bug fixed, plus a wrong idea | fails `SuccessIsReal` | 3,732 | 03s |
+| `MutantAlwaysOurs` | every bug fixed, plus a wrong idea | fails `DuplicateStaysSilent` | 3,837 | 04s |
+| `MutantRefusalIsDoubt` | every bug fixed, plus a wrong idea | fails `DuplicateStaysSilent` | 82,484 | 07s |
+| `MutantPrivateCarriesOn` | every bug fixed, plus a wrong idea | fails `FallbackKeepsPrivate` | 31,867 | 05s |
+| `MutantEatsPrivateDefer` | every bug fixed, plus a wrong idea | fails `FallbackKeepsPrivate` | 63,591 | 06s |
+| `MutantAlwaysResponded` | every bug fixed, plus a wrong idea | fails `DuplicateStaysSilent` | 2,150 | 02s |
+| `MutantAlwaysRespondedPrivate` | every bug fixed, plus a wrong idea | fails `FallbackKeepsPrivate` | 12,024 | 04s |
+| `MutantRespondedAfterDefer` | every bug fixed, plus a wrong idea | fails `FallbackKeepsPrivate` | 15,131 | 04s |
+| `MutantDoneWhenLost` | every bug fixed, plus a wrong idea | fails `FallbackKeepsPrivate` | 88,759 | 06s |
+| `MutantDeferIsTrue` | every bug fixed, plus a wrong idea | fails `DeferIsTrue` | 5,052 | 02s |
+| `MutantMenuHearsChecks` | every bug fixed, plus a wrong idea | fails `MenuHandlerHearsMenu` | 204 | 02s |
+| `MutantGuessType` | every bug fixed, plus a wrong idea | fails `RecordedTypeIsRight` | 4,235 | 03s |
 | `MutantNaiveClaim` | every bug fixed, plus a wrong idea | fails `DoneMeansAccepted` | 2 | 01s |
-| `MutantNaiveClaimFollowUp` | every bug fixed, plus a wrong idea | fails `FollowUpAfterAccept` | 436 | 01s |
+| `MutantNaiveClaimFollowUp` | every bug fixed, plus a wrong idea | fails `FollowUpAfterAccept` | 303 | 02s |
 
 ## Running it
 
@@ -339,6 +340,10 @@ java -cp tla2tools.jar tlc2.TLC -config MissingLostAck.cfg InteractionResponse.t
 python run_all.py "java -cp tla2tools.jar tlc2.TLC"                       # every config, compared with the expected result
 PYTHONPATH=<this checkout> python suspensions.py
 ```
+
+`run_all.py` works with TLC 1.7.4 and 1.8.0. Version 1.8.0 names a violated liveness property. Version 1.7.4 only prints
+"Temporal properties were violated", which `run_all.py` accepts only if the config checks a single liveness property and it is
+the expected one.
 
 ## Is the model big enough?
 

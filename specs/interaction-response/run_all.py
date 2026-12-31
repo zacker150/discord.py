@@ -7,6 +7,7 @@ usage: python run_all.py <command that runs TLC> [config names...]
 A config that should pass also reports the actions that TLC never took.
 """
 
+import functools
 import pathlib
 import re
 import shlex
@@ -67,11 +68,33 @@ EXPECTED = {
 }
 
 
+def temporal_properties(name):
+    """The temporal properties that a config checks. In a config file, only keywords are all capitals."""
+    found, section = [], None
+    for word in (HERE / f'{name}.cfg').read_text(encoding='utf-8').split():
+        if word.isupper():
+            section = word
+        elif section in ('PROPERTY', 'PROPERTIES'):
+            found.append(word)
+    return found
+
+
+def violation(name, text):
+    """The property that TLC found violated, or None if it did not report one or did not say which one."""
+    named = re.search(r'Error: (?:Invariant|Temporal property) (\w+) (?:is|was) violated', text)
+    if named:
+        return named.group(1)
+    # TLC 1.7.4 never names a temporal property. Which one it means is clear only if the config has just one.
+    if 'Error: Temporal properties were violated.' in text:
+        checked = temporal_properties(name)
+        return checked[0] if len(checked) == 1 else None
+    return None
+
+
 def judge(name, text):
     """Print what TLC said about a config, and return whether that was expected."""
     want = EXPECTED[name]
-    violated = re.search(r'Error: (?:Invariant|Temporal property) (\w+) (?:is|was) violated', text)
-    found = violated.group(1) if violated else None
+    found = violation(name, text)
     clean = 'No error has been found' in text
     good = clean if want is None else bool(found) and want in ('any', found)
     states = re.findall(r'(\d+) distinct states found', text)
@@ -89,8 +112,15 @@ def judge(name, text):
     return good
 
 
+@functools.cache
+def quiet(command):
+    """The option that keeps TLC from writing a spec for each failure. TLC 1.7.4 rejects it, and does not write one."""
+    usage = subprocess.run([*shlex.split(command), '-h'], cwd=HERE, capture_output=True, text=True)
+    return ['-noGenerateSpecTE'] if '-noGenerateSpecTE' in usage.stdout + usage.stderr else []
+
+
 def run(command, name):
-    options = ['-noGenerateSpecTE', '-coverage', '1', '-config', f'{name}.cfg', 'InteractionResponse.tla']
+    options = [*quiet(command), '-coverage', '1', '-config', f'{name}.cfg', 'InteractionResponse.tla']
     return subprocess.run(shlex.split(command) + options, cwd=HERE, capture_output=True, text=True).stdout
 
 
