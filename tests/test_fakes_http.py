@@ -1267,7 +1267,9 @@ def test_limit_scale(scale):
 
 
 def test_limit_clock():
-    limited = lambda **kwargs: [call(rest, '/gateway/bot', **kwargs)[0] for _ in range(3)]
+    def limited(**kwargs):
+        return [call(rest, '/gateway/bot', **kwargs)[0] for _ in range(3)]
+
     for now in (0, NOW):
         at = now
         with Rest(limits=Limits.measured(now=lambda: at)) as rest:
