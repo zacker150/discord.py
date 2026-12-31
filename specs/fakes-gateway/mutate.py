@@ -159,12 +159,16 @@ CASES = [
     ('M3', 'members', 'now + 30', 'now + 31'),
     ('M3', 'members', 'until > now', 'until >= now and gid in self.gateway.requests'),
     ('M3', 'members', 'retry_after=float(until - now)', 'retry_after=0.0'),
-    ('V1', 'other_requests', 'self.gateway.voice(d)', '[]'),
+    ('V1', 'other_requests', 'self.voice(data)', '[]'),
     ('V1', 'other_requests', "return self.invalid('voice')", 'return None'),
     ('Z1', 'compressed_packets', 'data = zlib.compress(raw.encode())', 'pass'),
     ('Z1', 'compressed_packets', 'elif self.conn.packets and item', 'elif item'),
     ('Z1', 'compressed_packets', "self.conn.packets and item['t'] in ('READY', 'GUILD_CREATE')", 'self.conn.packets'),
     ('Z1', 'compressed_packets', "('READY', 'GUILD_CREATE')", "('READY',)"),
+    ('Z1', 'compressed_packets', "('READY', 'GUILD_CREATE')", "('READY', 'GUILD_CREATE', 'GUILD_MEMBERS_CHUNK')"),
+    ('seen', 'seen', 'self.reading and self.messages.empty()', 'self.messages.empty()'),
+    ('reply', 'reply_waits_for_the_reader', 'asyncio.wait(reading, timeout=0.1)', 'asyncio.wait(reading, timeout=0)'),
+    ('reply', 'reply_waits_for_the_reader', 'asyncio.wait(reading, timeout=0.1)', 'asyncio.wait(reading)'),
     ('Z2', 'same_wire', 'zlib.Z_SYNC_FLUSH', 'zlib.Z_FINISH'),
     ('Z3', 'same_wire', 'self.encoder.FLUSH_BLOCK', 'self.encoder.FLUSH_FRAME'),
     ('S2', 'identity', 'session_id=session.id', "session_id='bogus'"),
@@ -252,6 +256,8 @@ def check(source, name):
     wire = name in (
         'same_wire',
         'compressed_packets',
+        'seen',
+        'reply_waits_for_the_reader',
         'threshold',
         'delivered_cursor',
         'yield_memory',
@@ -264,6 +270,8 @@ def check(source, name):
     if name == 'same_wire':
         for method in ['zlib-stream', 'zstd-stream']:
             test.hypothesis.inner_test(method, ['a', 'b'], 1)
+    elif name == 'seen':
+        asyncio.run(test(memory=True))
     elif inspect.iscoroutinefunction(test):
         asyncio.run(test())
     elif hasattr(test, 'pytestmark'):

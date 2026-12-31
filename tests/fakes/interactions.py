@@ -75,9 +75,9 @@ def project_localizations(data, locale):
 
 
 # Application Command Naming: ^[-_\u02BC\p{L}\p{N}\p{sc=Deva}\p{sc=Thai}]{1,32}$
-# re has no \p. The two scripts are the ranges in Scripts.txt of Unicode 18.
+# re has no \p. U+02BC is a letter anyway. The two scripts are the ranges in Scripts.txt of Unicode 18.
 NAME_EXTRA = re.compile(
-    '[-_\u02bc\u0900-\u0950\u0955-\u0963\u0966-\u097f\ua8e0-\ua8ff\U00011b00-\U00011b0a\u0e01-\u0e3a\u0e40-\u0e5b]'
+    '[-_\u0900-\u0950\u0955-\u0963\u0966-\u097f\ua8e0-\ua8ff\U00011b00-\U00011b0a\u0e01-\u0e3a\u0e40-\u0e5b]'
 )
 
 

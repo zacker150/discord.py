@@ -398,7 +398,7 @@ async def test_client_in_memory(shards):
     bot = discord.AutoShardedClient(shard_count=shards, intents=intents) if shards else discord.Client(intents=intents)
     with memory(rest):
         async with gateway.running(bot, memory=True, login=False):
-            await clock.until(bot.is_ready)
+            await asyncio.wait_for(clock.until(bot.is_ready), 600)
             assert loop.time() >= (5 if shards else 2)
             answer = asyncio.create_task(bot.wait_for('message', timeout=3600))
             await clock.settle()

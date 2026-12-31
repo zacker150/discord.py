@@ -231,7 +231,7 @@ class Gateway:
         self.timeout = max(interval * 60 / 41250, interval / 1000 + 1) if timeout is None else timeout
         self.policy: Policy = policy or Policy()
         self.places = {} if voice is None or callable(voice) else {place.guild: place for place in voice}
-        self.voice: Optional[Callable] = None if voice is None else voice if callable(voice) else self.place
+        self.voice = voice
         self.url = 'ws://127.0.0.1/gw'
         self.resume_url = 'ws://127.0.0.1/resume'
         self.sessions: dict[str, Session] = {}
@@ -294,6 +294,8 @@ class Gateway:
         Measured: a leave by a session that didn't join does nothing. What a join or a mute by another one does
         was not measured. Here the bot's place in voice then belongs to that session, with a new voice server.
         """
+        if callable(self.voice):
+            return self.voice(data)
         guild = str(data['guild_id'])
         place = self.places.get(guild)
         if place is None:
@@ -667,10 +669,9 @@ class Connection:
                 return self.invalid('voice')
             if not self.session.owns(d['guild_id']) or str(d['guild_id']) not in self.gateway.guilds:
                 return
-            if not self.gateway.voice:
+            if self.gateway.voice is None:
                 return self.invalid('voice placement not modelled')
-            placed = self.gateway.voice == self.gateway.place
-            self.gateway.tell(self.gateway.place(d, self.session) if placed else self.gateway.voice(d))
+            self.gateway.tell(self.gateway.place(d, self.session))
 
     def refuse(self, answer, d):
         """Discord doesn't want this login.
