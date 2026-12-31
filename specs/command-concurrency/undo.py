@@ -282,8 +282,8 @@ UNDO = {
     'mistake: a refused invocation removes the entry': [
         (LIMITERS, '        if not acquired:\n', '        if not acquired:\n            self._mapping.pop(key, None)\n')],
     'mistake: the slot is released after the after hooks': [
-        (HYBRID, 'await command.dispatch_error(ctx, e)\n\n        if callback_completed:\n            await command.call_after_hooks(ctx)\n',
-         'await command.dispatch_error(ctx, e)\n\n            if callback_completed:\n                await command.call_after_hooks(ctx)\n')],
+        (HYBRID, '= ctx.command_failed\n\n        if callback_completed:\n            await command.call_after_hooks(ctx)\n',
+         '= ctx.command_failed\n\n            if callback_completed:\n                await command.call_after_hooks(ctx)\n')],
     'mistake: a failed override keeps the slot until the error handler is done': [
         (CORE, 'can start something else with the same Context\n            await self.end()\n', 'can start something else with the same Context\n')],
     'mistake: edited messages count from when they were sent': [

@@ -14,28 +14,27 @@ from __future__ import annotations
 
 import asyncio
 import collections
-import contextlib
 import contextvars
 import copy
-import datetime
 import heapq
 import importlib.util
 import itertools
+import json
 import math
 import operator
 import pathlib
 import sys
 import types
 from typing import Any, Dict, List, NamedTuple, Optional, Tuple
-from unittest.mock import patch
 
 import discord
 from discord import app_commands
 from discord.ext import commands
 from discord.ext.commands import cooldowns
 
-from fake_discord import GUILD, NOW, FakeBot, channel_data, message_data, slash_data
-from fakes.clock import FakeClockLoop
+from fakes.clock import FakeClockLoop, settle, wall
+from fakes.messages import timestamp
+from limits_application import BOT, GUILD, NOW, Application, World
 
 SPEC = pathlib.Path(__file__).resolve().parents[1] / 'specs' / 'command-concurrency'
 _module = importlib.util.spec_from_file_location('limits_graph', SPEC / 'graph.py')
@@ -103,6 +102,90 @@ class StepLoop(FakeClockLoop):
 
     def leave(self):
         asyncio._set_running_loop(None)
+
+
+class ByHand(Application):
+    """An application whose events the walk hands to the bot itself, in the middle of one of its steps.
+
+    The walk decides which callback of the loop is next, and whose it is. No connection can do that: the library reads a
+    connection in a task of its own, at a time that the loop chooses, and that task then starts all commands. So `hand_over`
+    calls what the library's reader calls. The events are those that the fake gateway has for the connection.
+
+    A walk repeats a few events very often. The fakes make each of them once. Then `repeat` only changes its ID and time.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.connection = self.gateway.connect()
+        self.last = '', ''  # the event that was handed over last, as (name, JSON)
+        self.events: Dict[Any, Tuple[str, str]] = {}  # see `repeat`
+
+    async def log_in(self):
+        await self.bot._async_setup_hook()
+        self.connection.out.clear()
+        self.connection.hello = True
+        # Nobody tells the bot about messages from before, so it does not know them
+        self.old = {user: self.message('hello', user) for user in self.members}
+        properties = dict(os='', browser='', device='')
+        login = dict(token=self.gateway.token, intents=self.bot.intents.value, properties=properties)
+        self.connection.receive(json.dumps(dict(op=2, d=login)))
+        self.hand_over()
+        await self.bot.wait_until_ready()
+        await settle()
+
+    def publish(self, name, data):
+        self.gateway.publish(name, data)
+        self.hand_over()
+
+    def dispatch(self, name, data):
+        self.gateway.dispatch(name, dict(data, guild_id=str(GUILD)))
+        self.hand_over()
+
+    def hand_over(self):
+        while self.connection.out:
+            event = self.connection.out.pop(0)
+            self.last = event['t'], json.dumps(event['d'])
+            self.bot._connection.parsers[event['t']](event['d'])
+
+    def edit_old(self, content, user):
+        self.edit(self.old[user], content)
+
+    def create_channel(self, channel, category):
+        self.channels[channel]['parent_id'] = str(category)
+        self.dispatch('CHANNEL_CREATE', self.channels[channel])
+
+    def create_thread(self, channel):
+        self.dispatch('THREAD_CREATE', self.threads[channel])
+
+    def repeat(self, act, *args, **kwargs):
+        """Do what `act` does, one of the methods of Application. Returns the ID of the event."""
+        key = (act.__name__, args, *kwargs.items())
+        if key not in self.events:
+            act(*args, **kwargs)
+            self.events[key] = name, text = self.last
+            return json.loads(text)['id']
+        name, text = self.events[key]
+        data = json.loads(text)
+        if act.__name__ in ('message', 'slash', 'edit_old'):
+            self.renew(data, self.world.now(), edited=act.__name__ == 'edit_old')
+        self.bot._connection.parsers[name](data)
+        return data['id']
+
+    def message_data(self, content, user, *, at=None, edited=False):
+        key = 'message_data', content, user
+        if key not in self.events:
+            self.events[key] = '', json.dumps(super().message_data(content, user))
+        return self.renew(json.loads(self.events[key][1]), self.world.now() if at is None else NOW + at, edited=edited)
+
+    def renew(self, data, at, *, edited=False):
+        """Let something happen at another time. A message that is edited then was sent 500 seconds before."""
+        sent = at - 500 if edited else at
+        data['id'] = self.world.ids(sent)
+        if 'timestamp' in data:
+            data['timestamp'] = timestamp(sent).isoformat()
+        if edited:
+            data['edited_timestamp'] = timestamp(at).isoformat()
+        return data
 
 
 class Gates:
@@ -384,13 +467,15 @@ class Limits:
         self.categories: Dict[Tuple[int, int], Optional[int]] = {}  # of the channel of each user, for each bot
         self.faults: List[str] = []  # what user code noticed
         self.tasks = tasks
-        self.clock = 0
+        self.discord = World()
+        cog = self._cog(limit, wait, above)
+        self.apps = [self._bot(number, tasks) for number in range(instances)]
+        self.bots = [app.bot for app in self.apps]
         self.loop.enter()
         try:
-            cog = self._cog(limit, wait, above)
-            self.bots = [self._bot(tasks) for _ in range(instances)]
-            for bot in self.bots:
-                finish(bot.add_cog(cog()))
+            for app in self.apps:
+                finish(app.bot.add_cog(cog()))
+                app.register()
         finally:
             self.loop.leave()
         self.commands = [bot.get_command('work') for bot in self.bots]
@@ -399,10 +484,10 @@ class Limits:
 
     # The user's side
 
-    def _bot(self, tasks):
+    def _bot(self, number, tasks):
         walk = self
 
-        class Bot(FakeBot):
+        class Bot(commands.Bot):
             one: Optional[OneContext] = None
 
             async def on_error(self, event, *args, **kwargs):
@@ -420,53 +505,25 @@ class Limits:
                 self.one.begin(ctx)
                 return self.one
 
-        bot = finish(Bot.create())
-        bot.add_check(self.check_once, call_once=True)
-        state = bot._connection
-        for category in self.KEYS[2:]:
-            state.parse_channel_create({**channel_data(category, type=4, parent=None), 'guild_id': str(GUILD)})
-        for who in range(tasks):
-            self._make_channel(bot, who, self.KEYS[0])
-        return bot
-
-    def _channel(self, who, category):
-        return {**channel_data(100 + who, parent=category), 'guild_id': str(GUILD)}
-
-    def _thread(self, who):
-        return {
-            'id': str(200 + who),
-            'type': 11,
-            'name': 'thread',
-            'guild_id': str(GUILD),
-            'parent_id': str(100 + who),
-            'owner_id': '1',
-            'message_count': 0,
-            'member_count': 1,
-            'rate_limit_per_user': 0,
-            'thread_metadata': {
-                'archived': False,
-                'auto_archive_duration': 60,
-                'archive_timestamp': '2023-11-14T22:13:20+00:00',
-                'locked': False,
-            },
-        }
-
-    def _make_channel(self, bot, who, category):
         # Each user writes in a thread of their own. Its category is the key, so it can change or be missing
-        bot._connection.parse_channel_create(self._channel(who, category))
-        bot._connection.parse_thread_create(self._thread(who))
+        channels = (self.KEYS[0],) * tasks
+        app = ByHand(Bot(**BOT), 900 + number, self.discord, categories=self.KEYS, channels=channels)
+        app.bot.add_check(self.check_once, call_once=True)
+        self.loop.run_until_complete(app.log_in())
+        return app
 
     def set_key(self, instance, who, category):
         """Move the channel of a user, or delete it. Then a thread cannot say its category."""
         self.categories[instance, who] = category
-        state = self.bots[instance]._connection
-        exists = self.bots[instance].get_channel(100 + who) is not None
+        app = self.apps[instance]
+        exists = app.bot.get_channel(int(app.channels[who]['id'])) is not None
         if category is None:
-            state.parse_channel_delete(self._channel(who, None))
+            app.repeat(app.delete_channel, who)
         elif exists:
-            state.parse_channel_update(self._channel(who, category))
+            app.repeat(app.move_channel, who, category)
         else:
-            self._make_channel(self.bots[instance], who, category)
+            app.repeat(app.create_channel, who, category)
+            app.repeat(app.create_thread, who)
 
     def _cog(self, limit, wait, above):
         walk, gates = self, self.gates
@@ -497,6 +554,11 @@ class Limits:
                 await call(ctx.command._max_concurrency.release, source)
                 await release_nothing(ctx)
 
+        def message_of(ctx, content, user):
+            # Of somebody who has no task
+            data = walk.apps[walk.bots.index(ctx.bot)].message_data(content, user)
+            return discord.Message(state=ctx._state, channel=ctx.channel, data=data)
+
         async def release_nothing(ctx, when='with a slot given back'):
             # Who has no slot (anymore) gives none back. With one Context, the library cannot know whose is meant
             if walk.spare and not walk.one_context:
@@ -515,9 +577,7 @@ class Limits:
             command.update(max_concurrency=new)
             if command._max_concurrency is new:
                 walk.spared['release after an update'] += 1
-                data = message_data('!work 1', 50, at=NOW + walk.clock, channel=ctx.channel.id)
-                other = discord.Message(state=ctx._state, channel=ctx.channel, data=data)
-                await call(new.acquire, other)
+                await call(new.acquire, message_of(ctx, '!work 1', 19))
                 await call(new.release, ctx)
                 if [sem.value for sem in new._mapping.values()] != [limit - 1]:
                     walk.faults.append('the slot of somebody else is free')
@@ -554,7 +614,7 @@ class Limits:
             walk.ending = endings[walk.nested_alone % len(endings)]
             walk.nested_alone += 1
             walk.spared[f'own context, {walk.ending}'] += 1
-            walk.alone = await FakeBot.get_context(ctx.bot, ctx.message)
+            walk.alone = await commands.Bot.get_context(ctx.bot, ctx.message)
             walk.alone.command = ctx.bot.get_command('helper' if walk.ending == 'success' else 'work')
             try:
                 await ctx.bot.invoke(walk.alone)
@@ -598,12 +658,9 @@ class Limits:
             command = kinds[where][1](nothing, max_concurrency=limiter)
             if where == 'after the checks':
                 command.add_check(slow)
-            first, second = (
-                discord.Message(state=ctx._state, channel=ctx.channel, data=message_data('!late', user, at=NOW))
-                for user in (50, 51)
-            )
+            first, second = (message_of(ctx, '!late', user) for user in (19, 20))
             await limiter.acquire(first)
-            invocation = asyncio.ensure_future(command.invoke(await FakeBot.get_context(ctx.bot, second)))
+            invocation = asyncio.ensure_future(command.invoke(await commands.Bot.get_context(ctx.bot, second)))
             await turns()
             invocation.cancel()
             await turns()
@@ -831,22 +888,16 @@ class Limits:
         self.queued.discard(who)
         self.arrivals += 1
         self.globally[who] = self.arrivals % 3 == 0
-        self.clock += 2  # the cooldown of the step before is over
-        state = self.bots[instance]._connection
+        self.discord.seconds += 2  # the cooldown of the step before is over
+        self.discord.ids.used.clear()  # that time does not come again
+        app = self.apps[instance]
         token = WHO.set(who)
         try:
             if route == 'text':
-                data = message_data('!work 1', who + 1, at=NOW + self.clock, channel=200 + who)
-                state.parse_message_create(data)
+                app.repeat(app.message, '!work 1', who + 1, channel=who, thread=True)
             else:
-                data = slash_data('work', who + 1, at=NOW + self.clock)
-                argument = {'name': 'argument', 'type': 3, 'value': '1'}
-                data['data']['options'] = (
-                    [{'name': 'run', 'type': 1, 'options': [argument]}] if self.kind == 'hybrid group' else [argument]
-                )
-                data['channel_id'] = str(200 + who)
-                data['channel'] = {**self._thread(who), 'permissions': '0'}
-                state.parse_interaction_create(data)
+                name = 'work run' if self.kind == 'hybrid group' else 'work'
+                app.repeat(app.slash, name, who + 1, channel=who, thread=True, argument='1')
         finally:
             WHO.reset(token)
 
@@ -1385,24 +1436,6 @@ def vars_of(bucket):
     return bucket.rate, bucket.per, bucket._window, bucket._tokens, bucket._last
 
 
-class Clock:
-    """The library's time module. It gives the local time, and the time of messages comes from Discord."""
-
-    now = NOW
-
-    @classmethod
-    def time(cls):
-        return cls.now
-
-
-@contextlib.contextmanager
-def stopped_clock():
-    """Let the modules with cooldowns see Clock instead of the time module."""
-    checks = sys.modules[app_commands.Cooldown.__module__]
-    with patch.object(cooldowns, 'time', Clock), patch.object(checks, 'time', Clock):
-        yield
-
-
 class Ask(NamedTuple):
     """The next thing that happens to a cooldown."""
 
@@ -1442,30 +1475,32 @@ class Cooldowns:
         self.contexts: Dict[Any, Any] = {}
         self.start = NOW
         self.sent = 0
-        self.loop.enter()
-        try:
-            self.bots = [finish(self._bot()) for _ in range(instances)]
-        finally:
-            self.loop.leave()
+        self.discord = World()
+        self.apps = [self._bot(number) for number in range(instances)]
+        self.bots = [app.bot for app in self.apps]
         self.cog = self._cog()
         self.commands: List[Any] = []
 
-    async def _bot(self):
+    def _bot(self, number):
         walk = self
 
-        class Bot(FakeBot):
+        class Bot(commands.Bot):
             async def on_error(self, event, *args, **kwargs):
                 walk.gates.errors[WHO.get()].append(describe(sys.exc_info()[1]))
 
             async def on_command_error(self, ctx, error):
                 walk._failed(error)
 
+            async def on_raw_message_edit(self, event):
+                await self.process_commands(event.message)
+
         async def on_error(interaction, error):
             walk._failed(error)
 
-        bot = await Bot.create()
-        bot.tree.error(on_error)
-        return bot
+        app = ByHand(Bot(**BOT), 900 + number, self.discord)
+        app.bot.tree.error(on_error)
+        self.loop.run_until_complete(app.log_in())
+        return app
 
     def _failed(self, error):
         if isinstance(error, (commands.CommandOnCooldown, app_commands.CommandOnCooldown)):
@@ -1548,13 +1583,16 @@ class Cooldowns:
                 self.loop.run(who)
             assert not self.loop._ready and not self.gates.at
             self.start += 2000
-            self.now = self.skew = 0
+            self.discord.ids.used.clear()  # no time of the run before comes again
+            self.set_time(0, 0)
             if new:
                 self.contexts.clear()
-                for bot in self.bots:
-                    if bot.cogs:
-                        finish(bot.remove_cog('Limited'))
-                    finish(bot.add_cog(self.cog()))
+                for app in self.apps:
+                    if app.bot.cogs:
+                        finish(app.bot.remove_cog('Limited'))
+                    finish(app.bot.add_cog(self.cog()))
+                    if not app.registered():
+                        app.register()
                 name = 'work'
                 self.commands = [
                     bot.get_command(name) if self.api == 'ext' else bot.tree.get_command(name) for bot in self.bots
@@ -1580,30 +1618,26 @@ class Cooldowns:
 
     def set_time(self, now, skew):
         self.now = now
-        Clock.now = self.start + (now + skew) * self.tick
+        self.discord.seconds = self.start - NOW + now * self.tick
+        self.discord.ahead = skew * self.tick
 
     def send(self, who, use, per):
         """Discord sends a message or an interaction. It gets to the first gate."""
         instance, key = use
-        at = self.start + self.now * self.tick
         self.sent += 1
-        state = self.bots[instance]._connection
-        text = self.api == 'ext' and self.sent % 2 == 0
-        data = self.message('!work', key, at, edited=self.sent % 4 == 0) if text else slash_data('work', key + 1, at=at)
-        self.lengths[int(data['id'])] = per
+        app = self.apps[instance]
         token = WHO.set(who)
         try:
-            (state.parse_message_create if text else state.parse_interaction_create)(data)
+            if self.api == 'app' or self.sent % 2:
+                id = app.repeat(app.slash, 'work', key + 1)
+            elif self.sent % 4:
+                id = app.repeat(app.message, '!work', key + 1)
+            else:
+                id = app.repeat(app.edit_old, '!work', key + 1)
         finally:
             WHO.reset(token)
+        self.lengths[int(id)] = per
         self.loop.run(who)
-
-    def message(self, content, key, at, *, edited):
-        """A message that Discord sent at a time, or one that was sent long before and edited then."""
-        if not edited:
-            return message_data(content, key + 1, at=at)
-        edited_at = datetime.datetime.fromtimestamp(at, datetime.timezone.utc).isoformat()
-        return {**message_data(content, key + 1, at=at - 500), 'edited_timestamp': edited_at}
 
     def context(self, use, at, per):
         """The context of some message that was sent at a time, to ask about its cooldown."""
@@ -1611,7 +1645,8 @@ class Cooldowns:
         if where not in self.contexts:
             instance, key = use
             bot = self.bots[instance]
-            data = self.message('hello', key, where[1], edited=len(self.contexts) % 2 == 0)
+            edited = len(self.contexts) % 2 == 0
+            data = self.apps[instance].message_data('hello', key + 1, at=where[1] - NOW, edited=edited)
             message = discord.Message(state=bot._connection, channel=bot.get_channel(int(data['channel_id'])), data=data)
             if len(self.contexts) > 100:
                 self.contexts.clear()
@@ -1934,7 +1969,7 @@ class CooldownTour:
         start = self.model.states[self.initial]
         self.skew = start.skew
         try:
-            with stopped_clock():
+            with wall(self.world.discord.local):
                 while self.initial not in self.finished and (most is None or self.counts['steps'] < most):
                     self._run_once()
                     self.counts['runs'] += 1

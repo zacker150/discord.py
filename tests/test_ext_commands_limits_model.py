@@ -3,17 +3,15 @@
 Set LIMITS_LONG=1 for longer random runs. specs/command-concurrency/walk.py walks the graphs of the larger configs.
 """
 
-import asyncio
 import os
 import random
 
-import discord
 import pytest
 from discord.ext import commands
 
-from fake_discord import (
-    CATEGORY_A, CHANNEL, GUILD, HIGH_ROLE, LOW_ROLE, OTHER_GUILD, THREAD, FakeBot, message_data, user_data
-)  # fmt: skip
+from fakes import payloads
+from fakes.clock import fake_clock, until
+from limits_application import BOT, CATEGORY_A, GUILD, HIGH_ROLE, LOW_ROLE, Application, World
 from limits_walk import ConcurrencyTour, CooldownTour, Limits, Mismatch, StockOrder, exactly, graph, small_walks
 
 LONG = os.getenv('LIMITS_LONG') == '1'
@@ -118,44 +116,45 @@ def test_order_of_a_stock_event_loop(name, part):
 
 # What each message has to share a limit with, written out from what Discord sent. In the walks, users are the keys of
 # cooldowns and categories those of max_concurrency.
+OTHER_GUILD, ELSEWHERE, DM = 11, 1011, 50
+APPLICATION = 900
+THREAD = int(f'{APPLICATION}100')
 KEYS = {
     #           a member with two roles in a thread, one without roles in another guild, a direct message
     'default': (None, None, None),
     'user': (1, 2, 3),
     'guild': (GUILD, OTHER_GUILD, 3),
-    'channel': (THREAD, OTHER_GUILD + 1000, 50),
+    'channel': (THREAD, ELSEWHERE, DM),
     'member': ((GUILD, 1), (OTHER_GUILD, 2), (None, 3)),
-    'category': (CATEGORY_A, OTHER_GUILD + 1000, 50),
-    'role': (HIGH_ROLE, OTHER_GUILD, 50),
+    'category': (CATEGORY_A, ELSEWHERE, DM),
+    'role': (HIGH_ROLE, OTHER_GUILD, DM),
 }
 
 
 @pytest.mark.parametrize('per', list(commands.BucketType), ids=lambda per: per.name)
-def test_key_of_each_bucket_type(per):
-    async def main():
-        bot = await FakeBot.create({1: (LOW_ROLE, HIGH_ROLE)})
-        state = bot._connection
-        dm = discord.DMChannel(me=state.user, state=state, data={'id': '50', 'type': 1, 'recipients': [user_data(3)]})
-        thread, elsewhere = bot.get_channel(THREAD), bot.get_channel(OTHER_GUILD + 1000)
-        assert thread.parent_id == CHANNEL
-        for source, expected in (
-            ((thread, 1, GUILD), KEYS[per.name][0]),
-            ((elsewhere, 2, OTHER_GUILD), KEYS[per.name][1]),
-            ((dm, 3, None), KEYS[per.name][2]),
-        ):
-            channel, author, guild = source
-            data = message_data('!work', author, guild=guild or GUILD)
-            message = discord.Message(state=state, channel=channel, data=data)
-            if guild:
-                message.author = bot.get_guild(guild).get_member(author)
-            else:
-                message.guild = None
-            for asked_with in (message, await bot.get_context(message)):
+@fake_clock
+async def test_key_of_each_bucket_type(per):
+    contexts = []
+
+    class Bot(commands.Bot):
+        async def on_message(self, message):
+            contexts.append(await self.get_context(message))
+
+    app = Application(Bot(**BOT), APPLICATION, World(), roles={1: (LOW_ROLE, HIGH_ROLE)})
+    members = [app.members[2], payloads.member(APPLICATION, user=payloads.user(APPLICATION, bot=True))]
+    channels = [payloads.channel(ELSEWHERE)]
+    app.gateway.guilds[str(OTHER_GUILD)] = payloads.guild(OTHER_GUILD, channels=channels, members=members, member_count=2)
+    async with app.connected(memory=True):
+        app.message('!work', 1, thread=True)
+        for user, channel in ((2, ELSEWHERE), (3, DM)):
+            app.api.store.write({'content': '!work'}, app.world.now(), str(channel), author=app.members[user]['user'])
+        await until(lambda: len(contexts) == 3)
+        assert [getattr(ctx.guild, 'id', None) for ctx in contexts] == [GUILD, OTHER_GUILD, None]
+        for ctx, expected in zip(contexts, KEYS[per.name]):
+            for asked_with in (ctx.message, ctx):
                 limiter = commands.MaxConcurrency(1, per=per, wait=False)
                 assert await limiter.acquire(asked_with) is None
                 [key] = limiter._mapping
                 assert exactly(key, expected)
                 assert await limiter.release(asked_with) is None
                 assert not limiter._mapping
-
-    asyncio.run(main())

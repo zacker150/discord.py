@@ -13,7 +13,8 @@ import pytest
 from discord.ext import commands
 from hypothesis import given, settings, strategies as st
 
-from limits_walk import QUERIES, REFUSED, Ask, Cooldowns, Crash, Limits, StockOrder, exactly, stopped_clock
+from fakes.clock import wall
+from limits_walk import QUERIES, REFUSED, Ask, Cooldowns, Crash, Limits, StockOrder, exactly
 
 LONG = os.getenv('LIMITS_LONG') == '1'
 
@@ -310,8 +311,8 @@ def play(oracle, api, instances, keys, lengths, events):
 def test_cooldown_with_any_events(api, instances, keys, rate, lengths, above, everybody, events):
     fixed = len(lengths) == 1 and lengths[0] > 0
     options = dict(above=above and api == 'ext', everybody=everybody and fixed and api == 'ext')
-    with stopped_clock():
-        oracle = Oracle(api, instances, keys, rate, lengths[0] if fixed else None, **options)
+    oracle = Oracle(api, instances, keys, rate, lengths[0] if fixed else None, **options)
+    with wall(oracle.world.discord.local):
         play(oracle, api, instances, keys, lengths, events)
         oracle.end()
 
@@ -322,9 +323,9 @@ def test_cooldown_for_long(seed):
     api, instances, keys, rate = ('ext', 'app')[seed % 2], rng.randint(1, 2), rng.randint(2, 4), rng.randint(1, 3)
     lengths = [rng.randint(4, 30)] if seed % 3 == 0 else [0, 5, 13, 30]
     events = [(rng.randrange(100), rng.randrange(10**6), rng.randrange(10**6)) for _ in range(30000 if LONG else 2500)]
-    with stopped_clock():
-        options = dict(above=seed % 4 == 0, everybody=seed % 12 == 6)
-        oracle = Oracle(api, instances, keys, rate, lengths[0] if len(lengths) == 1 else None, **options)
+    options = dict(above=seed % 4 == 0, everybody=seed % 12 == 6)
+    oracle = Oracle(api, instances, keys, rate, lengths[0] if len(lengths) == 1 else None, **options)
+    with wall(oracle.world.discord.local):
         play(oracle, api, instances, keys, lengths, events)
         assert oracle.seen[True] > 20 and oracle.seen[False] > 20, 'the test is weak'
         assert api == 'app' or oracle.seen['asked on cooldown'] > 5, 'the test is weak'
