@@ -9,6 +9,7 @@ import gc
 import json
 import logging
 import socket
+import sys
 import threading
 import time
 import weakref
@@ -25,7 +26,7 @@ from discord.backoff import ExponentialBackoff
 from discord.gateway import DiscordVoiceWebSocket, VoiceKeepAliveHandler
 from discord.voice_state import ConnectionFlowState, SocketReader, VoiceConnectionState
 from fakes.clock import fake_clock, settle, until
-from fakes.voice import CONNECT, SERVER, STATE, Call, Frame, VoiceRules
+from fakes.voice import CONNECT, HELLO, SERVER, STATE, Call, Frame, VoiceRules
 
 A, B = 100, 101
 
@@ -383,6 +384,78 @@ async def test_disconnecting_ends_the_first_join(during):
         assert joining.done()
 
 
+@pytest.mark.parametrize(
+    'during', ['the first join', 'a rejected join', 'a reconnect', 'the connection', 'a dropped connection']
+)
+@fake_clock
+async def test_a_lost_cancellation_does_not_bring_the_client_back(during, monkeypatch):
+    # Before Python 3.12, asyncio.wait_for can lose one. Receiving from the voice websocket uses it.
+    async with Discord() as discord:
+        lose, polls = False, 0
+        poll_event = DiscordVoiceWebSocket.poll_event
+
+        async def poll(ws):
+            nonlocal polls
+            polls += 1
+            if polls > 1000:  # It never gives way to other tasks, so without a limit it would hang the test.
+                raise RuntimeError('the client goes on receiving from a closed websocket')
+            try:
+                await poll_event(ws)
+            except asyncio.CancelledError:
+                if not lose:
+                    raise
+                discord.gates['handshake'].set()
+                if during == 'a rejected join':
+                    ws.ws.end(4006)
+                elif during == 'a dropped connection':
+                    ws.ws.end(1006)
+                else:  # What it had received was enough to go on.
+                    ws._connection.ip, ws.secret_key = '127.0.0.1', b'key'
+
+        monkeypatch.setattr(DiscordVoiceWebSocket, 'poll_event', poll)
+        discord.closes_sockets = False
+        if during in ('the first join', 'a rejected join'):
+            discord.gates['handshake'].clear()
+            asyncio.ensure_future(outcome(discord.a.connect(timeout=5)))
+            await soon(lambda: discord.links)
+        else:
+            await discord.a.connect(timeout=5)
+            if during == 'a reconnect':
+                discord.gates['handshake'].clear()
+                discord.link.end(1006)
+                await soon(lambda: len(discord.links) == 2, 5)
+        await quiet(discord)
+        vc, lose = discord.registered, True
+        if during in ('a rejected join', 'a dropped connection'):
+            discord.gates['sent'].clear()  # So that the websocket ends before the library closes it.
+        leaving = asyncio.ensure_future(vc.disconnect())
+        await settle()
+        discord.gates['sent'].set()
+        await leaving
+        lose = False
+        await asyncio.sleep(10)
+        assert not vc.is_connected()
+        assert discord.ops[-1] is None
+        await nothing_left(discord)
+
+
+# --- force ----------------------------------------------------------------------
+
+
+@fake_clock
+async def test_disconnecting_while_reconnecting():
+    async with Discord() as discord:
+        vc = await discord.a.connect(timeout=0.3)
+        discord.gates['open'].clear()
+        discord.link.end(1006)
+        await soon(lambda: not vc.is_connected(), 5)
+        await vc.disconnect()
+        assert discord.registered is None
+        await asyncio.sleep(0.1)
+        assert discord.channel is None
+        assert vc._connection._runner.done()
+
+
 # --- evict ----------------------------------------------------------------------
 
 
@@ -431,6 +504,18 @@ async def test_disconnect_returns_once_discord_has_answered():
         started = loop.time()
         await vc.disconnect()
         assert not discord.pending and loop.time() - started < 1
+
+
+@fake_clock
+async def test_a_second_disconnect_waits_for_the_first():
+    async with Discord(latency=0.1) as discord:
+        vc = await discord.a.connect(timeout=5)
+        first = asyncio.ensure_future(vc.disconnect())
+        await asyncio.sleep(0.01)
+        await vc.disconnect()
+        assert discord.registered is None and not discord.pending
+        assert discord.ops == [A, None]
+        await first
 
 
 # --- stale ----------------------------------------------------------------------
@@ -614,6 +699,23 @@ async def test_cancel_disconnect_anywhere(twice, slow_close):
 
 
 # --- oldpython ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize('force', [False, True])
+@fake_clock
+async def test_a_leave_that_is_not_confirmed_without_a_timeout(force):
+    async with Discord() as discord:
+        vc = await discord.a.connect(timeout=None)
+        discord.full = True
+        discord.ops.clear()
+        discord.link.end(1006)
+        await soon(lambda: discord.ops == [None, A], 10)
+        await quiet(discord)
+        loop = asyncio.get_running_loop()
+        start = loop.time()
+        await asyncio.wait_for(vc.disconnect(force=force), 100)  # The bot isn't in voice, so Discord confirms nothing.
+        assert 29 < loop.time() - start < 31
+        await nothing_left(discord)
 
 
 @pytest.mark.parametrize('timeout', [0.1, None])
@@ -822,6 +924,18 @@ async def test_a_kick_while_joining(during):
         await nothing_left(discord)
 
 
+@pytest.mark.skipif(sys.version_info >= (3, 12), reason='asyncio.wait_for is safe')
+@fake_clock
+async def test_a_cancelled_join_sends_nothing_after_the_leave():
+    async with Discord(latency=0) as discord:
+        for count in range(1, 13):
+            joining = asyncio.ensure_future(outcome(discord.a.connect(timeout=5)))
+            await turns(count)
+            await discord.registered.disconnect()
+            await joining
+            await nothing_left(discord)
+
+
 @pytest.mark.parametrize('what', ['join', 'open', 'leave', 'close', 'stop'])
 @pytest.mark.parametrize('error', [ConnectionResetError('down'), RuntimeError('bug')])
 @fake_clock
@@ -915,6 +1029,62 @@ async def test_a_client_that_gives_up_closes_its_websocket():
         assert isinstance(await joining, asyncio.TimeoutError)
         await nothing_left(discord)
         assert finished
+
+
+# --- Calls from events ----------------------------------------------------------
+
+
+@fake_clock
+async def test_disconnect_from_after():
+    """`after` runs in the player's thread, also when disconnect() stops the player."""
+
+    class Player:
+        def __init__(self, after):
+            self.after = after
+
+        def stop(self):
+            threading.Thread(target=self.after).start()
+
+    async with Discord(latency=0) as discord:  # The clock stands still while the thread may do something.
+        vc = await discord.a.connect(timeout=0.5)
+        loop = asyncio.get_running_loop()
+        results = []
+
+        def after():
+            result = asyncio.run_coroutine_threadsafe(vc.disconnect(), loop).result(2)
+            loop.call_soon_threadsafe(results.append, result)
+
+        vc._player = Player(after)
+        await vc.disconnect()
+        with loop.external():
+            await soon(lambda: results == [None])
+        await nothing_left(discord)
+
+
+@pytest.mark.parametrize('when', ['connecting', 'connected'])
+@fake_clock
+async def test_disconnect_from_the_websocket_hook(when):
+    """Extensions give the voice websocket a hook, which the connector or the runner awaits."""
+    unanswered = []
+
+    class Client(VoiceClient):
+        def create_connection_state(self):
+            return VoiceConnectionState(self, hook=self.hook)
+
+        async def hook(self, ws, message):
+            if message['op'] == (CONNECT if when == 'connected' else HELLO):
+                await self.disconnect()
+                unanswered.append(len(discord.pending))
+
+    async with Discord() as discord:
+        error = await outcome(asyncio.wait_for(discord.a.connect(cls=Client, timeout=0.5), 2))
+        if when == 'connected':
+            assert error is None
+            await send_numbered(discord)
+        await nothing_left(discord)
+        assert len(unanswered) == 1
+        if when == 'connected':
+            assert unanswered[0]  # The runner doesn't wait for Discord's answer.
 
 
 # --- Other clients --------------------------------------------------------------
