@@ -14,7 +14,6 @@ import random
 import socket
 import sys
 import threading
-import time
 import weakref
 from unittest.mock import AsyncMock, patch
 from urllib.parse import urlsplit
@@ -172,25 +171,8 @@ class Discord(Call):
         return vc.is_connected() and vc._connection.ws.ws.known >= self.told
 
 
-stopped = weakref.WeakSet()
-
-
 @pytest.fixture(autouse=True)
-def watch_readers(monkeypatch):
-    start, stop = SocketReader.start, SocketReader.stop
-
-    def start_and_wait(self):
-        # Until the thread really runs, stop() has no effect on it, and here no time passes.
-        start(self)
-        while self._idle_paused:
-            time.sleep(0.0001)
-
-    def note_and_stop(self):
-        stopped.add(self)
-        stop(self)
-
-    monkeypatch.setattr(SocketReader, 'start', start_and_wait)
-    monkeypatch.setattr(SocketReader, 'stop', note_and_stop)
+def stop_readers():
     yield
     # Those of a failed test shouldn't fail the next one.
     for reader in readers():
@@ -205,9 +187,8 @@ def long_backoff(monkeypatch):
 
 
 def readers():
-    """Socket readers that nobody has stopped."""
-    threads = threading.enumerate()
-    return [thread for thread in threads if isinstance(thread, SocketReader) and thread not in stopped]
+    """Socket readers that nobody has stopped. Those that were told to stop may need a moment of real time to end."""
+    return [t for t in threading.enumerate() if isinstance(t, SocketReader) and not t._end.is_set()]
 
 
 def voice_tasks():
@@ -292,7 +273,6 @@ async def test_cancelling_connect_disconnects(when, monkeypatch):
             await asyncio.sleep(0 if when == 'before it starts' else 0.005)
             joining.cancel()
         error = await outcome(joining)
-        monkeypatch.undo()
         if when == 'as it finishes' and error is None:
             assert discord.served(discord.registered)  # It had finished.
             return

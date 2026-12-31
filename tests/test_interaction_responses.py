@@ -690,6 +690,28 @@ async def test_command_failed_is_set_before_the_handlers_of_a_hybrid_command(whe
         assert seen == [('command', True)] * (where == 'command') + [('cog', True)]
 
 
+@pytest.mark.parametrize('where', ['command', 'after_invoke'])
+@fake_clock
+async def test_command_failed_is_taken_from_the_context_of_a_hybrid_command(where):
+    """A command that deals with its own error can say that it failed, and so can the hook that runs after it."""
+    seen = []
+    async with World() as w:
+
+        @w.bot.hybrid_command()
+        async def go(ctx):
+            ctx.command_failed = where == 'command'
+
+        @go.after_invoke
+        async def after(ctx):
+            seen.append(ctx.interaction.command_failed)
+            ctx.command_failed = True
+
+        interaction = w.interaction()
+        await dispatch(w.bot, interaction)
+        assert seen == [where == 'command']
+        assert interaction.command_failed
+
+
 @fake_clock
 async def test_command_failed_is_not_set_for_a_command_that_works():
     """Guard."""
