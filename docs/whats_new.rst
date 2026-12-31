@@ -358,6 +358,8 @@ Shards:
   long, each shard stopped after its next event.
 - End a :meth:`Client.start` of an :class:`AutoShardedClient` from before
   :meth:`Client.clear`. It went on in the reopened client.
+- Return from :meth:`Client.start` only when an :class:`AutoShardedClient` has finished
+  closing. :meth:`Client.clear` can follow at once.
 
 .. _vp2p7p1:
 

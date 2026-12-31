@@ -1461,6 +1461,68 @@ async def test_cancelled_disconnect_closes_the_shard(world):
     await closed(client, task)
 
 
+# ReturnsWhileClosing: start() returns while the client still closes, so clear() can't follow
+
+
+async def returns_once_closed(world, client, task, go_on):
+    """`await client.start(token); client.clear()`, while something else closes the client."""
+    gate = world.gate()
+    await clean_up_with(client, gate.wait)
+    closing = asyncio.create_task(client.close())
+    await gate.reached()
+    go_on.set()
+    await settle()
+    assert not task.done()
+
+    async def restart():
+        await task
+        client.clear()  # at once, without another await
+
+    restarting = asyncio.create_task(restart())
+    gate.set()
+    await ended(restarting, 'start() and clear()')
+    await ended(closing, 'close()')
+
+
+@pytest.mark.asyncio
+async def test_start_returns_after_the_closing_while_a_shard_reconnects(world):
+    client, task = await started(world)
+    gate = world.gate()
+    world.server.plans.extend([Plan(hello_gate=gate, first=4000)])
+    await send(world.connections[0], RECONNECT)
+    await gate.reached()
+    await returns_once_closed(world, client, task, gate)
+
+
+@pytest.mark.asyncio
+async def test_start_returns_after_the_closing_while_a_shard_launches(world):
+    gate = world.gate()
+    world.server.plans.extend([Plan(hello_gate=gate, first=4000)])
+    client = world.client(Bot, shard_count=2)
+    task = world.start(client)
+    await gate.reached()
+    await returns_once_closed(world, client, task, gate)
+
+
+def test_connect_on_a_closed_client_returns_in_another_event_loop(monkeypatch):
+    client = Bot(intents=discord.Intents.none(), shard_count=2, guild_ready_timeout=0.01)
+
+    async def use():
+        async with World.run(monkeypatch) as world:
+            world.serve(client)
+            task = await world.connected(client)
+            await closed(client, task)
+
+    async def use_again():
+        async with World.run(monkeypatch) as world:
+            world.serve(client)
+            await ended(asyncio.create_task(client.connect()), 'connect() to return')
+            assert world.history == []
+
+    asyncio.run(use())
+    asyncio.run(use_again())
+
+
 # OldOpeningSurvives: a start() from before clear() goes on in the reopened client
 
 
@@ -1521,6 +1583,21 @@ async def test_attempt_from_before_clear_is_quiet(world):
     await settle()
     assert client.seen == []
     await closed(client, new)
+
+
+@pytest.mark.asyncio
+async def test_old_start_does_not_wait_for_the_next_closing(world):
+    client, old, new, gate = await reopened_while_held(world, False)
+    cleanup = world.gate()
+    await clean_up_with(client, cleanup.wait)
+    closing = asyncio.create_task(client.close())
+    await cleanup.reached()
+    gate.set()
+    await ended(old, 'the old start() to end')
+    assert not closing.done()
+    cleanup.set()
+    await ended(closing, 'close()')
+    await ended(new, 'start() to return')
 
 
 # OldShardSurvives: a shard from before clear() connects in the reopened client
