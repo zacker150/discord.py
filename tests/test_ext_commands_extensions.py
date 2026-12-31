@@ -1298,6 +1298,41 @@ async def test_failed_load_keeps_what_was_imported_before(bot, ext, failure):
     assert (sys.modules.get('ext_p'), sys.modules.get('ext_p.tool')) == (package, tool)
 
 
+@pytest.mark.parametrize('failure', ['import', 'no setup', 'setup', 'teardown', 'cancelled'])
+async def test_failed_load_leaves_no_submodules_in_packages_that_stay(bot, ext, gates, failure):
+    """The import system makes a submodule an attribute of its package, where the next import would find it."""
+    ext('ext_p/__init__.py', '')
+    ext('ext_p/parts/__init__.py', 'def remember(x):\n    global value\n    value = x\n')
+    ext('ext_p/parts/tool.py', '')
+    ext('ext_p/parts/good.py', 'VALUE = 1\nfrom . import remember\nremember(commands)\n')
+    ext('ext_p/parts/bad.py', 'raise RuntimeError\n')
+    tool = importlib.import_module('ext_p.parts.tool')
+    parts = sys.modules['ext_p.parts']
+    sys.modules['ext_p.parts.blocked'] = None  # Python allows this, to make an import fail
+    source = {
+        'import': 'from .parts import good, bad\n',
+        'no setup': 'from .parts import good\n',
+        'setup': 'from .parts import good\nasync def setup(bot): raise RuntimeError\n',
+        'teardown': """
+            async def setup(bot): raise RuntimeError
+            async def teardown(bot): from .parts import good
+            """,
+        'cancelled': 'from .parts import good\nasync def setup(bot): await gates.wait("setup")\n',
+    }[failure]
+    ext('ext_p/__init__.py', source)
+    task = await gates.start(bot.load_extension('ext_p'))
+    if failure == 'cancelled':
+        await cancel(task)
+    else:
+        assert await outcome(task) in ('ExtensionFailed', 'NoEntryPointError')
+    assert sys.modules['ext_p.parts'] is parts
+    assert (sys.modules['ext_p.parts.tool'], parts.tool, parts.value) == (tool, tool, commands)
+    ext('ext_p/parts/good.py', 'VALUE = 2\n')
+    ext('ext_p/__init__.py', 'from .parts import good\nasync def setup(bot): pass\n')
+    await bot.load_extension('ext_p')
+    assert bot.extensions['ext_p'].good.VALUE == 2
+
+
 async def test_reload_reads_submodules_again(bot, ext):
     ext('ext_p/__init__.py', 'async def setup(bot):\n    from .cog import C\n    await bot.add_cog(C())\n')
     ext('ext_p/cog.py', 'class C(commands.Cog):\n    version = 1\n')

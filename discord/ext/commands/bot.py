@@ -1096,10 +1096,21 @@ class BotBase(GroupMixin[None]):
     def _get_modules(self, name: str) -> Dict[str, types.ModuleType]:
         return {key: module for key, module in list(sys.modules.items()) if _is_submodule(name, key)}
 
-    def _restore_modules(self, name: str, modules: Dict[str, types.ModuleType]) -> None:
+    def _restore_modules(
+        self, name: str, modules: Dict[str, types.ModuleType], attributes: Mapping[str, Set[str]] = {}
+    ) -> None:
         for key in self._get_modules(name):
             del sys.modules[key]
         sys.modules.update(modules)
+
+        # An import also makes a module an attribute of its package, and "from package import module" looks there first.
+        # So packages that stay may not keep the modules that have just been removed.
+        for key, before in attributes.items():
+            package = vars(modules[key])
+            for attribute in package.keys() - before:
+                module, submodule = package[attribute], f'{key}.{attribute}'
+                if getattr(module, '__name__', None) == submodule and sys.modules.get(submodule) is not module:
+                    del package[attribute]
 
     async def _remove_module_references(self, name: str, clean_up: _CleanUp) -> _Subcommands:
         # find all references to the module
@@ -1163,18 +1174,19 @@ class BotBase(GroupMixin[None]):
     async def _load_from_module_spec(self, spec: importlib.machinery.ModuleSpec, key: str) -> None:
         # precondition: key not in self.__extensions
         modules = self._get_modules(key)
+        attributes = {name: set(vars(module)) for name, module in modules.items() if isinstance(module, types.ModuleType)}
         lib = importlib.util.module_from_spec(spec)
         sys.modules[key] = lib
         try:
             spec.loader.exec_module(lib)  # type: ignore
         except Exception as e:
-            self._restore_modules(key, modules)
+            self._restore_modules(key, modules, attributes)
             raise errors.ExtensionFailed(key, e) from e
 
         try:
             setup = getattr(lib, 'setup')
         except AttributeError:
-            self._restore_modules(key, modules)
+            self._restore_modules(key, modules, attributes)
             raise errors.NoEntryPointError(key)
 
         clean_up = _CleanUp()
@@ -1184,7 +1196,7 @@ class BotBase(GroupMixin[None]):
             return
 
         await self._unload_module(lib, key, clean_up)
-        self._restore_modules(key, modules)
+        self._restore_modules(key, modules, attributes)
         if isinstance(clean_up.error, Exception):
             raise errors.ExtensionFailed(key, clean_up.error) from clean_up.error
         clean_up.finish()
