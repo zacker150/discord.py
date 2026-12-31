@@ -366,8 +366,6 @@ def test_attachments():
 def client(session: Any):
     http = HTTPClient(asyncio.get_running_loop())
     setattr(http, '_HTTPClient__session', session)
-    http._global_over = asyncio.Event()
-    http._global_over.set()
     http.token = 'bot'
     return http
 
