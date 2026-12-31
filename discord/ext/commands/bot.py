@@ -42,6 +42,7 @@ from typing import (
     Mapping,
     List,
     Dict,
+    NoReturn,
     TYPE_CHECKING,
     Optional,
     Sequence,
@@ -140,6 +141,16 @@ def _set_variable(variable: contextvars.ContextVar[Any], value: Any) -> Iterator
             variable.reset(token)
 
 
+def _raise(error: BaseException) -> NoReturn:
+    # Raises an error that was caught before. If something else is being handled, then Python would
+    # replace the context, and with it the error that caused this one.
+    context = error.__context__
+    try:
+        raise error
+    finally:
+        error.__context__ = context
+
+
 class _CleanUp:
     """Runs steps of user code that all have to happen, although each of them can raise or be cancelled.
 
@@ -207,7 +218,7 @@ class _CleanUp:
 
     def finish(self) -> None:
         if self.error is not None:
-            raise self.error
+            _raise(self.error)
 
 
 def when_mentioned(bot: _Bot, msg: Message, /) -> List[str]:
@@ -421,7 +432,7 @@ class BotBase(GroupMixin[None]):
         finally:
             self.__places = {}
         if error is not None:
-            raise error
+            _raise(error)
 
     def hybrid_command(
         self,

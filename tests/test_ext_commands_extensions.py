@@ -414,6 +414,23 @@ async def test_second_cancellation_in_another_unload_inside_of_teardown(bot, ext
     assert registered(bot, 'ext_a') == registered(bot, 'ext_b') == {}
 
 
+async def test_task_that_teardown_awaits_needs_a_third_cancellation(bot, ext, gates):
+    """Nobody can tell whether a task is awaited, so it counts only its own cancellations. Every hook waits forever."""
+    ext('ext_a.py', "NAMES = ['A']\n" + WAITING_COGS + 'async def teardown(bot): await gates.unload()\n')
+    ext('ext_b.py', "NAMES = ['B', 'C', 'D']\n" + WAITING_COGS)
+    await bot.load_extension('ext_a')
+    await bot.load_extension('ext_b')
+    gates.unload = lambda: asyncio.create_task(bot.unload_extension('ext_b'))
+    task = await gates.start(bot.unload_extension('ext_a'))
+    for name in 'BC':
+        task.cancel()
+        await gates.until(name)
+    assert gates.log == ['A', 'B', 'C']
+    await cancel(task)
+    assert gates.log == ['A', 'B', 'C', 'D']
+    assert registered(bot, 'ext_a') == registered(bot, 'ext_b') == {}
+
+
 async def test_clean_up_leaves_the_task_as_it_was(bot, ext, gates):
     """The clean-up cancels its own task to interrupt hooks. The caller must not notice."""
     ext('ext_a.py', "NAMES = ['A', 'B', 'C']\n" + WAITING_COGS + "async def teardown(bot): gates.log.append('teardown')\n")
@@ -689,6 +706,45 @@ async def teardown(bot): gates.log.append('teardown')
     with pytest.raises(RuntimeError, match='ban'):
         await bot.unload_extension('ext_a')
     assert (registered(bot, 'ext_a'), gates.log) == ({}, ['teardown'])
+
+
+def contexts(error):
+    """The error, what was being handled when it was raised, and so on."""
+    found = []
+    while error is not None:
+        found.append(str(error))
+        error = error.__context__
+    return found
+
+
+@pytest.mark.parametrize('what', ['remove_cog', 'remove_command'])
+async def test_errors_of_overrides_keep_their_context(ext, gates, what):
+    def fail(place):
+        if place == what:
+            try:
+                raise RuntimeError('database')
+            except RuntimeError:
+                raise RuntimeError(place)
+
+    class Bot(commands.Bot):
+        async def remove_cog(self, name, /, **kwargs):
+            fail('remove_cog')
+
+        def remove_command(self, name, /):
+            fail('remove_command')
+
+    bot = make_bot(Bot)
+    ext(
+        'ext_a.py',
+        GROUPS.replace('bot):', "bot):\n    await bot.add_cog(type('One', (commands.Cog,), {'__module__': __name__})())"),
+    )
+    await bot.load_extension('ext_a')
+    with pytest.raises(RuntimeError) as info:
+        try:
+            raise RuntimeError('caller')
+        except RuntimeError:
+            await bot.unload_extension('ext_a')
+    assert contexts(info.value) == [what, 'database', 'caller']
 
 
 async def test_override_of_remove_cog_that_is_cancelled(ext, gates):
