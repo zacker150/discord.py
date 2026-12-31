@@ -496,31 +496,43 @@ async def test_faults(network):
 
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(strict=True, raises=discord.Forbidden, reason='HTTPClient omits the comma in DiscordBot (URL, version)')
 async def test_http_user_agent():
     rest = Rest(agent='strict')
-    rest.expect(403)
     await client(FakeSession(rest)).request(Route('GET', '/users/@me'))
 
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(strict=True, raises=discord.Forbidden, reason='Webhook does not send a DiscordBot User-Agent')
 async def test_webhook_user_agent():
     rest = Rest(agent='strict')
     rest.webhook()
-    rest.expect(403)
     session: Any = FakeSession(rest)
     await discord.Webhook.partial(1, 'hook', session=session).send('x')
 
 
-@pytest.mark.xfail(strict=True, raises=discord.Forbidden, reason='SyncWebhook does not send a DiscordBot User-Agent')
+@pytest.mark.asyncio
+async def test_webhook_keeps_the_user_agent_of_its_session():
+    rest = Rest()
+    rest.webhook()
+    session: Any = FakeSession(rest, headers={'user-agent': 'DiscordBot (https://example.com, 1)'})
+    await discord.Webhook.partial(1, 'hook', session=session).send('x')
+    assert rest.requests[-1].headers['User-Agent'] == 'DiscordBot (https://example.com, 1)'
+
+
 def test_sync_user_agent():
     pytest.importorskip('requests')
     rest = Rest(agent='strict')
     rest.webhook()
-    rest.expect(403)
     with FakeSyncSession(rest) as session:
         discord.SyncWebhook.partial(1, 'hook', session=session).send('x')
+
+
+def test_sync_keeps_the_user_agent_of_its_session():
+    pytest.importorskip('requests')
+    rest = Rest()
+    rest.webhook()
+    with FakeSyncSession(rest, headers={'user-agent': 'DiscordBot (https://example.com, 1)'}) as session:
+        discord.SyncWebhook.partial(1, 'hook', session=session).send('x')
+    assert rest.requests[-1].headers['User-Agent'] == 'DiscordBot (https://example.com, 1)'
 
 
 def test_sync_exhausted():

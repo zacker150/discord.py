@@ -141,6 +141,7 @@ class Memory:
         self.api, self.now = api, now
         self.plan = []
         self.uploads = []
+        self.headers = {}
         self.closed = False
 
     async def close(self):

@@ -61,6 +61,11 @@ from .flags import MessageFlags
 
 _log = logging.getLogger(__name__)
 
+# The format that Discord asks for: https://docs.discord.com/developers/reference#user-agent
+USER_AGENT = (
+    f'DiscordBot (https://github.com/Rapptz/discord.py, {__version__}) Python/{sys.version_info[0]}.{sys.version_info[1]}'
+)
+
 if TYPE_CHECKING:
     from typing_extensions import Self
 
@@ -547,8 +552,7 @@ class HTTPClient:
         self.use_clock: bool = not unsync_clock
         self.max_ratelimit_timeout: Optional[float] = max(30.0, max_ratelimit_timeout) if max_ratelimit_timeout else None
 
-        user_agent = 'DiscordBot (https://github.com/Rapptz/discord.py {0}) Python/{1[0]}.{1[1]} aiohttp/{2}'
-        self.user_agent: str = user_agent.format(__version__, sys.version_info, aiohttp.__version__)
+        self.user_agent: str = f'{USER_AGENT} aiohttp/{aiohttp.__version__}'
 
     def clear(self) -> None:
         if self.__session and self.__session.closed:
