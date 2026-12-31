@@ -177,3 +177,44 @@ def test_the_stderr_reader_ends_with_the_child():
     alive, empty = source._pipe_reader_thread.is_alive(), sink.empty
     source.cleanup()
     assert not alive, f'the child is gone, but the reader thread keeps a CPU busy: {empty} empty writes so far'
+
+
+# HelperOwnsSource: a source with a helper thread is dropped.
+
+
+class Stream:
+    """The user's input stream."""
+
+    def __init__(self, blocks=(), error=None):
+        self.blocks = list(blocks)
+        self.error = error
+        self.reading = threading.Event()
+        self.release = threading.Event()
+
+    def read(self, size):
+        if self.blocks:
+            return self.blocks.pop(0)
+        if self.error:
+            raise self.error
+        self.reading.set()
+        self.release.wait(PATIENCE)
+        return b''
+
+
+@pytest.mark.parametrize('helper', ['none', 'writer', 'reader'])
+def test_a_dropped_source_takes_its_child_with_it(helper):
+    class Sink:
+        def write(self, data):
+            pass
+
+    code = 'print("x",file=sys.stderr);time.sleep(60)'
+    kwargs = {'none': {}, 'writer': {'pipe': True}, 'reader': {'stderr': Sink()}}[helper]
+    source = child(code, Stream([b'x' * 10_000_000]) if helper == 'writer' else 'audio.mp3', **kwargs)
+    process = source._process
+    threads = [t for t in (source._pipe_writer_thread, source._pipe_reader_thread) if t is not None]
+    given(len(threads) == (helper != 'none'))
+    del source
+    gc.collect()
+    gone = until(lambda: process.poll() is not None and not any(t.is_alive() for t in threads), HANG)
+    process.kill()
+    assert gone, 'nobody can reach the source any more, but its child process and thread go on'
