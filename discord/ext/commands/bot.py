@@ -1149,17 +1149,16 @@ class BotBase(GroupMixin[None]):
             del sys.modules[key]
             raise errors.NoEntryPointError(key)
 
-        try:
-            await setup(self)
-        except Exception as e:
-            clean_up = _CleanUp()
-            clean_up.error = e
-            await self._unload_module(lib, key, clean_up)
-            if not clean_up.cancelled:
-                raise errors.ExtensionFailed(key, e) from e
-            clean_up.finish()
-        else:
+        clean_up = _CleanUp()
+        await clean_up.run(setup, self)
+        if clean_up.error is None:
             self.__extensions[key] = lib
+            return
+
+        await self._unload_module(lib, key, clean_up)
+        if isinstance(clean_up.error, Exception):
+            raise errors.ExtensionFailed(key, clean_up.error) from clean_up.error
+        clean_up.finish()
 
     def _resolve_name(self, name: str, package: Optional[str]) -> str:
         try:
@@ -1287,6 +1286,9 @@ class BotBase(GroupMixin[None]):
         equivalent to a :meth:`unload_extension` followed by a :meth:`load_extension`
         except done in an atomic way. That is, if an operation fails mid-reload then
         the bot will roll-back to the prior working state.
+
+        If the reload is cancelled, for example by a timeout, then there is no roll-back since that
+        would run ``setup`` again. The extension is unloaded in this case.
 
         Parameters
         ------------
