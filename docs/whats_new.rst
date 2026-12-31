@@ -147,7 +147,7 @@ Connecting, reconnecting and closing:
 - Start a new session after :meth:`Client.clear`. A reopened client could resume the
   session from before, and then never became ready.
 - End a :meth:`Client.start` from before :meth:`Client.clear`. It could open a second
-  connection for the reopened client. If it is still logging in, it raises
+  connection for the reopened client, or close it. If it is still logging in, it raises
   :exc:`ClientException`.
 
 .. _vp2p7p1:
