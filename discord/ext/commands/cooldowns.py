@@ -173,6 +173,12 @@ class CooldownMapping(Generic[T_contra]):
 
         return bucket
 
+    def _look_at_bucket(self, message: T_contra, current: float) -> Optional[Cooldown]:
+        # With another cache, since get_bucket deletes and replaces buckets that are over
+        ret = copy.copy(self)
+        ret._cache = self._cache.copy()
+        return ret.get_bucket(message, current)
+
     def update_rate_limit(self, message: T_contra, current: Optional[float] = None, tokens: int = 1) -> Optional[float]:
         bucket = self.get_bucket(message, current)
         if bucket is None:

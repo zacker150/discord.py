@@ -3658,6 +3658,77 @@ async def test_late_old_message_does_not_end_the_cooldown(kind):
     assert accepted == [50]
 
 
+@pytest.mark.parametrize('query', ['is_on_cooldown', 'get_cooldown_retry_after', 'reset_cooldown'])
+@pytest.mark.asyncio
+async def test_asking_for_the_cooldown_does_not_depend_on_the_local_clock(query):
+    bot = await FakeBot.create()
+    accepted = add_limited(bot, 'text')
+    answers = []
+
+    @bot.command()
+    async def ask(ctx):
+        with wall(lambda: ctx.message.created_at.timestamp() + 2):
+            answers.append(getattr(bot.get_command('work'), query)(ctx))
+
+    await invoke(bot, 'text', 'work', 1, at=0)
+    # Resetting the cooldown of user 2 does not reset the one of user 1
+    await invoke(bot, 'text', 'ask', 2 if query == 'reset_cooldown' else 1, at=59)
+    await invoke(bot, 'text', 'work', 1, at=59)
+    assert accepted == [0]
+    assert answers == [{'is_on_cooldown': True, 'get_cooldown_retry_after': 1.0, 'reset_cooldown': None}[query]]
+
+
+@pytest.mark.parametrize('query', ['is_on_cooldown', 'get_cooldown_retry_after'])
+@pytest.mark.asyncio
+async def test_asking_for_the_cooldown_changes_nothing(query):
+    bot = await FakeBot.create()
+    accepted = add_limited(bot, 'text')
+    work = bot.get_command('work')
+    answers = []
+
+    @bot.command()
+    async def ask(ctx):
+        answers.append(getattr(work, query)(ctx))
+
+    late = asyncio.Event()
+
+    @bot.event
+    async def on_message(message):
+        if sent(message) == 60:
+            await late.wait()
+        await bot.process_commands(message)
+
+    await invoke(bot, 'text', 'ask', 1, at=0)
+    assert work._buckets._cache == {}
+    await invoke(bot, 'text', 'work', 1, at=1)
+    await invoke(bot, 'text', 'work', 1, at=31)
+    await invoke(bot, 'text', 'work', 1, at=60)
+    await invoke(bot, 'text', 'ask', 1, at=62)
+    # The message that was sent at 60 seconds is handled late
+    late.set()
+    await settle()
+    assert accepted == [1]
+    assert answers == [0, 0]
+
+
+@pytest.mark.asyncio
+async def test_edited_message_is_measured_by_the_time_of_its_edit():
+    bot = await FakeBot.create()
+    accepted = add_limited(bot, 'text')
+
+    @bot.event
+    async def on_message_edit(before, after):
+        await bot.process_commands(after)
+
+    await invoke(bot, 'text', 'work', 1, at=0)
+    for written, edits in ((10, (59, 61)), (62, (119, 122))):
+        messages = [bot.app.message('work', 1, at=written) for _ in edits]
+        for message, edited in zip(messages, edits):
+            bot.app.edit(message, '!work', at=edited)
+            await settle()
+    assert accepted == [0, 10, 62]
+
+
 @pytest.mark.asyncio
 async def test_message_that_waited_is_measured_by_the_time_it_was_sent():
     bot = await FakeBot.create()

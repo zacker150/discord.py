@@ -419,3 +419,27 @@ async def test_old_message_that_is_handled_late_does_not_end_the_cooldown(kind):
         await app.replied('CommandOnCooldown 1')
         app.invoke(kind, 'work', 1, at=61)
         await app.replied('CommandOnCooldown 1')
+
+
+@pytest.mark.parametrize(
+    'query, answer', [('is_on_cooldown', True), ('get_cooldown_retry_after', 1.0), ('reset_cooldown', None)]
+)
+@text_and_slash
+@pytest.mark.asyncio
+async def test_asking_for_the_cooldown_does_not_end_it(kind, query, answer):
+    bot = Bot()
+    add_cooldown(bot, kind)
+
+    @bot.hybrid_command()
+    async def ask(ctx):
+        await say(ctx, getattr(bot.get_command('work'), query)(ctx))
+
+    async with discord_with(bot, ahead=2) as (app,):
+        app.invoke(kind, 'work', 1, at=0)
+        await app.replied('done 1')
+        # Resetting the cooldown of user 2 does not reset the one of user 1
+        user = 2 if query == 'reset_cooldown' else 1
+        app.invoke(kind, 'ask', user, at=59)
+        await app.replied(f'{answer} {user}')
+        app.invoke(kind, 'work', 1, at=59)
+        await app.replied('CommandOnCooldown 1')

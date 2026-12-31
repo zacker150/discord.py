@@ -155,7 +155,8 @@ This is what each name in `Fixed` stands for.
   `Cooldown.reset` also
   forgets the window. So a refused use does not keep an expired bucket either: before, a dynamic cooldown could go on
   with its old length for up to `per` seconds after a refused use.
-- `QueryClock`: pass the message's time to `get_bucket` in all three methods.
+- `QueryClock`: pass the message's time to `get_bucket` in all three methods. `is_on_cooldown` and
+  `get_cooldown_retry_after` give it a copy of the cache, so that asking deletes and replaces no bucket.
 - `ExpiryBoundary`: `>=` instead of `>` in all three comparisons, and `if retry_after is not None:`.
 - `StaleBucket` and `FactoryRace`: after `key` and again after the factory, use an entry only if it exists and is not
   expired. If the factory returned `None`, there is no cooldown, whatever the cache has.
