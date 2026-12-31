@@ -266,6 +266,75 @@ async def test_call_during_an_automatic_reconnect_opens_no_connection(gateway):
     await closed(client, task)
 
 
+# LockWaitIgnoresClose: start() goes on after close() while a call of the user connects a shard
+
+
+@pytest.mark.asyncio
+async def test_close_ends_start_while_a_call_connects_the_shard(gateway):
+    client, task = await started(gateway)
+    busy, hook = gateway.gate(), gateway.gate()
+    gateway.plans = [held_until(busy)]
+    gateway.connections[1].abort()
+    await busy.reached()
+    await gateway.connections[0].send(INVALID_SESSION, False)  # an IDENTIFY has a hook, a RESUME doesn't
+    await until(client.get_shard(0).is_closed, 'shard 0 to be lost')
+    await settle()
+
+    # The call has the lock of shard 0 when the client gets to the shard
+    client.held[0] = hook
+    call = asyncio.create_task(client.get_shard(0).connect())
+    await hook.reached()
+    busy.open()
+    await up(gateway, client, 1, task=task)
+    await settle()
+
+    await closed(client, task)
+    assert not call.done()
+    hook.open()
+    await ended(call, 'connect()')
+
+
+@pytest.mark.parametrize('steps', range(5))
+@pytest.mark.asyncio
+async def test_start_that_is_cancelled_while_it_locks_a_shard_gives_the_lock_back(gateway, steps):
+    client, task = await started(gateway)
+    lock = client.get_shard(0)._parent._lock
+    locking = asyncio.create_task(client._lock_shard(client.get_shard(0)._parent))
+    for _ in range(steps):
+        await asyncio.sleep(0)
+    if locking.done():
+        lock.release()  # that is the caller's part
+    else:
+        locking.cancel()
+    await settle()
+    assert not lock.locked()
+    await closed(client, task)
+
+
+@pytest.mark.parametrize('steps', [None, 1, 2, 3], ids=['open', 'closes 1', 'closes 2', 'closes 3'])
+@pytest.mark.asyncio
+async def test_start_that_is_cancelled_while_a_call_connects_the_shard_takes_no_lock(gateway, steps):
+    client, task = await started(gateway)
+    lock = client.get_shard(0)._parent._lock
+    async with lock:
+        locking = asyncio.create_task(client._lock_shard(client.get_shard(0)._parent))
+        await settle()
+        assert not locking.done()
+        if steps is not None:
+            closing = asyncio.create_task(client.close())
+            for _ in range(steps):
+                await asyncio.sleep(0)
+        locking.cancel()
+        await settle()
+        assert locking.done()
+        assert lock.locked()
+    if steps is not None:
+        await ended(closing, 'close()')
+    await settle()
+    assert not lock.locked()
+    await closed(client, task)
+
+
 # StaleEvent: an old event replaces a healthy connection, or brings back a shard that the user disconnected
 
 
@@ -1286,6 +1355,60 @@ async def test_change_presence_during_the_launch(gateway):
         gate.open()
         await up(gateway, client, 0, 1, task=task)
     await ended(call, 'change_presence()')
+    await closed(client, task)
+
+
+async def guild_of(gateway, client, shard):
+    """Discord sends a guild of this shard, where the bot is online."""
+    id = shard + 6 << 22  # with one, two or three shards
+    me = {'user': {'id': '1', 'username': 'bot', 'discriminator': '0', 'avatar': None}, 'roles': [], 'flags': 0}
+    data = {
+        'id': str(id),
+        'name': 'guild',
+        'member_count': 1,
+        'members': [{**me, 'joined_at': '2023-11-14T22:13:20+00:00', 'deaf': False, 'mute': False}],
+        'presences': [{'user': {'id': '1'}, 'status': 'online', 'activities': [], 'client_status': {}}],
+        'roles': [],
+        'emojis': [],
+    }
+    await live(gateway, shard)[0].session.dispatch('GUILD_CREATE', data)
+    await until(lambda: client.get_guild(id) is not None, 'the guild')
+    guild = client.get_guild(id)
+    assert (guild.shard_id, guild.me.status) == (shard, discord.Status.online)
+    return guild
+
+
+@pytest.mark.asyncio
+async def test_change_presence_during_the_launch_leaves_the_guilds_of_a_new_shard(gateway):
+    client = gateway.client(Bot, shard_count=2)
+    gate = client.held[1] = gateway.gate()
+    task = gateway.start(client)
+    await gate.reached()
+    await up(gateway, client, 0)
+    old = await guild_of(gateway, client, 0)
+    async with client.get_shard(0)._parent.ws._rate_limiter.lock:  # as when the shard is rate limited
+        call = asyncio.create_task(client.change_presence(status=discord.Status.idle))
+        await settle()
+        gate.open()
+        await up(gateway, client, 0, 1, task=task)
+        new = await guild_of(gateway, client, 1)
+    await ended(call, 'change_presence()')
+    assert (old.me.status, new.me.status) == (discord.Status.idle, discord.Status.online)
+    await closed(client, task)
+
+
+@pytest.mark.asyncio
+async def test_change_presence_that_fails_at_a_shard_updates_the_guilds_of_those_before(gateway):
+    client, task = await started(gateway, 3)
+    guilds = [await guild_of(gateway, client, shard) for shard in range(3)]
+    await client.get_shard(1).disconnect()
+    with pytest.raises(aiohttp.ClientConnectionResetError):
+        await client.change_presence(status=discord.Status.idle, activity=discord.Game('chess'))
+    assert [guild.me.status for guild in guilds] == [discord.Status.idle, discord.Status.online, discord.Status.online]
+    assert [len(guild.me.activities) for guild in guilds] == [1, 0, 0]
+    presence = 3
+    await until(lambda: live(gateway, 0)[0].data(presence), 'the presence of shard 0')
+    assert live(gateway, 2)[0].data(presence) == []
     await closed(client, task)
 
 

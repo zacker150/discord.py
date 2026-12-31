@@ -436,6 +436,7 @@ class AutoShardedClient(Client):
         self.__shards = {}
         self._connection._get_websocket = self._get_websocket
         self._connection._get_client = lambda: self
+        self.__locking: Optional[asyncio.Task[bool]] = None
         self.__queue: asyncio.Queue[EventItem] = MISSING
 
     def _get_websocket(self, guild_id: Optional[int] = None, *, shard_id: Optional[int] = None) -> DiscordWebSocket:
@@ -584,6 +585,17 @@ class AutoShardedClient(Client):
         await super()._async_setup_hook()
         self.__queue = asyncio.Queue()
 
+    async def _lock_shard(self, shard: Shard) -> bool:
+        # A call on the shard can hold the lock for up to a minute. close() doesn't end that call, only this wait
+        self.__locking = locking = asyncio.create_task(shard._lock.acquire())
+        try:
+            await asyncio.wait([locking])
+        except asyncio.CancelledError:
+            if not locking.cancel() and not locking.cancelled():
+                shard._lock.release()
+            raise
+        return not locking.cancelled()
+
     async def connect(self, *, reconnect: bool = True) -> None:
         self._reconnect = reconnect
         closing = self._closing
@@ -605,7 +617,9 @@ class AutoShardedClient(Client):
                 await self.close()
                 raise item.error
 
-            async with item.shard._lock:
+            if not await self._lock_shard(item.shard):
+                break
+            try:
                 if item is not item.shard._event:
                     # Somebody else has connected this shard since, or tried to
                     continue
@@ -613,6 +627,8 @@ class AutoShardedClient(Client):
                     await item.shard.reconnect()
                 else:
                     await item.shard.reidentify(item.error)
+            finally:
+                item.shard._lock.release()
 
         # If clear() came first, the closing task can already be the one of the next opening.
         # It is our own task if a cleanup calls connect(). One that is done can belong to an event loop that is closed
@@ -657,6 +673,8 @@ class AutoShardedClient(Client):
 
         self._closing.start()
         self._closing_task = asyncio.create_task(_close())
+        if self.__locking is not None:
+            self.__locking.cancel()
         await asyncio.shield(self._closing_task)
 
     def clear(self) -> None:
@@ -718,24 +736,27 @@ class AutoShardedClient(Client):
             status_value = str(status)
 
         if shard_id is None:
-            for shard in list(self.__shards.values()):
-                await shard.ws.change_presence(activity=activity, status=status_value)
-
-            guilds = self._connection.guilds
+            # A copy, because shards can be launched meanwhile. Those don't get this presence
+            shards = list(self.__shards.values())
         else:
-            shard = self.__shards[shard_id]
-            await shard.ws.change_presence(activity=activity, status=status_value)
-            guilds = [g for g in self._connection.guilds if g.shard_id == shard_id]
+            shards = [self.__shards[shard_id]]
 
         activities = () if activity is None else (activity,)
-        for guild in guilds:
-            me = guild.me
-            if me is None:
-                continue
+        sent = set()
+        try:
+            for shard in shards:
+                await shard.ws.change_presence(activity=activity, status=status_value)
+                sent.add(shard.id)
+        finally:
+            # Also if one of them fails, because the shards before it have the new presence
+            for guild in self._connection.guilds:
+                me = guild.me
+                if me is None or guild.shard_id not in sent:
+                    continue
 
-            # Member.activities is typehinted as Tuple[ActivityType, ...], we may be setting it as Tuple[BaseActivity, ...]
-            me.activities = activities  # type: ignore
-            me.status = status_enum
+                # Member.activities is typehinted as Tuple[ActivityType, ...], we may be setting it as Tuple[BaseActivity, ...]
+                me.activities = activities  # type: ignore
+                me.status = status_enum
 
     def is_ws_ratelimited(self) -> bool:
         """:class:`bool`: Whether the websocket is currently rate limited.
