@@ -1,0 +1,285 @@
+"""How a client connects, resumes, reconnects and closes, against a fake Discord. Grouped by the bug that a test is for."""
+
+import asyncio
+import contextlib
+import gc
+import logging
+import math
+import random
+import threading
+import time
+
+import aiohttp
+import pytest
+import pytest_asyncio
+import yarl
+
+import discord
+from discord.backoff import ExponentialBackoff
+from fakes import clock, http
+from fakes.clock import settle
+from fakes.gateway import Gateway, Server
+
+HEARTBEAT, IDENTIFY, RESUME, RECONNECT, INVALID_SESSION = 1, 2, 6, 7, 9
+
+DEFAULT, RESUME_HOST = '/gw', '/resume'
+
+LIMIT = 10.0  # Seconds until a test gives up on something that should happen. It decides only when to fail.
+
+
+async def until(condition, what='the condition'):
+    """Wait for condition(). The time is real time, so clock.skip doesn't shorten it."""
+    end = time.monotonic() + LIMIT
+    while not condition():
+        assert time.monotonic() < end, f'waited {LIMIT:.0f} s for {what}'
+        await asyncio.sleep(0.002)
+
+
+async def ended(task, what='the task to end'):
+    """Wait until a task ends by itself. Returns its result, or raises its exception."""
+    await until(task.done, what)
+    return task.result()
+
+
+def login(wire):
+    """IDENTIFY, RESUME, or None if the client hasn't logged in yet."""
+    return next((message['op'] for message in wire.conn.received if message['op'] in (IDENTIFY, RESUME)), None)
+
+
+class Gate:
+    """Something that takes until open() is called."""
+
+    def __init__(self):
+        self._entered = asyncio.Event()
+        self._open = asyncio.Event()
+
+    async def __call__(self):
+        self._entered.set()
+        await self._open.wait()
+
+    async def reached(self):
+        await until(self._entered.is_set, 'the client to get to the gate')
+
+    def open(self):
+        self._open.set()
+
+
+class Waits:
+    async def before_identify_hook(self, shard_id, *, initial=False):
+        clock.skip(5)  # Discord allows one IDENTIFY in 5 seconds
+
+
+class Client(Waits, discord.Client):
+    pass
+
+
+class Errors(logging.Handler):
+    def __init__(self, errors):
+        super().__init__(logging.ERROR)
+        self._errors = errors
+
+    def emit(self, record):
+        # The library also logs each planned retry as an error
+        if not record.msg.startswith('Attempting a reconnect'):
+            self._errors.append(self.format(record))
+
+
+class World:
+    """Real clients on tests/fakes, over real sockets. It also looks after what they leave behind.
+
+    It replaces the lengths of the library's pauses, and closes the clients at the end. It fails the test if there was
+    an error in the background, or if a task, a thread, an HTTP session or a socket is still there after that.
+    """
+
+    def __init__(self):
+        loop = asyncio.get_running_loop()
+        # clock.skip replaces loop.time. No timeout, because no heartbeats are sent in the time that a test skips
+        self.gateway = Gateway(lambda: loop.time(), timeout=math.inf)
+        self.server = Server(self.gateway)
+        self.delay = 0.0  # what the client's backoff waits
+        self.errors = []  # what went wrong in the background
+        self.http_sessions = []  # every aiohttp session that the clients made
+        self._gates = []
+        self._clients = []
+        self._starts = []
+        self._threads = set(threading.enumerate())
+        self._serving = contextlib.ExitStack()
+
+    @classmethod
+    @contextlib.asynccontextmanager
+    async def running(cls, monkeypatch):
+        self = cls()
+        loop = asyncio.get_running_loop()
+        loop.set_exception_handler(self._on_loop_error)
+        monkeypatch.setattr(threading, 'excepthook', lambda args: self.errors.append(f'in a thread: {args.exc_value!r}'))
+        monkeypatch.setattr(ExponentialBackoff, 'delay', lambda _: self._pause())
+        monkeypatch.setattr(random, 'uniform', self._short_pause)
+
+        init = aiohttp.ClientSession.__init__
+
+        def remember(session, *args, **kwargs):
+            init(session, *args, **kwargs)
+            # As aiohttp's own test client does. Otherwise aiohttp repeats a failed request once by itself
+            session._retry_connection = False
+            self.http_sessions.append(session)
+
+        monkeypatch.setattr(aiohttp.ClientSession, '__init__', remember)
+        logger, handler = logging.getLogger('discord'), Errors(self.errors)
+        logger.addHandler(handler)
+        try:
+            with http.Rest(gateways=[self.gateway]) as rest, self._serving:
+                async with http.server(rest), self.server:
+                    try:
+                        yield self
+                    finally:
+                        left = await self._clean_up()
+                    assert not self.errors, 'errors in the background:\n' + '\n'.join(self.errors)
+                    assert not left, f'left behind after closing: {left}'
+        finally:
+            logger.removeHandler(handler)
+            loop.set_exception_handler(None)
+
+    # Clients
+
+    def client(self, cls=Client, **options):
+        client = cls(**{'intents': discord.Intents.none(), 'guild_ready_timeout': 0.01, **options})
+        self.serve(client)
+        return client
+
+    def serve(self, client):
+        self._serving.enter_context(self.server.serving(client, login=False))
+        self._clients.append(client)
+
+    def start(self, client, **options):
+        """Run client.start() in a task."""
+        task = asyncio.create_task(client.start(self.gateway.token, **options))
+        self._starts.append(task)
+        return task
+
+    async def connected(self, client, **options):
+        """Start a client and wait until it is ready. Returns the task of start(), and the connection."""
+        count = len(self.server.wires)
+        task = self.start(client, **options)
+        await self.ready(client, task)
+        return task, self.server.wires[count]
+
+    async def ready(self, client, task):
+        await until(lambda: client.is_ready() or task.done(), 'the client to be ready')
+        if task.done():
+            task.result()
+        assert client.is_ready(), 'start() returned before the client was ready'
+
+    async def connection(self, number, *, logged_in=False):
+        """Wait for the connection with this number, starting at 1, and perhaps until the client has logged in there."""
+        wires = self.server.wires
+        await until(lambda: len(wires) >= number, f'connection {number}, there was {self.history}')
+        wire = wires[number - 1]
+        if logged_in:
+            await until(lambda: login(wire) is not None or wire.closed, f'a login on connection {number}')
+            assert login(wire) is not None, f'connection {number} was closed without a login'
+        return wire
+
+    def gate(self):
+        self._gates.append(Gate())
+        return self._gates[-1]
+
+    # What is there
+
+    @property
+    def history(self):
+        """The path of each attempt to connect, 'pause' for each backoff, and 'short pause' after a refusal."""
+        return [yarl.URL(step).path for step in self.server.history]
+
+    @property
+    def live(self):
+        """The connections that are open and logged in."""
+        return [wire for wire in self.server.wires if not wire.closed and login(wire) is not None]
+
+    @property
+    def threads(self):
+        """The threads that were started since the test began, for example for heartbeats."""
+        return [thread for thread in threading.enumerate() if thread not in self._threads]
+
+    def _pause(self):
+        self.server.history.append('pause')
+        return self.delay
+
+    def _short_pause(self, shortest, longest):
+        assert 0 < shortest < longest <= 5
+        self.server.history.append('short pause')
+        return self.delay
+
+    # Cleaning up
+
+    def _on_loop_error(self, loop, context):
+        self.errors.append(f'in the event loop: {context["message"]}: {context.get("exception")!r}')
+
+    def _tasks(self):
+        # Each open socket has a task at the server's end. On Windows a listening server has one too, which doesn't count
+        tasks = asyncio.all_tasks() - {asyncio.current_task()}
+        return [task for task in tasks if getattr(task.get_coro(), '__name__', None) != 'accept_coro']
+
+    def _left(self):
+        return [*self._tasks(), *self.threads, *(session for session in self.http_sessions if not session.closed)]
+
+    def _cancel_tasks(self):
+        for task in self._tasks():
+            task.cancel()
+        return self._tasks()
+
+    async def _clean_up(self):
+        """Close the clients as a user would. Returns what is left after that, and ends it by force."""
+        for gate in self._gates:
+            gate.open()
+        closing = [asyncio.create_task(client.close()) for client in self._clients if not client.is_closed()]
+        with contextlib.suppress(AssertionError):
+            await until(lambda: not self._left())
+        left = [repr(thing) for thing in self._left()]
+
+        if left:
+            for thread in self.threads:
+                getattr(thread, 'stop', lambda: None)()
+            for wire in self.server.wires:
+                await wire.abort()
+            with contextlib.suppress(AssertionError):
+                # Shard.reidentify can swallow a cancellation, so one may not be enough
+                await until(lambda: not self._cancel_tasks())
+            for session in self.http_sessions:
+                await session.close()
+
+        # A failed task that nobody asked for its result reports the error when it is deleted
+        closing.clear()
+        self._starts.clear()
+        gc.collect()
+        await asyncio.sleep(0)
+        return left
+
+
+@pytest_asyncio.fixture
+async def world(monkeypatch):
+    async with World.running(monkeypatch) as world:
+        yield world
+
+
+async def close(client):
+    await ended(asyncio.create_task(client.close()), 'close()')
+
+
+async def closed(client, task):
+    await close(client)
+    await ended(task, 'start() to return')
+
+
+# CloseCodeLost: Discord receives 4000 instead of 1000, so the session stays alive and the bot can look online
+
+
+@pytest.mark.asyncio
+async def test_close_ends_the_session_at_discord(world):
+    client = world.client()
+    task, connection = await world.connected(client)
+    await settle()
+
+    await closed(client, task)
+    await until(lambda: connection.closed, 'the connection to close')
+    assert connection.conn.client_code == 1000
+    assert not world.gateway.sessions['1'].alive

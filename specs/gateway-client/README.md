@@ -6,7 +6,7 @@ checker, tries every order in which the tasks, the heartbeat thread, Discord and
 The model finds 27 bugs in the library at commit `6a4a72e4`. Each was reproduced with the real library. With the fixes
 described [below](#fixes), TLC finds no error within the limits listed under [Results](#results).
 
-The library here still has all of these bugs.
+So far, the library here has the fix for `CloseCodeLost`.
 
 ## How it works
 
@@ -72,7 +72,8 @@ Discord answers. It assumes nothing about when faults, `close()` or `clear()` ha
 
 This is the library at commit `6a4a72e4`, and the line numbers are the ones there. "Severity" is about a bot in
 production. Every bug has a config with its own name, which fixes all the others and fails with the property given here.
-`repro` names the case in `repro/cases.py`.
+`repro` names the case in `repro/cases.py`. The tests of a fixed bug are under its name in
+`tests/test_gateway_client.py`.
 
 | Bug | What happens | Where | Trigger | Property | Severity | repro |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -155,6 +156,9 @@ hits its new translator.
 ## The library with the fixes
 
 This section is about the library with all of the fixes.
+
+`tests/test_gateway_client.py` runs real clients against a fake Discord on 127.0.0.1 (`tests/fakes`).
+Each bug that is fixed here has at least one test that fails without the fix.
 
 ### Behavior that differs from `6a4a72e4`
 
