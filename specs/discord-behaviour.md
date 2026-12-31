@@ -71,13 +71,14 @@ This explains everything that looked wrong:
 | GET pins | 6 × 0.833 s | | GET the channels of a server | 10 per 60 s |
 | the 4 routes to add and remove reactions (one bucket) | 1 × 0.25 s | | create a thread from a message | 50 per 300 s |
 | all routes with a webhook's token (one bucket) | 5 × 0.4 s | | create a channel | 2000 per day |
-| create a server command, delete one (two buckets) | 5 × 4 s | | GET gateway/bot | 2 per 5 s |
+| create, edit or delete a server command (three buckets) | 5 × 4 s | | GET gateway/bot | 2 per 5 s |
 | replace all server commands | 2 × 30 s | | | |
+| delete many messages at once | 1 × 3 s | | | |
 | change the application | 10 × 30 s | | | |
 
 Deleting messages and most other GETs say `Limit: 1000` with a step of 1 ms, so they have no limit that matters.
 
-**How sure:** certain. `fit.py` predicts `Remaining` from `Reset-After` alone. This fits all 249 replies that it can check in
+**How sure:** certain. `fit.py` predicts `Remaining` from `Reset-After` alone. This fits all 308 replies that it can check in
 the step buckets above. In the fixed windows `Reset` stayed the same within 5 ms while `Remaining` went down by one each time. For GET
 members the whole window was used up: 10 requests, then 9 left again after `Reset`. The kind can't be told from one reply. It
 shows in the second one: either `Reset` moved by a step or it didn't.
@@ -125,10 +126,16 @@ different values.
 - **A second bucket on the same route:** after ten such changes the window of 10 s was over, but the next two got a 429 with scope
   `user` and *another* `X-RateLimit-Bucket`. It fits 10 requests per 15 s. Its hash shows only when it is the one that refuses.
 
-**How sure:** the limit of 2 is likely (2 channels, one with names and one with topics). The second bucket was seen once.
+- **Creating a thread from a message isn't counted per channel**, although the docs name `channel_id` as a top-level resource. Messages
+  in three channels used up the same 300 s window: 48, then 47, 46 and 45 left, always with the same `Reset`. Whether it is per
+  server or per bot can't be told in one server. Sending messages is per channel, as documented.
+
+**How sure:** the limit of 2 is likely (2 channels, one with names and one with topics). The second bucket was seen once. The shared
+window for threads is certain for one window, whose first request is only known from the count.
 
 **What it means:** a limiter can't foresee these. A 429 can name a bucket that isn't the route's usual one, so a client shouldn't
-replace the known bucket because of it. `Remaining > 0` in a 429 is normal here.
+replace the known bucket because of it. `Remaining > 0` in a 429 is normal here. The library counts threads for each channel, so a
+bot that creates more than 50 in 5 minutes in several channels gets 429s that it could foresee.
 
 ### Smaller facts about limits
 
