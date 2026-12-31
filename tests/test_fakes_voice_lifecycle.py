@@ -872,7 +872,11 @@ def test_dropped_session():
     first.out.clear()
     assert ask(second, None) == [] and not first.out and place.channel == '100'
 
-    # Not measured: the call belongs to the session that asked for it last.
+    # Not measured: the call belongs to the session that asked for it last, also in the same channel.
+    assert ask(second, 100) == ['VOICE_STATE_UPDATE', 'VOICE_SERVER_UPDATE'] and place.session == '2'
+    assert ask(second, 100) == ['VOICE_STATE_UPDATE']
+    assert ask(first, 100) == ['VOICE_STATE_UPDATE', 'VOICE_SERVER_UPDATE'] and place.session == '1'
+    first.out.clear()
     assert ask(second, 101) == ['VOICE_STATE_UPDATE', 'VOICE_SERVER_UPDATE']
     assert place.session == '2' and [event['t'] for event in first.out] == ['VOICE_STATE_UPDATE', 'VOICE_SERVER_UPDATE']
     assert ask(first, None) == [] and place.channel == '101'

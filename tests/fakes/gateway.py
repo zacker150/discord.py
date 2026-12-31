@@ -292,7 +292,7 @@ class Gateway:
         """Move the bot for one of its sessions.
 
         Measured: a leave by a session that didn't join does nothing. What a join or a mute by another one does
-        was not measured. Here the bot's place in voice then belongs to that session.
+        was not measured. Here the bot's place in voice then belongs to that session, with a new voice server.
         """
         guild = str(data['guild_id'])
         place = self.places.get(guild)
