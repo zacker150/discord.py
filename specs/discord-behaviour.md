@@ -4,8 +4,9 @@ What the real Discord does in places where its public documentation says somethi
 Discord, for authors of the test fakes in `tests/fakes`, and for the design of the rate limiters.
 
 - **Measured** on 2026-12-30 (31 December, 00:33 to 01:15 UTC) with two bots in one small server, from one place. The logins
-  without the guilds intent came later the same day. API v10 and gateway v10 unless the text says otherwise. Limits can differ between
-  bots and change at any time.
+  without the guilds intent, refused logins, [the order of a message and its reply](#a-message-and-the-reply-to-its-request),
+  [voice session IDs](#session-id-token-and-endpoint) and [the end of a session in a call](#when-the-gateway-session-ends) came later
+  the same day. API v10 and gateway v10 unless the text says otherwise. Limits can differ between bots and change at any time.
 - **Library** and **fakes** mean `discord/` and `tests/fakes` next to this file. [The fakes](#the-fakes) lists where the fakes do
   something else.
 - **Documentation** as of 2026-12-30, from [docs.discord.com](https://docs.discord.com/developers/intro).
@@ -208,6 +209,7 @@ before.
 | Session after a close by Discord | "Reconnect: true" for 4001, 4002, 4005 | It survives 4002 for text that isn't JSON or has no `op`. It is gone after 4001, 4005, and 4002 for wrong data in a known opcode. | 3 of 3, 4005 once |
 | IDENTIFY with `properties: null` | - | Opcode 9 with `false`, no close code | 3 of 3 |
 | Voice state for a server that the bot isn't in | - | Nothing happens | 3 of 3 |
+| Logins that are refused | - | One refused with 4013 (unknown intent) uses up one of the logins of the day. One with 4010 (invalid shard) doesn't. | 3 of 3 each |
 | Heartbeat with a number that is too high | - | ACK (3 of 3), and the session can be resumed | once |
 
 ### Logins without the guilds intent
@@ -222,6 +224,16 @@ intent). READY still lists the servers, by ID.
 
 **What it means:** the library only knows the IDs then. Its servers stay `unavailable`, without a name, channels or members. Nothing may
 wait for a GUILD_CREATE without a timeout.
+
+### A message and the reply to its request
+
+**Documentation:** nothing about which comes first.
+
+**Discord:** MESSAGE_CREATE came before the reply to the request that sent the message, 15 of 15, by 12 to 614 ms. The library hands
+over the reply a little later than it arrives, so the shortest of these times say little.
+
+**What it means:** code that waits for the event of its own message has to start before it sends. A model or a fake should allow both
+orders, because Discord promises none.
 
 ### Presence
 
@@ -270,12 +282,42 @@ library waits for a new server event after both codes, which is right.
 
 ### Order of the events
 
-The docs promise two events and no order. The state event always came first: 28 of 28 joins and moves, and 24 of 24 joins on the same
-day. The server event followed 0.07 to 0.36 s later, 0.18 s in the middle. A model should still allow both orders, because Discord
-promises none.
+The docs promise two events and no order. The state event always came first: 28 of 28 joins and moves, 24 of 24 joins and 7 of 7
+joins and moves on the same day. The server event followed 0.07 to 0.38 s later, 0.18 s in the middle of the first 28. A model should
+still allow both orders, because Discord promises none.
 
 Asking for the channel that the bot is in brings one state event, and the voice websocket stays. Leaving without being in voice
 brings nothing (4 of 4 each).
+
+### Session ID, token and endpoint
+
+**Documentation** ([Voice connections](https://docs.discord.com/developers/topics/voice-connections)): the session ID comes with the state
+event, token and endpoint with the server event. It doesn't say how long each of them stays the same.
+
+**Discord**
+
+- **The session ID in the state event is the ID of the gateway session** that joined (once). It stayed the same in all 11 steps of
+  one login: joins, moves, moves by a request, another region, mute, leaves and being disconnected.
+- **The token is new after each join and each move that the bot asks for itself.** After a move by a request of the REST API it stayed
+  the same (2 of 2).
+- **The endpoint was another one after each join and move** (7 of 7).
+
+**What it means:** a session ID can't tell an old voice connection from a new one, and neither can the token alone. The endpoint did
+each time.
+
+### When the gateway session ends
+
+**Documentation:** 1000 and 1001 from the client end the session. It says nothing about a call that the bot is in.
+
+**Discord**
+
+- **Closed with 1000:** other sessions of the same bot and other bots hear after 0.1 to 0.2 s that it left (4 of 4).
+- **Closed with 4000:** nobody hears anything within 5 s (4 of 4, of which 3 with the library, which sends 4000). That fits a session
+  that lives on until it can't be [resumed](#5-a-session-forgets-events-that-count-as-delivered) any more.
+
+**What it means:** `Client.close()` sends 4000 instead of 1000 (library as of ad366594, also seen against the gateway fake). A voice
+client leaves the call before that. But nobody hears that a bot left if it joined with only `Guild.change_voice_state`: others still
+see it in the channel for at least 5 s after `close()`.
 
 ### The voice websocket
 
@@ -357,8 +399,11 @@ The defaults of the fakes in `tests/fakes` follow these measurements where they 
 |---|---|---|
 | Gateway | A wrong RESUME is answered after 2 to 6 s, unless the session is unknown. | At once |
 | Gateway | A request for an empty list of IDs brings an empty `not_found`. | No `not_found` |
+| Gateway | A login that is refused with 4013 uses up one of the logins of the day. | It doesn't |
 | HTTP | All limits in [1](#1-many-limits-count-by-steps-not-by-windows) | Those for sending, editing and getting messages, reactions, webhooks with a token, server commands and GET gateway/bot. A test adds others with `Limits.bind`. |
 | HTTP | The limits in [3](#3-one-route-can-have-several-limits) that no header names | Only if a test adds them with `shared=` |
+| Voice | The session ID stays the same in all joins and moves. | New with each join and move |
+| Voice | The endpoint changes with each join and move, the token doesn't in a move by request. | The token changes each time, the endpoint only if the test changes it |
 | Voice | A wrong token closes with 4006. | 4004 |
 | Voice | Nothing happens after an unknown opcode. | 4001 |
 | Voice | Text that isn't JSON closes with 4002. | 4020 |
@@ -397,14 +442,14 @@ administrators, and a file with the token of each bot. They never print a token,
 cd specs/discord-behaviour
 python rate_limits.py a.txt SERVER --out data      # 1, 2, 3
 python fit.py data                                 # does the rule fit all replies?
-python gateway.py a.txt b.txt SERVER               # 4, 5, close codes, intents, presence, members
+python gateway.py a.txt b.txt SERVER               # 4, 5, close codes, intents, presence, members, order
 python voice.py a.txt b.txt SERVER                 # 6
 python accepts.py a.txt SERVER                     # REST
 python fields.py a.txt SERVER                      # fields that the docs don't list
 PYTHONPATH=../.. python simulate.py                # the library's limiter, without Discord. Also with --latest-end
 ```
 
-`--only NAME` runs a single part. `gateway.py` needs about 45 logins of the first bot in all, so run its parts one by one and look at
+`--only NAME` runs a single part. `gateway.py` needs about 50 logins of the first bot in all, so run its parts one by one and look at
 the number of logins left that it prints. Don't run two scripts for the same bot at once: they share limits and disturb each
 other. `messages` and `rename` in `rate_limits.py` cause one 429 each on purpose. After a second one in the same part a script sends
 nothing but deletions.
