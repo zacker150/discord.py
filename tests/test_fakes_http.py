@@ -624,6 +624,20 @@ def test_reset_number(number, repeated):
     assert [request.path for request in rest.requests].count('/users/@me') == 1 + repeated
 
 
+def test_html_from_a_proxy():
+    rest = Rest(limits=Limits(invalid_limit=1))
+    rest.expect(401)
+    rest.plans.append(Fault('html'))
+    status, headers, _ = call(rest)
+    assert (status, headers['Via'], headers['Content-Type']) == (429, '1.1 google', 'text/html')
+    assert call(rest, '/users/@me', headers=UA)[0] == 401
+    status, headers, _ = call(rest)
+    assert status == 429 and 'Via' not in headers
+    rest.limits = Limits(via=None)
+    rest.plans.append(Fault('html'))
+    assert 'Via' not in call(rest)[1]
+
+
 def test_named_choices():
     with Rest(limits=Limits(headers=False, charge_shared=False), bad_token_status=403) as rest:
         rest.webhook()

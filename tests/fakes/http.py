@@ -54,6 +54,9 @@ class Fault:
 
     It is for the next request, or for the next one that fits only=(method, full path regex), as in Rest.mount.
 
+    'html' is a 429 from a proxy between the bot and the API. It has a Via header, which the library looks for, as
+    every measured reply did. The ban for too many invalid requests, which Limits gives, doesn't have one.
+
     errno is the number of a 'reset' in memory: 104 on Linux, 54 on macOS and 10054 on Windows, unless the test
     chooses one. The library repeats requests only after 54 and 10054, so without a choice such a test differs
     between systems. On loopback the operating system resets the connection, and gives its own number.
@@ -106,8 +109,11 @@ def _major(path, with_token):
     return tuple(parts[1:3])
 
 
-def _html():
-    return 429, {'Content-Type': 'text/html'}, b'<html>Too many requests</html>'
+def _html(via=None):
+    headers = {'Content-Type': 'text/html'}
+    if via is not None:
+        headers['Via'] = via
+    return 429, headers, b'<html>Too many requests</html>'
 
 
 class Limits:
@@ -428,7 +434,7 @@ class Rest:
             elif isinstance(fault, tuple):
                 result = fault
             elif fault == 'html':
-                result = _html()
+                result = _html(self.limits.via)
             elif fault in ('drop', 'reset', 'hang') or isinstance(fault, Exception):
                 return req, (None, CIMultiDict(), None)
             elif fault == 'json':

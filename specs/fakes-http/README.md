@@ -91,7 +91,7 @@ A step bucket stores the time `full` when all slots are free. A spend moves it t
 | Webhook | 1.695 | 2 | 0.3 |
 | Reaction | 0.077 | 1 | 0.3 |
 
-The message example uses a single start time of 251.684 s to remove millisecond jitter in the recorded resets. Rejected bodies and unknown resources spend capacity. An invalid webhook boolean query fails before accounting. The default Via header matches the samples.
+The message example uses a single start time of 251.684 s to remove millisecond jitter in the recorded resets. Rejected bodies and unknown resources spend capacity. An invalid webhook boolean query fails before accounting. The default Via header matches the samples. `Fault('html')` has it too, since it stands for an answer of a proxy. The ban after too many invalid requests was not measured and doesn't have it.
 
 The [REST file probe](https://github.com/zacker150/discord.py/blob/f3082c587ea92474b3f8c2879f1981d46332b414/specs/discord-behaviour.md#rest) used `PATCH /channels/{channel_id}/messages/{message_id}` on v10. A new upload without an attachment list replaces prior files. A text-only edit preserves them. Incoming webhooks and interaction edits keep the append policy because the probe did not cover those routes. The [voice probe](https://github.com/zacker150/discord.py/blob/f3082c587ea92474b3f8c2879f1981d46332b414/specs/discord-behaviour.md#voice) ties the old socket's close code to whether others stay after a move or leave.
 
