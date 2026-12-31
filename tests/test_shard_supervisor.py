@@ -1010,6 +1010,21 @@ async def test_lost_shards_are_connected_in_order(world):
     await closed(client, task)
 
 
+# ResumeWithoutSession: a shard sends RESUME without a session ID
+
+
+@pytest.mark.asyncio
+async def test_identify_if_the_connection_is_lost_before_ready(world):
+    client, task = await started(world)
+    world.server.plans.extend([Plan(login=4000)])
+    await send(world.connections[0], INVALID_SESSION, False)
+
+    await world.connection(4, login=True)
+    await up(world, client, 0, 1, task=task)
+    assert [login_of(connection) for connection in world.connections[2:]] == [IDENTIFY, IDENTIFY]
+    await closed(client, task)
+
+
 # ClearDuringClose: the closing goes on in a client that was cleared meanwhile. The gateway client's fixes cover it
 
 
