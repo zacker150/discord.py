@@ -740,14 +740,11 @@ class Cog(metaclass=CogMeta):
                 for command in self.__cog_app_commands__:
                     # This is already atomic
                     bot.tree.add_command(command, override=override, guild=guild, guilds=guilds)
-        except (Exception, asyncio.CancelledError) as e:
+        except (Exception, asyncio.CancelledError):
             # cog_load can fail or be cancelled, and adding a command raises if there are duplicates
             self._remove_from_bot(bot, guild=guild, guilds=guilds)
             if loaded:
-                try:
-                    await maybe_coroutine(self.cog_unload)
-                finally:
-                    raise e
+                await self._call_cog_unload()
             raise
 
         return self
@@ -774,14 +771,17 @@ class Cog(metaclass=CogMeta):
         # This is last since an overridden remove_command can fail
         bot._remove_commands([command for command in self.__cog_commands__ if command.parent is None])
 
+    async def _call_cog_unload(self) -> None:
+        try:
+            await maybe_coroutine(self.cog_unload)
+        except Exception:
+            _log.exception('Ignoring exception in cog unload for Cog %r (%r)', self.__class__, self.qualified_name)
+
     async def _eject(self, bot: BotBase, guild: Optional[Snowflake], guilds: Sequence[Snowflake]) -> None:
         try:
             self._remove_from_bot(bot, guild=guild, guilds=guilds)
         finally:
-            try:
-                await maybe_coroutine(self.cog_unload)
-            except Exception:
-                _log.exception('Ignoring exception in cog unload for Cog %r (%r)', self.__class__, self.qualified_name)
+            await self._call_cog_unload()
 
 
 class GroupCog(Cog):

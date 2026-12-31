@@ -185,6 +185,8 @@ Extensions and cogs:
   inner extension then ``teardown`` has to unload it.
 - |commands| Keep a cog that replaced one of another extension while that extension was being
   unloaded.
+- |commands| Raise :exc:`asyncio.CancelledError` when ``add_cog`` is cancelled while it cleans
+  up after an error. The cancellation was lost.
 
 The fork requires Python 3.10 or newer and validates CI on Python 3.14.
 Install the ``voice`` extra for DAVE support. Free-threaded Python is not yet
