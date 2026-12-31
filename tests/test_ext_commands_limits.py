@@ -13,6 +13,7 @@ from types import SimpleNamespace
 
 import discord
 from discord.ext import commands
+from discord.ext.commands.core import hooked_wrapped_callback
 import pytest
 import pytest_asyncio
 
@@ -148,6 +149,17 @@ async def finish_commands(monkeypatch):
 text_and_slash = pytest.mark.parametrize('kind', ['text', 'slash'])
 
 
+class OldInvoke(commands.Command):
+    """Overrides invoke in the way the library itself used to do it."""
+
+    async def invoke(self, ctx):
+        await self.prepare(ctx)
+        ctx.invoked_subcommand = None
+        ctx.subcommand_passed = None
+        injected = hooked_wrapped_callback(self, ctx, self.callback)
+        await injected(*ctx.args, **ctx.kwargs)
+
+
 class WrittenOut(commands.HybridCommand):
     """Overrides prepare without super().prepare, in the way the library itself used to do it."""
 
@@ -165,6 +177,11 @@ class WrittenOut(commands.HybridCommand):
         except:
             await self._max_concurrency.release(limited)
             raise
+
+
+class WrittenOutGroup(commands.Group):
+    with_message = False
+    prepare = WrittenOut.prepare
 
 
 # max_concurrency
@@ -249,6 +266,92 @@ async def test_failed_invocation_does_not_free_a_slot(kind, reason):
     assert slots(work) == {}
 
 
+@text_and_slash
+@pytest.mark.asyncio
+async def test_prepare_override_that_fails_gives_the_slot_back(kind):
+    class Late(commands.HybridCommand):
+        async def prepare(self, ctx):
+            await super().prepare(ctx)
+            await inner.invoke(ctx)
+            if ctx.author.id == 2:
+                raise commands.CommandError
+            if ctx.author.id == 3:
+                asyncio.current_task().cancel()
+                await asyncio.sleep(0)
+
+    bot = await FakeBot.create()
+
+    @bot.command()
+    @commands.max_concurrency(1)
+    async def inner(ctx): ...
+
+    @commands.max_concurrency(2)
+    async def work(ctx):
+        await bot.body(ctx)
+
+    command = Late(work, name='work')
+    bot.add_command(command)
+    # 1 runs all the time, so it would be noticed if a slot were given back twice
+    for user in (1, 2, 3, 4, 5):
+        await invoke(bot, kind, 'work', user)
+    assert bot.running == {1, 4}
+    for user in (1, 4):
+        await end(bot, user)
+    assert slots(command) == slots(inner) == {}
+
+
+@pytest.mark.asyncio
+async def test_prepare_override_of_a_group_that_fails_gives_the_slot_back():
+    class Late(commands.Group):
+        async def prepare(self, ctx):
+            await super().prepare(ctx)
+            if ctx.author.id == 1:
+                raise commands.CommandError
+            if ctx.author.id == 2:
+                asyncio.current_task().cancel()
+                await asyncio.sleep(0)
+
+    bot = await FakeBot.create()
+
+    @bot.group(cls=Late)
+    @commands.max_concurrency(1)
+    async def work(ctx):
+        bot.order.append(ctx.author.id)
+
+    @work.command()
+    async def child(ctx):
+        # The group has given its slot back before its subcommand starts
+        assert slots(work) == {}
+        await bot.body(ctx)
+
+    for user in (1, 2, 3, 4):
+        await invoke(bot, 'text', 'work child', user)
+    assert bot.running == {3, 4}
+    assert [user for user, _ in bot.errors] == [1]
+    for user in (3, 4):
+        await end(bot, user)
+    assert slots(work) == {}
+
+
+@pytest.mark.asyncio
+async def test_prepare_override_may_use_another_task():
+    class Nested(commands.Command):
+        async def prepare(self, ctx):
+            await asyncio.wait_for(super().prepare(ctx), 5)
+
+    bot = await FakeBot.create()
+
+    @bot.command(cls=Nested)
+    @commands.max_concurrency(1)
+    async def work(ctx):
+        bot.order.append(ctx.author.id)
+
+    for user in (1, 2):
+        await invoke(bot, 'text', 'work', user)
+    assert bot.order == [1, 2]
+    assert slots(work) == {}
+
+
 @pytest.mark.asyncio
 async def test_hooks_and_callbacks_may_invoke_other_commands():
     bot = await FakeBot.create()
@@ -321,6 +424,42 @@ async def test_prepare_for_somebody_else_takes_a_slot_of_its_own(kind, place):
 
 
 @pytest.mark.parametrize('same_context', [False, True])
+@pytest.mark.asyncio
+async def test_prepare_during_after_hooks_takes_a_slot_of_its_own(same_context):
+    bot = await FakeBot.create()
+    after_hooks_run = asyncio.Event()
+    tasks = []
+
+    @bot.command()
+    @commands.max_concurrency(1, BucketType.user)
+    async def work(ctx):
+        await bot.body(ctx)
+
+    async def prepare_later(ctx):
+        await after_hooks_run.wait()
+        await work.prepare(ctx)
+
+    @work.before_invoke
+    async def before(ctx):
+        if not tasks:
+            other = ctx if same_context else await make_context(bot, 'work', 2)
+            tasks.append(asyncio.create_task(prepare_later(other)))
+            tasks.append(other)
+
+    @work.after_invoke
+    async def after(ctx):
+        after_hooks_run.set()
+        await tasks[0]
+
+    await invoke(bot, 'text', 'work', 1)
+    await end(bot, 1)
+    # The task holds a slot although the command has ended
+    assert list(slots(work)) == [1 if same_context else 2]
+    await work._max_concurrency.release(tasks[1])
+    assert slots(work) == {}
+
+
+@pytest.mark.parametrize('same_context', [False, True])
 @text_and_slash
 @pytest.mark.asyncio
 async def test_failed_prepare_inside_prepare_keeps_the_outer_slot(kind, same_context):
@@ -355,7 +494,7 @@ async def test_failed_prepare_inside_prepare_keeps_the_outer_slot(kind, same_con
 
 @pytest.mark.parametrize('with_message', [False, True])
 @pytest.mark.parametrize('place', ['prepare', 'error handler', 'callback', 'after hook'])
-@pytest.mark.parametrize('kind', ['slash'])
+@text_and_slash
 @pytest.mark.asyncio
 async def test_slot_may_be_released_by_hand(kind, place, with_message):
     async def release(ctx, here):
@@ -416,7 +555,7 @@ class Logged(commands.MaxConcurrency):
         ('error handler', 'update'),
     ],
 )
-@pytest.mark.parametrize('kind', ['slash'])
+@text_and_slash
 @pytest.mark.asyncio
 async def test_release_by_hand_without_a_slot_frees_none(kind, place, reason, limiter):
     def limit():
@@ -464,7 +603,7 @@ async def test_release_by_hand_without_a_slot_frees_none(kind, place, reason, li
 
 
 @pytest.mark.parametrize('place', ['hook', 'callback'])
-@pytest.mark.parametrize('kind', ['slash'])
+@text_and_slash
 @pytest.mark.asyncio
 async def test_slot_is_given_back_after_the_message_of_the_context_was_replaced(kind, place):
     bot = await FakeBot.create()
@@ -490,7 +629,7 @@ async def test_slot_is_given_back_after_the_message_of_the_context_was_replaced(
 
 @pytest.mark.parametrize('replaced', [None, 'before prepare', 'in the callback'])
 @pytest.mark.parametrize('second', [False, True])
-@pytest.mark.parametrize('kind', ['slash'])
+@text_and_slash
 @pytest.mark.asyncio
 async def test_limiter_subclass_releases_with_the_message_that_it_acquired_with(kind, second, replaced):
     bot = await FakeBot.create()
@@ -615,7 +754,7 @@ async def test_release_by_hand_without_a_slot_does_nothing_if_the_channel_is_gon
 
 
 @pytest.mark.parametrize('limited', [False, True])
-@pytest.mark.parametrize('kind', ['slash'])
+@text_and_slash
 @pytest.mark.asyncio
 async def test_release_by_hand_after_an_update_leaves_the_new_limiter_alone(kind, limited):
     bot = await FakeBot.create()
@@ -645,7 +784,7 @@ async def test_release_by_hand_after_an_update_leaves_the_new_limiter_alone(kind
     assert old is None or old._mapping == {}
 
 
-@pytest.mark.parametrize('kind', ['slash'])
+@text_and_slash
 @pytest.mark.asyncio
 async def test_release_by_hand_before_the_command_is_prepared_leaves_the_slots_of_others(kind):
     class Early(commands.HybridCommand):
@@ -673,7 +812,7 @@ async def test_release_by_hand_before_the_command_is_prepared_leaves_the_slots_o
     await limiter.release(context)
 
 
-@pytest.mark.parametrize('kind', ['slash'])
+@text_and_slash
 @pytest.mark.asyncio
 async def test_slot_of_a_running_invocation_is_not_released_by_another_message(kind):
     bot = await FakeBot.create()
@@ -694,7 +833,37 @@ async def test_slot_of_a_running_invocation_is_not_released_by_another_message(k
     assert bot.error_types == [commands.MaxConcurrencyReached]
 
 
-@pytest.mark.parametrize('kind', ['slash'])
+@pytest.mark.parametrize('cls', [commands.Command, WrittenOut])
+@pytest.mark.asyncio
+async def test_refused_inner_invocation_leaves_the_slot_of_the_outer_one(cls):
+    bot = await FakeBot.create()
+    limiter = commands.MaxConcurrency(1, per=BucketType.default, wait=False)
+
+    @bot.command(max_concurrency=limiter)
+    async def inner(ctx): ...
+
+    @inner.error
+    async def on_error(ctx, error):
+        await limiter.release(ctx)
+
+    @bot.command(cls=cls, max_concurrency=limiter)
+    async def work(ctx):
+        await bot.body(ctx)
+
+    @work.before_invoke
+    async def before(ctx):
+        # Another Context of the same message
+        other = await bot.get_context(ctx.message)
+        other.command = inner
+        await bot.invoke(other)
+
+    for user in (1, 2):
+        await invoke(bot, 'text', 'work', user)
+    assert bot.running == {1}
+    assert bot.error_types == [commands.MaxConcurrencyReached] * 2
+
+
+@text_and_slash
 @pytest.mark.asyncio
 async def test_refused_invocation_may_acquire_and_release_by_hand(kind):
     bot = await FakeBot.create()
@@ -754,7 +923,7 @@ class Counting(commands.MaxConcurrency):
         self.semaphore.release()
 
 
-@pytest.mark.parametrize('kind', ['slash'])
+@text_and_slash
 @pytest.mark.parametrize('limiter', [commands.MaxConcurrency, Counting])
 @pytest.mark.asyncio
 async def test_task_of_a_prepare_override_that_waits_gives_the_slot_back(kind, limiter):
@@ -804,7 +973,7 @@ class ShieldedWrittenOut(WrittenOut):
         (ShieldedWrittenOut, commands.MaxConcurrency),
     ],
 )
-@pytest.mark.parametrize('kind', ['slash'])
+@text_and_slash
 @pytest.mark.asyncio
 async def test_slot_that_a_protected_acquire_gets_after_the_end_is_given_back(kind, cls, limiter):
     from discord.ext.commands.cooldowns import _invocation
@@ -838,7 +1007,7 @@ async def test_slot_that_a_protected_acquire_gets_after_the_end_is_given_back(ki
 
 
 @pytest.mark.parametrize('place', ['check', 'before acquire', 'after acquire'])
-@pytest.mark.parametrize('kind', ['slash'])
+@text_and_slash
 @pytest.mark.asyncio
 async def test_protected_prepare_takes_no_slot_after_the_end(kind, place):
     from discord.ext.commands.cooldowns import _invocation
@@ -913,7 +1082,7 @@ async def test_slot_that_a_protected_acquire_gets_after_a_cancelled_prepare_is_g
     assert slots(work) == {}
 
 
-@pytest.mark.parametrize('kind', ['slash'])
+@text_and_slash
 @pytest.mark.asyncio
 async def test_command_that_python_collects_does_not_disturb_the_running_one(kind):
     class Collecting(commands.HybridCommand):
@@ -981,7 +1150,7 @@ async def test_command_that_python_collects_during_a_check_raises_nothing(kind, 
 
 
 @pytest.mark.parametrize('limited', [False, True])
-@pytest.mark.parametrize('kind', ['slash'])
+@text_and_slash
 @pytest.mark.asyncio
 async def test_task_that_outlives_the_command_does_not_keep_the_context(kind, limited):
     bot = await FakeBot.create()
@@ -1007,7 +1176,7 @@ async def test_task_that_outlives_the_command_does_not_keep_the_context(kind, li
     assert kept == [None]
 
 
-@pytest.mark.parametrize('kind', ['slash'])
+@text_and_slash
 @pytest.mark.asyncio
 async def test_hook_may_release_and_prepare_for_itself(kind):
     bot = await FakeBot.create()
@@ -1036,7 +1205,7 @@ async def test_hook_may_release_and_prepare_for_itself(kind):
     assert bot.running == {3}
 
 
-@pytest.mark.parametrize('kind', ['slash'])
+@text_and_slash
 @pytest.mark.asyncio
 async def test_prepare_override_may_release_and_prepare_again(kind):
     class Twice(commands.HybridCommand):
@@ -1060,7 +1229,7 @@ async def test_prepare_override_may_release_and_prepare_again(kind):
     assert slots(command) == {}
 
 
-@pytest.mark.parametrize('kind', ['slash'])
+@text_and_slash
 @pytest.mark.asyncio
 async def test_prepare_override_that_acquires_itself_may_invoke_a_command_with_the_same_limiter(kind):
     class Early(WrittenOut):
@@ -1096,7 +1265,7 @@ async def test_prepare_override_that_acquires_itself_may_invoke_a_command_with_t
 
 
 @pytest.mark.parametrize('how', ['prepare', 'acquire'])
-@pytest.mark.parametrize('kind', ['slash'])
+@text_and_slash
 @pytest.mark.asyncio
 async def test_prepare_override_may_take_a_slot_for_somebody_else_first(kind, how):
     others = []
@@ -1127,7 +1296,7 @@ async def test_prepare_override_may_take_a_slot_for_somebody_else_first(kind, ho
     assert slots(command) == {}
 
 
-@pytest.mark.parametrize('kind', ['slash'])
+@text_and_slash
 @pytest.mark.asyncio
 async def test_prepare_override_may_take_a_slot_only_for_somebody_else(kind):
     others = []
@@ -1154,7 +1323,7 @@ async def test_prepare_override_may_take_a_slot_only_for_somebody_else(kind):
     assert slots(command) == {}
 
 
-@pytest.mark.parametrize('kind', ['slash'])
+@text_and_slash
 @pytest.mark.asyncio
 async def test_prepare_override_may_acquire_after_a_failed_check(kind):
     class Lenient(commands.HybridCommand):
@@ -1182,7 +1351,7 @@ async def test_prepare_override_may_acquire_after_a_failed_check(kind):
 
 
 @pytest.mark.parametrize('calls_base', [False, True])
-@pytest.mark.parametrize('kind', ['slash'])
+@pytest.mark.parametrize('kind', ['text', 'slash', 'group'])
 @pytest.mark.asyncio
 async def test_limiter_subclass_may_count_by_itself(kind, calls_base):
     released = []
@@ -1203,7 +1372,9 @@ async def test_limiter_subclass_may_count_by_itself(kind, calls_base):
 
     bot = await FakeBot.create()
 
-    @bot.hybrid_command(max_concurrency=Limiter(2, per=BucketType.default, wait=False))
+    decorator = bot.group if kind == 'group' else bot.hybrid_command
+
+    @decorator(max_concurrency=Limiter(2, per=BucketType.default, wait=False))
     async def work(ctx):
         await bot.body(ctx)
 
@@ -1224,7 +1395,7 @@ async def test_limiter_subclass_may_count_by_itself(kind, calls_base):
 
 
 @pytest.mark.parametrize('by_hand', [False, True])
-@pytest.mark.parametrize('kind', ['slash'])
+@text_and_slash
 @pytest.mark.asyncio
 async def test_ended_invocation_keeps_nothing(kind, by_hand):
     from discord.ext.commands.cooldowns import _invocation
@@ -1256,7 +1427,7 @@ async def test_ended_invocation_keeps_nothing(kind, by_hand):
     assert _invocation.get() is None
 
 
-@pytest.mark.parametrize('kind', ['slash'])
+@text_and_slash
 @pytest.mark.asyncio
 async def test_limiter_subclass_that_fails_after_acquiring_gives_the_slot_back(kind):
     class Limiter(commands.MaxConcurrency):
@@ -1278,10 +1449,29 @@ async def test_limiter_subclass_that_fails_after_acquiring_gives_the_slot_back(k
     assert slots(work) == {}
 
 
-@pytest.mark.parametrize('kind', ['slash'])
+@pytest.mark.asyncio
+async def test_invoke_override_that_does_not_know_about_invocations():
+    bot = await FakeBot.create()
+
+    @bot.command(cls=OldInvoke)
+    @commands.max_concurrency(1)
+    async def work(ctx):
+        await bot.body(ctx)
+
+    for user in (1, 2):
+        await invoke(bot, 'text', 'work', user)
+    assert bot.running == {1}
+    assert bot.error_types == [commands.MaxConcurrencyReached]
+    await end(bot, 1)
+    assert slots(work) == {}
+    await invoke(bot, 'text', 'work', 3)
+    assert bot.running == {3}
+
+
+@pytest.mark.parametrize('kind', ['text', 'group', 'slash'])
 @pytest.mark.asyncio
 async def test_prepare_override_without_a_slot_frees_none(kind):
-    class Privileged(commands.HybridCommand):
+    class Privileged(commands.Group if kind == 'group' else commands.HybridCommand):
         async def prepare(self, ctx):
             if ctx.author.id == 2:
                 ctx.command = self
@@ -1335,6 +1525,26 @@ async def test_prepare_override_that_acquires_itself_gives_the_slot_back(kind, w
     assert bot.running == {1, 4}
     for user in (1, 4):
         await end(bot, user)
+    assert slots(command) == {}
+
+
+@pytest.mark.parametrize('cls', [commands.Group, WrittenOutGroup])
+@pytest.mark.asyncio
+async def test_groups_give_back_their_own_slot_only(cls):
+    bot = await FakeBot.create()
+
+    @commands.max_concurrency(2)
+    async def work(ctx):
+        await bot.body(ctx)
+
+    command = cls(work, name='work')
+    bot.add_command(command)
+    for user in (1, 2):
+        await invoke(bot, 'text', 'work', user)
+    (semaphore,) = slots(command).values()
+    await end(bot, 1)
+    assert semaphore.value == 1
+    await end(bot, 2)
     assert slots(command) == {}
 
 
@@ -1516,6 +1726,35 @@ async def test_prepare_override_may_prepare_another_command_first(kind):
     assert slots(other) != {}
     await other._max_concurrency.release(contexts[0])
     assert slots(other) == {}
+
+
+@pytest.mark.parametrize('cls', ['library', 'written out'])
+@text_and_slash
+@pytest.mark.asyncio
+async def test_prepare_override_may_invoke_another_command_first(kind, cls):
+    class Early(commands.HybridCommand if cls == 'library' else WrittenOut):
+        async def prepare(self, ctx):
+            await other.invoke(ctx)
+            await super().prepare(ctx)
+
+    bot = await FakeBot.create()
+
+    @bot.command()
+    @commands.max_concurrency(1)
+    async def other(ctx):
+        bot.order.append('other')
+
+    @commands.max_concurrency(1)
+    async def work(ctx):
+        await bot.body(ctx)
+
+    command = Early(work, name='work')
+    bot.add_command(command)
+    await invoke(bot, kind, 'work', 1)
+    assert bot.order == ['other', 1]
+    assert slots(other) == {}
+    await end(bot, 1)
+    assert slots(command) == {}
 
 
 @text_and_slash
@@ -1706,7 +1945,7 @@ class PassesOn(commands.MaxConcurrency):
         ('other same', 'other same'),
     ],
 )
-@pytest.mark.parametrize('kind', ['slash'])
+@text_and_slash
 @pytest.mark.asyncio
 async def test_limiter_subclass_may_pass_on_something_else(kind, acquired, released):
     bot = await FakeBot.create()
@@ -1724,7 +1963,7 @@ async def test_limiter_subclass_may_pass_on_something_else(kind, acquired, relea
 
 @pytest.mark.parametrize('with_message', [False, True])
 @pytest.mark.parametrize(('acquired', 'released'), [('other', 'same'), ('copy', 'same'), ('copy', 'copy')])
-@pytest.mark.parametrize('kind', ['slash'])
+@text_and_slash
 @pytest.mark.asyncio
 async def test_release_by_hand_finds_the_slot_that_a_subclass_took_with_another_message(
     kind, acquired, released, with_message
@@ -1763,7 +2002,7 @@ async def test_slot_of_a_direct_prepare_is_found_although_a_subclass_took_it_wit
 
 
 @pytest.mark.parametrize('how', ['acquire', 'task', 'prepare', 'command'])
-@pytest.mark.parametrize('kind', ['slash'])
+@text_and_slash
 @pytest.mark.asyncio
 async def test_acquire_of_a_subclass_may_take_a_slot_for_somebody_else(kind, how):
     bot = await FakeBot.create()
@@ -1805,7 +2044,7 @@ async def test_acquire_of_a_subclass_may_take_a_slot_for_somebody_else(kind, how
 
 @pytest.mark.parametrize('how', ['release', 'task', 'command'])
 @pytest.mark.parametrize('place', ['before acquire', 'after acquire', 'before release', 'after release'])
-@pytest.mark.parametrize('kind', ['slash'])
+@text_and_slash
 @pytest.mark.asyncio
 async def test_limiter_subclass_may_release_the_slot_of_somebody_else(kind, place, how):
     bot = await FakeBot.create()
@@ -1849,7 +2088,7 @@ async def test_limiter_subclass_may_release_the_slot_of_somebody_else(kind, plac
 
 
 @pytest.mark.parametrize('method', ['acquire', 'release'])
-@pytest.mark.parametrize('kind', ['slash'])
+@text_and_slash
 @pytest.mark.asyncio
 async def test_task_that_a_limiter_subclass_started_may_go_on_after_the_end(kind, method):
     bot = await FakeBot.create()
@@ -1900,7 +2139,7 @@ async def test_task_that_a_limiter_subclass_started_may_go_on_after_the_end(kind
     await tasks[1]
 
 
-@pytest.mark.parametrize('kind', ['slash'])
+@text_and_slash
 @pytest.mark.asyncio
 async def test_limiter_subclass_may_acquire_in_a_task_of_its_own(kind):
     bot = await FakeBot.create()
@@ -1936,7 +2175,36 @@ async def test_limiter_subclass_may_acquire_in_a_task_of_its_own(kind):
     work._max_concurrency.task.cancel()
 
 
-@pytest.mark.parametrize('kind', ['slash'])
+@text_and_slash
+@pytest.mark.asyncio
+async def test_inner_command_without_a_slot_leaves_that_of_the_outer_one(kind):
+    bot = await FakeBot.create()
+
+    class Limiter(commands.MaxConcurrency):
+        inner = False
+
+        async def acquire(self, message):
+            if not self.inner:
+                await super().acquire(message)
+
+    limiter = Limiter(1, per=BucketType.default, wait=False)
+
+    @commands.command(max_concurrency=limiter)
+    async def inner(ctx): ...
+
+    @bot.hybrid_command(max_concurrency=limiter)
+    async def work(ctx):
+        limiter.inner = True
+        await inner.invoke(ctx)
+        limiter.inner = False
+        await bot.body(ctx)
+
+    for user in (1, 2):
+        await invoke(bot, kind, 'work', user)
+    assert bot.running == {1}
+
+
+@text_and_slash
 @pytest.mark.asyncio
 async def test_limiter_subclass_may_let_somebody_in_without_a_slot(kind):
     bot = await FakeBot.create()
@@ -1963,7 +2231,7 @@ async def test_limiter_subclass_may_let_somebody_in_without_a_slot(kind):
     await limiter.release(context)
 
 
-@pytest.mark.parametrize('kind', ['slash'])
+@text_and_slash
 @pytest.mark.asyncio
 async def test_second_release_by_hand_leaves_the_slot_that_the_command_took_for_somebody_else(kind):
     bot = await FakeBot.create()
@@ -1984,7 +2252,7 @@ async def test_second_release_by_hand_leaves_the_slot_that_the_command_took_for_
     await limiter.release(other)
 
 
-@pytest.mark.parametrize('kind', ['slash'])
+@text_and_slash
 @pytest.mark.asyncio
 async def test_limiter_subclass_may_use_another_limiter(kind):
     bot = await FakeBot.create()
@@ -2019,7 +2287,7 @@ async def test_limiter_subclass_may_use_another_limiter(kind):
     assert everybody._mapping == {}
 
 
-@pytest.mark.parametrize('kind', ['slash'])
+@text_and_slash
 @pytest.mark.asyncio
 async def test_late_slot_is_given_back_once(kind):
     bot = await FakeBot.create()
@@ -2055,7 +2323,7 @@ async def test_late_slot_is_given_back_once(kind):
     assert limiter._mapping == {}
 
 
-@pytest.mark.parametrize('kind', ['slash'])
+@text_and_slash
 @pytest.mark.asyncio
 async def test_task_of_a_prepare_override_may_take_a_slot_for_somebody_else_meanwhile(kind):
     bot = await FakeBot.create()
@@ -2104,6 +2372,33 @@ async def test_limiter_accepts_messages():
     await limiter.acquire(message)
     await limiter.release(message)
     assert limiter._mapping == {}
+
+
+@pytest.mark.asyncio
+async def test_limiter_subclass_can_override_acquire_and_release():
+    calls = []
+
+    class Limiter(commands.MaxConcurrency):
+        async def acquire(self, message):
+            calls.append('acquire')
+            if message.author.id == 2:
+                raise commands.MaxConcurrencyReached(self.number, self.per)
+            await super().acquire(message)
+
+        async def release(self, message):
+            calls.append('release')
+            await super().release(message)
+
+    bot = await FakeBot.create()
+
+    @bot.command(max_concurrency=Limiter(1, per=BucketType.default, wait=False))
+    async def work(ctx):
+        calls.append('body')
+
+    for user in (1, 2):
+        await invoke(bot, 'text', 'work', user)
+    assert calls == ['acquire', 'body', 'release', 'acquire']
+    assert slots(work) == {}
 
 
 @pytest.mark.asyncio

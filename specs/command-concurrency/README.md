@@ -183,6 +183,11 @@ repository with `python -m pytest tests`.
   back already. To free a slot of the same limiter that another message acquired, call it with that message.
 - An override of `prepare` that acquires a slot itself and also calls `super().prepare` in a task that outlives the
   invocation has to release the second slot itself.
+- Code that calls `Command.prepare` directly has to release the slot itself. An override of `Command.invoke` that calls
+  `prepare` and then `hooked_wrapped_callback` without an invocation gets the slot released when the callback ends. If it
+  fails between the two, the slot is lost. If `Command.update` replaces the limiter between the two, the slot of
+  the old one is lost. Such an override also releases the latest slot of its message, so two invocations that run at
+  once with one `Context` can mix up theirs.
 - An override of `prepare` that calls `super().prepare` with another `Context`, or in a task with an empty
   `contextvars.Context`, has to release the slot itself. The invocation only gives back what was acquired for its own
   `Context`, and finds it with a context variable.

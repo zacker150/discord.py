@@ -229,3 +229,28 @@ async def test_failed_slash_command_does_not_free_a_slot(reason, error):
         await app.replied('MaxConcurrencyReached 5')
         await app.finish(1)
         await app.finish(2)
+
+
+@pytest.mark.parametrize('cls', [commands.Command, commands.Group])
+@pytest.mark.asyncio
+async def test_failed_prepare_override_gives_the_slot_back(cls):
+    # Slash commands always gave it back
+    class Late(cls):
+        async def prepare(self, ctx):
+            await super().prepare(ctx)
+            if ctx.author.id == 1:
+                raise commands.CommandError
+
+    bot = Bot()
+
+    @bot.command(cls=Late)
+    @commands.max_concurrency(1)
+    async def work(ctx):
+        await bot.work(ctx)
+
+    async with discord_with(bot) as (app,):
+        app.message('!work', 1)
+        await app.replied('CommandError 1')
+        app.message('!work', 2)
+        await app.replied('start 2')
+        await app.finish(2)

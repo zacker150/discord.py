@@ -349,7 +349,11 @@ class _Invocation:
 
 
 def hooked_wrapped_callback(
-    command: Command[Any, ..., Any], ctx: Context[BotT], coro: Callable[P, Coro[T]], /
+    command: Command[Any, ..., Any],
+    ctx: Context[BotT],
+    coro: Callable[P, Coro[T]],
+    invocation: Optional[_Invocation] = None,
+    /,
 ) -> Callable[P, Coro[Optional[T]]]:
     @functools.wraps(coro)
     async def wrapped(*args: P.args, **kwargs: P.kwargs) -> Optional[T]:
@@ -365,7 +369,10 @@ def hooked_wrapped_callback(
             ctx.command_failed = True
             raise CommandInvokeError(exc) from exc
         finally:
-            if command._max_concurrency is not None:
+            if invocation is not None:
+                await invocation.end()
+            elif command._max_concurrency is not None:
+                # An override of invoke that called prepare directly
                 await command._max_concurrency.release(ctx.message)
 
             await command.call_after_hooks(ctx)
@@ -1165,15 +1172,16 @@ class Command(_BaseCommand, Generic[CogT, P, T]):
         return 0.0
 
     async def invoke(self, ctx: Context[BotT], /) -> None:
-        await self.prepare(ctx)
+        async with _Invocation(self, ctx) as invocation:
+            await self.prepare(ctx)
 
-        # terminate the invoked_subcommand chain.
-        # since we're in a regular command (and not a group) then
-        # the invoked subcommand is None.
-        ctx.invoked_subcommand = None
-        ctx.subcommand_passed = None
-        injected = hooked_wrapped_callback(self, ctx, self.callback)  # type: ignore
-        await injected(*ctx.args, **ctx.kwargs)  # type: ignore
+            # terminate the invoked_subcommand chain.
+            # since we're in a regular command (and not a group) then
+            # the invoked subcommand is None.
+            ctx.invoked_subcommand = None
+            ctx.subcommand_passed = None
+            injected = hooked_wrapped_callback(self, ctx, self.callback, invocation)  # type: ignore
+            await injected(*ctx.args, **ctx.kwargs)  # type: ignore
 
     async def reinvoke(self, ctx: Context[BotT], /, *, call_hooks: bool = False) -> None:
         ctx.command = self
@@ -1737,21 +1745,22 @@ class Group(GroupMixin[CogT], Command[CogT, P, T]):
         ctx.invoked_subcommand = None
         ctx.subcommand_passed = None
         early_invoke = not self.invoke_without_command
-        if early_invoke:
-            await self.prepare(ctx)
+        async with _Invocation(self, ctx) as invocation:
+            if early_invoke:
+                await self.prepare(ctx)
 
-        view = ctx.view
-        previous = view.index
-        view.skip_ws()
-        trigger = view.get_word()
+            view = ctx.view
+            previous = view.index
+            view.skip_ws()
+            trigger = view.get_word()
 
-        if trigger:
-            ctx.subcommand_passed = trigger
-            ctx.invoked_subcommand = self.all_commands.get(trigger, None)
+            if trigger:
+                ctx.subcommand_passed = trigger
+                ctx.invoked_subcommand = self.all_commands.get(trigger, None)
 
-        if early_invoke:
-            injected = hooked_wrapped_callback(self, ctx, self.callback)  # type: ignore
-            await injected(*ctx.args, **ctx.kwargs)  # type: ignore
+            if early_invoke:
+                injected = hooked_wrapped_callback(self, ctx, self.callback, invocation)  # type: ignore
+                await injected(*ctx.args, **ctx.kwargs)  # type: ignore
 
         ctx.invoked_parents.append(ctx.invoked_with)  # type: ignore
 
