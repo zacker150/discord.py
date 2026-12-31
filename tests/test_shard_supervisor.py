@@ -22,7 +22,7 @@ from fakes import clock, http
 from fakes.clock import settle
 from fakes.gateway import Gateway, Plan, Server
 
-IDENTIFY, RESUME, RECONNECT, INVALID_SESSION = 2, 6, 7, 9
+HEARTBEAT, IDENTIFY, RESUME, RECONNECT, INVALID_SESSION = 1, 2, 6, 7, 9
 
 DEFAULT, RESUME_URL = '/gw', '/resume'
 
@@ -384,6 +384,23 @@ async def clean_up_with(client, run):
     await app_commands.CommandTree(client).set_translator(Cleanup(run))
 
 
+async def wait_for_close_frame(world, monkeypatch, client, shard):
+    """Make the closing of this shard last until Discord's end is aborted. Returns that connection.
+
+    aiohttp waits for Discord's close frame only if nothing reads the connection. So the shard gets stuck in a reply.
+    """
+    gate, connection = world.gate(), live(world, shard)[0]
+
+    async def stall(*args, **kwargs):
+        await gate.wait()
+
+    monkeypatch.setattr(client.get_shard(shard)._parent.ws.socket, 'send_str', stall)
+    await send(connection, HEARTBEAT)
+    await gate.reached()
+    connection.pause()
+    return connection
+
+
 # ReconnectErrorKillsBot: the client stops if Discord drops a connection before HELLO
 
 
@@ -736,6 +753,57 @@ async def test_close_ends_a_launch_that_waits_for_discord(world):
     gate.set()
     await ended(task, 'start() to return')
     assert world.history == [DEFAULT]
+
+
+# CancelledCloseStopsHalfway: a caller of close() that is cancelled stops the closing
+
+
+@pytest.mark.asyncio
+async def test_closing_goes_on_when_a_caller_is_cancelled(world):
+    client, task = await started(world)
+    gate = world.gate()
+    await clean_up_with(client, gate.wait)
+    # The one that starts the closing, and one that comes later
+    for _ in range(2):
+        caller = asyncio.create_task(client.close())
+        await gate.reached()
+        await settle()
+        caller.cancel()
+        await until(caller.done, 'a cancelled close() to end')
+        assert caller.cancelled()
+    gate.set()
+
+    await closed(client, task)
+    await all_closed(world)
+    assert close_codes(world) == [1000, 1000]
+
+
+@pytest.mark.asyncio
+async def test_closing_goes_on_when_a_caller_is_cancelled_while_the_shards_close(world, monkeypatch):
+    client, task = await started(world)
+    connection = await wait_for_close_frame(world, monkeypatch, client, 0)
+    first = asyncio.create_task(client.close())
+    await until(lambda: world.connections[1].closed, 'shard 1 to close')
+    first.cancel()
+    await until(first.done, 'the first close() to end')
+    assert not task.done()
+
+    await connection.abort()
+    await ended(task, 'start() to return')
+    await closed(client, task)
+
+
+# CloseWaitsForItself: close() never ends if a cleanup calls it. The fix for CancelledCloseStopsHalfway alone would cause it
+
+
+@pytest.mark.parametrize('method', ['close', 'connect'])
+@pytest.mark.asyncio
+async def test_cleanup_calls_the_client(world, method):
+    client, task = await started(world)
+    await clean_up_with(client, lambda: getattr(client, method)())
+    await closed(client, task)
+    await all_closed(world)
+    assert close_codes(world) == [1000, 1000]
 
 
 # ResumeUrlForgotten: a session that was resumed at the default gateway never goes back to its resume URL

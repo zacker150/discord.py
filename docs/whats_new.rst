@@ -322,6 +322,8 @@ Shards:
   :meth:`ShardInfo.reconnect` is cancelled. It stayed down.
 - End :meth:`Client.start` if the client is closed before all shards are launched. It
   tried to launch them forever.
+- Finish closing an :class:`AutoShardedClient` if a task that waits for
+  :meth:`Client.close` is cancelled. A cleanup can call :meth:`Client.close`, too.
 
 .. _vp2p7p1:
 
