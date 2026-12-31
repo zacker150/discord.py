@@ -181,3 +181,13 @@ async def test_log_handler_reports_its_own_limit():
     refused, warned, _ = api.requests
     assert warned.at - refused.at >= 0.5
     assert 'is rate limited' in api.texts[0] and api.texts[1] == 'hi'
+
+
+@both
+@pytest.mark.asyncio
+async def test_five_429s(kind):
+    api = WebhookAPI(*[Fault(limited(0.05)) for _ in range(5)])
+    async with running(api):
+        error = await send(kind, api, 'hi')
+    assert type(error) is discord.HTTPException and error.status == 429, repr(error)
+    assert api.statuses == [429] * 5

@@ -523,7 +523,6 @@ def test_sync_user_agent():
         discord.SyncWebhook.partial(1, 'hook', session=session).send('x')
 
 
-@pytest.mark.xfail(strict=True, raises=RuntimeError, reason='SyncWebhook treats an exhausted error Response as absent')
 def test_sync_exhausted():
     pytest.importorskip('requests')
     rest = Rest()

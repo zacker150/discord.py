@@ -182,6 +182,7 @@ The tests also cover what the model leaves out:
 - Several event loops can use one webhook at the same time.
 - A logging handler, response hook or signal handler can send to the webhook whose request it runs in. The warnings about
   429s that such a handler gets itself are not logged.
+- After 5 failed tries, `SyncWebhook` raises `DiscordServerError` or `HTTPException`, like `Webhook`.
 
 ## Configs
 
