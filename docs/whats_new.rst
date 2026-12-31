@@ -248,6 +248,8 @@ Connecting, reconnecting and closing:
   online for a while after it.
 - Ask for the same API version and encoding when the client falls back to the default
   gateway because the address for resuming answers with a server error.
+- Answer Discord's heartbeat requests at once, also when the client has reached its
+  limit on sending. It received no events until it could send again.
 
 .. _vp2p7p1:
 
