@@ -236,7 +236,7 @@ class VoiceClient(VoiceProtocol):
         self.sequence: int = 0
         self.timestamp: int = 0
         self._player: Optional[AudioPlayer] = None
-        # Guards _player.
+        # Guards _player and its state.
         self._player_lock: threading.RLock = threading.RLock()
         self.encoder: Encoder = MISSING
         self._incr_nonce: int = 0

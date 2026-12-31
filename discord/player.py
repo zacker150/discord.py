@@ -776,7 +776,8 @@ class AudioPlayer(threading.Thread):
         self._resumed: threading.Event = threading.Event()
         self._resumed.set()  # we are not paused
         self._current_error: Optional[Exception] = None
-        self._lock: threading.Lock = threading.Lock()
+        # Guards the source and the events. Never held while running the user's code, such as the source's.
+        self._lock: threading.RLock = client._player_lock
 
         if after is not None and not callable(after):
             raise TypeError('Expected a callable for the "after" parameter.')
@@ -788,7 +789,9 @@ class AudioPlayer(threading.Thread):
         # getattr lookup speed ups
         client = self.client
         play_audio = client.send_audio_packet
-        self._speak(SpeakingState.voice)
+        with self._lock:
+            if self.is_playing():
+                self._speak(SpeakingState.voice)
 
         while not self._end.is_set():
             # are we paused?
@@ -818,7 +821,9 @@ class AudioPlayer(threading.Thread):
                     _log.debug('Aborting playback')
                     return
                 _log.debug('Reconnected, resuming playback')
-                self._speak(SpeakingState.voice)
+                with self._lock:
+                    if self.is_playing():
+                        self._speak(SpeakingState.voice)
                 # reset our internal data
                 self.loops = 0
                 self._start = time.perf_counter()
@@ -855,21 +860,31 @@ class AudioPlayer(threading.Thread):
             _log.exception('Exception in voice thread %s', self.name, exc_info=error)
 
     def stop(self) -> None:
-        self._end.set()
-        self._resumed.set()
-        self._speak(SpeakingState.none)
+        with self._lock:
+            if self._end.is_set():
+                return
+            # Before the end is set, because the next player may start right after that.
+            self._speak(SpeakingState.none)
+            self._end.set()
+            self._resumed.set()
 
     def pause(self, *, update_speaking: bool = True) -> None:
-        self._resumed.clear()
-        if update_speaking:
-            self._speak(SpeakingState.none)
+        with self._lock:
+            if self._end.is_set():
+                return
+            self._resumed.clear()
+            if update_speaking:
+                self._speak(SpeakingState.none)
 
     def resume(self, *, update_speaking: bool = True) -> None:
-        self.loops: int = 0
-        self._start: float = time.perf_counter()
-        self._resumed.set()
-        if update_speaking:
-            self._speak(SpeakingState.voice)
+        with self._lock:
+            if self._end.is_set():
+                return
+            self.loops: int = 0
+            self._start: float = time.perf_counter()
+            self._resumed.set()
+            if update_speaking:
+                self._speak(SpeakingState.voice)
 
     def is_playing(self) -> bool:
         return self._resumed.is_set() and not self._end.is_set()
@@ -880,7 +895,8 @@ class AudioPlayer(threading.Thread):
     def set_source(self, source: AudioSource) -> None:
         with self._lock:
             self.pause(update_speaking=False)
-            self.source = source
+            # dropping the old source may clean it up, so keep it until the lock is free
+            _old, self.source = self.source, source
             self.resume(update_speaking=False)
 
     def _speak(self, speaking: SpeakingState) -> None:
