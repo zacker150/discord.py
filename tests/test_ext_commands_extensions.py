@@ -342,6 +342,28 @@ async def test_roll_back_that_fails_leaves_nothing(bot, ext, gates):
     await bot.load_extension('ext_a')
 
 
+@pytest.mark.parametrize('cause', ['', ' from e'], ids=['context', 'cause'])
+async def test_roll_back_that_fails_keeps_all_errors(bot, ext, gates, cause):
+    """The error of the old setup, what led to it, why there was a roll-back, and what the caller was handling."""
+    source = f"""
+        async def setup(bot):
+            if gates.fail:
+                try: raise RuntimeError('database')
+                except RuntimeError as e: raise RuntimeError('old setup'){cause}
+        """
+    ext('ext_a.py', source)
+    await bot.load_extension('ext_a')
+    gates.fail.add('setup')
+    ext('ext_a.py', "raise RuntimeError('new file')")
+    with pytest.raises(RuntimeError) as info:
+        try:
+            raise RuntimeError('caller')
+        except RuntimeError:
+            await bot.reload_extension('ext_a')
+    message = "Extension 'ext_a' raised an error: RuntimeError: new file"
+    assert contexts(info.value) == ['old setup', 'database', message, 'new file', 'caller']
+
+
 async def test_roll_back_that_is_cancelled_leaves_nothing(bot, ext, gates):
     """The new version fails, and the old setup is cancelled."""
     ext(

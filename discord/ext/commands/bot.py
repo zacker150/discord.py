@@ -1341,14 +1341,15 @@ class BotBase(GroupMixin[None]):
             if loaded is not None:
                 await self._unload_module(loaded, name, clean_up)
 
-            # a cancelled task has to end, but setup could take forever
-            if not clean_up.cancelled:
-                await self._roll_back(lib, name, modules, clean_up.error)
-            clean_up.finish()
+            try:
+                clean_up.finish()
+            except Exception:
+                # if the old setup fails, then Python adds this error at the end of its context
+                await self._roll_back(lib, name, modules)
+                raise
+            # no roll-back after a cancellation: the task has to end, but setup could take forever
 
-    async def _roll_back(
-        self, lib: types.ModuleType, name: str, modules: Dict[str, types.ModuleType], error: Optional[BaseException]
-    ) -> None:
+    async def _roll_back(self, lib: types.ModuleType, name: str, modules: Dict[str, types.ModuleType]) -> None:
         # let's load it from our old compiled library.
         # its modules have to be back before that, since setup can import them
         self._restore_modules(lib.__name__, modules)
@@ -1360,7 +1361,6 @@ class BotBase(GroupMixin[None]):
             return
 
         # neither version works, so nothing may stay
-        clean_up.error.__context__ = error
         await self._unload_module(lib, name, clean_up)
         clean_up.finish()
 
