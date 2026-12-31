@@ -184,27 +184,26 @@ an unretrieved exception on Python 3.10.
 
 ### Undocumented choices and limits
 
-* **Placement order.** The default is state then server. Measurements supplied
-  for 2026-12-30 show that order on 12 of 12 joins and leave-state, state,
-  server on 12 of 12 immediate leave/rejoins. On 2026-12-31 the server event
-  of 8 of 8 joins and moves came 0.13 to 0.42 seconds after the state event.
+* **Placement order.** The default is state then server, as in all
+  [measured](../discord-behaviour.md) joins and moves. The server event followed
+  after 0.07 to 0.42 seconds.
   Leave, kick and mute produce only state. The documentation leaves the order
   open, and `state_first=False` reverses the pair. The fake returns both events
   at once.
-* **Placement credentials.** Measured on 2026-12-31 with two bots in 11 steps.
-  The voice session ID is the ID of the gateway session that joined, and stays
+* **Placement credentials.** [Measured](../discord-behaviour.md) with two bots in
+  11 steps each. The voice session ID is the ID of the gateway session that joined, and stays
   through moves, kicks and rejoins. `Gateway(voice=[place])` supplies it. Without
-  a gateway it is `s1`. Each join and move has a new endpoint, also in the same
-  region. The names here differ only in a `voiceN.` prefix, and lead to the same
-  server. The bot's own moves (2 of 2) and joins change the token. Moves by
-  request (2 of 2) keep it. A login with the data from before the bot's own move
+  a gateway it is `s1`. Each join and move has a new endpoint (14 of 14), also in the
+  same region. The names here differ only in a `voiceN.` prefix, and lead to the same
+  server. The bot's own moves and joins change the token. Moves by
+  request (4 of 4) keep it. A login with the data from before the bot's own move
   gets 4006. After a move by request the old token is still right, and the fake
   accepts it. How Discord answers that was not measured. A socket opened before a
   move gets 4006 even with new credentials. Reallocation alone rotates only the
   token. Leave restores the join host.
 * **End of the gateway session.** When a bot closes its session with 1000, its
   other sessions and other bots in the guild get a voice state without a channel
-  0.1 to 0.2 seconds later (4 of 4). With 4000 the session lives on, and nobody
+  0.1 to 0.2 seconds later (6 of 6). With 4000 the session lives on, and nobody
   hears anything within 5 seconds. `Gateway` tells the bot's own other sessions.
   A test with several bots passes `(VOICE_STATE_UPDATE, place.state)` to their
   gateways. Sessions that end in other ways were not measured, and are treated

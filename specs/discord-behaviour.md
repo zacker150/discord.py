@@ -399,11 +399,8 @@ The defaults of the fakes in `tests/fakes` follow these measurements where they 
 |---|---|---|
 | Gateway | A wrong RESUME is answered after 2 to 6 s, unless the session is unknown. | At once |
 | Gateway | A request for an empty list of IDs brings an empty `not_found`. | No `not_found` |
-| Gateway | A login that is refused with 4013 uses up one of the logins of the day. | It doesn't |
 | HTTP | All limits in [1](#1-many-limits-count-by-steps-not-by-windows) | Those for sending, editing and getting messages, reactions, webhooks with a token, server commands and GET gateway/bot. A test adds others with `Limits.bind`. |
 | HTTP | The limits in [3](#3-one-route-can-have-several-limits) that no header names | Only if a test adds them with `shared=` |
-| Voice | The session ID stays the same in all joins and moves. | New with each join and move |
-| Voice | The endpoint changes with each join and move, the token doesn't in a move by request. | The token changes each time, the endpoint only if the test changes it |
 | Voice | A wrong token closes with 4006. | 4004 |
 | Voice | Nothing happens after an unknown opcode. | 4001 |
 | Voice | Text that isn't JSON closes with 4002. | 4020 |

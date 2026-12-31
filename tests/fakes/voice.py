@@ -145,7 +145,7 @@ class Placement:
         # Another gateway session has another ID, and a login needs the ID and the token of one allocation.
         taken = None not in (session, channel, self.channel) and str(session) != self.session
         changed = channel != self.channel or taken
-        # Measured: a move by request (2 of 2) kept the token. The bot's own moves (2 of 2) and joins changed it.
+        # Measured, specs/discord-behaviour.md: a move by request kept the token. The bot's own moves and joins changed it.
         keeps_token = requested and self.channel is not None
         if changed and self.channel is not None and self.link is not None:
             self.link.end(4014 if others_stay else 4022)

@@ -410,7 +410,7 @@ class Session:
         self._alive = value
         if not value:
             # Voice Close Event Codes, 4014: 'the main gateway session was dropped'. Measured for a session that
-            # the bot closed with 1000 (4 of 4): the bot's other sessions get the state event within 0.2 s.
+            # the bot closed with 1000 (6 of 6): the bot's other sessions get the state event within 0.2 s.
             # How it is for sessions that end in another way was not measured. Here it is the same.
             guilds, self.voice = self.voice, set()
             for guild in guilds:
@@ -674,8 +674,8 @@ class Connection:
     def refuse(self, answer, d):
         """Discord doesn't want this login.
 
-        The docs don't say which refused logins count as session starts. Measured: 4013 does (3 of 3), 4010 doesn't
-        (3 of 3). The other codes were not measured. Here they don't.
+        The docs don't say which refused logins count as session starts. Measured: 4013 does, 4010 doesn't (6 of 6
+        each, specs/discord-behaviour.md). The other codes were not measured. Here they don't.
         """
         if answer == 9:
             return self.signal(9, False)
@@ -1173,7 +1173,7 @@ class Server:
 
         Requests must arrive on the loop of the connections. The docs don't say whether an event or the
         response to its request comes first. For a sent message the event came first, 12 to 614 ms earlier
-        (15 of 15), so the HTTP fake waits with its reply until the bots have read the events. Other requests were
+        (30 of 30), so the HTTP fake waits with its reply until the bots have read the events. Other requests were
         not measured, and are treated the same. For the other order hold the event with
         Plan(hold={'MESSAGE_CREATE'}), and call release() on the wire after the reply.
 

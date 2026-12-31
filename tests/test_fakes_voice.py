@@ -163,7 +163,7 @@ def test_gateway():
 
 
 def test_measured_moves():
-    """One bot's calls on the real Discord on 2026-12-31. The session ID never changed."""
+    """One bot's calls on the real Discord. See specs/discord-behaviour.md, Session ID, token and endpoint."""
     p = Placement()
     tokens: list = []
     endpoints: list = []

@@ -865,7 +865,7 @@ async def test_with_rest(cls):
 @pytest.mark.asyncio
 @pytest.mark.parametrize('memory', [True, False])
 async def test_event_before_reply(memory):
-    """On the real Discord MESSAGE_CREATE came before the reply to the request (15 of 15)."""
+    """On the real Discord MESSAGE_CREATE came before the reply to the request (30 of 30)."""
     guild = p.guild(5, channels=[p.channel(6)], members=[p.member(1)], member_count=1)
     gw = Gateway(lambda: 0, [guild])
     client = discord.Client(intents=discord.Intents(guilds=True, guild_messages=True), guild_ready_timeout=0)

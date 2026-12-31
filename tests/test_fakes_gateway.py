@@ -1136,7 +1136,7 @@ def test_refused_login(code, survives):
 
 @pytest.mark.parametrize('scripted', [False, True])
 def test_measured_daily_limit(scripted):
-    """On the real Discord 4013 used up a login, and 4010 none (3 of 3 each)."""
+    """On the real Discord 4013 used up a login, and 4010 none (6 of 6 each)."""
     gw = Gateway(lambda: 0)
     for code, options, remaining in ((4010, dict(shard=[1, 1]), 1000), (4013, dict(intents=1 << 17), 999)):
         c = gw.connect()
