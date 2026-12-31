@@ -967,6 +967,49 @@ async def test_attempt_that_close_cuts_off_leaves_no_pause_behind(world):
     gate.set()
 
 
+# QueueStarvation: shards that keep failing keep another one from getting a turn
+
+
+@pytest.mark.asyncio
+async def test_shards_that_keep_failing_do_not_starve_another(world):
+    client, task = await started(world, 4)
+    gate = world.gate()
+
+    # The client is busy with shard 0 while the others are lost
+    world.server.plans.extend([Plan(hello_gate=gate)])
+    await send(world.connections[0], RECONNECT)
+    await gate.reached()
+    world.everywhere(login=lambda op, data: 4000 if op == RESUME else None)
+    for connection, request in zip(world.connections[1:4], [(INVALID_SESSION, False), (RECONNECT, None), (RECONNECT, None)]):
+        await send(connection, *request)
+        await until(lambda: connection.closed, 'the shard to leave')
+    gate.set()
+
+    await until(lambda: len(world.connections) >= 40 or task.done(), 'attempts')
+    assert (IDENTIFY, 1) in logins(world, 4)[:10]
+    world.everywhere()
+    await up(world, client, *range(4), task=task)
+    await closed(client, task)
+
+
+@pytest.mark.asyncio
+async def test_lost_shards_are_connected_in_order(world):
+    client, task = await started(world, 7)
+    gate = world.gate()
+    world.server.plans.extend([Plan(hello_gate=gate)])
+    await send(world.connections[0], RECONNECT)
+    await gate.reached()
+    for connection in world.connections[1:7]:
+        await send(connection, RECONNECT)
+        await until(lambda: connection.closed, 'the shard to leave')
+    gate.set()
+
+    await world.connection(14, login=True)
+    await up(world, client, *range(7), task=task)
+    assert logins(world, 7) == [(RESUME, shard) for shard in range(7)]
+    await closed(client, task)
+
+
 # ClearDuringClose: the closing goes on in a client that was cleared meanwhile. The gateway client's fixes cover it
 
 
