@@ -188,6 +188,18 @@ to wait a random amount of time—between 1 and 5 seconds" (`docs/topics/Gateway
 A session can be refused only once, so this can't become a loop. If Discord also refuses the new session, the shard backs off as
 after any other failure, because Discord limits how many sessions a bot can start per day.
 
+### Connections that are lost too soon
+
+A shard has its own `GatewayBackoff`, as a `Client` has. It counts each connection that had logged in, once, when it ends. If
+the connection held for long enough, the pauses start over. If it didn't, and the one before it didn't either, the shard pauses
+before the next attempt, also after RECONNECT, INVALID_SESSION and a connection reset. A login has to hold for 86.4 s, because
+Discord allows 1000 logins in 24 hours. A RESUME has to hold for as long as the longest possible pause so far, and never longer
+than a login.
+
+These pauses are like all others: they run in the shard's own task, before it asks the supervisor for the next attempt. So no
+other shard waits for them, `close()` ends them, and a call on the `ShardInfo` replaces them. A connection that such a call
+replaces isn't counted. In the model, a pause may or may not follow a connection that had logged in, since it has no real time.
+
 ### The gateway fixes
 
 The library here also has the fixes of the [gateway client model](../gateway-client/README.md) and of the [ready and chunking
@@ -250,7 +262,8 @@ The tests check this, too. It is the same with and without the fixes.
 - `dispatch()` from another thread, also one with its own event loop, runs the handler in the client's loop.
 - `dispatch()` still works after `close()`, and after `clear()`.
 - A connector from the user is never replaced.
-- `INVALID_SESSION` leads to a new session. On a connection that was logged in, neither that nor RECONNECT leads to a pause.
+- `INVALID_SESSION` leads to a new session. On a connection that was logged in and held for long enough, neither that nor
+  RECONNECT leads to a pause. See [below](#connections-that-are-lost-too-soon).
 - Without a failed attempt, every RESUME goes to the resume URL.
 
 ## Results
@@ -365,7 +378,8 @@ caught that way. Then the action is never taken, which the run with `-coverage 1
 - A socket that is being closed counts as closed at once.
 - Without the fix for `QueueStarvation`, events of the same type are served in turn when at most three are waiting. Python's heap
   does that. With four or more it doesn't, which only a test shows.
-- How long a pause is. The model only knows whether there is one. A test checks which kind of pause comes.
+- How long a pause is. The model only knows whether there is one. Tests check which kind of pause comes, and when they start over
+  (`tests/test_reconnect_pauses.py`).
 - The server in the tests is a local fake.
 
 ## Looked like bugs, but aren't
@@ -383,8 +397,8 @@ These happen with the fixes. Unless it says otherwise, they happen without them,
 
 - **With a dead resume URL, the pause before the default gateway can get long.** A session keeps its resume URL as long as it
   lives. If that address is dead, each reconnect first tries it once and pauses before it tries the default gateway. If the
-  shard has to reconnect again within about 34 minutes, the longest possible pause doubles: 2 s, 4 s, and so on up to 1024 s.
-  After a longer time without a failure it starts at 2 s again. Without the fixes, the shard either repeats the dead address
+  connections in between don't hold for [long enough](#connections-that-are-lost-too-soon), the longest possible pause doubles:
+  2 s, 4 s, and so on up to 1024 s. After one that does, it starts at 2 s again. Without the fixes, the shard either repeats the dead address
   forever (`DeadResumeUrl`), or starts a new session, which gets a new resume URL (`SessionGivenUp`).
 - **After one failed attempt at the resume URL, a shard tries only the default gateway** until it is logged in. If the default
   gateway is down for longer, the shard stays down that long, even if the resume URL works again. Without the fixes it tries

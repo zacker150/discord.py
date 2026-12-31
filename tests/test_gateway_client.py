@@ -413,6 +413,12 @@ async def test_silent_resume_url_falls_back_to_the_default_gateway(world):
 # ResumeUrlForgotten: a session that was resumed at the default gateway never goes back to its resume URL
 
 
+async def held(client):
+    """The connection has held for long enough to count as one that worked."""
+    await until(lambda: client.ws.open and client.ws._login_time is not None, 'the answer to the login')
+    client.ws._login_time -= 100
+
+
 async def reconnected(connection, world):
     """Discord asks the client to reconnect once its login has been answered. Returns the next connection."""
     await until(lambda: connection.conn.session is not None, 'the answer to the login')
@@ -462,6 +468,7 @@ async def test_dead_resume_url_costs_one_attempt_per_reconnect(world):
     world.server.hosts[RESUME_HOST] = Plan(refuse=0)
     world.server.history.clear()
     for _ in range(3):
+        await held(client)
         connection = await reconnected(connection, world)
         assert login(connection) == RESUME
     assert world.history == [RESUME_HOST, 'pause', DEFAULT] * 3
@@ -1689,6 +1696,7 @@ async def test_connection_that_worked_is_resumed_without_a_pause(world):
 
     # The first one worked because of READY, the second one because of RESUMED
     for number in (2, 3):
+        await held(client)
         await hang_up(connection, 4000)
         connection = await world.connection(number, logged_in=True)
         await until(lambda: world.gateway.sessions['1'].connection is not None, 'RESUMED')
@@ -2079,6 +2087,7 @@ async def test_from_the_first_connection_to_the_last(world):
     await until(lambda: heartbeats(second) >= 3, 'heartbeats')
 
     # Discord ends the session
+    await held(client)
     await send(second, INVALID_SESSION, False)
     third = await world.connection(3, logged_in=True)
     assert (path(third), login(third)) == (DEFAULT, IDENTIFY)

@@ -46,6 +46,7 @@ import copy
 import logging
 import sys
 import threading
+import time
 
 from typing import TYPE_CHECKING, Optional, Dict, List, Callable, Coroutine, Any, Set, Tuple
 
@@ -315,6 +316,7 @@ class VoiceConnectionState:
     _closed: bool = False
     _cleaned_up: bool = False
     _connector: Optional[asyncio.Task] = None
+    _connected_at: float = 0.0
     # The gateway session was replaced, and we haven't asked to join again yet.
     _out_of_voice: bool = False
     # Until new_session(), which follows session_lost() once Discord has sent the guild.
@@ -1157,6 +1159,7 @@ class VoiceConnectionState:
         # Reconnecting leaves voice first. Having heard about that mustn't make the next close look like a kick.
         self._disconnected.clear()
         self._expecting_disconnect = False
+        self._connected_at = time.monotonic()
         self.state = ConnectionFlowState.connected
 
     def _create_socket(self) -> None:
@@ -1172,6 +1175,8 @@ class VoiceConnectionState:
             except asyncio.CancelledError:
                 return
             except (ConnectionClosed, asyncio.TimeoutError) as exc:
+                if backoff._has_worked(time.monotonic() - self._connected_at):
+                    backoff._reset()
                 if isinstance(exc, ConnectionClosed):
                     # The following close codes are undocumented so I will document them here.
                     # 1000 - normal closure (obviously)

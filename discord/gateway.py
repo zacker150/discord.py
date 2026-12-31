@@ -35,13 +35,14 @@ import time
 import threading
 import traceback
 
-from typing import Any, Callable, Coroutine, Deque, Dict, List, TYPE_CHECKING, NamedTuple, Optional, TypeVar, Tuple
+from typing import Any, Callable, Coroutine, Deque, Dict, List, TYPE_CHECKING, Literal, NamedTuple, Optional, TypeVar, Tuple
 
 import aiohttp
 import yarl
 
 from . import utils
 from .activity import BaseActivity
+from .backoff import LOGIN_INTERVAL, ExponentialBackoff
 from .enums import SpeakingState
 from .errors import ConnectionClosed
 
@@ -133,6 +134,35 @@ class GatewayRatelimiter:
             if delta:
                 _log.warning('WebSocket in shard ID %s is ratelimited, waiting %.2f seconds', self.shard_id, delta)
                 await asyncio.sleep(delta)
+
+
+class GatewayBackoff(ExponentialBackoff[Literal[False]]):
+    """The pauses between connections to the gateway. They start over once a connection has worked.
+
+    A connection that needed a login has to hold for LOGIN_INTERVAL for that. So one that is accepted and dropped in a loop
+    can't use up what Discord allows in a day.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._dropped: bool = False
+
+    def lost(self, ws: Optional[DiscordWebSocket]) -> Optional[float]:
+        """Count a connection that has ended. Returns how long to wait if it is the second in a row that hasn't worked.
+
+        This is only for connections that had logged in. An attempt that fails before that always needs a pause.
+        """
+        if ws is None or not ws._logged_in or ws._login_time is None:
+            return None
+
+        uptime = time.monotonic() - ws._login_time
+        if uptime >= LOGIN_INTERVAL if ws._identified else self._has_worked(uptime):
+            self._reset()
+            self._dropped = False
+            return None
+
+        dropped, self._dropped = self._dropped, True
+        return self.delay() if dropped else None
 
 
 class KeepAliveHandler(threading.Thread):
@@ -367,6 +397,9 @@ class DiscordWebSocket:
         self._close_code: Optional[int] = None
         # Whether READY or RESUMED was received
         self._logged_in: bool = False
+        # For GatewayBackoff, which counts each connection once
+        self._login_time: Optional[float] = None
+        self._identified: bool = False
         self._rate_limiter: GatewayRatelimiter = GatewayRatelimiter()
 
     @property
@@ -536,6 +569,7 @@ class DiscordWebSocket:
             payload['d']['intents'] = state._intents.value
 
         await self.call_hooks('before_identify', self.shard_id, initial=self._initial_identify)
+        self._identified = True
         await self.send_as_json(payload)
         _log.debug('Shard ID %s has sent the IDENTIFY payload.', self.shard_id)
 
@@ -628,12 +662,14 @@ class DiscordWebSocket:
             self.session_id = data['session_id']
             self.gateway = yarl.URL(data['resume_gateway_url'])
             self._logged_in = True
+            self._login_time = time.monotonic()
             _log.info('Shard ID %s has connected to Gateway (Session ID: %s).', self.shard_id, self.session_id)
 
         elif event == 'RESUMED':
             # pass back the shard ID to the resumed handler
             data['__shard_id__'] = self.shard_id
             self._logged_in = True
+            self._login_time = time.monotonic()
             _log.info('Shard ID %s has successfully RESUMED session %s.', self.shard_id, self.session_id)
 
         try:
