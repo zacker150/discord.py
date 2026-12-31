@@ -361,34 +361,17 @@ class Ratelimit:
     everything into a single lock queue per route.
     """
 
-    __slots__ = (
-        'limit',
-        'remaining',
-        'outgoing',
-        'reset_after',
-        'expires',
-        'dirty',
-        '_last_request',
-        '_max_ratelimit_timeout',
-        '_loop',
-        '_pending_requests',
-        '_sleeping',
-    )
-
     def __init__(self, max_ratelimit_timeout: Optional[float]) -> None:
         self.limit: int = 1
         self.remaining: int = self.limit
         self.outgoing: int = 0
-        self.reset_after: float = 0.0
+        # When the window ends, on the clock of the event loop
         self.expires: Optional[float] = None
-        self.dirty: bool = False
         self._max_ratelimit_timeout: Optional[float] = max_ratelimit_timeout
         self._loop: asyncio.AbstractEventLoop = asyncio.get_running_loop()
         self._pending_requests: deque[asyncio.Future[Any]] = deque()
-        # Only a single rate limit object should be sleeping at a time.
-        # The object that is sleeping is ultimately responsible for freeing the semaphore
-        # for the requests currently pending.
-        self._sleeping: asyncio.Lock = asyncio.Lock()
+        # Ends the current window. It belongs to no request, so no cancellation can stop it.
+        self._timer: Optional[asyncio.TimerHandle] = None
         self._last_request: float = self._loop.time()
 
     def __repr__(self) -> str:
@@ -396,112 +379,88 @@ class Ratelimit:
             f'<RateLimitBucket limit={self.limit} remaining={self.remaining} pending_requests={len(self._pending_requests)}>'
         )
 
-    def reset(self):
-        self.remaining = self.limit - self.outgoing
+    def reset(self) -> None:
+        """Ends the current window."""
         self.expires = None
-        self.reset_after = 0.0
-        self.dirty = False
+        self.remaining = self.limit - self.outgoing
+        self._wake()
+
+    def _on_timer(self) -> None:
+        if self.time_left() > 0:
+            # A clock can be so coarse that the timer fires a bit early
+            self._start_window()
+        else:
+            self.reset()
+
+    def _start_window(self) -> None:
+        if self._timer is not None:
+            self._timer.cancel()
+        # If Discord has refused a request, that one is tried again as soon as the window ends. It should reach Discord first.
+        self._timer = self._loop.call_later(max(self.time_left(), 0.0) + 0.01, self._on_timer)
 
     def update(self, response: aiohttp.ClientResponse, *, use_clock: bool = False) -> None:
         headers = response.headers
-        self.limit = int(headers.get('X-Ratelimit-Limit', 1))
+        limit = int(headers.get('X-Ratelimit-Limit', 1))
+        # A header doesn't count the requests that are still on their way, but our own number does
+        remaining = self.remaining + limit - self.limit
+        self.limit = limit
+        self.remaining = min(remaining, int(headers.get('X-Ratelimit-Remaining', 0)))
+        self.expires = self._loop.time() + utils._parse_ratelimit_header(response, use_clock=use_clock)
+        self._start_window()
+        self._wake()
 
-        if self.dirty:
-            self.remaining = min(int(headers.get('X-Ratelimit-Remaining', 0)), self.limit - self.outgoing)
-        else:
-            self.remaining = int(headers.get('X-Ratelimit-Remaining', 0))
-            self.dirty = True
+    def time_left(self) -> float:
+        """The number of seconds until the window ends, as far as we know."""
+        return 0.0 if self.expires is None else self.expires - self._loop.time()
 
-        self.reset_after = utils._parse_ratelimit_header(response, use_clock=use_clock)
-        self.expires = self._loop.time() + self.reset_after
+    def is_too_long(self, delay: float) -> bool:
+        return self._max_ratelimit_timeout is not None and delay > self._max_ratelimit_timeout
 
-    def _wake_next(self) -> None:
-        while self._pending_requests:
+    def _wake(self) -> None:
+        # If the wait is too long then everyone has to know: whoever finds no token raises RateLimited
+        count = len(self._pending_requests) if self.is_too_long(self.time_left()) else self.remaining
+        while count > 0 and self._pending_requests:
             future = self._pending_requests.popleft()
             if not future.done():
                 future.set_result(None)
-                break
-
-    def _wake(self, count: int = 1, *, exception: Optional[RateLimited] = None) -> None:
-        awaken = 0
-        while self._pending_requests:
-            future = self._pending_requests.popleft()
-            if not future.done():
-                if exception:
-                    future.set_exception(exception)
-                else:
-                    future.set_result(None)
-                awaken += 1
-
-            if awaken >= count:
-                break
-
-    async def _refresh(self) -> None:
-        error = self._max_ratelimit_timeout and self.reset_after > self._max_ratelimit_timeout
-        exception = RateLimited(self.reset_after) if error else None
-        async with self._sleeping:
-            if not error:
-                await asyncio.sleep(self.reset_after)
-
-        self.reset()
-        self._wake(self.remaining, exception=exception)
-
-    def is_expired(self) -> bool:
-        return self.expires is not None and self._loop.time() > self.expires
+                count -= 1
 
     def is_inactive(self) -> bool:
         delta = self._loop.time() - self._last_request
-        return delta >= 300 and self.outgoing == 0 and len(self._pending_requests) == 0
+        return delta >= 300 and self.expires is None and self.outgoing == 0 and len(self._pending_requests) == 0
 
     async def acquire(self) -> None:
         self._last_request = self._loop.time()
-        if self.is_expired():
-            self.reset()
-
-        if self._max_ratelimit_timeout is not None and self.expires is not None:
-            # Check if we can pre-emptively block this request for having too large of a timeout
-            current_reset_after = self.expires - self._loop.time()
-            if current_reset_after > self._max_ratelimit_timeout:
-                raise RateLimited(current_reset_after)
-
         while self.remaining <= 0:
+            delay = self.time_left()
+            if self.is_too_long(delay):
+                raise RateLimited(delay)
+
             future = self._loop.create_future()
             self._pending_requests.append(future)
             try:
-                while not future.done():
-                    # 30 matches the smallest allowed max_ratelimit_timeout
-                    max_wait_time = self.expires - self._loop.time() if self.expires else 30
-                    await asyncio.wait([future], timeout=max_wait_time)
-                    if not future.done():
-                        await self._refresh()
+                await future
             except:
-                future.cancel()
-                if self.remaining > 0 and not future.cancelled():
-                    self._wake_next()
+                if not future.cancelled():
+                    # It was woken, so somebody else can have its token
+                    self._wake()
                 raise
 
         self.remaining -= 1
         self.outgoing += 1
+
+    def release(self) -> None:
+        self.outgoing -= 1
+        if self.remaining <= 0 and self.expires is None:
+            # No reply said when the window ends, so there is nothing to wait for
+            self.reset()
 
     async def __aenter__(self) -> Self:
         await self.acquire()
         return self
 
     async def __aexit__(self, type: Type[BE], value: BE, traceback: TracebackType) -> None:
-        self.outgoing -= 1
-        tokens = self.remaining - self.outgoing
-        # Check whether the rate limit needs to be pre-emptively slept on
-        # Note that this is a Lock to prevent multiple rate limit objects from sleeping at once
-        if not self._sleeping.locked():
-            if tokens <= 0:
-                await self._refresh()
-            elif self._pending_requests:
-                exception = (
-                    RateLimited(self.reset_after)
-                    if self._max_ratelimit_timeout and self.reset_after > self._max_ratelimit_timeout
-                    else None
-                )
-                self._wake(tokens, exception=exception)
+        self.release()
 
 
 # For some reason, the Discord voice websocket expects this header to be
@@ -843,8 +802,9 @@ class HTTPClient:
         )
         loop = asyncio.get_running_loop()
         if self._ratelimit_loop is not loop:
-            # After a restart in another event loop, the clock of the last one is gone
+            # After a restart in another event loop, the timers and the clock of the last one are gone
             self._ratelimit_loop = loop
+            self._buckets = {}
             self._global_until = 0.0
 
         old_token = self.token

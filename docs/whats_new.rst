@@ -101,6 +101,12 @@ HTTP requests:
 - Respect the global rate limit before every try, also if several requests were told
   about it. A client no longer hangs if the request that waited for the global limit was
   cancelled. A global rate limit never raises :exc:`RateLimited`, as documented.
+- Return from a request as soon as it has its result. If no requests are left in a
+  bucket, the next request waits, not the one that used the last one. A cancelled
+  request ends at once and no longer delays others.
+- Raise :exc:`RateLimited` only if no requests are left, and for all requests that would
+  have to wait for longer than ``max_ratelimit_timeout``.
+- Remember a used up bucket until its window ends, even if that takes over 5 minutes.
 
 Limits and cooldowns of commands:
 
