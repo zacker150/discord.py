@@ -86,7 +86,7 @@ without its fix.
 | `SubmodulesKept` | The next load uses an old submodule, even after the file was corrected | The extension's module raises while it is imported | `bot.py` 962-970 | medium | `AllOrNothing` | `ExtSubmodulesKept` | no |
 | `NestedStrip` | `p.child` loses its cogs but is still listed as loaded | `p` is unloaded or reloaded while `p.child` is loaded as an extension | `bot.py` 911-954 | medium | `AllOrNothing` | `ExtNestedStrip` | no |
 | `GroupLeak` | The slash group of a `GroupCog` stays, so adding the cog again fails | `cog_load` raises or is cancelled | `bot.py` 806-809 | medium | `AllOrNothing` | `CogGroupLeak` | no |
-| `StickyGuild` | A global slash command stays after `remove_cog` | The cog has a guild slash command before it | `cog.py` 763 | medium | `AllOrNothing` | `CogStickyGuild` | no |
+| `StickyGuild` | A global slash command stays after `remove_cog` | The cog has a guild slash command before it | `cog.py` 763 | medium | `AllOrNothing` | `CogStickyGuild` | yes |
 | `StaleSnapshot` | An unload removes a cog of another extension | While `A` unloads, `B` replaces one of `A`'s cogs | `bot.py` 914-916 | low | `AllOrNothing` | `ExtStaleSnapshot` | no |
 | `SwallowedCancel` | The task goes on as if it wasn't cancelled | Cancelled in `cog_unload` after a failed `add_cog` | `cog.py` 726-729 | low | `CancelIsRaised` | `CogSwallowedCancel` | no |
 | `GuildArguments` | The call raises `TypeError`, but the cog's listeners and checks stay, or the cog is gone from `bot.cogs` | `add_cog` or `remove_cog` gets both `guild` and `guilds` | `bot.py` 797, 884 | low | - | test only | no |
@@ -135,6 +135,7 @@ But `setup` doesn't bring back what decorators had added. So the roll-back remem
 - Finding the slash halves of hybrid commands takes one look through all slash commands of the bot, for each removed cog or
   extension and for each call of `remove_command`. In a bot with 50 slash commands in each of 2,000 guilds, removing a cog
   with 100 hybrid commands takes about 70 ms instead of less than 1 ms, and one `remove_command` about 40 ms.
+- `remove_cog` removes all slash commands of a cog that has some for one guild and some for all guilds.
 
 ## Looked like bugs, but aren't
 

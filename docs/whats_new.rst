@@ -169,6 +169,8 @@ Extensions and cogs:
 - |commands| Remove only the slash commands that belong to a cog or a hybrid command. If its
   name was taken, then the slash command of someone else was removed. A command that was
   renamed after it was added stayed.
+- |commands| Remove all slash commands of a cog that has some for one guild and some for
+  all of them.
 
 The fork requires Python 3.10 or newer and validates CI on Python 3.14.
 Install the ``voice`` extra for DAVE support. Free-threaded Python is not yet

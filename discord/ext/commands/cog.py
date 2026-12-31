@@ -37,7 +37,6 @@ from typing import (
     Coroutine,
     Dict,
     Generator,
-    Iterable,
     List,
     Optional,
     TYPE_CHECKING,
@@ -757,7 +756,7 @@ class Cog(metaclass=CogMeta):
 
         return self
 
-    async def _eject(self, bot: BotBase, guild_ids: Optional[Iterable[int]]) -> None:
+    async def _eject(self, bot: BotBase, guild: Optional[Snowflake], guilds: Sequence[Snowflake]) -> None:
         cls = self.__class__
 
         try:
@@ -765,8 +764,7 @@ class Cog(metaclass=CogMeta):
 
             if not self.__cog_app_commands_group__:
                 for command in self.__cog_app_commands__:
-                    guild_ids = guild_ids or command._guild_ids
-                    bot.tree._remove_exact(command, guild_ids)
+                    bot.tree._remove_exact(command, guild=guild, guilds=guilds)
 
             for name, method_name in self.__cog_listeners__:
                 bot.remove_listener(getattr(self, method_name), name)

@@ -391,6 +391,35 @@ async def test_remove_command_can_be_overridden():
     assert bot.tree.get_command('hybrid5') is own
 
 
+# ---- the guilds of slash commands
+
+
+async def test_removing_a_cog_with_commands_for_different_guilds(bot):
+    class Mixed(commands.Cog):
+        @app_commands.command()
+        @app_commands.guilds(GUILD)
+        async def local(self, interaction): ...
+
+        @app_commands.command()
+        async def everywhere(self, interaction): ...
+
+    await bot.add_cog(Mixed())
+    await bot.remove_cog('Mixed')
+    assert registered(bot) == {}
+
+
+async def test_remove_cog_needs_the_guild_that_add_cog_got(bot):
+    """The documentation says that it removes the global command otherwise."""
+
+    class Plain(commands.Cog):
+        @app_commands.command()
+        async def slash(self, interaction): ...
+
+    await bot.add_cog(Plain(), guild=GUILD)
+    await bot.remove_cog('Plain')
+    assert registered(bot) == {'guild slash commands': ['slash']}
+
+
 # ---- a cog that can't be added
 
 

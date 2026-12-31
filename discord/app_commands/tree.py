@@ -768,8 +768,14 @@ class CommandTree(Generic[ClientT]):
                 base.extend(cmd for ((_, g, _), cmd) in self._context_menus.items() if g == guild_id)
                 return base
 
-    def _remove_exact(self, command: Union[Command[Any, ..., Any], Group], guild_ids: Optional[Iterable[int]]) -> None:
-        # Leaves a different command with the same name alone
+    def _remove_exact(
+        self,
+        command: Union[Command[Any, ..., Any], Group],
+        guild: Optional[Snowflake] = MISSING,
+        guilds: Sequence[Snowflake] = MISSING,
+    ) -> None:
+        # Undoes add_command with the same arguments, but leaves a different command with the same name alone
+        guild_ids = _retrieve_guild_ids(command, guild, guilds)
         targets = [None] if guild_ids is None else [Object(id=guild_id) for guild_id in guild_ids]
         for target in targets:
             if self.get_command(command.name, guild=target) is command:
