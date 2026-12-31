@@ -158,6 +158,8 @@ Extensions and cogs:
   all of them.
 - |commands| Undo everything a cog has added if one of its slash commands can't be added.
   Its commands, listeners and bot-wide checks stayed.
+- |commands| Refuse to load, unload or reload an extension while another task does so. The
+  second operation could undo what the first one did.
 
 The fork requires Python 3.10 or newer and validates CI on Python 3.14.
 Install the ``voice`` extra for DAVE support. Free-threaded Python is not yet

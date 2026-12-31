@@ -73,7 +73,7 @@ without its fix.
 
 | Name | What goes wrong | Trigger | Where | Severity | Violates | Config | Fixed |
 |---|---|---|---|---|---|---|---|
-| `Overlap` | A successful load is wiped, or a successful reload is reverted to the old version | Two operations on one extension overlap, for example `!reload` typed twice | `bot.py` 956, 1041, 1088 | high | `OwnCode`, `LastSuccessWins` | `ExtOverlap` | no |
+| `Overlap` | A successful load is wiped, or a successful reload is reverted to the old version | Two operations on one extension overlap, for example `!reload` typed twice | `bot.py` 956, 1041, 1088 | high | `OwnCode`, `LastSuccessWins` | `ExtOverlap` | yes |
 | `RollbackNewCode` | The roll-back runs the old `setup` with the new, broken submodule. The extension is lost | A failed reload, if `setup` itself imports a submodule | `bot.py` 1148-1152 | high | `OwnCode` | `ExtRollbackNewCode` | no |
 | `InjectNoUndo` | Commands, listeners and the bot-wide check of a failed cog stay. The check can block every command | A slash command of the cog has a name that is taken | `cog.py` 709-751, `bot.py` 262 | high | `AllOrNothing`, `HooksPaired` | `CogInjectNoUndo` | yes |
 | `RemoveByName` | Cleaning up a hybrid command deletes a slash command of another cog | A hybrid command fails to load because its name or alias is taken | `bot.py` 273-287 | high | `OthersUntouched` | `CogRemoveByName` | yes |
@@ -138,6 +138,9 @@ But `setup` doesn't bring back what decorators had added. So the roll-back remem
 - `remove_cog` removes all slash commands of a cog that has some for one guild and some for all guilds.
 - A cog or hybrid command that can't be added leaves nothing behind. `cog_unload` is now also called if a slash command of the
   cog can't be added.
+- A second operation on an extension that is being loaded, unloaded or reloaded raises `ExtensionAlreadyLoaded` (load)
+  or `ExtensionNotLoaded` (unload, reload), with the message "Extension 'x' is still being loaded, unloaded or reloaded."
+  If a hook never returns, the name stays refused until that task is cancelled.
 
 ## Looked like bugs, but aren't
 
@@ -247,9 +250,10 @@ From the root of the repository, with the library installed. No network is used:
 
 ```
 python -m pytest tests/test_ext_commands_cog_registration.py
+python -m pytest tests/test_ext_commands_extensions.py
 ```
 
-These are the tests of single cogs and commands.
+These are the tests of single cogs and commands, and of extensions.
 
 ## Not checked by TLC
 
