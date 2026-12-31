@@ -780,6 +780,10 @@ class PCMVolumeTransformer(AudioSource, Generic[AT]):
     def volume(self, value: float) -> None:
         self._volume = max(value, 0.0)
 
+    @property
+    def _current_error(self) -> Optional[Exception]:
+        return getattr(self.original, '_current_error', None)
+
     def cleanup(self) -> None:
         self.original.cleanup()
 
