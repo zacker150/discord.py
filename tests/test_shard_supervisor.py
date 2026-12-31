@@ -177,6 +177,10 @@ class World:
     def sessions(self):
         return list(self.gateway.sessions.values())
 
+    def everywhere(self, **plan):
+        """What happens to all attempts from now on, except those with a plan of their own."""
+        self.server.hosts = {path: Plan(**plan) for path in (DEFAULT, RESUME_URL)}
+
     async def connection(self, number, *, login=False):
         """Wait for the connection with this number, starting at 1, and perhaps until the client has logged in there."""
         await until(lambda: len(self.connections) >= number, f'connection {number}, there was {self.history}')
@@ -580,6 +584,55 @@ async def test_start_can_be_cancelled_while_a_shard_reconnects(world, first):
     assert task.cancelled()
     gate.set()
     await close(client)
+
+
+# CancelledCallLosesShard: a shard stays down after a call for it was cancelled
+
+
+@pytest.mark.parametrize('call', ['connect', 'reconnect'])
+@pytest.mark.asyncio
+async def test_cancelled_call_does_not_lose_the_shard(world, call):
+    client, task = await started(world)
+    shard, gate = client.get_shard(0), world.gate()
+    if call == 'connect':
+        await shard.disconnect()
+    world.server.plans.extend([Plan(hello_gate=gate)])
+
+    waiting = asyncio.create_task(getattr(shard, call)())
+    await gate.reached()
+    waiting.cancel()
+    await until(waiting.done, 'the call to end')
+    assert waiting.cancelled()
+    await up(world, client, 0, 1, task=task)
+    gate.set()
+    await closed(client, task)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_call_does_not_cut_a_pause_short(world):
+    # Shard 0 is lost while the client waits for shard 1. So it already asks for an attempt when the call is cancelled
+    client, task = await started(world)
+    gates = [world.gate() for _ in range(2)]
+    world.server.plans.extend([Plan(hello_gate=gate) for gate in gates])
+    await world.connections[1].abort()
+    await gates[0].reached()
+    await world.connections[0].abort()
+    await until(client.get_shard(0).is_closed, 'shard 0 to be lost')
+    await settle()
+    call = asyncio.create_task(client.get_shard(0).connect())
+    await gates[1].reached()
+    call.cancel()
+    await until(call.done, 'the call to end')
+
+    world.delay = 1000.0
+    world.everywhere(refuse=0)
+    world.server.history.clear()
+    gates[0].set()
+    await until(lambda: 'pause' in world.history, 'a pause')
+    await settle()
+    assert len(world.history) == 2  # one attempt and its pause
+    gates[1].set()
+    await closed(client, task)
 
 
 # BackoffInSupervisor: the pause of one shard holds up all others, and the end of start()
