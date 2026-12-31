@@ -1,7 +1,8 @@
 """A small Discord on 127.0.0.1 for the tests of this program: HTTP, gateway, voice servers and one test server.
 
-It knows what the scenarios need. Encrypted calls need `tests/fake_voice_server.py`, which signs the group messages. Without
-that file calls aren't encrypted.
+It knows what the scenarios need. The rate limits and the signed messages of encrypted calls come from `tests/fakes`. The rest
+doesn't, because those fakes stand for one bot each: here two bots with tokens of their own share a server, and what one does
+over HTTP or voice reaches the other one's gateway.
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ import sys
 import time
 import zlib
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
 
 import aiohttp
@@ -37,14 +39,12 @@ TOKENS = {
 }
 MODE, KEY = 'aead_xchacha20_poly1305_rtpsize', bytes(range(32))
 
-# The fakes of the library's own tests, next to this folder or in the checkout of the library under test
-for folder in (Path(__file__).parents[1], Path(discord.__file__).parents[1] / 'tests'):
-    if (folder / 'fake_voice_server.py').exists():
-        sys.path.append(str(folder))
-        break
+sys.path.append(str(Path(__file__).parents[1]))
+from fakes.http import Bucket, Limits  # noqa: E402 - only now it can be found
+
 try:
-    from fake_voice_server import Mls, vec  # type: ignore
-except ImportError:
+    from fakes.voice_peer import Mls, vec
+except ImportError:  # davey is missing, so there are no encrypted calls
     Mls = vec = None  # type: ignore
 
 
@@ -70,25 +70,12 @@ class Session:
         self.events: List[Dict[str, Any]] = []
 
 
-class Limit:
-    """One bucket of the HTTP API: a window that begins with its first request."""
-
-    def __init__(self, hash: str, limit: int, seconds: float) -> None:
-        self.hash, self.limit, self.seconds = hash, limit, seconds
-        self.left, self.end = limit, 0.0
-
-    def take(self) -> Dict[str, str]:
-        now = time.time()
-        if now >= self.end:
-            self.left, self.end = self.limit, now + self.seconds
-        self.left -= 1
-        return {
-            'X-RateLimit-Limit': str(self.limit),
-            'X-RateLimit-Remaining': str(max(self.left, 0)),
-            'X-RateLimit-Reset': f'{self.end:.3f}',
-            'X-RateLimit-Reset-After': f'{self.end - now:.3f}',
-            'X-RateLimit-Bucket': self.hash,
-        }
+def limits() -> Limits:
+    """The measured ones, and those for pins, which the shared fake leaves to its user."""
+    limits = Limits.measured()
+    for name, method in (('pin', 'PUT'), ('unpin', 'DELETE')):
+        limits.bind(Bucket(name, 5, 1), (method, r'/channels/\d+/(?:messages/)?pins/\d+'))
+    return limits
 
 
 class Compressor:
@@ -150,9 +137,9 @@ class Participant(asyncio.DatagramProtocol):
 class Room:
     """The call in one voice channel, with its encrypted group."""
 
-    def __init__(self, channel: str) -> None:
+    def __init__(self, channel: str, encrypted: bool) -> None:
         self.people: List[Participant] = []
-        self.encrypted = Mls is not None
+        self.encrypted = encrypted
         self.mls = Mls(int(channel)) if self.encrypted else None
         self.epoch = 0
         self.transition = 0
@@ -225,19 +212,22 @@ class FakeDiscord:
 
     def __init__(self) -> None:
         self.STATE_FIRST = True
+        self.ENCRYPTED = Mls is not None  # the calls
         self.CHUNK_SECONDS = 5.0  # between two requests for all members
         self.LOGINS_LEFT = 990
         self.PERMISSIONS = str(1 << 3)
         self.REPLY = {}  # (method, beginning of the path) -> (status, body), instead of the real reply
+        self.OTHER_SERVERS: List[str] = []  # large ones, where the bots are too
         self.CLICKS = False  # a person uses what the interactive scenario posts
         self.requests: List[str] = []
+        self.asked: List[str] = []  # the server of each request for members
         self.channels: Dict[str, Dict[str, Any]] = {'300000000000000001': self._channel('300000000000000001', 'general', 0)}
         self.messages: Dict[str, Dict[str, Any]] = {}
         self.commands: Dict[str, List[Dict[str, Any]]] = collections.defaultdict(list)
         self.sessions: List[Session] = []
         self.identifies: List[float] = []
         self._ids = 400_000_000_000_000_000
-        self._limits: Dict[str, Limit] = {}
+        self._limits = limits()
         self._hooks: Dict[str, Dict[str, Any]] = {}
         self._voice: Dict[str, Optional[str]] = {}  # user -> channel
         self._voice_tokens: Dict[str, Any] = {}
@@ -380,29 +370,27 @@ class FakeDiscord:
         ready = {
             'v': 10,
             'user': user(BOTS[name]),
-            'guilds': [{'id': SERVER, 'unavailable': True}] if mine else [],
+            'guilds': [{'id': id, 'unavailable': True} for id in ([SERVER] if mine else []) + self.OTHER_SERVERS],
             'session_id': session.id,
             'resume_gateway_url': f'ws://{self.host}/resume/',
             'application': {'id': BOTS[name], 'flags': 0},
             'shard': session.shard,
         }
         await self._send(session, 'READY', ready)
-        if mine:
+        if mine and session.intents & 1:
             # Without the intent for presences, Discord sends only the bot itself
             members = self.members if session.intents & (1 << 8) else [self.member(BOTS[name])]
             await self._send(session, 'GUILD_CREATE', {**self.server(), 'members': members})
+            for id in self.OTHER_SERVERS:
+                other = {**self.server(), 'id': id, 'channels': [], 'voice_states': [], 'large': True, 'member_count': 1000}
+                await self._send(session, 'GUILD_CREATE', {**other, 'members': [self.member(BOTS[name])]})
         return session
 
     async def _resume(self, socket: Any, data: Dict[str, Any]) -> Optional[Session]:
-        if data['session_id'] is None:
-            await socket.close(code=4002)
-            return None
         session = next((s for s in self.sessions if s.id == data['session_id'] and s.alive), None)
-        if session is None:
+        if session is None or data['seq'] > len(session.events):
+            # A wrong number doesn't end the session. The right one still works afterwards
             await self._write(socket, {'op': 9, 'd': False})
-            return None
-        if data['seq'] > len(session.events):
-            await socket.close(code=4007)
             return None
         missed = session.events[data['seq'] :]
         session.socket = socket
@@ -413,6 +401,9 @@ class FakeDiscord:
 
     async def _request_members(self, session: Session, data: Dict[str, Any]) -> None:
         nonce, wanted = data.get('nonce'), data.get('user_ids')
+        self.asked.append(str(data['guild_id']))
+        if self.asked[-1] != SERVER:
+            return
         if not wanted:
             wait = self._chunked.get(session.name, 0.0) + self.CHUNK_SECONDS - time.monotonic()
             if wait > 0:
@@ -432,9 +423,10 @@ class FakeDiscord:
             return
         self._voice[id] = channel
         if channel != before:
+            code = 4014 if before in self._voice.values() else 4022  # whether somebody stays there
             for room in list(self._rooms.values()):
                 for person in [person for person in room.people if person.name == name]:
-                    self.later(person.socket.close(code=4014))
+                    self.later(person.socket.close(code=code))
         state = self.dispatch('VOICE_STATE_UPDATE', self._voice_state(id, channel))
         if channel is None or channel == before:
             return await state
@@ -494,11 +486,11 @@ class FakeDiscord:
         return socket
 
     async def _join(self, room: Room, person: Participant) -> None:
-        if room.encrypted:
-            await person.send(25, room.mls.sender)
         others = list(room.people)
         room.people.append(person)
         await person.send(4, {'mode': MODE, 'secret_key': list(KEY), 'dave_protocol_version': int(room.encrypted)})
+        if room.encrypted:
+            await person.send(25, room.mls.sender)
         if others:
             await person.send(11, {'user_ids': [other.id for other in others]})
         for other in others:
@@ -517,13 +509,10 @@ class FakeDiscord:
                 return self._json(body, status, {})
         name = next((name for name, token in TOKENS.items() if request.headers.get('Authorization') == f'Bot {token}'), None)
         parts = path.strip('/').split('/')
-        headers: Dict[str, str] = {}
-        limit = self._limit(request.method, parts)
-        if limit is not None:
-            headers = limit.take()
-            if limit.left < 0:
-                body = {'message': 'slow down', 'retry_after': float(headers['X-RateLimit-Reset-After']), 'global': False}
-                return self._json(body, 429, {**headers, 'Via': '1.1 fake', 'Retry-After': '1', 'X-RateLimit-Scope': 'user'})
+        now = SimpleNamespace(at=time.time(), ip=request.remote, method=request.method, path=path)
+        status, headers, refusal = self._limits.check(now, parts[0] == 'interactions', name)
+        if status:
+            return self._json(refusal, status, headers)
         if name is None and parts[0] not in ('webhooks', 'interactions'):
             return self._json({'message': '401: Unauthorized', 'code': 0}, 401, headers)
         body: Any = None
@@ -543,19 +532,6 @@ class FakeDiscord:
     def _json(self, data: Any, status: int, headers: Dict[str, str]) -> web.Response:
         # The library compares the whole header, so there can't be a charset
         return web.Response(body=json.dumps(data).encode(), status=status, content_type='application/json', headers=headers)
-
-    def _limit(self, method: str, parts: List[str]) -> Optional[Limit]:
-        if parts[0] == 'webhooks':
-            kind, limit, seconds = 'webhook', 5, 1.0
-        elif parts[0] != 'channels' or len(parts) < 3:
-            return None
-        elif 'reactions' in parts:
-            kind, limit, seconds = 'reaction', 1, 0.25
-        elif 'pins' in parts:
-            kind, limit, seconds = 'pin', 5, 1.0
-        else:
-            kind, limit, seconds = f'message-{method}', 5, 1.0
-        return self._limits.setdefault(f'{kind}:{parts[1]}', Limit(f'hash-{kind}', limit, seconds))
 
     async def api_users(self, name: str, request: Any, parts: List[str], body: Any) -> Any:
         return user(BOTS[name])
@@ -600,7 +576,7 @@ class FakeDiscord:
             channel['permission_overwrites'] = body.get('permission_overwrites', [])
             self.channels[channel['id']] = channel
             if body['type'] == 2:
-                room = self._rooms[channel['id']] = Room(channel['id'])
+                room = self._rooms[channel['id']] = Room(channel['id'], self.ENCRYPTED)
                 self.later(room.follow())
             await self.dispatch('CHANNEL_CREATE', channel)
             return channel
