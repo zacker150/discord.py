@@ -185,7 +185,7 @@ repository with `python -m pytest tests`.
 - If `acquire` is called by hand and refuses, a `release` after it can also free a slot that somebody else acquired by
   hand, as on `6a4a72e4`. It looks the same as a command that unlocks what another one has locked.
 - If a command invokes another one with a new `Context` of the same message, `release` with the bare message also finds
-  the slot of the outer one. With the new `Context` it does not.
+  the slot of the outer one. With the new `Context` it only finds one that the outer one acquired by hand besides its own.
 - If code releases the slot of an invocation and acquires another one for the same `Context`, the end of the invocation
   gives back that one.
 - A subclass of `MaxConcurrency` that replaces `acquire` without calling the one of the base class has to replace

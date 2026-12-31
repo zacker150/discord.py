@@ -310,7 +310,7 @@ class _Invocation:
         """Whether a slot that is acquired now, or a call of Command.prepare, is the one of this invocation."""
         if self.ctx is None or self.has_slot or self.command._max_concurrency is not limiter:  # type: ignore
             return False
-        return self.ctx.message is (message.message if isinstance(message, Context) else message)
+        return self.ctx.message == (message.message if isinstance(message, Context) else message)
 
     async def prepare(self) -> None:
         try:
@@ -1049,7 +1049,7 @@ class Command(_BaseCommand, Generic[CogT, P, T]):
         ctx.command = self
 
         invocation = _invocation.get()
-        if invocation is not None and invocation.command is self and invocation.needs_slot(self._max_concurrency, ctx):
+        if invocation is not None and invocation.needs_slot(self._max_concurrency, ctx):
             await self._prepare(ctx, invocation)
         else:
             outer, invocation = invocation, _Invocation(self, ctx)

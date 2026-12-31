@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from typing import List
+import copy
 import gc
+import sys
 import weakref
 from types import SimpleNamespace
 
@@ -581,9 +583,24 @@ async def test_command_without_a_limit_may_release_the_slot_of_another_message()
     assert limiter._mapping == {}
 
 
+class Counting(commands.MaxConcurrency):
+    """Counts by itself."""
+
+    def __init__(self, number, **kwargs):
+        super().__init__(number, **kwargs)
+        self.semaphore = asyncio.Semaphore(number)
+
+    async def acquire(self, message):
+        await self.semaphore.acquire()
+
+    async def release(self, message):
+        self.semaphore.release()
+
+
 @pytest.mark.parametrize('kind', ['slash'])
+@pytest.mark.parametrize('limiter', [commands.MaxConcurrency, Counting])
 @pytest.mark.asyncio
-async def test_task_of_a_prepare_override_that_waits_gives_the_slot_back(kind):
+async def test_task_of_a_prepare_override_that_waits_gives_the_slot_back(kind, limiter):
     tasks = {}
 
     class Shielded(commands.HybridCommand):
@@ -593,11 +610,10 @@ async def test_task_of_a_prepare_override_that_waits_gives_the_slot_back(kind):
 
     bot = await FakeBot.create()
 
-    @commands.max_concurrency(1, wait=True)
     async def work(ctx):
         await bot.body(ctx)
 
-    command = Shielded(work, name='work')
+    command = Shielded(work, name='work', max_concurrency=limiter(1, per=BucketType.default, wait=True))
     bot.add_command(command)
     for user in (1, 2):
         await invoke(bot, kind, 'work', user)
@@ -655,6 +671,24 @@ async def test_slot_that_a_protected_acquire_gets_after_the_end_is_given_back(ki
     assert bot.running == {3}
 
 
+@pytest.mark.asyncio
+async def test_slot_that_a_protected_acquire_gets_after_a_cancelled_prepare_is_given_back():
+    bot = await FakeBot.create()
+
+    @bot.command(max_concurrency=Shielding(1, per=BucketType.default, wait=True))
+    async def work(ctx): ...
+
+    first, second = await make_context(bot, 'work', 1), await make_context(bot, 'work', 2)
+    await work.prepare(first)
+    task = asyncio.create_task(work.prepare(second))
+    await settle()
+    task.cancel()
+    await settle()
+    await work._max_concurrency.release(first)
+    await settle()
+    assert slots(work) == {}
+
+
 @pytest.mark.parametrize('kind', ['slash'])
 @pytest.mark.asyncio
 async def test_command_that_python_collects_does_not_disturb_the_running_one(kind):
@@ -691,6 +725,51 @@ async def test_command_that_python_collects_does_not_disturb_the_running_one(kin
     assert bot.running == {2}
     await end(bot, 2)
     assert slots(command) == {}
+
+
+@text_and_slash
+@pytest.mark.asyncio
+async def test_command_that_python_collects_during_a_check_raises_nothing(kind, monkeypatch):
+    bot = await FakeBot.create()
+
+    @bot.hybrid_command()
+    async def forgotten(ctx): ...
+
+    @forgotten.add_check
+    async def check(ctx):
+        # Nobody refers to the future, so nobody refers to the task that waits for it
+        await asyncio.get_running_loop().create_future()
+
+    errors = []
+    monkeypatch.setattr(sys, 'unraisablehook', lambda error: errors.append(repr(error.exc_value)))
+    waiting = asyncio.all_tasks()
+    await invoke(bot, kind, 'forgotten', 1)
+    assert len(asyncio.all_tasks()) == len(waiting) + 1
+    gc.collect()
+    assert asyncio.all_tasks() == waiting
+    assert errors == []
+
+
+@pytest.mark.asyncio
+async def test_slot_keeps_its_message():
+    bot = await FakeBot.create()
+    limiter = commands.MaxConcurrency(1, per=BucketType.default, wait=False)
+    data = message_data('!work', 1)
+
+    def message():
+        return discord.Message(state=bot._connection, channel=bot.get_channel(CHANNEL), data=data)
+
+    first = message()
+    await limiter.acquire(first)
+    # The limiter finds a slot by the id of its message. Python would give that to another one if this one was gone
+    address = id(first)
+    del first
+    gc.collect()
+    others = [message() for _ in range(1000)]
+    assert address not in [id(other) for other in others]
+    ((slot,),) = limiter._slots.values()
+    await limiter.release(slot.message)
+    assert limiter._slots == limiter._mapping == {}
 
 
 @pytest.mark.parametrize('limited', [False, True])
@@ -943,7 +1022,14 @@ async def test_ended_invocation_keeps_nothing(kind):
         invocations.append(_invocation.get())
         assert invocations[0].command is work
 
-    await invoke(bot, kind, 'work', 1)
+    @bot.hybrid_command()
+    async def outer(ctx):
+        if kind == 'slash':
+            await work.app_command._invoke_with_namespace(ctx.interaction, ctx.interaction.namespace)
+        else:
+            await work.invoke(ctx)
+
+    await invoke(bot, kind, 'outer', 1)
     (ended,) = invocations
     assert (ended.command, ended.ctx, ended.slot, ended._previous) == (None, None, None, None)
     assert bot.errors == []
@@ -1122,6 +1208,64 @@ async def test_prepare_override_may_try_again(kind, again):
     assert bot.running == {2}
     await end(bot, 2)
     assert slots(command) == {}
+
+
+@text_and_slash
+@pytest.mark.asyncio
+async def test_prepare_override_may_acquire_with_an_equal_message(kind):
+    class Refetching(commands.HybridCommand):
+        async def prepare(self, ctx):
+            ctx.command = self
+            assert await self.can_run(ctx)
+            # For example from channel.fetch_message
+            await self._max_concurrency.acquire(copy.copy(ctx.message))
+            await self._parse_arguments(ctx)
+
+    bot = await FakeBot.create()
+
+    @commands.max_concurrency(1)
+    async def work(ctx):
+        await bot.body(ctx)
+
+    command = Refetching(work, name='work')
+    bot.add_command(command)
+    for user in (1, 2):
+        await invoke(bot, kind, 'work', user)
+    assert bot.running == {1}
+    await end(bot, 1)
+    assert slots(command) == {}
+
+
+@text_and_slash
+@pytest.mark.asyncio
+async def test_prepare_override_may_try_again_after_a_failed_hook(kind):
+    class Patient(commands.HybridCommand):
+        async def prepare(self, ctx):
+            try:
+                await super().prepare(ctx)
+            except commands.CommandError:
+                await super().prepare(ctx)
+
+    bot = await FakeBot.create()
+    attempts = []
+
+    @commands.max_concurrency(1)
+    async def work(ctx):
+        await bot.body(ctx)
+
+    command = Patient(work, name='work')
+    bot.add_command(command)
+
+    @command.before_invoke
+    async def before(ctx):
+        attempts.append(ctx.author.id)
+        if len(attempts) == 1:
+            raise commands.CommandError
+
+    for user in (1, 2):
+        await invoke(bot, kind, 'work', user)
+    assert attempts == [1, 1]
+    assert bot.running == {1}
 
 
 @text_and_slash
