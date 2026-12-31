@@ -53,6 +53,10 @@ class Fault:
     """A one-shot plan. An Event gate holds the reply after work. A script can supply any response triple.
 
     It is for the next request, or for the next one that fits only=(method, full path regex), as in Rest.mount.
+
+    errno is the number of a 'reset' in memory: 104 on Linux, 54 on macOS and 10054 on Windows, unless the test
+    chooses one. The library repeats requests only after 54 and 10054, so without a choice such a test differs
+    between systems. On loopback the operating system resets the connection, and gives its own number.
     """
 
     kind: Any = None  # status, exception, triple, 'drop', 'reset', 'hang', 'html', 'type', 'json'
@@ -61,6 +65,7 @@ class Fault:
     body_delay: float = 0
     delay: float = 0
     only: Optional[tuple] = None
+    errno: int = errno.ECONNRESET
 
     def fits(self, method, path):
         return self.only is None or self.only[0] in (method, '*') and re.fullmatch(self.only[1], path) is not None
@@ -786,7 +791,7 @@ class FakeSession:
         if req.fault.kind == 'drop':
             raise aiohttp.ServerDisconnectedError()
         if req.fault.kind == 'reset':
-            raise ConnectionResetError(errno.ECONNRESET, 'Reset by fake')
+            raise ConnectionResetError(req.fault.errno, 'Reset by fake')
         info = aiohttp.RequestInfo(url, method, cast(Any, h), url)
         yield FakeResponse(
             status,
@@ -887,7 +892,7 @@ def FakeSyncSession(rules, *, now=None, sleep=None, headers=None):
             if isinstance(plan.kind, Exception):
                 raise plan.kind
             if plan.kind in ('drop', 'reset'):
-                cause = ConnectionResetError(errno.ECONNRESET, 'Reset by fake') if plan.kind == 'reset' else EOFError()
+                cause = ConnectionResetError(plan.errno, 'Reset by fake') if plan.kind == 'reset' else EOFError()
                 raise requests.ConnectionError(cause)
             if data:
                 self.delay(plan.body_delay, read_timeout)

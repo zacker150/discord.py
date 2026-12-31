@@ -599,6 +599,29 @@ def test_sync_faults():
             session.get('https://example.invalid' + HOOK, timeout=0)
         assert session.get('https://example.invalid' + HOOK).json()['id'] == '1'
         assert delays == [2]
+        rest.plans.append(Fault('reset', errno=104))
+        with pytest.raises(requests.ConnectionError) as reset:
+            session.get('https://example.invalid' + HOOK)
+        assert reset.value.args[0].errno == 104
+
+
+@pytest.mark.parametrize('number, repeated', [(54, True), (10054, True), (104, False)])
+def test_reset_number(number, repeated):
+    """The library knows the numbers of macOS and Windows, but not that of Linux."""
+    rest = Rest()
+    rest.plans.append(Fault('reset', errno=number))
+
+    async def scenario():
+        async with discord.Client(intents=discord.Intents.none()) as client:
+            if repeated:
+                await client.login('bot')
+            else:
+                with pytest.raises(ConnectionResetError):
+                    await client.login('bot')
+
+    with memory(rest):
+        clock.run(scenario())
+    assert [request.path for request in rest.requests].count('/users/@me') == 1 + repeated
 
 
 def test_named_choices():
