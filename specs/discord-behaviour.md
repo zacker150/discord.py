@@ -407,6 +407,7 @@ The defaults of the fakes in `tests/fakes` follow these measurements where they 
 | Voice | Nothing happens after an unknown opcode. | 4001 |
 | Voice | Text that isn't JSON closes with 4002. | 4020 |
 | Voice | Version 3 gets READY. | 4020 |
+| Voice | A login at the address from before a move gets 4006. | The connection is refused, and the test fails with `wrong endpoint`. |
 | Voice | A second login with the same data closes the older connection with 4006. | 1000, as soon as the second one connects |
 | Voice | A RESUME before a protocol was selected, or after a close with 1000, closes with 4006. | RESUMED |
 

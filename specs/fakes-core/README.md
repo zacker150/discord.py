@@ -41,7 +41,7 @@ Executor jobs register automatically. While a job runs, an otherwise idle loop w
 * The fake waits for registered workers and declared producers, runs a batch of callbacks that are ready or due and repeats the phases for remaining work. This cancels a heartbeat started during cleanup. Draining callbacks alone does not advance to future timers.
 * Unobserved task errors, callback errors and generator cleanup failures, including `pytest.fail()`, fail the scenario. A main exception, cancellation or interrupt stays primary. An explicit cause survives, with the cleanup failure attached as context and, where available, a note.
 * If nothing can wake cleanup, the fake cancels the stalled work and lets cooperative cancellation handlers finish before reporting `Hang`. Like `asyncio.run`, it can run forever if a cancellation handler or generator never finishes while timers keep firing. A producer that never fulfils its promise can also block shutdown. Cleanup that stalls a second time after that cancellation is abandoned, so its tasks and sockets can stay open after `Hang`.
-* A million turns without any progress of time, socket event or worker raise `EndlessLoop` and name the busy tasks. That takes several seconds, and turns a task that restarts itself without a pause into a failure. `FakeClockLoop.endless` changes the number. The length of a run whose time goes on is unlimited.
+* A million turns without any progress of time, socket event or worker raise `EndlessLoop` and name the busy tasks. That takes several seconds, and turns a task that restarts itself without a pause into a failure. `FakeClockLoop.endless` changes the number. The length of a run whose time goes on is unlimited. So this doesn't stop a test that waits for something that never happens while a client is connected, because its heartbeats and reconnects move the time on. Put a limit on such a wait: `await asyncio.wait_for(until(...), 600)` ends after 600 virtual seconds.
 
 `payloads` supplies `user`, `member`, `role`, `channel`, `thread`, `guild`, `unavailable_guild`, `message`, `voice_state`, `application` and `interaction`. The first argument is an integer or decimal string. For members and voice states it identifies the user. Overrides use wire types. `snowflake(at)` takes Unix seconds or an aware datetime and returns a string. `validate(kind, body)` accepts object names and supported dispatch names case-insensitively, raising ValueError on a violation. Call it again after modifying a payload.
 
@@ -174,14 +174,13 @@ Each Python mutation runs in a temporary copy against a selected test. All 63 cl
 
 The Python 3.14 repository suite has 530 passes and one strict expected failure. These core counts include the clock, graph and payload tests.
 
-| Python | Passed | Expected failures | Skipped |
-|---|---:|---:|---:|
-| 3.8 | 94 | 0 | 4 |
-| 3.10 | 97 | 1 | 0 |
-| 3.12 | 99 | 1 | 0 |
-| 3.14 | 99 | 1 | 0 |
+| Python | Passed | Expected failures |
+|---|---:|---:|
+| 3.10 | 97 | 1 |
+| 3.12 | 99 | 1 |
+| 3.14 | 99 | 1 |
 
-The four skipped tests require discord.py on Python 3.10 or later. TaskGroup and timeout cases run on Python 3.11 or later. The real-loop comparison uses a fresh `asyncio.run` per program. Its socket allocation depends on the host.
+TaskGroup and timeout cases run on Python 3.11 or later. The real-loop comparison uses a fresh `asyncio.run` per program. Its socket allocation depends on the host.
 
 ## Caller compatibility
 
@@ -208,7 +207,7 @@ The field tables are a snapshot. No live Discord account, network endpoint or un
 * `discord.py` resolves command users and members by exact string keys, so numerically equal IDs with different leading zeros can validate yet resolve to a `User` or `Object` instead of a `Member`.
 * Caller-scheduled `aclose()` tasks are ordinary tasks and must be awaited by the caller if closure must finish before shutdown.
 * Pin sources, consistency between DM channel types and guild references, and agreement between context-command target IDs and message references are unchecked.
-* Snowflakes accept leading zeros and compare by numeric value. Numeric seconds use their decimal spelling and integer arithmetic to truncate to milliseconds independently of the caller's decimal context. The fixture accepts calendar dates in `YYYY-MM-DDTHH:MM:SS` form, an optional decimal fraction, and either `Z` or a signed `HH:MM` offset. Hours are 00–23, minutes and seconds 00–59. Fractional digits beyond microseconds are truncated. Tests cover Python 3.8, 3.10, 3.12 and 3.14.
+* Snowflakes accept leading zeros and compare by numeric value. Numeric seconds use their decimal spelling and integer arithmetic to truncate to milliseconds independently of the caller's decimal context. The fixture accepts calendar dates in `YYYY-MM-DDTHH:MM:SS` form, an optional decimal fraction, and either `Z` or a signed `HH:MM` offset. Hours are 00–23, minutes and seconds 00–59. Fractional digits beyond microseconds are truncated. Tests cover Python 3.10, 3.12 and 3.14.
 * Where Discord gives no minimum set of partial fields, both omission and presence are accepted. The field-specific minima in `_PARTIAL` cover reaction emoji IDs and names, resolved channel IDs and types, and resolved member roles and join times. The Guild Member table requires `flags` and the Resolved Data omissions do not list it. Discord's [User Command Interaction example](https://docs.discord.com/developers/interactions/application-commands.md#user-commands) omits it. Resolved members accept either form and check the type when present. Full members still require flags.
 * A partial message may omit its reference. Only the listed keys are accepted in a snapshot. A user context command can have no target message. A reference can identify a guild even when the enclosing resource lacks a guild ID. The owner of a user installation need not match the actor. The default DM permission bits and owner are examples, overridable by the caller.
 * `run` starts at zero unless given `start`. By default it temporarily patches time.monotonic, time.perf_counter and time.time process-wide. `patch_time=False` leaves all three real. Use `wall_start` for the Unix epoch offset, `loop.wall_offset` for wall-clock changes, and `patch_datetime=True` with clock patching to replace datetime in discord.utils and discord.ext.tasks. `fake_clock` takes the same options, as in `@fake_clock(patch_datetime=True)`. Without that option the library's dates stay real while snowflakes follow the patched time, so interactions count as expired and `Context.send` posts to the channel. Keep unrelated threaded work outside those patches.

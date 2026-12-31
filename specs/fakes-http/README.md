@@ -229,7 +229,7 @@ Each property has a deterministic short profile of 12 examples and a long profil
 
 ## Client findings
 
-The HTTP suite has 55 passing tests and four strict expected failures on Python 3.8.10 and 3.10.8 with aiohttp 3.7.4 and yarl 1.0.0. The real client tests isolate the documented User-Agent format by using explicit headers or the permissive fixture policy in unrelated scenarios.
+The HTTP suite has 55 passing tests and four strict expected failures on Python 3.10.8 with aiohttp 3.7.4 and yarl 1.0.0. The real client tests isolate the documented User-Agent format by using explicit headers or the permissive fixture policy in unrelated scenarios.
 
 | Test | Observation |
 |---|---|
