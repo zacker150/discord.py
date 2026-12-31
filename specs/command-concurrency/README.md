@@ -136,9 +136,12 @@ This is what each name in `Fixed` stands for.
   hand. The latest goes first.
   Python can collect a task that waits for something nobody refers to. Its cleanup then runs while another invocation is
   the current one, and leaves the context variable alone.
-- `UpdateDropsLimiter`: `update` keeps the limiter and the cooldown, unless it gets a new one as an argument. After a
-  replacement, whoever holds a slot of the old limiter gives it back there. The `SharedLimiter` fix needs this as well:
-  otherwise `update` would bring back the limiter below `@command`, which all instances share.
+- `UpdateDropsLimiter`: `update` keeps the limiter and the cooldown, unless it gets a new one as an argument. A hybrid
+  command also keeps the checks of its app command, for example `app_commands.checks.cooldown` above
+  `@bot.hybrid_command`, and a hybrid group those of its fallback.
+  After a replacement, whoever holds a slot of the old limiter, or waits for one, gives it back
+  there. This also holds for an override of `prepare` that calls `acquire` itself. The `SharedLimiter` fix needs
+  `update` to keep them as well: otherwise it would bring back the limiter below `@command`, which all instances share.
 - `SharedLimiter`: copying a command always copies its limiter and its cooldown, with their class. The copies share no
   `Cooldown`. A subclass of `MaxConcurrency` or `CooldownMapping` is copied by calling its constructor with the arguments
   of the base class. If that raises, the copy is a shallow one. Commands that were given one limiter object as an
@@ -176,6 +179,7 @@ repository with `python -m pytest tests`.
 - Waiting commands run in the order they came. A new one does not get a free slot before them.
 - A command can not free the slot of somebody else's running use by releasing with its own message. It can still free one
   that was acquired by hand.
+- `Command.update` does not reset or remove a limiter that is not among its arguments.
 
 ### Known limits
 
