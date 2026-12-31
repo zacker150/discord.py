@@ -333,6 +333,9 @@ Shards:
   to 5 seconds.
 - Connect lost shards in the order in which they were lost. One that kept failing could
   keep others from getting a turn.
+- Resume the session of a shard after a network error, a failed attempt, or
+  :meth:`ShardInfo.connect` on a shard that was lost. It started a new session, and
+  missed the events in between.
 
 .. _vp2p7p1:
 
