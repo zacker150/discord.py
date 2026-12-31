@@ -570,6 +570,16 @@ SupLocks(g) ==
                 /\ lock' = [lock EXCEPT ![o] = TRUE]
         /\ UNCHANGED <<cur, ws, sock, conn, want, user, closing, closer, cancelled>>
 
+\* Proposed: close() ends that wait. A user call can hold the lock for as long as
+\* a before_identify_hook takes, and close() doesn't end the calls of others.
+SupStopsWaiting(g) ==
+    /\ Is("LockWaitIgnoresClose")
+    /\ sup[g].pc = "lock"
+    /\ SupSees(g)
+    /\ SupContinue(g)
+    /\ UNCHANGED <<cur, ws, sock, conn, task, work, queue, want, user, lock,
+                   closing, closer, cancelled>>
+
 \* `await self.close()` came back, then `raise item.error`. As written, an
 \* error that isn't a ConnectionClosed is dropped.
 SupClosed(g) ==
@@ -809,7 +819,7 @@ Attempts(a, o) ==
 
 SupStep(g) ==
     \/ LaunchOk(g) \/ LaunchRetries(g) \/ \E asked \in BOOLEAN : LaunchFails(g, asked)
-    \/ SupTakesEvent(g) \/ SupClosed(g) \/ SupWaited(g)
+    \/ SupTakesEvent(g) \/ SupStopsWaiting(g) \/ SupClosed(g) \/ SupWaited(g)
     \/ \E o \in Objs : Attempts(<<"sup", g>>, o)
 UserStep(u) ==
     \/ UserShuts(u) \/ UserDisconnected(u)
@@ -846,22 +856,26 @@ Next ==
 (***************************************************************************)
 TasksRun ==
     /\ \A g \in Gens : WF_vars(SupStep(g))
-    /\ \A u \in Users : WF_vars(UserStep(u))
     /\ \A o \in Objs : /\ WF_vars(\E w \in Slots : SocketGone(o, w) \/ BackoffEnds(o, w))
                        /\ Id(o) \in Healthy =>
                             /\ SF_vars(\E a \in Callers : AttemptOk(a, o))
                             /\ SF_vars(LogsIn(o))
     /\ WF_vars(ExitCloses \/ CloseStep)
+UserCallsRun == \A u \in Users : WF_vars(UserStep(u))
 LocksInTurn == /\ \A g \in Gens : SF_vars(SupLocks(g))
                /\ \A u \in Users : SF_vars(UserLocks(u))
 LaunchSucceeds == \A g \in Gens : SF_vars(LaunchOk(g))
-Fairness == TasksRun /\ LocksInTurn /\ LaunchSucceeds
+Fairness == TasksRun /\ UserCallsRun /\ LocksInTurn /\ LaunchSucceeds
 
 Spec == Init /\ [][Next]_vars /\ Fairness
 
 \* Two wrong worlds, which show that LaunchFinishes and UserCallsEnd can fail.
-SpecLaunchNeverSucceeds == Init /\ [][Next]_vars /\ TasksRun /\ LocksInTurn
-SpecLockNeverComes == Init /\ [][Next]_vars /\ TasksRun /\ LaunchSucceeds
+SpecLaunchNeverSucceeds == Init /\ [][Next]_vars /\ TasksRun /\ UserCallsRun /\ LocksInTurn
+SpecLockNeverComes == Init /\ [][Next]_vars /\ TasksRun /\ UserCallsRun /\ LaunchSucceeds
+
+\* A harsher world, where a call on a shard may stop forever in the middle. The
+\* 60 seconds that an attempt can take are long for a client that is closed.
+SpecUserCallsHang == Init /\ [][Next]_vars /\ TasksRun /\ LocksInTurn /\ LaunchSucceeds
 
 \* User tasks are interchangeable. Only used where no liveness is checked.
 Symmetry == Permutations(Users)
