@@ -125,7 +125,6 @@ different values.
 - **A 429 with scope `shared` still uses up a request** of the bucket in the headers: 10 of 10.
 - **A second bucket on the same route:** after ten such changes the window of 10 s was over, but the next two got a 429 with scope
   `user` and *another* `X-RateLimit-Bucket`. It fits 10 requests per 15 s. Its hash shows only when it is the one that refuses.
-
 - **Creating a thread from a message isn't counted per channel**, although the docs name `channel_id` as a top-level resource. Messages
   in three channels used up the same 300 s window: 48, then 47, 46 and 45 left, always with the same `Reset`. Whether it is per
   server or per bot can't be told in one server. Sending messages is per channel, as documented.
@@ -133,7 +132,7 @@ different values.
 **How sure:** the limit of 2 is likely (2 channels, one with names and one with topics). The second bucket was seen once. The shared
 window for threads is certain for one window, whose first request is only known from the count.
 
-**What it means:** a limiter can't foresee these. A 429 can name a bucket that isn't the route's usual one, so a client shouldn't
+**What it means:** a limiter can't foresee the limits that no header names. A 429 can name a bucket that isn't the route's usual one, so a client shouldn't
 replace the known bucket because of it. `Remaining > 0` in a 429 is normal here. The library counts threads for each channel, so a
 bot that creates more than 50 in 5 minutes in several channels gets 429s that it could foresee.
 
