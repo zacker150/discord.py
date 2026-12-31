@@ -648,9 +648,15 @@ class Connection:
                 self.gateway.dispatch(name, body)
 
     def refuse(self, answer, d):
-        """Discord doesn't want this login. The docs don't say whether it counts as a session start. Here it doesn't."""
+        """Discord doesn't want this login.
+
+        The docs don't say which refused logins count as session starts. Measured: 4013 does (3 of 3), 4010 doesn't
+        (3 of 3). The other codes were not measured. Here they don't.
+        """
         if answer == 9:
             return self.signal(9, False)
+        if answer == 4013 and 'session_id' not in d:
+            self.gateway.starts.append(self.gateway.now())
         self.close(answer)
         session = self.gateway.sessions.get(str(d.get('session_id')))
         if session and answer not in RESUMABLE:
@@ -685,6 +691,7 @@ class Connection:
         gw = self.gateway
         intents = d.get('intents')
         if type(intents) is not int or intents & ~VALID:
+            gw.starts.append(gw.now())  # Measured, see refuse()
             return self.reject(4013, 'intents')
         if intents & PRIVILEGED & ~gw.privileged:
             return self.reject(4014, 'privileged intents')

@@ -1132,3 +1132,20 @@ def test_refused_login(code, survives):
         assert session.alive == (survives or op == 2)
     assert len(gw.sessions) == 1 and gw.limit()['remaining'] == 999
     gw.check()
+
+
+@pytest.mark.parametrize('scripted', [False, True])
+def test_measured_daily_limit(scripted):
+    """On the real Discord 4013 used up a login, and 4010 none (3 of 3 each)."""
+    gw = Gateway(lambda: 0)
+    for code, options, remaining in ((4010, dict(shard=[1, 1]), 1000), (4013, dict(intents=1 << 17), 999)):
+        c = gw.connect()
+        if scripted:
+            c.login, options = code, {}
+        data = dict(token='test', intents=0, properties=dict(os='', browser='', device=''))
+        assert send(c, 2, dict(data, **options)) == code
+        assert gw.limit()['remaining'] == remaining
+    c = gw.connect()
+    c.login = 4013
+    assert send(c, 6, dict(token='test', session_id='1', seq=1)) == 4013
+    assert gw.limit()['remaining'] == 999  # RESUME isn't a login.
