@@ -1356,6 +1356,63 @@ async def test_connect_from_before_clear_ends(world):
         assert len(world.live) == 1
 
 
+# OldLoopDisturbsNew: the old connect() dispatches `disconnect` to the reopened client, or closes it
+
+
+class CountsDisconnects(HeldClient):
+    disconnects = 0
+
+    async def on_disconnect(self):
+        self.disconnects += 1
+
+
+@pytest.mark.parametrize('reconnect', [True, False])
+@pytest.mark.asyncio
+async def test_connect_from_before_clear_is_quiet(world, reconnect):
+    options = {'cls': CountsDisconnects, 'reconnect': reconnect}
+    async with reopened_while_held(world, 'before_identify_hook', **options) as (client, old, new):
+        await ended(old, 'the old start() to end')
+        await settle()
+        assert client.disconnects == 0
+        assert not client.is_closed()
+        assert not new.done()
+        assert len(world.live) == 1
+
+
+@pytest.mark.asyncio
+async def test_request_to_reconnect_from_before_clear_is_quiet(world, caplog):
+    caplog.set_level('DEBUG', logger='discord.gateway')
+
+    class Recorder(Client):
+        def __init__(self, **options):
+            super().__init__(**options)
+            self.events = []
+
+        def dispatch(self, event, /, *args, **kwargs):
+            self.events.append(event)
+            super().dispatch(event, *args, **kwargs)
+
+    world.server.plans.append(Plan(first=None))
+    client = world.client(Recorder)
+    old = world.start(client)
+    connection = await world.connection(1)
+    await connection.seen()
+    # The client answers RECONNECT with a close frame and waits for ours. Its close() ends that wait.
+    connection.pause()
+    await send(connection, RECONNECT)
+    await until(lambda: 'Received RECONNECT opcode.' in caplog.messages, 'the client to read it')
+    closing = asyncio.create_task(client.close())
+    await asyncio.sleep(0)
+    await clear_at_once(client)
+    # Before Python 3.12, connect() hears of the request only now
+    client.events.clear()
+
+    await ended(closing, 'close()')
+    await ended(old, 'the old start() to end')
+    assert client.events == []
+    await connection.abort()
+
+
 # ClearDuringClose: clear() while the client is closing lets the old closing end the reopened client
 
 
