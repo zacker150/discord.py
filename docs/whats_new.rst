@@ -360,6 +360,9 @@ Shards:
   :meth:`Client.clear`. It went on in the reopened client.
 - Return from :meth:`Client.start` only when an :class:`AutoShardedClient` has finished
   closing. :meth:`Client.clear` can follow at once.
+- Don't raise :exc:`RuntimeError` from :meth:`AutoShardedClient.change_presence` if a
+  shard is launched meanwhile. :attr:`Guild.me` shows the new presence only in the
+  guilds of the shards that got it.
 
 .. _vp2p7p1:
 

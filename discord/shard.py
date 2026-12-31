@@ -736,24 +736,27 @@ class AutoShardedClient(Client):
             status_value = str(status)
 
         if shard_id is None:
-            for shard in self.__shards.values():
-                await shard.ws.change_presence(activity=activity, status=status_value)
-
-            guilds = self._connection.guilds
+            # A copy, because shards can be launched meanwhile. Those don't get this presence
+            shards = list(self.__shards.values())
         else:
-            shard = self.__shards[shard_id]
-            await shard.ws.change_presence(activity=activity, status=status_value)
-            guilds = [g for g in self._connection.guilds if g.shard_id == shard_id]
+            shards = [self.__shards[shard_id]]
 
         activities = () if activity is None else (activity,)
-        for guild in guilds:
-            me = guild.me
-            if me is None:
-                continue
+        sent = set()
+        try:
+            for shard in shards:
+                await shard.ws.change_presence(activity=activity, status=status_value)
+                sent.add(shard.id)
+        finally:
+            # Also if one of them fails, because the shards before it have the new presence
+            for guild in self._connection.guilds:
+                me = guild.me
+                if me is None or guild.shard_id not in sent:
+                    continue
 
-            # Member.activities is typehinted as Tuple[ActivityType, ...], we may be setting it as Tuple[BaseActivity, ...]
-            me.activities = activities  # type: ignore
-            me.status = status_enum
+                # Member.activities is typehinted as Tuple[ActivityType, ...], we may be setting it as Tuple[BaseActivity, ...]
+                me.activities = activities  # type: ignore
+                me.status = status_enum
 
     def is_ws_ratelimited(self) -> bool:
         """:class:`bool`: Whether the websocket is currently rate limited.
