@@ -77,7 +77,7 @@ async def test_plans():
 @pytest.mark.asyncio
 async def test_silent():
     gw = Gateway(asyncio.get_running_loop().time, interval=30, timeout=0.03)
-    async with Server(gw) as server:
+    async with Server(gw):
         async with aiohttp.ClientSession() as http:
             async with http.ws_connect(gw.url) as socket:
                 assert json.loads(await message(socket))['op'] == 10
