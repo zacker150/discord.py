@@ -49,7 +49,7 @@ has the name of the bug.
 | `uncached` | The client loses its channel. `disconnect()` raises `AttributeError`, and the client stays registered, so nobody can connect again. `VoiceProtocol.cleanup()` raises too when the channel is `None`. | 903, `voice_client.py:192` | the bot is moved to a channel that isn't in the cache, for example because the guild came from `fetch_guild` | not modeled | none | medium | no |
 | `endpoint` | The client drops the server event it waits for as a repeated one, and uses an old token. The voice server rejects that, so the client leaves and joins again, or gives up with `reconnect=False`. | 470-479, 504-505 | the bot joins or moves, and Discord sends a server event without an endpoint first, then one with the same token and the endpoint from before | not modeled | none | low | no |
 | `codes` | The client goes on joining after Discord has told it not to: without end while it reconnects, and up to five times in `connect()`. On an open connection it obeys the same codes. | 578-588, 868 | the voice server refuses a handshake with close code 4014, 4021 or 4022 | `HeedsRefusal` | `No_codes` | medium | no |
-| `seqack` | The heartbeats of a new voice session acknowledge a message of the old one. | 767-768 | the bot moves or reconnects after it got a numbered message | not modeled | none | low | no |
+| `seqack` | The heartbeats of a new voice session acknowledge a message of the old one. | 767-768 | the bot moves or reconnects after it got a numbered message | not modeled | none | low | yes |
 
 `codes` and `seqack` were found by comparing the library with Discord's documentation, `codes` in its
 [voice close codes](https://docs.discord.com/developers/topics/opcodes-and-status-codes.md) and `seqack` in its

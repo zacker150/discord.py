@@ -770,7 +770,8 @@ class VoiceConnectionState:
 
     async def _connect_websocket(self, resume: bool) -> DiscordVoiceWebSocket:
         seq_ack = -1
-        if self.ws is not MISSING:
+        # A new session numbers its messages anew.
+        if resume and self.ws is not MISSING:
             seq_ack = self.ws.seq_ack
         ws = await DiscordVoiceWebSocket.from_connection_state(
             self, resume=resume, hook=self.hook, binary_hook=self.binary_hook, seq_ack=seq_ack
