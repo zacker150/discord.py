@@ -12,7 +12,7 @@ import struct
 import threading
 import time
 from collections import defaultdict, deque
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from decimal import Decimal, ROUND_CEILING
@@ -905,6 +905,17 @@ def FakeSyncSession(rules, *, now=None, sleep=None, headers=None):
                 rules.assert_clean()
 
     return Session()
+
+
+@contextmanager
+def memory(rules, *, now=None):
+    """Clients that log in within this context get a FakeSession, so they can run on fakes.clock.
+
+    For their websockets use fakes.gateway.Server.running(memory=True, login=False).
+    """
+    with patch.object(aiohttp, 'ClientSession', lambda **_: FakeSession(rules, now=now)):
+        yield
+    rules.assert_clean()
 
 
 def _reset(transport):

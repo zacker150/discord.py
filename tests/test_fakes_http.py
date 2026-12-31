@@ -17,10 +17,10 @@ import pytest
 from discord.http import HTTPClient, Route
 
 from fakes import clock, payloads
-from fakes.gateway import Gateway
+from fakes.gateway import Gateway, Server
 from fakes.interactions import Interactions
 from fakes.messages import Ids
-from fakes.http import AGENT, JSON, MIB, Bucket, FakeSession, FakeSyncSession, Fault, Limits, Rest, server
+from fakes.http import AGENT, JSON, MIB, Bucket, FakeSession, FakeSyncSession, Fault, Limits, Rest, memory, server
 
 NOW = 1700000000
 HOOK = '/webhooks/1/hook'
@@ -382,6 +382,33 @@ async def test_real_login_and_mount():
                 assert bot.user and bot.user.id == bot.application_id == 1
                 result = await bot.http.request(Route('PUT', '/applications/1/commands'), json=[{'name': 'test'}])
                 assert result[3] == [{'name': 'test'}]
+
+
+@pytest.mark.parametrize('shards', [None, 2])
+@clock.fake_clock
+async def test_client_in_memory(shards):
+    """HTTP, gateway and the bot run on one virtual clock."""
+    loop = asyncio.get_running_loop()
+    channel = payloads.channel(2)
+    gw = Gateway(loop.time, [payloads.guild(1, channels=[channel])], bot_id=42)
+    gateway = Server(gw)
+    rest = Rest(gateways=[gw])
+    gateway.link(rest.store)
+    intents = discord.Intents(guilds=True, guild_messages=True)
+    bot = discord.AutoShardedClient(shard_count=shards, intents=intents) if shards else discord.Client(intents=intents)
+    with memory(rest):
+        async with gateway.running(bot, memory=True, login=False):
+            await clock.until(bot.is_ready)
+            assert loop.time() >= (5 if shards else 2)
+            answer = asyncio.create_task(bot.wait_for('message', timeout=3600))
+            await clock.settle()
+            sent = await bot.get_partial_messageable(2).send('hello')
+            assert (await answer).id == sent.id
+            with pytest.raises(asyncio.TimeoutError):
+                await bot.wait_for('message', timeout=3600)
+    await gateway.cleanup()
+    assert loop.time() > 3600
+    assert {'GET /users/@me', 'POST /channels/2/messages'} <= {f'{r.method} {r.path}' for r in rest.requests}
 
 
 @clock.fake_clock
