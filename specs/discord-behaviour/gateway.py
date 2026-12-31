@@ -437,10 +437,35 @@ async def order(http, args, b_file, rounds=15):
     await bot.close()
 
 
+async def compressed(http, args, b_file):
+    """Which messages are compressed if the address has no `compress=` and IDENTIFY has `compress: true`?
+
+    Needs the presence and message content intents."""
+    rest = Rest(http, args.token)
+    async with channels(rest, args.server, 'compressed') as (channel,):
+        for url, compress in ((GATEWAY.partition('?')[0], True), (GATEWAY, True), (GATEWAY, False)):
+            bot = await Gateway(http, args.token, 1 | 1 << 8 | 1 << 9 | 1 << 15).open(url)
+            await bot.identify(compress=compress)
+            await bot.until(lambda e: e[2] == 'GUILD_CREATE', since=1)
+            await bot.send(1, None)
+            await bot.send(3, {'since': None, 'activities': [], 'status': 'online', 'afk': False})
+            await bot.send(8, {'guild_id': args.server, 'query': 'zzzzqqqq', 'limit': 1})
+            for length in (1, 1000, 2000):
+                start = time.monotonic()
+                await rest('POST', f'/channels/{channel}/messages', {'content': 'a' * length})
+                await bot.until(lambda e: e[2] == 'MESSAGE_CREATE', start)
+                await asyncio.sleep(1.05)
+            print(f'  {url.partition("gg")[2] or url}, compress: {compress}')
+            for name, size, packed in bot.sizes:
+                print(f'    {name}: {size} bytes of JSON,', f'zlib, {packed} bytes' if packed else 'text')
+            await bot.close()
+
+
 PARTS = {
     f.__name__: f
     for f in (
-        resume, replay, twice, closes, silent, presence_limit, presence_fields, members, intents, refused, order, lifetime
+        resume, replay, twice, closes, silent, presence_limit, presence_fields, members, intents, refused, order,
+        compressed, lifetime
     )
 }  # fmt: skip
 

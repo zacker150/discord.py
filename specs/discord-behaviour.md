@@ -6,7 +6,8 @@ Discord, for authors of the test fakes in `tests/fakes`, and for the design of t
 - **Measured** on 2026-12-30 (31 December, 00:33 to 01:15 UTC) with two bots in one small server, from one place. The logins
   without the guilds intent, refused logins, [the order of a message and its reply](#a-message-and-the-reply-to-its-request),
   [voice session IDs](#session-id-token-and-endpoint) and [the end of a session in a call](#when-the-gateway-session-ends) came later
-  the same day. API v10 and gateway v10 unless the text says otherwise. Limits can differ between bots and change at any time.
+  the same day, [`compress: true`](#close-codes-and-payloads) on 2026-12-31. API v10 and gateway v10 unless the text says otherwise.
+  Limits can differ between bots and change at any time.
 - **Library** and **fakes** mean `discord/` and `tests/fakes` next to this file. [The fakes](#the-fakes) lists where the fakes do
   something else.
 - **Documentation** as of 2026-12-30, from [docs.discord.com](https://docs.discord.com/developers/intro).
@@ -210,6 +211,7 @@ before.
 | IDENTIFY with `properties: null` | - | Opcode 9 with `false`, no close code | 3 of 3 |
 | Voice state for a server that the bot isn't in | - | Nothing happens | 3 of 3 |
 | Logins that are refused | - | One refused with 4013 (unknown intent) uses up one of the logins of the day. One with 4010 (invalid shard) doesn't. | 6 of 6 each |
+| `compress: true` in IDENTIFY, without `compress=` in the address | ["Per-packet compression for *some* events"](https://docs.discord.com/developers/events/gateway#payload-compression), without saying which | READY (2,335 bytes of JSON) and GUILD_CREATE (6,396 and 6,584) come as binary messages, each a complete zlib stream (`78 9c`). HELLO, heartbeat ACK, GUILD_MEMBERS_CHUNK (136), PRESENCE_UPDATE (439) and MESSAGE_CREATE (12 sizes from 882 to 2,881) stay text. So it isn't a plain limit below 2,881 bytes. Unknown: larger messages of other kinds, and events repeated after a RESUME. The same with and without `v` and `encoding` in the address. With `compress: false` everything is text. | 2 logins with `true` and one with `false`. The sizes of MESSAGE_CREATE in another login |
 | Heartbeat with a number that is too high | - | ACK (3 of 3), and the session can be resumed | once |
 
 ### Logins without the guilds intent
@@ -439,7 +441,7 @@ administrators, and a file with the token of each bot. They never print a token,
 cd specs/discord-behaviour
 python rate_limits.py a.txt SERVER --out data      # 1, 2, 3
 python fit.py data                                 # does the rule fit all replies?
-python gateway.py a.txt b.txt SERVER               # 4, 5, close codes, intents, presence, members, order
+python gateway.py a.txt b.txt SERVER               # 4, 5, close codes, intents, presence, members, order, compression
 python voice.py a.txt b.txt SERVER                 # 6
 python accepts.py a.txt SERVER                     # REST
 python fields.py a.txt SERVER                      # fields that the docs don't list
