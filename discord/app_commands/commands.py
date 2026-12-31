@@ -754,7 +754,7 @@ class Command(Generic[GroupT, P, T]):
         copy._params = self._params.copy()
         copy.parent = parent
         copy.binding = bindings.get(self.binding) if self.binding is not None else binding
-        copy._cooldowns = getattr(binding, '__discord_app_commands_cooldowns__', self._cooldowns)
+        copy._cooldowns = getattr(binding, '__discord_app_commands_cooldowns__', None)
 
         if copy._attr and set_on_binding:
             setattr(copy.binding, copy._attr, copy)

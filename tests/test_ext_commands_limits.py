@@ -3211,6 +3211,70 @@ async def test_commands_can_share_a_cooldown_on_purpose():
             assert bot.order == [1, 'free', 'free']
 
 
+@pytest.mark.parametrize('given', ['as an argument', 'with command_attrs'])
+@pytest.mark.asyncio
+async def test_commands_can_share_a_slot_on_purpose(given):
+    limiter = commands.MaxConcurrency(1, per=BucketType.default, wait=False)
+    in_class, in_command = (
+        ({'command_attrs': {'max_concurrency': limiter}}, {})
+        if given == 'with command_attrs'
+        else ({}, {'max_concurrency': limiter})
+    )
+
+    class Cog(commands.Cog, **in_class):
+        @commands.command(**in_command)
+        async def first(self, ctx):
+            await ctx.bot.body(ctx)
+
+        @commands.command(**in_command)
+        async def second(self, ctx):
+            await ctx.bot.body(ctx)
+
+    # The instances of the cog do not share it
+    for _ in range(2):
+        bot = await FakeBot.create()
+        await bot.add_cog(Cog())
+        await invoke(bot, 'text', 'first', 1)
+        await invoke(bot, 'text', 'second', 2)
+        assert bot.running == {1}
+        assert bot.error_types == [commands.MaxConcurrencyReached]
+
+
+@pytest.mark.asyncio
+async def test_copy_of_a_command_outside_of_cogs_has_its_own_slots():
+    first, second = await FakeBot.create(), await FakeBot.create()
+
+    @first.command()
+    @commands.max_concurrency(1)
+    async def work(ctx):
+        await ctx.bot.body(ctx)
+
+    second.add_command(work.copy())
+    for bot in (first, second):
+        await invoke(bot, 'text', 'work', 1)
+        assert bot.running == {1}
+
+
+@pytest.mark.asyncio
+async def test_copy_of_a_command_counts_its_own_uses():
+    first, second = await FakeBot.create(), await FakeBot.create()
+
+    @first.command()
+    @commands.cooldown(2, 60, BucketType.user)
+    async def work(ctx):
+        ctx.bot.order.append(ctx.author.id)
+
+    # The copy begins with the use before it, and knows nothing about later ones
+    await invoke(first, 'text', 'work', 1)
+    second.add_command(work.copy())
+    for bot in (first, second):
+        for _ in range(2):
+            await invoke(bot, 'text', 'work', 1)
+        assert bot.error_types == [commands.CommandOnCooldown]
+    assert first.order == [1, 1]
+    assert second.order == [1]
+
+
 # app_commands.checks.cooldown
 
 
