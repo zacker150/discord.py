@@ -23,6 +23,7 @@ from unittest import mock
 import pytest
 
 import discord
+from discord import utils
 from discord.webhook import async_ as async_module
 from discord.webhook.async_ import AsyncWebhookAdapter, async_context
 from fakes.clock import FakeClockLoop, ThreadClock, fake_clock, settle
@@ -795,3 +796,75 @@ async def test_429_without_a_time_async(new_api, reply):
 def test_429_without_a_time_sync(new_api, clock, reply):
     result = in_thread(sync_webhook(new_api(reply), clock).fetch)
     assert isinstance(result, discord.HTTPException), repr(result)
+
+
+# -- EndlessDelay: a time that is not a finite number
+
+
+ODD_TIMES = {
+    'infinity': '1e999',
+    'nan': 'NaN',
+    'too large for a float': '1' + '0' * 400,
+    'boolean': 'true',
+}
+
+
+def odd_429(value):
+    return 429, VIA, '{"retry_after": %s}' % value
+
+
+def no_endless_sleep(delay):
+    assert delay < 1e6
+
+
+@pytest.mark.parametrize('value', ODD_TIMES.values(), ids=ODD_TIMES)
+@pytest.mark.parametrize('decoder', ['json', 'orjson'])
+@fake_clock
+async def test_odd_retry_after_async(monkeypatch, new_api, value, decoder):
+    """The caller gets an error, and the next request is not held up.
+
+    orjson, from the `speed` extra, refuses a body with a number that is not finite.
+    """
+    monkeypatch.setattr(utils, '_from_json', pytest.importorskip(decoder).loads)
+    refused = decoder == 'orjson' and value != 'true'
+    api = new_api(odd_429(value))
+    with pytest.raises(json.JSONDecodeError if refused else discord.HTTPException):
+        await asyncio.wait_for(fetch(api), 60)
+    await asyncio.wait_for(fetch(api), 60)
+
+
+@pytest.mark.parametrize('value', ODD_TIMES.values(), ids=ODD_TIMES)
+def test_odd_retry_after_sync(new_api, clock, value):
+    clock.before_sleep = no_endless_sleep
+    webhook = sync_webhook(new_api(odd_429(value)), clock)
+    result = in_thread(webhook.fetch)
+    assert isinstance(result, discord.HTTPException), repr(result)
+    assert isinstance(in_thread(webhook.fetch), discord.SyncWebhook)
+
+
+ODD_HEADERS = {
+    'infinity': {'X-Ratelimit-Reset-After': 'inf'},
+    'nan': {'X-Ratelimit-Reset-After': 'nan'},
+    'text': {'X-Ratelimit-Reset-After': 'soon'},
+    'missing': {},
+    'infinite reset time': {'X-Ratelimit-Reset': 'inf'},
+    'reset time out of range': {'X-Ratelimit-Reset': '1e18'},
+}
+
+
+@pytest.mark.parametrize('headers', ODD_HEADERS.values(), ids=ODD_HEADERS)
+@fake_clock
+async def test_odd_header_async(new_api, headers):
+    """Discord handled the request. An odd header must not turn that into an error or a hang."""
+    api = new_api((200, {**JSON, 'X-Ratelimit-Remaining': '0', **headers}, BODY))
+    await asyncio.wait_for(fetch(api), 60)
+    await asyncio.wait_for(fetch(api), 60)
+
+
+@pytest.mark.parametrize('headers', ODD_HEADERS.values(), ids=ODD_HEADERS)
+def test_odd_header_sync(new_api, clock, headers):
+    clock.before_sleep = no_endless_sleep
+    webhook = sync_webhook(new_api((200, {**JSON, 'X-Ratelimit-Remaining': '0', **headers}, BODY)), clock)
+    for _ in range(2):
+        result = in_thread(webhook.fetch)
+        assert isinstance(result, discord.SyncWebhook), repr(result)
