@@ -149,7 +149,8 @@ class CooldownMapping(Generic[T_contra]):
         # in a cooldown window. e.g. if we have a  command that has a
         # cooldown of 60s and it has not been used in 60s then that key should be deleted
         current = current or time.time()
-        dead_keys = [k for k, v in self._cache.items() if current > v._last + v.per]
+        # Later than necessary, since a message that was sent earlier can still come
+        dead_keys = [k for k, v in self._cache.items() if current > max(v._last, v._window) + v.per]
         for k in dead_keys:
             del self._cache[k]
 
@@ -162,12 +163,13 @@ class CooldownMapping(Generic[T_contra]):
 
         self._verify_cache_integrity(current)
         key = self._bucket_key(message)
-        if key not in self._cache:
+        bucket = self._cache.get(key)
+        if bucket is None or (current or time.time()) > bucket._window + bucket.per:
+            # Command.reset_cooldown needs that if there is no new one
+            self._cache.pop(key, None)
             bucket = self.create_bucket(message)
             if bucket is not None:
                 self._cache[key] = bucket
-        else:
-            bucket = self._cache[key]
 
         return bucket
 

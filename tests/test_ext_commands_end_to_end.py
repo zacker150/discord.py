@@ -15,7 +15,7 @@ import pytest
 
 from fakes.clock import wall
 from fakes.http import Limits, Rest, server
-from limits_application import BOT, CATEGORY_B, HIGH_ROLE, LOW_ROLE, USERS, Application, World
+from limits_application import BOT, CATEGORY_B, HIGH_ROLE, LOW_ROLE, USERS, Application, World, sent
 
 BucketType = commands.BucketType
 
@@ -92,6 +92,11 @@ async def say(source, text):
         await source.response.send_message(f'{text} {source.user.id}')
 
 
+async def defer(source):
+    """Whoever takes longer than 3 seconds has to do this first. It does nothing for a text command."""
+    await (source.defer() if isinstance(source, commands.Context) else source.response.defer())
+
+
 class Bot(commands.Bot):
     """Errors are replies."""
 
@@ -129,6 +134,25 @@ async def ping(ctx):
 
 
 text_and_slash = pytest.mark.parametrize('kind', ['text', 'slash'])
+
+
+def add_cooldown(bot, kind, check=lambda source: True):
+    """A command 'work' with one use per 60 seconds for each user. 'app' is one without ext.commands."""
+    if kind == 'app':
+
+        @bot.tree.command(description='...')
+        @app_commands.checks.cooldown(1, 60)
+        @app_commands.check(check)
+        async def work(interaction):
+            await say(interaction, 'done')
+
+    else:
+
+        @bot.hybrid_command()
+        @commands.cooldown(1, 60, BucketType.user)
+        @commands.check(check)
+        async def work(ctx):
+            await say(ctx, 'done')
 
 
 # max_concurrency
@@ -365,3 +389,33 @@ async def test_two_bots_with_the_same_cog_do_not_limit_each_other(kind, name, er
         if name == 'slot':
             for app in apps:
                 await app.finish(1)
+
+
+# Cooldowns
+
+
+cooldown_kinds = pytest.mark.parametrize('kind', ['text', 'slash', 'app'])
+
+
+@cooldown_kinds
+@pytest.mark.asyncio
+async def test_old_message_that_is_handled_late_does_not_end_the_cooldown(kind):
+    bot = Bot()
+    late = asyncio.Event()
+
+    async def check(source):
+        if sent(source) == 0:
+            await defer(source)
+            await late.wait()
+        return True
+
+    add_cooldown(bot, kind, check)
+    async with discord_with(bot) as (app,):
+        app.invoke(kind, 'work', 1, at=0)
+        await app.settled()
+        app.invoke(kind, 'work', 1, at=50)
+        await app.replied('done 1')
+        late.set()
+        await app.replied('CommandOnCooldown 1')
+        app.invoke(kind, 'work', 1, at=61)
+        await app.replied('CommandOnCooldown 1')

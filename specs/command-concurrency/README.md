@@ -150,7 +150,11 @@ This is what each name in `Fixed` stands for.
   instance has a dictionary with the state of each decorator. Commands get it when they are copied into the cog. So one
   decorator object on several commands is one cooldown, within a cog instance or outside of cogs, and a removed cog can be
   freed. Text and slash use of a hybrid command go through one command object, so they still share.
-- `LastGoesBack`: `self._last = max(self._last, current)`.
+- `LastGoesBack`: a bucket is not used any more when its window is over, no matter when it was used last. It is thrown
+  away later, when `per` seconds have also passed since its last use, because an older message can still come.
+  `Cooldown.reset` also
+  forgets the window. So a refused use does not keep an expired bucket either: before, a dynamic cooldown could go on
+  with its old length for up to `per` seconds after a refused use.
 - `QueryClock`: pass the message's time to `get_bucket` in all three methods.
 - `ExpiryBoundary`: `>=` instead of `>` in all three comparisons, and `if retry_after is not None:`.
 - `StaleBucket` and `FactoryRace`: after `key` and again after the factory, use an entry only if it exists and is not
@@ -201,6 +205,10 @@ commands share on purpose.
 - Copies of a subclass of `MaxConcurrency` or `CooldownMapping` are shallow, so they share a dictionary or list that the
   subclass keeps in an attribute of its own. If that counts uses, for example a semaphore, the copies limit each other.
   Such a class has to override `copy`.
+- A message that was sent long before the current window, and is handled after the message that began the window, is
+  refused too, with a `retry_after` that is longer than `per`. For example, one that was sent 20 seconds before a window
+  of 10 seconds began gets 30 seconds.
+- A subclass of `Cooldown` that replaces `update_rate_limit` has to set `_window`, which decides when a bucket expires.
 - `app_commands` groups that are not in a cog share a cooldown between their instances: the decorator does not belong to
   any cog.
 - An override of `prepare` that calls `super().prepare` with another `Context`, or in a task with an empty
@@ -231,6 +239,9 @@ commands share on purpose.
   gives back that one.
 - A subclass of `MaxConcurrency` that replaces `acquire` without calling the one of the base class has to replace
   `release`, too.
+- A use that is handled late can find that its cooldown was thrown away. For example, a user uses a command with a
+  cooldown of 60 seconds at 0 and at 59, and a slow check holds up the second use. If somebody else uses the command at 61
+  before the check is done, the use of 59 is accepted. This is as on `6a4a72e4`.
 
 ## Looked like bugs, but aren't
 
