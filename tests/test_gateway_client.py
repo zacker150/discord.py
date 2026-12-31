@@ -4,6 +4,7 @@ import asyncio
 import concurrent.futures
 import contextlib
 import gc
+import itertools
 import json
 import logging
 import math
@@ -21,7 +22,7 @@ import discord
 from discord import app_commands
 from discord.backoff import ExponentialBackoff
 from discord.gateway import KeepAliveHandler
-from fakes import clock, http
+from fakes import clock, http, payloads
 from fakes.clock import settle
 from fakes.gateway import Gateway, Plan, Server
 
@@ -1141,6 +1142,33 @@ def test_heartbeat_thread_ends_with_the_loop(monkeypatch, heartbeat_timeout):
         thread.join(10)
 
 
+# ReopenClosedConnector: start() after close() and clear() raises "Session is closed"
+
+
+@pytest.mark.parametrize('cls', [Client, ShardedClient])
+@pytest.mark.asyncio
+async def test_start_after_close_and_clear(world, cls):
+    client = world.client(cls, shard_count=1)
+    for number in (1, 2, 3):
+        task, _ = await world.connected(client)
+        await closed(client, task)
+        client.clear()
+        assert not client.is_closed()
+        assert not client.is_ready()
+        assert len(world.gateway.sessions) == number
+
+
+@pytest.mark.asyncio
+async def test_reopening_with_the_users_own_closed_connector_says_so(world):
+    client = world.client(connector=aiohttp.TCPConnector())
+    task, _ = await world.connected(client)
+    await closed(client, task)
+    client.clear()
+
+    with pytest.raises(RuntimeError, match='connector'):
+        await ended(world.start(client))
+
+
 # ReopenWithoutLoop: the heartbeat thread of a client that was reopened without `async with` dies at once
 
 
@@ -1732,6 +1760,21 @@ async def test_dispatch_from_another_thread(world, own_loop):
 
 
 @pytest.mark.asyncio
+async def test_connector_of_the_user_is_kept(world):
+    first, second = aiohttp.TCPConnector(limit=7), aiohttp.TCPConnector(limit=8)
+    client = world.client(connector=first)
+    task, _ = await world.connected(client)
+    assert client.http.connector is first
+    await closed(client, task)
+    client.clear()
+
+    client.http.connector = second
+    task, _ = await world.connected(client)
+    assert client.http.connector is second
+    await closed(client, task)
+
+
+@pytest.mark.asyncio
 async def test_clear_while_connected_keeps_the_connection(world):
     client = world.client()
     task, first = await world.connected(client)
@@ -1967,3 +2010,91 @@ async def test_heartbeat_thread_ends_if_closing_times_out():
     thread = KeepAliveHandler(ws=ws, interval=0.001, shard_id=None)
     thread.start()
     await until(lambda: not thread.is_alive(), 'the thread to end')
+
+
+# All of it together
+
+
+@pytest.mark.asyncio
+async def test_from_the_first_connection_to_the_last(world):
+    class Recorder(Client):
+        def __init__(self, **options):
+            super().__init__(**options)
+            self.seen = []
+
+        async def on_ready(self):
+            self.seen.append('ready')
+
+        async def on_disconnect(self):
+            self.seen.append('disconnect')
+
+        async def on_resumed(self):
+            self.seen.append('resumed')
+
+        async def on_message(self, message):
+            self.seen.append(message.content)
+
+    async def saw(*events):
+        await until(lambda: len(client.seen) >= len(events), f'{events}, there was {client.seen}')
+        assert client.seen == list(events)
+        client.seen.clear()
+
+    def say(content):
+        author, id = payloads.user(2), next(ids)
+        world.server.dispatch('MESSAGE_CREATE', payloads.message(id, author=author, content=content))
+
+    ids = itertools.count(100)
+    client = world.client(Recorder, intents=discord.Intents(dm_messages=True))
+    world.gateway.interval = 50
+    task, first = await world.connected(client)
+    await saw('ready')
+    say('one')
+    await saw('one')
+
+    # The network fails, and something happens before the client is back
+    await first.abort()
+    say('two')
+    say('three')
+    second = await world.connection(2, logged_in=True)
+    assert (path(second), login(second)) == (RESUME_HOST, RESUME)
+    await saw('disconnect', 'two', 'three', 'resumed')
+    say('four')
+    await saw('four')
+    await until(lambda: heartbeats(second) >= 3, 'heartbeats')
+
+    # Discord ends the session
+    await send(second, INVALID_SESSION, False)
+    third = await world.connection(3, logged_in=True)
+    assert (path(third), login(third)) == (DEFAULT, IDENTIFY)
+    await saw('disconnect', 'ready')
+    say('five')
+    await saw('five')
+    assert world.live == [third]
+    assert world.history == [DEFAULT, RESUME_HOST, DEFAULT]
+
+    await closed(client, task)
+    await until(lambda: third.closed, 'the connection to close')
+    assert third.conn.client_code == 1000
+    assert client.is_closed()
+    assert not client.is_ready()
+    await saw('disconnect')
+
+    # The same client once more. It starts from nothing, also after a lost connection
+    client.clear()
+    assert not client.is_closed()
+    task, fourth = await world.connected(client)
+    assert (path(fourth), login(fourth)) == (DEFAULT, IDENTIFY)
+    await saw('ready')
+    await fourth.abort()
+    say('six')
+    fifth = await world.connection(5, logged_in=True)
+    assert (path(fifth), login(fifth)) == (RESUME_HOST, RESUME)
+    assert fifth.conn.data(RESUME)[0]['session_id'] == '3'
+    await saw('disconnect', 'six', 'resumed')
+    assert world.live == [fifth]
+
+    await closed(client, task)
+    await until(lambda: fifth.closed, 'the connection to close')
+    assert fifth.conn.client_code == 1000
+    assert client.is_closed()
+    await saw('disconnect')
