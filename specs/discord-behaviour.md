@@ -206,7 +206,7 @@ before.
 |---|---|---|---|
 | Payload over 4096 bytes | "the connection will be closed with a 4002" | A heartbeat of 4097 or 20,000 bytes (filled up with spaces) gets its ACK. | 4 of 4 |
 | Gateway version | 4012 for "an invalid version" | 5 gives 4012. 99 gives READY with `v: 99`. No version gives READY with `v: 6`. | 3 of 3 each |
-| No heartbeats | No code or time | Closed after 60.6 s (interval 41.25 s) with **1000**. The session can be resumed, although a 1000 from the client ends it. | once |
+| No heartbeats | No code or time | Not always the same. A plain websocket with the guilds intent was closed after 60.6 s (interval 41.25 s) with **1000**. That session could be resumed, although a 1000 from the client ends it. A discord.py client without intents, in one server, noticed no close within 200 s and within 1,800 s (2026-12-31). Unknown: the reason for the difference, and whether Discord asked that client for a heartbeat, which it would have answered. | closed once, open twice |
 | Session after a close by Discord | "Reconnect: true" for 4001, 4002, 4005 | It survives 4002 for text that isn't JSON or has no `op`. It is gone after 4001, 4005, and 4002 for wrong data in a known opcode. | 3 of 3, 4005 once |
 | IDENTIFY with `properties: null` | - | Opcode 9 with `false`, no close code | 3 of 3 |
 | Voice state for a server that the bot isn't in | - | Nothing happens | 3 of 3 |
@@ -400,6 +400,7 @@ The defaults of the fakes in `tests/fakes` follow these measurements where they 
 | Fake | Discord | Fake |
 |---|---|---|
 | Gateway | A wrong RESUME is answered after 2 to 6 s, unless the session is unknown. | At once |
+| Gateway | A bot that sends no heartbeats [can stay connected](#close-codes-and-payloads) for 30 minutes and more. | Closes with 1000 after 60 s, and the test fails with `heartbeat timeout`. This is stricter on purpose, because the documentation asks for heartbeats. |
 | Gateway | A request for an empty list of IDs brings an empty `not_found`. | No `not_found` |
 | HTTP | All limits in [1](#1-many-limits-count-by-steps-not-by-windows) | Those for sending, editing and getting messages, reactions, webhooks with a token, server commands and GET gateway/bot. A test adds others with `Limits.bind`. |
 | HTTP | The limits in [3](#3-one-route-can-have-several-limits) that no header names | Only if a test adds them with `shared=` |
