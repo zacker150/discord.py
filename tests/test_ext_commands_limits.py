@@ -18,8 +18,7 @@ import pytest
 import pytest_asyncio
 
 from fakes.clock import settle, wall
-from limits_application import BOT, Application, World
-from fake_discord import CATEGORY_A, CATEGORY_B, CHANNEL, HIGH_ROLE, LOW_ROLE, THREAD, FakeBot, message_data, settle
+from limits_application import BOT, CATEGORY_A, CATEGORY_B, HIGH_ROLE, LOW_ROLE, Application, World
 
 BucketType = commands.BucketType
 
@@ -94,6 +93,14 @@ class FakeBot(commands.Bot):
         command.add_check(check)
 
     # Changes in Discord. They return when the bot has noticed
+
+    async def change_roles(self, user, roles):
+        self.app.change_roles(user, roles)
+        await self.wait_for('member_update')
+
+    async def move_channel(self, category):
+        self.app.move_channel(0, category)
+        await self.wait_for('guild_channel_update')
 
     async def delete_channel(self):
         self.app.delete_channel(0)
@@ -286,7 +293,7 @@ async def test_slot_is_given_back_after_the_top_role_changed(wait, cls):
     await invoke(bot, 'text', 'work', 3)
     if wait:
         await invoke(bot, 'text', 'work', 2)
-    bot.change_roles(1, [LOW_ROLE, HIGH_ROLE])
+    await bot.change_roles(1, [LOW_ROLE, HIGH_ROLE])
     await end(bot, 1)
     if not wait:
         await invoke(bot, 'text', 'work', 2)
@@ -305,7 +312,7 @@ async def test_command_may_invoke_itself_after_its_channel_moved():
     async def work(ctx):
         taken.append(list(slots(work)))
         if len(taken) == 1:
-            bot.move_channel(CATEGORY_B)
+            await bot.move_channel(CATEGORY_B)
             await work.invoke(ctx)
             taken.append(list(slots(work)))
 
@@ -329,7 +336,7 @@ async def test_copy_of_a_context_remembers_its_own_slots():
     async def work(ctx):
         taken.append(set(slots(work)))
         if len(taken) == 1:
-            bot.move_channel(CATEGORY_B)
+            await bot.move_channel(CATEGORY_B)
             tasks.append(asyncio.create_task(work.invoke(copy.copy(ctx))))
             await settle()
         else:
@@ -363,7 +370,7 @@ async def test_simultaneous_uses_with_one_context_give_back_their_own_slots(firs
     for _ in finish:
         tasks.append(asyncio.create_task(work.invoke(ctx)))
         await settle()
-        bot.move_channel(CATEGORY_B)
+        await bot.move_channel(CATEGORY_B)
     keys = [taken[0], taken[1] - taken[0]]
     finish[first].set()
     await tasks[first]
@@ -389,7 +396,7 @@ async def test_release_by_hand_begins_with_the_slots_that_were_acquired_by_hand(
         limiter = work._max_concurrency
         source = ctx.message if with_message else ctx
         own = set(slots(work))
-        bot.move_channel(CATEGORY_B)
+        await bot.move_channel(CATEGORY_B)
         if acquired == 'alone':
             await limiter.acquire(source)
         else:
@@ -427,7 +434,7 @@ async def test_release_by_hand_leaves_the_slots_of_other_invocations_with_the_me
             await finish.wait()
             return
         own = set(slots(work))
-        bot.move_channel(CATEGORY_B)
+        await bot.move_channel(CATEGORY_B)
         tasks.append(asyncio.create_task(work.invoke(ctx)))
         if other == 'ended':
             finish.set()
@@ -463,7 +470,7 @@ async def test_slots_that_are_acquired_by_hand_are_released_by_hand():
     async def work(ctx):
         limiter = work._max_concurrency
         for key in (CATEGORY_B, CATEGORY_A):
-            bot.move_channel(key)
+            await bot.move_channel(key)
             await limiter.acquire(ctx)
         # The latest one, so the older one is left with its key
         await limiter.release(ctx)
@@ -493,7 +500,7 @@ async def test_slot_that_a_check_acquired_is_not_the_one_of_the_command(place):
     @work.add_check
     async def check(ctx):
         await work._max_concurrency.acquire(ctx)
-        bot.move_channel(CATEGORY_B)
+        await bot.move_channel(CATEGORY_B)
         return True
 
     ctx = await make_context(bot, 'work', 1)
@@ -512,10 +519,10 @@ async def test_slot_that_a_check_acquired_is_not_the_one_of_the_command(place):
 async def test_equal_messages_have_their_own_slots():
     bot = await FakeBot.create()
     limiter = commands.MaxConcurrency(1, per=BucketType.category, wait=False)
-    data = message_data('!work', 1)
+    data = bot.app.message_data('!work', 1)
 
     def message():
-        return discord.Message(state=bot._connection, channel=bot.get_channel(CHANNEL), data=data)
+        return discord.Message(state=bot._connection, channel=bot.get_channel(int(data['channel_id'])), data=data)
 
     first, second = message(), message()
     assert first == second
@@ -524,7 +531,7 @@ async def test_equal_messages_have_their_own_slots():
     await limiter.acquire(second)
     del first
     gc.collect()
-    bot.move_channel(CATEGORY_B)
+    await bot.move_channel(CATEGORY_B)
     await limiter.release(second)
     assert limiter._mapping == {}
 
@@ -533,22 +540,22 @@ async def test_equal_messages_have_their_own_slots():
 async def test_equal_messages_with_other_keys_release_their_own_slots():
     bot = await FakeBot.create()
     limiter = commands.MaxConcurrency(1, per=BucketType.category, wait=False)
-    data = message_data('!work', 1)
+    data = bot.app.message_data('!work', 1)
 
     def message():
         # The category does not change later
-        channel = copy.copy(bot.get_channel(CHANNEL))
+        channel = copy.copy(bot.get_channel(int(data['channel_id'])))
         return discord.Message(state=bot._connection, channel=channel, data=data)
 
     first = message()
     await limiter.acquire(first)
-    bot.move_channel(CATEGORY_B)
+    await bot.move_channel(CATEGORY_B)
     second = message()
     assert first == second
     await limiter.acquire(second)
     await limiter.release(first)
     assert set(limiter._mapping) == {CATEGORY_B}
-    bot.move_channel(CATEGORY_A)
+    await bot.move_channel(CATEGORY_A)
     # That one has no slot
     await limiter.release(message())
     assert set(limiter._mapping) == {CATEGORY_B}
@@ -576,7 +583,7 @@ async def test_release_outside_of_commands_leaves_the_slots_of_running_ones():
     await work.invoke(ctx)
     ended = set(slots(work))
     finish.clear()
-    bot.move_channel(CATEGORY_B)
+    await bot.move_channel(CATEGORY_B)
     task = asyncio.create_task(work.invoke(ctx))
     await settle()
     assert len(slots(work)) == 2
@@ -628,11 +635,11 @@ async def test_slot_is_given_back_after_the_channel_changed(change):
 
     if change == 'moved':
         await invoke(bot, 'text', 'work', 1)
-        bot.move_channel(CATEGORY_B)
+        await bot.move_channel(CATEGORY_B)
     else:
         # A thread has no category without its parent
-        await invoke(bot, 'text', 'work', 1, channel=THREAD)
-        bot.delete_channel()
+        await invoke(bot, 'text', 'work', 1, thread=True)
+        await bot.delete_channel()
     await end(bot, 1)
     assert slots(work) == {}
 
