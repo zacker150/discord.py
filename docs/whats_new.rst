@@ -166,6 +166,7 @@ Starting up and loading members:
 - Don't call :func:`on_ready` early if the client gets three sessions in a row.
 - Don't call :func:`on_ready` early and twice on Python 3.11 and older if the client
   gets a new session while guilds or members arrive.
+- Free the memory of :meth:`Guild.query_members` calls that failed.
 
 .. _vp2p7p1:
 

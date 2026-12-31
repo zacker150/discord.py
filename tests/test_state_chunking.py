@@ -648,3 +648,20 @@ async def test_chunk_between_close_and_clear():
         await settle()
         w.client.clear()
         assert await finishes(task, 1) and w.state._chunk_requests == {}
+
+
+@fake_clock
+async def test_query_members_leaves_no_request():
+    async with World(1) as w:
+        await w.log_in()
+        guild = w.client.get_guild(1)
+        with pytest.raises(asyncio.TimeoutError):
+            await guild.query_members('a')
+        cancelled = asyncio.create_task(guild.query_members('a'))
+        await settle()
+        cancelled.cancel()
+        await settle()
+        w.behave(broken=True)
+        with pytest.raises(ConnectionResetError):
+            await guild.query_members('a')
+        assert w.state._chunk_requests == {}

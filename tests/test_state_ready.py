@@ -386,6 +386,67 @@ async def test_reopened_client_works(shards):
         assert w.client.is_ready() and w.count('ready') == 1 and w.count('guild_available', 1) == 1
 
 
+@pytest.mark.parametrize('event', ['ready', 'guild_available', 'guild_join', 'guild_remove', 'connect'])
+@pytest.mark.parametrize('action', ['chunk', 'query', 'close', 'leave'])
+@fake_clock
+async def test_handlers_that_call_the_library(event, action):
+    """The client becomes ready or closes, and every call ends."""
+    w = World(1, 2)
+    calls = []
+
+    async def leave(id):
+        if str(id) in w.gateway.guilds:
+            await w.gone(id)
+
+    async def act(guild):
+        if action == 'close':
+            await w.client.close()
+        elif action == 'leave':
+            await leave(guild.id)
+        elif action == 'chunk':
+            await guild.chunk()
+        else:
+            try:
+                await guild.query_members('a')
+            except asyncio.TimeoutError:
+                pass
+
+    async def handler(*args):
+        calls.append(asyncio.current_task())
+        await act(args[0] if args else w.client.get_guild(1))
+
+    setattr(w.client, f'on_{event}', handler)
+
+    async def answer_requests():
+        answered = 0
+        while True:
+            await asyncio.sleep(0.5)
+            for request in w.requests()[answered:]:
+                answered += 1
+                if str(request['guild_id']) in w.gateway.guilds:
+                    await w.answer(request)
+
+    async with w:
+        answers = asyncio.create_task(answer_requests())
+        await settle()
+        if not w.client.is_closed():
+            await w.up(1, members=BIG)
+        if not w.client.is_closed():
+            await w.join(7, BIG)
+        await asyncio.sleep(4)
+        if not w.client.is_closed():
+            await w.up(2, members=BIG)
+        if not w.client.is_closed():
+            await w.join(8, BIG)
+        await leave(1)
+        await asyncio.sleep(60)
+        answers.cancel()
+        assert calls and all(task.done() and task.exception() is None for task in calls)
+        assert w.client.is_closed() == (action == 'close')
+        assert w.client.is_ready() != w.client.is_closed()
+        assert w.state._chunk_requests == {}
+
+
 @fake_clock
 async def test_three_readies_in_a_row():
     """The second ready task is cancelled as well, although the first one ends after it was created."""
