@@ -725,7 +725,8 @@ class ConnectionState(Generic[ClientT]):
                 self.call_handlers('ready')
                 self.dispatch('ready')
         finally:
-            self._ready_task = None
+            if self._ready_task is asyncio.current_task():
+                self._ready_task = None
 
     def parse_ready(self, data: gw.ReadyEvent) -> None:
         if self._ready_task is not None:
