@@ -12,7 +12,8 @@ leaves when it ends. Most of what goes wrong here is one view's end or edit touc
 
 Three models in TLA+ describe this. TLC, their checker, tries every possible order of events. They found ten bugs in
 commit `6a4a72e4`. So far, the library here has the fixes for `CancelledWait`, `MadeOutsideLoop`, `EndTakesOthers`,
-`ModalCrossUser` and `OneMessageRemembered`. "Today" and "as written", in this folder, mean that commit.
+`ModalCrossUser`, `OneMessageRemembered` and `SharedDynamic`. "Today" and "as written", in this folder, mean that
+commit.
 
 ## What is modeled
 
@@ -291,4 +292,4 @@ These stay as they are, also with all ten fixes. The last section of `tests/test
 
 - `Client.remove_dynamic_items`, classes that share a pattern, and custom `asyncio` task factories.
 - What a button's callback does, and whether an interaction was answered. See `specs/interaction-response`.
-- `Client.clear`, which makes a new store. A test sends a modal again after it.
+- `Client.clear`, which makes a new store. Tests use a modal and a view again after it.

@@ -40,6 +40,7 @@ from typing import (
     Type,
     Union,
 )
+from collections import Counter
 from functools import partial
 from itertools import groupby
 
@@ -904,6 +905,11 @@ class ViewStore:
         self._sent_modals: weakref.WeakValueDictionary[Tuple[str, Optional[int]], Modal] = weakref.WeakValueDictionary()
         # component_type is the key
         self._dynamic_items: Dict[re.Pattern[str], Type[DynamicItem[Item[Any]]]] = {}
+        # The keys of the above that were added with add_dynamic_items
+        self._registered_dynamic_items: Set[re.Pattern[str]] = set()
+        # How many messages of views need each key. This doesn't refer to the views themselves,
+        # since a view with only dynamic items may never finish.
+        self._dynamic_item_uses: Counter[re.Pattern[str]] = Counter()
         self._state: ConnectionState = state
         self.__tasks: Set[asyncio.Task[None]] = set()
 
@@ -927,11 +933,21 @@ class ViewStore:
         for item in items:
             pattern = item.__discord_ui_compiled_template__
             self._dynamic_items[pattern] = item
+            self._registered_dynamic_items.add(pattern)
 
     def remove_dynamic_items(self, *items: Type[DynamicItem[Item[Any]]]) -> None:
         for item in items:
             pattern = item.__discord_ui_compiled_template__
             self._dynamic_items.pop(pattern, None)
+            self._registered_dynamic_items.discard(pattern)
+
+    def _release_dynamic_items(self, patterns: Set[re.Pattern[str]]) -> None:
+        for pattern in patterns:
+            self._dynamic_item_uses[pattern] -= 1
+            if not self._dynamic_item_uses[pattern]:
+                del self._dynamic_item_uses[pattern]
+                if pattern not in self._registered_dynamic_items:
+                    self._dynamic_items.pop(pattern, None)
 
     def _remove_items(self, view: BaseView, message_id: Optional[int], keys: Set[Tuple[int, str]]) -> None:
         dispatch_info = self._views.get(message_id)
@@ -984,8 +1000,8 @@ class ViewStore:
 
         removed = _ViewCacheSnapshot.diff(older=older, newer=newer)
         self._remove_items(view, message_id, removed.items)
-        for pattern in removed.dynamic_items:
-            self._dynamic_items.pop(pattern, None)
+        self._dynamic_item_uses.update(newer.dynamic_items - older.dynamic_items)
+        self._release_dynamic_items(removed.dynamic_items)
 
         if message_id is not None and not is_fully_dynamic:
             self._synced_message_views[message_id] = view
@@ -998,8 +1014,7 @@ class ViewStore:
         for message_id, snapshot in view._snapshots.pop(self, {}).items():
             # Dynamic items on a message with no other items keep working after the view has finished
             if message_id in self._views:
-                for pattern in snapshot.dynamic_items:
-                    self._dynamic_items.pop(pattern, None)
+                self._release_dynamic_items(snapshot.dynamic_items)
 
             self._remove_items(view, message_id, snapshot.items)
             if message_id is not None and self._synced_message_views.get(message_id) is view:
