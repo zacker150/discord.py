@@ -111,6 +111,9 @@ HTTP requests:
   arrives. Retry only when the bucket has requests left.
 - Send refused requests first, and let one of them find out what is left. Calls fail far
   less often if several processes use one token.
+- Ignore the rate limit headers of late replies, which are about a window that is over.
+- Send each request as soon as Discord accepts it in buckets that free one request at a
+  time, which most do. ``max_ratelimit_timeout`` is compared with the time until then.
 
 The fork requires Python 3.10 or newer and validates CI on Python 3.14.
 Install the ``voice`` extra for DAVE support. Free-threaded Python is not yet
