@@ -91,9 +91,11 @@ The patch rests on seven rules. Each covers several bugs.
    before the leave have come by then. So servers beyond the number of channels were voice server changes, or one of
    them belongs to the next join. Those that came before the client asked for that join can't belong to it, which is why
    the client remembers that number for each leave that Discord hasn't confirmed, until it does or a join times out.
-   What that leaves open, the number noted by `move_to()` decides. Voice server changes from before a leave aren't
-   counted any more, and a server that is still missing at a leave isn't waited for. The count starts anew with a
-   client's first join: what came before was for an earlier client.
+   What that leaves open, the number noted by `move_to()` decides. So voice server changes from before a leave don't
+   count any more, with one exception: the server event of an earlier move arrives between the join request and the
+   confirmation of the leave, and `move_to()` hadn't noted the change. Then the count is one too high for each such
+   change, until the next leave. A server that is still missing at a leave isn't waited for. The count starts anew
+   with a client's first join: what came before was for an earlier client.
 3. **A client only acts for its own place.** It unregisters only itself, whatever its channel is, and ignores a leave that
    arrives before Discord has confirmed its join. If its channel isn't cached, it keeps a copy of the old channel with the
    new ID. (`evict`, `stale`, `uncached`)
@@ -172,11 +174,21 @@ in the same order as today (`test_a_subclass_sees_every_call`). Other `VoiceProt
 ### Known limits
 
 - **Events don't say who caused a leave.** If a kick passes a request on its way, a client can take the kick for the
-  answer to its own leave, and then that answer for a kick. It gives up, as after a kick. The same can happen if a
-  moderator or `move_to()` moves the bot just before it reconnects, and the events of the move arrive after the client
-  has asked to join, for example after a short random wait: the voice server rejects the client, it leaves again,
-  and the answers to its two leaves look like one answer and a kick. Today's library gives up there too. `NoStaleKick`
-  and `NoMissedAnswer` leave out runs in which a request and an event passed each other.
+  answer to its own leave, and then that answer for a kick. It gives up, as after a kick. `NoStaleKick` and
+  `NoMissedAnswer` leave out runs in which a request and an event passed each other.
+- **A move just before a reconnect can end the client.** Its voice websocket has closed, a moderator or `move_to()` moves
+  the bot, and then the client leaves and joins again. If events of the move arrive after the client has asked to join,
+  it takes them for the answer. The voice server rejects it, it leaves again, and the answers to its two leaves look like
+  one answer and a kick. The events of the move, the leave and the join can arrive in 20 orders, counting how many of
+  them come before the join. With the patch, the client is lost in 10 of the 20 and works in the others. Without the
+  patch, all 20 go wrong: the client is lost in 9 of the same 10, and in the other 11 `move_to()` returns too early from
+  then on. So in one order the patch loses a client that stays connected today: the state event of the move arrives
+  before the join, and its server event after it, followed by the server event of the join, the leave, and the state event
+  of the join. There, a server event passes a leave, which didn't happen in any of 24 measurements (see "Assumptions TLC
+  doesn't check"). While a leave is unconfirmed, a state event is from before that leave. Ignoring it as an answer would
+  save 6 of the 10 orders. But Discord never confirms a leave if it ignored the join before it, for example because the
+  channel was full, and then the client would ignore the answer to its next join too: it would be back after 67 s instead
+  of 32 s.
 - **Discord doesn't say that it ignores a request.** Take a client in A that asks for B, and before Discord's answer
   arrives, asks to go back to A. If Discord ignores the second request, for example because A is full by then,
   `move_to(A)` returns, and then the client is moved to B. A further `move_to(A)` in that moment returns too.
@@ -191,8 +203,9 @@ in the same order as today (`test_a_subclass_sees_every_call`). Other `VoiceProt
   server changed while a move or a call was under way, or `move_to()` was called after a change while other events were on
   their way, while the client was still connecting to the new server, or after a request that had failed or was
   unanswered. The server event of an earlier client looks like a voice server change too, if it arrives after the next
-  client has asked to join. The exception ends when the client leaves or, with nothing under way, moves to another
-  channel.
+  client has asked to join. The exception ends when the client moves to another channel with nothing under way, or when it
+  leaves. It outlasts the leave if the server event of an earlier move arrives between the request to join again and the
+  confirmation of the leave, and `move_to()` hadn't noted the change.
 - **`move_to()` can raise `TimeoutError` though the client is there.** This is the same mistake the other way round. The
   server event of a move has arrived and the client is connected to the new server, but the state event is still on its
   way. A `move_to()` to that channel in this gap takes the server for a voice server change, and waits for another. It
@@ -255,51 +268,51 @@ model itself. Every other property fails in at least one config below.
 
 | Config | What is fixed | Expected result | Different states | Time |
 |---|---|---|---|---|
-| `VoiceClientApi` | all fixed: 2 calls, 1 fault | passes | 341,542 | 29 min 6 s |
-| `ThreeCalls` | all fixed: 3 calls, no faults | passes | 224,104 | 18 min 39 s |
-| `TwoFaults` | all fixed: 1 call, 2 faults | passes | 31,420 | 1 min 1 s |
-| `NoReconnect` | all fixed: `connect(reconnect=False)`, 2 calls, 1 fault | passes | 154,358 | 11 min 28 s |
-| `NeverConnects` | all fixed: 2 calls, and errors that never stop. `Settles` is left out, since no client can connect then. | passes | 25,816 | 53 s |
-| `Safety22` | all fixed: 2 calls, 2 faults, without the last three properties | passes | 6,489,642 | 2 min 31 s |
-| `Safety31` | all fixed: 3 calls, 1 fault, without the last three | passes | 19,845,792 | 8 min 50 s |
-| `Safety32` | all fixed: 3 calls, 2 faults, without the last three, state event first | passes | 88,371,732 | 50 min 22 s |
-| `Safety40` | all fixed: 4 calls, no faults, without the last three | passes | 6,566,916 | 2 min 5 s |
-| `Safety41` | all fixed: 4 calls, 1 fault, without the last three, state event first | passes | 44,132,828 | 23 min 47 s |
-| `Moves50` | all fixed: 5 calls that connect or move, no faults, without the last three, state event first | passes | 5,419,049 | 1 min 54 s |
-| `ThreeClients` | all fixed: 3 clients, 3 calls, 1 fault, without the last three, state event first | passes | 8,879,562 | 3 min 56 s |
-| `AnyOrder22` | all fixed: 2 calls, 2 faults, events of different moves mixed, without the last three | passes | 8,176,234 | 2 min 45 s |
-| `AnyOrder40` | all fixed: 4 calls that connect or move, no faults, events of different moves mixed, without the last three | passes | 7,612,797 | 2 min 15 s |
-| `Passing21` | all fixed: 2 calls, 1 fault, server events can pass leaves | passes | 658,806 | 47 min 48 s |
-| `Passing22` | all fixed: 2 calls, 2 faults, server events can pass leaves, without the last three | passes | 33,789,156 | 16 min 56 s |
-| `Passing31` | all fixed: 3 calls, 1 fault, server events can pass leaves, without the last three | passes | 116,641,520 | 1 h 1 min |
+| `VoiceClientApi` | all fixed: 2 calls, 1 fault | passes | 341,542 | 42 min 10 s |
+| `ThreeCalls` | all fixed: 3 calls, no faults | passes | 224,104 | 25 min 36 s |
+| `TwoFaults` | all fixed: 1 call, 2 faults | passes | 31,420 | 1 min 9 s |
+| `NoReconnect` | all fixed: `connect(reconnect=False)`, 2 calls, 1 fault | passes | 154,358 | 21 min 43 s |
+| `NeverConnects` | all fixed: 2 calls, and errors that never stop. `Settles` is left out, since no client can connect then. | passes | 25,816 | 1 min 9 s |
+| `Safety22` | all fixed: 2 calls, 2 faults, without the last three properties | passes | 6,484,058 | 2 min 41 s |
+| `Safety31` | all fixed: 3 calls, 1 fault, without the last three | passes | 19,837,288 | 7 min 28 s |
+| `Safety32` | all fixed: 3 calls, 2 faults, without the last three, state event first | passes | 88,149,644 | 1 h 23 min |
+| `Safety40` | all fixed: 4 calls, no faults, without the last three | passes | 6,566,916 | 2 min 41 s |
+| `Safety41` | all fixed: 4 calls, 1 fault, without the last three, state event first | passes | 44,078,932 | 27 min 52 s |
+| `Moves50` | all fixed: 5 calls that connect or move, no faults, without the last three, state event first | passes | 5,419,049 | 1 min 49 s |
+| `ThreeClients` | all fixed: 3 clients, 3 calls, 1 fault, without the last three, state event first | passes | 8,879,562 | 3 min 33 s |
+| `AnyOrder22` | all fixed: 2 calls, 2 faults, events of different moves mixed, without the last three | passes | 8,169,530 | 3 min 27 s |
+| `AnyOrder40` | all fixed: 4 calls that connect or move, no faults, events of different moves mixed, without the last three | passes | 7,612,797 | 3 min 22 s |
+| `Passing21` | all fixed: 2 calls, 1 fault, server events can pass leaves | passes | 658,806 | 1 h 13 min |
+| `Passing22` | all fixed: 2 calls, 2 faults, server events can pass leaves, without the last three | passes | 33,734,740 | 25 min 49 s |
+| `Passing31` | all fixed: 3 calls, 1 fault, server events can pass leaves, without the last three | passes | 116,578,264 | 1 h 39 min |
 | `AsWritten` | nothing fixed: 2 calls, 1 fault | `NothingLeft` fails | 39 | 6 s |
-| `No_arrive` | all but `arrive` | `HonestMove` fails | 18,802 | 6 s |
+| `No_arrive` | all but `arrive` | `HonestMove` fails | 26,471 | 6 s |
 | `No_cancel` | all but `cancel` | `NothingLeft` fails | 39 | 6 s |
-| `No_clock` | all but `clock` | `CallsEnd` fails | 24,637 | 30 s |
-| `No_codes` | all but `codes` | `HeedsRefusal` fails | 32,123 | 6 s |
-| `No_early` | all but `early` | `NoMissedAnswer` fails | 2,835 | 6 s |
-| `No_evict` | all but `evict` | `NoEviction` fails | 253 | 6 s |
+| `No_clock` | all but `clock` | `CallsEnd` fails | 24,637 | 36 s |
+| `No_codes` | all but `codes` | `HeedsRefusal` fails | 29,992 | 6 s |
+| `No_early` | all but `early` | `NoMissedAnswer` fails | 2,851 | 6 s |
+| `No_evict` | all but `evict` | `NoEviction` fails | 249 | 6 s |
 | `No_force` | all but `force` | `FullDisconnect` fails | 43 | 6 s |
 | `No_force_Vanishes` | all but `force` | `Vanishes` fails | 347,902 | 28 s |
-| `No_gone` | all but `gone` | `CallsEnd` fails | 340,630 | 40 s |
-| `No_gone_Zombie` | all but `gone` | `StaysEnded` fails | 331 | 6 s |
-| `No_halves` | all but `halves`: 2 calls, no faults | `HonestMove` fails | 3,769 | 6 s |
-| `No_halves_Join` | all but `halves` | `NoMissedAnswer` fails | 25,711 | 6 s |
-| `No_handler` | all but `handler` | `StaysEnded` fails | 1,416 | 6 s |
-| `No_joining` | all but `joining` | `StaysEnded` fails | 62 | 6 s |
+| `No_gone` | all but `gone` | `CallsEnd` fails | 340,630 | 44 s |
+| `No_gone_Zombie` | all but `gone` | `StaysEnded` fails | 319 | 6 s |
+| `No_halves` | all but `halves`: 2 calls, no faults | `HonestMove` fails | 3,729 | 6 s |
+| `No_halves_Join` | all but `halves` | `NoMissedAnswer` fails | 25,669 | 6 s |
+| `No_handler` | all but `handler` | `StaysEnded` fails | 1,471 | 6 s |
+| `No_joining` | all but `joining` | `StaysEnded` fails | 71 | 6 s |
 | `No_late` | all but `late` | `Settles` fails | 10,545 | 6 s |
 | `No_movestate` | all but `movestate` | `Settles` fails | 318,602 | 27 s |
-| `No_older` | all but `older` | `KeepsRequest` fails | 108,633 | 6 s |
-| `No_oldpython` | all but `oldpython` | `NothingLeft` fails | 509 | 6 s |
-| `No_pending` | all but `pending` | `HonestMove` fails | 3,072 | 6 s |
-| `No_rejoin` | all but `rejoin` | `KeepsMoves` fails | 330 | 6 s |
-| `No_rejoin_Endless` | all but `rejoin` | `Settles` fails | 15,205 | 6 s |
-| `No_restart` | all but `restart` | `NoFalseCancel` fails | 2,336 | 6 s |
-| `No_shutdown` | all but `shutdown` | `QuickExit` fails | 589 | 6 s |
-| `No_silent` | all but `silent` | `HonestMove` fails | 244 | 6 s |
-| `No_stale` | all but `stale` | `NoStaleKick` fails | 9,331 | 6 s |
-| `No_swallow` | all but `swallow` | `CancelArrives` fails | 597 | 6 s |
-| `No_wiped` | all but `wiped`, server events can pass leaves | `NoFalseTimeout` fails | 263,445 | 9 s |
+| `No_older` | all but `older` | `KeepsRequest` fails | 120,299 | 9 s |
+| `No_oldpython` | all but `oldpython` | `NothingLeft` fails | 590 | 6 s |
+| `No_pending` | all but `pending` | `HonestMove` fails | 3,338 | 6 s |
+| `No_rejoin` | all but `rejoin` | `KeepsMoves` fails | 354 | 6 s |
+| `No_rejoin_Endless` | all but `rejoin` | `Settles` fails | 15,205 | 7 s |
+| `No_restart` | all but `restart` | `NoFalseCancel` fails | 3,287 | 6 s |
+| `No_shutdown` | all but `shutdown` | `QuickExit` fails | 486 | 6 s |
+| `No_silent` | all but `silent` | `HonestMove` fails | 246 | 6 s |
+| `No_stale` | all but `stale` | `NoStaleKick` fails | 18,131 | 6 s |
+| `No_swallow` | all but `swallow` | `CancelArrives` fails | 740 | 6 s |
+| `No_wiped` | all but `wiped`, server events can pass leaves | `NoFalseTimeout` fails | 263,364 | 10 s |
 
 All gave the expected result, on a shared PC with 4 workers and `-lncheck final`. Where a property fails, TLC stops early,
 and the number of states varies a little between runs. Every bug's config leaves out that one fix only.
@@ -323,9 +336,9 @@ The patch and its tests, in a copy of this branch:
 
 - **Without the patch:** add only the two new test files with `git apply --include='tests/*voice_client.py'
   --include='tests/fake_voice_gateway.py' <this folder>/proposed.patch`, and run `tests/test_voice_client.py`.
-  272 of its 341 tests fail on 3.14 if each test function runs in its own process. In a single process, 293 fail,
+  277 of its 346 tests fail on 3.14 if each test function runs in its own process. In a single process, 298 fail,
   because a failed test can leave a thread behind that the next ones notice.
-- **With the patch**, all 813 tests pass on 3.14 and on 3.10: 472 that were there and 341 new ones. On 3.14, one of the
+- **With the patch**, all 818 tests pass on 3.14 and on 3.10: 472 that were there and 346 new ones. On 3.14, one of the
   new ones is skipped, because it's about `asyncio.wait_for` before 3.12. The new ones take about 20 s: the event loop's
   clock jumps ahead whenever there's nothing to do. They keep the random wait before a reconnect at 0.1 s or more,
   longer than their events take to arrive. pyright 1.1.394, `ruff check` and `ruff format --check` report nothing new.

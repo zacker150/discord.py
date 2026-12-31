@@ -1246,10 +1246,10 @@ index 5d5dab63..ac49caa4 100644
          assert await until(lambda: not self.state._socket_reader._idle_paused)
 diff --git a/tests/test_voice_client.py b/tests/test_voice_client.py
 new file mode 100644
-index 00000000..ef8d29a6
+index 00000000..e599915c
 --- /dev/null
 +++ b/tests/test_voice_client.py
-@@ -0,0 +1,2311 @@
+@@ -0,0 +1,2371 @@
 +"""What a program sees of voice clients: connect, move_to, disconnect and Client.close, at once and cancelled anywhere.
 +
 +Only the two sockets are fake. The sections have the names of the bugs in specs/voice-client-api/README.md.
@@ -1266,14 +1266,14 @@ index 00000000..ef8d29a6
 +import threading
 +import time
 +import weakref
-+from unittest.mock import AsyncMock, Mock
++from unittest.mock import AsyncMock, Mock, patch
 +
 +import pytest
 +
 +from discord import ClientException, ConnectionClosed, VoiceClient, VoiceProtocol
 +from discord.gateway import DiscordVoiceWebSocket, VoiceKeepAliveHandler
 +from discord.voice_state import ConnectionFlowState, SocketReader
-+from fake_voice_gateway import A, B, outcome, quiet, running, until
++from fake_voice_gateway import A, B, VoiceSocket, outcome, quiet, running, until
 +
 +pytestmark = pytest.mark.asyncio
 +
@@ -1505,6 +1505,8 @@ index 00000000..ef8d29a6
 +
 +@pytest.mark.parametrize('event', ['a move', 'a new server'])
 +async def test_an_event_does_not_bring_a_disconnected_client_back(caplog, event):
++    gc.collect()  # An unretrieved error of an earlier test is logged now, not in the middle of this one.
++    caplog.clear()
 +    async with running() as discord:
 +        discord.gates['handshake'].clear()
 +        asyncio.ensure_future(outcome(discord.a.connect(timeout=0.5)))
@@ -1601,9 +1603,11 @@ index 00000000..ef8d29a6
 +            await vc.disconnect()
 +            return await discord.a.connect(timeout=0.5)
 +
-+        new, _ = await asyncio.gather(restart(), vc.disconnect(force=True), return_exceptions=True)
-+        assert discord.registered is not None
-+        assert discord.registered is new
++        for _ in range(30):  # Which of the two goes on first is random.
++            new, _ = await asyncio.gather(restart(), vc.disconnect(force=True), return_exceptions=True)
++            assert discord.registered is not None
++            assert discord.registered is new
++            vc = new
 +
 +
 +async def test_disconnect_returns_once_discord_has_answered():
@@ -2800,11 +2804,15 @@ index 00000000..ef8d29a6
 +        await nothing_left(discord)
 +
 +
-+async def test_a_leave_that_is_not_confirmed():
++@pytest.mark.parametrize('timeout', [0.1, None])
++async def test_a_leave_that_is_not_confirmed(timeout):
 +    async with running() as discord:
-+        vc = await discord.a.connect(timeout=0.1)
++        vc = await discord.a.connect(timeout=timeout)
 +        discord.reads = False
-+        assert await outcome(vc.disconnect()) is None
++        loop = asyncio.get_running_loop()
++        started = loop.time()
++        assert await outcome(asyncio.wait_for(vc.disconnect(), 100)) is None
++        assert loop.time() - started < 31
 +        assert discord.registered is None
 +
 +
@@ -2897,6 +2905,27 @@ index 00000000..ef8d29a6
 +        await asyncio.sleep(0.2)
 +        assert discord.registered is vc
 +        assert discord.served(vc)
++
++
++# --- endpoint -------------------------------------------------------------------
++
++
++async def test_the_endpoint_comes_later():
++    # The voice server changes. The first event has no endpoint, and the second has the one from before.
++    async with running() as discord:
++        discord.closes_sockets = False
++        discord.gates['handshake'].clear()
++        joining = asyncio.ensure_future(outcome(discord.a.connect(timeout=5)))
++        await until(lambda: discord.sockets)
++        await quiet(discord)
++        discord.token += 1
++        discord.event('no server', discord.token)
++        await quiet(discord)
++        discord.event('server', discord.token)
++        await until(lambda: len(discord.sockets) == 2)
++        discord.gates['handshake'].set()
++        await until(lambda: discord.served(discord.registered))
++        await joining
 +
 +
 +# --- uncached -------------------------------------------------------------------
@@ -3028,6 +3057,37 @@ index 00000000..ef8d29a6
 +        else:
 +            assert await moving is None
 +        assert discord.served(vc)
++
++
++@pytest.mark.parametrize('client', ['joins', 'reconnects', 'follows'])
++async def test_a_rate_limit_ends_the_connection_at_once(client):
++    # After 4014 or 4022, the client waits for a move first.
++    async with running() as discord:
++        if client != 'joins':
++            await discord.b.connect(timeout=30)
++            await quiet(discord)
++        discord.closes_sockets = False
++        discord.rejections, discord.rejection_code = 1, 4021
++        loop = asyncio.get_running_loop()
++        refused = loop.create_future()
++        end = VoiceSocket.end
++
++        def note_and_end(self, code):
++            if code == 4021:
++                refused.set_result(loop.time())
++            end(self, code)
++
++        with patch.object(VoiceSocket, 'end', note_and_end):
++            if client == 'joins':
++                error = await outcome(discord.a.connect(timeout=30))
++                assert isinstance(error, ConnectionClosed) and error.code == 4021
++            elif client == 'reconnects':
++                discord.sockets[-1].end(1006)
++            else:
++                discord.move(A)
++            await until(lambda: discord.registered is None, 100)
++        assert loop.time() - await refused < 0.1
++        await nothing_left(discord)
 +
 +
 +@pytest.mark.parametrize('code', [4014, 4022])

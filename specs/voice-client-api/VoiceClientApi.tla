@@ -322,8 +322,12 @@ GotBoth(c) ==
     /\ \/ s.k[c].st = "both" /\ s' = K(s, c, [s.k[c] EXCEPT !.drv = "open"])
        \/ s.k[c].st = "disc" /\ s' = Fails(s, c, "error")
 
-\* After a timeout, every event that is going to arrive has. Discord has ignored the other leaves.
-Forget(z, c) == IF Quiet(z) THEN K(z, c, [z.k[c] EXCEPT !.pre = <<>>]) ELSE z
+(* When _connect times out, the client forgets its unconfirmed leaves. It sent them before the
+   join, and a timeout is much longer than Discord takes to confirm one, so Discord has
+   ignored them. Other events can still be on their way. If a kick came before a leave, the
+   event of the kick confirms it. *)
+Forget(z, c) == K(z, c, [z.k[c] EXCEPT !.pre = <<>>])
+Confirmed(z, c) == ~z.reads \/ z.k[c].pre = <<>> \/ \A i \in 1..Len(z.ev) : ~IsLeave(z.ev[i])
 
 \* The timeout of _connect. "missed": Discord has answered the join.
 JoinTimesOut(c) ==
@@ -381,8 +385,9 @@ GivesUp(c) ==
 
 \* The voice server never answers. _connect or _follow_to_new_server times out.
 HandshakeTimesOut(c) ==
-    /\ s.k[c].drv \in {"shake", "fshake"} /\ Can("refuse")
-    /\ s' = Hurt(Fails(IF s.k[c].drv = "shake" THEN Forget(s, c) ELSE s, c, "timeout"), "refuse")
+    /\ Can("refuse")
+    /\ \/ s.k[c].drv = "shake" /\ Confirmed(s, c) /\ s' = Hurt(Fails(Forget(s, c), c, "timeout"), "refuse")
+       \/ s.k[c].drv = "fshake" /\ s' = Hurt(Fails(s, c, "timeout"), "refuse")
 
 TriesAgain(c) ==
     /\ s.k[c].drv = "back" /\ Quiet(s)
