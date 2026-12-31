@@ -492,7 +492,7 @@ class Connection:
         self.buffered = False
         self.loopback = False
         self.hello = self.manual_members = self.manual_guilds = False
-        self.login: Optional[int] = None  # answers the login, see Plan
+        self.login: Any = None  # answers the login, see Plan
         self.sent: set[int] = set()
         self.restart_timer()
 
@@ -603,8 +603,9 @@ class Connection:
         if op in (2, 6):
             if self.session:
                 return self.reject(4005, 'duplicate login')
-            if self.login is not None:
-                return self.refuse(d)
+            answer = self.login(op, d) if callable(self.login) else self.login
+            if answer is not None:
+                return self.refuse(answer, d)
             if op == 6:
                 return self.resume(d)
             if self.gateway.revoked or d.get('token') != self.gateway.token:
@@ -646,13 +647,13 @@ class Connection:
             for name, body in self.gateway.voice(d):
                 self.gateway.dispatch(name, body)
 
-    def refuse(self, d):
+    def refuse(self, answer, d):
         """Discord doesn't want this login. The docs don't say whether it counts as a session start. Here it doesn't."""
-        if self.login == 9:
+        if answer == 9:
             return self.signal(9, False)
-        self.close(self.login)
+        self.close(answer)
         session = self.gateway.sessions.get(str(d.get('session_id')))
-        if session and self.login not in RESUMABLE:
+        if session and answer not in RESUMABLE:
             session.expire()
 
     @staticmethod
@@ -865,14 +866,15 @@ def reject_constant(value):
 class Plan:
     """One connection attempt. Select replies by event name, or by control opcode.
 
-    login answers IDENTIFY or RESUME with a close code, or with INVALID_SESSION if it is 9. The gates hold what
+    login answers IDENTIFY or RESUME with a close code, or with INVALID_SESSION if it is 9. It can also be a
+    function that gets the opcode and data of the login, and returns one of these or None. The gates hold what
     the server does until a test sets them: hello_gate the first packet or close code, and close_gate the end of
     the client's close() in memory.
     """
 
     refuse: Optional[int] = None
     first: Optional[int] = 10
-    login: Optional[int] = None
+    login: Any = None
     hold: set = field(default_factory=set)
     lose: set = field(default_factory=set)
     intercept: Optional[Callable] = None

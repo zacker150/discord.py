@@ -1094,6 +1094,20 @@ def test_publish():
     gw.check()
 
 
+def test_refused_resume_only():
+    gw = Gateway(lambda: 0)
+    login(gw).close(4000, client=True)
+    for op, expected in ((6, [4000]), (2, [])):
+        gw.now = lambda: 5
+        c = gw.connect()
+        c.login = lambda op, d: 4000 if op == 6 and d['session_id'] == '1' else None
+        data = dict(session_id='1', seq=1) if op == 6 else dict(properties=dict(os='', browser='', device=''), intents=0)
+        c.receive(json.dumps(dict(op=op, d=dict(data, token='test'))))
+        assert [item for item in c.out if type(item) is int] == expected and c.open == (op == 2)
+    assert len(gw.sessions) == 2
+    gw.check()
+
+
 def test_ended_session_stays_ended():
     gw = Gateway(lambda: 0)
     first = login(gw)
