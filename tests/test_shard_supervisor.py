@@ -512,6 +512,57 @@ async def test_start_that_is_cancelled_while_a_call_connects_the_shard_takes_no_
     await closed(client, task)
 
 
+# StaleEvent: an old event replaces a healthy connection, or brings back a shard that the user disconnected
+
+
+async def with_a_stale_event(world):
+    """Shard 0 is lost while the client is busy with shard 1, and the user connects it first.
+
+    Returns the client, its start() and the gate that lets the client go on.
+    """
+    client, task = await started(world, 3)
+    gate = world.gate()
+    world.server.plans.extend([Plan(hello_gate=gate)])
+    await world.connections[1].abort()
+    await gate.reached()
+    await world.connections[0].abort()
+    await until(client.get_shard(0).is_closed, 'shard 0 to be lost')
+    await settle()
+    await client.get_shard(0).connect()
+    await up(world, client, 0, task=task)
+    return client, task, gate
+
+
+async def let_it_go_on(world, client, task, gate):
+    """The client has seen every event of shard 0 once it has connected shard 2, which asks for it last."""
+    await send(world.connections[2], RECONNECT)
+    await until(lambda: world.connections[2].closed, 'shard 2 to leave')
+    gate.set()
+    await up(world, client, 1, task=task)
+    await until(lambda: logins(world).count((RESUME, 2)) == 1, 'shard 2 to resume')
+    await up(world, client, 2, task=task)
+
+
+@pytest.mark.asyncio
+async def test_old_event_does_not_replace_a_healthy_connection(world):
+    client, task, gate = await with_a_stale_event(world)
+    before = live(world, 0)
+    await let_it_go_on(world, client, task, gate)
+    assert live(world, 0) == before
+    assert len(world.connections) == 6
+    await closed(client, task)
+
+
+@pytest.mark.asyncio
+async def test_old_event_does_not_undo_a_disconnect(world):
+    client, task, gate = await with_a_stale_event(world)
+    await client.get_shard(0).disconnect()
+    await let_it_go_on(world, client, task, gate)
+    assert client.get_shard(0).is_closed()
+    assert len(world.connections) == 6
+    await closed(client, task)
+
+
 # BackoffInSupervisor: the pause of one shard holds up all others, and the end of start()
 
 
