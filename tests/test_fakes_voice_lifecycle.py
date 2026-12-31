@@ -741,7 +741,11 @@ async def test_socket_gates():
         s.place.join(101)
         await w.send_str(login(s.place))
         assert (await w.receive()).data == 4006
-        w = await s.connect(url)
+        with pytest.raises(ConnectionResetError):
+            await s.connect(url)  # The name before the move
+        s.expected.append('wrong endpoint')
+        assert s.endpoint == s.place.endpoint and s.endpoint not in url
+        w = await s.connect('wss://' + s.endpoint + '/?v=8')
         s.gates['handshake'].clear()
         await w.send_str(login(s.place))
         assert s.link.pending
@@ -758,7 +762,8 @@ async def test_socket_gates():
 async def test_say_requires_current_transport():
     async with Call(memory=True) as c:
         link = await c.join()
-        c.place.join(101)
+        c.place.allocate(c.place.endpoint)  # Unlike a move, this doesn't end the old link.
+        assert link.authenticated
         with pytest.raises(ValueError):
             c.say(b'old')
         link.end(4015)
@@ -862,17 +867,69 @@ def test_dropped_session():
     assert (state['user_id'], state['channel_id'], state['session_id']) == (str(BOT), '100', place.session)
     assert 'guild_id' not in state
 
-    # The call belongs to the session that asked for it last.
+    # Only the session that joined can leave.
+    assert place.session == '1'
+    first.out.clear()
+    assert ask(second, None) == [] and not first.out and place.channel == '100'
+
+    # Not measured: the call belongs to the session that asked for it last.
     assert ask(second, 101) == ['VOICE_STATE_UPDATE', 'VOICE_SERVER_UPDATE']
-    token = place.token
-    first.signal(9, False)
-    assert place.channel == '101'
-    second.out.clear()
+    assert place.session == '2' and [event['t'] for event in first.out] == ['VOICE_STATE_UPDATE', 'VOICE_SERVER_UPDATE']
+    assert ask(first, None) == [] and place.channel == '101'
+
+    # A close with 1000 ends the session. The other one hears of it. A close with 4000 changes nothing.
     second.close(1000, client=True)
-    assert place.channel is None and place.token != token and not second.out
+    ((name, state),) = [(event['t'], event['d']) for event in first.out]
+    assert name == 'VOICE_STATE_UPDATE' and state['channel_id'] is place.channel is None and state['session_id'] == '2'
+    assert ask(first, 100) and place.session == '1'
     gw.now = lambda: 10
+    third = connect(2)
+    third.out.clear()
+    first.close(4000, client=True)
+    assert place.channel == '100' and not third.out
+    gw.sessions['1'].expire()
+    assert [event['d']['channel_id'] for event in third.out] == [None]
+    gw.now = lambda: 15
     assert states(connect(2)) == [[]]
     gw.check()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('memory', [True, False])
+async def test_other_sessions_hear_of_a_call(memory):
+    """Their events are sent at once, without a flush by the test."""
+    now = [0.0]
+    place = Placement(guild=1)
+    gw = Gateway(lambda: now[0], [payloads.guild(1)], bot_id=BOT, voice=[place])
+    server = Server(gw)
+
+    async def heard(ws):
+        data = json.loads((await asyncio.wait_for(ws.receive(), 5)).data)
+        return (data['d']['channel_id'], data['d']['session_id']) if data['t'] == 'VOICE_STATE_UPDATE' else data['t']
+
+    async with contextlib.AsyncExitStack() as stack:
+        http = await stack.enter_async_context(aiohttp.ClientSession())
+        if not memory:
+            await stack.enter_async_context(server)
+        sockets = []
+        for _ in range(2):
+            url = gw.url + '?v=10'
+            ws = await (server.memory(url) if memory else http.ws_connect(url))
+            await ws.receive()
+            data = dict(token='test', intents=129, properties=dict(os='', browser='', device=''))
+            await ws.send_str(json.dumps(dict(op=2, d=data)))
+            assert [await heard(ws), await heard(ws)] == ['READY', 'GUILD_CREATE']
+            sockets.append(ws)
+            now[0] += 5
+        joining, other = sockets
+        data = dict(guild_id='1', channel_id='100', self_mute=False, self_deaf=False)
+        await joining.send_str(json.dumps(dict(op=4, d=data)))
+        assert await heard(other) == ('100', '1')
+        assert await heard(other) == 'VOICE_SERVER_UPDATE'
+        await joining.close(code=1000)
+        assert await heard(other) == (None, '1')
+        await other.close()
+        await server.cleanup()
 
 
 @contextlib.asynccontextmanager
@@ -899,6 +956,7 @@ async def both_gateways(now=lambda: 0.0):
             assert isinstance(channel, discord.VoiceChannel)
             client = await channel.connect(reconnect=False, timeout=20)
             assert client.is_connected() and voice.rules.chosen['address'] == HOST and place.channel == '100'
+            assert client.session_id == place.session == bot.ws.session_id
             yield server, voice, client
 
 

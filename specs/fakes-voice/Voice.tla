@@ -12,10 +12,12 @@ Step(i,target,replies) ==
     /\ s' = target /\ out' = replies
 Bad(f) == Fault = f \/ (Fault = "combined" /\ f \in {"order","ready","epoch","recovery","retain"})
 
-\* G1-G4. Channel, undelivered state and server, voice socket (0 absent,
-\* 1 current, 2 stale), endpoint (0 original, 1 null, 2 replacement).
+\* G1-G4. Channel, undelivered state and server, voice socket (0 absent, 1 current,
+\* 2 stale, 3 stale after a move by request), endpoint (0 regular, 1 null, 2 replacement).
+\* The session ID never changes. A move by request keeps the token, too.
 Pair(i,c) == Step(i,<<c,1,1,IF s[4]=1 THEN 2 ELSE s[4],0>>,
                 IF Bad("join") THEN <<2>> ELSE IF i="reverse" /\ ~Bad("order") THEN <<2,1>> ELSE <<1,2>>)
+Lost == [s EXCEPT ![4]=0]
 Place ==
     /\ area = "place"
     /\ \/ Step("full",s,IF Bad("full") THEN <<1>> ELSE <<>>)
@@ -25,7 +27,9 @@ Place ==
           /\ \/ /\ s[1]=0 /\ \E i \in {"join","reverse","override"} : Pair(i,1)
              \/ /\ s[1]#0 /\ Step("leave",Zero,<<1>>)
              \/ /\ s[1]#0 /\ Step("same",s,<<1>>)
-             \/ /\ s[1]=1 /\ s[4]=1 /\ s[5]=0 /\ \E i \in {"move","reverse"} : Pair(i,2)
+             \/ /\ s[1]=1 /\ s[4]=1 /\ s[5]=0
+                /\ \/ \E i \in {"move","reverse"} : Pair(i,2)
+                   \/ Step("push",<<2,1,1,3,0>>,<<1,2>>)
              \/ /\ s[1]#0 /\ s[4]=0 /\ s[5]#1 /\ Step("attach",[s EXCEPT ![4]=1],<<8,2>>)
              \/ /\ s[4]=1 /\ s[5]=0 /\ Step("null",[s EXCEPT ![4]=2,![5]=1,![3]=1],<<2>>)
              \/ /\ s[5]=1 /\ Step("host",[s EXCEPT ![5]=2,![3]=1],<<2>>)
@@ -33,8 +37,12 @@ Place ==
           /\ \/ Step("oldBeat",[s EXCEPT ![4]=0],<<4006>>)
              \/ Step("oldResume",[s EXCEPT ![4]=0],IF Bad("stale") THEN <<4015,8,9>> ELSE <<4015,8,IF s[5]=2 THEN 4004 ELSE 4006>>)
              \/ Step("oldToken",[s EXCEPT ![4]=0],<<4015,8,IF s[5]=2 THEN 4004 ELSE 4006>>)
-             \/ Step("mixed",[s EXCEPT ![4]=0],<<4015,8,IF s[5]=1 THEN 4006 ELSE 4004>>)
              \/ Step("newResume",[s EXCEPT ![4]=0],<<4015,8,4006>>)
+       \/ /\ s[4]=3
+          /\ \/ Step("oldBeat",Lost,<<4006>>)
+             \/ Step("oldResume",Lost,<<4015,8,4006>>)
+             \/ Step("oldToken",[s EXCEPT ![4]=1],IF Bad("push") THEN <<4015,8,4006>> ELSE <<4015,8,2>>)
+             \/ Step("newResume",Lost,<<4015,8,4006>>)
        \/ /\ s[5]=1 /\ s[4]=0 /\ Step("unavailable",s,<<8,4006>>)
 
 \* A1-A4, H1-H2, R1-R3, U2, S1. Phase, sent, evicted, acknowledged,
@@ -116,7 +124,7 @@ Group ==
 Next == Place \/ Session \/ Dave \/ Group
 Spec == Init /\ [][Next]_vars /\ WF_vars(Expire)
 
-JoinPair == input \in {"join","move","reverse","override"} => Len(out)=2 /\ s[2]=1 /\ s[3]=1
+JoinPair == input \in {"join","move","push","reverse","override"} => Len(out)=2 /\ s[2]=1 /\ s[3]=1
 FullSilent == input="full" => s=before /\ out= <<>>
 Authenticate == input="token" => out= <<4004>>
 RequireDave == input="legacy" => out= <<4017>>
@@ -136,6 +144,7 @@ Readiness == input \in {"ready","release"} => P=3 /\ out= <<22>>
 AdvanceEpoch == input="replace" => s[2]=before[2]+1 /\ P=1
 RecoveryEpoch == input="invalid" => s[2]=before[2]
 Retain == Restored => Sent=before[2] /\ Ack=Floor /\ input=Names[Ack+1]
+SameToken == input="oldToken" /\ before[4]=3 => out= <<4015,8,2>> /\ s[4]=1
 StaleAllocation == input="oldResume" => out= <<4015,8,IF before[5]=2 THEN 4004 ELSE 4006>>
 EventuallyExecute == (area="dave" /\ P \in {1,2}) ~> (P=3 /\ out= <<22>>)
 
@@ -157,16 +166,17 @@ PlaceContracts ==
     /\ Matches("override", Idle /\ P=0, AfterJoin, <<1,2>>)
     /\ Matches("reverse", Idle /\ (P=0 \/ Move), AfterJoin, <<2,1>>)
     /\ Matches("move", Idle /\ Move, AfterJoin, <<1,2>>)
+    /\ Matches("push", Idle /\ Move, <<2,1,1,3,0>>, <<1,2>>)
     /\ Matches("leave", Idle /\ P#0, Zero, <<1>>)
     /\ Matches("same", Idle /\ P#0, s, <<1>>)
     /\ Matches("attach", Idle /\ P#0 /\ s[4]=0 /\ s[5]#1, [s EXCEPT ![4]=1], <<8,2>>)
     /\ Matches("null", Idle /\ s[4]=1 /\ s[5]=0, <<P,0,1,2,1>>, <<2>>)
     /\ Matches("host", Idle /\ s[5]=1, <<P,0,1,s[4],2>>, <<2>>)
-    /\ Matches("oldBeat", s[4]=2, Detached, <<4006>>)
-    /\ Matches("oldResume", s[4]=2, Detached, <<4015,8,IF s[5]=2 THEN 4004 ELSE 4006>>)
-    /\ Matches("oldToken", s[4]=2, Detached, <<4015,8,IF s[5]=2 THEN 4004 ELSE 4006>>)
-    /\ Matches("mixed", s[4]=2, Detached, <<4015,8,IF s[5]=1 THEN 4006 ELSE 4004>>)
-    /\ Matches("newResume", s[4]=2, Detached, <<4015,8,4006>>)
+    /\ Matches("oldBeat", s[4]>1, Detached, <<4006>>)
+    /\ Matches("oldResume", s[4]>1, Detached, <<4015,8,IF s[5]=2 THEN 4004 ELSE 4006>>)
+    /\ Matches("oldToken", s[4]>1, IF s[4]=3 THEN [s EXCEPT ![4]=1] ELSE Detached,
+               IF s[4]=3 THEN <<4015,8,2>> ELSE <<4015,8,IF s[5]=2 THEN 4004 ELSE 4006>>)
+    /\ Matches("newResume", s[4]>1, Detached, <<4015,8,4006>>)
     /\ Matches("unavailable", s[5]=1 /\ s[4]=0, s, <<8,4006>>)
 
 At(n) == <<n,Sent,Floor,Ack,s[5]>>

@@ -55,6 +55,7 @@ CONTRACT_EDITS = [
     ('Step("sole",<<4,0,0,0,0>>,<<24,21>>)', 'Step("sole",<<4,1,0,0,0>>,<<>>)'),
     ('Step("fresh",<<1,1,0,0,0>>,<<30>>)', 'Step("fresh",<<1,2,0,0,0>>,<<>>)'),
     ('Step("oldBeat",[s EXCEPT ![4]=0],<<4006>>)', 'Step("oldBeat",s,<<6>>)'),
+    ('Step("push",<<2,1,1,3,0>>,', 'Step("push",<<2,1,1,2,0>>,'),
     ('Reject(i,c) == Step(i,Phase(8)', 'Reject(i,c) == Step(i,s'),
 ]
 
@@ -69,7 +70,7 @@ def main():
         compact(root / 'graph.dot')
         if '--mutate' in sys.argv:
             config = Path('Voice.cfg').read_text()
-            faults = 'join full auth legacy select beat resume buffer wrong audio readd execute order ready epoch recovery retain stale live combined'.split()
+            faults = 'join full auth legacy select beat resume buffer wrong audio readd execute order ready epoch recovery retain stale push live combined'.split()
             # Isolate each named property, including liveness, from the stronger contracts.
             config = config.replace(' Contracts', '')
             modules = []

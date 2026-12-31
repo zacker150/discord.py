@@ -14,9 +14,18 @@ SOURCE = TESTS / 'fakes' / 'voice.py'
 
 # ID, check, original fragment, replacement. Each edit must hit exactly once.
 EDITS = [
-    ('G1', 'complete_graph', 'events.append(self.allocate(self.endpoint))', 'self.allocate(self.endpoint)'),
+    (
+        'G1',
+        'complete_graph',
+        'events.append(self.allocate(self.renamed(), new_token=not keeps_token))',
+        'self.allocate(self.renamed(), new_token=not keeps_token)',
+    ),
     ('G2', 'complete_graph', 'full and not move_members', 'full'),
-    ('G3', 'gateway', "return f't{self.generation}'", "return 'same'"),
+    ('G3', 'gateway', "self.token = f't{self.generation}'", "self.token = 'same'"),
+    ('G3', 'gateway', 'self.expired.add(self.token)', 'pass'),
+    ('G3', 'measured_moves', 'requested and self.channel is not None', 'False'),
+    ('G3', 'complete_graph', 'requested and self.channel is not None', 'False'),
+    ('G3', 'measured_moves', "return f'voice{self.generation + 1}.", "return f'voice2."),
     ('G4', 'gateway', 'not p.endpoint or not p.channel', 'not p.channel'),
     ('G5', 'gateway', 'self_mute=data[', 'self_mute=not data['),
     ('V1', 'version', 'version < 4', 'version < 3'),
@@ -149,7 +158,7 @@ EDITS = [
     (
         'R08',
         'socket_gates',
-        "if parsed.netloc != self.place.endpoint or parsed.netloc != self.endpoint or parsed.scheme != 'wss':",
+        "if parsed.netloc != self.place.endpoint or not self.serves(parsed.netloc) or parsed.scheme != 'wss':",
         'if False:',
     ),
     ('R10', 'discovery_order', 'self.delayed.popleft()', 'self.delayed.pop()'),
@@ -188,12 +197,12 @@ EDITS = [
     ),
     ('initial_sequence', 'replay', '(self.buffer.sent + 1) % 65536', 'self.buffer.sent % 65536'),
     (
-        'credential_reuse',
-        'gateway',
-        'if channel is not None and changed:',
-        'if channel is not None and changed and not self.session:',
+        'new_session_id',
+        'measured_moves',
+        'if channel is not None and session is not None:\n            self.session = str(session)',
+        "if channel is not None and changed:\n            self.session = f's{self.generation + 1}'",
     ),
-    ('null', 'gateway', 'self.endpoint = endpoint\n        body', 'self.endpoint = endpoint or HOST\n        body'),
+    ('null', 'gateway', 'self.endpoint = endpoint\n        if new', 'self.endpoint = endpoint or HOST\n        if new'),
     (
         'peer_ready',
         'graph_group',
@@ -316,7 +325,16 @@ def main():
     cases = []
     for rule, name, old, new in EDITS:
         if name == 'complete_graph':
-            area = {'G1': 'place', 'G2': 'place', 'D3': 'dave', 'D4': 'dave', 'D6': 'group', 'D7': 'group', 'D8': 'dave'}
+            area = {
+                'G1': 'place',
+                'G2': 'place',
+                'G3': 'place',
+                'D3': 'dave',
+                'D4': 'dave',
+                'D6': 'group',
+                'D7': 'group',
+                'D8': 'dave',
+            }
             name = 'graph_' + area.get(rule, 'session')
         matches = [p for p, text in sources.items() if old in text]
         assert len(matches) == 1 and sources[matches[0]].count(old) == 1, old

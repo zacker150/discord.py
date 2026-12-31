@@ -199,7 +199,8 @@ class Gateway:
 
     voice answers opcode 4. It is a callback that returns the events, or the bot's fakes.voice.Placement
     objects, one per guild. With these a session that ends takes the bot out of the voice channels that it
-    joined, and Guild Create says where the bot is.
+    joined, and Guild Create says where the bot is. The other sessions of this bot hear of it, as was measured.
+    On the real Discord the other bots in the guild do, too: pass (VOICE_STATE_UPDATE, place.state) to their fakes.
     """
 
     def __init__(
@@ -243,6 +244,7 @@ class Gateway:
         self.started = set()
         self.requests: dict[str, float] = {}
         self.revoked = False
+        self.wake: Optional[Callable] = None  # Server sends the events that other connections got
 
     def check(self, *expected):
         if self.violations != list(expected):
@@ -286,9 +288,34 @@ class Gateway:
         for session in self.sessions.values():
             session.expire(now)
 
-    def place(self, data):
-        place = self.places.get(str(data['guild_id']))
-        return place.update(data) if place else []
+    def place(self, data, session=None):
+        """Move the bot for one of its sessions.
+
+        Measured: a leave by a session that didn't join does nothing. What a join or a mute by another one does
+        was not measured. Here the bot's place in voice then belongs to that session.
+        """
+        guild = str(data['guild_id'])
+        place = self.places.get(guild)
+        if place is None:
+            return []
+        if session is None:
+            return place.update(data)
+        owner = next((s for s in self.sessions.values() if guild in s.voice), None)
+        if data['channel_id'] is None:
+            if owner not in (None, session):
+                return []
+            session.voice.discard(guild)
+        else:
+            if owner:
+                owner.voice.discard(guild)
+            session.voice.add(guild)
+        return place.update(data, session=session.id)
+
+    def tell(self, events):
+        for name, data in events:
+            self.dispatch(name, data)
+        if events and self.wake:
+            self.wake()
 
     def dispatch(self, name, data):
         """Route an externally supplied event, including to disconnected sessions."""
@@ -382,11 +409,12 @@ class Session:
     def alive(self, value):
         self._alive = value
         if not value:
-            # Voice Close Event Codes, 4014: 'the main gateway session was dropped'. The docs don't say whether
-            # another session of the bot hears of this. Here none does.
-            for guild in self.voice:
-                self.gateway.places[guild].drop()
-            self.voice.clear()
+            # Voice Close Event Codes, 4014: 'the main gateway session was dropped'. Measured for a session that
+            # the bot closed with 1000 (4 of 4): the bot's other sessions get the state event within 0.2 s.
+            # How it is for sessions that end in another way was not measured. Here it is the same.
+            guilds, self.voice = self.voice, set()
+            for guild in guilds:
+                self.gateway.tell(self.gateway.places[guild].drop())
 
     def expire(self, now=None):
         """Force expiry, or check a configured deadline at now."""
@@ -640,13 +668,8 @@ class Connection:
                 return
             if not self.gateway.voice:
                 return self.invalid('voice placement not modelled')
-            if str(d['guild_id']) in self.gateway.places:
-                # The last session that asked is the one that the bot's place in voice depends on.
-                for session in self.gateway.sessions.values():
-                    session.voice.discard(str(d['guild_id']))
-                self.session.voice.add(str(d['guild_id']))
-            for name, body in self.gateway.voice(d):
-                self.gateway.dispatch(name, body)
+            placed = self.gateway.voice == self.gateway.place
+            self.gateway.tell(self.gateway.place(d, self.session) if placed else self.gateway.voice(d))
 
     def refuse(self, answer, d):
         """Discord doesn't want this login.
@@ -1130,6 +1153,7 @@ class Server:
         self.flushes: set[asyncio.Task] = set()
         self.runner: Optional[web.AppRunner] = None
         self.check: Optional[Callable] = None
+        gateway.wake = self.wake
 
     def link(self, *stores):
         """Send the events of message stores, such as Rest().store, to the bots as they happen.
@@ -1212,7 +1236,7 @@ class Server:
         async def dial(url, **kwargs):
             target = URL(url)
             for host in voice:
-                if target.authority == host.endpoint:
+                if host.serves(target.authority):
                     return await host.connect(url, **kwargs)
             if target.with_query(None) == DiscordWebSocket.DEFAULT_GATEWAY.with_query(None):
                 target = URL(gw.url).with_query(target.query)
