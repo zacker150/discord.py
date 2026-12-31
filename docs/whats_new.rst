@@ -107,6 +107,10 @@ HTTP requests:
 - Raise :exc:`RateLimited` only if no requests are left, and for all requests that would
   have to wait for longer than ``max_ratelimit_timeout``.
 - Remember a used up bucket until its window ends, even if that takes over 5 minutes.
+- Use the rate limit headers of every reply, also of a 429 and of a reply whose body never
+  arrives. Retry only when the bucket has requests left.
+- Send refused requests first, and let one of them find out what is left. Calls fail far
+  less often if several processes use one token.
 
 Limits and cooldowns of commands:
 
