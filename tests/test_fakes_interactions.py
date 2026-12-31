@@ -1432,3 +1432,15 @@ def test_limits_and_copied_fields():
             if n == 1024:
                 audio.pop('id')
                 contains(result['attachments'][0], dict(audio, filename='test.ogg', size=3))
+
+
+def test_slash_name_characters():
+    # The accepted ones include U+02BC and each edge of the Devanagari and Thai scripts.
+    good = '-_\u02bc\u00e9\u4e00\u0661\u0900\u0950\u0955\u0963\u0966\u097f\ua8e0\ua8ff\U00011b0a\u0e01\u0e3a\u0e40\u0e5b'
+    # Two punctuation marks, an accent and the currency symbol have the scripts' names, but belong to all scripts.
+    bad = ' .!\u00c9\u0964\u0965\u0951\u0e3f\u0301'
+    with Interactions() as api:
+        for char in good:
+            assert send(api, 'POST', COMMANDS, dict(COMMAND, name='a' + char), 201)['name'] == 'a' + char
+        for char in bad:
+            send(api, 'POST', COMMANDS, dict(COMMAND, name='a' + char), 400, 50035)

@@ -71,6 +71,13 @@ def project_localizations(data, locale):
             project_localizations(child, locale)
 
 
+# Application Command Naming: ^[-_\u02BC\p{L}\p{N}\p{sc=Deva}\p{sc=Thai}]{1,32}$
+# re has no \p. The two scripts are the ranges in Scripts.txt of Unicode 18.
+NAME_EXTRA = re.compile(
+    '[-_\u02bc\u0900-\u0950\u0955-\u0963\u0966-\u097f\ua8e0-\ua8ff\U00011b00-\U00011b0a\u0e01-\u0e3a\u0e40-\u0e5b]'
+)
+
+
 def localized(data, field, maximum, slash=False):
     translations = data.get(field + '_localizations')
     check(translations is None or isinstance(translations, dict) and translations.keys() <= LOCALES, 'Invalid localizations')
@@ -80,12 +87,7 @@ def localized(data, field, maximum, slash=False):
         if slash:
             check(
                 value == value.lower()
-                and all(
-                    c in '-_ÃŠÂ¼'
-                    or unicodedata.category(c)[0] in 'LN'
-                    or unicodedata.name(c, '').startswith(('DEVANAGARI ', 'THAI '))
-                    for c in value
-                ),
+                and all(NAME_EXTRA.match(c) or unicodedata.category(c)[0] in 'LN' for c in value),
                 'Invalid slash name',
             )
     if translations:
