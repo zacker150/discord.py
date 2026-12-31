@@ -1162,11 +1162,11 @@ def test_late_timers():
             runs.append(discord.utils.utcnow())
 
         job.start()
-        await asyncio.sleep(49 * 3600)
+        await asyncio.sleep(50 * 3600)
         job.cancel()
         return loop.time()
 
     start = datetime.datetime(2030, 1, 1, 7, tzinfo=datetime.timezone.utc)
     end = run(scenario(), wall_start=start.timestamp(), patch_datetime=True)
-    assert end == pytest.approx(49 * 3600 + 1e-5, abs=1e-9)
+    assert end == pytest.approx(50 * 3600 + 1e-5, abs=1e-9)
     assert [(at.day, at.hour, at.minute, at.second) for at in runs] == [(1, 8, 0, 0), (2, 8, 0, 0), (3, 8, 0, 0)]
