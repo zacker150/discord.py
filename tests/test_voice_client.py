@@ -245,6 +245,11 @@ def cancelled(error):
     return isinstance(error, asyncio.CancelledError)
 
 
+async def turns(count):
+    for _ in range(count):
+        await asyncio.sleep(0)
+
+
 @fake_clock
 async def test_the_basics():
     async with Discord() as discord:
@@ -257,6 +262,19 @@ async def test_the_basics():
         await vc.disconnect()
         assert discord.registered is None and discord.channel is None
         assert discord.served(await discord.a.connect(timeout=0.5))
+
+
+# --- evict ----------------------------------------------------------------------
+
+
+@fake_clock
+async def test_disconnect_returns_once_discord_has_answered():
+    async with Discord(latency=0.1) as discord:
+        vc = await discord.a.connect(timeout=30)
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        await vc.disconnect()
+        assert not discord.pending and loop.time() - started < 1
 
 
 # --- stale ----------------------------------------------------------------------
@@ -327,6 +345,75 @@ async def test_closing_the_client_does_not_wait_for_events():
         started = loop.time()
         await discord.client.close()
         assert loop.time() - started < 0.5
+
+
+@fake_clock
+async def test_closing_while_somebody_waits_for_the_leave():
+    async with Discord() as discord:
+        vc = await discord.a.connect(timeout=30)
+        discord.hold = True
+        leaving = asyncio.ensure_future(vc.disconnect())
+        await settle()
+        await asyncio.wait_for(discord.client.close(), 2)
+        leaving.cancel()
+        assert cancelled(await outcome(leaving))
+        assert discord.registered is None
+
+
+# --- swallow --------------------------------------------------------------------
+
+
+@fake_clock
+async def test_a_cancelled_disconnect_raises():
+    async with Discord(latency=0.1) as discord:
+        vc = await discord.a.connect(timeout=1)
+        leaving = asyncio.ensure_future(vc.disconnect())
+        await asyncio.sleep(0.02)
+        leaving.cancel()
+        assert cancelled(await outcome(leaving))
+
+
+@pytest.mark.parametrize('waits_for', ['close', 'leave'])
+@fake_clock
+async def test_a_cancelled_disconnect_cleans_up_at_once(waits_for):
+    async with Discord() as discord:
+        vc = await discord.a.connect(timeout=30)
+        discord.hold = True
+        if waits_for == 'close':
+            discord.closes_sockets = False
+            discord.gates['close'].clear()
+        loop = asyncio.get_running_loop()
+        leaving = asyncio.ensure_future(vc.disconnect())
+        await asyncio.sleep(1)
+        started = loop.time()
+        leaving.cancel()
+        assert cancelled(await outcome(leaving))
+        assert loop.time() - started < 0.1
+        assert discord.registered is None
+
+
+@pytest.mark.parametrize('twice', [None, 0, 1, 2, 3])
+@pytest.mark.parametrize('slow_close', [False, True])
+@fake_clock
+async def test_cancel_disconnect_anywhere(twice, slow_close):
+    for count in range(30):
+        async with Discord(latency=0.001 if count % 2 else 0) as discord:
+            vc = await discord.a.connect(timeout=5)
+            if slow_close:
+                discord.closes_sockets = False
+                discord.gates['close'].clear()
+            leaving = asyncio.ensure_future(vc.disconnect())
+            await turns(count)
+            in_time = leaving.cancel()
+            if twice is not None:
+                await turns(twice)
+                in_time = leaving.cancel() or in_time
+            discord.gates['close'].set()
+            error = await outcome(leaving)
+            assert error is None or cancelled(error)
+            if count > 0:  # A task cancelled before it starts does nothing.
+                await nothing_left(discord)
+                assert not in_time or cancelled(error)
 
 
 # --- oldpython ------------------------------------------------------------------
@@ -508,6 +595,57 @@ async def send_numbered(discord):
     """The voice server sends an event with a sequence number."""
     discord.link.push(discord.rules.emit([Frame(CONNECT, {'user_ids': ['10']})]))
     await settle()
+
+
+# --- Other orders and errors ----------------------------------------------------
+
+
+@pytest.mark.parametrize('what', ['join', 'open', 'leave', 'close', 'stop'])
+@pytest.mark.parametrize('error', [ConnectionResetError('down'), RuntimeError('bug')])
+@fake_clock
+async def test_errors(what, error):
+    def fail(*_, **__):
+        raise error
+
+    async def fail_async(*_, **__):
+        raise error
+
+    async with Discord() as discord:
+        if what in ('join', 'open'):
+            target = (discord, 'voice_state') if what == 'join' else (discord.client.http, 'ws_connect')
+            with patch.object(*target, fail_async):
+                assert await outcome(discord.a.connect(timeout=0.5)) is error
+            await nothing_left(discord)
+            return
+
+        vc = await discord.a.connect(timeout=0.3)
+        if what == 'leave':
+            discord.voice_state = fail_async
+        elif what == 'close':
+            link = discord.link
+
+            async def fail_to_close(code):
+                link.end(code)
+                raise error
+
+            link.close = fail_to_close
+        else:
+            vc._connection.voice_client = Wrapped(vc, fail)
+        failure = await outcome(vc.disconnect())
+        vc._connection.voice_client = vc
+        assert failure is (error if what == 'stop' else None)
+        assert discord.registered is None
+        await soon(lambda: not readers() and not voice_tasks())
+
+
+class Wrapped:
+    """`vc`, but stop() raises when the connection calls it."""
+
+    def __init__(self, vc, stop):
+        self.vc, self.stop = vc, stop
+
+    def __getattr__(self, name):
+        return getattr(self.vc, name)
 
 
 # --- Other clients --------------------------------------------------------------

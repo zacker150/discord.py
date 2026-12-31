@@ -464,6 +464,7 @@ class VoiceConnectionState:
                 return
 
             self._disconnected.set()
+            self._wake_waiters()
 
             # If we know we're going to get a voice_state_update where we have no channel due to
             # being in the reconnect or disconnect flow, we ignore it.  Otherwise, it probably wasn't from us.
@@ -672,44 +673,48 @@ class VoiceConnectionState:
             _log.debug('Ignoring exception disconnecting from voice', exc_info=True)
             # Discord can't confirm a leave it never got.
             wait = False
+        except asyncio.CancelledError:
+            wait = False
+            raise
         finally:
-            # Before the reset: a reset state looks like an unencrypted call to the player.
-            self.state = ConnectionFlowState.disconnected
-            if cleanup:
-                self._reset_dave_state()
-            self._socket_reader.pause()
+            try:
+                # Before the reset: a reset state looks like an unencrypted call to the player.
+                self.state = ConnectionFlowState.disconnected
+                if cleanup:
+                    self._reset_dave_state()
+                self._socket_reader.pause()
 
-            # Stop threads before we unlock waiters so they end properly
-            if cleanup:
-                self._socket_reader.stop()
-                self.voice_client.stop()
+                # Stop threads before we unlock waiters so they end properly
+                if cleanup:
+                    self._socket_reader.stop()
+                    self.voice_client.stop()
 
-            # Flip the connected event to unlock any waiters
-            self._connected.set()
-            self._connected.clear()
+                # Flip the connected event to unlock any waiters
+                self._connected.set()
+                self._connected.clear()
 
-            if self.socket:
-                self.socket.close()
+                if self.socket:
+                    self.socket.close()
 
-            self.ip = MISSING
-            self.port = MISSING
+                self.ip = MISSING
+                self.port = MISSING
 
-            # Skip this part if the client isn't registered anymore, because then it won't be told.
-            if wait and self._can_wait_for_events() and self.guild.voice_client is self.voice_client:
-                # Wait for the voice_state_update event confirming the bot left the voice channel.
-                # This prevents a race condition caused by disconnecting and immediately connecting again.
-                # The new VoiceConnectionState object receives the voice_state_update event containing channel=None while still
-                # connecting leaving it in a bad state.  Since there's no nice way to transfer state to the new one, we have to do this.
-                try:
-                    # Without a timeout for connecting, this has the usual one. Discord may have nothing to confirm.
-                    await asyncio.wait_for(self._disconnected.wait(), timeout=30.0 if self.timeout is None else self.timeout)
-                except asyncio.TimeoutError:
-                    _log.debug('Timed out waiting for voice disconnection confirmation')
-                except asyncio.CancelledError:
-                    pass
-
-            if cleanup:
-                self.voice_client.cleanup()
+                # Skip this part if the client isn't registered anymore, because then it won't be told.
+                if wait and self._can_wait_for_events() and self.guild.voice_client is self.voice_client:
+                    # Wait for the voice_state_update event confirming the bot left the voice channel.
+                    # This prevents a race condition caused by disconnecting and immediately connecting again.
+                    # The new VoiceConnectionState object receives the voice_state_update event containing channel=None while still
+                    # connecting leaving it in a bad state.  Since there's no nice way to transfer state to the new one, we have to do this.
+                    try:
+                        # Without a timeout for connecting, this has the usual one. Discord may have nothing to confirm.
+                        await self._wait_until(
+                            self._disconnected.is_set, timeout=30.0 if self.timeout is None else self.timeout
+                        )
+                    except asyncio.TimeoutError:
+                        _log.debug('Timed out waiting for voice disconnection confirmation')
+            finally:
+                if cleanup:
+                    self.voice_client.cleanup()
 
     def _can_wait_for_events(self) -> bool:
         # The poll loop task would hold itself up. When the client closes, nobody may be reading the gateway.
