@@ -538,7 +538,7 @@ class Connection:
             keep = code in RESUMABLE or code in (1000, 1006)
         if self.session and self.session.connection is self:
             self.session.connection = None
-            self.session.alive = keep
+            self.session.alive = keep and self.session.alive
             self.session.delivered.update(self.sent)
             self.session.disconnected = self.gateway.now()
 

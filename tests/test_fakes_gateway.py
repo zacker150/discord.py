@@ -1094,6 +1094,15 @@ def test_publish():
     gw.check()
 
 
+def test_ended_session_stays_ended():
+    gw = Gateway(lambda: 0)
+    first = login(gw)
+    gw.sessions['1'].alive = False
+    first.close(4000, client=True)
+    assert send(gw.connect(), 6, dict(token='test', session_id='1', seq=1)) == dict(op=9, d=False, s=None, t=None)
+    gw.check()
+
+
 @pytest.mark.parametrize('code, survives', [(9, True), (4000, True), (4007, False), (4009, False), (4014, False)])
 def test_refused_login(code, survives):
     gw = Gateway(lambda: 0)
