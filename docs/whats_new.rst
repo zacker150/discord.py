@@ -320,6 +320,8 @@ Shards:
   on, for example after the first Ctrl+C.
 - Connect a shard in the background if a call of :meth:`ShardInfo.connect` or
   :meth:`ShardInfo.reconnect` is cancelled. It stayed down.
+- End :meth:`Client.start` if the client is closed before all shards are launched. It
+  tried to launch them forever.
 
 .. _vp2p7p1:
 

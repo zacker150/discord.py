@@ -361,6 +361,13 @@ async def closed(client, task):
     await ended(task, 'start() to return')
 
 
+def forget_launch_errors(world):
+    """The library logs each failed launch attempt as an error. Returns how many there were."""
+    launches = [error for error in world.errors if error.startswith('Failed to connect for shard_id')]
+    world.errors[:] = [error for error in world.errors if error not in launches]
+    return len(launches)
+
+
 class Cleanup(app_commands.Translator):
     def __init__(self, run):
         self.run = run
@@ -686,6 +693,49 @@ async def test_attempt_that_fails_after_close_leaves_no_pause_behind(world, erro
     await ended(task, 'start() to return')
     await settle()
     assert 'pause' not in world.history
+
+
+# LaunchIgnoresClose: start() goes on after close() if a shard can't be launched
+
+
+@pytest.mark.parametrize('answer', [dict(refuse=0), dict(refuse=503), dict(first=4000)], ids=['no answer', '503', 'dropped'])
+@pytest.mark.asyncio
+async def test_close_ends_the_launch(world, monkeypatch, answer):
+    world.server.hosts[DEFAULT] = Plan(**answer)
+    client = world.client(Bot, shard_count=2)
+    dial, dialled = client.http.ws_connect, []
+
+    async def count(*args, **kwargs):
+        dialled.append(args)
+        return await dial(*args, **kwargs)
+
+    monkeypatch.setattr(client.http, 'ws_connect', count)
+    task = world.start(client)
+    await until(lambda: forget_launch_errors(world), 'a failed attempt')
+    await settle()
+
+    # Without another second passing: the client is in the pause before the next attempt. It can still dial in the cleanup
+    await clean_up_with(client, settle)
+    await close(client)
+    await settle()
+    assert task.done()
+    task.result()
+    assert len(dialled) == 1
+    assert world.history == [DEFAULT]
+
+
+@pytest.mark.asyncio
+async def test_close_ends_a_launch_that_waits_for_discord(world):
+    gate = world.gate()
+    world.server.hosts[DEFAULT] = Plan(hello_gate=gate)
+    client = world.client(Bot, shard_count=2)
+    task = world.start(client)
+    await gate.reached()
+
+    await close(client)
+    gate.set()
+    await ended(task, 'start() to return')
+    assert world.history == [DEFAULT]
 
 
 # ResumeUrlForgotten: a session that was resumed at the default gateway never goes back to its resume URL
