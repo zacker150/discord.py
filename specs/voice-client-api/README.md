@@ -15,7 +15,7 @@ Behind a `VoiceClient` is a `VoiceConnectionState` (`discord/voice_state.py`). I
   second task, the *runner*, watches that websocket and reconnects when it closes.
 - The library allows one voice client per guild. The one it has is the *registered* client, and gets the events.
 
-This folder has a TLA+ model of that. It and the code show 24 bugs. The library has none of the fixes yet. TLA+ is a
+This folder has a TLA+ model of that. It and the code show 24 bugs. The last column of the table says which ones are fixed. TLA+ is a
 language for describing a system as steps. The program TLC then tries every order in which the steps can happen.
 
 ## Bugs
@@ -41,7 +41,7 @@ has the name of the bug.
 | `arrive` | `move_to()` returns while the bot is still in the old channel. | 705 | two `move_to()` calls at once, or a move while reconnecting | `HonestMove` | `No_arrive` | low | no |
 | `pending` | `move_to()` back to the current channel does nothing while a move away from it is under way. The bot ends up in the other channel. | 694 | two `move_to()` calls at once | `HonestMove` | `No_pending` | low | no |
 | `swallow` | A cancelled `disconnect()` returns normally, so the task that was cancelled goes on. | 656 | `disconnect()` is cancelled while it waits for Discord's answer | `CancelArrives` | `No_swallow` | low | no |
-| `oldpython` | On Python 3.10, `asyncio.TimeoutError` isn't `TimeoutError`, so `disconnect()` raises it and leaves the client registered. | 654 | Python 3.10, and Discord doesn't confirm a leave in time | `NothingLeft` | `No_oldpython` | low | no |
+| `oldpython` | On Python 3.10, `asyncio.TimeoutError` isn't `TimeoutError`, so `disconnect()` raises it and leaves the client registered. | 654 | Python 3.10, and Discord doesn't confirm a leave in time | `NothingLeft` | `No_oldpython` | low | yes |
 | `clock` | Every change of state starts `move_to()`'s timeout again, so it can wait far longer than asked. | 746 | the client fails to reconnect again and again during a move | `CallsEnd` | `No_clock` | low | no |
 | `channel` | The client overlooks a move, joins its old channel again, and so takes the bot back there. | 447 | a move while the bot joins, whose event arrives after the client was rejected and has left to try again | not modeled | none | low | no |
 | `late` | The client says for good that it isn't connected, though it is. The state is written after a wait, over a newer one. | 499-500 | two moves while the old websocket closes slowly | `Settles` | `No_late` | low | no |

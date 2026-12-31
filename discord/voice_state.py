@@ -70,6 +70,13 @@ if TYPE_CHECKING:
     BinaryWebsocketHook = Optional[Callable[[DiscordVoiceWebSocket, int, int, bytes], Coroutine[Any, Any, Any]]]
     SocketReaderCallback = Callable[[bytes], Any]
 
+# asyncio.wait_for isn't safe to cancel before Python 3.12. It runs the coroutine in another task, which goes on
+# for a moment, and it can lose the cancellation.
+try:
+    from asyncio import timeout as time_limit  # type: ignore
+except ImportError:
+    from async_timeout import timeout as time_limit  # type: ignore  # Python 3.10, where aiohttp needs it too
+
 has_dave: bool
 
 try:
@@ -592,10 +599,8 @@ class VoiceConnectionState:
     async def _connect(self, reconnect: bool, timeout: float, self_deaf: bool, self_mute: bool, resume: bool) -> None:
         _log.info('Connecting to voice...')
 
-        await asyncio.wait_for(
-            self._inner_connect(reconnect=reconnect, self_deaf=self_deaf, self_mute=self_mute, resume=resume),
-            timeout=timeout,
-        )
+        async with time_limit(timeout):
+            await self._inner_connect(reconnect=reconnect, self_deaf=self_deaf, self_mute=self_mute, resume=resume)
         _log.info('Voice connection complete.')
 
         if not self._runner:
@@ -650,8 +655,9 @@ class VoiceConnectionState:
                 # The new VoiceConnectionState object receives the voice_state_update event containing channel=None while still
                 # connecting leaving it in a bad state.  Since there's no nice way to transfer state to the new one, we have to do this.
                 try:
-                    await asyncio.wait_for(self._disconnected.wait(), timeout=self.timeout)
-                except TimeoutError:
+                    # Without a timeout for connecting, this has the usual one. Discord may have nothing to confirm.
+                    await asyncio.wait_for(self._disconnected.wait(), timeout=30.0 if self.timeout is None else self.timeout)
+                except asyncio.TimeoutError:
                     _log.debug('Timed out waiting for voice disconnection confirmation')
                 except asyncio.CancelledError:
                     pass
@@ -891,7 +897,8 @@ class VoiceConnectionState:
             self._reset_dave_state()
             self.ws = await self._connect_websocket(False)
             # A lost UDP packet would otherwise hang the handshake.
-            await asyncio.wait_for(self._handshake_websocket(), timeout=self.timeout)
+            async with time_limit(self.timeout):
+                await self._handshake_websocket()
         finally:
             await previous_ws.close()
 
