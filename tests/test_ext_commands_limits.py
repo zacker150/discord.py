@@ -741,13 +741,19 @@ async def test_command_that_python_collects_during_a_check_raises_nothing(kind, 
         await asyncio.get_running_loop().create_future()
 
     errors = []
-    monkeypatch.setattr(sys, 'unraisablehook', lambda error: errors.append(repr(error.exc_value)))
-    waiting = asyncio.all_tasks()
-    await invoke(bot, kind, 'forgotten', 1)
-    assert len(asyncio.all_tasks()) == len(waiting) + 1
+    # Python must not collect it by itself, before the check below
     gc.collect()
-    assert asyncio.all_tasks() == waiting
-    assert errors == []
+    gc.disable()
+    try:
+        monkeypatch.setattr(sys, 'unraisablehook', lambda error: errors.append(repr(error.exc_value)))
+        waiting = asyncio.all_tasks()
+        await invoke(bot, kind, 'forgotten', 1)
+        assert len(asyncio.all_tasks()) == len(waiting) + 1
+        gc.collect()
+        assert asyncio.all_tasks() == waiting
+        assert errors == []
+    finally:
+        gc.enable()
 
 
 @pytest.mark.asyncio
