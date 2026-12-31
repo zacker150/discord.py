@@ -24,6 +24,7 @@ DEALINGS IN THE SOFTWARE.
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import discord
 import logging
@@ -710,12 +711,15 @@ class Cog(metaclass=CogMeta):
 
     async def _inject(self, bot: BotBase, override: bool, guild: Optional[Snowflake], guilds: Sequence[Snowflake]) -> Self:
         cls = self.__class__
-
-        # we'll call this first so that errors can propagate without
-        # having to worry about undoing anything
-        await maybe_coroutine(self.cog_load)
+        loaded = False
 
         try:
+            if self.__cog_app_commands_group__:
+                bot.tree.add_command(self.__cog_app_commands_group__, override=override, guild=guild, guilds=guilds)
+
+            await maybe_coroutine(self.cog_load)
+            loaded = True
+
             for command in self.__cog_commands__:
                 command.cog = self
                 if command.parent is None:
@@ -736,13 +740,17 @@ class Cog(metaclass=CogMeta):
                 for command in self.__cog_app_commands__:
                     # This is already atomic
                     bot.tree.add_command(command, override=override, guild=guild, guilds=guilds)
-        except Exception as e:
-            # adding a command raises if there are duplicates
+        except (Exception, asyncio.CancelledError) as e:
+            # cog_load can fail or be cancelled, and adding a command raises if there are duplicates
             self._remove_from_bot(bot, guild=guild, guilds=guilds)
-            try:
-                await maybe_coroutine(self.cog_unload)
-            finally:
-                raise e
+            if self.__cog_app_commands_group__:
+                bot.tree._remove_exact(self.__cog_app_commands_group__, guild=guild, guilds=guilds)
+            if loaded:
+                try:
+                    await maybe_coroutine(self.cog_unload)
+                finally:
+                    raise e
+            raise
 
         return self
 
