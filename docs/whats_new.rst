@@ -306,6 +306,11 @@ Connecting, reconnecting and closing:
 - Let a client start again after :meth:`Client.close` and :meth:`Client.clear`. It
   raised "Session is closed". If you gave the client a connector, set a new one first.
 
+Shards:
+
+- Try again if Discord drops the new connection of a shard before it has said hello.
+  :meth:`Client.start` raised an internal error, and the client stopped.
+
 .. _vp2p7p1:
 
 v2.7.1

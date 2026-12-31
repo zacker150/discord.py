@@ -139,6 +139,12 @@ class Shard:
         await self.close()
         self._dispatch('shard_disconnect', self.id)
 
+    async def _handle_reconnect(self, e: ReconnectWebSocket) -> None:
+        if e.lost is not None and not self._reconnect:
+            return await self._handle_disconnect(e.lost)
+
+        self._queue_put(EventItem(EventType.resume if e.resume else EventType.identify, self, e))
+
     async def _handle_disconnect(self, e: Exception) -> None:
         self._dispatch('disconnect')
         self._dispatch('shard_disconnect', self.id)
@@ -173,11 +179,7 @@ class Shard:
             try:
                 await self.ws.poll_event()
             except ReconnectWebSocket as e:
-                if e.lost is not None and not self._reconnect:
-                    await self._handle_disconnect(e.lost)
-                    break
-                etype = EventType.resume if e.resume else EventType.identify
-                self._queue_put(EventItem(etype, self, e))
+                await self._handle_reconnect(e)
                 break
             except self._handled_exceptions as e:
                 await self._handle_disconnect(e)
@@ -188,31 +190,24 @@ class Shard:
                 self._queue_put(EventItem(EventType.terminate, self, e))
                 break
 
-    async def reidentify(self, exc: ReconnectWebSocket) -> None:
+    async def reconnect(self, *, resume: bool = False) -> None:
         self._cancel_task()
-        self._dispatch('disconnect')
-        self._dispatch('shard_disconnect', self.id)
-        _log.debug('Got a request to %s the websocket at Shard ID %s.', exc.op, self.id)
-        # Without a session there is nothing to resume
-        resume = exc.resume and self.ws.session_id is not None
-        try:
-            coro = DiscordWebSocket.from_client(
-                self._client,
-                resume=resume,
-                gateway=self.ws.gateway if resume else None,
-                shard_id=self.id,
-                session=self.ws.session_id,
+        params: Dict[str, Any] = {}
+        if resume and self.ws.session_id is not None:
+            params.update(
                 sequence=self.ws.sequence,
+                session=self.ws.session_id,
+                resume=True,
+                gateway=self.ws.gateway,
             )
+
+        try:
+            coro = DiscordWebSocket.from_client(self._client, shard_id=self.id, **params)
             self.ws = await asyncio.wait_for(coro, timeout=60.0)
+        except ReconnectWebSocket as e:
+            await self._handle_reconnect(e)
         except self._handled_exceptions as e:
             await self._handle_disconnect(e)
-        except ReconnectWebSocket as e:
-            if e.lost is not None and not self._reconnect:
-                return await self._handle_disconnect(e.lost)
-            _log.debug('Somehow got a signal to %s while trying to %s shard ID %s.', e.op, exc.op, self.id)
-            op = EventType.resume if e.resume else EventType.identify
-            self._queue_put(EventItem(op, self, e))
         except asyncio.CancelledError:
             return
         except Exception as e:
@@ -220,19 +215,11 @@ class Shard:
         else:
             self.launch()
 
-    async def reconnect(self) -> None:
-        self._cancel_task()
-        try:
-            coro = DiscordWebSocket.from_client(self._client, shard_id=self.id)
-            self.ws = await asyncio.wait_for(coro, timeout=60.0)
-        except self._handled_exceptions as e:
-            await self._handle_disconnect(e)
-        except asyncio.CancelledError:
-            return
-        except Exception as e:
-            self._queue_put(EventItem(EventType.terminate, self, e))
-        else:
-            self.launch()
+    async def reidentify(self, exc: ReconnectWebSocket) -> None:
+        self._dispatch('disconnect')
+        self._dispatch('shard_disconnect', self.id)
+        _log.debug('Got a request to %s the websocket at Shard ID %s.', exc.op, self.id)
+        await self.reconnect(resume=exc.resume)
 
 
 class ShardInfo:
