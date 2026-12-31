@@ -40,7 +40,7 @@ class Step(NamedTuple):
 
 
 # How often each fault comes, compared with the others. A new session isn't among them: as long as the library loses its
-# voice clients then (see voice.new-session), every run would soon end there
+# voice clients then (voice.new-session fails), every run would soon end there
 FAULTS = {
     'cut the gateway': 4,
     'close the gateway': 2,

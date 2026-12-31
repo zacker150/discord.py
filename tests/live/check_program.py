@@ -8,6 +8,7 @@ import io
 import json
 import logging
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -18,13 +19,15 @@ from typing import Any
 
 import pytest
 
+import discord
 from discord.backoff import ExponentialBackoff
 import assumptions
+import http_scenarios
 import long_run
 import runner
-from check_scenarios import arguments, program, quick, run  # noqa: F401 - the first and third are fixtures
+from check_scenarios import KNOWN, arguments, program, quick, run  # noqa: F401 - the second and fourth are fixtures
 from events import Watch
-from fake_server import BOTS, SERVER, SOMEBODY, TOKENS, FakeDiscord
+from fake_server import BOTS, SERVER, SOMEBODY, STRANGER_SERVER, TOKENS, Bucket, FakeDiscord
 from record import CleanStream, Privacy, Trace
 from server import Place, Rest
 
@@ -263,6 +266,37 @@ def test_nothing_else_is_touched(arguments):
     assert not [request for request in server.requests if '/guilds/' in request and SERVER not in request]
 
 
+def test_nobody_else_sees_the_channels(arguments):
+    seen = []
+
+    async def look(server, task):
+        while len(server.channels) < 6:
+            await asyncio.sleep(0.01)
+        seen.extend(list(server.channels.values())[1:])
+
+    run(arguments, 'gateway.sessions', meanwhile=look)
+    assert [channel['type'] for channel in seen] == [4, 0, 0, 2, 2]
+    for channel in seen:
+        (everyone,) = channel['permission_overwrites']
+        assert everyone['id'] == SERVER and int(everyone['allow']) == 0
+        assert int(everyone['deny']) == discord.Permissions(view_channel=True, connect=True).value
+
+
+@pytest.mark.parametrize('name', ['gateway.resume', 'shards.drops', 'members.lost-request'])
+def test_members_of_other_servers_are_not_requested(name, arguments):
+    _, output, server = run(arguments, name, prepare=lambda server: server.OTHER_SERVERS.append(STRANGER_SERVER))
+    assert f'{name:<26} passed' in output, output
+    assert set(server.asked) <= {SERVER}
+    assert bool(server.asked) == name.startswith('members.')
+
+
+def test_members_at_startup_are_those_of_the_test_server(arguments, monkeypatch):
+    monkeypatch.setattr(runner.Times, 'patience', 8.0)
+    _, _, server = run(arguments, 'members.chunking', prepare=lambda server: server.OTHER_SERVERS.append(STRANGER_SERVER))
+    # chunk() and query_members() of the one bot, startup and two times chunk() of the other one
+    assert len(server.asked) >= 4 and set(server.asked) == {SERVER}
+
+
 def test_a_channel_that_is_created_during_the_interruption():
     async def main():
         async with FakeDiscord() as server:
@@ -355,23 +389,77 @@ def test_refusals(arguments, tmp_path):
     'name, key, change',
     [
         ('members.chunking', 'chunk-limit', {'CHUNK_SECONDS': 0.0}),
+        ('http.burst', 'http-steps-end', {'WINDOW': True}),
+        ('http.burst', 'http-steps-left', {'WINDOW': True}),
         ('shards.drops', 'identify-spacing', {}),
     ],
 )
 def test_another_discord(name, key, change, arguments, monkeypatch):
-    """Discord that behaves differently is reported with the assumption and the spec, and isn't a failure."""
+    """Discord that behaves differently is reported with what was expected, and isn't a failure."""
     if key == 'identify-spacing':
         monkeypatch.setattr(runner.Times, 'between_logins', 5.5)
-    code, output, _ = run(arguments, name, prepare=lambda server: vars(server).update(change))
+
+    def prepare(server):
+        vars(server).update(change)
+        if 'WINDOW' in change:
+            server._limits.bind(Bucket('window', 5, 5, fixed=True), ('POST', r'/channels/\d+/messages'))
+
+    code, output, _ = run(arguments, name, prepare=prepare)
     assumption = assumptions.ASSUMPTIONS[key]
     assert f'{name:<26} differs' in output
-    assert f'Discord behaved differently than the model assumes: {assumption.text} (specs: {assumption.spec})' in output
+    assert f'Discord behaved differently than expected: {assumption.text} (models: {assumption.models})' in output
     assert code == 0
+
+
+# Six messages at once in a fresh channel of the real Discord, and the next one: status, Remaining, Reset, Reset-After
+MEASURED = [
+    (200, 4, 252.683, 1.000),
+    (200, 3, 253.684, 1.946),
+    (200, 2, 254.683, 2.945),
+    (200, 1, 255.683, 3.944),
+    (200, 0, 256.685, 4.929),
+    (429, 0, 256.684, 4.917),
+    (200, 0, 257.684, 4.631),
+]
+
+
+@pytest.mark.parametrize(
+    'index, reply, different',
+    [
+        (0, MEASURED[0], set()),
+        (2, (200, 1, 254.683, 2.945), {'http-steps-left'}),
+        (5, (429, 1, 256.684, 4.917), {'http-steps-left'}),
+        (6, (200, 0, 256.700, 4.631), {'http-steps-end'}),
+        (6, (200, 0, 258.684, 4.631), {'http-steps-end'}),
+    ],
+)
+def test_steps(index, reply, different):
+    """The rule fits what was measured, and one reply that doesn't fit is noticed. The order of the replies doesn't matter."""
+    replies = [*MEASURED[:index], reply, *MEASURED[index + 1 :]]
+    found = set()
+
+    class Run:
+        note = staticmethod(lambda text: None)
+        assume = staticmethod(lambda key, holds, observed: None if holds else found.add(key))
+
+    calls = []
+    for status, *numbers in reversed(replies):
+        call = http_scenarios.Call('POST', '/channels/1/messages')
+        call.status = status
+        names = ('Limit', 'Remaining', 'Reset', 'Reset-After')
+        call.headers = {f'X-RateLimit-{name}': str(number) for name, number in zip(names, (5, *numbers))}
+        calls.append(call)
+    http_scenarios.check_steps(Run, calls, 'messages', 1.0)  # type: ignore
+    assert found == different
 
 
 @pytest.mark.parametrize('state_first', [True, False])
 def test_the_order_of_voice_events_is_noted(state_first, arguments):
-    _, output, _ = run(arguments, 'voice.moves', prepare=lambda server: setattr(server, 'STATE_FIRST', state_first))
+    def prepare(server):
+        server.STATE_FIRST = state_first
+        server.ENCRYPTED = False  # a bug in the encryption would end the scenario earlier
+
+    _, output, _ = run(arguments, 'voice.moves', prepare=prepare)
     first, second = ('state', 'server') if state_first else ('server', 'state')
     for what in ('bot-a joins voice-1', 'bot-a moves itself'):
         assert f'{what}: the {first} event came first, the {second} event' in output
@@ -408,7 +496,7 @@ def test_without_the_voice_packages(arguments, monkeypatch):
     monkeypatch.setattr(program.voice_scenarios, 'davey', None)
     code, output, _ = run(arguments, 'voice.play', 'gateway.resume')
     assert 'voice.play                 not run: davey or PyNaCl is not installed' in output
-    assert '1 passed, 0 failed, 0 differ from the models, 1 not run.' in output
+    assert '1 passed, 0 failed, 0 differ, 1 not run.' in output
     assert code == 0
 
 
@@ -435,3 +523,10 @@ def test_table():
         assert scenarios <= names, key
     readme = (FOLDER / 'README.md').read_text(encoding='utf-8')
     assert assumptions.table() in readme
+
+
+def test_the_known_bugs_are_in_the_readme():
+    text = (FOLDER / 'README.md').read_text(encoding='utf-8')
+    rows = text.partition('| Scenario |')[2].partition('\n\n')[0].splitlines()[2:]
+    named = {name for row in rows for name in re.findall('`([^`]+)`', row.split('|')[1])}
+    assert named == {variant.partition(' ')[0] for variant in KNOWN}

@@ -7,12 +7,12 @@ import contextlib
 import importlib.util
 import io
 from pathlib import Path
+from typing import Dict
 
 import pytest
 import yarl
 
 import discord
-from discord.state import ConnectionState
 import fake_server
 import proxy
 import runner
@@ -72,36 +72,56 @@ def run(arguments, *names, prepare=lambda discord: None, meanwhile=None):
     return code, output.getvalue(), server
 
 
-def keep_voice_clients(monkeypatch):
-    """READY empties the cache of the library, and its voice clients with it. This is that bug fixed."""
-    clear = ConnectionState.clear
+# Bugs of the library that make a scenario fail: the scenario, and a part of what it prints. README.md names the pull requests
+# that fix them. Once a scenario passes, its check fails until it is taken out here and there
+SILENT = 'waited 30 s for 25 voice packets '
+KNOWN: Dict[str, str] = {
+    'gateway.dead-resume-url': 'waited 30 s for the bot to log in again',
+    'gateway.resume-url-503': 'waited 30 s for bot-a to get the message "after the resume URL failed (503)"',
+    'gateway.close-codes': 'not true: after close code 4007 the bot sends IDENTIFY',
+    'gateway.close-during-reconnect': 'not true: start() returned before the pause was over',
+    'gateway.reopen': 'RuntimeError: Session is closed',
+    'members.chunking': 'waited 30 s for the second chunk()',
+    **{name: SILENT for name in ('voice.play', 'voice.moves', 'voice.reordered', 'voice.faults', 'voice.new-session')},
+    **{name: SILENT for name in ('dave.rejoin', 'long-run')},
+    'voice.moves unencrypted': 'waited 30 s for the voice client to arrive after two moves in a row',
+    'voice.new-session unencrypted': 'not true: the bot still has its voice client in the new session',
+    'long-run unencrypted': 'fault 2 (move the bot, bot-b): waited 30 s for the moves',
+}
+# Discord always encrypts calls. The other variant shows the rest of a scenario if a bug in the encryption hides it
+UNENCRYPTED = ' unencrypted'
 
-    def careful(self, **options):
-        kept = getattr(self, '_voice_clients', {})
-        clear(self, **options)
-        self._voice_clients = kept
 
-    monkeypatch.setattr(ConnectionState, 'clear', careful)
+class KnownBug(Exception):
+    pass
 
 
-@pytest.mark.parametrize('name', list(runner.SCENARIOS))
-def test_scenario(name, arguments, monkeypatch):
+def _parameters():
+    names = list(runner.SCENARIOS)
+    names += [name + UNENCRYPTED for name in names if name.startswith(('voice.', 'long-run')) and name != 'voice.events']
+    for name in names:
+        marks = [pytest.mark.xfail(strict=True, raises=KnownBug, reason=KNOWN[name])] if name in KNOWN else []
+        yield pytest.param(name, marks=marks)
+
+
+@pytest.mark.parametrize('variant', list(_parameters()))
+def test_scenario(variant, arguments, monkeypatch):
+    name = variant.partition(' ')[0]
     if name == 'dave.rejoin' and fake_server.Mls is None:
-        pytest.skip('needs tests/fake_voice_server.py')
+        pytest.skip('needs davey')
     if name == 'gateway.stall':
         monkeypatch.setattr(runner.Times, 'heartbeat', 3.0)
-    if name == 'voice.new-session':
-        keep_voice_clients(monkeypatch)
-    code, output, server = run(arguments, name, prepare=lambda server: setattr(server, 'CLICKS', name == 'interactive'))
+
+    def prepare(server):
+        server.CLICKS = name == 'interactive'
+        server.ENCRYPTED = server.ENCRYPTED and variant == name
+
+    code, output, server = run(arguments, name, prepare=prepare)
     print(output)
+    assert [channel['name'] for channel in server.channels.values()] == ['general']
+    assert 'Discord behaved differently' not in output  # The fake does what assumptions.py says
+    if variant in KNOWN and f'{name:<26} failed' in output and f'failed: {KNOWN[variant]}' in output:
+        assert code == 1
+        raise KnownBug(output)
     assert f'{name:<26} passed' in output
     assert code == 0
-    assert [channel['name'] for channel in server.channels.values()] == ['general']
-
-
-def test_a_lost_voice_client_is_a_failure(arguments):
-    """The library as it is now. When this fails, the bug is fixed, and a new session can be a fault of long-run again."""
-    code, output, _ = run(arguments, 'voice.new-session')
-    assert code == 1
-    assert 'failed: not true: the bot still has its voice client in the new session' in output
-    assert 'left behind' not in output
