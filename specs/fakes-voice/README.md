@@ -238,7 +238,10 @@ an unretrieved exception on Python 3.10.
   Discord doesn't close the connection for audio after the wrong SSRC, but nobody
   hears it. The fake refuses such audio with 4020, so that a test notices. A player
   that stops or resumes during a reconnect announces the old SSRC. discord.py then
-  announces the new one on each new websocket. Discord also plays audio without any
+  announces the new one on each new websocket. If a bot sends audio between a wrong
+  and a right SPEAKING without reading in between, the fake accepts that audio: it
+  looks like audio that overtook the websocket. After a resume the last SPEAKING
+  still counts, which wasn't measured. Discord also plays audio without any
   SPEAKING (5 of 5). The fake refuses it, because the documentation requires one.
   Refused early audio is in `rules.datagrams`. If the connection broke before the bot could
   answer, the audio is in `rules.dropped`, too. Each accepted nonce must exceed the previous

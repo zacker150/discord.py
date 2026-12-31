@@ -331,10 +331,12 @@ listened:
 | right SSRC, then a wrong one without flags, both after the handshake | no | 4 of 4 |
 | wrong SSRC, then the right one without flags, both after the handshake | yes | 4 of 4 |
 
-"Yes" means that 149 or 150 of the 150 packets arrived, "no" that none did. The other bot was told of each SPEAKING with the flag for
+"Yes" means that 149 or 150 of the 150 packets arrived, "no" that none did. Where the bot announced a wrong SSRC first and
+the right one later, they arrived under another number than the bot's own (15 of 15), so a listener can't rely on it. The other bot was told of each SPEAKING with the flag for
 voice, but of none without flags. Every connection got a new SSRC, 3 to 5 higher than the one before.
 
-**How sure:** certain, 61 connections, and all tries of a row agree.
+**How sure:** certain, 61 connections, and all tries of a row agree. Not measured: what counts after a RESUME of the voice
+websocket. The library never sends one.
 
 **What it means**
 
