@@ -157,7 +157,7 @@ hits its new translator.
 
 This section is about the library with all of the fixes.
 
-`tests/test_gateway_client.py` runs real clients against a fake Discord on 127.0.0.1 (`tests/fake_gateway_server.py`).
+`tests/test_gateway_client.py` runs real clients against a fake Discord on 127.0.0.1 (`tests/fakes`).
 Each bug that is fixed here has at least one test that fails without the fix.
 
 ### Behavior that differs from `6a4a72e4`
