@@ -668,6 +668,8 @@ class Command(_BaseCommand, Generic[CogT, P, T]):
 
     async def dispatch_error(self, ctx: Context[BotT], error: CommandError, /) -> None:
         ctx.command_failed = True
+        if ctx.interaction is not None:
+            ctx.interaction.command_failed = True
         cog = self.cog
         try:
             try:

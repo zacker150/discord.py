@@ -103,7 +103,8 @@ So `Context` goes on only if the call is public and the accepted response is not
 - An `AppCommandError` that a context menu's own handler raises goes to `CommandTree.on_error` instead of the original
   error, and ends there, as it always did. For slash commands, `CommandTree.on_error` gets the original error, and the new
   one stays with the task. asyncio logs it, as it always did.
-- `FailedFlag`: `command_failed` is set in `_call_context_menu`, and in the `finally` of `_invoke_with_namespace`.
+- `FailedFlag`: `command_failed` is set in `_call_context_menu`, in the `finally` of `_invoke_with_namespace`, and in
+  `Command.dispatch_error` before the handlers run.
 - `DeleteNoise`: `except Exception` instead of `except HTTPException` in the five deletion tasks.
 
 `HandlerTwice` and `OnErrorSkipped` belong together. With only the first, a handler that raises the error again would keep
