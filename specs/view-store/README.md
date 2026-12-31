@@ -11,9 +11,7 @@ A view *ends* when the app calls `stop()` or its timeout runs out. `await view.w
 leaves when it ends. Most of what goes wrong here is one view's end or edit touching what belongs to another view.
 
 Three models in TLA+ describe this. TLC, their checker, tries every possible order of events. They found ten bugs in
-commit `6a4a72e4`. So far, the library here has the fixes for `CancelledWait`, `MadeOutsideLoop`, `EndTakesOthers`,
-`ModalCrossUser`, `OneMessageRemembered`, `SharedDynamic`, `TimeoutChange`, `UnguardedEdit` and `OverlappingEdits`.
-"Today" and "as written", in this folder, mean that commit.
+commit `6a4a72e4`. The library here has the fixes. "Today" and "as written", in this folder, mean that commit.
 
 ## What is modeled
 
@@ -31,8 +29,8 @@ The constant `Fixed` lists the bugs treated as fixed. Empty means commit `6a4a72
 ## Bugs
 
 Commit `6a4a72e4` has these bugs, and line numbers are those of that commit. Those without a file are in
-`discord/ui/view.py`. Each bug that is fixed here has a section with its name in `tests/test_view_store.py`, whose tests
-fail without its fix.
+`discord/ui/view.py`. Each bug has a section with its name in `tests/test_view_store.py`, whose tests fail without its
+fix.
 
 | Name | What happens | Where | Trigger | Property violated | Config |
 | --- | --- | --- | --- | --- | --- |
@@ -45,14 +43,12 @@ fail without its fix.
 | `TimeoutChange` | A new `view.timeout` on a view that is listening takes effect too late, or never. A new timeout of 0 doesn't switch off a running one. | `:334` | Shorten the timeout, or set one after `None` | `OnTime`, `TimesOut` | `TimeoutChange*` |
 | `UnguardedEdit` | An update from Discord that arrives during an edit is written to the wrong state. The view that is being replaced gets the labels of its replacement, for good. Or the view being sent gets its old labels back. | `interactions.py:603`, `webhook/async_.py:2126` | Flip between ready-made pages with `edit_original_response` or `followup.edit_message`; the event is faster than the reply | `UpdateHitsShownView`, `EditNotUndone` | `UnguardedEdit*` |
 | `OverlappingEdits` | While a second edit of a message is in flight, the update of the first one writes the old labels back into the view. | `:966`, reached from the answer to the first edit | Two users click at almost the same time, and both handlers edit the message | `EditNotUndone` | `OverlappingEdits` |
-| `CommandReplyUntracked` | A view in the reply to a command or click never follows updates of its message. | `state.py:737` searches for the interaction's id, but views are stored by message id | Every reply through `interaction.response` | `LookSettles` | `CommandReplyUntracked` |
+| `CommandReplyUntracked` | A view in the reply to a command never follows updates of its message. | `state.py:737` searches for the interaction's id, but views are stored by message id | Every reply to a command through `interaction.response` | `LookSettles` | `CommandReplyUntracked` |
 
 `CommandReplyUntracked` hides `UnguardedEdit` and `OverlappingEdits` in such replies. Fixing only the first would spread
 the other two.
 
 ## Fixes
-
-This section describes the library with all ten fixes.
 
 - `CancelledWait`: await `asyncio.shield(future)`.
 - `MadeOutsideLoop`: remember the result in a field. Only `wait()` makes a future. A modal made while no event loop runs
@@ -241,20 +237,22 @@ From the repository root:
 
 ```
 python -m pytest tests/test_view_store.py tests/test_view_callbacks.py tests/test_view_end_to_end.py
+python specs/view-store/mutations.py
 ```
 
-- `tests/test_view_store.py` has a section for each bug that is fixed here, for two mistakes that a fix could make, and
-  for the known limits. The network and the clock are fake (`tests/fake_views.py`), so a test decides in which order
-  things happen.
+- `tests/test_view_store.py` has a section for each bug, for two mistakes that a fix could make, and for the known limits.
+  The network and the clock are fake (`tests/fake_views.py`), so a test decides in which order things happen.
 - `tests/test_view_callbacks.py` runs user code at awkward moments: `stop`, `edit`, `send`, `add_item`, `remove_item`,
   `clear_items` and a new `timeout`, each from the callback, `interaction_check`, `on_error` and `on_timeout`. It also
   checks that ended views and modals can be garbage collected.
 - `tests/test_view_end_to_end.py` logs a `Bot` in to a fake Discord on 127.0.0.1. Buttons are clicked while an edit is on
   its way, a menu is replaced and times out, and a form is opened again and again.
+- `mutations.py` first runs these tests on an unchanged copy of the library. Then it takes one part of the fixes out at a
+  time, and a test notices each.
 
 ## Known limits
 
-These stay as they are, also with all ten fixes. The last section of `tests/test_view_store.py` shows most of them.
+These stay as they are. The last section of `tests/test_view_store.py` shows most of them.
 
 | Limit | Why no fix |
 | --- | --- |
@@ -286,8 +284,8 @@ These stay as they are, also with all ten fixes. The last section of `tests/test
 - Another program doesn't edit a message while the bot is editing it. The update would be missed.
 - While a form is on a user's screen, that user doesn't click anything else. Discord delivers a user's events in order.
 - Users are slower than the reply to the request that shows a button or form.
-- Updates of replies to commands and clicks carry the deprecated field `interaction`. Discord's documentation says so;
-  it wasn't checked with recorded traffic. If they don't, `CommandReplyUntracked` has no effect today, and its fix does no harm.
+- Updates of replies to commands carry the deprecated field `interaction`. The real Discord did that in the check for
+  `CommandReplyUntracked`. Replies to clicks didn't carry it, so their views were always found.
 - Everything runs on one event-loop thread, except that another thread may set `timeout`, with or without a loop of its own.
 
 ## Left out
