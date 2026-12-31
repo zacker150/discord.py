@@ -208,6 +208,18 @@ async def soon(condition, timeout=2):
     await asyncio.wait_for(until(condition), timeout)
 
 
+async def quiet(discord):
+    """Wait until every event has arrived, and its handler has run as far as it can."""
+    await soon(lambda: not discord.pending)
+    await settle()
+
+
+def without_endpoint(event):
+    """Discord says so that the voice server is gone, and that another event follows."""
+    name, data = event
+    return name, {**data, 'endpoint': None}
+
+
 async def outcome(awaitable):
     """What awaiting this raises, or None."""
     try:
@@ -244,6 +256,28 @@ async def test_a_leave_that_is_not_confirmed(timeout):
         assert await outcome(asyncio.wait_for(vc.disconnect(), 100)) is None
         assert loop.time() - started < 31
         assert discord.registered is None
+
+
+# --- endpoint -------------------------------------------------------------------
+
+
+@fake_clock
+async def test_the_endpoint_comes_later():
+    # The voice server changes. The first event has no endpoint, and the second has the one from before.
+    async with Discord() as discord:
+        discord.closes_sockets = False
+        discord.gates['handshake'].clear()
+        joining = asyncio.ensure_future(outcome(discord.a.connect(timeout=5)))
+        await soon(lambda: discord.links)
+        await quiet(discord)
+        server = discord.allocate()
+        discord.queue([without_endpoint(server)])
+        await quiet(discord)
+        discord.queue([server])
+        await soon(lambda: len(discord.links) == 2)
+        discord.gates['handshake'].set()
+        await soon(lambda: discord.served(discord.registered))
+        await joining
 
 
 # --- seqack ---------------------------------------------------------------------

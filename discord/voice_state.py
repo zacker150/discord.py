@@ -474,17 +474,18 @@ class VoiceConnectionState:
         previous_server_id = self.server_id
         previous_endpoint = self.endpoint
 
-        self.token = data['token']
-        self.server_id = int(data['guild_id'])
+        token = data['token']
         endpoint = data.get('endpoint')
 
-        if self.token is None or endpoint is None:
+        if token is None or endpoint is None:
             _log.warning(
                 'Awaiting endpoint... This requires waiting. '
                 'If timeout occurred considering raising the timeout and reconnecting.'
             )
             return
 
+        self.token = token
+        self.server_id = int(data['guild_id'])
         self.endpoint = endpoint
         if self.endpoint.startswith('wss://'):
             # Just in case, strip it off since we're going to add it later
