@@ -585,6 +585,9 @@ class VoiceClient(VoiceProtocol):
         .. versionchanged:: 2.4
             Added encoder parameters as keyword arguments.
 
+        .. versionchanged:: 2.8
+            This now raises :exc:`ClientException` while audio is paused. Call :meth:`stop` first.
+
         Parameters
         -----------
         source: :class:`AudioSource`
@@ -618,7 +621,7 @@ class VoiceClient(VoiceProtocol):
         Raises
         -------
         ClientException
-            Already playing audio or not connected.
+            Already playing audio, which may be paused, or not connected.
         TypeError
             Source is not a :class:`AudioSource` or after is not a callable.
         OpusNotLoaded
@@ -635,7 +638,7 @@ class VoiceClient(VoiceProtocol):
             if not self.is_connected():
                 raise ClientException('Not connected to voice.')
 
-            if self.is_playing():
+            if self.is_playing() or self.is_paused():
                 raise ClientException('Already playing audio.')
 
             if not is_opus:

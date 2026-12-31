@@ -1,9 +1,11 @@
 """Playing, pausing, replacing and stopping audio, with several threads at once. The names are those of specs/audio-player."""
 
+import contextlib
 import threading
 
 import pytest
 
+import discord
 from discord.player import AudioPlayer
 from discord.voice_client import VoiceClient
 from discord.voice_state import ConnectionFlowState
@@ -178,3 +180,31 @@ def test_play_fails_cleanly_when_no_thread_can_start(rig, monkeypatch):
     assert not rig.vc.is_playing()
     player = rig.play(Source())
     assert rig.is_sending(player)
+
+
+# PlayWhilePaused: play() while other audio is paused.
+
+
+def test_play_while_paused_does_not_strand_the_paused_player(rig):
+    first = Source()
+    old = rig.play(first, 'first')
+    given(until(lambda: rig.sent))
+    rig.pause()
+    with contextlib.suppress(discord.ClientException):
+        rig.play(Source(), 'second')
+    rig.vc.stop()  # The only way to reach any player now.
+    assert until(lambda: not old.is_alive(), HANG), 'the paused player waits forever: no after, no cleanup'
+    assert ('first', None) in rig.ended and first.cleanups
+
+
+def test_play_while_paused_is_refused(rig):
+    player = rig.play(Source())
+    given(until(lambda: rig.sent))
+    rig.pause()
+    with pytest.raises(discord.ClientException, match='Already playing audio'):
+        rig.vc.play(Source())
+    rig.vc.resume()
+    assert rig.is_sending(player)
+    rig.pause()
+    rig.vc.stop()
+    assert rig.is_sending(rig.play(Source(), 'second'))
