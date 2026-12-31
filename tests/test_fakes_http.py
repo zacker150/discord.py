@@ -83,7 +83,7 @@ class Echo:
 
 
 def test_global_and_mounts():
-    with Rest() as rest:
+    with Rest(limits=Limits()) as rest:
         rest.mount(Echo(), ('POST', '/interactions/.+/callback'))
         rest.mount(Echo(), ('POST', '/webhooks/99/.+'), interaction=True)
         for _ in range(50):
@@ -111,9 +111,126 @@ def test_real_invalid_window():
         assert len(rest.limits.invalid['127.0.0.1']) == 9980
 
 
+def test_measured_messages():
+    """specs/discord-behaviour.md §1. The recorded reset timestamps jitter by up to 2 ms."""
+    with Rest() as rest:
+        # Use the same 251.684 origin for all rows so the sixth retry is exactly 0.917.
+        for ms, left, delta, status in (
+            (684, 4, '1.000', 200),
+            (738, 3, '1.946', 200),
+            (738, 2, '2.946', 200),
+            (739, 1, '3.945', 200),
+            (756, 0, '4.928', 200),
+            (767, 0, '4.917', 429),
+            (2053, 0, '4.631', 200),
+        ):
+            when = NOW + ms / 1000
+            result, h, body = call(rest, CHANNEL, 'POST', {'content': 'sample'}, at=when)
+            assert result == status
+            assert h['X-RateLimit-Remaining'] == str(left)
+            assert h['X-RateLimit-Reset-After'] == delta
+            assert Decimal(h['X-RateLimit-Reset']) == Decimal(str(when)) + Decimal(delta)
+            if status == 429:
+                assert h['Retry-After'] == '5' and body['retry_after'] == 0.917
+                assert h['X-RateLimit-Scope'] == 'user' and h['Via'] == '1.1 google'
+        assert len(rest.messages) == 6
+        for left in range(4, -1, -1):
+            status, h, _ = call(rest, CHANNEL, 'POST', {'content': 'burst'}, at=NOW + 10)
+            assert status == 200 and int(h['X-RateLimit-Remaining']) == left
+        assert call(rest, CHANNEL, 'POST', {'content': 'early'}, at=NOW + 10.999)[0] == 429
+        assert call(rest, CHANNEL, 'POST', {'content': 'next'}, at=NOW + 11)[0] == 200
+
+
+def test_measured_retries():
+    """specs/discord-behaviour.md §2 and Smaller facts about limits."""
+    with Rest() as rest:
+        rest.webhook()
+        rest.expect(400, 401, 400)
+        code, h, _ = call(rest, HOOK, 'POST', query={'wait': 'yes'})
+        assert code == 400 and 'X-RateLimit-Bucket' not in h and not rest.limits.windows
+        assert call(rest, '/webhooks/1/bad')[1]['X-RateLimit-Remaining'] == '4'
+        assert call(rest, HOOK, 'POST', {})[1]['X-RateLimit-Remaining'] == '4'
+        message = call(rest, HOOK, 'POST', {'content': 'x'}, query={'wait': '1'})[2]
+        path = HOOK + '/messages/' + message['id']
+        for left, method, route in [(2, 'GET', path), (1, 'PATCH', path), (0, 'GET', HOOK)]:
+            h = call(rest, route, method, {'content': 'edited'})[1]
+            assert h['X-RateLimit-Remaining'] == str(left)
+        status, h, data = call(rest, path, 'DELETE', at=NOW + 0.305)
+        assert status == 429 and h['X-RateLimit-Reset-After'] == '1.695'
+        assert h['Retry-After'] == '2' and data['retry_after'] == 0.3
+        assert call(rest, path, 'DELETE', at=NOW + 0.4)[0] == 204
+
+        rest.expect(404)
+        status, h, _ = call(rest, CHANNEL + '/999', at=NOW + 1)
+        assert status == 404 and h['X-RateLimit-Remaining'] == '4'
+        rest.mount(Echo(), ('*', '/channels/.+/reactions/.*'))
+        reaction = CHANNEL + '/1/reactions/emoji/@me'
+        assert call(rest, reaction, 'PUT', at=NOW + 1)[0] == 200
+        status, h, data = call(rest, reaction, 'DELETE', at=NOW + 1.173)
+        assert status == 429 and h['X-RateLimit-Reset-After'] == '0.077'
+        assert h['Retry-After'] == '1' and data['retry_after'] == 0.3
+
+
+def test_legacy_reset_precision():
+    for version in ('/api', '/api/v6', '/api/v7', '/api/v8', '/api/v10'):
+        with Rest() as rest:
+            rest.webhook()
+            h = call(rest, version + HOOK, at=NOW + 0.1)[1]
+            if version in ('/api', '/api/v6', '/api/v7'):
+                assert h['X-RateLimit-Reset'] == str(NOW + 1) and h['X-RateLimit-Reset-After'] == '1'
+            else:
+                assert h['X-RateLimit-Reset'] == f'{NOW}.500' and h['X-RateLimit-Reset-After'] == '0.400'
+
+
+def test_measured_shared():
+    """specs/discord-behaviour.md §3. Name and topic changes spend both budgets."""
+    limits = Limits()
+    limits.bind(Bucket('edit-channel', 10, 10, (2, 600), fixed=True), ('PATCH', '/channels/2'))
+    with Rest(limits=limits) as rest:
+        rest.mount(Echo(), ('PATCH', '/channels/2'))
+        for i in range(10):
+            status, h, body = call(rest, '/channels/2', 'PATCH', {'topic' if i >= 2 else 'name': str(i)}, at=NOW + i * 0.15)
+            assert h['X-RateLimit-Remaining'] == str(9 - i)
+            if i < 2:
+                assert status == 200
+            else:
+                assert status == 429 and h['X-RateLimit-Scope'] == 'shared'
+                assert body['retry_after'] == 600 - i * 0.15
+                if i == 2:
+                    assert h['X-RateLimit-Reset-After'] == '9.700' and h['Retry-After'] == '10'
+
+
+def test_measured_fixed_and_commands():
+    with Rest() as rest:
+        for i in (0, 1):
+            h = call(rest, '/gateway/bot', at=NOW + i)[1]
+            assert h['X-RateLimit-Reset'] == f'{NOW + 5}.000'
+            assert h['X-RateLimit-Remaining'] == str(1 - i)
+        assert call(rest, '/gateway/bot', at=NOW + 2)[0] == 429
+        assert call(rest, '/gateway/bot', at=NOW + 5)[0] == 200
+        path = '/applications/1/guilds/2/commands'
+        rest.mount(Echo(), ('*', path + '.*'))
+        for method, suffix in [('POST', ''), ('PATCH', '/1'), ('DELETE', '/1')]:
+            assert call(rest, path + suffix, method, at=NOW + 5)[1]['X-RateLimit-Reset-After'] == '4.000'
+        for _ in range(2):
+            assert call(rest, path, 'PUT', [], at=NOW + 5)[0] == 200
+        status, h, data = call(rest, path, 'PUT', [], at=NOW + 5)
+        assert status == 429 and h['Retry-After'] == '60' and data['retry_after'] == 30
+
+
+def test_channel_file_replacement():
+    """specs/discord-behaviour.md, REST. Only the channel route was measured."""
+    with Rest() as rest:
+        msg = call(rest, CHANNEL, 'POST', {}, files={'0': ('one.txt', b'one')})[2]
+        path = CHANNEL + '/' + msg['id']
+        edit = call(rest, path, 'PATCH', {}, files={'0': ('two.txt', b'two')})[2]
+        assert [a['filename'] for a in edit['attachments']] == ['two.txt']
+        assert call(rest, path, 'PATCH', {'content': 'text'})[2]['attachments'] == edit['attachments']
+
+
 def test_shared():
     limits = Limits(via=None)
-    limits.bind(Bucket('shared', 10, 64.57, (1, 1336.57)), ('*', r'/guilds/\d+/.*'))
+    limits.bind(Bucket('shared', 10, 64.57, (1, 1336.57), fixed=True), ('*', r'/guilds/\d+/.*'))
     with Rest(limits=limits, bots={'bot': '1', 'alt': '2'}) as rest:
         rest.mount(Echo(), ('*', r'/guilds/.*'), auth=True)
         assert call(rest, '/guilds/1/a')[0] == 200
@@ -127,7 +244,7 @@ def test_shared():
             'X-RateLimit-Remaining': '9',
             'X-RateLimit-Reset-After': '64.570',
             'X-RateLimit-Reset': '1700000064.570',
-            'Retry-After': '1337',
+            'Retry-After': '65',
         }
         assert data['retry_after'] == 1336.57 and data['global'] is False
         assert not rest.limits.invalid['127.0.0.1']
@@ -148,7 +265,7 @@ def test_webhook_major(with_token):
 
 
 def test_webhook_thread():
-    with Rest() as rest:
+    with Rest(limits=Limits()) as rest:
         rest.webhook(user=payloads.user(3))
         rest.expect(401, 400)
         assert call(rest, '/webhooks/1/wrong', headers=UA)[2]['code'] == 50027
@@ -196,7 +313,7 @@ def test_channel_lifecycle():
 
 
 def test_validation():
-    with Rest() as rest:
+    with Rest(limits=Limits()) as rest:
         errors = [
             {'content': 'x' * 2001},
             {'tts': 1},
@@ -311,7 +428,7 @@ async def test_gates_and_hangs():
 @pytest.mark.asyncio
 @pytest.mark.parametrize('network', [False, True])
 async def test_faults(network):
-    rest = Rest()
+    rest = Rest(limits=Limits())
     rest.webhook()
     async with server(rest) as base:
         async with aiohttp.ClientSession(headers=UA) if network else FakeSession(rest, headers=UA) as session:
@@ -393,7 +510,7 @@ def test_sync_exhausted():
 
 @pytest.mark.asyncio
 async def test_form_fields():
-    rest = Rest()
+    rest = Rest(limits=Limits())
     rest.webhook()
     async with FakeSession(rest, headers=UA) as session:
         async with session.request('POST', HOOK + '?wait=True', data={'content': 'hey', 'tts': 'true'}) as response:
@@ -476,14 +593,16 @@ def test_message_boundaries():
         rest.expect(400)
         assert call(rest, CHANNEL, 'POST', {'attachments': [{'id': i} for i in range(11)]})[2]['code'] == 30015
         before = call(rest, CHANNEL, 'POST', {'content': 'x', 'nonce': 't'})[2]
-        after = call(rest, CHANNEL, 'POST', {'content': 'y', 'nonce': 't', 'enforce_nonce': True}, at=NOW + 180)[2]
+        retry = {'content': 'y', 'nonce': 't', 'enforce_nonce': True}
+        assert call(rest, CHANNEL, 'POST', retry, at=NOW + 300)[2] == before
+        after = call(rest, CHANNEL, 'POST', retry, at=NOW + 420)[2]
         assert after['id'] != before['id'] and after['content'] == 'y'
 
 
 def test_policies():
     with Rest(limits=Limits(aligned=True, code=40062), save_quiet=False, require_thread=False) as rest:
         rest.webhook()
-        rest.limits.bind(Bucket('a', 1, 1), ('GET', '/gateway'))
+        rest.limits.bind(Bucket('a', 1, 1, fixed=True), ('GET', '/gateway'))
         assert call(rest, '/gateway', at=NOW + 0.25)[1]['X-RateLimit-Reset-After'] == '0.750'
         assert call(rest, '/gateway', at=NOW + 0.75)[2]['code'] == 40062
         assert call(rest, method='POST', body={'content': 'lost'})[0] == 204
@@ -544,19 +663,24 @@ def test_mutable_inputs():
 
 
 def test_rebind():
+    for fixed in (False, True):
+        check_rebind(fixed)
+
+
+def check_rebind(fixed):
     limits = Limits(code=0)
     route = ('GET', '/gateway')
     with Rest(limits=limits) as rest:
-        limits.bind(Bucket('old', 3, 1), route)
+        limits.bind(Bucket('old', 3, 1, fixed=fixed), route)
         for _ in range(2):
             assert call(rest, '/gateway')[0] == 200
-        limits.bind(Bucket('old', 1, 1), route)
+        limits.bind(Bucket('old', 1, 1, fixed=fixed), route)
         status, h, body = call(rest, '/gateway')
         assert (status, h['X-RateLimit-Remaining'], body['code']) == (429, '0', 0)
-        limits.bind(Bucket('new', 1, 1, identity='old'), route)
+        limits.bind(Bucket('new', 1, 1, identity='old', fixed=fixed), route)
         status, h, _ = call(rest, '/gateway')
         assert (status, h['X-RateLimit-Bucket']) == (429, 'new')
-        limits.bind(Bucket('new', 1, 1, identity='independent'), route)
+        limits.bind(Bucket('new', 1, 1, identity='independent', fixed=fixed), route)
         assert call(rest, '/gateway')[0] == 200
         limits.bind(Bucket('collision', 1, 1), ('*', '/webhooks/.*'), ('*', '/channels/.*'))
         rest.mount(Echo(), ('*', '/webhooks/.*'), ('*', '/channels/.*'))
@@ -566,10 +690,14 @@ def test_rebind():
 
 def test_boundaries():
     for grace, expected in [(0, 429), (0.001, 200)]:
-        with Rest(limits=Limits(grace=grace)) as rest:
-            rest.limits.bind(Bucket('h', 1, 5), ('GET', '/gateway'))
-            assert call(rest, '/gateway')[0] == 200
-            assert call(rest, '/gateway', at=Decimal(NOW) + Decimal('4.999'))[0] == expected
+        for fixed in (True, False):
+            with Rest(limits=Limits(grace=grace)) as rest:
+                rest.limits.bind(Bucket('h', 1, 5, fixed=fixed), ('GET', '/gateway'))
+                assert call(rest, '/gateway')[0] == 200
+                status, h, _ = call(rest, '/gateway', at=Decimal(NOW) + Decimal('4.999'))
+                assert status == expected
+                if fixed and grace:
+                    assert h['X-RateLimit-Reset-After'] == '5.000'
         with Rest(limits=Limits(grace=grace), clock_epoch=0) as rest:
             rest.limits.global_until = 5
             assert call(rest, '/gateway', at=4.998)[0] == 429
@@ -578,14 +706,14 @@ def test_boundaries():
     with Rest(limits=Limits(rounding=ROUND_FLOOR)) as rest:
         rest.limits.bind(Bucket('h', 1, 0.0004), ('GET', '/gateway'))
         assert call(rest, '/gateway')[1]['X-RateLimit-Reset-After'] == '0.001'
-        assert call(rest, '/gateway')[2]['retry_after'] == 0.001
+        assert call(rest, '/gateway')[2]['retry_after'] == 0.3
     with Rest() as rest:
         for agent in ('DiscordBot (https://example.invalid 1.0)', 'python-requests/2'):
             assert call(rest, '/users/@me', headers={**AUTH, 'User-Agent': agent})[0] == 200
 
 
 def test_webhook_constraints():
-    with Rest() as rest:
+    with Rest(limits=Limits()) as rest:
         rest.webhook()
         rest.threads['9'] = dict(parent_id='42', archived=True)
         rest.threads['8'] = dict(parent_id='2', archived=True)
@@ -633,7 +761,7 @@ def test_webhook_constraints():
 
 
 def test_field_limits():
-    with Rest() as rest:
+    with Rest(limits=Limits()) as rest:
         rest.webhook()
         for embed in (
             {'footer': {'text': 'x' * 2049}},
@@ -843,8 +971,8 @@ def test_bot_identity():
         msg = call(rest, CHANNEL, 'POST', body)[2]
         other = call(rest, CHANNEL, 'POST', body, headers={'Authorization': 'Bot other'})[2]
         assert other['id'] != msg['id'] and other['author']['id'] == '2'
-        assert call(rest, CHANNEL, 'POST', body, at=NOW + 179)[2] == msg
-        assert call(rest, CHANNEL, 'POST', body, at=NOW + 180)[2]['id'] != msg['id']
+        assert call(rest, CHANNEL, 'POST', body, at=NOW + 300)[2] == msg
+        assert call(rest, CHANNEL, 'POST', body, at=NOW + 301)[2]['id'] != msg['id']
 
 
 def test_ownership():

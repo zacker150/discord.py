@@ -50,10 +50,33 @@ def virtual():
 
 
 @profile
+@given(st.integers(1, 10), st.integers(1, 5000), st.lists(st.integers(0, 1000), min_size=1))
+def test_step_history(limit, step, gaps):
+    """Independent queue of occupied slots, with integer millisecond release times."""
+    limits = Limits(global_limit=len(gaps), invalid_limit=len(gaps))
+    limits.bind(Bucket('step', limit, step / 1000), ('GET', '/gateway'))
+    with Rest(limits=limits) as rest:
+        queue = []
+        now = 0
+        for gap in gaps:
+            now += gap
+            queue = [t for t in queue if t > now]
+            status, h, data = call(rest, '/gateway', at=Decimal(NOW) + Decimal(now) / 1000)
+            if len(queue) == limit:
+                assert status == 429 and data['retry_after'] == max(300, queue[0] - now) / 1000
+                assert int(h['Retry-After']) == math.ceil((queue[-1] - now) / 1000)
+            else:
+                assert status == 200
+                queue.append((queue[-1] if queue else now) + step)
+            assert int(h['X-RateLimit-Remaining']) == limit - len(queue)
+            assert float(h['X-RateLimit-Reset-After']) == (queue[-1] - now) / 1000
+
+
+@profile
 @given(limit=st.integers(1, 100), micros=st.integers(1, 100000000), fraction=st.integers(0, 999))
 def test_fractional_windows(limit, micros, fraction):
     limits = Limits(global_limit=limit + 3)
-    limits.bind(Bucket('x', limit, micros / 1e6), ('GET', '/gateway'))
+    limits.bind(Bucket('x', limit, micros / 1e6, fixed=True), ('GET', '/gateway'))
     start = Decimal(NOW) + Decimal(fraction) / 1000000
     with Rest(limits=limits) as rest:
         for i in range(limit):
@@ -62,7 +85,8 @@ def test_fractional_windows(limit, micros, fraction):
         status, h, body = call(rest, '/gateway', at=start)
         assert status == 429 and h['X-RateLimit-Scope'] == 'user'
         assert int(h['Retry-After']) == math.ceil(micros / 1e6)
-        assert float(h['X-RateLimit-Reset-After']) == body['retry_after'] == math.ceil(micros / 1000) / 1000
+        assert float(h['X-RateLimit-Reset-After']) == math.ceil(micros / 1000) / 1000
+        assert body['retry_after'] == max(0.3, math.ceil(micros / 1000) / 1000)
         assert Decimal(h['X-RateLimit-Reset']) == NOW + Decimal(math.ceil((fraction + micros) / 1000)) / 1000
         assert call(rest, '/gateway', at=start + Decimal(micros) / 1000000)[0] == 200
 

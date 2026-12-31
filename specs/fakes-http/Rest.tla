@@ -3,12 +3,14 @@ EXTENDS Integers, Sequences
 CONSTANT Fault
 VARIABLES s, op, out
 vars == <<s, op, out>>
-\* Two independent projections of the REST service. The last input and
+\* Three independent projections of the REST service. The last input and
 \* observation stay in the state so even rejected requests label edges.
 Quota == Len(s) = 7
-Init == /\ s \in {<<0,0,0,0,0,0,0>>, <<1,0>>}
+Hook == Len(s) = 2
+Steps == Len(s) = 1
+Init == /\ s \in {<<0,0,0,0,0,0,0>>, <<1,0>>, <<0>>}
         /\ op = 0 /\ out = <<>>
-Inputs == IF Quota THEN 1..7 ELSE 8..17
+Inputs == IF Steps THEN 18..19 ELSE IF Quota THEN 1..7 ELSE 8..17
 \* 1 tick, 2/3 aliases on A, 4 same bucket hash on B, 5 interaction,
 \* 6 unauthorised, 7 forbidden. One IP, one principal. R1-R6.
 g == s[1]
@@ -56,17 +58,30 @@ Effect(i) ==
            [] i = 11 /\ s[2] # 0 -> <<1,2>>
            [] i = 12 -> <<1,0>>
            [] OTHER -> s
+\* R2-R3. One webhook bucket, 5 slots at 4 deciseconds per slot.
+\* s[1] is the time until full, relative to now. 18 ticks, 19 sends.
+\* Observation: status, remaining, reset delta, header seconds, body delta.
+Leaky(i) ==
+    LET full == s[1]
+        accept == full + 4 <= 20
+        reset == IF accept THEN full + 4 ELSE full
+        delay == full + 4 - 20
+    IN IF i = 18 THEN s' = <<Dec(full)>> /\ out' = <<>>
+       ELSE /\ s' = <<reset>>
+            /\ out' = <<IF accept THEN 200 ELSE 429, (20-reset) \div 4, reset,
+                        IF accept THEN 0 ELSE (reset+9) \div 10,
+                        IF accept THEN 0 ELSE IF delay < 3 THEN 3 ELSE delay>>
 Request(i) ==
     /\ i \in Inputs
     /\ op' = i
-    /\ IF Quota THEN
+    /\ IF Steps THEN Leaky(i) ELSE IF Quota THEN
           IF i = 1 THEN s' = Tick /\ out' = <<>>
           ELSE /\ out' = Reply(i)
                /\ s' = IF Fault = 2 /\ i = 5 THEN [Step(i) EXCEPT ![1] = 1]
                        ELSE IF Fault = 3 /\ i = 6 THEN [Step(i) EXCEPT ![6] = 0] ELSE Step(i)
        ELSE /\ out' = IF Fault = 4 /\ i = 9 THEN <<200,1>> ELSE Result(i)
             /\ s' = IF Fault = 6 /\ i = 16 THEN <<1,1>> ELSE Effect(i)
-Next == \E i \in 1..17 : Request(i)
+Next == \E i \in 1..19 : Request(i)
 \* Time must advance, but the client need never retry.
 Spec == Init /\ [][Next]_vars /\ WF_vars(Quota /\ Request(1))
 
@@ -121,14 +136,24 @@ Webhook(i) ==
            [] i = 14 -> Matches(i, [s EXCEPT ![1] = 0], <<204,0>>)
            [] i = 15 -> Matches(i, s, <<400,50006>>)
 
+\* At 17..20 ticks outstanding no slot is available. The full reset
+\* rounds to two seconds, but the first slot takes at most four ticks.
+StepContract ==
+    LET d == s[1]
+    IN /\ Matches(18, <<IF d = 0 THEN 0 ELSE d-1>>, <<>>)
+       /\ IF d > 16 THEN Matches(19, s, <<429,0,d,2,IF d = 20 THEN 4 ELSE 3>>)
+          ELSE Matches(19, <<d+4>>, <<200,4-((d+3) \div 4),d+4,0,0>>)
+
 Contracts ==
-    IF Len(s) = 7 THEN
+    IF Len(s) = 1 THEN StepContract /\ \A i \in 1..17 : ~ENABLED Request(i)
+    ELSE IF Len(s) = 7 THEN
         /\ Advance
         /\ \A i \in 2..7 : Budget(i)
-        /\ \A i \in 8..17 : ~ENABLED Request(i)
+        /\ \A i \in 8..19 : ~ENABLED Request(i)
     ELSE
         /\ \A i \in 1..7 : ~ENABLED Request(i)
         /\ \A i \in 8..17 : Webhook(i)
+        /\ \A i \in 18..19 : ~ENABLED Request(i)
 
 \* R2,R3: denied requests never report success. R4: callbacks don't spend global budget.
 Limited == Quota /\ op \in 2..7 => (out[2] # 0 <=> out[1] = 429)
@@ -157,11 +182,11 @@ Separate == [][Quota /\ op' \in 2..4 =>
 \* R4: a callback must actually get through unless the IP is restricted.
 Served == [][Quota /\ op' = 5 /\ s[6]+s[7] < 2 => out'[1] = 200]_vars
 \* D1, W1: loss after delivery preserves the write. Deletion revokes the hook.
-After == [][~Quota /\ op' = 17 /\ s[1] = 1 => s'[2] = 1 /\ out'[1] = 502]_vars
-Deleted == [][~Quota /\ op' = 14 => s'[1] = 0]_vars
+After == [][Hook /\ op' = 17 /\ s[1] = 1 => s'[2] = 1 /\ out'[1] = 502]_vars
+Deleted == [][Hook /\ op' = 14 => s'[1] = 0]_vars
 \* W2, W4: quiet sends return no content. Failure before delivery has no effect.
-Quiet == ~Quota /\ op = 9 /\ s[1] = 1 => out = <<204,0>>
-Before == [][~Quota /\ op' = 16 => s' = s]_vars
+Quiet == Hook /\ op = 9 /\ s[1] = 1 => out = <<204,0>>
+Before == [][Hook /\ op' = 16 => s' = s]_vars
 \* R4: every exhausted global counter eventually refills.
 Refill == (Quota /\ g = 3) ~> (g = 0)
 ====================================================================

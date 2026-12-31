@@ -33,16 +33,19 @@ AGENT = 'DiscordBot (https://example.invalid, 1.0)'
 BOOLEAN = {'true': True, 'True': True, '1': True, 'false': False, 'False': False, '0': False}
 MIB = 1024 * 1024
 GATEWAY = 'wss://gateway.invalid/'
-NONCE_SECONDS = 180
+NONCE_SECONDS = 300
 
 
 @dataclass(frozen=True)
 class Bucket:
+    """Seconds per request by default, or per window with fixed=True."""
+
     name: str
     limit: int
     seconds: float
     shared: Optional[tuple] = None  # (count, seconds)
     identity: Optional[str] = None  # Accounting key, defaults to the reported hash.
+    fixed: bool = False
 
 
 @dataclass
@@ -95,7 +98,7 @@ def _html():
 
 
 class Limits:
-    """Fixed quota windows starting at first use, plus a rolling invalid request log per IP."""
+    """Step buckets, fixed windows and a rolling invalid request log per IP."""
 
     def __init__(
         self,
@@ -125,8 +128,30 @@ class Limits:
         self.code = code
         self.routes = []
         self.windows = {}
+        self.full = {}
         self.invalid = defaultdict(deque)
         self.global_until = 0.0
+
+    @classmethod
+    def measured(cls):
+        """API v10 samples in specs/discord-behaviour.md. Hash names are local."""
+        limits = cls()
+        messages = r'/channels/\d+/messages'
+        item = messages + r'/\d+'
+        limits.bind(Bucket('send', 5, 1), ('POST', messages))
+        limits.bind(Bucket('edit', 5, 1), ('PATCH', item))
+        limits.bind(Bucket('message', 5, 1), ('GET', item))
+        limits.bind(Bucket('messages', 5, 1), ('GET', messages))
+        limits.bind(Bucket('delete', 1000, 0.001), ('DELETE', item))
+        limits.bind(Bucket('reactions', 1, 0.25), ('PUT', item + '/reactions/.*'), ('DELETE', item + '/reactions.*'))
+        limits.bind(Bucket('webhook', 5, 0.4), ('*', r'/webhooks/\d+/[^/]+(?:/.*)?'))
+        commands = r'/applications/\d+/guilds/\d+/commands'
+        limits.bind(Bucket('create-command', 5, 4), ('POST', commands))
+        limits.bind(Bucket('edit-command', 5, 4), ('PATCH', commands + r'/\d+'))
+        limits.bind(Bucket('delete-command', 5, 4), ('DELETE', commands + r'/\d+'))
+        limits.bind(Bucket('replace-commands', 2, 30), ('PUT', commands))
+        limits.bind(Bucket('gateway-bot', 2, 5, fixed=True), ('GET', '/gateway/bot'))
+        return limits
 
     def bind(self, bucket, *routes):
         """Routes are (method, full path regex) pairs, without the API prefix. Last match wins."""
@@ -137,9 +162,10 @@ class Limits:
         rounded = value.quantize(Decimal('0.001'), rounding=self.rounding)
         return max(Decimal('0.001'), rounded) if value > 0 else rounded
 
-    def _limited(self, scope, left, headers):
-        delay = self._ms(left)
-        headers['Retry-After'] = str(int(left.to_integral_value(rounding=ROUND_CEILING)))
+    def _limited(self, scope, left, headers, *, reset_after=None):
+        delay = max(Decimal('0.3'), self._ms(left))
+        reset = self._ms(left) if reset_after is None else reset_after
+        headers['Retry-After'] = str(int(reset.to_integral_value(rounding=ROUND_CEILING)))
         headers['X-RateLimit-Scope'] = scope
         if scope == 'global':
             headers['X-RateLimit-Global'] = 'true'
@@ -157,7 +183,20 @@ class Limits:
             return 0, start + length
         return used, end
 
-    def check(self, req, interaction, bot):
+    def _admit(self, bucket, resource, now, retry):
+        """Return the limiting scope, first available slot and whether to charge the public bucket."""
+        if retry > self.grace:
+            return 'user', retry, False
+        if bucket.shared:
+            count, window = bucket.shared
+            shared = 'shared', resource
+            consumed, reset = self._window(shared, window, now)
+            if consumed >= count:
+                return 'shared', reset - now, self.charge_shared
+            self.windows[shared] = consumed + 1, reset
+        return '', 0, True
+
+    def check(self, req, interaction, bot, version='10'):
         now = Decimal(str(req.at))
         invalid = self.invalid[req.ip]
         while invalid and invalid[0] <= now - Decimal(str(self.invalid_seconds)):
@@ -182,35 +221,40 @@ class Limits:
         identity = bucket.name if bucket.identity is None else bucket.identity
         resource = identity, _major(req.path, self.with_token)
         key = user, resource
-        used, end = self._window(key, bucket.seconds, now)
-        scope = ''
-        retry = end - now
-        if used >= bucket.limit:
-            scope = 'user'
-        elif bucket.shared:
-            count, window = bucket.shared
-            shared = 'shared', resource
-            consumed, reset = self._window(shared, window, now)
-            if consumed >= count:
-                scope = 'shared'
-                retry = reset - now
-            else:
-                self.windows[shared] = consumed + 1, reset
-        if not scope or (scope == 'shared' and self.charge_shared):
-            used += 1
-            self.windows[key] = used, end
+        if bucket.fixed:
+            used, end = self._window(key, bucket.seconds, now)
+            retry = end - now if used >= bucket.limit else 0
+            scope, retry, charge = self._admit(bucket, resource, now, retry)
+            if charge:
+                used += 1
+                self.windows[key] = used, end
+            remaining = max(0, bucket.limit - used)
+        else:
+            step = Decimal(str(bucket.seconds))
+            end = max(self.full.get(key, now), now)
+            capacity = now + bucket.limit * step
+            scope, retry, charge = self._admit(bucket, resource, now, end + step - capacity)
+            if charge:
+                end += step
+                self.full[key] = end
+            remaining = max(0, (capacity - end) // step)
+        reset_after = self._ms(end - now)
+        reset = self._ms(end)
+        if version in ('6', '7'):
+            reset = reset.to_integral_value(rounding=ROUND_CEILING)
+            reset_after = reset_after.to_integral_value(rounding=ROUND_CEILING)
         if self.headers:
             headers.update(
                 {
                     'X-RateLimit-Bucket': bucket.name,
                     'X-RateLimit-Limit': str(bucket.limit),
-                    'X-RateLimit-Remaining': str(max(0, bucket.limit - used)),
-                    'X-RateLimit-Reset': str(self._ms(end)),
-                    'X-RateLimit-Reset-After': str(self._ms(end - now)),
+                    'X-RateLimit-Remaining': str(remaining),
+                    'X-RateLimit-Reset': str(reset),
+                    'X-RateLimit-Reset-After': str(reset_after),
                 }
             )
         if scope:
-            return self._limited(scope, retry, headers)
+            return self._limited(scope, retry, headers, reset_after=reset_after)
         return 0, headers, None
 
     def count(self, req, status, headers):
@@ -234,7 +278,7 @@ class Rest:
         require_thread=True,
         save_quiet=True,
     ):
-        self.limits = limits or Limits()
+        self.limits = limits if limits is not None else Limits.measured()
         if agent not in ('strict', 'allow'):
             raise ValueError(agent)
         self.agent = agent
@@ -302,7 +346,7 @@ class Rest:
             version = '10'
             prefix = re.match(r'^/api(?:/v([0-9]+))?(?=/|$)', path)
             if prefix:
-                version = prefix[1] or version
+                version = prefix[1] or '6'
                 path = path[prefix.end() :]
             plan = self.plans.popleft() if self.plans else Fault()
             req = Exchange(
@@ -357,7 +401,14 @@ class Rest:
         interaction = path.startswith('/interactions/') or bool(mount and mount[3])
         token = req.headers.get('Authorization', '')
         bot = self.bots.get(token[4:]) if token.startswith('Bot ') else None
-        status, headers, data = self.limits.check(req, interaction, bot)
+        if not mount and re.fullmatch(r'/webhooks/\d+/[^/]+(?:/messages/\d+)?', path):
+            for field in ('wait', 'with_components'):
+                if field in req.query and req.query[field] not in BOOLEAN:
+                    status, headers, data = _invalid(field)
+                    if self.limits.via is not None:
+                        headers['Via'] = self.limits.via
+                    return status, headers, data
+        status, headers, data = self.limits.check(req, interaction, bot, version)
         if status:
             return status, headers, data
 
@@ -443,9 +494,6 @@ class Rest:
             return 200, {}, result
         if not token:
             return _error(405, 0, 'Method not allowed')
-        for field in ('wait', 'with_components'):
-            if field in req.query and req.query[field] not in BOOLEAN:
-                return _invalid(field)
         channel = hook['channel_id']
         thread = req.query.get('thread_id')
         if thread is not None and not _id(thread):
@@ -516,7 +564,7 @@ class Rest:
             if 'nonce' in body:
                 key = bot, str(body['nonce'])
                 at, existing = self.nonces.get(key, (0, None))
-                if body.get('enforce_nonce') is True and req.at - at < NONCE_SECONDS and existing in self.messages:
+                if body.get('enforce_nonce') is True and req.at - at <= NONCE_SECONDS and existing in self.messages:
                     return 200, {}, self.messages[existing]
         try:
             message = self.store.write(

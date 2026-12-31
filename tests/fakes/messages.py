@@ -389,7 +389,7 @@ class Source:
 class MessageStore:
     """Store serialized messages, with source defaults and suppressed embeds kept separately."""
 
-    def __init__(self, *, append_files=True):
+    def __init__(self, *, append_files=False):
         self.append_files = append_files
         self.messages: dict[str, dict] = {}
         self.sources: dict[str, Source] = {}
@@ -502,7 +502,7 @@ class MessageStore:
         embeds(msg['embeds'])
         if files or 'attachments' in data:
             msg['attachments'] = attachments(
-                data, msg['attachments'], files, new_id, at, msg['flags'] & VOICE, limit, self.append_files
+                data, msg['attachments'], files, new_id, at, msg['flags'] & VOICE, limit, incoming or self.append_files
             )
         other = ('content', 'embeds', 'poll', 'sticker_items')
         if msg['flags'] & VOICE:

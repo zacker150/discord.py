@@ -7,6 +7,10 @@ import sys
 from pathlib import Path
 
 
+def actions(state):
+    return {7: range(1, 8), 2: range(8, 18), 1: range(18, 20)}[len(state)]
+
+
 def pack(path):
     nodes = {}
     edges = {}
@@ -24,14 +28,15 @@ def pack(path):
                 int(op[1]),
                 [int(v) for v in re.findall(r'-?\d+', output[1])],
             ]
-    keys = sorted(nodes, key=nodes.__getitem__)
+    # Append the step projection so existing webhook and quota node IDs stay stable.
+    keys = sorted(nodes, key=lambda k: (len(nodes[k][0]) == 1, nodes[k]))
     index = {key: i for i, key in enumerate(keys)}
     assert nodes and nodes.keys() == edges.keys()
     rows = []
     for key in keys:
         state, op, output = nodes[key]
         targets = sorted(edges[key], key=lambda x: nodes[x][1])
-        assert [nodes[t][1] for t in targets] == list(range(1, 8) if len(state) == 7 else range(8, 18))
+        assert [nodes[t][1] for t in targets] == list(actions(state))
         rows.append(json.dumps([state, op, output, [index[t] for t in targets]], separators=(',', ':')))
     Path('graph.json').write_bytes(('[\n' + ',\n'.join(rows) + '\n]\n').encode())
     print(len(nodes), 'states,', sum(map(len, edges.values())), 'transitions')
@@ -57,7 +62,7 @@ def mutations(runner, folder):
     contracts = [
         (r'i = 11 /\ s[2] # 0 -> <<1,2>>', r'i = 11 /\ s[2] # 0 -> s'),
         ('i = 12 -> <<1,0>>', 'i = 12 -> s'),
-        ('[] OTHER -> s\nRequest', '[] i = 13 -> <<1,1>>\n           [] OTHER -> s\nRequest'),
+        ('[] OTHER -> s', '[] i = 13 -> <<1,1>>\n           [] OTHER -> s'),
         ('404,10008', '404,10015'),
         (r'i \in {8,9,17}', r'i \in {9,17}'),
         ('ELSE g+1', 'ELSE g'),
@@ -83,6 +88,13 @@ def mutations(runner, folder):
         ('THEN 2 ELSE s[j+1]', 'THEN 1 ELSE s[j+1]'),
         ('Dec(s[3])', '0'),
         ('IF i = 7 THEN 403', 'IF i = 7 THEN 200'),
+        ('full + 4 <= 20', 'full + 4 < 20'),
+        ('full + 4 ELSE full', 'full + 4 ELSE full + 4'),
+        ('Dec(full)', '0'),
+        (r'(20-reset) \div 4', r'(23-reset) \div 4'),
+        (r'(reset+9) \div 10', '1'),
+        ('IF delay < 3 THEN 3 ELSE delay', 'delay'),
+        ('IF delay < 3 THEN 3 ELSE delay', 'reset'),
     ]
     cases.extend(('Contracts', old, new) for old, new in contracts)
     implementation, properties = source.split('Matches(i, state, answer) ==')
@@ -97,7 +109,7 @@ def mutations(runner, folder):
             cfg = cfg.replace('Fault = 0', f'Fault = {n}')
         else:
             _, old, new = cases[n - len(names) - 1]
-            assert implementation.count(old) == 1
+            assert implementation.count(old) == 1, old
             model = implementation.replace(old, new) + 'Matches(i, state, answer) ==' + properties
         name = f'Fault{n}'
         (folder / f'{name}.tla').write_text(model.replace('MODULE Rest', 'MODULE ' + name))

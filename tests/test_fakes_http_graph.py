@@ -3,6 +3,7 @@
 import json
 from collections import deque
 from datetime import datetime, timezone
+from decimal import Decimal
 from copy import deepcopy
 from pathlib import Path
 
@@ -33,8 +34,8 @@ class Endpoints:
 def initial(quota, history) -> tuple:
     rest = Rest(limits=Limits(global_limit=3, invalid_limit=2, invalid_seconds=2) if quota else Limits())
     if quota:
-        rest.limits.bind(Bucket('h', 2, 2), ('GET', '/channels/1/[ab]'))
-        rest.limits.bind(Bucket('h', 2, 2, (1, 2)), ('GET', '/channels/2/a'))
+        rest.limits.bind(Bucket('h', 2, 2, fixed=True), ('GET', '/channels/1/[ab]'))
+        rest.limits.bind(Bucket('h', 2, 2, (1, 2), fixed=True), ('GET', '/channels/2/a'))
         rest.mount(Endpoints(), *(('GET', path) for op, path in PATHS.items() if op != 6))
     else:
         rest.webhook()
@@ -190,6 +191,45 @@ def hook_step(rest, at, target, expected, op, output, live):
     return rest, at + 1, target, expected
 
 
+def step_initial(history):
+    rest = Rest(limits=Limits())
+    rest.limits.bind(Bucket('steps', 5, 0.4), ('GET', '/steps'))
+    rest.mount(Endpoints(), ('GET', '/steps'))
+    for i in range(history):
+        rest.handle('GET', '/steps', {}, None, lambda: START - 6 + i)
+    return rest, Decimal(START), None, None
+
+
+def step_snapshot(rest, at, target, expected):
+    full = rest.limits.full.get((('ip', IP), ('steps', ())), at)
+    return [max(0, (full - at) * 10)]
+
+
+def step_request(rest, at, op, output):
+    if op == 18:
+        assert not output
+        return rest, at + Decimal('0.1'), None, None
+    status, remaining, reset, header, retry = output
+    headers = {
+        'Via': '1.1 google',
+        'Content-Type': JSON,
+        'X-RateLimit-Bucket': 'steps',
+        'X-RateLimit-Limit': '5',
+        'X-RateLimit-Remaining': str(remaining),
+        'X-RateLimit-Reset': f'{at + Decimal(reset) / 10:.3f}',
+        'X-RateLimit-Reset-After': f'{reset / 10:.3f}',
+    }
+    body = {}
+    if status == 429:
+        headers['Retry-After'] = str(header)
+        headers['X-RateLimit-Scope'] = 'user'
+        body = {'global': False, 'retry_after': retry / 10, 'message': 'You are being rate limited.'}
+    else:
+        assert header == retry == 0
+    compare(rest.handle('GET', '/steps', {}, None, lambda: at), status, headers, body)
+    return rest, at, None, None
+
+
 def test_every_rest_transition():
     graph = json.loads(GRAPH.read_bytes())
     for history in (0, 1, 3):
@@ -197,31 +237,38 @@ def test_every_rest_transition():
 
 
 def replay(graph, history):
-    reached = {i: initial(len(s) == 7, history) for i, (s, op, _, _) in enumerate(graph) if op == 0}
-    assert len(reached) == 2
+    reached = {
+        i: step_initial(history) if len(s) == 1 else initial(len(s) == 7, history)
+        for i, (s, op, _, _) in enumerate(graph)
+        if op == 0
+    }
+    assert len(reached) == 3
     queue = deque(reached)
     actions = set()
     while queue:
         source = queue.popleft()
         state, _, _, edges = graph[source]
         rest, at, target, message = reached[source]
-        assert snapshot(*reached[source]) == state
-        expected = range(1, 8) if rest.mounts else range(8, 18)
+        observe = step_snapshot if len(state) == 1 else snapshot
+        assert observe(*reached[source]) == state
+        expected = {1: range(18, 20), 7: range(1, 8), 2: range(8, 18)}[len(state)]
         assert [graph[i][1] for i in edges] == list(expected)
         for op, index in zip(expected, edges):
             actions.add(op)
             clone = deepcopy(rest, {id(rest._lock): rest._lock})
             successor, _, output, _ = graph[index]
-            if rest.mounts:
+            if len(state) == 1:
+                after = step_request(clone, at, op, output)
+            elif rest.mounts:
                 after = quota_step(clone, at, op, output, successor)
             else:
                 after = hook_step(clone, at, target, message, op, output, state[0])
-            assert snapshot(*after) == successor, (state, op, graph[index][:3])
+            assert observe(*after) == successor, (state, op, graph[index][:3])
             if index not in reached:
                 reached[index] = after
                 queue.append(index)
     assert len(reached) == len(graph)
-    assert actions == set(range(1, 18))
+    assert actions == set(range(1, 20))
 
 
 def quota_history(operations):
