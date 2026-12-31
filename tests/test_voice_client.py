@@ -1,0 +1,299 @@
+"""What a program sees of voice clients: connect, move_to, disconnect and Client.close, at once and cancelled anywhere.
+
+Discord is `Call` of tests/fakes. The sections have the names of the bugs in specs/voice-client-api/README.md.
+"""
+
+import asyncio
+import collections
+import threading
+import time
+import weakref
+from unittest.mock import patch
+from urllib.parse import urlsplit
+
+import pytest
+
+pytest.importorskip('nacl')
+pytest.importorskip('davey')
+
+from discord import VoiceClient
+from discord.backoff import ExponentialBackoff
+from discord.gateway import DiscordVoiceWebSocket, VoiceKeepAliveHandler
+from discord.voice_state import SocketReader
+from fakes.clock import fake_clock, settle, until
+from fakes.voice import SERVER, STATE, Call, VoiceRules
+
+A, B = 100, 101
+
+
+class Discord(Call):
+    """`Call` with a delay for its events, for any number of voice clients one after the other."""
+
+    def __init__(self, latency=0.01):
+        super().__init__(memory=True, wait_reader=False)
+        self.latency = latency
+        self.jitter = None  # A function: how much longer the next event takes. Each kind stays in order.
+        self.full = False  # The channels are full for the bot. Moderators can still move it.
+        # The voice server hangs up when the bot leaves or is moved. Otherwise the library hears of that first.
+        self.closes_sockets = True
+        self.told = 0  # The voice server of the channel that the client was last told of.
+        self._servers = []  # The same for the state events that are on their way.
+        self._allocations = {}  # Of each voice server that Discord has named.
+        self._due = collections.deque()
+        self._last = {}
+        update = self.place.update
+
+        def update_place(data, **options):
+            if not self.closes_sockets:
+                self.place.link = None
+            return update(data, **{'full': self.full, **options})
+
+        self.place.update = update_place
+
+    async def start(self):
+        await super().start()
+        self.reader.stop()  # Of `self.bot`. These tests call connect() of a channel, which makes another client.
+        self.a, self.b = self.guild.get_channel(A), self.guild.get_channel(B)
+
+        async def initial_connection(ws, ready):
+            self.state = ws._connection
+            await self.memory_ready(ready)
+
+        self.rules.reject = self._reject
+        self._patch = patch.object(DiscordVoiceWebSocket, 'initial_connection', initial_connection)
+        self._patch.start()
+
+    async def shutdown(self):
+        if isinstance(self.registered, VoiceClient):
+            self.state = self.registered._connection
+        try:
+            await super().shutdown()
+        finally:
+            self._patch.stop()
+            for thread in threading.enumerate():
+                if isinstance(thread, VoiceKeepAliveHandler):
+                    thread.stop()  # `Call` stops those of one client.
+                    await asyncio.get_running_loop().run_in_executor(None, thread.join)
+
+    async def connect(self, url, **kwargs):
+        """The voice server from before a move still answers."""
+        await self.gates['open'].wait()
+        name = urlsplit(url).netloc
+        link = await super().connect(url.replace(name, self.place.endpoint), **kwargs)
+        link.known = self._allocations[name]
+        return link
+
+    def _unaware(self):
+        """The news of a move, or of having left voice, is still on its way to the client."""
+        if self.channel is None:
+            return (STATE, None) in [(name, data.get('channel_id')) for name, data in self.pending]
+        news = (SERVER, self.place.token, self.place.endpoint)
+        return news in [(name, data.get('token'), data.get('endpoint')) for name, data in self.pending]
+
+    def _reject(self, code, reason):
+        """Close the websocket, which breaks Discord's rules unless the client can't know better yet."""
+        if code in (4004, 4006) and self._unaware():
+            return self.rules.close(code)
+        return VoiceRules.reject(self.rules, code, reason)
+
+    def queue(self, events):
+        for name, data in events:
+            if name == STATE:
+                self._servers.append(self.place.generation)
+            elif data['endpoint']:
+                self._allocations[data['endpoint']] = self.place.generation
+        if self.hold or not self.latency:
+            return super().queue(events)
+        loop = asyncio.get_running_loop()
+        for event in events:
+            self.pending.append(event)
+            if self.jitter:
+                kind = event[0]
+                at = loop.time() + self.latency + self.jitter()
+                at = self._last[kind] = max(at, self._last.get(kind, 0) + 1e-6)
+                loop.call_at(at, self.arrive, event)
+            else:  # Those of the same moment arrive together, before the library reacts to any.
+                self._due.append(event)
+                loop.call_later(self.latency, lambda: self.arrive(self._due.popleft()))
+
+    def arrive(self, event):
+        if event in self.pending and event[0] == STATE:
+            self.told = self._servers.pop(0)
+        super().arrive(event)
+
+    async def deliver(self, count=1):
+        """Deliver the next events that are held back, together."""
+        for _ in range(count):
+            self.arrive(self.pending[0])
+        await settle()
+
+    def move(self, channel_id):
+        """A moderator moves the bot."""
+        self.queue(self.place.join(channel_id, move_members=True))
+
+    def kick(self):
+        self.queue(self.place.join(None))
+
+    def new_server(self):
+        """The voice server changes. The bot stays in its channel."""
+        self.queue([self.allocate()])
+
+    # What the tests ask
+
+    @property
+    def channel(self):
+        """Where Discord has the bot."""
+        return self.place.channel and int(self.place.channel)
+
+    @property
+    def registered(self):
+        return self.guild.voice_client
+
+    def healthy(self, link):
+        return link is self.link and link.authenticated and link.known == self.place.generation
+
+    def served(self, vc):
+        """Discord and the library agree that `vc` is connected."""
+        connection = vc._connection
+        if not vc.is_connected() or not connection.ws or connection.socket.fileno() == -1:
+            return False
+        return self.healthy(connection.ws.ws) and vc.channel.id == self.channel
+
+    def followed(self, vc):
+        """`vc` is connected to the voice server of the channel that it was last told of, or to a later one."""
+        return vc.is_connected() and vc._connection.ws.ws.known >= self.told
+
+
+stopped = weakref.WeakSet()
+
+
+@pytest.fixture(autouse=True)
+def watch_readers(monkeypatch):
+    start, stop = SocketReader.start, SocketReader.stop
+
+    def start_and_wait(self):
+        # Until the thread really runs, stop() has no effect on it, and here no time passes.
+        start(self)
+        while self._idle_paused:
+            time.sleep(0.0001)
+
+    def note_and_stop(self):
+        stopped.add(self)
+        stop(self)
+
+    monkeypatch.setattr(SocketReader, 'start', start_and_wait)
+    monkeypatch.setattr(SocketReader, 'stop', note_and_stop)
+    yield
+    # Those of a failed test shouldn't fail the next one.
+    for reader in readers():
+        reader.stop()
+
+
+@pytest.fixture(autouse=True)
+def long_backoff(monkeypatch):
+    # It's random. If it's shorter than events take to arrive, the client can take a kick for the answer to its leave.
+    delay = ExponentialBackoff.delay
+    monkeypatch.setattr(ExponentialBackoff, 'delay', lambda self: max(delay(self), 0.1))
+
+
+def readers():
+    """Socket readers that nobody has stopped."""
+    threads = threading.enumerate()
+    return [thread for thread in threads if isinstance(thread, SocketReader) and thread not in stopped]
+
+
+async def soon(condition, timeout=2):
+    """Wait for something that must happen."""
+    await asyncio.wait_for(until(condition), timeout)
+
+
+async def outcome(awaitable):
+    """What awaiting this raises, or None."""
+    try:
+        await awaitable
+    except (Exception, asyncio.CancelledError) as exc:
+        return exc
+
+
+@fake_clock
+async def test_the_basics():
+    async with Discord() as discord:
+        vc = await discord.a.connect(timeout=0.5)
+        assert discord.served(vc)
+        await vc.move_to(discord.b, timeout=0.5)
+        assert discord.served(vc) and discord.channel == B
+        discord.link.end(1006)
+        await soon(lambda: len(discord.links) == 3 and discord.served(vc), 5)
+        await vc.disconnect()
+        assert discord.registered is None and discord.channel is None
+        assert discord.served(await discord.a.connect(timeout=0.5))
+
+
+# --- oldpython ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize('timeout', [0.1, None])
+@fake_clock
+async def test_a_leave_that_is_not_confirmed(timeout):
+    async with Discord() as discord:
+        vc = await discord.a.connect(timeout=timeout)
+        discord.hold = True
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        assert await outcome(asyncio.wait_for(vc.disconnect(), 100)) is None
+        assert loop.time() - started < 31
+        assert discord.registered is None
+
+
+# --- Other clients --------------------------------------------------------------
+
+
+class Receiver(VoiceClient):
+    """Overrides what voice receive extensions do, with their signatures."""
+
+    def __init__(self, client, channel):
+        super().__init__(client, channel)
+        self.calls = []
+
+    async def on_voice_state_update(self, data):
+        before = self.channel.id
+        await super().on_voice_state_update(data)
+        self.calls.append(('state', before, self.channel.id))
+
+    async def on_voice_server_update(self, data):
+        await super().on_voice_server_update(data)
+        self.calls.append('server')
+
+    async def disconnect(self, *, force=False):
+        self.calls.append('disconnect')
+        await super().disconnect(force=force)
+        self.calls.append('disconnected')
+
+    def stop(self):
+        self.calls.append('stop')
+        super().stop()
+
+    def cleanup(self):
+        self.calls.append('cleanup')
+        super().cleanup()
+
+
+@fake_clock
+async def test_a_subclass_sees_every_call():
+    async with Discord() as discord:
+        vc = await discord.a.connect(cls=Receiver, timeout=0.5)
+        await vc.move_to(discord.b)
+        await vc.disconnect()
+        assert vc.calls == [
+            ('state', A, A),
+            'server',
+            ('state', A, B),
+            'server',
+            'disconnect',
+            'stop',
+            'stop',
+            ('state', B, B),
+            'cleanup',
+            'cleanup',
+            'disconnected',
+        ]
