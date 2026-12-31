@@ -55,6 +55,9 @@ validated for DAVE and emits a warning at import.
 - Connect to voice on Linux and macOS when the process has more than a thousand
   open files and connections. The thread that reads voice packets could not watch
   such a socket, and kept a CPU core busy.
+- Allow receive extensions to add and remove socket listeners on any thread while
+  the client moves or disconnects. A listener could stay without packets, or the
+  thread that reads them could take a full CPU core or never end.
 - Keep reconnecting to voice until it works or someone else disconnects the
   client, instead of giving up on the first error that isn't a timeout. A voice
   server crash (4015) reconnects from scratch, because the resume never finished.
