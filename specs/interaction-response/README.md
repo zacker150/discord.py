@@ -12,7 +12,7 @@ can go wrong here happens between those two moments. The rest is in the error ha
 `InteractionResponse.tla` is a model of this in TLA+. TLC, its checker, tries every possible order of events.
 
 The model found nine bugs in commit `6a4a72e4`. "As written" in this file, in the model and in config names means that commit.
-The library still has all of them.
+So far, the library has the fix for `DeleteNoise`.
 
 ## What is modeled
 
@@ -43,6 +43,8 @@ all fixes.
 Commit `6a4a72e4` has these bugs, and line numbers are those of that commit. Line numbers without a file are in
 `discord/interactions.py`; the other response methods repeat the same lines.
 
+For each bug that is fixed, tests show it with the real library, see [Tests](#tests).
+
 | Name | What happens | Where | Trigger | Property violated | Config |
 | --- | --- | --- | --- | --- | --- |
 | `LostAck` | Discord says "already acknowledged" (40060), but the library does not write it down. `is_done()` stays `False`, so every later answer is sent as an initial response and refused. After a defer the user sees "thinking…" and never gets a message. | `:900`, `:1093` | A timeout, a dropped connection or a retry hits a response that Discord had accepted | `KnownIsRecorded`, `UserGetsAnswer` | `MissingLostAck`, `MissingLostAckAnswer` |
@@ -57,7 +59,7 @@ Commit `6a4a72e4` has these bugs, and line numbers are those of that commit. Lin
 
 ## Fixes
 
-This section describes the library with all nine fixes. The model has them, but the library does not have them yet.
+This section describes the library with all nine fixes.
 
 **Existing code comes first.** An `except` clause that caught an error as written still catches it, and the fixes make no
 private message public. There is one known exception, a second delivery combined with a lost reply (see below).
@@ -141,6 +143,9 @@ is *not* lost, and whenever the defer is known before the call instead of during
 because a change of the library should not publish anything that it did not publish before. The price is that code on
 `interaction.response` still loses its answer in these cases.
 
+`patterns.py`, see below, has 86 cases for the first idea and 56 for the second in which user code would newly publish
+something. In every one, the same code already publishes it in the run without the fault or the race.
+
 ### Common user code, before and after
 
 "Before" is the code as written, and "after" is the library with all fixes. "Message" stands for `response.send_message`,
@@ -160,6 +165,11 @@ was accepted.
 | `ctx.send()` | before: raises. After: the message is sent | the same, unless the defer is private | the same, unless the lost one was a private defer | same: raises |
 | `ctx.defer()`, `ctx.send()` | as above | as above | as above | same: raises |
 | `ctx.send(ephemeral=True)`, `ctx.defer(ephemeral=True)` | same: raises, for `send` also an `InteractionResponded` | same: raises | same: raises | same: raises |
+
+`patterns.py` compares two checkouts. It runs common patterns of user code, public and private, in 9 situations: races, lost
+replies, and a second delivery. It covers slash commands, components, modals and autocomplete, and every first response
+that they allow, such as messages, edits, modals, and defers with and without "thinking". That gives 6,066 cases. With all
+fixes, no case breaks the two promises above, except 6 that are the known exception. 5,775 cases do not change at all.
 
 ### What users would notice
 
@@ -244,6 +254,16 @@ The wait of the fixed limiter is not a step of its own here. Discord has not see
 With that fix, nothing suspends between reading the reply and recording it. `suspensions.py` counts suspensions with a real
 aiohttp client and server on this machine (aiohttp 3.14.5), for both statuses, with and without an upload, with and without a
 used-up limit, and with a server that answers before the upload ends. There is none.
+
+## Tests
+
+- `tests/test_interaction_responses.py` tests each fix with a real `Bot`. Discord and the clock are fake
+  (`tests/fakes`), so faults and timeouts happen exactly where a test wants them. Its sections are named after the bugs.
+  Tests marked "Guard" also pass without the fixes: they keep what the fixes must not change.
+- `tests/test_interaction_end_to_end.py` logs a `Bot` in to the same fake Discord on 127.0.0.1, which refuses second
+  responses, drops connections and delivers events twice.
+
+An error in the background, which the bot, asyncio or the fake server only logs, fails a test unless the test expects it.
 
 ## Properties
 
@@ -338,7 +358,10 @@ several configs running at once.
 cd specs/interaction-response
 java -cp tla2tools.jar tlc2.TLC -config MissingLostAck.cfg InteractionResponse.tla      # one config
 python run_all.py "java -cp tla2tools.jar tlc2.TLC"                       # every config, compared with the expected result
+python patterns.py <checkout of 6a4a72e4> <this checkout>                 # user code, before and after
 PYTHONPATH=<this checkout> python suspensions.py
+cd <this checkout>
+python -m pytest tests/test_interaction_responses.py tests/test_interaction_end_to_end.py
 ```
 
 `run_all.py` works with TLC 1.7.4 and 1.8.0. Version 1.8.0 names a violated liveness property. Version 1.7.4 only prints
@@ -375,7 +398,7 @@ wait like the second.
 ## Looked like bugs, but aren't
 
 - **The `delete_after` task has no reference in the library.** Python may collect such a task. Here the event loop holds
-  the timer or the socket it waits for, so it survives.
+  the timer or the socket it waits for, so it survives. A test checks this with forced collections.
 - **`delete_after` longer than 15 minutes never deletes.** The token has expired by then. The documentation says failed
   deletions are ignored.
 - **`Context.send` fails with "Unknown interaction" if nobody answered within 3 seconds.** That is Discord's limit, and

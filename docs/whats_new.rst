@@ -33,6 +33,11 @@ Webhooks:
 - Allow a logging handler or response hook to send to the :class:`SyncWebhook` that is in
   use. It waited forever.
 
+Answering interactions:
+
+- Ignore every error of a deletion with ``delete_after`` or ``delay``, as documented,
+  not only an :exc:`HTTPException`. A lost connection left an error in the log.
+
 The fork requires Python 3.10 or newer and validates CI on Python 3.14.
 Install the ``voice`` extra for DAVE support. Free-threaded Python is not yet
 validated for DAVE and emits a warning at import.

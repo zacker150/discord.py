@@ -1,0 +1,149 @@
+"""Interactions of a bot that is connected to the fake Discord of tests/fakes over sockets on 127.0.0.1."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import gc
+import logging
+import time
+
+import discord
+from discord.ext import commands
+import pytest
+
+from fakes import payloads
+from fakes.clock import until
+from fakes.gateway import Gateway, Server
+from fakes.http import Fault, Rest, server
+from fakes.interactions import Interactions
+
+APP, GUILD, CHANNEL = 20, 10, 22
+CALLBACK = ('POST', '/interactions/.*/callback')
+MESSAGE_CONTENT = discord.Intents(message_content=True).value
+
+
+@contextlib.contextmanager
+def no_errors_in_background(expected):
+    """An error that ends a task, or that the library or aiohttp catches, only gets into the log. Here it fails the test.
+
+    `expected` are the types of those that belong to the test.
+    """
+    gc.collect()  # an earlier test that failed may have left some
+    records = []
+    handler = logging.Handler(logging.ERROR)
+    handler.emit = records.append
+    logging.getLogger().addHandler(handler)
+    try:
+        yield
+        gc.collect()  # asyncio logs the error when the task is freed
+    finally:
+        logging.getLogger().removeHandler(handler)
+    found = [record.exc_info and record.exc_info[0] for record in records]
+    assert found == list(expected), [(record.getMessage(), record.exc_info) for record in records]
+
+
+class Bot(commands.Bot):
+    def __init__(self):
+        intents = discord.Intents.default()
+        intents.message_content = True
+        super().__init__('!', intents=intents, chunk_guilds_at_startup=False, guild_ready_timeout=0)
+        self.heard = []  # errors that got to the global handler
+        self.tree.error(self.on_tree_error)
+
+    async def on_command_error(self, ctx, error):
+        self.heard.append(type(error))
+
+    async def on_tree_error(self, interaction, error):
+        self.heard.append(type(error))
+
+
+async def end():
+    """Wait for the commands that run, and then for their delete_after tasks."""
+    for is_ours in (
+        lambda task: task.get_name() == 'CommandTree-invoker',
+        lambda task: task.get_coro().__name__ == 'inner_call',
+    ):
+        while tasks := [task for task in asyncio.all_tasks() if is_ours(task)]:
+            await asyncio.wait(tasks)
+
+
+class Discord:
+    """HTTP, gateway and interactions of one bot, with one user in one channel."""
+
+    def __init__(self, limits=None):
+        me = payloads.member(APP, user=payloads.user(APP, bot=True))
+        guild = payloads.guild(GUILD, channels=[payloads.channel(CHANNEL)], members=[me])
+        self.gateway = Gateway(asyncio.get_running_loop().time, [guild], bot_id=APP, privileged=MESSAGE_CONTENT)
+        self.sockets = Server(self.gateway)
+        self.api = Interactions(APP)
+        self.sockets.link(self.api.store)
+        self.rest = Rest(gateways=[self.gateway], limits=limits)
+        self.rest.mount(self.api, CALLBACK)
+        self.rest.mount(self.api, ('*', f'/webhooks/{APP}/.*'), interaction=True)
+        self.rest.mount(self.api, ('*', '/channels/.*'), auth=True)
+
+    def slash(self, name, target=None):
+        """The event of a slash command, or of a user menu that has a target."""
+        data = dict(id='5', name=name, type=1)
+        if target is not None:
+            data.update(type=2, target_id=str(target), resolved=dict(users={str(target): payloads.user(target)}))
+        return self.api.deliver(time.time, data=data, guild_id=GUILD, channel_id=CHANNEL)
+
+    def interact(self, event):
+        """Deliver an interaction, for the first time or again."""
+        self.sockets.dispatch('INTERACTION_CREATE', event)
+
+    def shown(self):
+        """The bot's messages in the channel. A deferred response is not one yet."""
+        found = [m for m in self.api.messages.values() if m['author']['id'] == str(APP) and not m['flags'] & 128]
+        return ['(private) ' * bool(m['flags'] & 64) + m['content'] for m in found]
+
+    async def shows(self, *texts):
+        """Wait until the bot has sent as many messages as `texts`, and compare them."""
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(until(lambda: len(self.shown()) >= len(texts)), 10)
+        assert self.shown() == list(texts)
+
+    def requests(self):
+        """What Discord got to see about interactions, and the status of its answer, even if that got lost."""
+        found = []
+        for method, path, _, _, _, status in self.api.requests:
+            if not path.startswith('/channels'):
+                name = 'callback' if path.endswith('/callback') else 'followup' if method == 'POST' else method.lower()
+                found.append((name, status))
+        return found
+
+
+@contextlib.asynccontextmanager
+async def connect(bot, *, raises=(), refused=0, limits=None):
+    """`raises` are the types of the errors that end tasks of the bot. Discord refuses `refused` second responses."""
+    w = Discord(limits)
+    with no_errors_in_background(raises):
+        async with w.sockets, server(w.rest), w.sockets.running(bot, login=False):
+            await asyncio.wait_for(until(bot.is_ready), 10)
+            w.rest.expect(*[400] * refused)
+            yield w
+            await end()
+    w.api.assert_clean(*[40060] * refused)
+
+
+@pytest.mark.parametrize('fault', [None, 'drop', 'not json'])
+@pytest.mark.asyncio
+async def test_delete_after(fault):
+    bot = Bot()
+
+    @bot.hybrid_command()
+    async def work(ctx):
+        await ctx.send('bye', delete_after=0.2)
+
+    async with connect(bot) as w:
+        if fault is not None:
+            kind = (200, {'Content-Type': 'application/json'}, b'{') if fault == 'not json' else fault
+            w.rest.plans.extend(Fault(kind, only=('DELETE', '.*')) for _ in range(2))
+        w.interact(w.slash('work'))
+        await w.shows('bye')
+        await end()
+        assert [request for request in w.rest.requests if request.method == 'DELETE']
+        assert w.shown() == ([] if fault is None else ['bye'])
+        w.rest.plans.clear()  # aiohttp may send a deletion again by itself if the server hangs up
