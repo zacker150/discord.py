@@ -487,6 +487,19 @@ async def test_close_ends_the_pause_between_attempts(world, answer):
 
 
 @pytest.mark.asyncio
+async def test_close_ends_the_pause_after_clear(world):
+    world.delay = 1000.0
+    world.server.hosts[DEFAULT] = Plan(refuse=0)
+    client = world.client()
+    task = world.start(client)
+    await until(lambda: 'pause' in world.history, 'a pause')
+    await settle()
+
+    client.clear()  # the client is open, so the pause still belongs to it
+    await closed(client, task)
+
+
+@pytest.mark.asyncio
 async def test_cancelled_pause_is_forgotten(world):
     world.delay = 1000.0
     world.server.hosts[DEFAULT] = Plan(refuse=0)
