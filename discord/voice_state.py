@@ -240,6 +240,67 @@ class ConnectionFlowState(Enum):
     # fmt: on
 
 
+class VoiceEvents:
+    """Which channels and voice servers Discord has told us of.
+
+    A join or a move to another channel brings two events, one with the channel and one with the voice server, in
+    either order. Nothing in them says which belong together, but the first of one kind goes with the first of the
+    other, and so on. So it's enough to count them.
+    """
+
+    def __init__(self) -> None:
+        self.channel_id: Optional[int] = None
+        self.channels: int = 0
+        self.servers: int = 0
+        # For each leave of ours that Discord hasn't confirmed: how many servers had come when we asked to join again, or
+        # None if we haven't.
+        self.leaves: List[Optional[int]] = []
+        # How many servers came without a new channel, because the voice server changed: until we last left voice, and
+        # since then. Nothing in the events says so. We note it when move_to() is called and nothing of ours is on its way.
+        self.old_server_changes: int = 0
+        self.server_changes: int = 0
+
+    @property
+    def balance(self) -> int:
+        """Voice servers minus channels. Below 0, the server of the current channel is still to come."""
+        return self.servers - self.channels - self.old_server_changes
+
+    def add_channel(self, channel_id: int) -> None:
+        # Muting the bot, for example, brings an event for the same channel.
+        if channel_id != self.channel_id:
+            self.channel_id = channel_id
+            self.channels += 1
+
+    def add_server(self) -> None:
+        self.servers += 1
+
+    def ask_to_leave(self) -> None:
+        # Discord confirms only one of two leaves without a join between them.
+        if not self.leaves or self.leaves[-1] is not None:
+            self.leaves.append(None)
+
+    def ask_to_join(self) -> None:
+        if self.leaves:
+            self.leaves[-1] = self.servers
+
+    def join_failed(self) -> None:
+        if self.leaves:
+            self.leaves[-1] = None
+
+    def note_server_changes(self) -> None:
+        self.server_changes = max(self.balance, 0)
+
+    def leave(self) -> None:
+        # All events from before we left have come. A server that is still missing won't come any more. The server of the
+        # next join may have come too, but not before we asked for it. Between those bounds, we go by what we have noted.
+        servers_before_join = self.leaves.pop(0) if self.leaves else None
+        most = self.servers - self.channels
+        least = most if servers_before_join is None else servers_before_join - self.channels
+        self.old_server_changes = max(least, min(self.old_server_changes + self.server_changes, most))
+        self.server_changes = 0
+        self.channel_id = None
+
+
 class VoiceConnectionState:
     """Represents the internal state of a voice connection."""
 
@@ -297,6 +358,9 @@ class VoiceConnectionState:
         self._runner: Optional[asyncio.Task] = None
         # What ended the connection attempt that connect() waits for.
         self._connect_error: Optional[Exception] = None
+        self._events = VoiceEvents()
+        # The channel move_to() last asked for since we last left, or 0 if Discord may not have got that request.
+        self._requested_channel_id: Optional[int] = None
         self._socket_reader = SocketReader(self)
         self._socket_reader.start()
 
@@ -469,6 +533,7 @@ class VoiceConnectionState:
                 _log.debug('Ignoring a disconnect from before we joined.')
                 return
 
+            self._events.leave()
             self._disconnected.set()
             self._wake_waiters()
 
@@ -484,6 +549,7 @@ class VoiceConnectionState:
 
         channel_id = int(channel_id)
         self.session_id = data['session_id']
+        self._events.add_channel(channel_id)
 
         # we got the event while connecting
         if self.state in (ConnectionFlowState.set_guild_voice_state, ConnectionFlowState.got_voice_server_update):
@@ -531,6 +597,7 @@ class VoiceConnectionState:
             )
             return
 
+        self._events.add_server()
         self.token = token
         self.server_id = int(data['guild_id'])
         self.endpoint = endpoint
@@ -655,8 +722,13 @@ class VoiceConnectionState:
     async def _connect(self, reconnect: bool, timeout: float, self_deaf: bool, self_mute: bool, resume: bool) -> None:
         _log.info('Connecting to voice...')
 
-        async with time_limit(timeout):
-            await self._inner_connect(reconnect=reconnect, self_deaf=self_deaf, self_mute=self_mute, resume=resume)
+        try:
+            async with time_limit(timeout):
+                await self._inner_connect(reconnect=reconnect, self_deaf=self_deaf, self_mute=self_mute, resume=resume)
+        except asyncio.TimeoutError:
+            # Discord has ignored the leaves that it hasn't confirmed by now, because we weren't in voice.
+            self._events.leaves.clear()
+            raise
         _log.info('Voice connection complete.')
 
         if not self._runner:
@@ -770,27 +842,33 @@ class VoiceConnectionState:
             await self.disconnect(wait=True)
             return
 
-        previous_state = self.state
+        if channel.id != self.voice_client.channel.id:
+            if self.is_connected() and self._requested_channel_id in (None, self.voice_client.channel.id):
+                # Nothing of ours is on its way, so these servers came without a new channel.
+                self._events.note_server_changes()
 
-        if not self._closed and channel.id != self.voice_client.channel.id:
-            # this is only an outgoing ws request
-            # if it fails, nothing happens and nothing changes (besides self.state)
-            await self._move_to(channel)
-
-        last_state = self.state
-        try:
-            await self._wait_until(lambda: self._closed or self._connected_to(channel), timeout=timeout)
-        except asyncio.TimeoutError:
-            _log.warning('Timed out trying to move to channel %s in guild %s', channel.id, self.guild.id)
-            if self.state is last_state:
-                _log.debug('Reverting to previous state %s', previous_state.name)
-                self.state = previous_state
-            raise
+            self._requested_channel_id = channel.id
+            if self.state is ConnectionFlowState.disconnected:
+                # The next join takes us there. If we went ahead of it, it would change nothing and get no server.
+                self._update_voice_channel(channel.id)
+            else:
+                # Discord answers as it does when somebody else moves us, so that's how we follow. Until then we stay connected.
+                try:
+                    await self.voice_client.channel.guild.change_voice_state(channel=channel)
+                except BaseException:
+                    self._requested_channel_id = 0
+                    raise
+        await self._wait_until(lambda: self._closed or self._connected_to(channel), timeout=timeout)
         if self._closed:
             raise ClientException('Disconnected from voice while moving.')
 
     def _connected_to(self, channel: abc.Snowflake) -> bool:
-        return self.is_connected() and self.voice_client.channel.id == channel.id
+        # We hear of the channel and of its voice server separately, and stay connected to the old one meanwhile.
+        return (
+            self.is_connected()
+            and self.voice_client.channel.id == channel.id
+            and self._events.balance >= self._events.server_changes
+        )
 
     def wait(self, timeout: Optional[float] = None) -> bool:
         return self._connected.wait(timeout)
@@ -847,12 +925,20 @@ class VoiceConnectionState:
                 timer.cancel()
 
     async def _voice_connect(self, *, self_deaf: bool = False, self_mute: bool = False) -> None:
-        # The answer can arrive before sending the join returns.
         # Setting this unnecessarily will break reconnecting
         if self.state is ConnectionFlowState.disconnected:
+            if self.session_id is None:
+                # We haven't been in voice yet, so whatever came was for an earlier client.
+                self._events = VoiceEvents()
+            # The answer can arrive before sending the join returns.
+            self._events.ask_to_join()
             self.state = ConnectionFlowState.set_guild_voice_state
         channel = self.voice_client.channel
-        await channel.guild.change_voice_state(channel=channel, self_deaf=self_deaf, self_mute=self_mute)
+        try:
+            await channel.guild.change_voice_state(channel=channel, self_deaf=self_deaf, self_mute=self_mute)
+        except Exception:
+            self._events.join_failed()
+            raise
 
     async def _voice_disconnect(self) -> None:
         _log.info(
@@ -861,7 +947,10 @@ class VoiceConnectionState:
             self.voice_client.guild.id,
         )
         self.state = ConnectionFlowState.disconnected
+        # Discord has handled our earlier moves by the time it handles the next join.
+        self._requested_channel_id = None
         # The answer can arrive before sending this returns.
+        self._events.ask_to_leave()
         self._expecting_disconnect = True
         self._disconnected.clear()
         try:
@@ -1006,10 +1095,6 @@ class VoiceConnectionState:
                 await self._handshake_websocket()
         finally:
             await previous_ws.close()
-
-    async def _move_to(self, channel: abc.Snowflake) -> None:
-        await self.voice_client.channel.guild.change_voice_state(channel=channel)
-        self.state = ConnectionFlowState.set_guild_voice_state
 
     def _update_voice_channel(self, channel_id: int) -> None:
         channel = self.guild.get_channel(channel_id)

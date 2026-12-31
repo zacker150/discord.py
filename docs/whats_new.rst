@@ -129,7 +129,7 @@ validated for DAVE and emits a warning at import.
   before the voice state event. The client couldn't join the encrypted call there.
 - :meth:`VoiceClient.move_to` raises :exc:`asyncio.TimeoutError` when the move
   times out, as documented, and :exc:`ClientException` when the client gets
-  disconnected.
+  disconnected. The client stays connected until Discord has moved it.
 - :meth:`VoiceClient.disconnect` also stops a client that is connecting or
   reconnecting, and passes on a cancellation.
 - Cancelling ``channel.connect()`` disconnects the client. Being moved in the
