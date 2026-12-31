@@ -12,6 +12,7 @@ from fakes.clock import until
 from state_world import BIG, OTHER_SHARD, World
 
 GUILD_GAP = 0.5  # After this long without another guild, the client is ready
+MILLION = 1_000_000  # Members. The library waits 100 seconds for them.
 
 
 class Online(World):
@@ -68,3 +69,32 @@ async def test_guild_that_arrives_late():
         await w.answer(w.requests()[0])
         await w.until(w.client.is_ready)
         assert w.count('guild_available', 1) == w.count('guild_available', 2) == 1
+
+
+@pytest.mark.asyncio
+async def test_member_request_is_refused_once():
+    """As for a bot that restarts within 30 seconds."""
+    async with Online(1) as w:
+        await w.up(1, members=BIG)
+        await w.until(w.requests)
+        await w.rate_limited(w.requests()[0], 0.2)
+        await w.until(lambda: len(w.requests()) == 2)
+        await w.answer(w.requests()[1])
+        await w.until(w.client.is_ready)
+        assert w.client.get_guild(1).get_member(2)
+
+
+@pytest.mark.asyncio
+async def test_connection_is_lost_with_the_member_request():
+    async with Online(1) as w:
+        await w.up(1, members=MILLION)
+        await w.until(w.requests)
+        await w.flush()  # The client has sent the request, and goes on
+        clock.skip(30)
+        w.wire().conn.close(4000)
+        await w.server.flush()
+        await w.until(lambda: w.seen['resumed'] == 1 and w.requests())
+        assert len(w.requests()) == 1 and len(w.gateway.sessions) == 1
+        await w.answer(w.requests()[0])
+        await w.until(w.client.is_ready)
+        assert w.client.get_guild(1).get_member(2)
