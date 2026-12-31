@@ -766,6 +766,25 @@ async def test_a_move_that_leaves_the_old_socket_open():
         assert discord.served(vc)
 
 
+@pytest.mark.parametrize('when', ['before the first join', 'between two joins'])
+@fake_clock
+async def test_move_while_no_join_is_out(when):
+    async with Discord() as discord:
+        if when == 'between two joins':
+            discord.plan.append(4006)
+        joining = asyncio.ensure_future(outcome(discord.a.connect(timeout=4)))
+        if when == 'between two joins':
+            await soon(lambda: discord.ops == [A, None])
+            await quiet(discord)
+        else:
+            await soon(lambda: discord.registered is not None)
+            await asyncio.sleep(0.001)
+        moving = asyncio.ensure_future(outcome(discord.registered.move_to(discord.b, timeout=4)))
+        assert await joining is None
+        assert await moving is None
+        assert discord.served(discord.registered) and discord.channel == B
+
+
 @fake_clock
 async def test_cancel_move_anywhere():
     for count in range(30):
@@ -892,6 +911,33 @@ async def test_moving_on_from_a_channel_whose_server_is_still_to_come():
         await discord.deliver()
         await moving
         assert discord.served(vc)
+
+
+@pytest.mark.parametrize('order', ['BA12', 'B1A2', '1B2A', '12BA', '1BA2', 'B12A'])
+@fake_clock
+async def test_two_moves_in_a_row(order):
+    # Letters are state events, and digits server events.
+    async with Discord() as discord:
+        vc = await discord.a.connect(timeout=5)
+        discord.hold = True
+        away = asyncio.ensure_future(outcome(vc.move_to(discord.b, timeout=5)))
+        await settle()
+        back = asyncio.ensure_future(outcome(vc.move_to(discord.a, timeout=5)))
+        await settle()
+        events = dict(zip('B1A2', discord.pending))
+        for name in order:
+            discord.arrive(events[name])
+            await settle()
+        # If it had to join again, those answers come last.
+        discord.hold = False
+        await discord.deliver(len(discord.pending))
+        assert await back is None
+        assert isinstance(await away, (type(None), asyncio.TimeoutError))
+        await soon(lambda: discord.served(vc), 10)
+        assert discord.channel == A
+        # It knows where it stands, so the next move works as usual.
+        await vc.move_to(discord.b, timeout=5)
+        assert discord.served(vc) and discord.channel == B
 
 
 @pytest.mark.parametrize('first', ['state', 'server'])
@@ -1539,6 +1585,32 @@ async def test_an_older_move_does_not_override_a_newer_one(target):
         assert discord.served(vc)
 
 
+@fake_clock
+async def test_an_old_request_does_not_hide_a_move():
+    # move_to() chose the channel before the client left, so the other move is newer.
+    async with Discord(latency=0.05) as discord:
+        vc = await discord.a.connect(timeout=5)
+        await vc.move_to(discord.b, timeout=5)
+        await quiet(discord)
+        discord.closes_sockets = False
+        discord.gates['sent'].clear()
+        discord.ops.clear()
+        voice_state = discord.voice_state
+
+        async def move_first(*args):  # Discord moves the bot just before it handles the leave.
+            discord.voice_state = voice_state
+            discord.move(A)
+            await voice_state(*args)
+
+        discord.voice_state = move_first
+        discord.link.end(1006)
+        await soon(lambda: discord.ops == [None], 5)
+        await quiet(discord)
+        discord.gates['sent'].set()
+        await soon(lambda: discord.served(vc), 10)
+        assert discord.ops == [None, A]
+
+
 # --- pending --------------------------------------------------------------------
 
 
@@ -1758,6 +1830,39 @@ async def test_a_move_has_one_timeout():
             await asyncio.sleep(0.1)
             vc._connection.state = states[i % 2]
         assert moving.done()
+
+
+# --- channel --------------------------------------------------------------------
+
+
+@fake_clock
+async def test_a_second_move_is_not_undone():
+    async with Discord() as discord:
+        vc = await discord.a.connect(timeout=0.5)
+        discord.gates['open'].clear()
+        discord.move(B)
+        await soon(lambda: vc._connection.state.name == 'got_voice_server_update')
+        discord.ops.clear()
+        discord.move(A)
+        await asyncio.sleep(0.05)
+        discord.gates['open'].set()
+        await asyncio.sleep(0.3)
+        assert B not in discord.ops
+        assert discord.channel == A
+
+
+@fake_clock
+async def test_a_move_between_two_joins_is_not_undone():
+    async with Discord(latency=0.05) as discord:
+        discord.gates['handshake'].clear()
+        joining = asyncio.ensure_future(discord.a.connect(timeout=30))
+        await soon(lambda: discord.links)
+        discord.closes_sockets = False
+        discord.move(B)  # This makes the token invalid. The client hears of it only after it has left.
+        discord.gates['handshake'].set()
+        vc = await joining
+        assert discord.ops == [A, None, B]
+        assert discord.served(vc) and discord.channel == B
 
 
 # --- late -----------------------------------------------------------------------

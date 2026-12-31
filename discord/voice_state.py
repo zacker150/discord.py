@@ -513,33 +513,25 @@ class VoiceConnectionState:
         self.session_id = data['session_id']
         self._events.add_channel(channel_id)
 
+        # Whatever we're doing, the next join has to be for the channel we're in now.
+        moved = channel_id != self.voice_client.channel.id
+        if self.state is ConnectionFlowState.disconnected and self._requested_channel_id == self.voice_client.channel.id:
+            # This is from before we left, and move_to() has chosen the channel since then.
+            moved = False
+        if moved:
+            self._update_voice_channel(channel_id)
+
         # we got the event while connecting
-        if self.state in (ConnectionFlowState.set_guild_voice_state, ConnectionFlowState.got_voice_server_update):
-            if self.state is ConnectionFlowState.set_guild_voice_state:
-                self.state = ConnectionFlowState.got_voice_state_update
+        if self.state is ConnectionFlowState.set_guild_voice_state:
+            self.state = ConnectionFlowState.got_voice_state_update
 
-                # we moved ourselves
-                if channel_id != self.voice_client.channel.id:
-                    self._update_voice_channel(channel_id)
+        elif self.state is ConnectionFlowState.got_voice_server_update:
+            self.state = ConnectionFlowState.got_both_voice_updates
 
-            else:
-                self.state = ConnectionFlowState.got_both_voice_updates
-
-                # we were moved
-                if channel_id != self.voice_client.channel.id:
-                    self._update_voice_channel(channel_id)
-            return
-
-        if self.state is ConnectionFlowState.connected:
-            if channel_id != self.voice_client.channel.id:
-                self._update_voice_channel(channel_id)
-
-        elif self.state is not ConnectionFlowState.disconnected:
-            if channel_id != self.voice_client.channel.id:
+        elif self.state not in (ConnectionFlowState.connected, ConnectionFlowState.disconnected):
+            if moved:
                 # For some unfortunate reason we were moved during the connection flow
                 _log.info('Handling channel move while connecting...')
-
-                self._update_voice_channel(channel_id)
                 if self._events.balance < 0:
                     await self._start_over(ConnectionFlowState.got_voice_state_update)
                 else:  # The new voice server came first.
