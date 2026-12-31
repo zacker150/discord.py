@@ -57,7 +57,7 @@ asyncio.run(example())
 
 **The caller handles `enforce_nonce`.** The standalone channel handler checks nonce syntax and copies the nonce. Two identical posts create two messages and two events, even with `enforce_nonce=true`. A transport that promises deduplication must check its replay window before calling the handler.
 
-Mounting `Interactions` on the HTTP fake leaves their message stores separate. For a shared history, route message operations through one owner or pass the same `MessageStore` to the code that performs both sets of writes. Mounting alone does not share IDs or events.
+Mounting `Interactions` on the HTTP fake leaves their message stores separate. For a shared history, route message operations through one owner or pass the same `MessageStore` to the code that performs both sets of writes. Mounting alone does not share IDs or events. `Ids` passed to both shares the IDs, and `server.link(api.store, rest.store)` of the gateway fake sends the events of both to the bots.
 
 The mount calls `handle(method, path, query, body, now, files=None)`. Each key in `files` is the string index from a multipart field such as `files[0]`. The value is a pair of filename and bytes. Metadata may be omitted on a file-only create. When supplied, each attachment ID must refer to one part or a retained attachment. The byte length determines size. The parser owns wire limits, including the 25 MiB channel POST request limit. Message rules enforce each file's limit, default 20 MiB, with the event's `attachment_size_limit` taking precedence. The test loopback server disables the framework's 1 MiB default.
 
