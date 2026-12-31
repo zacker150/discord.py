@@ -1124,6 +1124,47 @@ def test_heartbeat_thread_ends_with_the_loop(monkeypatch, heartbeat_timeout):
         thread.join(10)
 
 
+# CloseCodeOverwritten: the close code is lost if the connection is already going down when the client reads it
+
+
+@pytest.fixture
+def end_of_stream_with_close(monkeypatch):
+    """The end of the stream arrives together with the close frame, as it can with TLS."""
+    receive = aiohttp.ClientWebSocketResponse.receive
+
+    async def receive_and_end(self, *args, **kwargs):
+        message = await receive(self, *args, **kwargs)
+        if message.type is aiohttp.WSMsgType.CLOSE:
+            self._response.connection.transport.close()
+        return message
+
+    monkeypatch.setattr(aiohttp.ClientWebSocketResponse, 'receive', receive_and_end)
+
+
+@pytest.mark.asyncio
+async def test_fatal_code_on_a_dying_connection_ends_start(world, end_of_stream_with_close):
+    client = world.client()
+    task, connection = await world.connected(client)
+    await hang_up(connection, 4004)
+
+    with pytest.raises(discord.ConnectionClosed) as caught:
+        await ended(task, 'start() to raise')
+    assert caught.value.code == 4004
+    assert client.is_closed()
+    assert world.history == [DEFAULT]
+
+
+@pytest.mark.asyncio
+async def test_expired_session_on_a_dying_connection_is_not_resumed(world, end_of_stream_with_close):
+    client = world.client()
+    task, connection = await world.connected(client)
+    await hang_up(connection, 4009)
+
+    second = await world.connection(2, logged_in=True)
+    assert (path(second), login(second)) == (DEFAULT, IDENTIFY)
+    await closed(client, task)
+
+
 # CloseCalledTwice: connect() calls the bot's own close() again after the bot closed itself
 
 
@@ -1191,6 +1232,19 @@ async def test_connection_that_worked_is_resumed_without_a_pause(world):
         assert connection.conn.data(RESUME)[0]['session_id'] == '1'
     assert world.history == [DEFAULT, RESUME_HOST, RESUME_HOST]
     await closed(client, task)
+
+
+@pytest.mark.parametrize('code', [4004, 4010, 4011, 4012, 4013])
+@pytest.mark.asyncio
+async def test_fatal_close_code_ends_start(world, code):
+    world.server.hosts[DEFAULT] = Plan(login=code)
+    client = world.client()
+
+    with pytest.raises(discord.ConnectionClosed) as caught:
+        await ended(world.start(client), 'start() to raise')
+    assert caught.value.code == code
+    assert client.is_closed()
+    assert world.history == [DEFAULT]
 
 
 @pytest.mark.asyncio

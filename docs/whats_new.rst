@@ -283,6 +283,8 @@ Connecting, reconnecting and closing:
   attempts. It could take up to 17 minutes.
 - Start a new session if Discord says that the old one has timed out or its sequence
   number is invalid (close codes 4009 and 4007). The client tried to resume it forever.
+- Notice Discord's close code if the connection is already going down. The client
+  reconnected after errors such as an invalid token.
 
 .. _vp2p7p1:
 
