@@ -58,6 +58,8 @@ class FakeClockLoop(asyncio.SelectorEventLoop):
         super().__init__()
         self._now = _advance(0, float(start))
         self.wall_offset = 0.0
+        # Real timers fire a little after their deadline. Exactly on time, code can wait for the date to pass forever.
+        self.late = 0.0
         self.errors = []
         self._tasks = weakref.WeakSet()
         self._conditions = {}
@@ -137,7 +139,7 @@ class FakeClockLoop(asyncio.SelectorEventLoop):
                 elapsed = (time.perf_counter_ns() - start) / 1e9
                 self._now = min(deadline, self.now + elapsed)
         else:
-            self._now = now
+            self._now = now + self.late if now > self.now else now
         # asyncio selects handles strictly below time() + _clock_resolution.
         if hasattr(math, 'ulp'):
             self._clock_resolution = math.ulp(self.now)

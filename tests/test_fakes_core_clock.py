@@ -12,6 +12,7 @@ import time
 
 import discord
 import pytest
+from discord.ext import tasks
 from hypothesis import given, settings, strategies as st
 
 from fakes.clock import FakeClockLoop, Hang, ThreadClock, UnsafeJump, fake_clock, run, settle, skip, until, wall
@@ -1146,3 +1147,26 @@ def test_wall():
     asyncio.run(scenario())
     assert time.time() > 1700000030
     assert discord.utils.datetime is datetime
+
+
+def test_late_timers():
+    """The daily loop runs again and again if its timer fires on time, since the date is then not past it."""
+    runs = []
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        loop.late = 1e-5
+
+        @tasks.loop(time=datetime.time(8, tzinfo=datetime.timezone.utc))
+        async def job():
+            runs.append(discord.utils.utcnow())
+
+        job.start()
+        await asyncio.sleep(49 * 3600)
+        job.cancel()
+        return loop.time()
+
+    start = datetime.datetime(2030, 1, 1, 7, tzinfo=datetime.timezone.utc)
+    end = run(scenario(), wall_start=start.timestamp(), patch_datetime=True)
+    assert end == pytest.approx(49 * 3600 + 1e-5, abs=1e-9)
+    assert [(at.day, at.hour, at.minute, at.second) for at in runs] == [(1, 8, 0, 0), (2, 8, 0, 0), (3, 8, 0, 0)]
