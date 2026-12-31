@@ -110,23 +110,105 @@ def test_update_can_replace_checks():
     assert test.checks == [other]
 
 
-@pytest.mark.parametrize('kind', [commands.command, commands.group])
+class Hooks:
+    """Hooks that write down when they run."""
+
+    def __init__(self):
+        self.calls = []
+        self.before, self.after, self.callback = map(self._step, ('before', 'after', 'callback'))
+
+    def _step(self, name):
+        async def step(ctx):
+            self.calls.append(name)
+
+        return step
+
+
+@pytest.mark.parametrize('kind', [commands.command, commands.group, commands.hybrid_command, commands.hybrid_group])
+@pytest.mark.parametrize('place', ['above', 'below', 'method'])
 @pytest.mark.asyncio
-async def test_update_keeps_hooks(kind):
-    calls = []
+async def test_update_keeps_hooks(kind, place):
+    hooks = Hooks()
 
-    @kind()
     async def test(ctx):
-        calls.append('callback')
+        await hooks.callback(ctx)
 
-    @test.before_invoke
-    async def before(ctx):
-        calls.append('before')
+    if place == 'below':
+        command = kind()(commands.before_invoke(hooks.before)(commands.after_invoke(hooks.after)(test)))
+    elif place == 'above':
+        command = commands.before_invoke(hooks.before)(commands.after_invoke(hooks.after)(kind()(test)))
+    else:
+        command = kind()(test)
+        command.before_invoke(hooks.before)
+        command.after_invoke(hooks.after)
 
-    @test.after_invoke
-    async def after(ctx):
-        calls.append('after')
+    command.update(help='new')
+    command.update(description='new')
+    await command.invoke(make_context())
+    assert hooks.calls == ['before', 'callback', 'after']
 
+
+@pytest.mark.asyncio
+async def test_update_keeps_a_hook_that_replaced_a_decorator():
+    old, new = Hooks(), Hooks()
+
+    @commands.command()
+    @commands.before_invoke(old.before)
+    async def test(ctx):
+        await new.callback(ctx)
+
+    test.before_invoke(new.before)
     test.update(help='new')
     await test.invoke(make_context())
-    assert calls == ['before', 'callback', 'after']
+    assert old.calls == []
+    assert new.calls == ['before', 'callback']
+
+
+@pytest.mark.asyncio
+async def test_update_keeps_hooks_of_a_cog():
+    calls = []
+
+    class Database(commands.Cog):
+        def __init__(self, name):
+            self.name = name
+
+        @commands.command()
+        async def test(self, ctx):
+            calls.append((self.name, 'callback'))
+
+        @test.before_invoke
+        async def connect(self, ctx):
+            calls.append((self.name, 'before'))
+
+        @test.after_invoke
+        async def close(self, ctx):
+            calls.append((self.name, 'after'))
+
+    one, two = Database('one'), Database('two')
+    for cog in (one, two):
+        await commands.Bot('!', intents=discord.Intents.none()).add_cog(cog)
+    one.test.update(help='new')
+    for cog in (one, two):
+        await cog.test.invoke(make_context())
+    assert calls == [(name, step) for name in ('one', 'two') for step in ('before', 'callback', 'after')]
+
+
+@pytest.mark.parametrize('fails', [False, True])
+@pytest.mark.asyncio
+async def test_update_while_a_command_runs_keeps_its_after_hook(fails):
+    hooks = Hooks()
+
+    @commands.command()
+    async def test(ctx):
+        test.update(help='new')
+        if fails:
+            raise ValueError
+
+    test.before_invoke(hooks.before)
+    test.after_invoke(hooks.after)
+    if fails:
+        with pytest.raises(commands.CommandInvokeError):
+            await test.invoke(make_context())
+    else:
+        await test.invoke(make_context())
+    assert hooks.calls == ['before', 'after']
