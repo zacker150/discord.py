@@ -25,11 +25,12 @@ DEALINGS IN THE SOFTWARE.
 from __future__ import annotations
 
 
-from typing import Any, Callable, Deque, Dict, Iterator, List, Optional, Union, Generic, TypeVar, TYPE_CHECKING
+from typing import Any, Callable, Deque, Dict, Iterator, List, Optional, Tuple, Union, Generic, TypeVar, TYPE_CHECKING
 from discord.enums import Enum
 from discord.abc import PrivateChannel
 from discord.errors import ClientException
 from discord.utils import MISSING
+import copy
 import time
 import asyncio
 import contextlib
@@ -121,9 +122,11 @@ class CooldownMapping(Generic[T_contra]):
         self._cooldown: Optional[Cooldown] = original
         self._type: Callable[[T_contra], Any] = type
 
-    def copy(self) -> CooldownMapping[T_contra]:
-        ret = CooldownMapping(self._cooldown, self._type)
-        ret._cache = self._cache.copy()
+    def copy(self) -> Self:
+        # Not with the constructor, since subclasses can have attributes and arguments of their own
+        ret = copy.copy(self)
+        ret._cooldown = copy.copy(self._cooldown)
+        ret._cache = {k: copy.copy(v) for k, v in self._cache.items()}
         return ret
 
     @property
@@ -183,11 +186,6 @@ class DynamicCooldownMapping(CooldownMapping[T_contra]):
     ) -> None:
         super().__init__(None, type)
         self._factory: Callable[[T_contra], Optional[Cooldown]] = factory
-
-    def copy(self) -> DynamicCooldownMapping[T_contra]:
-        ret = DynamicCooldownMapping(self._factory, self._type)
-        ret._cache = self._cache.copy()
-        return ret
 
     @property
     def valid(self) -> bool:
@@ -305,7 +303,16 @@ class MaxConcurrency:
             raise TypeError(f"max_concurrency 'per' must be of type BucketType not {type(per)!r}")
 
     def copy(self) -> Self:
-        return self.__class__(self.number, per=self.per, wait=self.wait)
+        """Returns a limiter without taken slots.
+
+        Attributes of a subclass are shared with the original, not copied. If one of them counts
+        uses, for example a semaphore, the subclass has to override this method and replace it.
+        """
+        # See CooldownMapping.copy
+        ret = copy.copy(self)
+        ret._mapping = {}
+        ret._slots = {}
+        return ret
 
     def __repr__(self) -> str:
         return f'<MaxConcurrency per={self.per!r} number={self.number} wait={self.wait}>'
@@ -411,3 +418,31 @@ class MaxConcurrency:
     def _forget_unused(self, key: Any, sem: _Semaphore) -> None:
         if sem.value >= self.number and self._mapping.get(key) is sem:
             del self._mapping[key]
+
+
+LimiterT = TypeVar('LimiterT', CooldownMapping[Any], MaxConcurrency)
+
+# The originals and copies by the id of the original, while a group or the commands of a cog are copied
+_copied_limiters: contextvars.ContextVar[Optional[Dict[int, Tuple[Any, Any]]]] = contextvars.ContextVar(
+    'discord_ext_commands_copied_limiters', default=None
+)
+
+
+@contextlib.contextmanager
+def _share_limiters() -> Iterator[None]:
+    """Commands that were given the same limiter share it. Lets their copies share one copy of it."""
+    copied = _copied_limiters.get()
+    token = _copied_limiters.set({} if copied is None else copied)
+    try:
+        yield
+    finally:
+        _copied_limiters.reset(token)
+
+
+def _copy_limiter(limiter: LimiterT) -> LimiterT:
+    copied = _copied_limiters.get()
+    if copied is None:
+        return limiter.copy()
+    if id(limiter) not in copied:
+        copied[id(limiter)] = limiter, limiter.copy()
+    return copied[id(limiter)][1]

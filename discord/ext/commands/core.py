@@ -60,8 +60,10 @@ from .cooldowns import (
     CooldownMapping,
     DynamicCooldownMapping,
     MaxConcurrency,
+    _copy_limiter,
     _invocation,
     _run_as,
+    _share_limiters,
     _Slot,
 )
 from .errors import *
@@ -739,10 +741,9 @@ class Command(_BaseCommand, Generic[CogT, P, T]):
         other.extras = self.extras
         if self.checks != other.checks:
             other.checks = self.checks.copy()
-        if self._buckets.valid and not other._buckets.valid:
-            other._buckets = self._buckets.copy()
-        if self._max_concurrency and self._max_concurrency != other._max_concurrency:
-            other._max_concurrency = self._max_concurrency.copy()
+        # Even if there are none, since update can have removed those that the command was created with
+        other._buckets = _copy_limiter(self._buckets)
+        other._max_concurrency = self._max_concurrency and _copy_limiter(self._max_concurrency)
 
         try:
             other.on_error = self.on_error
@@ -766,7 +767,14 @@ class Command(_BaseCommand, Generic[CogT, P, T]):
             kw = kwargs.copy()
             kw.update(self.__original_kwargs__)
             copy = self.__class__(self.callback, **kw)
-            return self._ensure_assignment_on_copy(copy)
+            buckets, max_concurrency = copy._buckets, copy._max_concurrency
+            copy = self._ensure_assignment_on_copy(copy)
+            # What the command was not created with and does not have comes from kwargs
+            if not self._buckets.valid and 'cooldown' not in self.__original_kwargs__:
+                copy._buckets = _copy_limiter(buckets)
+            if self._max_concurrency is None and 'max_concurrency' not in self.__original_kwargs__:
+                copy._max_concurrency = max_concurrency and _copy_limiter(max_concurrency)
+            return copy
         else:
             return self.copy()
 
@@ -1742,9 +1750,10 @@ class Group(GroupMixin[CogT], Command[CogT, P, T]):
         :class:`Group`
             A new instance of this group.
         """
-        ret = super().copy()
-        for cmd in self.commands:
-            ret.add_command(cmd.copy())
+        with _share_limiters():
+            ret = super().copy()
+            for cmd in self.commands:
+                ret.add_command(cmd.copy())
         return ret
 
     async def invoke(self, ctx: Context[BotT], /) -> None:

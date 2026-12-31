@@ -545,6 +545,7 @@ def _keep_checks(old: Optional[HybridAppCommand[Any, Any, Any]], new: Optional[H
     """Command.update makes a new app command. Decorators above the command and add_check can have changed the old one."""
     if old is not None and new is not None:
         new.checks = old.checks
+        new._cooldowns = old._cooldowns
 
 
 class HybridCommand(Command[CogT, P, T]):

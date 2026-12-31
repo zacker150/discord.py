@@ -2903,6 +2903,568 @@ async def test_update_does_not_replace_the_limits_of_decorators_below():
     assert bot.error_types == [commands.MaxConcurrencyReached, commands.CommandOnCooldown]
 
 
+# Copies, for example for each instance of a cog
+
+
+class Limited(commands.Cog):
+    @commands.command()
+    @commands.max_concurrency(1)
+    async def slot_below(self, ctx):
+        await ctx.bot.body(ctx)
+
+    @commands.max_concurrency(1)
+    @commands.command()
+    async def slot_above(self, ctx):
+        await ctx.bot.body(ctx)
+
+    @commands.command()
+    @commands.cooldown(1, 60, BucketType.user)
+    async def user_below(self, ctx):
+        await ctx.bot.body(ctx)
+
+    @commands.cooldown(1, 60, BucketType.user)
+    @commands.command()
+    async def user_above(self, ctx):
+        await ctx.bot.body(ctx)
+
+    @commands.command()
+    @commands.cooldown(1, 60)
+    async def global_below(self, ctx):
+        await ctx.bot.body(ctx)
+
+    @commands.cooldown(1, 60)
+    @commands.command()
+    async def global_above(self, ctx):
+        await ctx.bot.body(ctx)
+
+
+@pytest.mark.parametrize('name', [command.name for command in Limited.__cog_commands__])
+@pytest.mark.asyncio
+async def test_cog_instances_have_their_own_limits(name):
+    for _ in range(2):
+        bot = await FakeBot.create()
+        await bot.add_cog(Limited())
+        for _ in range(2):
+            await invoke(bot, 'text', name, 1)
+        assert bot.order == [1]
+
+
+def test_copies_have_their_own_limits():
+    first, second = Limited(), Limited()
+    first.slot_below.update(help='new')
+    first.global_below.update(help='new')
+    for name in ('slot_below', 'slot_above', 'global_below', 'global_above'):
+        original = getattr(first, name)
+        copies = [
+            getattr(Limited, name),
+            original,
+            getattr(second, name),
+            original.copy(),
+            original.copy(),
+            original.copy().copy(),
+        ]
+        assert len({id(copy._buckets) for copy in copies}) == len(copies)
+        assert len({id(copy._buckets._cooldown) for copy in copies if copy._buckets.valid}) in (0, len(copies))
+        assert len({id(copy._max_concurrency) for copy in copies if copy._max_concurrency}) in (0, len(copies))
+
+
+class LabelledLimiter(commands.MaxConcurrency):
+    """Its constructor can be called like the one of the base class, but then the label is lost."""
+
+    def __init__(self, number, *, per, wait, label='default'):
+        super().__init__(number, per=per, wait=wait)
+        self.label = label
+
+
+class LabelledMapping(commands.CooldownMapping):
+    def __init__(self, original, type, *, label='default'):
+        super().__init__(original, type)
+        self.label = label
+
+
+class LabelledDynamicMapping(commands.DynamicCooldownMapping):
+    """Its constructor cannot be called like the one of the base class."""
+
+    def __init__(self, label):
+        super().__init__(lambda ctx: None, BucketType.user)
+        self.label = label
+
+
+def test_copies_of_limiter_subclasses_keep_their_attributes():
+    class Cog(commands.Cog):
+        @commands.command(
+            max_concurrency=LabelledLimiter(2, per=BucketType.user, wait=True, label='x'),
+            cooldown=LabelledMapping(commands.Cooldown(1, 60), BucketType.user, label='x'),
+        )
+        async def fixed(self, ctx): ...
+
+        @commands.command(cooldown=LabelledDynamicMapping('x'))
+        async def dynamic(self, ctx): ...
+
+    first, second = Cog(), Cog()
+    for a, b, cls in (
+        (first.fixed._max_concurrency, second.fixed._max_concurrency, LabelledLimiter),
+        (first.fixed._buckets, second.fixed._buckets, LabelledMapping),
+        (first.dynamic._buckets, second.dynamic._buckets, LabelledDynamicMapping),
+    ):
+        assert a is not b
+        assert type(a) is type(b) is cls
+        assert a.label == b.label == 'x'
+    limiters = first.fixed._max_concurrency, second.fixed._max_concurrency
+    assert [(limiter.number, limiter.per, limiter.wait) for limiter in limiters] == [(2, BucketType.user, True)] * 2
+    assert limiters[0]._mapping is not limiters[1]._mapping
+    assert limiters[0]._slots is not limiters[1]._slots
+    assert first.fixed._buckets._cache is not second.fixed._buckets._cache
+    assert first.fixed._buckets._cooldown is not second.fixed._buckets._cooldown
+
+
+def test_limiter_subclasses_can_override_copy():
+    class Limiter(commands.MaxConcurrency):
+        def copy(self):
+            return self
+
+    class Mapping(commands.CooldownMapping):
+        def copy(self):
+            return self
+
+    limiter = Limiter(1, per=BucketType.default, wait=False)
+    mapping = Mapping(commands.Cooldown(1, 60), BucketType.default)
+
+    class Cog(commands.Cog):
+        @commands.command(max_concurrency=limiter, cooldown=mapping)
+        async def work(self, ctx): ...
+
+    for command in (Cog().work, Cog().work.copy()):
+        assert command._max_concurrency is limiter
+        assert command._buckets is mapping
+
+
+@pytest.mark.parametrize('place', ['above', 'below', 'as an argument'])
+def test_limits_of_a_command_beat_command_attrs(place):
+    cooldown = commands.CooldownMapping.from_cooldown(5, 3, BucketType.guild)
+    limiter = commands.MaxConcurrency(3, per=BucketType.guild, wait=False)
+    attributes = {
+        'cooldown': commands.CooldownMapping.from_cooldown(1, 100, BucketType.user),
+        'max_concurrency': commands.MaxConcurrency(7, per=BucketType.default, wait=False),
+        'help': 'of the cog',
+    }
+
+    def limit(x):
+        return commands.cooldown(5, 3, BucketType.guild)(commands.max_concurrency(3, BucketType.guild)(x))
+
+    async def own(self, ctx): ...
+
+    if place == 'above':
+        command = limit(commands.command(help='own')(own))
+    elif place == 'below':
+        command = commands.command(help='own')(limit(own))
+    else:
+        command = commands.command(help='own', cooldown=cooldown, max_concurrency=limiter)(own)
+
+    class Cog(commands.Cog, command_attrs=attributes):
+        work = command
+
+        @commands.command()
+        async def plain(self, ctx): ...
+
+    def limits(command):
+        bucket = command._buckets._cooldown
+        return command.help, bucket.rate, bucket.per, command._buckets.type, command._max_concurrency.number
+
+    cog = Cog()
+    # A command's own help beats the one of the cog, too
+    assert limits(cog.own) == ('own', 5, 3, BucketType.guild, 3)
+    assert limits(cog.plain) == ('of the cog', 1, 100, BucketType.user, 7)
+
+
+@pytest.mark.parametrize('within', ['copy', 'cog', 'cog with command_attrs'])
+def test_copies_do_not_have_limits_that_update_removed(within):
+    async def callback(self, ctx): ...
+
+    command = commands.command(
+        cooldown=commands.CooldownMapping.from_cooldown(1, 60, BucketType.user),
+        max_concurrency=commands.MaxConcurrency(1, per=BucketType.user, wait=False),
+    )(callback)
+    command.update(cooldown=None, max_concurrency=None)
+    if within == 'copy':
+        copied = command.copy()
+    else:
+        attributes = {'hidden': True} if within == 'cog with command_attrs' else {}
+
+        class Cog(commands.Cog, command_attrs=attributes):
+            work = command
+
+        copied = Cog().callback
+        assert copied.hidden == bool(attributes)
+    assert copied is not command
+    assert copied._max_concurrency is None
+    assert not copied._buckets.valid
+
+
+@pytest.mark.parametrize('limit', ['cooldown', 'max_concurrency'])
+@pytest.mark.asyncio
+async def test_commands_of_a_copied_group_go_on_sharing_a_limit(limit):
+    if limit == 'cooldown':
+        shared = {limit: commands.CooldownMapping.from_cooldown(1, 60, BucketType.default)}
+        error = commands.CommandOnCooldown
+    else:
+        shared = {limit: commands.MaxConcurrency(1, per=BucketType.default, wait=False)}
+        error = commands.MaxConcurrencyReached
+    first, second = await FakeBot.create(), await FakeBot.create()
+
+    async def callback(ctx):
+        await ctx.bot.body(ctx)
+
+    group = first.group(name='group', invoke_without_command=True, **shared)(callback)
+    group.command(name='child', aliases=['alias'], **shared)(callback)
+    nested = group.group(name='nested', invoke_without_command=True)(callback)
+    nested.command(name='child', **shared)(callback)
+    second.add_command(group.copy())
+    # The two groups do not limit each other
+    for bot in (first, second):
+        await invoke(bot, 'text', 'group nested child', 1)
+        await invoke(bot, 'text', 'group nested', 2)
+        for user, name in ((3, 'group'), (4, 'group child')):
+            await invoke(bot, 'text', name, user)
+        assert bot.running == {1, 2}
+        assert bot.error_types == [error, error]
+
+
+def test_limiters_that_are_gone_do_not_share_a_copy():
+    from discord.ext.commands.cooldowns import _copy_limiter, _share_limiters
+
+    with _share_limiters():
+        # Python can give the next one the id of the last one
+        copies = [_copy_limiter(commands.MaxConcurrency(1, per=BucketType.default, wait=False)) for _ in range(3)]
+    assert len({id(copy) for copy in copies}) == 3
+
+
+def test_limit_that_commands_share_is_copied_once():
+    class Limiter(commands.MaxConcurrency):
+        copies = 0
+
+        def copy(self):
+            Limiter.copies += 1
+            return super().copy()
+
+    async def callback(ctx): ...
+
+    limiter = Limiter(1, per=BucketType.default, wait=False)
+    group = commands.Group(callback, name='group', max_concurrency=limiter)
+    for name in ('first', 'second'):
+        group.command(name=name, max_concurrency=limiter)(callback)
+    group.copy()
+    assert Limiter.copies == 1
+
+
+def test_group_with_a_renamed_command_can_be_copied():
+    async def callback(ctx): ...
+
+    group = commands.Group(callback, name='group')
+    command = commands.Command(
+        callback, name='old', max_concurrency=commands.MaxConcurrency(1, per=BucketType.user, wait=False)
+    )
+    command.name = 'new'
+    group.add_command(command)
+    # A copy has the name that the command was created with
+    (copied,) = group.copy().commands
+    assert copied.name == 'old'
+    assert copied._max_concurrency is not command._max_concurrency
+
+
+@pytest.mark.asyncio
+async def test_commands_can_share_a_cooldown_on_purpose():
+    cooldown = commands.CooldownMapping.from_cooldown(1, 60, BucketType.user)
+    attributes = {'cooldown': commands.CooldownMapping.from_cooldown(1, 60, BucketType.user)}
+
+    class Arguments(commands.Cog):
+        @commands.command(cooldown=cooldown)
+        async def first(self, ctx):
+            await ctx.bot.body(ctx)
+
+        @commands.command(cooldown=cooldown)
+        async def second(self, ctx):
+            await ctx.bot.body(ctx)
+
+    class Attributes(commands.Cog, command_attrs=attributes):
+        @commands.command()
+        async def first(self, ctx):
+            await ctx.bot.body(ctx)
+
+        @commands.command()
+        async def second(self, ctx):
+            await ctx.bot.body(ctx)
+
+        @commands.command(cooldown=None)
+        async def free(self, ctx):
+            ctx.bot.order.append('free')
+
+    for cog in (Arguments, Attributes, Arguments, Attributes):
+        bot = await FakeBot.create()
+        await bot.add_cog(cog())
+        for name in ('first', 'second'):
+            await invoke(bot, 'text', name, 1)
+        assert bot.order == [1]
+        if cog is Attributes:
+            for _ in range(2):
+                await invoke(bot, 'text', 'free', 1)
+            assert bot.order == [1, 'free', 'free']
+
+
+@pytest.mark.parametrize('given', ['as an argument', 'with command_attrs'])
+@pytest.mark.asyncio
+async def test_commands_can_share_a_slot_on_purpose(given):
+    limiter = commands.MaxConcurrency(1, per=BucketType.default, wait=False)
+    in_class, in_command = (
+        ({'command_attrs': {'max_concurrency': limiter}}, {})
+        if given == 'with command_attrs'
+        else ({}, {'max_concurrency': limiter})
+    )
+
+    class Cog(commands.Cog, **in_class):
+        @commands.command(**in_command)
+        async def first(self, ctx):
+            await ctx.bot.body(ctx)
+
+        @commands.command(**in_command)
+        async def second(self, ctx):
+            await ctx.bot.body(ctx)
+
+    # The instances of the cog do not share it
+    for _ in range(2):
+        bot = await FakeBot.create()
+        await bot.add_cog(Cog())
+        await invoke(bot, 'text', 'first', 1)
+        await invoke(bot, 'text', 'second', 2)
+        assert bot.running == {1}
+        assert bot.error_types == [commands.MaxConcurrencyReached]
+
+
+@pytest.mark.asyncio
+async def test_copy_of_a_command_outside_of_cogs_has_its_own_slots():
+    first, second = await FakeBot.create(), await FakeBot.create()
+
+    @first.command()
+    @commands.max_concurrency(1)
+    async def work(ctx):
+        await ctx.bot.body(ctx)
+
+    second.add_command(work.copy())
+    for bot in (first, second):
+        await invoke(bot, 'text', 'work', 1)
+        assert bot.running == {1}
+
+
+@pytest.mark.asyncio
+async def test_copy_of_a_command_counts_its_own_uses():
+    first, second = await FakeBot.create(), await FakeBot.create()
+
+    @first.command()
+    @commands.cooldown(2, 60, BucketType.user)
+    async def work(ctx):
+        ctx.bot.order.append(ctx.author.id)
+
+    # The copy begins with the use before it, and knows nothing about later ones
+    await invoke(first, 'text', 'work', 1)
+    second.add_command(work.copy())
+    for bot in (first, second):
+        for _ in range(2):
+            await invoke(bot, 'text', 'work', 1)
+        assert bot.error_types == [commands.CommandOnCooldown]
+    assert first.order == [1, 1]
+    assert second.order == [1]
+
+
+# app_commands.checks.cooldown
+
+
+limited = app_commands.checks.cooldown(1, 60)
+
+
+async def use(interaction):
+    interaction.client.order.append(interaction.command.qualified_name)
+
+
+class Nested(app_commands.Group, name='nested', description='...'):
+    @app_commands.command(description='...')
+    @limited
+    async def child(self, interaction):
+        await use(interaction)
+
+
+class AppLimited(commands.Cog):
+    __hash__ = None  # type: ignore
+    group = app_commands.Group(name='group', description='...')
+    nested = Nested()
+
+    def __init__(self):
+        self.made = app_commands.Command(name='made', description='...', callback=self.for_command)
+        self.menu = app_commands.ContextMenu(name='menu', callback=self.for_menu)
+
+    @app_commands.command(description='...')
+    @limited
+    async def plain(self, interaction):
+        await use(interaction)
+
+    @group.command(description='...')
+    @limited
+    async def child(self, interaction):
+        await use(interaction)
+
+    @commands.hybrid_command(description='...')
+    @limited
+    async def hybrid(self, ctx):
+        await use(ctx.interaction)
+
+    @commands.hybrid_group(fallback='main', description='...')
+    @limited
+    async def bridge(self, ctx):
+        await use(ctx.interaction)
+
+    @bridge.command(description='...')
+    @limited
+    async def part(self, ctx):
+        await use(ctx.interaction)
+
+    @limited
+    async def for_command(self, interaction):
+        await use(interaction)
+
+    @limited
+    async def for_menu(self, interaction, user: discord.User):
+        await use(interaction)
+
+
+class AppLimitedGroup(commands.GroupCog, group_name='grouped', group_description='...'):
+    @app_commands.command(description='...')
+    @limited
+    async def one(self, interaction):
+        await use(interaction)
+
+    @app_commands.command(description='...')
+    @limited
+    async def two(self, interaction):
+        await use(interaction)
+
+
+@pytest.mark.asyncio
+async def test_app_command_cooldown_is_shared_within_a_cog_instance():
+    names = ['plain', 'group child', 'nested child', 'hybrid', 'bridge main', 'bridge part', 'made', 'menu']
+    for cog in (AppLimited(), AppLimited(), AppLimitedGroup(), AppLimitedGroup()):
+        bot = await FakeBot.create()
+        await bot.add_cog(cog)
+        mine = ['grouped one', 'grouped two']
+        if isinstance(cog, AppLimited):
+            bot.tree.add_command(cog.made)
+            bot.tree.add_command(cog.menu)
+            mine = names
+        # Each user begins with another command and then tries all of them
+        for user, name in enumerate(mine):
+            for other in mine[user:] + mine[:user]:
+                await invoke(bot, 'slash', other, user + 1, target=1 if other == 'menu' else None)
+        assert bot.order == mine
+
+
+@pytest.mark.asyncio
+async def test_app_commands_of_a_cog_have_their_own_cooldowns():
+    class Cog(commands.Cog):
+        @app_commands.command(description='...')
+        @app_commands.checks.cooldown(1, 60)
+        async def first(self, interaction):
+            await use(interaction)
+
+        @app_commands.command(description='...')
+        @app_commands.checks.cooldown(1, 60)
+        async def second(self, interaction):
+            await use(interaction)
+
+    bot = await FakeBot.create()
+    await bot.add_cog(Cog())
+    for name in ('first', 'second', 'first', 'second'):
+        await invoke(bot, 'slash', name, 1)
+    assert bot.order == ['first', 'second']
+
+
+def test_copy_of_an_app_command_without_its_cog_has_no_cooldown_state():
+    class Cog(commands.Cog):
+        @app_commands.command(description='...')
+        async def work(self, interaction): ...
+
+    cog = Cog()
+    assert cog.work._cooldowns is cog.__discord_app_commands_cooldowns__
+    copied = cog.work._copy_with(parent=None, binding=None, bindings={cog: None}, set_on_binding=False)
+    assert copied.binding is None
+    assert copied._cooldowns is None
+
+
+@pytest.mark.asyncio
+async def test_updated_hybrid_command_that_is_added_again_keeps_the_cooldown_of_its_app_command():
+    bot = await FakeBot.create()
+    await bot.add_cog(AppLimited())
+    command = bot.get_command('hybrid')
+    await invoke(bot, 'slash', 'hybrid', 1)
+    command.update(help='new')
+    bot.remove_command('hybrid')
+    bot.add_command(command)
+    assert bot.tree.get_command('hybrid') is command.app_command
+    await invoke(bot, 'slash', 'hybrid', 1)
+    assert bot.order == ['hybrid']
+
+
+@pytest.mark.asyncio
+async def test_updated_hybrid_group_that_is_added_again_keeps_the_cooldown_of_its_fallback():
+    class Cog(commands.Cog):
+        @commands.hybrid_group(fallback='run')
+        @app_commands.checks.cooldown(1, 60)
+        async def work(self, ctx):
+            ctx.bot.order.append(ctx.author.id)
+
+    bot = await FakeBot.create()
+    cog = Cog()
+    await bot.add_cog(cog)
+    await invoke(bot, 'slash', 'work run', 1)
+    cog.work.update(help='new')
+    bot.remove_command('work')
+    bot.add_command(cog.work)
+    await invoke(bot, 'slash', 'work run', 1)
+    assert bot.order == [1]
+
+
+@pytest.mark.asyncio
+async def test_app_command_cooldown_is_shared_outside_of_cogs():
+    bot = await FakeBot.create()
+    check = app_commands.checks.cooldown(1, 60)
+    for name in ('first', 'second'):
+
+        @bot.tree.command(name=name, description='...')
+        @check
+        async def work(interaction):
+            await use(interaction)
+
+    for name in ('first', 'second'):
+        await invoke(bot, 'slash', name, 1)
+    assert bot.order == ['first']
+
+
+@pytest.mark.asyncio
+async def test_app_command_cooldown_does_not_keep_removed_cogs():
+    class Cog(commands.Cog):
+        @app_commands.command(description='...')
+        @app_commands.checks.cooldown(1, 60)
+        async def work(self, interaction):
+            await use(interaction)
+
+    bot = await FakeBot.create()
+    await bot.add_cog(Cog())
+    cog = weakref.ref(bot.get_cog('Cog'))
+    await invoke(bot, 'slash', 'work', 1)
+    assert bot.order == ['work']
+    await bot.remove_cog('Cog')
+    await settle()
+    gc.collect()
+    assert cog() is None
+
+
 @pytest.mark.asyncio
 async def test_limiter_accepts_other_objects():
     # They have what the key needs, but cannot be referenced weakly

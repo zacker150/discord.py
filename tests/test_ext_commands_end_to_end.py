@@ -9,6 +9,7 @@ import asyncio
 import contextlib
 import time
 
+from discord import app_commands
 from discord.ext import commands
 import pytest
 
@@ -321,3 +322,46 @@ async def test_update_keeps_the_limits(kind, limiter):
         app.invoke(kind, 'work', 2)
         await app.replied('MaxConcurrencyReached 2' if limiter == 'max_concurrency' else 'CommandOnCooldown 2')
         await app.finish(1)
+
+
+class Tools(commands.Cog):
+    @commands.hybrid_command()
+    @commands.max_concurrency(1)
+    async def slot(self, ctx):
+        await ctx.bot.work(ctx)
+
+    @commands.hybrid_command()
+    @commands.cooldown(1, 60)
+    async def cooldown(self, ctx):
+        await say(ctx, 'start')
+
+    @app_commands.command(description='...')
+    @app_commands.checks.cooldown(1, 60)
+    async def app_cooldown(self, interaction):
+        await say(interaction, 'start')
+
+
+@pytest.mark.parametrize(
+    'kind, name, error',
+    [
+        ('text', 'slot', 'MaxConcurrencyReached'),
+        ('slash', 'slot', 'MaxConcurrencyReached'),
+        ('text', 'cooldown', 'CommandOnCooldown'),
+        ('slash', 'cooldown', 'CommandOnCooldown'),
+        ('slash', 'app_cooldown', 'CommandOnCooldown'),
+    ],
+)
+@pytest.mark.asyncio
+async def test_two_bots_with_the_same_cog_do_not_limit_each_other(kind, name, error):
+    bots = Bot(), Bot()
+    for bot in bots:
+        await bot.add_cog(Tools())
+    async with discord_with(*bots) as apps:
+        for app in apps:
+            app.invoke(kind, name, 1)
+            await app.replied('start 1')
+            app.invoke(kind, name, 1)
+            await app.replied(f'{error} 1')
+        if name == 'slot':
+            for app in apps:
+                await app.finish(1)

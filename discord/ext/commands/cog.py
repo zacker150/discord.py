@@ -48,6 +48,7 @@ from typing import (
 )
 
 from ._types import _BaseCommand, BotT, MaybeCoro
+from .cooldowns import _share_limiters
 
 if TYPE_CHECKING:
     from typing_extensions import Self
@@ -293,17 +294,22 @@ class Cog(metaclass=CogMeta):
     __discord_app_commands_error_handler__: Optional[
         Callable[[discord.Interaction, app_commands.AppCommandError], Coroutine[Any, Any, None]]
     ]
+    __discord_app_commands_cooldowns__: Dict[Any, Any]
 
     def __new__(cls, *args: Any, **kwargs: Any) -> Self:
         # For issue 426, we need to store a copy of the command objects
         # since we modify them to inject `self` to them.
         # To do this, we need to interfere with the Cog creation process.
         self = super().__new__(cls)
+        # app_commands.checks.cooldown keeps its state here: each instance of the cog has its own,
+        # and the commands of one instance share it if they have the same check
+        self.__discord_app_commands_cooldowns__ = {}
         cmd_attrs = cls.__cog_settings__
 
         # Either update the command with the cog provided defaults or copy it.
         # r.e type ignore, type-checker complains about overriding a ClassVar
-        self.__cog_commands__ = tuple(c._update_copy(cmd_attrs) for c in cls.__cog_commands__)  # type: ignore
+        with _share_limiters():
+            self.__cog_commands__ = tuple(c._update_copy(cmd_attrs) for c in cls.__cog_commands__)  # type: ignore
 
         lookup = {cmd.qualified_name: cmd for cmd in self.__cog_commands__}
 
