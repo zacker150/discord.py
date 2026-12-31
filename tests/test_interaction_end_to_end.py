@@ -150,6 +150,24 @@ async def test_error_message_arrives_after_a_lost_defer(fault):
         assert w.requests() == [('callback', 200), ('callback', 400), ('followup', 200)]
 
 
+@pytest.mark.asyncio
+async def test_command_carries_on_if_the_library_defers_twice():
+    bot = Bot()
+
+    @bot.hybrid_command()
+    async def work(ctx):
+        await ctx.defer()
+        await ctx.send('the answer')
+
+    async with connect(bot, refused=1) as w:
+        w.rest.plans.append(Fault(502, after=True))
+        w.interact(w.slash('work'))
+        await w.shows('the answer')
+        await end()
+        assert bot.heard == []
+        assert w.requests() == [('callback', 200), ('callback', 400), ('followup', 200)]
+
+
 @pytest.mark.parametrize('private', [False, True])
 @pytest.mark.asyncio
 async def test_helper_that_defers_while_the_command_answers(private):

@@ -857,7 +857,7 @@ class Context(discord.abc.Messageable, Generic[BotT]):
         """
 
         if self.interaction:
-            await self.interaction.response.defer(ephemeral=ephemeral)
+            await _defer(self.interaction.response, ephemeral=ephemeral)
 
     @overload
     async def send(
