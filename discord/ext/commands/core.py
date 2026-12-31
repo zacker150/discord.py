@@ -270,17 +270,19 @@ def wrap_callback(coro: Callable[P, Coro[T]], /) -> Callable[P, Coro[Optional[T]
 class _Invocation:
     """One invocation of a command. It owns one max_concurrency slot, and gives it back at the end if nobody did before."""
 
-    __slots__ = ('command', 'ctx', 'slot', 'acquiring', 'releasing', '_previous')
+    __slots__ = ('command', 'ctx', 'message', 'slot', 'acquiring', 'releasing', '_previous')
 
     def __init__(self, command: Command[Any, ..., Any], ctx: Context[Any]) -> None:
         # None after the end, since tasks that were started meanwhile keep the invocation
         self.command: Optional[Command[Any, ..., Any]] = command
         self.ctx: Optional[Context[Any]] = ctx
+        # The end releases with the one from before acquire, since code can give the Context another one
+        self.message: Optional[Message] = ctx.message
         self.slot: Optional[_Slot] = None
         # While the library itself calls acquire, until the limiter has set slot
         self.acquiring: bool = False
-        # While it calls release
-        self.releasing: bool = False
+        # What the library gives to release, while it calls that
+        self.releasing: Union[Message, Context[Any], None] = None
         self._previous: Optional[_Invocation] = None
 
     async def __aenter__(self) -> Self:
@@ -299,11 +301,11 @@ class _Invocation:
 
     async def end(self) -> None:
         if self.ctx is not None:
-            ctx, self.ctx = self.ctx, None
+            self.ctx = None
             try:
-                await self.release(ctx.message)
+                await self.release(self.message)  # type: ignore
             finally:
-                self.command = None
+                self.command = self.message = None
 
     def needs_slot(self, limiter: Optional[MaxConcurrency], message: Union[Message, Context[Any]]) -> bool:
         """Whether a slot that is acquired now, or a call of Command.prepare, is the one of this invocation."""
@@ -320,6 +322,8 @@ class _Invocation:
             raise
 
     async def acquire(self, limiter: MaxConcurrency, ctx: Context[Any]) -> None:
+        if self.ctx is not None:
+            self.message = ctx.message
         self.acquiring = True
         try:
             with _run_as(self):
@@ -334,13 +338,13 @@ class _Invocation:
 
     async def release(self, message: Union[Message, Context[Any]]) -> None:
         if self.slot is not None:
-            self.releasing = True
+            self.releasing = message
             try:
                 with _run_as(self):
                     await self.slot.limiter.release(message)
             finally:
                 # Tasks that were started meanwhile keep the invocation
-                self.releasing = False
+                self.releasing = None
                 self.slot = None
 
 

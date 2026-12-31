@@ -122,13 +122,16 @@ This is what each name in `Fixed` stands for.
   another `Context`, gives the slot to its caller, who has to release it.
   A subclass can give the base class something else than the message, for example the author, or count by itself. When
   `Command.prepare` has called its `acquire`, the invocation then only knows that it has a slot. At the end it calls
-  `release`, which looks for the slot like for one that was acquired by hand.
+  `release`, which looks for the slot like for one that was acquired by hand. The `Context` finds such a slot, too, for
+  example if code calls `prepare` and `release` itself.
+  At the end, `release` gets the message that the `Context` had when `Command.prepare` called `acquire`, since code can
+  replace `ctx.message`. If `prepare` fails, `release` gets the `Context`.
   The slot of an invocation belongs to its `Context`. Only this `Context`, its message or the end of the invocation
   releases it. A slot that was acquired by hand belongs to the message. `release` first looks for a slot of the same
   object, then for one of an equal message with the same key, for example one that was fetched again. Another message with
   the same key can release a slot that was acquired by hand too, but not with the `Context` of a command that has this
   limiter. So `release(ctx)` frees nothing for a use that was refused, failed a check, was cancelled or has given its slot
-  back.
+  back, also if its key can no longer be computed, for example because the channel was deleted.
   If a message has several slots, those of the running invocation go first, and of these the ones that were acquired by
   hand. The latest goes first.
   Python can collect a task that waits for something nobody refers to. Its cleanup then runs while another invocation is
@@ -187,10 +190,12 @@ repository with `python -m pytest tests`.
   the one of the base class or gives it another message, has to release the slot itself. The library does not learn of
   that slot. With the library's own `prepare`, such subclasses get their slots back.
 - If a subclass gives the base class something that is not equal to the message, and code releases the slot of an
-  invocation by hand, the end of the invocation calls `release` again. If the subclass gives the same object for several
-  invocations, that can free the slot of another one, as on `6a4a72e4`. If the subclass also protects the `acquire` of
-  the base class from being cancelled, and the invocation is cancelled while it waits, the slot that comes later stays
-  taken.
+  invocation by hand, the end of the invocation calls `release` again. If the subclass gives the same object, or equal
+  ones, for several invocations, that can free the slot of another one, as on `6a4a72e4`. If the subclass also protects
+  the `acquire` of the base class from being cancelled, and the invocation is cancelled while it waits, the slot that
+  comes later stays taken.
+- If a subclass acquires a slot for somebody else while `Command.prepare` calls its `acquire`, `release` with the
+  `Context` can free that slot, if both have the same key and the use has no slot itself, as on `6a4a72e4`.
 - If the key has changed, a slot that was acquired by hand is only found with the object that it was acquired with. A
   subclass that gives the base class a new object each time can lose it then, as on `6a4a72e4`. The same holds for the
   slot of an invocation, unless the new object is a copy of the message.
