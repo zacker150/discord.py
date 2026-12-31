@@ -920,7 +920,7 @@ class BotBase(GroupMixin[None]):
                 for guild_id in guild_ids:
                     self.__tree.remove_command(name, guild=discord.Object(guild_id))
 
-        await cog._eject(self, guild_ids=guild_ids)
+        await cog._eject(self, guild=guild, guilds=guilds)
 
         return cog
 
