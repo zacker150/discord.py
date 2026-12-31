@@ -1,17 +1,21 @@
 """What does the measured rule mean for the library's HTTP rate limiter? Runs the real `HTTPClient.request` on a clock that
 jumps, against a server that counts by steps like Discord. Sends nothing to Discord.
 
-    PYTHONPATH=<checkout of the library> python simulate.py"""
+    PYTHONPATH=<checkout of the library> python simulate.py [--latest-end]
+
+`--latest-end` changes the limiter: it sleeps until the latest end that any reply named, also if that reply came after the sleep
+began."""
 
 import asyncio
 import json
 import math
 import random
 import selectors
+import sys
 import time
 
 import discord
-from discord.http import HTTPClient, Route
+from discord.http import HTTPClient, Ratelimit, Route
 
 
 class Clock(selectors.DefaultSelector):
@@ -127,6 +131,28 @@ def run(steps, starts, seed, limit=5, step=1.0):
         loop.close()
 
 
+def sleep_until_latest_end():
+    """Keep the latest end that a reply named, and look again at the end of the sleep if a later one came."""
+    update = Ratelimit.update
+
+    def keep_latest(self, response, **options):
+        before = self.expires
+        update(self, response, **options)
+        if before and before > self.expires:
+            self.expires, self.reset_after = before, before - self._loop.time()
+
+    async def sleep_to_the_end(self):
+        async with self._sleeping:
+            end = self._loop.time() + self.reset_after
+            while self._loop.time() < end:
+                await asyncio.sleep(end - self._loop.time())
+                end = max(end, self.expires or 0)
+        self.reset()
+        self._wake(self.remaining)
+
+    Ratelimit.update, Ratelimit._refresh = keep_latest, sleep_to_the_end
+
+
 LOADS = {
     '12 requests at once': lambda rnd: [0] * 12,
     '30 requests at once': lambda rnd: [0] * 30,
@@ -143,6 +169,8 @@ def report(name, *args, runs=100):
 
 if __name__ == '__main__':
     print(discord.__file__)
+    if '--latest-end' in sys.argv:
+        sleep_until_latest_end()
     for load, starts in LOADS.items():
         report(f'{load:30} 5, steps of 1 s ', True, starts)
         report(f'{load:30} 5, window of 5 s', False, starts)
