@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+from typing import List
 
 from discord.ext import commands
 import pytest
 import pytest_asyncio
 
-from fake_discord import FakeBot, settle
+from fakes.clock import settle, wall
+from limits_application import BOT, Application, World
 
 BucketType = commands.BucketType
 
@@ -18,11 +21,75 @@ def slots(command):
     return command._max_concurrency._mapping
 
 
+class FakeBot(commands.Bot):
+    """A bot that is logged in to tests/fakes in memory. An invocation is named after the user who made it."""
+
+    # Of the current test, see the fixture below
+    world: World
+    bots: List[FakeBot]
+    logins: contextlib.AsyncExitStack
+
+    def __init__(self):
+        super().__init__(**BOT)
+        self.app: Application
+        self.errors = []  # (user, error)
+        self.running = set()  # users whose command is inside of body()
+        self.most = 0  # the most that ever ran at once
+        self.order = []  # users in the order their commands started
+        self.tasks = {}  # user -> task of the latest command, see remember_tasks
+        self._gates = {}
+        self._finishing = False  # see finish_all
+
+    @classmethod
+    async def create(cls, roles=None):
+        """Log a bot in until the test ends. `roles` maps some users to their roles."""
+        bot = cls()
+        bot.app = Application(bot, 900 + len(cls.bots), cls.world, roles=roles)
+        await cls.logins.enter_async_context(bot.app.connected(memory=True))
+        cls.bots.append(bot)
+        return bot
+
+    async def on_command_error(self, ctx, error):
+        self.errors.append((ctx.author.id, error))
+
+    @property
+    def error_types(self):
+        return [type(error) for _, error in self.errors]
+
+    async def body(self, ctx):
+        """A command that runs until finish() is called."""
+        user = ctx.author.id
+        self.running.add(user)
+        self.order.append(user)
+        self.most = max(self.most, len(self.running))
+        try:
+            if not self._finishing:
+                await self._gates.setdefault(user, asyncio.Event()).wait()
+        finally:
+            self.running.discard(user)
+            self._gates.pop(user, None)
+
+    def finish(self, user):
+        self._gates[user].set()
+
+    def finish_all(self):
+        """End the commands that are inside of body(), and let those that get there later end at once."""
+        self._finishing = True
+        for gate in self._gates.values():
+            gate.set()
+
+    def remember_tasks(self, command):
+        def check(ctx):
+            self.tasks[ctx.author.id] = asyncio.current_task()
+            return True
+
+        command.add_check(check)
+
+
 async def invoke(bot, kind, name, user, **kwargs):
-    if kind == 'slash':
-        bot.slash(name, user, **kwargs)
-    else:
-        bot.message('!' + name, user, **kwargs)
+    if kind == 'slash' and name.split()[0] not in bot.app.registered():
+        bot.app.register()
+    bot.app.invoke('slash' if kind == 'slash' else 'text', name, user, **kwargs)
     await settle()
 
 
@@ -35,17 +102,16 @@ async def end(bot, user):
 async def finish_commands(monkeypatch):
     """End the commands that a test left running or waiting, also if it failed. Then no slot may be taken."""
     bots = []
-    create = FakeBot.create
-
-    async def create_and_remember(*args):
-        bots.append(await create(*args))
-        return bots[-1]
-
-    monkeypatch.setattr(FakeBot, 'create', create_and_remember)
+    world = World()
     others = asyncio.all_tasks()
-    yield
-    for bot in bots:
-        bot.finish_all()
+    async with contextlib.AsyncExitStack() as logins:
+        logins.enter_context(wall(world.local))
+        for name, value in dict(world=world, bots=bots, logins=logins).items():
+            monkeypatch.setattr(FakeBot, name, value, raising=False)
+        yield
+        for bot in bots:
+            bot.finish_all()
+        await settle()
     tasks = asyncio.all_tasks() - others - {asyncio.current_task()}
     stuck = []
     if tasks:
@@ -96,11 +162,17 @@ async def test_waiting_commands_run_in_order_although_new_ones_arrive():
     async def work(ctx):
         await bot.body(ctx)
 
+    @bot.event
+    async def on_message(message):
+        if message.author.id > 3:
+            # A command ends, and this message is handled in the same iteration of the event loop
+            bot.finish(message.author.id - 3)
+            await asyncio.sleep(0)
+        await bot.process_commands(message)
+
     for user in (1, 2, 3):
         await invoke(bot, 'text', 'work', user)
     for user in range(4, 20):
-        # A command ends, and a message arrives in the same iteration of the event loop
-        bot.finish(user - 3)
         await invoke(bot, 'text', 'work', user)
     assert bot.order == list(range(1, 18))
     for user in (17, 18, 19):
@@ -159,7 +231,8 @@ async def test_waiter_that_is_cancelled_after_its_turn_came_passes_the_slot_on(k
 @pytest.mark.asyncio
 async def test_limiter_accepts_messages():
     bot = await FakeBot.create()
-    bot.message('hello', 1)
+    bot.app.message('hello', 1)
+    await settle()
     message = bot.cached_messages[0]
     limiter = commands.MaxConcurrency(1, per=BucketType.guild, wait=False)
     await limiter.acquire(message)

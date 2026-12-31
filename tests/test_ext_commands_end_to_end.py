@@ -1,51 +1,139 @@
-"""max_concurrency and cooldowns of a bot that is connected to a fake Discord on 127.0.0.1."""
+"""max_concurrency and cooldowns of bots that are logged in to the fake Discord of tests/fakes on 127.0.0.1.
+
+The library's own websocket and HTTP code carries everything. Each test shows a fix that users of a bot can see.
+"""
 
 from __future__ import annotations
 
 import asyncio
-import collections
+import contextlib
+import time
 
-import discord
 from discord.ext import commands
 import pytest
 
-from fake_discord import FakeDiscord
+from fakes.clock import wall
+from fakes.http import Limits, Rest, server
+from limits_application import BOT, USERS, Application, World
+
+
+class Online(Application):
+    """An application whose bot sends its replies over HTTP."""
+
+    def __init__(self, bot, id, world):
+        super().__init__(bot, id, world)
+        self.replies = asyncio.Queue()  # what the bot has said
+
+    def mount(self, rest):
+        rest.mount(self.api, ('PUT', f'/applications/{self.id}/commands'), auth=True)
+        rest.mount(self.api, ('*', rf'/channels/{self.id}\d/messages'), auth=True)
+        rest.mount(self.api, ('POST', rf'/interactions/\d+/interaction-{self.id}-\d+/callback'))
+        rest.mount(self.api, ('*', f'/webhooks/{self.id}/.*'), interaction=True)
+
+    def publish(self, name, message):
+        super().publish(name, message)
+        if message['author']['id'] == self.id and message['content']:
+            self.replies.put_nowait(message['content'])
+
+    async def replied(self, *texts):
+        """Wait for as many replies as `texts`. They are sent by separate requests, so they can come in any order."""
+        replies = []
+        with contextlib.suppress(asyncio.TimeoutError):
+            while len(replies) < len(texts):
+                replies.append(await asyncio.wait_for(self.replies.get(), 10))
+        assert sorted(replies) == sorted(texts)
+
+    async def settled(self):
+        """The bot gets events in order. So when it answers this one, it has seen all earlier ones, and did not reply."""
+        self.message('!ping', USERS[-1])
+        await self.replied('pong')
+
+    async def finish(self, user, *others):
+        """End the command of a user, and wait until the bot has given its slot back."""
+        self.bot.gates[user].set()
+        await self.replied(f'end {user}', *others)
+
+    @contextlib.asynccontextmanager
+    async def online(self):
+        async with self.server, self.connected(login=False):
+            await self.settled()
+            yield self
+            await self.settled()
+        # A Context falls back to a plain message if it takes the interaction for expired
+        assert all(response.accepted for response in self.api.responses.values())
+
+
+@contextlib.asynccontextmanager
+async def discord_with(*bots, ahead=0):
+    """Log the bots in, each as an application of its own. `ahead` is how many seconds their clock is ahead."""
+    world = World(ahead)
+    applications = [Online(bot, 900 + index, world) for index, bot in enumerate(bots)]
+    # A bot sleeps in real time until a rate limit is over, so the limits are over 100 times as fast
+    limits = Limits.measured(scale=0.01, now=time.monotonic)
+    rest = Rest(limits=limits, gateways=[application.gateway for application in applications])
+    for application in applications:
+        application.mount(rest)
+    async with contextlib.AsyncExitStack() as stack:
+        stack.enter_context(wall(world.local))
+        await stack.enter_async_context(server(rest, now=world.now))
+        yield [await stack.enter_async_context(application.online()) for application in applications]
+
+
+async def say(source, text):
+    """Answer a Context or an Interaction. The name of the user is part of the answer."""
+    if isinstance(source, commands.Context):
+        await source.send(f'{text} {source.author.id}')
+    elif source.response.is_done():
+        await source.followup.send(f'{text} {source.user.id}')
+    else:
+        await source.response.send_message(f'{text} {source.user.id}')
 
 
 class Bot(commands.Bot):
-    """Commands reply when they start, and end when the test sets their user's gate. Errors are replies too."""
+    """Errors are replies."""
 
     def __init__(self):
-        intents = discord.Intents.default()
-        intents.message_content = intents.members = True
-        super().__init__('!', intents=intents, help_command=None, chunk_guilds_at_startup=False, guild_ready_timeout=0)
-        self.gates = collections.defaultdict(asyncio.Event)
+        super().__init__(**BOT)
+        self.gates = {}
         self.add_command(ping)
+        self.after_invoke(self.after_work)
         self.tree.error(self.on_tree_error)
 
     async def setup_hook(self):
         await self.tree.sync()
 
     async def work(self, ctx):
-        await ctx.send(f'start {ctx.author.id}')
-        await self.gates[ctx.author.id].wait()
+        """The callback of commands that run until the test calls finish()."""
+        gate = self.gates[ctx.author.id] = asyncio.Event()
+        await say(ctx, 'start')
+        await gate.wait()
+
+    async def after_work(self, ctx):
+        # The slot has been given back before the hooks run
+        if self.gates.pop(ctx.author.id, None):
+            await say(ctx, 'end')
 
     async def on_command_error(self, ctx, error):
-        await ctx.send(f'{type(error).__name__} {ctx.author.id}')
+        await say(ctx, type(error).__name__)
 
     async def on_tree_error(self, interaction, error):
-        await interaction.response.send_message(f'{type(error).__name__} {interaction.user.id}')
+        await say(interaction, type(error).__name__)
 
 
 @commands.command()
 async def ping(ctx):
-    # The bot handles messages in the order it got them. So after the reply, it has seen all earlier ones
     await ctx.send('pong')
 
 
-@pytest.mark.parametrize('kind', ['text', 'slash'])
+text_and_slash = pytest.mark.parametrize('kind', ['text', 'slash'])
+
+
+# max_concurrency
+
+
+@text_and_slash
 @pytest.mark.asyncio
-async def test_waiting_invocations_run_one_by_one_in_order(monkeypatch, kind):
+async def test_limit_holds_after_somebody_waited(kind):
     bot = Bot()
 
     @bot.hybrid_command()
@@ -53,18 +141,53 @@ async def test_waiting_invocations_run_one_by_one_in_order(monkeypatch, kind):
     async def work(ctx):
         await bot.work(ctx)
 
-    async with FakeDiscord.run(monkeypatch) as server, server.connected(bot) as discord_:
+    async with discord_with(bot) as (app,):
+        app.invoke(kind, 'work', 1)
+        await app.replied('start 1')
+        app.invoke(kind, 'work', 2)
+        await app.settled()
+        await app.finish(1, 'start 2')
+        app.invoke(kind, 'work', 3)
+        await app.settled()
+        await app.finish(2, 'start 3')
+        await app.finish(3)
 
-        async def invoke(user):
-            await (discord_.slash('work', user) if kind == 'slash' else discord_.message('!work', user))
 
-        await invoke(1)
-        await discord_.replied('start 1')
-        for user in range(2, 6):
-            await invoke(user)
-            await discord_.message('!ping', 9)
-            await discord_.replied('pong')
-            # The next one gets the slot, and the one after that waits
-            bot.gates[user - 1].set()
-            await discord_.replied(f'start {user}')
-        bot.gates[5].set()
+@text_and_slash
+@pytest.mark.asyncio
+async def test_waiting_command_runs_before_a_newer_one(kind):
+    bot = Bot()
+
+    async def check(ctx):
+        # A slash command gets here before the running one has ended, and a message gets here after that.
+        # In both cases, the new command now asks for the slot after it became free and before the waiting one runs
+        if ctx.interaction is not None:
+            await asyncio.sleep(0)
+        return True
+
+    @bot.hybrid_command()
+    @commands.max_concurrency(1, wait=True)
+    @commands.check(check)
+    async def work(ctx):
+        await say(ctx, 'start')
+        if ctx.author.id < 4:
+            # Runs until the user after the next one uses the command
+            user = ctx.author.id + 2
+            if ctx.interaction is None:
+                await bot.wait_for('message', check=lambda message: message.author.id == user)
+            else:
+                await bot.wait_for('interaction', check=lambda interaction: interaction.user.id == user)
+
+    async with discord_with(bot) as (app,):
+        app.invoke(kind, 'work', 1)
+        await app.replied('start 1')
+        app.invoke(kind, 'work', 2)
+        await app.settled()
+        app.invoke(kind, 'work', 3)
+        await app.replied('start 2')
+        await app.settled()  # by now the bot waits for the next message
+        app.invoke(kind, 'work', 4)
+        await app.replied('start 3')
+        await app.settled()  # by now the bot waits for the next message
+        app.invoke(kind, 'work', 5)
+        await app.replied('start 4', 'start 5')
