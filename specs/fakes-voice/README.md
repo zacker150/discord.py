@@ -73,13 +73,13 @@ identifies scope limits. The short quoted field or phrase locates each rule.
 | A3 | O Voice Opcodes “Ready” | An unknown JSON opcode gives 4001. Success returns 2 with IP, port, modes and SSRC. | TLC |
 | A4 | V Indicating DAVE Protocol Support “max_dave_protocol_version”, O “4017” | Negotiate the lowest shared maximum up to v1. Absent or zero means unsupported and is refused by default since March 1, 2026. | TLC |
 | H1 | V Heartbeating “nonce” | An integer heartbeat gets opcode 6 with the same nonce. | TLC |
-| H2 | V Buffered Resume “seq_ack” | v8 heartbeat and resume carry the last received number. No received number allows omission or −1. Reject impossible positions. | Conformance |
+| H2 | V Buffered Resume “seq_ack” | v8 heartbeat and resume carry the last received number. No received number allows omission or −1. Reject impossible positions. This does not prove the last read was acknowledged. | Conformance |
 | H3 | O Voice Close Event Codes “4009” | A timed-out session closes. The deadline itself is a test input. | Fuzz |
 | U1 | V IP Discovery “70” | Discovery is optional. Big-endian request and response have type 1 and 2, length 70, matching SSRC, 64 address bytes and a port. | Fuzz |
 | U2 | V Establishing a Voice UDP Connection “once” | Select UDP at most once per session, even after resume. A duplicate gives 4006, unknown protocol 4012. | TLC |
 | U3 | V Transport Encryption Modes “secret_key” | Offer XChaCha20-Poly1305, optionally AES-256-GCM. Reject unavailable and retired modes with 4016. Return chosen mode, 32 bytes and DAVE version. | Schema |
 | U4 | V Transport Encryption and Sending Voice “RTP” | Authenticate the variable header, strip the incremental four-byte nonce, and decrypt transport audio. Check version, payload type and SSRC. | Fuzz |
-| S1 | V Speaking “delay” | Require speaking before audio and a nonzero mask from bits 0–2. Bot delay is zero. Invalid SSRC disconnects. | TLC |
+| S1 | V Speaking “delay” | Require a speaking message before audio. Accept masks 0–7. Bot delay is zero. Invalid SSRC disconnects. | TLC |
 | S2 | V Media Sink Wants “any” | From v5 after Ready, replace the map. Default all, range 0–100, zero blocks the SSRC. | Conformance |
 | S3 | V Speaking “user_id”, D Voice Gateway Opcodes “user_ids” | Peer speaking identifies user and stream. Connect lists users and disconnect names one. | Schema |
 | R1 | V Resuming Voice Connection “Resumed” | Resume authenticates a live session. Opcode 9 has null data and retains selection. Failure requires a fresh connection. | TLC |
@@ -94,7 +94,7 @@ identifies scope limits. The short quoted field or phrase locates each rule.
 | D6 | D Recovery from Invalid Commit or Welcome “31” | A matching invalid report before or after execution returns the recipient to pending membership. | TLC |
 | D7 | D Commit Handling and Welcome Handling “transition” | A continuing member gets 29, a joining member gets 30. The winning commit advances the gateway epoch before senders switch. | TLC |
 | D8 | D Sole member reset “epoch” | The last member gets epoch 1 followed by an immediate initialization transition. | TLC |
-| D9 | D Key Packages and Validation “not_before” | Check basic credential, 64-bit identity, maximum lifetime, suite and package signature. Only one pending package, consumed packages cannot be reused. | Conformance |
+| D9 | D Key Packages and Validation “not_before” | Require an initial package. Check basic credential, 64-bit identity, maximum lifetime, suite and package signature. Only one pending package, consumed packages cannot be reused. | Conformance |
 | D10 | D External Sender and Initial Group Creation “external_senders” | Send a credential and public key before the initial Add. Both parties use the same channel and sender. | Conformance |
 | D11 | D Proposal Handling “revoke” | The external sender signs Add and Remove. Append and revoke use MLS variable vectors. | Conformance |
 | D12 | D Commit Ordering and Voice Gateway Commit Validity “references” | First matching public commit for this epoch wins. Check outstanding references and required welcome recipients. Drop stale commits. | Conformance |
@@ -106,6 +106,7 @@ identifies scope limits. The short quoted field or phrase locates each rule.
 | N5 | D Initial Group Creation “pending” | No automatic multi-bot mixer, late pending-member fan-out, removal scheduling on every disconnect or selection among many simultaneous speakers. | Not checked |
 | N6 | D Protocol Version Changes “ten seconds” | Receiver key retention, ratchets, key rotation, transform ranges, video quality and group identity displays are delegated to peers or outside this audio fake. | Not checked |
 | N7 | V Voice Gateway Versioning “options” | No auxiliary v5–7 video, platform or channel-option opcodes. No TLS, NAT traversal, UDP reachability or guarantee of real network timing. | Not checked |
+| N8 | O Voice Opcodes “Media Sink Wants” | Server-to-client opcode 15 is not modelled. The client-to-server direction is covered by S2. | Not checked |
 
 ### Close codes
 
@@ -136,129 +137,94 @@ or scripted in `plan`. No request rate is invented for 4021.
 
 ### Ownership and timing
 
-Each accepted socket takes ownership of one resumable session. Replacement
-ends the previous socket. A client close retires its socket before waiting
-on the optional close gate. A fresh Identify resets transport, replay,
-membership and group state. Audio observations and used packages span
-sessions. The rules object has no I/O.
+Membership belongs to the placement. A socket can be unauthenticated while
+the bot is already in a channel. Conversely, an authenticated socket can
+still belong to a previous placement. A gateway can choose to disconnect
+only identified links on a move. A network close can interrupt any socket.
 
-* Clear `gates['handshake']` to queue the first client message and subsequent
-  writes before processing. Clear `gates[2]` or `gates[4]` to hold Ready or the
-  session description after processing. A close overtakes either hold.
-  An allocation change invalidates a held result.
-* Start a second loopback server with `VoiceServer(place=first.place)`.
-  Its `endpoint` is independent. Dispatch `second.allocate()` to switch the
-  shared placement. Clear `gates['udp']` to retain discovery replies and use
-  `answer()` to send the oldest held reply, or repeat the last recorded reply
-  if none is held. The reply retains its original host, port and destination.
-* `wait_reader=False` allows entry before the reader starts. If entry is
-  cancelled while a test holds the reader thread, network resources close
-  immediately and the reader stops when the test releases it.
-  `Call.close` records the main gateway close code.
+The current link owns the session. A replacement ends its predecessor.
+A fresh Identify resets replay, transport and group state. Audio observations
+and used packages span sessions. A client close retires the socket immediately,
+even if its caller is waiting for the close gate. A write after client close
+or replacement raises. A server close can cross an in-flight client write.
 
-### Undocumented choices and explicit faults
+| Control | Effect |
+|---|---|
+| `place.join(channel, full=True, move_members=False)` | Exercise capacity denial. Set `move_members=True` to override. |
+| `place.allocate(None)`, `other.allocate()` | Lose a host or assign a new one. Start the other server with the same placement. |
+| `gates['open']`, `gates['sent']`, `gates['close']` | Clear to hold the connection attempt, return from a main gateway write, or return from an in-memory close. |
+| `gates['handshake']` | Hold processing of the first client message. Later writes queue behind it. |
+| `gates[2]`, `gates[4]` | Hold delivery of Ready or the session description. A close overtakes either gate and the handshake gate. |
+| `gates['udp']`, `asked`, `answer()` | Hold discovery replies, observe a request and deliver one held answer in arrival order from its original host. |
+| `plan.append(code)`, `link.end(code)` | Close the next socket on acceptance or the current link now. |
+| `wait_reader=False` | Enter before the client reader reaches its read loop. A test holding the thread must release it during shutdown. |
+| `Call.close(code=...)` | Record a main gateway close and refuse subsequent writes. |
+| `rules.tick()` | Check injected heartbeat and transition deadlines. Pass returned frames to `link.push`. A detached execution waits in the v8 buffer for resume. A new Identify discards it. |
+| `rules.buffer.evict(n)` | Evict through absolute position n. A failed resume across a gap preserves the previous ACK. |
+| `rules.dave.others_ready`, `advance(expired=True)` | Hold another member or explicitly expire a transition. |
+| `rules.dave.script(op, data)` | Script a server transition, including overtaking and duplicate messages. Pass the returned frame through `rules.emit` for numbering. |
 
-* `Placement.state_first` selects either order. `repeat_pair=False` emits only
-  state for the same channel, true makes a fresh pair. The channel move uses
-  a fresh synthetic session string and token. `rotate_session=False` keeps
-  the first session string. Whether Discord changes the
-  session string as well as the token is unspecified. Set the new endpoint
-  before a move to vary the host. Use `allocate` to replace the host alone.
-  The test chooses when to close the prior socket. For a moderator move,
-  a member disconnect applies to `link.authenticated`. A socket waiting
-  for Identify has no known member yet. `link.end(code)` always injects a
-  socket close, including before authentication. A stale allocation cannot
-  authenticate, send media or resume.
-* `interval` uses the Hello example. There is no inferred heartbeat grace,
-  transition timeout or buffer capacity. Supply `heartbeat_timeout` and
-  `transition_timeout` in seconds and call `rules.tick()` with the injected
-  clock advanced, or use `dave.advance(expired=True)`. Pass responses to
-  `link.push`. Evict through an absolute sequence position with
-  `buffer.evict(n)`. `first_seq` defaults to 1. JSON replay uses the binary
-  counter width. `buffer.newest` chooses newest or oldest possible occurrence
-  of an ambiguous wrapped value. ACKs may lag writes in flight and may not
-  decrease. The fake cannot observe the client's last read. The server sends
-  Resumed before replay, numbers `send` events and leaves Hello, Ready,
-  Description, ACK and Resumed unnumbered. `numbered` selects the JSON
-  opcodes to number, including responses from authentication onward.
-  Use `hello_first=False` to number Hello as part of authentication. Binary frames always have the sequence prefix.
-  `hello_first=False` withholds Hello until successful authentication.
-  `validate_output=False` allows deliberately malformed scripted frames.
-  Default checks on scripted data cover field types and selected values.
-  They do not certify arbitrary nested MLS or media bodies.
-* `invalid_ssrc` and `bad_version` default to 4020. `missed` defaults to
-  4006 for an evicted gap. Wrong user maps to bad authentication, wrong
-  session to invalid session. `close_codes` overrides rejection codes by the
-  exact reason string, including malformed binary data, stale identity,
-  ordering and ACK errors. `reuse_allocation=False` requires another allocation
-  after a session is invalidated by 4006. By default the same credentials
-  may start a fresh Identify. `zero_ssrc=False` excludes zero from sink maps.
-  `strict_padding` expects zeros in the unused
-  request bytes. `sees_port` simulates NAT. `require_speaking=False` permits
-  the zero mask after the mandatory initial indication. `contiguous_nonce=False`
-  permits gaps or reordered packets. The default checks a contiguous sender
-  trace, which network loss can disrupt. The first Speaking message is
-  mandatory under V, even with the zero-mask option. The exact invalid-SSRC
-  close code is unspecified.
-* Discovery binds the UDP source, independently of a simulated NAT port.
-  Without discovery, the selected address is the source. Unauthenticated,
-  outdated and other-source packets go to `rules.dropped` without closing a
-  socket. `late_media='violation'` also records a cleanup violation. A new
-  session starts unbound. Packets cannot be distinguished when sessions
-  reuse the identical address, port, SSRC and test key.
-  `aes` advertises optional AES on a
-  capable CPU. The key, address, `port`, `ssrc` and nonce padding are fixture
-  values. Each endpoint has a single session owner.
-* `peer_version` is the lowest other supported maximum. The caller chooses
-  transition IDs, dispatch timing, Alice's arrival, `group.transition_id`,
-  and `dave.others_ready`. Only one transition is scheduled at a time.
-  `immediate_membership=False` rejects ID zero on commit and welcome.
-  The default extends the opcode 21 convention to both. A membership ID
-  remains reportable through execution until consumed, reassigned to a
-  protocol transition or cleared on reset. The test scripts timeout via
-  `advance(expired=True)`. A sole-member reset clears proposals, packages,
-  membership IDs and epoch and creates a fresh Alice session with the same
-  external sender. Peer helpers live in `tests/fakes/voice_peer.py`.
-  `Group.admit` batches removal and addition. The initial peer path checks
-  the recipient's real MLS processing. On the initial bot commit path, Alice processes the welcome.
-  The gateway checks public commit fields only. Both installed davey versions send bare key packages, so opcode 26
-  also accepts that form alongside the MLSMessage wrapper. Set
-  `bare_packages=False` to require the wrapper. The epoch payload
-  follows D opcode 24, which omits the transition ID mentioned in V.
-* `plan` is a deque of successful opens (None), close codes or exceptions.
-  `loss` counts dropped main events, numeric voice opcodes or `'udp'` replies.
-  `gates` pause open, sent, handshake, in-memory close or a particular
-  response opcode. `latency(name)` supplies event delay or jitter.
-  `gateway_down` makes the gateway write fail. These are test controls,
-  not limits or policies attributed to Discord.
+The fixture records processor and request errors and fails normal exit on
+unexpected errors or violations. It tracks the reader's entry after startup
+has cleared any early stop request. On exit it closes the voice client,
+awaits the call's connector, handshake and poller tasks and joins its reader
+and voice keepalives. It does not depend on the event loop shutting down.
 
-## Compatibility
+### Undocumented choices and limits
 
-* `gates[4]` holds an approved session description. `gates['handshake']`
-  holds first-message processing. Closing or replacing a link is terminal,
-  overtakes queued replies and prevents further processing. Writes after
-  client close or replacement raise `ConnectionResetError`. Observe the
-  session via `server.rules` and the socket via `link.authenticated`.
-* A supplied placement retains an assigned host. Allocate explicitly for
-  another host. `asked` and `loss['udp']` apply to discovery replies.
-  Other-source or detached UDP is recorded and dropped by default.
-  Zero is a valid sink-map SSRC by default.
-* Frame wire bytes are fixed at construction. Invalid scripted events can
-  raise before delivery. An evicted resume gap leaves the previous ACK intact.
-* `advance(expired=True)` replaces unchecked `execute()`. A winning commit
-  advances the epoch at announcement. A known late invalid report can
-  trigger recovery. Epoch-one preparation or downgrade resets the peer.
-  `rules.group` and `rules.package` are read-only observations. Creating a
-  second group for an established session raises. Existing peer imports
-  from `fakes.voice` still work.
+* **Placement order.** The default is state then server. Measurements supplied
+  for 2026-12-30 show that order on 12 of 12 joins and leave-state, state,
+  server on 12 of 12 immediate leave/rejoins. Moves were not measured.
+  `state_first=False` reverses the pair. A same-channel update returns only
+  state. A move rotates the session string and token even at the same host.
+  Reallocation alone rotates only the token. Leave restores the join host.
+  A socket opened before a move gets 4006 even with new credentials.
+* **Authentication and buffering.** Hello precedes authentication and uses
+  the example interval. Supply `heartbeat_timeout` and `transition_timeout`
+  in seconds. There is no inferred timeout or buffer capacity. Wrong users
+  give 4004, unavailable sessions and evicted gaps give 4006, invalid SSRCs,
+  old versions and malformed non-identity payloads give 4020. A fresh
+  Identify may reuse current credentials after 4006. The v8 replay counter
+  starts at one. JSON uses the binary 16-bit width. Ambiguous wrapped ACKs
+  select the newest occurrence, and ACKs cannot decrease. Hello, Ready,
+  session description, heartbeat ACK and Resumed are never replayed.
+  Resumed precedes the retained suffix. Frames snapshot the serialized
+  payload once. Reading JSON data returns a new copy.
+* **Media.** Discovery uses zero padding. Each well-formed request gets a
+  reply. Select Protocol binds the source. With `sees_port`, a simulated NAT
+  port maps back to the original sender. The last request wins if two
+  senders map to the same public pair. Other-source, detached and stale
+  audio goes to `rules.dropped`. Identical reused source, SSRC and test key
+  make delayed media indistinguishable. Normal `say` requires a selected,
+  current transport. Zero is a valid sink SSRC and a zero speaking mask
+  counts as a speaking indication. A complete sender trace advances the
+  nonce by one modulo 2^32. The first packet after a resume or drop must
+  exceed the previous accepted nonce. Wrap during such a gap is ambiguous.
+  `aes` advertises optional AES on capable CPUs. Ports, SSRC and keys are
+  test values.
+* **DAVE.** `peer_version` supplies the other participant's maximum.
+  Strict preparation rejects overlap. In an explicit script, a later
+  announcement supersedes a pending one. Duplicate or unrelated executions
+  go on the wire without switching the current sender. Late readiness for
+  an executed or overtaken ID is ignored. Unknown readiness is refused.
+  ID zero acts immediately for commits and welcomes as for opcode 21.
+  A membership ID accepts one invalid report, including after execution,
+  until reassigned to a protocol transition or cleared by reset. A sole
+  member reset clears group data and creates a new Alice session.
+  Opcode 24 follows D without a transition ID. Opcode 26 accepts the
+  MLSMessage wrapper and both davey versions' bare packages.
+  The strict wire path requires a package before initial admission.
+  `Group.submit` checks public commit fields separately. Alice processes
+  the initial bot welcome. The peer helper is in `tests/fakes/voice_peer.py`.
 
 ## Evidence and reproduction
 
 Four bounded scenarios start from an unopened connection or an empty
 placement. In the placement graph, two channels distinguish same-channel
 requests from moves. State and server events are independently pending.
-An old socket can send a heartbeat, try the old token or request resume
-against a new allocation. A null endpoint and replacement host exercise
+A stale socket can send a heartbeat. A reconnect can present the original
+Identify or Resume bytes, current credentials with an old token, or the
+new credentials in a Resume. A null endpoint and replacement host exercise
 failover. The replay checks queued event bodies and removes individual
 events. Production gateway dispatch and scheduling are integration tests.
 
@@ -281,44 +247,53 @@ prove arbitrary group sizes or histories.
 
 `verify.py` uses the supplied runner and exports all action-labelled DOT
 edges. Each sorted row in `graph.json` contains area, state tuple, prior
-tuple, input, output and successor indices. TLC explores 1,124 rows and
-4,322 edges. The rows represent 325 distinct protocol states and 1,120
+tuple, input, output and successor indices. TLC explores 1,148 rows and
+4,462 edges. The rows represent 325 distinct protocol states and 1,144
 distinct state/input pairs.
 Rows include different incoming histories of the same protocol state.
 Input counts exclude the initial marker.
 
 | Scenario | Protocol states | Inputs | State/input pairs | Rows | Edges |
 |---|---:|---:|---:|---:|---:|
-| Placement | 33 | 16 | 138 | 139 | 560 |
+| Placement | 33 | 18 | 162 | 163 | 700 |
 | Session | 276 | 23 | 945 | 946 | 3,675 |
 | Downgrade | 5 | 9 | 11 | 12 | 27 |
 | Group | 11 | 9 | 26 | 27 | 60 |
 
-Replay checks each row's independent input set and compares the entire
-abstract successor and output for each edge. It branches from reachable
-objects, rebuilding a prefix when a native peer cannot be copied.
-The check covers the listed input alphabet and one path per recorded edge.
-Output labels distinguish event type, opcode, sequence position, close code,
-accepted audio (100) and rejected overlap (-1). Additional assertions cover
-wire fields, sequence, nonce echo and peer processing.
+The `Contracts` invariant independently checks when each input is enabled
+and the complete next tuple, including preserved fields, and output.
+Replay enumerates the specified input alphabet at each row and checks each
+edge from one reachable prefix. Native peers require rebuilding the prefix.
+Additional seeded walks revisit rows through repeated heartbeats, resumes
+and leave/rejoin histories. Replay compares the abstract successor and output,
+including frame order and sequences, input logs, violations, dropped packets,
+audio and nonces. Output labels encode event type, opcode, sequence position,
+close code, accepted audio (100) and refused overlap (-1). The alphabet
+does not discover arbitrary inputs accepted by Python. Paths merged at the
+same row can differ in unmodelled state. The walks sample those differences
+and cannot establish that every such history has identical future behavior.
 
-All 18 safety faults and the liveness fault violate their intended
-properties. Combining the order, readiness, epoch, recovery and retention
-faults violates `EventOrder`. All 96 targeted Python substitutions fail a
-check. They include 26 independent cases and six replay probes, two of
-which overlap the independent cases. These counts apply to those edits only.
+The 18 named safety mutations and one liveness mutation are checked with
+the named properties in isolation from `Contracts`. The combined mutation
+violates `EventOrder`. All 18 independent action substitutions fail
+`Contracts`, including lost outputs, unexpected updates and missing
+rejections. The Python runner changes one source fragment per case and
+first runs each targeted test on the unchanged module. Its 132 substitutions
+include four divergent replay histories or observations, a fresh nonce,
+and 27 applicable behaviors from a separate 40-case set. The other 13 target
+removed controls. The mutation results only cover those substitutions.
 
 | Hypothesis property | Short | Long |
 |---|---:|---:|
 | Discovery bytes and one-byte corruption | 48 | 1000 |
-| Mixed replay, wrap and eviction | 48 | 1000 |
+| Mixed replay and eviction | 48 | 1000 |
 | RTP header length, nonce wrap and authenticated audio | 48 | 1000 |
 | Deadline rounding, nonce echo and transition expiry | 48 | 1000 |
 | Malformed JSON, binary and UDP inputs | 48 | 1000 |
 | Placement histories and credential rotation | 48 | 1000 |
 | Concurrent real clients and adapter equivalence | 4 | 32 |
 
-The budgets count successful examples, excluding discarded draws. The last
+A separate example crosses the 16-bit sequence wrap. The budgets count successful examples, excluding discarded draws. The last
 property creates two to six pairs of clients per example. The short and long
 profiles are deterministic. Adapter tests depend on real event-loop scheduling.
 Tests run from the repository root with the voice and test extras installed.
