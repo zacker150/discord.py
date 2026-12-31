@@ -963,10 +963,11 @@ class AudioPlayer(threading.Thread):
         with self._lock:
             if self._end.is_set():
                 raise ValueError('Not playing anything.')
-            self.pause(update_speaking=False)
             # dropping the old source may clean it up, so keep it until the lock is free
             _old, self.source = self.source, source
-            self.resume(update_speaking=False)
+            # the new source doesn't make up for the time that the old one lost
+            self.loops = 0
+            self._start = time.perf_counter()
 
     def _speak(self, speaking: SpeakingState) -> None:
         try:

@@ -73,7 +73,7 @@ wrong.
 | `LostSwap` | A new source is accepted and never played, or never cleaned up. | `source` is set just as the old one ends, or later | player.py:803-810, 880 | medium | Go on with the new source; after the end, raise the ValueError that exists for "Not playing anything" | `NoLostSwap`, `Cleaned` | yes |
 | `MixedFormats` | An Opus frame goes to the encoder, which reads 3840 bytes from a much smaller buffer; or raw PCM is sent as Opus. | `source` is changed to the other format during `read()` | player.py:826 | medium | Ask the source that the frame came from | `RightFormat` | yes |
 | `NoEncoder` | Playback ends with an AttributeError. | An Opus source is replaced by a PCM one, and no PCM was played before | voice_client.py:687 | medium | The setter makes the encoder | `HasEncoder` | yes |
-| `SwapUnpauses` | A paused player goes on. | `source` is set during a pause | player.py:880-884 | medium | Only change the source | `StaysPaused` | no |
+| `SwapUnpauses` | A paused player goes on. | `source` is set during a pause | player.py:880-884 | medium | Only change the source | `StaysPaused` | yes |
 | `MissedReconnect` | The bot isn't shown as speaking. | The connection is lost and restored during one slow `read()` | player.py:812 | low | Announce speaking on each new websocket | `SpeakingOn` | no |
 | `PaceRace` | The player sleeps for as long as it had already played. | `resume()` or the setter during `loops += 1`. Reproduced with a forced switch; CPython 3.10 and later with the GIL don't switch there | player.py:827, 868 | low | Only the player's thread sets its pace | `StopEnds` | no |
 
@@ -92,6 +92,7 @@ wrong.
 - `after` gets the errors of a piped stream.
 - `after` gets the failures of ffmpeg behind a volume transformer too.
 - Setting `source` raises ValueError once the audio has ended.
+- Setting `source` keeps a pause.
 
 ## Tests
 
@@ -209,6 +210,8 @@ configuration.
   reaches the source being read. `test_stop_reaches_a_source_that_is_replaced_as_its_read_begins` covers it.
 - The settings of the encoder. The model only knows whether there is one.
   `test_setting_a_source_does_not_replace_the_encoder_of_the_next_audio` covers them.
+- Packets sent without a gap to catch up lost time. The model only knows a sleep that is too long.
+  `test_a_new_source_does_not_catch_up_what_the_old_one_lost` covers a replaced source.
 - Encryption, packet contents and timing. How the connection itself recovers.
 - The user's `stderr` object failing. Child processes that ffmpeg itself starts.
 - Exceptions that aren't `Exception`, such as SystemExit, raised in a source or in `after`.
