@@ -236,8 +236,8 @@ class VoiceClient(VoiceProtocol):
         self.sequence: int = 0
         self.timestamp: int = 0
         self._player: Optional[AudioPlayer] = None
-        # Guards _player and its state.
-        self._player_lock: threading.RLock = threading.RLock()
+        # Guards _player and its state. Notified when the player is stopped and when the connection is up.
+        self._player_lock: threading.Condition = threading.Condition()
         self.encoder: Encoder = MISSING
         self._incr_nonce: int = 0
         self._dave_frames_dropped: int = 0
@@ -708,6 +708,11 @@ class VoiceClient(VoiceProtocol):
             raise ValueError('Not playing anything.')
 
         player.set_source(value)
+
+    def _connection_ready(self) -> None:
+        """Wakes a player that is waiting for the connection."""
+        with self._player_lock:
+            self._player_lock.notify_all()
 
     def send_audio_packet(self, data: bytes, *, encode: bool = True) -> None:
         """Sends an audio packet composed of the data.
