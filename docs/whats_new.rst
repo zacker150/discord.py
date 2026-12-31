@@ -132,6 +132,7 @@ validated for DAVE and emits a warning at import.
 - :meth:`VoiceClient.disconnect` passes on a cancellation.
 - Cancelling ``channel.connect()`` disconnects the client. Being moved in the
   middle of it no longer raises :exc:`asyncio.CancelledError`.
+- An old voice client no longer unregisters the one that replaced it.
 - Keep working after being moved to a channel that isn't cached. The client
   couldn't disconnect there, and stayed registered.
 - :meth:`Client.close` no longer waits for voice events that nobody reads.

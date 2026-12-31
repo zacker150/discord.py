@@ -665,6 +665,12 @@ class VoiceConnectionState:
             return
 
         if cleanup:
+            if self._closed:
+                # Only the first call has something to do. Wait for it, so that connecting works afterwards.
+                if wait and self._can_wait_for_events():
+                    await self._wait_until(lambda: self._cleaned_up)
+                return
+
             self._closed = True
             # They would bring us back.
             for task in (self._runner, self._connector):
