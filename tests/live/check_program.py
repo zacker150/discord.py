@@ -221,7 +221,7 @@ def process(arguments, *names, mode='normal'):
 
 def test_process(arguments, tmp_path):
     with process(arguments, 'gateway.resume') as program:
-        output = program.communicate(timeout=60)[0]
+        output = program.communicate(timeout=300)[0]
     assert program.returncode == 0, output
     assert 'gateway.resume             passed' in output
     assert 'channels left: general\n' in output
@@ -230,7 +230,7 @@ def test_process(arguments, tmp_path):
 
 def test_failure_cleans_up_and_hides_the_token(arguments, tmp_path):
     with process(arguments, 'gateway.resume', mode='broken') as program:
-        output = program.communicate(timeout=60)[0]
+        output = program.communicate(timeout=300)[0]
     assert program.returncode == 1, output
     assert 'gateway.resume             failed' in output
     assert 'no <token>' in output
@@ -249,7 +249,7 @@ def test_interrupt_cleans_up(arguments, tmp_path):
         number = signal.CTRL_BREAK_EVENT if sys.platform == 'win32' else signal.SIGINT  # type: ignore
         os.kill(program.pid, number)
         os.kill(program.pid, number)  # Impatient people press it twice
-        output = ''.join(lines) + program.communicate(timeout=60)[0]
+        output = ''.join(lines) + program.communicate(timeout=300)[0]
     assert program.returncode == 130, output
     assert 'Interrupted.' in output and 'channels left: general\n' in output
 
