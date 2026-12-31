@@ -554,3 +554,70 @@ async def test_group_cog_with_a_taken_text_command_leaves_no_group(bot, gates):
     bot.add_command(text_command)
     assert await outcome(bot.add_cog(Group(gates))) == 'CommandRegistrationError'
     assert (registered(bot), gates.log) == ({'commands': ['taken']}, ['unload'])
+
+
+@pytest.mark.parametrize('guild', [False, True])
+async def test_removing_a_group_cog(bot, guild):
+    class MyCog(commands.GroupCog, group_name='my-cog'):
+        @app_commands.command()
+        async def sub(self, interaction): ...
+
+    if guild:
+        MyCog = app_commands.guilds(GUILD)(MyCog)
+    await bot.add_cog(MyCog())
+    await bot.remove_cog('MyCog')
+    assert registered(bot) == {}
+    await bot.add_cog(MyCog())
+
+
+async def test_removing_a_group_cog_keeps_the_slash_command_with_the_name_of_the_cog(bot, gates):
+    name = slash_command('name')
+    bot.tree.add_command(name)
+    await bot.add_cog(Group(gates))
+    await bot.remove_cog('name')
+    assert registered(bot) == {'global slash commands': ['name']}
+    assert bot.tree.get_command('name') is name
+
+
+async def test_group_cog_with_hybrid_commands(bot):
+    class Mixed(commands.GroupCog, group_name='mixed'):
+        @commands.hybrid_command(aliases=['h'])
+        async def hybrid(self, ctx): ...
+
+        @commands.hybrid_group()
+        async def nested(self, ctx): ...
+
+        @nested.command()
+        async def inner(self, ctx): ...
+
+    await bot.add_cog(Mixed())
+    before = {'cogs': ['Mixed'], 'commands': ['h', 'hybrid', 'nested'], 'global slash commands': ['mixed']}
+    assert registered(bot) == before
+    # Here the slash halves belong to the group of the cog, which stays until the cog is removed
+    bot.get_command('hybrid').update(help='new')
+    bot.remove_command('hybrid')
+    assert bot.tree.get_command('mixed').get_command('hybrid')
+    await bot.remove_cog('Mixed')
+    assert registered(bot) == {}
+
+
+# ---- the arguments guild and guilds
+
+
+async def test_add_cog_and_remove_cog_with_the_same_guild_arguments(bot):
+    other = discord.Object(id=2)
+
+    @app_commands.guilds(other)
+    class Local(commands.GroupCog, name='local'):
+        @app_commands.command()
+        async def sub(self, interaction): ...
+
+    class Plain(commands.Cog):
+        @app_commands.command()
+        async def slash(self, interaction): ...
+
+    for cls in (Local, Plain):
+        for kwargs in ({}, {'guild': GUILD}, {'guilds': [GUILD, other]}, {'guild': None}):
+            await bot.add_cog(cls(), **kwargs)
+            await bot.remove_cog(cls.__cog_name__, **kwargs)
+            assert registered(bot) == {} and not bot.tree.get_commands(guild=other)

@@ -58,7 +58,6 @@ from typing import (
 
 import discord
 from discord import app_commands
-from discord.app_commands.tree import _retrieve_guild_ids
 from discord.utils import MISSING, _iscoroutinefunction, _is_submodule
 
 from .core import GroupMixin
@@ -1054,14 +1053,6 @@ class BotBase(GroupMixin[None]):
         help_command = self._help_command
         if help_command and help_command.cog is cog:
             help_command.cog = None
-
-        guild_ids = _retrieve_guild_ids(cog, guild, guilds)
-        if cog.__cog_app_commands_group__:
-            if guild_ids is None:
-                self.__tree.remove_command(name)
-            else:
-                for guild_id in guild_ids:
-                    self.__tree.remove_command(name, guild=discord.Object(guild_id))
 
         await cog._eject(self, guild=guild, guilds=guilds)
 

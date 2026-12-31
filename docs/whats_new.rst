@@ -176,6 +176,8 @@ Extensions and cogs:
   them again, even if the files had been corrected.
 - |commands| Remove the slash command group of a :class:`.ext.commands.GroupCog` if its
   ``cog_load`` fails or is cancelled.
+- |commands| Remove the slash command group of a :class:`.ext.commands.GroupCog` with the cog.
+  A command with the name of the cog was removed instead.
 
 The fork requires Python 3.10 or newer and validates CI on Python 3.14.
 Install the ``voice`` extra for DAVE support. Free-threaded Python is not yet
