@@ -31,7 +31,7 @@ def inputs(gw, sid):
     yield from (2, 3, 4, 5, 7, 8, 9, 10, 13)
     yield from ((11, 12) if c.session else (14,))
     for k in range(BOUND + 2):
-        if c.session or size < BOUND or not session or k not in session.delivered:
+        if c.session or size < BOUND or not session or k < session.min_seq or k not in session.delivered:
             yield 20 + k
 
 
@@ -61,7 +61,7 @@ class Observer:
         elif i == 3:
             c.signal(1)
         elif i == 4:
-            self.now += 46
+            self.now += 61
             self.gw.tick()
         elif i == 5:
             self.now += 5
@@ -91,7 +91,7 @@ class Observer:
         log.append(dict(op=0, t=NAMES[kind], s=len(log) + 1, d=data))
 
     def step(self, state):
-        phase, history, owed, i, codes, toggle, sent = state
+        phase, history, owed, i, codes, toggle, sent, low = state
         c, output = self.drive(i)
         if i == 5 and self.phase == 1:
             expected = str(len(self.logs) + 1)
@@ -103,7 +103,7 @@ class Observer:
                 expected,
                 1,
                 dict(
-                    v=10,
+                    v=6,
                     user=BOT,
                     guilds=[],
                     session_id=expected,
@@ -118,7 +118,7 @@ class Observer:
 
         expected_output = []
         for code in codes:
-            if code >= 4000:
+            if code >= 1000:
                 expected_output.append(code)
             elif code >= 100:
                 kind, j = divmod(code, 100)
@@ -126,19 +126,20 @@ class Observer:
                 assert event['t'] == NAMES[kind]
                 expected_output.append(event)
             else:
-                data = {10: dict(heartbeat_interval=45000), 9: True, -9: False}.get(code)
+                data = {10: dict(heartbeat_interval=41250), 9: True, -9: False}.get(code)
                 expected_output.append(dict(op=abs(code), d=data, t=None, s=None))
         assert output == expected_output
-        reason = {4: 'heartbeat timeout', 13: 'opcode', 14: 'invalidated' if self.phase == 3 else 'unauthenticated'}.get(i)
+        reason = {4: 'heartbeat timeout', 13: 'opcode', 14: 'unauthenticated'}.get(i)
         if i == 5 or i >= 20:
-            reason = {2: 'duplicate login', 3: 'invalidated'}.get(self.phase)
-            if codes == [4007]:
+            if self.phase == 2:
+                reason = 'duplicate login'
+            elif i >= 20 and history and not 1 <= i - 20 <= sent and codes == [-9]:
                 reason = 'resume sequence'
         self.gw.check(*([reason] if reason else []))
         self.toggle = not self.toggle
         assert toggle == self.toggle and c.owed == owed
         self.phase = phase
-        assert phase == (0 if not c.open else 2 if c.session else 3 if c.invalidated else 1)
+        assert phase == (0 if not c.open else 2 if c.session else 1)
         assert self.logs.keys() == self.gw.sessions.keys()
         for sid, log in self.logs.items():
             session = self.gw.sessions[sid]
@@ -150,16 +151,17 @@ class Observer:
                 assert c.session is session and session.alive
         if history:
             current = self.gw.sessions[self.sid]
+            assert current.min_seq == low
             possible = current.delivered | (c.sent if phase == 2 else set())
             assert possible == set(range(1, sent + 1))
         else:
-            assert sent == 0
+            assert sent == 0 and low == 1
         assert history == ([NAMES.index(e['t']) for e in self.logs[self.sid]] if self.sid in self.live else [])
 
 
 def test_all_transitions():
     rows = [json.loads(line) for line in GRAPH.read_text().splitlines()]
-    assert rows[0][0] == [0, [], False, 0, [], False, 0]
+    assert rows[0][0] == [0, [], False, 0, [], False, 0, 1]
     links = [{rows[t][0][3]: t for t in edges} for _, edges in rows]
     assert all(len(link) == len(edges) for link, (_, edges) in zip(links, rows))
     paths: dict[int, tuple] = {0: ()}

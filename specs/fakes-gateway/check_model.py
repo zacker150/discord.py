@@ -40,12 +40,12 @@ def main(runner):
         event = 'i=6 -> Put'
         edits = {
             'Frozen': (attempt, "turn' = <<i,turn[2]>>"),
-            'Invented': ('x = <<0,<<>>,FALSE,<<>>>>', 'x = <<0,<<1>>,FALSE,<<>>>>'),
+            'Invented': ('x = <<0,<<>>,FALSE,<<>>>>', 'x = <<0,<<>>,FALSE,<<1>>>>'),
             'Disabled': ('Attempt(i) ==', 'Attempt(i) == IF i=6 THEN FALSE ELSE'),
             'Misreported': ('Attempt(i) ==', 'Attempt(k) == LET i == IF k=6 THEN 8 ELSE k IN'),
             'Unknown': (
                 'Attempt(i) ==',
-                "Attempt(i) == IF i=6 THEN /\\ turn' = <<15,~turn[2]>> /\\ Put(p,<<>>,b,<<77>>) /\\ UNCHANGED sent ELSE",
+                "Attempt(i) == IF i=6 THEN /\\ turn' = <<15,~turn[2]>> /\\ Put(p,<<>>,b,<<77>>) /\\ UNCHANGED <<sent,low>> ELSE",
             ),
             'Stutter': ('Attempt(i) ==', 'Attempt(i) == IF i=6 THEN UNCHANGED vars ELSE'),
             'Overflow': ('j>sent', r'j>sent \/ (j=1 /\ n=Bound)'),
@@ -56,6 +56,10 @@ def main(runner):
             'NoBranch': (event, 'i=6 -> IF TRUE THEN FALSE ELSE Put'),
             'Partial': (event, r'i=6 -> IF p=2 /\ n=2 THEN FALSE ELSE Put'),
             'ExtraLabel': (attempt, "turn' = <<i,~turn[2],42>>"),
+            'ReuseReplay': ('-> n+1\n', '-> low\n'),
+            'IgnoredAck': ('i=2 -> n', 'i=2 -> low'),
+            'EndOnReject': ('THEN Put(1,h,b,<<-9>>)', 'THEN Stop(TRUE,<<4007>>)'),
+            'TimeoutCode': ('Stop(FALSE,<<1000>>)', 'Stop(FALSE,<<4000>>)'),
             'OfflineCursor': ('k>sent', 'k>n'),
         }
         for name, (old, new) in edits.items():
@@ -72,7 +76,7 @@ def main(runner):
             [sys.executable, str(runner), '--heap', '512m', '--all', 'logs', *args, '--', '-noGenerateSpecTE'], cwd=root
         )
         for name in [*faults, *edits]:
-            prop = 'Progress' if name == 'Unfair' else ''
+            prop = {'Unfair': 'Progress', 'Invented': 'Property line'}.get(name, '')
             log = (root / 'logs' / f'{name}.log').read_text(errors='replace')
             if not any(
                 prop in line and ('violated' in line or 'not satisfied' in line)
@@ -80,7 +84,8 @@ def main(runner):
                 if line.startswith('Error:')
             ):
                 raise AssertionError(log)
-            print(name, *[l for l in log.splitlines() if 'distinct states found' in l or 'Finished in' in l])
+            errors = [line for line in log.splitlines() if line.startswith('Error:')]
+            print(name, errors[0], *[l for l in log.splitlines() if 'distinct states found' in l or 'Finished in' in l])
 
 
 if __name__ == '__main__':

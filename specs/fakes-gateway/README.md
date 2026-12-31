@@ -42,17 +42,19 @@ Plans apply in order, then by path in `hosts`. `refuse` is an HTTP status or zer
 
 ## Properties
 
+The defaults follow the [two-bot gateway measurements](https://github.com/zacker150/discord.py/blob/f3082c587ea92474b3f8c2879f1981d46332b414/specs/discord-behaviour.md#gateway) where they differ from the public documentation. See the [comparison and limits](#measured-behavior) below.
+
 References below use G for [Gateway](https://docs.discord.com/developers/events/gateway.md), E for [Gateway Events](https://docs.discord.com/developers/events/gateway-events.md), O for [Gateway codes](https://docs.discord.com/developers/topics/opcodes-and-status-codes.md), L for [the member request change](https://docs.discord.com/developers/change-log.md#introducing-rate-limit-when-requesting-all-guild-members) and A for [Application](https://docs.discord.com/developers/resources/application.md). Field names in backticks are short extracts. The schema includes the field rows from the core tables. Conformance means the bounded transition check below. Test means a deterministic witness in the gateway tests. There are 50 rows. Checks overlap across 10 TLC, 10 conformance, 8 schema, 19 fuzz and 24 deterministic test rows. The remaining 20 rows identify unchecked behavior, grouped by event family with selected field-level gaps. Each check applies only to the portion described in the evidence below. The table groups related rules and does not claim complete coverage of every field of every event. All listed checks passed for the fake. The unchecked rows explain coverage gaps. Client discrepancies are listed separately.
 
 | ID | Reference and short extract | Observable rule | Check |
 |---|---|---|---|
 | H1 | G Connection Lifecycle, E Hello `heartbeat_interval` | First normal response is opcode 10 with an integer interval in milliseconds. | TLC, conformance, schema, fuzz |
 | H2 | G Heartbeat Requests, O Gateway Opcodes `ACK` | A heartbeat before or after login gets 11. Discord may request an extra beat with 1. | TLC, conformance, fuzz |
-| H3 | G Heartbeat Interval `jitter` | The first beat can occur within one interval. Accept early beats. Silence past the deadline closes the connection and permits resume. An outstanding request eventually clears under timeout fairness. | TLC, conformance, fuzz |
-| H4 | E Heartbeat `s` | Client sends the last received sequence or null before events. Before login a heartbeat may use a cursor delivered by a disconnected session at the same resume URL. Only RESUME reports that session's expiry. After login memory checks the last read. Loopback accepts null or any cursor sent on the connection, including the supplied valid resume cursor. Held or lost dispatches do not count. The synchronous rules treat queued output as delivered. | test, fuzz |
-| P1 | G Sending Events `4096 bytes`, E Payload Structure `op` | JSON text with integer opcode and data. Reject malformed input or more than 4096 UTF-8 bytes with 4002. | test, fuzz |
-| P2 | E Event Names and Payload Structure `d`, `s`, `t`, G Connecting `encoding` | JSON, named dispatches with integer sequence, null name and sequence on controls. Invalid version closes with 4012. | schema, test, fuzz |
-| I1 | E Identify Structure `properties`, Ready Event Fields `application`, A Application Structure `flags_new` | Require token, OS, browser, device and intents. Accept legacy dollar prefixes. Optional boolean compression, integer capabilities, presence, threshold 50 to 250 (default 50), shard pair. First success sends READY with version, user, guilds, session, resume URL, application ID and both flags, plus shard if supplied. | TLC, conformance, schema, test, fuzz |
+| H3 | G Heartbeat Interval `jitter` | The first beat can occur within one interval. Accept early beats. Silence past the deadline closes with 1000 and permits resume. An outstanding request eventually clears under timeout fairness. | TLC, conformance, fuzz |
+| H4 | E Heartbeat `s` | Client sends the last received sequence or null before events. Before login a heartbeat may use a cursor delivered by a session at its resume URL or the default gateway, even during takeover. Only RESUME reports that session's expiry. After login memory checks the last read. Loopback accepts null or any cursor sent on the connection, including the supplied valid resume cursor. Held or lost dispatches do not count. The synchronous rules treat queued output as delivered. | test, fuzz |
+| P1 | G Sending Events `4096 bytes`, E Payload Structure `op` | JSON text with integer opcode and data. Malformed JSON gets 4002. Padded heartbeats of 4097 and 20000 bytes get ACK despite the documented limit. | test, fuzz |
+| P2 | E Event Names and Payload Structure `d`, `s`, `t`, G Connecting `encoding` | JSON, named dispatches with integer sequence, null name and sequence on controls. Version 5 gets 4012, 99 is echoed and omission selects 6. | schema, test, fuzz |
+| I1 | E Identify Structure `properties`, Ready Event Fields `application`, A Application Structure `flags_new` | Require token, OS, browser, device and intents. Null properties get opcode 9 false. Accept legacy dollar prefixes. Optional boolean compression, integer capabilities, presence, threshold 50 to 250 (default 50), shard pair. First success sends READY with version, user, guilds, session, resume URL, application ID and both flags, plus shard if supplied. | TLC, conformance, schema, test, fuzz |
 | I2 | G Gateway Intents `4013`, Gateway Restrictions `4014` | Reject unknown bits and unapproved members, presences or message content. Approval is an input. | test |
 | I3 | G List of Intents and Caveats `GUILDS` | Use separate guild and DM intent maps. Tests sample routing and exceptions. Always permit current-user member changes. Thread member changes reach members subscribers and current-user changes also reach guilds subscribers. Unlisted names have no intent gate. | test, fuzz |
 | I4 | G Message Content Intent `MESSAGE_CONTENT` | Hide text, embeds, attachments, components and poll except for this bot’s own messages, DMs and mentions. Recheck referenced messages and forwarded snapshots separately. Author-based exceptions require author data. Interaction command targets are outside this filter. | test |
@@ -60,20 +62,20 @@ References below use G for [Gateway](https://docs.discord.com/developers/events/
 | C2 | G Initiating a Disconnect `1000` and `1001` | These two client closes invalidate the attached session. Other codes and TCP loss retain it until timeout. | TLC, conformance, test |
 | C3 | O Gateway Close Event Codes `Reconnect`, G Resuming | Distinguish retry, new login and fatal codes. A session timeout prevents replay. | TLC, conformance, test |
 | S1 | G Dispatch Events `sequence number` | Events retain relative order, including during a disconnect. | TLC, conformance, fuzz |
-| S2 | G Preparing to Resume `resume_gateway_url`, E Resume `seq` | Token, session and cursor on the advertised URL with the same version and encoding. Replay exactly the missed suffix then RESUMED. A cursor must have been delivered. Reject invented positions even when events are in the log. | TLC, conformance, test, fuzz |
-| S3 | E Reconnect and Invalid Session `boolean` | Opcode 7 can precede HELLO or arrive later. Opcode 9 true allows resume, false requires a new session. Failed setup, expired session and active invalidation are distinct stimuli. | TLC, conformance, test |
+| S2 | G Preparing to Resume `resume_gateway_url`, E Resume `seq` | Accept the advertised or default gateway with matching version and encoding. Require a delivered cursor at least as new as the last confirmed position. Replay the suffix once, then number RESUMED. A valid heartbeat advances the confirmed position. So does replay, even before the client reads it. | TLC, conformance, test, fuzz |
+| S3 | E Reconnect and Invalid Session `boolean` | Opcode 7 can precede HELLO or arrive later. Opcode 9 true allows resume. A wrong RESUME gets 9 false and leaves the session intact. Active invalidation or expiry ends it. A fresh login can use the same socket. | TLC, conformance, test |
 | R1 | G Rate Limiting `120` | Disconnect on event 121 within 60 seconds per connection. | test |
 | R2 | G Max Concurrency `rate_limit_key` | One identify per shard ID modulo concurrency every five seconds. Start groups in order. Excess produces opcode 9. | test, fuzz |
 | R3 | G Identifying and Session Start Limit Structure `remaining` | Global 1000 identifies per day across shards, excluding resumes. Exhaustion ends sessions and revokes the test credential. Report total, remaining, reset milliseconds and concurrency. | test, fuzz |
-| R4 | E Activity example warning `5 times`, Update Presence `activities` | Check status, presence of since, AFK, activity name and type. Accept the optional activity fields emitted by discord.py and check their outer types. The documented nullable integer type for since is optional in this fake. Limit updates to five in twenty seconds. | test |
+| R4 | E Activity example warning `5 times`, Update Presence `activities` | Require status, since and AFK. Check activity name and type. Accept the optional activity fields emitted by discord.py and check their outer types. The documented nullable integer type for since is optional in this fake. Silently discard updates past five per fixed twenty-second window. | test |
 | D1 | G Sharding Formula `guild_id`, Sharding for Large Bots | Zero-based shard pair, shift 22 then modulo, shardless traffic on zero. Multiple sessions allowed. Require sharding from 2500 guilds, at most 2500 per shard. Enforce supplied large-bot shard multiple. | test, fuzz |
 | G1 | E Ready and Guild Create `unavailable` | READY lists unavailable guilds for the shard. Follow with guild details or a deletion for an outage. | schema, test, fuzz |
 | G2 | E Guild Delete `unavailable` | True denotes outage. Restoration sends CREATE with false and joining normally omits the flag. Leaving removes membership. Valid member requests get no reply during outages. Validate first. | schema, test |
 | G3 | E Request Guild Members and Guild Create Extra Fields `large_threshold` | Without presences or above 75000, include self and voice members only. Above threshold include online, role, nick or voice members. Filter offline presences. Embedded voice states omit guild ID. | schema, test |
-| M1 | E Request Guild Members `user_ids` | One guild. Select prefix with limit or user IDs. Cap prefix and ID results at 100. Empty query needs members intent. Presences need presence intent. | test, fuzz |
-| M2 | E Guild Members Chunk `chunk_index`, `chunk_count`, `not_found`, `nonce` | Ordered groups up to 1000 with zero-based indexes, total count, missing IDs and requested presences. Echo a nonce of at most 32 UTF-8 bytes, otherwise omit it. | schema, test, fuzz |
+| M1 | E Request Guild Members `user_ids` | One guild. Select prefix with limit or user IDs. Cap prefix and ID results at 100. Zero limit still permits prefix matches. Unknown guilds get no answer. Empty query needs members intent. Presences need presence intent. | test, fuzz |
+| M2 | E Guild Members Chunk `chunk_index`, `chunk_count`, `not_found`, `nonce` | Ordered groups up to 1000 with zero-based indexes, total count, missing IDs and requested presences. A repeated ID appears in not_found. Echo a nonce of at most 32 UTF-8 bytes, otherwise omit it. | schema, test, fuzz |
 | M3 | L What's changing, E Rate Limited `retry_after` | Empty query and zero limit once per bot and guild per 30 seconds. Return RATE_LIMITED with opcode 8, seconds, guild and valid nonce. | schema, test |
-| V1 | E Update Voice State `channel_id` | Require a guild owned by the shard, nullable channel and mute and deaf booleans. A placement callback supplies events. Diagnose a missing callback. | test |
+| V1 | E Update Voice State `channel_id` | Require a guild owned by the shard, nullable channel and mute and deaf booleans. Ignore unknown guilds. A placement callback supplies events. Diagnose a missing callback. | test |
 | A1 | E Request Soundboard Sounds, Request Channel Info `fields` | Soundboard enumeration and channel status or start time queries. | not checked, opcodes 31 and 43 are refused as not modelled |
 | Z1 | G Payload Compression `compress` | Optional independent zlib packets for JSON. | not checked, the client uses transport compression and the fake declines optional per-packet compression |
 | Z2 | G Transport Compression `Z_SYNC_FLUSH` | Per-connection zlib stream with flush suffix. | fuzz |
@@ -99,17 +101,18 @@ References below use G for [Gateway](https://docs.discord.com/developers/events/
 
 ### Close codes
 
-O's reconnect column describes permission to retry. The default session survival choices for server closes without explicit reset instructions are undocumented. These groups are exercised for each code.
+O's reconnect column describes permission to retry. Session survival follows the measurements below where available. Unmeasured choices are approximations. These groups are exercised for each code.
 
 | Code | Meaning | Reconnect | Default retains session |
 |---|---|---|---|
 | 4000 | Unknown error | yes | yes |
-| 4001 | Bad opcode or command | yes | yes |
-| 4002 | Decode failure | yes | yes |
+| 1000 | Heartbeat timeout from server | yes | yes |
+| 4001 | Bad opcode or command | yes | no |
+| 4002 | Decode failure | yes | yes for malformed JSON or missing opcode, no for rejected command data |
 | 4003 | Unauthenticated command | yes | yes |
 | 4004 | Authentication failure | no | no |
-| 4005 | Duplicate login | yes | yes |
-| 4007 | Invalid sequence | yes, new login | no |
+| 4005 | Duplicate login | yes | no |
+| 4007 | Explicitly scripted invalid sequence close | yes, new login | no |
 | 4008 | Event limit | yes | yes |
 | 4009 | Session timeout | yes, new login | no |
 | 4010 | Invalid shard | no | no |
@@ -132,14 +135,14 @@ Retrieved 2026-12-30. SHA-256 of raw Markdown bytes follows. The codes page scop
 
 ### Model
 
-Gateway.tla models one connection at a time. The client may send duplicate logins, a bad cursor, a premature command or an unknown opcode. Each environment attempt records a stimulus and flips a bit, even when the server ignores it. The server state holds the phase (closed, fresh, logged in or invalidated), latest session history, outstanding heartbeat request, ordered outputs and the length of the delivered prefix. Disconnected updates extend only the history. Synchronous delivery is ordered, so the prefix exactly represents possible cursors here. Adapters use sets for gaps and reordering. Each log position is a sequence number. Dispatch values encode 100 times the event kind plus the sequence, with kinds 1 READY, 2 update and 3 RESUMED. Controls use their opcode, with negative nine for false. Close codes are integers.
+Gateway.tla models one connection at a time. The client may send duplicate logins, a bad cursor, a premature command or an unknown opcode. Each environment attempt records a stimulus and flips a bit, even when the server ignores it. The server state holds the phase (closed, fresh or logged in), latest session history, outstanding heartbeat request, ordered outputs the length of the delivered prefix (`sent`) and the lowest acceptable sequence (`low`). Disconnected updates extend only the history. Synchronous delivery is ordered, so the acceptable cursors are exactly `low..sent`. A heartbeat confirms the latest event in this model. A successful resume advances `low` through RESUMED. A rejected cursor changes neither bound. Adapters use sets for gaps and reordering. Each log position is a sequence number. Dispatch values encode 100 times the event kind plus the sequence, with kinds 1 READY, 2 update and 3 RESUMED. Controls use their opcode, with negative nine for false. Close codes are integers.
 
-Inputs 1 through 14 represent open, heartbeat, request a heartbeat, timeout, identify, dispatch, normal and abnormal client closes, session timeout, reconnect, both invalid-session values, unknown opcode and premature command. Inputs 20 through 25 supply cursors zero through five. Bound four allows READY, two missed events and RESUMED, enough to distinguish a reversed suffix. It also permits a second resume including replay of an earlier RESUMED. Actions needing a fifth entry are excluded. Both sides of the valid cursor range are exercised. There is no cutoff claim for longer logs or simultaneous sessions.
+Inputs 1 through 14 represent open, heartbeat, request a heartbeat, timeout, identify, dispatch, normal and abnormal client closes, session timeout, reconnect, both invalid-session values, unknown opcode and premature command. Inputs 20 through 25 supply cursors zero through five. Bound four allows READY, two missed events and RESUMED, enough to distinguish a reversed suffix. It also permits a second resume from the first RESUMED or rejection of an older number. Actions needing a fifth entry are excluded. Both sides of the valid cursor range are exercised. There is no cutoff claim for longer logs or simultaneous sessions.
 
 | Property | Meaning | Check | Result |
 |---|---|---|---|
 | Initial | Start closed, with empty log and output, no outstanding request, no sent events and no previous stimulus. | TLC initial property | passed |
-| Shape | Exact tuple domains, bounded history, legal phase, event kinds and delivery position. | TLC invariant | passed |
+| Shape | Exact tuple domains, bounded history, legal phase, event kinds and both cursor bounds. | TLC invariant | passed |
 | Available | At each state, compare an independently specified input set with enabled Next edges bearing that label and a toggled bit. | TLC invariant | passed |
 | Exact | Each attempt requires the entire successor and ordered reply, determined from the prior state. Obligations cover Hello, Heartbeat, Timeout, Ready, Delivery, Reconnect, Valid, Invalid, Replay, Logout and Errors. | TLC action property | passed |
 | Progress | Every outstanding heartbeat request eventually clears. | TLC temporal property | passed under weak fairness of the heartbeat-or-timeout action while open |
@@ -152,41 +155,45 @@ This is agreement in both directions for these histories and bounded stimuli. Th
 
 ### Evidence
 
-TLC generated 10868 states and found 1211 distinct states. The graph test compared all 10867 edges including 254 successful resumes. Labels occurred on 280 to 630 edges each. With the second history it checked 21733 final steps. The graph test took 16.17 seconds in the root suite. Initial is deliberately a state formula checked only at startup. TLC prints a reminder about this. The other safety checks apply throughout.
+TLC generated 27132 states and found 2219 distinct states. The graph test compared all 27131 edges including 628 successful resumes and 5868 refusals with opcode 9. Labels occurred on 382 to 1656 edges each. With the second history it checked 54261 final steps. The graph test took 17.12 seconds in the root suite. Initial is deliberately a state formula checked only at startup. TLC prints a reminder about this. The other safety checks apply throughout.
 
 | Configuration | Generated | Distinct | Seconds | Result |
 |---|---:|---:|---:|---|
-| Gateway | 10868 | 1211 | 9 | passed |
-| IgnoreIdentify | 19 | 11 | 2 | Exact violated |
-| IgnoreResume | 1436 | 215 | 2 | Exact violated |
-| NoDelivery | 349 | 83 | 4 | Exact violated |
+| Gateway | 27132 | 2219 | 4 | passed |
+| IgnoreIdentify | 19 | 11 | 1 | Exact violated |
+| IgnoreResume | 1358 | 190 | 2 | Exact violated |
+| NoDelivery | 434 | 63 | 2 | Exact violated |
 | NoRequest | 8 | 6 | 1 | Exact violated |
-| NoTimeout | 14 | 8 | 3 | Exact violated |
-| NoReconnect | 34 | 20 | 2 | Exact violated |
-| WrongValidity | 145 | 73 | 1 | Exact violated |
-| IgnoreLogout | 23 | 15 | 2 | Exact violated |
-| OptionalResume | 1314 | 211 | 2 | Exact violated |
-| NoInvalid | 378 | 94 | 3 | Exact violated |
+| NoTimeout | 14 | 8 | 1 | Exact violated |
+| NoReconnect | 35 | 20 | 2 | Exact violated |
+| WrongValidity | 374 | 70 | 1 | Exact violated |
+| IgnoreLogout | 23 | 15 | 1 | Exact violated |
+| OptionalResume | 1278 | 172 | 1 | Exact violated |
+| NoInvalid | 426 | 77 | 1 | Exact violated |
 | IgnoreOpen | 2 | 2 | 1 | Exact violated |
-| IgnoreBeat | 3 | 3 | 2 | Exact violated |
-| MissingSuffix | 1639 | 261 | 2 | Exact violated |
-| Unfair | 4384 | 652 | 4 | Progress violated |
-| Frozen | — | — | 2 | Available violated |
+| IgnoreBeat | 3 | 3 | 1 | Exact violated |
+| MissingSuffix | 1482 | 228 | 2 | Exact violated |
+| Unfair | 22117 | 2007 | 4 | Progress violated |
+| Frozen | — | — | 1 | Available violated |
 | Invented | — | — | 1 | Initial violated |
-| Disabled | 31 | 23 | 3 | Available violated |
-| Misreported | 33 | 24 | 2 | Available violated |
-| Unknown | 35 | 24 | 3 | Available violated |
-| Stutter | 31 | 23 | 1 | Available violated |
-| Overflow | 2233 | 376 | 4 | Available violated |
-| ExtraState | 1508 | 237 | 3 | Shape violated |
-| NoBranch | 39 | 25 | 3 | Available violated |
-| Partial | 104 | 62 | 2 | Available violated |
-| ExtraLabel | — | — | 2 | Available violated |
-| OfflineCursor | 1720 | 273 | 2 | Exact violated |
+| Disabled | 31 | 23 | 1 | Available violated |
+| Misreported | 31 | 23 | 2 | Available violated |
+| Unknown | 38 | 25 | 1 | Available violated |
+| Stutter | 39 | 25 | 2 | Available violated |
+| Overflow | 2276 | 347 | 2 | Available violated |
+| ExtraState | 1419 | 213 | 2 | Shape violated |
+| NoBranch | 30 | 23 | 1 | Available violated |
+| Partial | 479 | 72 | 2 | Available violated |
+| ExtraLabel | — | — | 0 | Available violated |
+| ReuseReplay | 1398 | 198 | 3 | Exact violated |
+| IgnoredAck | 883 | 95 | 1 | Exact violated |
+| EndOnReject | 46 | 26 | 2 | Exact violated |
+| TimeoutCode | 14 | 8 | 1 | Exact violated |
+| OfflineCursor | 1555 | 245 | 2 | Exact violated |
 
-The model mutations test login, replay, live delivery, control replies, logout, timer fairness, initial state, state and label shapes, enabledness, misreporting, stuttering, overflow and an impossible offline cursor. Partial removes delivery only at authenticated log length two. A dash means TLC stopped at initialization before printing counts. Early counterexamples can vary with scheduling.
+The model mutations test login, replay, live delivery, control replies, logout, timer fairness, initial state, state and label shapes, enabledness, misreporting, stuttering, overflow, an impossible offline cursor, repeated replay, ignored confirmation, rejection that destroys a session and the wrong timeout code. Partial removes delivery only at authenticated log length two. A dash means TLC stopped at initialization before printing counts. Early counterexamples can vary with scheduling.
 
-Python 3.14.11 passed 661 tests with eight expected failures at the root. Python 3.10.22 passed 155 gateway tests with seven expected failures. The extended run passed 3750 Hypothesis cases plus 500 generated graph walks. Resource audits excluding graph tests found no new open loops, sockets, threads or pending tasks after 408 loops on 3.14 and 82 on 3.10. The mutation run caught 140 individual edits with zero survivors. Pyright 1.1.394 reported no gateway diagnostics and 19 warnings elsewhere. Ruff 0.12.0 accepted all files on an LF checkout.
+Python 3.14.11 passed 822 tests with twelve expected failures at the root. Python 3.10.22 passed 163 gateway tests with seven expected failures. The extended run passed 3750 Hypothesis cases plus 500 generated graph walks. Resource audits excluding graph tests found no new open loops, sockets, threads or pending tasks after 412 loops on 3.14 and 412 on 3.10. The mutation run caught 158 individual edits with zero survivors. Pyright 1.1.394 reported no gateway diagnostics and 19 warnings elsewhere. Ruff 0.12.0 accepted all files on an LF checkout.
 
 | Hypothesis property | CI | Extended | Meaning |
 |---|---:|---:|---|
@@ -199,7 +206,7 @@ Python 3.14.11 passed 661 tests with eight expected failures at the root. Python
 | test_same_wire | 8 | 150 | Same bytes on memory and loopback, decode successive JSON, zlib and available zstd frames |
 | test_real_client | 4 per combination | 50 per combination | Client and single-shard AutoShardedClient over each transport, identify, on-demand heartbeat and changed user |
 
-`mutate.py` runs each witness on pristine source first. It compiles one edit at a time into an isolated module and executes the same deterministic, schema or wire test on it. It expands parametrized inputs and uses fixed Hypothesis examples for compression. A failure, including a malformed result raising in the witness, detects the edit. The mutation table records each exact change and witness. This measures those changes only. The 500 generated walks caught a skipped offline update on resumption after three sessions. They missed a dropped live update conditional on exactly four previous beats and an outstanding heartbeat request. The directed trace in `test_repeated` catches that fault. `test_retention_deadline` checks immediate expiry at a lifetime of zero and cancellation of the old expiry deadline after a successful resume. No finite sampling claim covers arbitrary counts.
+`mutate.py` runs each witness on pristine source first. It compiles one edit at a time into an isolated module and executes the same deterministic, schema or wire test on it. It expands parametrized inputs and uses fixed Hypothesis examples for compression. A failure, including a malformed result raising in the witness, detects the edit. The mutation table records each exact change and witness. This measures those changes only. An earlier run of 500 generated walks caught a skipped offline update on resumption after three sessions. They missed a dropped live update conditional on exactly four previous beats and an outstanding heartbeat request. The directed trace in `test_repeated` catches that fault. `test_retention_deadline` checks immediate expiry at a lifetime of zero and cancellation of the old expiry deadline after a successful resume. No finite sampling claim covers arbitrary counts.
 
 In a guarded Python 3.14 run, refusing a valid threshold of 250 stopped a real client with an unexpected large_threshold violation after one zstd connection in 0.008 seconds. Peak process commit was 66.07 MiB, starting from 60.13 MiB committed. The closed wire retained no encoder. This is a measurement of one fault and machine, not a resource bound.
 
@@ -209,7 +216,7 @@ A separate in-memory integration with voice at `3f7714d5` used the placement cal
 
 Seven strict expected failures exercise discord.py. `test_prehello` sends RECONNECT before HELLO over both transports. Client.connect reads the sequence on a missing WebSocket and raises AttributeError. The same test reached READY on both transports with the gateway-client stack at `stack/gateway-client/27-reopen-closed-connector`. `test_new_session[4007]` and `test_new_session[4009]` see a resume decision where Discord calls for a new login. `test_shard_retry` invalidates a shard session, then closes its replacement with 4000 before HELLO. The next attempt sends RESUME with null session ID and sequence. These tests inspect the first decision and make no claim about eventual recovery.
 
-`test_identify_activity` and the strict variant of `test_change_presence_since` record differences from the documented structure. Both forms worked in the measurements below.
+`test_identify_activity` and the strict variant of `test_change_presence_since` record differences from the documented structure. Both forms worked in the two-bot measurements.
 
 Cancelling master in `before_identify_hook` can leave a heartbeat thread running. The WebSocket has started it before `Client.connect` assigns the socket to `client.ws`. The gateway-client stack did not leave a thread in the same experiment. The fixture stops handlers belonging to its own sockets on exit. `test_cancel_identify` checks this cleanup on both transports.
 
@@ -217,33 +224,32 @@ Cancelling master in `before_identify_hook` can leave a heartbeat thread running
 
 ### Measured behavior
 
-On 2026-12-30 two test bots were used, one observing the other. These observations were supplied separately. No automated test here uses Discord.
+The [gateway observations](https://github.com/zacker150/discord.py/blob/f3082c587ea92474b3f8c2879f1981d46332b414/specs/discord-behaviour.md#gateway) were supplied separately. Automated tests use local connections only. These comparisons exercise the measured examples. They do not establish universal limits.
 
-* Update Presence accepted 0.0, 0, null, fractional milliseconds, 1.5 and the string `text` for `since`. The other bot saw status and activity within 0.1 seconds and the connection stayed open. The default requires the field and ignores its value on opcode 3. The fake makes the same choice for IDENTIFY, which was not measured for these values.
-* IDENTIFY with `game` in place of `activities` showed the same activity. A null game and status also worked. The fake normalizes this legacy shape while retaining the original input. For null game it fills absent since and AFK with null and false.
-* Six updates in about five seconds caused silent loss of the sixth and subsequent nearby updates. The default drops excess updates, retaining the last accepted presence. The documented limit supplies the five-per-twenty-second window. The experiment does not establish how Discord computes the window.
+* **Wrong RESUME (section 4).** `test_wrong_resume` checks invalid or absent sequence numbers, unknown and null session IDs and a wrong token. The reply is opcode 9 false. A subsequent correct attempt succeeds. A **missing session_id is uncertain**. One earlier attempt got INVALID_SESSION. The later measurement saw no response for 12 seconds. The fake follows the latter and keeps the connection open without scheduling a reply. Other responses are immediate even when Discord took up to six seconds. The fake models one bot and cannot test cross-bot session isolation.
+* **Retention (section 5).** `test_retention` covers success at 20 and 114 seconds and failure at 120. The default cutoff of 115 seconds is an estimate. `test_confirmed` checks rejection of 3 after a heartbeat at 4, success at 4 and success at 1 without a heartbeat. `test_interrupted_replay` cuts both transports before reading the replay. The fake counts through RESUMED when queued, so the old cursor fails even if no replay frame arrived. Exactly when Discord commits the replay is unknown.
+* **Takeover (section 5).** `test_live_takeover` checks that the new socket gets events while the old one remains open, gets opcode 9 and receives heartbeat ACKs. The fake uses false for the displaced connection. The measurement did not establish the flag.
+* **Close codes and payloads.** `test_measured_close` uses a 41.25-second interval, checks the socket is open at that time and closed with 1000 by 60.6 seconds, and resumes the session. The fake uses a 60-second deadline. An explicit `interval` in milliseconds also sets the timeout for tests with custom timing. A high heartbeat gets an ACK and a diagnostic without advancing the confirmed position. `test_wire_size` checks through 20000 bytes. The fake imposes no payload byte cap. Larger sizes were not measured.
+* **Presence.** `test_windows` sends five updates from 0 through 16 seconds, then more from 20 through 22.4. The first accepted update starts a fixed window. Excess updates vanish. `test_presence_fields` checks that missing since, AFK or status yields 4002. Unknown status becomes online. AFK and since accept arbitrary JSON values. The legacy game field works at login and on later updates. For a null game at login only, the fake fills missing since and AFK with null and false.
+* **Members.** `test_extra_members` checks a case-insensitive query with limit zero, repeated IDs, empty lists and unknown guilds. `test_refused` checks 4002 when both selectors are absent.
 
 ### Undocumented choices
 
-There are five configurable policies. Durations are seconds.
-
 | Policy | Behavior |
 |---|---|
-| lifetime | No assumed period. A retained session may resume immediately at the same time. A tick, dispatch or resume that needs retention after time advances raises ValueError naming Policy.lifetime. Choose a duration before advancing, `float("inf")` for deliberate unlimited retention, or force expiry with session.expire(). Real clocks usually advance between calls. |
-| concurrent_resume | False refuses with opcode 9 true while the original owner remains connected. True permits atomic transfer after validation. |
-| malformed_resume | 4001 closes on malformed fields. None reports opcode 9 false and expires any named session. Both record a violation. |
-| strict_since | False uses measured tolerance. True requires null or an integer. |
-| legacy_game | True accepts legacy IDENTIFY game and a null status when the client omits its initial status. False requires the documented activity array. |
+| lifetime | 115 seconds by default. Zero expires immediately and `float("inf")` disables automatic expiry. Call `session.expire()` to force expiry. |
+| strict_since | False uses measured tolerance. True requires null or an integer for the strict presence test. |
+| legacy_game | True accepts game in either presence format. False requires the documented activity array for strict tests. |
 
 Both presence forms accept the fields sent by Game, Streaming, Activity and CustomActivity at login and on changes. This undocumented tolerance models the client payloads. It makes no claim about which extra fields Discord displays. The client rejects Spotify locally in both paths. Before RESUME the fake uses the resume URL and delivery history to check a previous cursor because the heartbeat contains no session ID.
 
-Other fixed choices are undocumented approximations. The fake accepts JSON v9 and v10, defaulting to v10 and JSON. It checks structure against current fixtures without emulating version differences. It diagnoses a changed resume URL or compression even when accepting the login. A false invalidation enforces the recommended new connection with 4003 on same-socket login. Invalid commands use 4001 and a missed heartbeat uses 4000 with zero grace. A timeout at exact equality is still on time. Transport loss uses 1006. Session IDs are sequential, sequence numbers dense and RESUMED data empty.
+Other fixed choices are undocumented approximations. JSON is the default. The fake accepts numeric versions from 6 up and uses current payload schemas for all of them. It diagnoses changed compression, malformed RESUME fields, invented cursors, wrong credentials and version mismatches separately from wire responses. Invalid commands without an observed error code generally use 4001. A timeout at exact equality is still on time. Transport loss uses 1006. Session IDs are sequential, sequence numbers dense and RESUMED data empty.
 
-The fake uses rolling windows. Valid identifies count before concurrency checking, malformed credentials and invalid fields do not count, exhaustion occurs on the thousandth login and presence limits are per connection. Guild order follows fixtures. Threshold equality is small. Joins and leaves omit unavailable, restoration sends false, outages send a deletion. Use complete data to restore. Prefix matching uses case folding. A nonempty prefix with zero limit gives no members. ID selection deduplicates in request order. Empty results produce a single chunk. Unknown guilds fail validation. Received messages and session histories remain available for inspection and can grow without bound.
+The event and daily login limits use rolling windows. Valid identifies count before concurrency checking, malformed credentials and invalid fields do not count, exhaustion occurs on the thousandth login and presence limits are per connection. Guild order follows fixtures. Threshold equality is small. Joins and leaves omit unavailable, restoration sends false, outages send a deletion. Use complete data to restore. Prefix matching uses case folding. A nonempty prefix with zero limit uses the usual cap of 100. ID selection follows request order. Empty results produce a single chunk. Received messages and session histories remain available for inspection and can grow without bound.
 
 ### Integrating with other tests
 
-* Use the five options above. Close-code survival, version list, response shape, invalidation, rate windows, rounding, compression, guild flags, query behavior, delivery validation and schema selection are fixed. There are no custom event validator overrides. Unsupported event names require a schema. Opcodes 31 and 43 return a diagnostic containing “not modelled”.
+* Use the three options above. Close-code survival, version list, response shape, invalidation, rate windows, rounding, compression, guild flags, query behavior, delivery validation and schema selection are fixed. There are no custom event validator overrides. Unsupported event names require a schema. Opcodes 31 and 43 return a diagnostic containing “not modelled”.
 * Use the manual plan flags to script startup or chunks without editing logs. Validate reply and forward fixtures separately. Supply a guild and the placement callback for voice, and manage the voice socket separately. The fake does not authenticate or disconnect that socket.
 * A synchronous output counts as delivered. Memory clients must actually read dispatches before acknowledging or resuming. Loopback cannot tell what has been read. Server close clears pending memory frames. Use explicit timer ticks for custom clocks. Declare expected client violations when entering running().
 * The test helper patches local login endpoints. It does not implement arbitrary REST traffic, TLS, the full event catalog or a production network. The earlier suites still need their application-specific wiring.
