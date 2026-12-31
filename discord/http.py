@@ -412,15 +412,7 @@ class Ratelimit:
             self.remaining = int(headers.get('X-Ratelimit-Remaining', 0))
             self.dirty = True
 
-        reset_after = headers.get('X-Ratelimit-Reset-After')
-        if use_clock or not reset_after:
-            utc = datetime.timezone.utc
-            now = datetime.datetime.now(utc)
-            reset = datetime.datetime.fromtimestamp(float(headers['X-Ratelimit-Reset']), utc)
-            self.reset_after = (reset - now).total_seconds()
-        else:
-            self.reset_after = float(reset_after)
-
+        self.reset_after = utils._parse_ratelimit_header(response, use_clock=use_clock)
         self.expires = self._loop.time() + self.reset_after
 
     def _wake_next(self) -> None:
@@ -719,9 +711,10 @@ class HTTPClient:
 
                         # we are being rate limited
                         if response.status == 429:
-                            if not response.headers.get('Via') or isinstance(data, str):
+                            retry_after = utils._parse_retry_after(data)
+                            if not response.headers.get('Via') or not isinstance(data, dict) or retry_after is None:
                                 # Banned by Cloudflare more than likely.
-                                raise HTTPException(response, data)
+                                raise HTTPException(response, data if isinstance(data, dict) else str(data or ''))
 
                             if ratelimit.remaining > 0:
                                 # According to night
@@ -736,7 +729,6 @@ class HTTPClient:
                                     ratelimit.remaining,
                                 )
 
-                            retry_after: float = data['retry_after']
                             if self.max_ratelimit_timeout and retry_after > self.max_ratelimit_timeout:
                                 _log.warning(
                                     'We are being rate limited. %s %s responded with 429. Timeout of %.2f was too long, erroring instead.',

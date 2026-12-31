@@ -95,6 +95,9 @@ HTTP requests:
 
 - Retry fetches and deletions on every platform if the connection was reset. Discord may
   have handled other requests, so they aren't repeated in any new case.
+- Raise :exc:`HTTPException` for a 429 without a usable ``retry_after``, instead of
+  waiting forever or raising a :exc:`KeyError`. Ignore times in the rate limit headers
+  that are not finite numbers.
 
 The fork requires Python 3.10 or newer and validates CI on Python 3.14.
 Install the ``voice`` extra for DAVE support. Free-threaded Python is not yet

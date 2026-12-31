@@ -6,10 +6,12 @@ The sections have the names of the bugs in specs/http-ratelimit/README.md.
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any, Callable, Iterable, List, Optional
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -201,3 +203,62 @@ async def test_post_after_connection_reset(errno, tries):
     http = client(server, then=Trip(reply=ConnectionResetError(errno, 'Connection reset by peer')))
     assert await outcome(send(http)) == 'ConnectionResetError'
     assert len(server.requests) == tries
+
+
+# -- EndlessDelay
+
+
+NO_TIME = {
+    'infinity': {'retry_after': math.inf},
+    'nan': {'retry_after': math.nan},
+    'text': {'retry_after': 'soon'},
+    'true': {'retry_after': True},
+    'too large for a float': {'retry_after': 10**400},
+    'missing': {},
+    'list': [],
+}
+
+
+@pytest.mark.parametrize('is_global', [False, True], ids=['bucket', 'global'])
+@pytest.mark.parametrize('body', NO_TIME.values(), ids=NO_TIME)
+@fake_clock
+async def test_429_without_a_time(body, is_global):
+    """It is a normal HTTP error, and doesn't stop later requests."""
+    if is_global and isinstance(body, dict):
+        body = {**body, 'global': True}
+    # Not every JSON library reads infinity, so the client gets it as text that json reads
+    http = client(Server(), [Trip(reply=(429, {'Via': '1.1 google'}, json.dumps(body).encode()))])
+    with patch_json():
+        assert await outcome(asyncio.wait_for(send(http), 3600)) == 'HTTPException'
+        await asyncio.wait_for(send(http), 3600)
+
+
+def patch_json():
+    return patch('discord.utils._from_json', json.loads)
+
+
+@pytest.mark.parametrize('reset_after', ['inf', 'nan', 'soon', ''])
+@fake_clock
+async def test_odd_time_in_the_headers(reset_after):
+    """The message was delivered. That is no error, and nobody has to wait."""
+    http = client(Server(), then=Trip(reply=answer(200, 0, reset_after)))
+    for _ in range(2):
+        assert await outcome(asyncio.wait_for(send(http), 3600)) == 'ok'
+
+
+@pytest.mark.parametrize('reset', ['1e12', '1e20'])
+@fake_clock
+async def test_date_that_python_cannot_show(reset):
+    """With assume_unsync_clock=False, the client uses the date in X-RateLimit-Reset."""
+    http = client(Server(), then=Trip(change=lambda headers: headers.update({'X-RateLimit-Reset': reset})))
+    http.use_clock = True
+    for _ in range(2):
+        assert await outcome(asyncio.wait_for(send(http), 3600)) == 'ok'
+
+
+@fake_clock
+async def test_cloudflare_ban_is_not_retried():
+    server = Server()
+    http = client(server, then=Trip(reply=lambda: (429, {}, {'retry_after': 1})))
+    assert await outcome(send(http)) == 'HTTPException'
+    assert len(server.requests) == 1
