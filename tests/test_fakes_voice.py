@@ -506,9 +506,6 @@ class Retried(Exception):
 
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(
-    strict=True, raises=Retried, reason='VoiceConnectionState retries a handshake refused with 4021 during reconnect'
-)
 async def test_4021_during_reconnect(monkeypatch):
     monkeypatch.setattr('discord.voice_state.ExponentialBackoff.delay', lambda self: 0)
     async with Call(memory=True) as c:
