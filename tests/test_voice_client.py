@@ -1345,6 +1345,75 @@ async def test_an_older_move_does_not_override_a_newer_one(target):
 
 
 @fake_clock
+async def test_moving_back_during_a_move():
+    async with Discord(latency=0.05) as discord:
+        vc = await discord.a.connect(timeout=0.5)
+        first = asyncio.ensure_future(outcome(vc.move_to(discord.b)))
+        await asyncio.sleep(0.01)
+        await outcome(vc.move_to(discord.a, timeout=0.5))
+        await asyncio.sleep(0.5)
+        assert discord.channel == A
+        first.cancel()
+
+
+@pytest.mark.parametrize('moderator', [False, True])
+@fake_clock
+async def test_moving_back_while_older_events_arrive(moderator):
+    async with Discord() as discord:
+        vc = await discord.a.connect(timeout=5)
+        discord.closes_sockets = False
+        discord.hold = True  # The test delivers the events.
+        if moderator:
+            discord.move(B)
+            discord.move(A)
+            targets = [discord.b]
+        else:
+            targets = [discord.b, discord.a, discord.b]
+        moves = [asyncio.ensure_future(outcome(vc.move_to(channel, timeout=5))) for channel in targets]
+        await settle()
+        assert discord.channel == B
+        discord.gates['open'].clear()
+        await discord.deliver(3)  # In B, its server, and in A. The last move to B is still on its way.
+        back = asyncio.ensure_future(vc.move_to(discord.a, timeout=5))
+        await settle()
+        assert not back.done()
+        discord.gates['open'].set()
+        discord.hold = False
+        await discord.deliver(len(discord.pending))
+        await back  # The websocket opened as the new token came, so it logged in with the last one.
+        assert len(discord.place.violations) == 1
+        discord.expected = discord.place.violations[:]
+        await soon(lambda: discord.served(vc))
+        assert discord.channel == A
+        await asyncio.gather(*moves)
+
+
+@pytest.mark.parametrize('how', ['fails', 'is held back'])
+@fake_clock
+async def test_moving_back_after_a_request_that_was_not_sent(how):
+    async with Discord(latency=0.05) as discord:
+        vc = await discord.a.connect(timeout=5)
+        away = asyncio.ensure_future(outcome(vc.move_to(discord.b)))
+        await settle()
+
+        async def voice_state(*_, **__):
+            if how == 'fails':
+                raise ConnectionResetError('down')
+            await asyncio.sleep(60)  # As the rate limiter does.
+
+        with patch.object(discord, 'voice_state', voice_state):
+            back = asyncio.ensure_future(outcome(vc.move_to(discord.a)))
+            await settle()
+            back.cancel()
+            assert await back is not None
+
+        await vc.move_to(discord.a, timeout=5)
+        await soon(lambda: not discord.pending and discord.served(vc))
+        assert discord.channel == A
+        away.cancel()
+
+
+@fake_clock
 async def test_moving_to_the_current_channel():
     async with Discord() as discord:
         vc = await discord.a.connect(timeout=5)
