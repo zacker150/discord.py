@@ -266,6 +266,75 @@ async def test_call_during_an_automatic_reconnect_opens_no_connection(gateway):
     await closed(client, task)
 
 
+# LockWaitIgnoresClose: start() goes on after close() while a call of the user connects a shard
+
+
+@pytest.mark.asyncio
+async def test_close_ends_start_while_a_call_connects_the_shard(gateway):
+    client, task = await started(gateway)
+    busy, hook = gateway.gate(), gateway.gate()
+    gateway.plans = [held_until(busy)]
+    gateway.connections[1].abort()
+    await busy.reached()
+    await gateway.connections[0].send(INVALID_SESSION, False)  # an IDENTIFY has a hook, a RESUME doesn't
+    await until(client.get_shard(0).is_closed, 'shard 0 to be lost')
+    await settle()
+
+    # The call has the lock of shard 0 when the client gets to the shard
+    client.held[0] = hook
+    call = asyncio.create_task(client.get_shard(0).connect())
+    await hook.reached()
+    busy.open()
+    await up(gateway, client, 1, task=task)
+    await settle()
+
+    await closed(client, task)
+    assert not call.done()
+    hook.open()
+    await ended(call, 'connect()')
+
+
+@pytest.mark.parametrize('steps', range(5))
+@pytest.mark.asyncio
+async def test_start_that_is_cancelled_while_it_locks_a_shard_gives_the_lock_back(gateway, steps):
+    client, task = await started(gateway)
+    lock = client.get_shard(0)._parent._lock
+    locking = asyncio.create_task(client._lock_shard(client.get_shard(0)._parent))
+    for _ in range(steps):
+        await asyncio.sleep(0)
+    if locking.done():
+        lock.release()  # that is the caller's part
+    else:
+        locking.cancel()
+    await settle()
+    assert not lock.locked()
+    await closed(client, task)
+
+
+@pytest.mark.parametrize('steps', [None, 1, 2, 3], ids=['open', 'closes 1', 'closes 2', 'closes 3'])
+@pytest.mark.asyncio
+async def test_start_that_is_cancelled_while_a_call_connects_the_shard_takes_no_lock(gateway, steps):
+    client, task = await started(gateway)
+    lock = client.get_shard(0)._parent._lock
+    async with lock:
+        locking = asyncio.create_task(client._lock_shard(client.get_shard(0)._parent))
+        await settle()
+        assert not locking.done()
+        if steps is not None:
+            closing = asyncio.create_task(client.close())
+            for _ in range(steps):
+                await asyncio.sleep(0)
+        locking.cancel()
+        await settle()
+        assert locking.done()
+        assert lock.locked()
+    if steps is not None:
+        await ended(closing, 'close()')
+    await settle()
+    assert not lock.locked()
+    await closed(client, task)
+
+
 # StaleEvent: an old event replaces a healthy connection, or brings back a shard that the user disconnected
 
 
