@@ -33,6 +33,12 @@ own delivery. `ops`, `links`, `link.received`, `link.sent`, `rules.datagrams`,
 `place.violations` with the exact list `server.expected` on normal exit.
 Client mistakes are distinct from scripted server faults.
 
+On a move or departure the authenticated socket closes with 4022 when the old
+channel empties. Pass `others_stay=True` to `place.join` or `place.update` for
+4014 when others remain. The default assumes the bot was alone. This follows
+the [voice measurements](https://github.com/zacker150/discord.py/blob/f3082c587ea92474b3f8c2879f1981d46332b414/specs/discord-behaviour.md#voice).
+An unauthenticated handshake using a stale allocation still gets 4006.
+
 ## Sources
 
 Retrieved 2026-12-30. SHA-256 covers the downloaded Markdown or HTML bytes.
