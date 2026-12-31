@@ -246,6 +246,8 @@ Connecting, reconnecting and closing:
 
 - Tell Discord that the session is over when the client closes. The bot could look
   online for a while after it.
+- Ask for the same API version and encoding when the client falls back to the default
+  gateway because the address for resuming answers with a server error.
 
 .. _vp2p7p1:
 

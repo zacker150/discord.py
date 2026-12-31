@@ -393,21 +393,18 @@ class DiscordWebSocket:
 
         gateway = gateway or cls.DEFAULT_GATEWAY
 
-        if not compress:
-            url = gateway.with_query(v=INTERNAL_API_VERSION, encoding=encoding)
-        else:
-            url = gateway.with_query(
-                v=INTERNAL_API_VERSION, encoding=encoding, compress=utils._ActiveDecompressionContext.COMPRESSION_TYPE
-            )
+        query = {'v': INTERNAL_API_VERSION, 'encoding': encoding}
+        if compress:
+            query['compress'] = utils._ActiveDecompressionContext.COMPRESSION_TYPE
 
         try:
-            socket = await client.http.ws_connect(str(url))
+            socket = await client.http.ws_connect(str(gateway.with_query(query)))
         except aiohttp.WSServerHandshakeError as e:
             # If the server errors out while connecting while under a non-default URL
             # due to resume_gateway_url, then fallback to the older default
             # See #10511
             if e.status >= 500 and gateway != cls.DEFAULT_GATEWAY:
-                socket = await client.http.ws_connect(str(cls.DEFAULT_GATEWAY))
+                socket = await client.http.ws_connect(str(cls.DEFAULT_GATEWAY.with_query(query)))
                 gateway = cls.DEFAULT_GATEWAY
                 resume = False
             else:
