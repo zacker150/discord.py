@@ -51,6 +51,8 @@ validated for DAVE and emits a warning at import.
   executed after that turned off encryption for a call that needs it.
 - Stop accepting unencrypted audio when a call is encrypted again after a
   downgrade that was never executed, or by a transition that takes effect at once.
+- Don't report being ready for a commit that ``davey`` ignored, or ask for a new
+  welcome because of it.
 
 Task loops:
 

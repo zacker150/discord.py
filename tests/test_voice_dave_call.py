@@ -621,3 +621,30 @@ async def test_late_plaintext_is_accepted_for_ten_seconds(grace):
         assert call.bot.dave_epoch == group.epoch == 2
         assert transitions(link, TRANSITION_READY)[-1] == 5 and call.rules.dave.pending is None
         assert not session.can_passthrough(ALICE)
+
+
+# --- A commit for a group that the bot isn't in ----------------------------
+
+
+@pytest.mark.asyncio
+async def test_commit_that_does_not_concern_the_bot():
+    # It was on its way when the bot reported the damaged welcome.
+    async with Call() as call:
+        link, group = await join(call)
+        link.push([call.rules.send(SENDER, group.mls.sender), *group.admit(7, corrupt=True)])
+        send_bob(call, group, 8)
+        await settled(link)
+        assert transitions(link, TRANSITION_READY) == []
+        assert transitions(link, INVALID) == [7]
+        assert len(key_packages(link)) == 2
+
+
+@pytest.mark.asyncio
+async def test_commit_that_comes_before_the_external_sender():
+    async with Call() as call:
+        link, group = await join(call)
+        send_bob(call, group, 8)
+        await settled(link)
+        assert transitions(link, TRANSITION_READY) == []
+        assert transitions(link, INVALID) == []
+        assert len(key_packages(link)) == 1
