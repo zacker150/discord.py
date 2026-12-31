@@ -1368,3 +1368,127 @@ def test_update_that_fails_anywhere_in_the_slash_command_changes_nothing(kind, i
             sys.settrace(trace)
         assert everything(bot) == before
     assert 20 < failing == calls + 1
+
+
+@pytest.mark.parametrize('kind', KINDS)
+@pytest.mark.parametrize('place', ['bot', 'group'])
+@pytest.mark.parametrize('case_insensitive', [False, True])
+def test_removing_a_command_takes_away_the_aliases_that_it_was_added_with(kind, place, case_insensitive):
+    bot = commands.Bot('!', intents=discord.Intents.none(), help_command=None, case_insensitive=case_insensitive)
+    home = bot
+
+    async def callback(ctx):
+        ...
+
+    if place == 'group':
+        home = commands.hybrid_group(name='home', case_insensitive=case_insensitive)(callback)
+        if not kind.__name__.startswith('hybrid'):
+            home = commands.group(name='home', case_insensitive=case_insensitive)(callback)
+
+    @kind(name='Command' if kind in (commands.command, commands.group) else 'command', aliases=['Old', 'other'])
+    async def command(ctx):
+        ...
+
+    @kind(name='taken')
+    async def taken(ctx):
+        ...
+
+    home.add_command(taken)
+    home.add_command(command)
+    command.update(aliases=['new', 'taken'])
+    assert home.remove_command('other') is command  # only this alias
+    assert home.get_command('Old') is home.get_command(command.name) is command
+    assert home.remove_command(command.name) is command
+    assert home.commands == {taken}
+    assert home.remove_command('Old') is None
+
+
+def test_removing_a_command_whose_old_name_became_an_alias():
+    bot = commands.Bot('!', intents=discord.Intents.none(), help_command=None)
+
+    @bot.hybrid_command(name='old', aliases=['short'])
+    async def command(ctx):
+        ...
+
+    command.update(name='new', aliases=['old'])
+    assert bot.remove_command('old') is command
+    assert not bot.all_commands and not bot.tree.get_commands()
+    bot.add_command(command)
+    assert set(bot.all_commands) == {'new', 'old'}
+    assert bot.remove_command('old') is command  # now it is an alias
+    assert set(bot.all_commands) == {'new'}
+    assert bot.tree.get_command('new')
+
+
+@pytest.mark.parametrize('place', ['bot', 'group', 'hybrid group'])
+@pytest.mark.parametrize('case_insensitive', [False, True])
+@pytest.mark.parametrize('name', ['old', 'short', 'other'])
+def test_removing_a_command_that_swapped_its_name_and_an_alias(place, case_insensitive, name):
+    """Both the name that it was added with and the one that it has now are its name. The third one is an alias."""
+
+    async def callback(ctx):
+        ...
+
+    if place == 'bot':
+        home = commands.Bot(
+            '!', intents=discord.Intents.none(), help_command=None, case_insensitive=case_insensitive
+        )
+    elif place == 'group':
+        home = commands.group(name='home', case_insensitive=case_insensitive)(callback)
+    else:
+        home = commands.hybrid_group(name='home', case_insensitive=case_insensitive)(callback)
+    command = commands.hybrid_command(name='old', aliases=['short', 'other'])(callback)
+    slash = {'bot': lambda: home.tree, 'group': lambda: None, 'hybrid group': lambda: home.app_command}[place]()
+    home.add_command(command)
+    command.update(name='short', aliases=['old'])
+    assert set(home.all_commands) == {'old', 'short', 'other'}
+    assert home.remove_command(name.upper() if case_insensitive else name) is command
+    assert set(home.all_commands) == ({'old', 'short'} if name == 'other' else set())
+    if slash:
+        assert bool(slash.get_command('old')) == (name == 'other')
+
+
+def test_removing_a_command_leaves_an_alias_that_another_command_got_later():
+    bot = commands.Bot('!', intents=discord.Intents.none(), help_command=None)
+
+    @bot.command(aliases=['short'])
+    async def command(ctx):
+        ...
+
+    @commands.command(name='short')
+    async def other(ctx):
+        ...
+
+    bot.remove_command('short')
+    bot.add_command(other)
+    assert bot.remove_command('command') is command
+    assert bot.all_commands == {'short': other}
+
+
+def test_removing_a_command_that_a_bot_put_into_all_commands_itself():
+    bot = commands.Bot('!', intents=discord.Intents.none(), help_command=None)
+
+    @commands.command(aliases=['short'])
+    async def command(ctx):
+        ...
+
+    bot.all_commands.update(command=command, short=command)
+    assert bot.remove_command('command') is command
+    assert not bot.all_commands
+
+
+@pytest.mark.parametrize('make_group', [commands.group, commands.hybrid_group])
+def test_removing_a_command_takes_away_old_aliases_after_an_update_of_its_group(make_group):
+    @make_group()
+    async def group(ctx):
+        ...
+
+    @group.command(aliases=['old'])
+    async def child(ctx):
+        ...
+
+    child.update(aliases=['new'])
+    group.update(help='new')
+    assert set(group.all_commands) == {'child', 'old'}
+    group.remove_command('child')
+    assert not group.all_commands

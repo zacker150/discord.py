@@ -201,11 +201,11 @@ async def test_removal_by_the_registered_name(bot, changes):
     assert bot.get_command('one') is None and bot.tree.get_command('one') is None
 
 
-async def test_removal_by_the_registered_name_leaves_old_aliases(bot):
+async def test_removal_by_the_registered_name_removes_old_aliases(bot):
     (command, *_), _ = await add_hybrids(bot, 'command')
     command.update(aliases=[])
     bot.remove_command('one')
-    assert bot.get_command('o') is command and bot.tree.get_command('one') is None
+    assert bot.get_command('o') is None and bot.tree.get_command('one') is None
 
 
 async def test_removal_from_a_case_insensitive_bot():

@@ -78,7 +78,7 @@ every bug fixed except this one.
 | `SlashGroup` | A hybrid group gets a new, empty slash group, and the bot keeps sending the old one | `TextAndSlashAgree`, `DiscordGetsIt` | `DropsSlashGroup`, `SlashGroupIsOld` | [#39](https://github.com/zacker150/discord.py/pull/39) |
 | `Parent` | A command that was put into a group with `add_command()` forgets its group | `KnowsItsGroup` | `DropsParent` | [#39](https://github.com/zacker150/discord.py/pull/39) |
 | `Refused` | An `update` that raises an error leaves the command half changed | `RefusedChangesNothing` | `RefusedHalfway` | [#39](https://github.com/zacker150/discord.py/pull/39) |
-| `OldAliases` | The command got new aliases while the bot had it. After `remove_command()`, the old aliases still run it | `RemovesItsNames` | `OldAliasStays` | not yet |
+| `OldAliases` | The command got new aliases while the bot had it. After `remove_command()`, the old aliases still run it | `RemovesItsNames` | `OldAliasStays` | `GroupMixin.remove_command` |
 | `SlashArguments` | After `update(with_app_command=False)`, or `update(fallback=None)` during a use, a slash use gets no arguments. It fails, or runs with the default values. The checks of the slash command don't run either | `SlashUseHasArguments` | `SlashWithoutArguments` | not yet |
 
 The model found the last two.
@@ -116,6 +116,7 @@ What the comparison does not cover:
 - A callback that fails. The after hook of a slash use doesn't run then, with or without `update`. That is a bug of its own, and
   `specs/command-concurrency` has it as the current behavior.
 - A name that was an alias before, or the other way round: the model has other values for names than for aliases.
+  Direct tests have it.
 - Copies of a command, and so several instances of a cog. Direct tests have them.
 - Arguments that are handled like others in the model: `help`, `brief`, `usage`, `hidden` and so on are like the description.
   `case_insensitive` has direct tests.
