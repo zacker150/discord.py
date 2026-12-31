@@ -2880,6 +2880,30 @@ async def test_update_can_replace_the_limits(cls):
 
 
 @pytest.mark.asyncio
+async def test_update_does_not_replace_the_limits_of_decorators_below():
+    bot = await FakeBot.create()
+
+    # The ones above the command are in use, and update has to keep these
+    @commands.max_concurrency(1, BucketType.user)
+    @commands.cooldown(1, 60, BucketType.user)
+    @bot.command()
+    @commands.max_concurrency(3)
+    @commands.cooldown(3, 60)
+    async def work(ctx):
+        await bot.body(ctx)
+
+    await invoke(bot, 'text', 'work', 1)
+    work.update(cooldown=None)
+    work.update(max_concurrency=commands.MaxConcurrency(2, per=BucketType.default, wait=False))
+    await invoke(bot, 'text', 'work', 2)
+    assert bot.running == {1, 2}
+    await invoke(bot, 'text', 'work', 1)
+    await end(bot, 1)
+    await invoke(bot, 'text', 'work', 1)
+    assert bot.error_types == [commands.MaxConcurrencyReached, commands.CommandOnCooldown]
+
+
+@pytest.mark.asyncio
 async def test_limiter_accepts_other_objects():
     # They have what the key needs, but cannot be referenced weakly
     source = SimpleNamespace(guild=SimpleNamespace(id=1))
