@@ -164,7 +164,7 @@ class CooldownMapping(Generic[T_contra]):
         self._verify_cache_integrity(current)
         key = self._bucket_key(message)
         bucket = self._cache.get(key)
-        if bucket is None or (current or time.time()) > bucket._window + bucket.per:
+        if bucket is None or (current or time.time()) >= bucket._window + bucket.per:
             # Command.reset_cooldown needs that if there is no new one
             self._cache.pop(key, None)
             bucket = self.create_bucket(message)

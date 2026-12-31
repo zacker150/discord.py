@@ -116,7 +116,7 @@ class Cooldown:
         # the calculated tokens should be non-negative
         tokens = max(self._tokens, 0)
 
-        if current > self._window + self.per:
+        if current >= self._window + self.per:
             tokens = self.rate
         return tokens
 
@@ -389,7 +389,7 @@ def _create_cooldown_decorator(
         current = interaction.created_at.timestamp()
         # The ones that are over for this use. They are thrown away later than that, since the checks of an earlier
         # interaction can take longer
-        over = [v for v in mapping.values() if current > v._window + v.per]
+        over = [v for v in mapping.values() if current >= v._window + v.per]
         dead_keys = [k for k, v in mapping.items() if current > max(v._last, v._window) + v.per]
         for k in dead_keys:
             del mapping[k]

@@ -443,3 +443,31 @@ async def test_asking_for_the_cooldown_does_not_end_it(kind, query, answer):
         await app.replied(f'{answer} {user}')
         app.invoke(kind, 'work', 1, at=59)
         await app.replied('CommandOnCooldown 1')
+
+
+@cooldown_kinds
+@pytest.mark.asyncio
+async def test_cooldown_ends_after_exactly_its_length(kind):
+    bot = Bot()
+    add_cooldown(bot, kind)
+    async with discord_with(bot) as (app,):
+        for at, reply in ((0, 'done'), (59, None), (60, 'done'), (60, None), (61, None), (120, 'done')):
+            app.invoke(kind, 'work', 1, at=at)
+            await app.replied(f'{reply or "CommandOnCooldown"} 1')
+
+
+@text_and_slash
+@pytest.mark.asyncio
+async def test_cooldown_for_everybody_ends_after_exactly_its_length(kind):
+    """Its Cooldown is always the same one, while the others get a new one when theirs has expired."""
+    bot = Bot()
+
+    @bot.hybrid_command()
+    @commands.cooldown(1, 60)
+    async def work(ctx):
+        await say(ctx, 'done')
+
+    async with discord_with(bot) as (app,):
+        for user, at, reply in ((1, 0, 'done'), (2, 59, None), (2, 60, 'done'), (1, 60, None), (1, 120, 'done')):
+            app.invoke(kind, 'work', user, at=at)
+            await app.replied(f'{reply or "CommandOnCooldown"} {user}')
