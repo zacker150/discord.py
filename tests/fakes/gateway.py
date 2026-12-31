@@ -24,6 +24,7 @@ from yarl import URL
 
 from fakes import payloads
 from fakes.clock import until
+from fakes.messages import ARRIVALS
 
 # Gateway Close Event Codes. 4007 and 4009 allow a new login only.
 RECONNECT = {4000, 4001, 4002, 4003, 4005, 4007, 4008, 4009}
@@ -1134,13 +1135,35 @@ class Server:
         """Send the events of message stores, such as Rest().store, to the bots as they happen.
 
         Requests must arrive on the loop of the connections. The docs don't say whether an event or the
-        response to its request comes first. Here it can be either, so a test must not rely on the order.
+        response to its request comes first. For a sent message the event came first, 12 to 614 ms earlier
+        (15 of 15), so the HTTP fake waits with its reply until the bots have read the events. Other requests were
+        not measured, and are treated the same. For the other order hold the event with
+        Plan(hold={'MESSAGE_CREATE'}), and call release() on the wire after the reply.
         """
         for store in stores:
             store.listeners.append(self.publish)
 
     def publish(self, name, data):
         self.gateway.publish(name, data)
+        self.send_soon()
+        arrivals = ARRIVALS.get()
+        if arrivals is not None:
+            arrivals.append(self.arrived)
+
+    async def arrived(self):
+        """Wait until the bots have read what was sent so far. A bot that doesn't read delays the reply just a little."""
+        reading = [asyncio.ensure_future(wire.seen()) for wire in self.wires if not wire.closed]
+        if reading:
+            _, late = await asyncio.wait(reading, timeout=0.1)
+            for task in late:
+                task.cancel()
+            await asyncio.gather(*reading, return_exceptions=True)
+
+    def wake(self):
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return  # The test drives the gateway without a loop, and flushes later.
         self.send_soon()
 
     def dispatch(self, name, data):

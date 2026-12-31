@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import datetime
 import re
+from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass
 from functools import wraps
+from typing import Optional
 from urllib.parse import quote
 
 from fakes import payloads
@@ -333,6 +335,10 @@ def unix(at):
 
 def timestamp(at):
     return datetime.datetime.fromtimestamp(unix(at), datetime.timezone.utc)
+
+
+# During an HTTP request: functions that wait until the bots have got the events of this request.
+ARRIVALS: ContextVar[Optional[list]] = ContextVar('arrivals', default=None)
 
 
 class Ids:

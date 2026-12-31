@@ -236,8 +236,8 @@ CASES = [
     (
         'D2',
         'cancel_webhook_batch',
-        'await self._during(_wait(req.fault), _remaining(deadline, read_timeout))',
-        'await _wait(req.fault)',
+        'await self._during(_wait(req), _remaining(deadline, read_timeout))',
+        'await _wait(req)',
     ),
     ('D2', 'peer_timeout', 'if request.transport is not None and not request.transport.is_closing():', 'if True:'),
     ('D3', 'peer_timeout', "rules.violations.append(f'Server error {exc!r}')", 'pass'),

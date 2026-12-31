@@ -14,7 +14,7 @@ import time
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager, contextmanager
 from copy import deepcopy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from decimal import Decimal, ROUND_CEILING
 from http import HTTPStatus
 from typing import Any, Optional, Tuple, cast
@@ -27,7 +27,7 @@ from yarl import URL
 
 from . import payloads
 from .forms import JSON, decode, encode, oversized
-from .messages import SILENT, V2, Invalid, MessageStore, snowflake as _id, unix
+from .messages import ARRIVALS, SILENT, V2, Invalid, MessageStore, snowflake as _id, unix
 
 AGENT = 'DiscordBot (https://example.invalid, 1.0)'
 BOOLEAN = {'true': True, 'True': True, '1': True, 'false': False, 'False': False, '0': False}
@@ -78,6 +78,7 @@ class Exchange:
     ip: str
     fault: Fault
     status: Optional[int] = None
+    arrivals: list = field(default_factory=list)
 
 
 def _error(status, code, message):
@@ -405,7 +406,11 @@ class Rest:
             fault = plan.kind
             result = None
             if fault in ('json', 'type', None) or plan.after:
-                result = self._serve(req, version, size, malformed, now)
+                token = ARRIVALS.set(req.arrivals)
+                try:
+                    result = self._serve(req, version, size, malformed, now)
+                finally:
+                    ARRIVALS.reset(token)
                 status, response_headers, data = result
                 self.limits.count(req, status, CIMultiDict(response_headers))
                 if 400 <= status < 500 and status != 429:
@@ -666,7 +671,10 @@ def _wire(rules, method, url, headers, raw, now, ip='127.0.0.1'):
     return req, status, headers, data
 
 
-async def _wait(plan):
+async def _wait(req):
+    for arrived in dict.fromkeys(req.arrivals):
+        await arrived()
+    plan = req.fault
     if plan.gate is not None:
         if not isinstance(plan.gate, asyncio.Event):
             raise TypeError('An async gate must be an asyncio.Event')
@@ -772,7 +780,7 @@ class FakeSession:
             url = url.with_query([*url.query.items(), *URL().with_query(params).query.items()])
         req, status, response_headers, body = _wire(self.rules, method, url, h, raw, self.now)
         # Even an immediate reply gives other tasks a chance to cancel the request.
-        await self._during(_wait(req.fault), _remaining(deadline, read_timeout))
+        await self._during(_wait(req), _remaining(deadline, read_timeout))
         if isinstance(req.fault.kind, Exception):
             raise req.fault.kind
         if req.fault.kind == 'drop':
@@ -958,7 +966,7 @@ async def server(rules, *, now=None):
                 now or time.time,
                 request.remote,
             )
-            await _wait(req.fault)
+            await _wait(req)
             if req.fault.kind in ('drop', 'reset') or isinstance(req.fault.kind, Exception):
                 transport = request.transport
                 if transport is None or transport.is_closing():

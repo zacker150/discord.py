@@ -864,6 +864,53 @@ async def test_with_rest(cls):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('memory', [True, False])
+async def test_event_before_reply(memory):
+    """On the real Discord MESSAGE_CREATE came before the reply to the request (15 of 15)."""
+    guild = p.guild(5, channels=[p.channel(6)], members=[p.member(1)], member_count=1)
+    gw = Gateway(lambda: 0, [guild])
+    client = discord.Client(intents=discord.Intents(guilds=True, guild_messages=True), guild_ready_timeout=0)
+    rest = Rest(gateways=[gw])
+    plan = Plan()
+    async with Server(gw, plan) as server, http_server(rest):
+        server.link(rest.store)
+        async with server.running(client, memory=memory, login=False):
+            await asyncio.wait_for(until(client.is_ready), 10)
+            channel = client.get_partial_messageable(6)
+            for _ in range(4):  # The channel's rate limit is 5.
+                sent = await channel.send('hello')
+                assert sent.id in [message.id for message in client.cached_messages]
+
+            # The other order
+            plan.hold.add('MESSAGE_CREATE')
+            sent = await channel.send('hello')
+            assert sent.id not in [message.id for message in client.cached_messages]
+            plan.hold.clear()
+            await server.wires[0].release()
+            await asyncio.wait_for(until(lambda: sent.id in [m.id for m in client.cached_messages]), 5)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('memory', [True, False])
+async def test_reply_without_a_reader(memory):
+    """A bot that doesn't read its events still gets the replies to its requests."""
+    gw = Gateway(lambda: 0, [p.guild(5, channels=[p.channel(6)], members=[p.member(1)], member_count=1)])
+    rest = Rest(gateways=[gw])
+    async with Server(gw) as server, http_server(rest) as url, aiohttp.ClientSession() as http:
+        server.link(rest.store)
+        ws = await (server.memory() if memory else http.ws_connect(gw.url))
+        await message(ws)
+        await ws.send_str(identify(intents=1 << 9 | 1))
+        assert [json.loads(await message(ws))['t'] for _ in range(2)] == ['READY', 'GUILD_CREATE']
+        async with http.post(
+            f'{url}/channels/6/messages', json=dict(content='hello'), headers=dict(Authorization='Bot test')
+        ) as reply:
+            assert reply.status == 200
+        assert json.loads(await message(ws))['t'] == 'MESSAGE_CREATE'
+        await ws.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('memory', [True, False])
 async def test_refusals(memory):
     """A server that takes the connection, and then refuses the login, or is about to end the connection."""
     gate = asyncio.Event()
