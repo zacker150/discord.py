@@ -38,9 +38,9 @@ Executor jobs register automatically. While a job runs, an otherwise idle loop w
 **Shutdown** works like `asyncio.run`, with the following differences. The runner cancels a snapshot of pending tasks and waits for them before closing the remaining async generators together. An async context manager in a cancelled task can therefore finish its own exit. New tasks created by a cancellation handler or generator can run while it awaits them.
 
 * Automatic generator finalizers continue through the generator phase. An ordinary child task already pending at the cancellation snapshot still receives cancellation, even if a finalizer awaits it. The child in `test_existing_finalizer_child` is cancelled by both runners on all four tested Python versions.
-* The fake waits for registered workers and declared producers, runs a batch of ready callbacks and repeats the phases for remaining work. This cancels a heartbeat started during cleanup. Draining callbacks alone does not advance to future timers.
+* The fake waits for registered workers and declared producers, runs a batch of callbacks that are ready or due and repeats the phases for remaining work. This cancels a heartbeat started during cleanup. Draining callbacks alone does not advance to future timers.
 * Unobserved task errors, callback errors and generator cleanup failures, including `pytest.fail()`, fail the scenario. A main exception, cancellation or interrupt stays primary. An explicit cause survives, with the cleanup failure attached as context and, where available, a note.
-* If nothing can wake cleanup, the fake cancels the stalled work and lets cooperative cancellation handlers finish before reporting `Hang`. Like `asyncio.run`, it can run forever if a cancellation handler or generator never finishes while timers keep firing. A producer that never fulfils its promise can also block shutdown.
+* If nothing can wake cleanup, the fake cancels the stalled work and lets cooperative cancellation handlers finish before reporting `Hang`. Like `asyncio.run`, it can run forever if a cancellation handler or generator never finishes while timers keep firing. A producer that never fulfils its promise can also block shutdown. Cleanup that stalls a second time after that cancellation is abandoned, so its tasks and sockets can stay open after `Hang`.
 
 `payloads` supplies `user`, `member`, `role`, `channel`, `thread`, `guild`, `unavailable_guild`, `message`, `voice_state`, `application` and `interaction`. The first argument is an integer or decimal string. For members and voice states it identifies the user. Overrides use wire types. `snowflake(at)` takes Unix seconds or an aware datetime and returns a string. `validate(kind, body)` accepts object names and supported dispatch names case-insensitively, raising ValueError on a violation. Call it again after modifying a payload.
 
@@ -159,7 +159,7 @@ For each tested input sequence the deterministic projection checks the model's p
 | SwapSource | Contracts | 1 | 1 | 2 s |
 | wake | Wake | 180 | 75 | 2 s |
 
-Each Python mutation runs in a temporary copy against a selected test. All 58 clock and 87 payload faults failed a test. The five deterministic Hypothesis properties each run 40 examples in CI and passed 1,000 examples in the long profile.
+Each Python mutation runs in a temporary copy against a selected test. All 60 clock and 87 payload faults failed a test. The five deterministic Hypothesis properties each run 40 examples in CI and passed 1,000 examples in the long profile.
 
 | Property | Oracle |
 |---|---|
@@ -171,14 +171,14 @@ Each Python mutation runs in a temporary copy against a selected test. All 58 cl
 
 ## Windows verification
 
-The Python 3.14 repository suite has 525 passes and one strict expected failure. These core counts include the clock, graph and payload tests.
+The Python 3.14 repository suite has 530 passes and one strict expected failure. These core counts include the clock, graph and payload tests.
 
 | Python | Passed | Expected failures | Skipped |
 |---|---:|---:|---:|
-| 3.8 | 89 | 0 | 4 |
-| 3.10 | 92 | 1 | 0 |
-| 3.12 | 94 | 1 | 0 |
-| 3.14 | 94 | 1 | 0 |
+| 3.8 | 94 | 0 | 4 |
+| 3.10 | 97 | 1 | 0 |
+| 3.12 | 99 | 1 | 0 |
+| 3.14 | 99 | 1 | 0 |
 
 The four skipped tests require discord.py on Python 3.10 or later. TaskGroup and timeout cases run on Python 3.11 or later. The real-loop comparison uses a fresh `asyncio.run` per program. Its socket allocation depends on the host.
 

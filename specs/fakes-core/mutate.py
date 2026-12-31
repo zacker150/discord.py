@@ -18,7 +18,19 @@ CLOCK = [
     ('overwrite-cause', 'if primary.__cause__ is None:', 'if True:', 'clock::test_explicit_cause'),
     ('drop-context', 'primary.__context__ = cleanup', 'pass', 'clock::test_explicit_cause'),
     ('abandon-stalled', 'self._cancel(pending)', 'break', 'clock::test_stalled_finalizer'),
-    ('drop-ready', 'or self._ready or self._asyncgens', 'or self._asyncgens', 'clock::test_last_ready_callback'),
+    (
+        'drop-ready',
+        'or self._ready or _due(self) or self._asyncgens',
+        'or self._asyncgens',
+        'clock::test_last_ready_callback',
+    ),
+    ('drop-due', 'or _due(self) or self._asyncgens', 'or self._asyncgens', 'clock::test_overdue_timer'),
+    (
+        'visible-wait',
+        'self.run_until_complete(finished)',
+        'self.run_until_complete(asyncio.wait(tasks))',
+        'clock::test_cleanup_waits_for_peers',
+    ),
     (
         'competing-close',
         'self._cancel(tasks - set(self._finalizing.values()))',

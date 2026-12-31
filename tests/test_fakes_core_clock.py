@@ -964,6 +964,63 @@ def test_last_ready_callback():
     assert events == ['ready']
 
 
+@pytest.mark.parametrize('runner', [asyncio.run, run])
+def test_overdue_timer(runner):
+    events = []
+
+    async def main():
+        loop = asyncio.get_running_loop()
+        loop.call_soon(loop.call_later, 0, events.append, 'late')
+
+    runner(main())
+    assert events == ['late']
+
+
+@pytest.mark.parametrize('runner', [asyncio.run, run])
+def test_cleanup_waits_for_peers(runner):
+    events = []
+
+    async def worker():
+        try:
+            await asyncio.Event().wait()
+        finally:
+            peers = asyncio.all_tasks() - {asyncio.current_task()}
+            events.append(len(peers))
+            if peers:
+                await asyncio.wait(peers)
+            events.append('closed')
+
+    async def main():
+        task = asyncio.create_task(worker())
+        await asyncio.sleep(0)
+        return task
+
+    assert runner(main()).cancelled()
+    assert events == [0, 'closed']
+
+
+def test_interrupted_cleanup():
+    async def worker():
+        try:
+            await asyncio.Event().wait()
+        finally:
+            raise KeyboardInterrupt
+
+    async def main():
+        task = asyncio.create_task(worker())
+        await asyncio.sleep(0)
+        return asyncio.get_running_loop(), task
+
+    loops = []
+
+    async def scenario():
+        loops.append((await main())[0])
+
+    with pytest.raises(KeyboardInterrupt):
+        run(scenario())
+    assert loops[0].is_closed() and not asyncio.all_tasks(loops[0])
+
+
 def test_explicit_cause():
     async def stream():
         try:

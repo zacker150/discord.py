@@ -242,15 +242,28 @@ class FakeClockLoop(asyncio.SelectorEventLoop):
         for task in tasks:
             task.cancel()
         if tasks:
-            # wait leaves exceptions available to done callbacks and check_errors.
-            self.run_until_complete(asyncio.wait(tasks))
+            # A future, not a task: cleanup may wait for all_tasks(). Exceptions
+            # stay available to done callbacks and check_errors.
+            finished = self.create_future()
+            left = set(tasks)
+
+            def done(task):
+                left.discard(task)
+                if not left and not finished.done():
+                    finished.set_result(None)
+
+            for task in tasks:
+                task.add_done_callback(done)
+            self.run_until_complete(finished)
 
     def finish(self):
         """Cancel a snapshot, close remaining generators, then drain ready callbacks."""
         stalled = None
         try:
             tasks = asyncio.all_tasks(self)
-            while tasks or self._ready or self._asyncgens or self._finalizing or self._workers or self._external:
+            while (
+                tasks or self._ready or _due(self) or self._asyncgens or self._finalizing or self._workers or self._external
+            ):
                 try:
                     self._cancel(tasks - set(self._finalizing.values()))
                     for agen in list(self._asyncgens):
@@ -260,7 +273,7 @@ class FakeClockLoop(asyncio.SelectorEventLoop):
                         self.run_until_complete(until(lambda: not self._finalizing))
                     if self._workers or self._external:
                         self.run_until_complete(until(lambda: not (self._workers or self._external)))
-                    if self._ready:
+                    if self._ready or _due(self):
                         # One batch before the next snapshot, even if a new
                         # background task continuously reschedules itself.
                         self.stop()
