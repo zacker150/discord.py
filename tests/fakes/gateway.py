@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+import threading
 import time
 import zlib
 from collections import deque
@@ -12,7 +13,7 @@ from contextlib import asynccontextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field
 from importlib import import_module
-from typing import Any, Callable, Optional
+from typing import Any, AsyncIterator, Callable, Optional
 from unittest.mock import patch
 
 import aiohttp
@@ -157,21 +158,35 @@ def snow(value):
     return type(value) is int and 0 < value < 2**64
 
 
+# Bot activity serializers include optional fields even when they are empty.
+ACTIVITY_TEXT = {'url', 'state', 'platform', 'details', 'sync_id', 'session_id', 'state_url', 'details_url'}
+ACTIVITY_OBJECTS = {'assets', 'timestamps', 'party', 'emoji'}
+ACTIVITY_INTS = {'flags', 'status_display_type'}
+ACTIVITY_KEYS = {'name', 'type', 'application_id', 'buttons'} | ACTIVITY_TEXT | ACTIVITY_OBJECTS | ACTIVITY_INTS
+
+
 def presence(d, strict_since, *, legacy=False):
     return (
         isinstance(d, dict)
         and type(d.get('afk')) is bool
         and 'since' in d
         and (not strict_since or d['since'] is None or type(d['since']) is int)
-        and d.get('status') in ('online', 'offline', 'idle', 'dnd', 'invisible')
+        and (
+            d.get('status') in ('online', 'offline', 'idle', 'dnd', 'invisible')
+            or (legacy and 'status' in d and d['status'] is None)
+        )
         and isinstance(d.get('activities'), list)
         and all(
             isinstance(a, dict)
             and isinstance(a.get('name'), str)
             and type(a.get('type')) is int
             and a['type'] in range(6)
-            and all(a.get(k) is None or isinstance(a[k], str) for k in ('url', 'state'))
-            and (legacy or a.keys() <= {'name', 'type', 'url', 'state'})
+            and a.keys() <= ACTIVITY_KEYS
+            and all(a[k] is None or isinstance(a[k], str) for k in ACTIVITY_TEXT & a.keys())
+            and all(isinstance(a[k], dict) for k in ACTIVITY_OBJECTS & a.keys())
+            and all(type(a[k]) is int for k in ACTIVITY_INTS & a.keys())
+            and ('application_id' not in a or snow(a['application_id']))
+            and ('buttons' not in a or isinstance(a['buttons'], list))
             for a in d['activities']
         )
     )
@@ -432,13 +447,10 @@ class Connection:
             return d is None or d in self.sent
         if d is None:
             return True
-        # discord.py sends its previous cursor with the first beat before RESUME.
-        for s in self.gateway.sessions.values():
-            if not s.connection and self.url == URL(s.resume_url) and d in s.delivered:
-                s.expire(self.gateway.now())
-                if s.alive:
-                    return True
-        return False
+        # Only RESUME tells the client whether its previous session expired.
+        return any(
+            not s.connection and self.url == URL(s.resume_url) and d in s.delivered for s in self.gateway.sessions.values()
+        )
 
     def data(self, op):
         return [m['d'] for m in self.received if m['op'] == op]
@@ -960,9 +972,9 @@ class Server:
         self.check: Optional[Callable] = None
 
     @asynccontextmanager
-    async def running(self, client, *, memory=False, shards=1, expected=(), **options):
+    async def running(self, client, *, memory=False, shards=1, expected=(), **options) -> AsyncIterator[asyncio.Task]:
         """Start a real client using local login responses. Other HTTP calls are errors."""
-        from discord.gateway import DiscordWebSocket
+        from discord.gateway import DiscordWebSocket, KeepAliveHandler
 
         gw = self.gateway
 
@@ -976,14 +988,23 @@ class Server:
             raise AssertionError(route.path)
 
         connect = client.http.ws_connect
+        sockets: list[Any] = []
+        stopping = False
 
         async def local(url, **kwargs):
+            if stopping:
+                raise asyncio.CancelledError
             target = URL(url)
             if target.with_query(None) == DiscordWebSocket.DEFAULT_GATEWAY.with_query(None):
                 target = URL(gw.url).with_query(target.query)
             if target.host != '127.0.0.1':
                 raise ValueError('Expected a loopback gateway')
-            return await (self.memory if memory else connect)(str(target), **kwargs)
+            socket = await (self.memory if memory else connect)(str(target), **kwargs)
+            if stopping:
+                await socket.close()
+                raise asyncio.CancelledError
+            sockets.append(socket)
+            return socket
 
         http = patch.object(client.http, 'request', request)
         with http, patch.object(client.http, 'ws_connect', local):
@@ -1022,6 +1043,7 @@ class Server:
                 primary = True
                 raise
             finally:
+                stopping = True
                 self.check = None
                 for wire in self.wires:
                     wire.check = None
@@ -1036,13 +1058,19 @@ class Server:
                     finally:
                         if not task.done():
                             task.cancel()
+                        # An interrupted handshake can leave a socket outside client.ws.
+                        for socket in sockets:
+                            if not socket.closed:
+                                await socket.close()
                         (result,) = await asyncio.gather(task, return_exceptions=True)
+                        for thread in threading.enumerate():
+                            if isinstance(thread, KeepAliveHandler) and getattr(thread.ws, 'socket', None) in sockets:
+                                thread.stop()
+                        # Client.close caches even a cancelled close task.
+                        await client.http.close()
                     if isinstance(result, Exception):
                         raise result
-                    session = getattr(client.http, '_HTTPClient__session', None)
-                    if session and not session.closed:
-                        raise AssertionError('HTTP session still open')
-                except Exception:
+                except BaseException:
                     if not primary:
                         raise
 

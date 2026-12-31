@@ -546,6 +546,26 @@ def test_expiry():
         gw.check()
 
 
+def test_retention_deadline():
+    now = 0
+    gw = Gateway(lambda: now, policy=Policy(lifetime=0))
+    login(gw).close(1006)
+    assert resume(gw).invalidated
+    gw.check()
+
+    gw = Gateway(lambda: now, policy=Policy(lifetime=5))
+    login(gw).close(1006)
+    now = 2
+    r = resume(gw)
+    now = 10
+    gw.tick()
+    assert r.open and r.session and r.session.alive
+    r.close(1006)
+    now = 15
+    assert resume(gw).invalidated
+    gw.check()
+
+
 def test_second_resume():
     gw = Gateway(lambda: 0)
     c = login(gw)
@@ -669,7 +689,12 @@ def test_presence_fields():
         dict(name='x', type=True),
         dict(name='x', type=1, url=1),
         dict(name='x', type=1, state=[]),
-        dict(name='x', type=1, details='x'),
+        dict(name='x', type=1, details=[]),
+        dict(name='x', type=1, assets='x'),
+        dict(name='x', type=1, flags=True),
+        dict(name='x', type=1, buttons={}),
+        dict(name='x', type=1, application_id=0),
+        dict(name='x', type=1, unknown='x'),
     ]:
         assert send(login(Gateway(lambda: 0)), 3, dict(d, activities=[a])) == 4001
     gw = Gateway(lambda: 0, policy=Policy(strict_since=True, legacy_game=False))

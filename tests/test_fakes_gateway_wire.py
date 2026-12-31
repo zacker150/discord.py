@@ -617,3 +617,144 @@ async def test_release_compressor():
             await wire.close()
             assert not wire.encoder and not wire.held
             assert (await wire.receive()).type == aiohttp.WSMsgType.CLOSED
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('memory', [True, False])
+async def test_expired_rejoin(memory):
+    class Client(discord.Client):
+        async def before_identify_hook(self, shard_id, *, initial=False):
+            pass
+
+    now = 0
+    gw = Gateway(lambda: now, policy=Policy(lifetime=1))
+    client = Client(intents=discord.Intents.none(), guild_ready_timeout=0)
+    hello = asyncio.Event()
+    replies = []
+
+    async def capture(wire):
+        if wire.conn.received[-1]['op'] == 6:
+            replies.extend(wire.conn.out)
+
+    async with Server(gw, Plan(), Plan(hello_gate=hello, intercept=capture)) as server:
+        async with server.running(client, memory=memory, reconnect=False):
+            await asyncio.wait_for(until(client.is_ready), 5)
+            first = gw.connections[0]
+            first.signal(7)
+            await server.flush()
+            await asyncio.wait_for(until(lambda: len(server.wires) > 1 and not first.open), 5)
+            now = 6
+            gw.tick()
+            hello.set()
+            await asyncio.wait_for(until(lambda: len(gw.sessions) > 1), 5)
+            _, retry, fresh = gw.connections
+            assert retry.data(1) == [1] and retry.data(6)[0]['seq'] == 1
+            assert [(m['op'], m['d']) for m in replies] == [(9, False)]
+            assert fresh.data(2) and fresh.session is not first.session
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('memory', [True, False])
+@pytest.mark.parametrize(
+    'activity',
+    [
+        discord.Game('hi'),
+        discord.Streaming(name='live', url='https://www.twitch.tv/test'),
+        discord.Activity(name='music', type=discord.ActivityType.listening, details='song'),
+        discord.CustomActivity('hello', emoji='!'),
+    ],
+)
+async def test_client_activity(memory, activity):
+    gw = Gateway(lambda: 0)
+    client = discord.Client(intents=discord.Intents.none(), activity=activity, guild_ready_timeout=0)
+    async with Server(gw) as server:
+        async with server.running(client, memory=memory, reconnect=False):
+            await asyncio.wait_for(until(client.is_ready), 5)
+            c = gw.connections[0]
+            assert c.session and c.session.presence['activities'] == [activity.to_dict()]
+            await client.change_presence(activity=activity)
+            await asyncio.wait_for(until(lambda: bool(c.data(3))), 5)
+            assert c.session.presence == c.data(3)[0]
+            assert c.session.presence['activities'] == [activity.to_dict()]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('memory', [True, False])
+async def test_spotify(memory):
+    spotify: Any = discord.Spotify(session_id='test')
+    with pytest.raises(TypeError, match='BaseActivity'):
+        discord.Client(intents=discord.Intents.none(), activity=spotify)
+    client = discord.Client(intents=discord.Intents.none(), guild_ready_timeout=0)
+    async with Server(Gateway(lambda: 0)) as server:
+        async with server.running(client, memory=memory, reconnect=False):
+            await asyncio.wait_for(until(client.is_ready), 5)
+            with pytest.raises(TypeError, match='BaseActivity'):
+                await client.change_presence(activity=spotify)
+            assert not server.wires[0].conn.data(3)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('memory', [True, False])
+async def test_cancel_close(memory):
+    client = discord.Client(intents=discord.Intents.none(), guild_ready_timeout=0)
+    async with Server(Gateway(lambda: 0), Plan(close_gate=asyncio.Event())) as server:
+        with pytest.raises(AssertionError, match='test failure'):
+            async with server.running(client, memory=memory, reconnect=False):
+                await asyncio.wait_for(until(client.is_ready), 5)
+                closing = asyncio.create_task(client.close())
+                await asyncio.wait_for(until(client.is_closed), 5)
+                await asyncio.sleep(0)
+                closing.cancel()
+                await asyncio.gather(closing, return_exceptions=True)
+                raise AssertionError('test failure')
+        assert getattr(client.http, '_HTTPClient__session').closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('memory', [True, False])
+@pytest.mark.parametrize('malformed', [True, False])
+async def test_send_failure(memory, malformed):
+    async def fail(wire):
+        if wire.conn.received[-1]['op'] == 3:
+            raise ConnectionResetError('marker')
+
+    client = discord.Client(intents=discord.Intents.none(), guild_ready_timeout=0)
+    server = Server(Gateway(lambda: 0), Plan(intercept=fail))
+
+    async def exercise():
+        async with server:
+            async with server.running(client, memory=memory, reconnect=False):
+                await until(client.is_ready)
+                if malformed:
+                    await client.ws.socket.send_str('bad')
+                else:
+                    await client.change_presence(status=discord.Status.online)
+                await asyncio.Event().wait()
+
+    error = AssertionError if malformed else ConnectionResetError
+    with pytest.raises(error, match='Unexpected gateway violation decode' if malformed else 'marker'):
+        await asyncio.wait_for(exercise(), 5)
+    assert all(w.closed for w in server.wires)
+    assert getattr(client.http, '_HTTPClient__session').closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('memory', [True, False])
+async def test_cancel_identify(memory):
+    started = asyncio.Event()
+
+    class Client(discord.Client):
+        async def before_identify_hook(self, shard_id, *, initial=False):
+            started.set()
+            await asyncio.Event().wait()
+
+    client = Client(intents=discord.Intents.none())
+    before = set(threading.enumerate())
+    async with Server(Gateway(lambda: 0)) as server:
+        async with server.running(client, memory=memory, reconnect=False):
+            await asyncio.wait_for(started.wait(), 5)
+        assert server.wires[0].closed
+    for t in set(threading.enumerate()) - before:
+        if isinstance(t, KeepAliveHandler):
+            await asyncio.get_running_loop().run_in_executor(None, t.join, 1)
+            assert not t.is_alive()
