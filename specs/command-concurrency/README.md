@@ -114,18 +114,21 @@ This is what each name in `Fixed` stands for.
   `Command.invoke`, `Group.invoke` and `_invoke_with_namespace` run as an `_Invocation`. A context variable says which
   one runs, not the `Context`: a hook, callback or override of `prepare` can invoke other commands with the same
   `Context`. The first slot of the command's own limiter that is acquired for the invocation is its own, no matter if
-  `Command.prepare` or an override acquired it, and in which task. Slots that a check acquires are not. When
-  `Command.prepare` calls `acquire`, a subclass can give the base class something else than the `Context`, for example
-  another message or the author. The slot is the one of the invocation then, too. When the
+  `Command.prepare` or an override acquired it, and in which task. Slots that a check acquires are not. When the
   invocation ends, it gives its slot back if nobody did before. If the slot only comes after that, because a task that
   an override started was still waiting or was still busy with the checks, it is given back at once. After the end the
   invocation keeps no `Context`.
   A call of `Command.prepare` that is not the one of the running invocation, for example in a hook, a check or for
   another `Context`, gives the slot to its caller, who has to release it.
+  A subclass can give the base class something else than the message, for example the author, or count by itself. When
+  `Command.prepare` has called its `acquire`, the invocation then only knows that it has a slot. At the end it calls
+  `release`, which looks for the slot like for one that was acquired by hand.
   The slot of an invocation belongs to its `Context`. Only this `Context`, its message or the end of the invocation
-  releases it. A slot that was acquired by hand belongs to the message. Another message with the same key can release it
-  too, but not with the `Context` of a command that has this limiter. So `release(ctx)` frees nothing for a use that was
-  refused, failed a check, was cancelled or has given its slot back.
+  releases it. A slot that was acquired by hand belongs to the message. `release` first looks for a slot of the same
+  object, then for one of an equal message with the same key, for example one that was fetched again. Another message with
+  the same key can release a slot that was acquired by hand too, but not with the `Context` of a command that has this
+  limiter. So `release(ctx)` frees nothing for a use that was refused, failed a check, was cancelled or has given its slot
+  back.
   If a message has several slots, those of the running invocation go first, and of these the ones that were acquired by
   hand. The latest goes first.
   Python can collect a task that waits for something nobody refers to. Its cleanup then runs while another invocation is
@@ -183,6 +186,14 @@ repository with `python -m pytest tests`.
 - An override of `prepare` that calls `acquire` itself, on a subclass of `MaxConcurrency` whose `acquire` does not call
   the one of the base class or gives it another message, has to release the slot itself. The library does not learn of
   that slot. With the library's own `prepare`, such subclasses get their slots back.
+- If a subclass gives the base class something that is not equal to the message, and code releases the slot of an
+  invocation by hand, the end of the invocation calls `release` again. If the subclass gives the same object for several
+  invocations, that can free the slot of another one, as on `6a4a72e4`. If the subclass also protects the `acquire` of
+  the base class from being cancelled, and the invocation is cancelled while it waits, the slot that comes later stays
+  taken.
+- If the key has changed, a slot that was acquired by hand is only found with the object that it was acquired with. A
+  subclass that gives the base class a new object each time can lose it then, as on `6a4a72e4`. The same holds for the
+  slot of an invocation, unless the new object is a copy of the message.
 - An override of `prepare` can go on in a task of its own after the invocation has ended, and only then call `acquire`
   or `super().prepare`. Such a slot stays taken until the override releases it.
 - `release` with the bare message of a use without a slot can free a slot that somebody acquired by hand under the same

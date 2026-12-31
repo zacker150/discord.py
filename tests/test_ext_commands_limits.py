@@ -680,7 +680,7 @@ async def test_slot_that_a_protected_acquire_gets_after_the_end_is_given_back(ki
     assert bot.running == {3}
 
 
-@pytest.mark.parametrize('place', ['check', 'acquire'])
+@pytest.mark.parametrize('place', ['check', 'before acquire', 'after acquire'])
 @pytest.mark.parametrize('kind', ['slash'])
 @pytest.mark.asyncio
 async def test_protected_prepare_takes_no_slot_after_the_end(kind, place):
@@ -694,10 +694,19 @@ async def test_protected_prepare_takes_no_slot_after_the_end(kind, place):
             await asyncio.shield(asyncio.ensure_future(super().prepare(ctx)))
 
     class Limiter(commands.MaxConcurrency):
+        taken = 0
+
         async def acquire(self, message):
-            if place == 'acquire':
+            if place == 'before acquire':
                 await slow.wait()
             await super().acquire(message)
+            self.taken += 1
+            if place == 'after acquire':
+                await slow.wait()
+
+        async def release(self, message):
+            await super().release(message)
+            self.taken -= 1
 
     async def work(ctx):
         await bot.body(ctx)
@@ -718,6 +727,8 @@ async def test_protected_prepare_takes_no_slot_after_the_end(kind, place):
     slow.set()
     await settle()
     assert slots(command) == {}
+    # It was released once
+    assert command._max_concurrency.taken == 0
     await invoke(bot, kind, 'work', 2)
     assert bot.running == {2}
 
@@ -1485,6 +1496,13 @@ async def test_waiter_that_is_cancelled_after_its_turn_came_passes_the_slot_on(k
     assert slots(work) == {}
 
 
+class OnlyAuthor:
+    """Each one is only equal to itself."""
+
+    def __init__(self, message):
+        self.author = message.author
+
+
 class PassesOn(commands.MaxConcurrency):
     """Gives the base class something else than the Context or message that it gets, and maybe several things."""
 
@@ -1501,7 +1519,7 @@ class PassesOn(commands.MaxConcurrency):
     def replace(self, message, what):
         if what == 'copy':
             return copy.copy(message.message if isinstance(message, commands.Context) else message)
-        return {'same': message, 'author': message.author, 'other': self.other}[what]
+        return {'same': message, 'author': message.author, 'other': self.other, 'new': OnlyAuthor(message)}[what]
 
     async def acquire(self, message):
         for what in self.acquired:
@@ -1517,6 +1535,7 @@ class PassesOn(commands.MaxConcurrency):
     [
         ('author', 'author'),
         ('other', 'other'),
+        ('new', 'new'),
         ('copy', 'copy'),
         ('copy', 'same'),
         ('same other', 'same other'),
@@ -1542,9 +1561,7 @@ async def test_limiter_subclass_may_pass_on_something_else(kind, acquired, relea
 
 
 @pytest.mark.parametrize('with_message', [False, True])
-@pytest.mark.parametrize(
-    ('acquired', 'released'), [('other', 'same'), ('other', 'other'), ('copy', 'same'), ('copy', 'copy')]
-)
+@pytest.mark.parametrize(('acquired', 'released'), [('other', 'same'), ('copy', 'same'), ('copy', 'copy')])
 @pytest.mark.parametrize('kind', ['slash'])
 @pytest.mark.asyncio
 async def test_release_by_hand_finds_the_slot_that_a_subclass_took_with_another_message(
@@ -1568,10 +1585,11 @@ async def test_release_by_hand_finds_the_slot_that_a_subclass_took_with_another_
     assert bot.running == {2}
 
 
+@pytest.mark.parametrize(('acquired', 'released'), [('other', 'other'), ('copy', 'same')])
 @pytest.mark.asyncio
-async def test_slot_of_a_direct_prepare_is_found_although_a_subclass_took_it_with_another_message():
+async def test_slot_of_a_direct_prepare_is_found_although_a_subclass_took_it_with_another_message(acquired, released):
     bot = await FakeBot.create()
-    limiter = PassesOn(bot, BucketType.default, 'other', 'same')
+    limiter = PassesOn(bot, BucketType.default, acquired, released)
 
     @bot.command(max_concurrency=limiter)
     async def work(ctx): ...
@@ -1580,6 +1598,299 @@ async def test_slot_of_a_direct_prepare_is_found_although_a_subclass_took_it_wit
     await work.prepare(context)
     await limiter.release(context)
     assert slots(work) == {}
+
+
+@pytest.mark.parametrize('how', ['acquire', 'task', 'prepare', 'command'])
+@pytest.mark.parametrize('kind', ['slash'])
+@pytest.mark.asyncio
+async def test_acquire_of_a_subclass_may_take_a_slot_for_somebody_else(kind, how):
+    bot = await FakeBot.create()
+    other = await make_context(bot, 'other', 2)
+
+    class Limiter(commands.MaxConcurrency):
+        async def acquire(self, message):
+            if message.author.id == 1:
+                if how == 'acquire':
+                    await self.acquire(other)
+                elif how == 'task':
+                    await asyncio.create_task(self.acquire(other))
+                elif how == 'prepare':
+                    await limited.prepare(other)
+                else:
+                    await by_hand.invoke(other)
+            await super().acquire(message)
+
+    limiter = Limiter(1, per=BucketType.user, wait=False)
+
+    @commands.command(max_concurrency=limiter)
+    async def limited(ctx): ...
+
+    @commands.command()
+    async def by_hand(ctx):
+        await limiter.acquire(ctx)
+
+    @bot.hybrid_command(max_concurrency=limiter)
+    async def work(ctx):
+        await bot.body(ctx)
+
+    await invoke(bot, kind, 'work', 1)
+    assert set(slots(work)) == {1, 2}
+    await limiter.release(other)
+    assert set(slots(work)) == {1}
+    await end(bot, 1)
+    assert slots(work) == {}
+
+
+@pytest.mark.parametrize('how', ['release', 'task', 'command'])
+@pytest.mark.parametrize('place', ['before acquire', 'after acquire', 'before release', 'after release'])
+@pytest.mark.parametrize('kind', ['slash'])
+@pytest.mark.asyncio
+async def test_limiter_subclass_may_release_the_slot_of_somebody_else(kind, place, how):
+    bot = await FakeBot.create()
+    other = await make_context(bot, 'other', 2)
+
+    class Limiter(commands.MaxConcurrency):
+        async def release_other(self, message, here):
+            if place == here and message.author.id == 1:
+                if how == 'release':
+                    await super().release(other)
+                elif how == 'task':
+                    await asyncio.create_task(super().release(other))
+                else:
+                    await by_hand.invoke(await make_context(bot, 'by_hand', 3))
+
+        async def acquire(self, message):
+            await self.release_other(message, 'before acquire')
+            await super().acquire(message)
+            await self.release_other(message, 'after acquire')
+
+        async def release(self, message):
+            await self.release_other(message, 'before release')
+            await super().release(message)
+            await self.release_other(message, 'after release')
+
+    limiter = Limiter(1, per=BucketType.user, wait=False)
+
+    @commands.command()
+    async def by_hand(ctx):
+        await limiter.release(other)
+
+    @bot.hybrid_command(max_concurrency=limiter)
+    async def work(ctx):
+        await bot.body(ctx)
+
+    await limiter.acquire(other)
+    await invoke(bot, kind, 'work', 1)
+    assert set(slots(work)) == ({1} if place.endswith('acquire') else {1, 2})
+    await end(bot, 1)
+    assert slots(work) == {}
+
+
+@pytest.mark.parametrize('method', ['acquire', 'release'])
+@pytest.mark.parametrize('kind', ['slash'])
+@pytest.mark.asyncio
+async def test_task_that_a_limiter_subclass_started_may_go_on_after_the_end(kind, method):
+    bot = await FakeBot.create()
+    other = await make_context(bot, 'other', 2)
+    ended = asyncio.Event()
+    tasks = []
+
+    class Limiter(commands.MaxConcurrency):
+        async def acquire(self, message):
+            if method == 'acquire' and message.author.id == 1:
+                tasks.append(asyncio.create_task(later(weakref.ref(self))))
+            await super().acquire(message)
+
+        async def release(self, message):
+            if method == 'release' and message.author.id == 1:
+                tasks.append(asyncio.create_task(later(weakref.ref(self))))
+            await super().release(message)
+
+    async def later(limiter):
+        await ended.wait()
+        if limiter() is not None:
+            await limiter().acquire(other)
+
+    async def use():
+        @bot.hybrid_command(max_concurrency=Limiter(1, per=BucketType.user, wait=False))
+        async def work(ctx): ...
+
+        await invoke(bot, kind, 'work', 1)
+        return work
+
+    work = await use()
+    ended.set()
+    await tasks[0]
+    # The task still has its slot
+    assert set(slots(work)) == {2}
+    await work._max_concurrency.release(other)
+    assert slots(work) == {}
+
+    # The same without the bot, which keeps the command
+    ended.clear()
+    limiter = Limiter(1, per=BucketType.user, wait=False)
+    await commands.Command(work.callback, name='work', max_concurrency=limiter).invoke(await make_context(bot, 'work', 1))
+    reference = weakref.ref(limiter)
+    del limiter
+    gc.collect()
+    assert reference() is None
+    ended.set()
+    await tasks[1]
+
+
+@pytest.mark.parametrize('kind', ['slash'])
+@pytest.mark.asyncio
+async def test_limiter_subclass_may_acquire_in_a_task_of_its_own(kind):
+    bot = await FakeBot.create()
+
+    class Limiter(commands.MaxConcurrency):
+        task = None
+
+        async def acquire(self, message):
+            if self.task is None:
+                # The first command starts it, and it goes on for the later ones
+                self.queue = asyncio.Queue()
+                self.task = asyncio.create_task(self.work())
+            result = asyncio.get_running_loop().create_future()
+            self.queue.put_nowait((message, result))
+            await result
+
+        async def work(self):
+            while True:
+                message, result = await self.queue.get()
+                await super().acquire(message)
+                result.set_result(None)
+
+    @bot.hybrid_command(max_concurrency=Limiter(1, per=BucketType.user, wait=False))
+    async def work(ctx):
+        await bot.body(ctx)
+
+    for user in (1, 2):
+        await invoke(bot, kind, 'work', user)
+    assert set(slots(work)) == {1, 2}
+    for user in (2, 1):
+        await end(bot, user)
+        assert user not in slots(work)
+    work._max_concurrency.task.cancel()
+
+
+@pytest.mark.parametrize('kind', ['slash'])
+@pytest.mark.asyncio
+async def test_limiter_subclass_may_let_somebody_in_without_a_slot(kind):
+    bot = await FakeBot.create()
+
+    class Limiter(commands.MaxConcurrency):
+        async def acquire(self, message):
+            if message.author.id != 1:
+                await super().acquire(message)
+
+    limiter = Limiter(1, per=BucketType.default, wait=False)
+
+    @bot.hybrid_command(max_concurrency=limiter)
+    async def work(ctx):
+        await bot.body(ctx)
+
+    context = await make_context(bot, 'work', 2)
+    await limiter.acquire(context)
+    await invoke(bot, kind, 'work', 1)
+    assert bot.running == {1}
+    await end(bot, 1)
+    # That was the slot of somebody else
+    await invoke(bot, kind, 'work', 3)
+    assert bot.running == set()
+    await limiter.release(context)
+
+
+@pytest.mark.parametrize('kind', ['slash'])
+@pytest.mark.asyncio
+async def test_second_release_by_hand_leaves_the_slot_that_the_command_took_for_somebody_else(kind):
+    bot = await FakeBot.create()
+    limiter = commands.MaxConcurrency(2, per=BucketType.default, wait=False)
+    other = await make_context(bot, 'other', 4)
+
+    @bot.hybrid_command(max_concurrency=limiter)
+    async def work(ctx):
+        if ctx.author.id == 1:
+            await limiter.acquire(other)
+            await limiter.release(ctx)
+            await limiter.release(ctx)
+        await bot.body(ctx)
+
+    for user in (1, 2, 3):
+        await invoke(bot, kind, 'work', user)
+    assert bot.running == {1, 2}
+    await limiter.release(other)
+
+
+@pytest.mark.parametrize('kind', ['slash'])
+@pytest.mark.asyncio
+async def test_limiter_subclass_may_use_another_limiter(kind):
+    bot = await FakeBot.create()
+    everybody = commands.MaxConcurrency(2, per=BucketType.default, wait=False)
+
+    class Both(commands.MaxConcurrency):
+        async def acquire(self, message):
+            await super().acquire(message)
+            try:
+                await everybody.acquire(message)
+            except commands.MaxConcurrencyReached:
+                await super().release(message)
+                raise
+
+        async def release(self, message):
+            await everybody.release(message)
+            await super().release(message)
+
+    @bot.hybrid_command(max_concurrency=Both(1, per=BucketType.user, wait=False))
+    async def work(ctx):
+        await bot.body(ctx)
+
+    for user in (1, 1, 2, 3):
+        await invoke(bot, kind, 'work', user)
+    assert bot.running == {1, 2}
+    assert set(slots(work)) == {1, 2}
+    await end(bot, 1)
+    await invoke(bot, kind, 'work', 3)
+    assert bot.running == {2, 3}
+    for user in (2, 3):
+        await end(bot, user)
+    assert everybody._mapping == {}
+
+
+@pytest.mark.parametrize('kind', ['slash'])
+@pytest.mark.asyncio
+async def test_late_slot_is_given_back_once(kind):
+    bot = await FakeBot.create()
+    holder, other = await make_context(bot, 'work', 2), await make_context(bot, 'work', 3)
+    tasks = []
+
+    class Limiter(commands.MaxConcurrency):
+        async def acquire(self, message):
+            if message.author.id == 1:
+                await super().acquire(other)
+            await super().acquire(message)
+
+    class Shielded(commands.HybridCommand):
+        async def prepare(self, ctx):
+            tasks.append(asyncio.current_task())
+            await asyncio.shield(asyncio.ensure_future(super().prepare(ctx)))
+
+    async def work(ctx): ...
+
+    limiter = Limiter(2, per=BucketType.default, wait=True)
+    bot.add_command(Shielded(work, name='work', max_concurrency=limiter))
+    await limiter.acquire(holder)
+    await invoke(bot, kind, 'work', 1)
+    tasks[0].cancel()
+    await settle()
+    # The command has ended, and its protected task gets the slot only now
+    await limiter.release(holder)
+    await settle()
+    (semaphore,) = limiter._mapping.values()
+    # The slot for the other user is still taken
+    assert semaphore.value == 1
+    await limiter.release(other)
+    assert limiter._mapping == {}
 
 
 @pytest.mark.parametrize('kind', ['slash'])
