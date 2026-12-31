@@ -770,24 +770,25 @@ class VoiceConnectionState:
             await self.disconnect(wait=True)
             return
 
-        if channel.id == self.voice_client.channel.id:
-            return
-
         previous_state = self.state
 
-        # this is only an outgoing ws request
-        # if it fails, nothing happens and nothing changes (besides self.state)
-        await self._move_to(channel)
+        if channel.id != self.voice_client.channel.id:
+            # this is only an outgoing ws request
+            # if it fails, nothing happens and nothing changes (besides self.state)
+            await self._move_to(channel)
 
         last_state = self.state
         try:
-            await self.wait_async(timeout)
+            await self._wait_until(lambda: self._connected_to(channel), timeout=timeout)
         except asyncio.TimeoutError:
             _log.warning('Timed out trying to move to channel %s in guild %s', channel.id, self.guild.id)
             if self.state is last_state:
                 _log.debug('Reverting to previous state %s', previous_state.name)
                 self.state = previous_state
             raise
+
+    def _connected_to(self, channel: abc.Snowflake) -> bool:
+        return self.is_connected() and self.voice_client.channel.id == channel.id
 
     def wait(self, timeout: Optional[float] = None) -> bool:
         return self._connected.wait(timeout)
@@ -1015,3 +1016,4 @@ class VoiceConnectionState:
             channel = copy.copy(self.voice_client.channel)
             channel.id = channel_id
         self.voice_client.channel = channel  # type: ignore
+        self._wake_waiters()
