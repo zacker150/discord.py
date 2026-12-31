@@ -187,6 +187,8 @@ Extensions and cogs:
   unloaded.
 - |commands| Raise :exc:`asyncio.CancelledError` when ``add_cog`` is cancelled while it cleans
   up after an error. The cancellation was lost.
+- |commands| Raise the :exc:`TypeError` for ``guild`` together with ``guilds`` before
+  ``add_cog`` and ``remove_cog`` change anything.
 
 The fork requires Python 3.10 or newer and validates CI on Python 3.14.
 Install the ``voice`` extra for DAVE support. Free-threaded Python is not yet
