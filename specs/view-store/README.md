@@ -43,7 +43,7 @@ fix.
 | `TimeoutChange` | A new `view.timeout` on a view that is listening takes effect too late, or never. A new timeout of 0 doesn't switch off a running one. | `:334` | Shorten the timeout, or set one after `None` | `OnTime`, `TimesOut` | `TimeoutChange*` |
 | `UnguardedEdit` | An update from Discord that arrives during an edit is written to the wrong state. The view that is being replaced gets the labels of its replacement, for good. Or the view being sent gets its old labels back. | `interactions.py:603`, `webhook/async_.py:2126` | Flip between ready-made pages with `edit_original_response` or `followup.edit_message`; the event is faster than the reply | `UpdateHitsShownView`, `EditNotUndone` | `UnguardedEdit*` |
 | `OverlappingEdits` | While a second edit of a message is in flight, the update of the first one writes the old labels back into the view. | `:966`, reached from the answer to the first edit | Two users click at almost the same time, and both handlers edit the message | `EditNotUndone` | `OverlappingEdits` |
-| `CommandReplyUntracked` | A view in the reply to a command or click never follows updates of its message. | `state.py:737` searches for the interaction's id, but views are stored by message id | Every reply through `interaction.response` | `LookSettles` | `CommandReplyUntracked` |
+| `CommandReplyUntracked` | A view in the reply to a command never follows updates of its message. | `state.py:737` searches for the interaction's id, but views are stored by message id | Every reply to a command through `interaction.response` | `LookSettles` | `CommandReplyUntracked` |
 
 `CommandReplyUntracked` hides `UnguardedEdit` and `OverlappingEdits` in such replies. Fixing only the first would spread
 the other two.
@@ -284,8 +284,8 @@ These stay as they are. The last section of `tests/test_view_store.py` shows mos
 - Another program doesn't edit a message while the bot is editing it. The update would be missed.
 - While a form is on a user's screen, that user doesn't click anything else. Discord delivers a user's events in order.
 - Users are slower than the reply to the request that shows a button or form.
-- Updates of replies to commands and clicks carry the deprecated field `interaction`. Discord's documentation says so;
-  it wasn't checked with recorded traffic. If they don't, `CommandReplyUntracked` has no effect today, and its fix does no harm.
+- Updates of replies to commands carry the deprecated field `interaction`. The real Discord did that in the check for
+  `CommandReplyUntracked`. Replies to clicks didn't carry it, so their views were always found.
 - Everything runs on one event-loop thread, except that another thread may set `timeout`, with or without a loop of its own.
 
 ## Left out
