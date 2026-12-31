@@ -156,6 +156,8 @@ Extensions and cogs:
   renamed after it was added stayed.
 - |commands| Remove all slash commands of a cog that has some for one guild and some for
   all of them.
+- |commands| Undo everything a cog has added if one of its slash commands can't be added.
+  Its commands, listeners and bot-wide checks stayed.
 
 The fork requires Python 3.10 or newer and validates CI on Python 3.14.
 Install the ``voice`` extra for DAVE support. Free-threaded Python is not yet

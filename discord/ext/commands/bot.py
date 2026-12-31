@@ -272,7 +272,11 @@ class BotBase(GroupMixin[None]):
             # hybrid commands as slash commands. This check just terminates that recursion
             # from happening
             if command.cog is None or not command.cog.__cog_is_app_commands_group__:
-                self.tree.add_command(command.app_command)
+                try:
+                    self.tree.add_command(command.app_command)
+                except Exception:
+                    super().remove_command(command.name)
+                    raise
 
     @discord.utils.copy_doc(GroupMixin.remove_command)
     def remove_command(self, name: str, /) -> Optional[Command[Any, ..., Any]]:
