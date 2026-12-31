@@ -7,6 +7,7 @@ import contextlib
 import json
 import pathlib
 import time
+import zlib
 
 import aiohttp
 
@@ -143,7 +144,9 @@ async def channels(rest, server, *names, kind=0):
 
 
 class Gateway:
-    """One websocket to the gateway. `log` has (time, op, event name, data) of everything received."""
+    """One websocket to the gateway. `log` has (time, op, event name, data) of everything received.
+
+    `sizes` has (event name or op, bytes of JSON, bytes of the message if it was compressed)."""
 
     identified = {}
 
@@ -151,6 +154,7 @@ class Gateway:
         self.http, self.intents = http, intents
         self.token = token_file.read_text('utf8').strip()
         self.file = token_file
+        self.sizes = []
         self.log, self.seq, self.session, self.resume_url, self.me, self.close_code = [], None, None, None, None, None
 
     async def open(self, url=None):
@@ -168,9 +172,12 @@ class Gateway:
             if message.type is aiohttp.WSMsgType.CLOSE:
                 self.close_code = message.data  # `ws.close_code` turns into 1006 if the server is quick to hang up
                 break
-            if message.type is not aiohttp.WSMsgType.TEXT:
+            if message.type not in (aiohttp.WSMsgType.TEXT, aiohttp.WSMsgType.BINARY):
                 break
-            x = json.loads(message.data)
+            packed = message.data if message.type is aiohttp.WSMsgType.BINARY else None
+            text = zlib.decompress(packed) if packed else message.data.encode()
+            x = json.loads(text)
+            self.sizes.append((x['t'] or x['op'], len(text), packed and len(packed)))
             if x['op'] == 0:
                 self.seq = x['s']
                 if x['t'] == 'READY':

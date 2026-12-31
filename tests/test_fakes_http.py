@@ -17,8 +17,10 @@ import pytest
 from discord.http import HTTPClient, Route
 
 from fakes import clock, payloads
+from fakes.gateway import Gateway, Server
 from fakes.interactions import Interactions
-from fakes.http import AGENT, JSON, MIB, Bucket, FakeSession, FakeSyncSession, Fault, Limits, Rest, server
+from fakes.messages import Ids
+from fakes.http import AGENT, JSON, MIB, Bucket, FakeSession, FakeSyncSession, Fault, Limits, Rest, memory, server
 
 NOW = 1700000000
 HOOK = '/webhooks/1/hook'
@@ -382,6 +384,35 @@ async def test_real_login_and_mount():
                 assert result[3] == [{'name': 'test'}]
 
 
+@pytest.mark.parametrize('shards', [None, 2])
+@clock.fake_clock
+async def test_client_in_memory(shards):
+    """HTTP, gateway and the bot run on one virtual clock."""
+    loop = asyncio.get_running_loop()
+    channel = payloads.channel(2)
+    gw = Gateway(loop.time, [payloads.guild(1, channels=[channel])], bot_id=42)
+    gateway = Server(gw)
+    rest = Rest(gateways=[gw])
+    gateway.link(rest.store)
+    intents = discord.Intents(guilds=True, guild_messages=True)
+    bot = discord.AutoShardedClient(shard_count=shards, intents=intents) if shards else discord.Client(intents=intents)
+    with memory(rest):
+        async with gateway.running(bot, memory=True, login=False):
+            await asyncio.wait_for(clock.until(bot.is_ready), 600)
+            assert loop.time() >= (5 if shards else 2)
+            answer = asyncio.create_task(bot.wait_for('message', timeout=3600))
+            await clock.settle()
+            sent = await bot.get_partial_messageable(2).send('hello')
+            assert (await answer).id == sent.id
+            with pytest.raises(asyncio.TimeoutError):
+                await bot.wait_for('message', timeout=3600)
+    await gateway.cleanup()
+    assert loop.time() > 3600
+    assert {'GET /users/@me', 'POST /channels/2/messages'} <= {f'{r.method} {r.path}' for r in rest.requests}
+    with pytest.raises(AssertionError, match='Unused plans'), memory(rest):
+        rest.plans.append(Fault(500))
+
+
 @clock.fake_clock
 async def test_delays_and_retry():
     rest = Rest(agent='allow')
@@ -568,6 +599,43 @@ def test_sync_faults():
             session.get('https://example.invalid' + HOOK, timeout=0)
         assert session.get('https://example.invalid' + HOOK).json()['id'] == '1'
         assert delays == [2]
+        rest.plans.append(Fault('reset', errno=104))
+        with pytest.raises(requests.ConnectionError) as reset:
+            session.get('https://example.invalid' + HOOK)
+        assert reset.value.args[0].errno == 104
+
+
+@pytest.mark.parametrize('number, repeated', [(54, True), (10054, True), (104, False)])
+def test_reset_number(number, repeated):
+    """The library knows the numbers of macOS and Windows, but not that of Linux."""
+    rest = Rest()
+    rest.plans.append(Fault('reset', errno=number))
+
+    async def scenario():
+        async with discord.Client(intents=discord.Intents.none()) as client:
+            if repeated:
+                await client.login('bot')
+            else:
+                with pytest.raises(ConnectionResetError):
+                    await client.login('bot')
+
+    with memory(rest):
+        clock.run(scenario())
+    assert [request.path for request in rest.requests].count('/users/@me') == 1 + repeated
+
+
+def test_html_from_a_proxy():
+    rest = Rest(limits=Limits(invalid_limit=1))
+    rest.expect(401)
+    rest.plans.append(Fault('html'))
+    status, headers, _ = call(rest)
+    assert (status, headers['Via'], headers['Content-Type']) == (429, '1.1 google', 'text/html')
+    assert call(rest, '/users/@me', headers=UA)[0] == 401
+    status, headers, _ = call(rest)
+    assert status == 429 and 'Via' not in headers
+    rest.limits = Limits(via=None)
+    rest.plans.append(Fault('html'))
+    assert 'Via' not in call(rest)[1]
 
 
 def test_named_choices():
@@ -1182,3 +1250,106 @@ async def test_peer_timeout():
         async with server(rest) as base, aiohttp.ClientSession() as session:
             async with session.get(base + '/gateway') as response:
                 assert response.status == 500
+
+
+def test_mount_caller():
+    class Caller:
+        def handle(self, method, path, query, body, now, files=None, bot='untold'):
+            return 200, {}, bot
+
+    with Rest(bots={'one': '1', 'two': '2'}) as rest:
+        rest.mount(Caller(), ('*', '/told'), caller=True)
+        rest.mount(Caller(), ('*', '/untold'))
+        for token, bot in (('one', '1'), ('two', '2'), ('three', None)):
+            assert call(rest, '/told', headers={'Authorization': 'Bot ' + token})[2] == bot
+        assert call(rest, '/untold', headers={'Authorization': 'Bot one'})[2] == 'untold'
+
+
+def test_shared_ids():
+    """Applications with a store of their own next to the one of Rest."""
+    ids = Ids()
+    api = Interactions(ids=ids)
+    with Rest(ids=ids) as rest:
+        message = call(rest, CHANNEL, 'POST', {'content': 'x'})[2]
+        assert api.deliver(lambda: NOW)['id'] != message['id']
+
+
+def test_gateways():
+    one, two = (Gateway(lambda: 0, token=f'token{i}', bot_id=i, max_concurrency=i) for i in (1, 2))
+    two.url = 'ws://127.0.0.1:2/gw'
+    with Rest(gateways=[one, two], bots={'third': '3'}) as rest:
+        for gw, url in ((one, 'ws://127.0.0.1/gw'), (two, 'ws://127.0.0.1:2/gw')):
+            auth = {'Authorization': 'Bot ' + gw.token}
+            assert call(rest, '/users/@me', headers=auth)[2] == gw.user
+            assert call(rest, '/gateway/bot', headers=auth)[2] == dict(url=url, shards=1, session_start_limit=gw.limit())
+            assert call(rest, '/gateway', headers=auth)[2] == dict(url=url)
+        assert call(rest, '/gateway', headers=UA)[2] == dict(url=one.url)
+        # A bot without a gateway still gets the unreachable URL.
+        other = call(rest, '/gateway/bot', headers={'Authorization': 'Bot third'})[2]
+        assert other['url'] == 'wss://gateway.invalid/' and other['session_start_limit'] == rest.session_start
+
+
+@pytest.mark.parametrize('scale', [1, 0.01])
+def test_limit_scale(scale):
+    async def send():
+        rest = Rest(limits=Limits.measured(scale=scale))
+        async with FakeSession(rest) as session:
+            http = client(session)
+            start = asyncio.get_running_loop().time()
+            for _ in range(20):
+                await http.request(Route('POST', CHANNEL), json={'content': 'x'})
+            assert {request.status for request in rest.requests} == {200}
+            return asyncio.get_running_loop().time() - start
+
+    # Five messages at once, and then one per second. The library waits until all five are back.
+    assert clock.run(send()) == pytest.approx(20 * scale, abs=0.05)
+
+
+def test_limit_clock():
+    def limited(**kwargs):
+        return [call(rest, '/gateway/bot', **kwargs)[0] for _ in range(3)]
+
+    for now in (0, NOW):
+        at = now
+        with Rest(limits=Limits.measured(now=lambda: at)) as rest:
+            assert limited() == [200, 200, 429]
+            headers = call(rest, '/gateway/bot')[1]
+            assert headers['X-RateLimit-Reset'] == f'{NOW + 5}.000' and headers['X-RateLimit-Reset-After'] == '5.000'
+            at += 5
+            assert limited() == [200, 200, 429]  # though the transport's clock stands still
+    with Rest() as rest:
+        assert limited() == [200, 200, 429] and limited() == [429] * 3
+
+
+def test_fault_for_one_route():
+    rest = Rest(limits=Limits())
+    hook = rest.webhook()
+    rest.plans.extend([Fault(502, only=('POST', '/webhooks/.*')), Fault(503, only=('*', HOOK)), Fault(500)])
+    assert call(rest, '/api/v10/users/@me')[0] == 500
+    assert call(rest, '/users/@me')[0] == 200
+    assert call(rest, '/webhooks/1', 'GET')[0] == 200
+    assert call(rest)[0] == 503
+    assert call(rest)[2]['id'] == hook['id']
+    with pytest.raises(AssertionError, match='Unused plans'):
+        rest.assert_clean()
+    assert call(rest, HOOK, 'POST', {'content': 'x'})[0] == 502
+    assert call(rest, HOOK, 'POST', {'content': 'x'})[0] == 204
+    rest.assert_clean()
+    assert not Fault(only=('GET', '/users')).fits('GET', '/users/@me')
+
+
+def test_slow_server():
+    async def scenario():
+        rest = Rest(limits=Limits(), delay=2)
+        rest.webhook()
+        rest.plans.extend([Fault(), Fault(delay=1)])
+        async with FakeSession(rest, headers=UA) as session:
+            took = []
+            for _ in range(4):
+                start = time.monotonic()
+                async with session.request('GET', 'https://discord.com' + HOOK):
+                    took.append(time.monotonic() - start)
+            assert took == [0, 1, 2, 2]
+            assert [request.at - rest.requests[0].at for request in rest.requests] == [0, 0, 1, 3]
+
+    clock.run(scenario())

@@ -14,9 +14,18 @@ SOURCE = TESTS / 'fakes' / 'voice.py'
 
 # ID, check, original fragment, replacement. Each edit must hit exactly once.
 EDITS = [
-    ('G1', 'complete_graph', 'events.append(self.allocate(self.endpoint))', 'self.allocate(self.endpoint)'),
+    (
+        'G1',
+        'complete_graph',
+        'events.append(self.allocate(self.renamed(), new_token=not keeps_token))',
+        'self.allocate(self.renamed(), new_token=not keeps_token)',
+    ),
     ('G2', 'complete_graph', 'full and not move_members', 'full'),
-    ('G3', 'gateway', "return f't{self.generation}'", "return 'same'"),
+    ('G3', 'gateway', "self.token = f't{self.generation}'", "self.token = 'same'"),
+    ('G3', 'gateway', 'self.expired.add(self.token)', 'pass'),
+    ('G3', 'measured_moves', 'requested and self.channel is not None', 'False'),
+    ('G3', 'complete_graph', 'requested and self.channel is not None', 'False'),
+    ('G3', 'measured_moves', "return f'voice{self.generation + 1}.", "return f'voice2."),
     ('G4', 'gateway', 'not p.endpoint or not p.channel', 'not p.channel'),
     ('G5', 'gateway', 'self_mute=data[', 'self_mute=not data['),
     ('V1', 'version', 'version < 4', 'version < 3'),
@@ -53,6 +62,14 @@ EDITS = [
     ('U4', 'strict_wire', 'or packet[1] != 120', 'or packet[1] != 121'),
     ('U4', 'strict_wire', 'if self.last_nonce is not None and', 'if False and'),
     ('S1', 'complete_graph', 'if not self.speaking:', 'if False:'),
+    ('S1', 'audio_overtakes_speaking', 'self.rules.expects(addr) and not self.rules.speaking:', 'False:'),
+    ('S1', 'audio_overtakes_speaking', 'await link.seen()\n        early', 'early'),
+    ('S1', 'audio_overtakes_speaking', 'for packet, address in early:', 'for packet, address in []:'),
+    ('S1', 'audio_without_speaking', "link.push(self.rules.reject(4020, 'audio before speaking'))", 'pass'),
+    ('S1', 'audio_without_speaking_until_the_end', "self.place.violations.append('4020 audio before speaking')", 'pass'),
+    ('S1', 'audio_without_speaking_until_the_end', 'if link.ended.is_set() and not link.left:', 'if False:'),
+    ('S1', 'transport', 'packet = bytes(packet)', 'pass'),
+    ('seen', 'link_seen', 'self.reading and self.outbox.empty()', 'self.outbox.empty()'),
     ('S1', 'strict_wire', "data['ssrc'] != self.ssrc", 'False'),
     ('S1', 'strict_wire', '0 <= mask <= 7', '0 <= mask <= 8'),
     ('S1', 'strict_wire', "data['delay'] != 0", 'False'),
@@ -116,7 +133,7 @@ EDITS = [
         'and self.authenticated and self.heartbeat_timeout is not None',
     ),
     ('M26', 'policy', 'if code in (4006, 4009, 4014, 4021, 4022):', 'if code in (4006, 4014, 4021, 4022):'),
-    ('M28', 'media', 'or self.generation != self.place.generation or self.source', 'or False or self.source'),
+    ('M28', 'media', 'and self.generation == self.place.generation and self.source', 'and self.source'),
     ('M29', 'media', 'if self.mode == AES:', 'if self.mode == AES and len(self.audio) == 0:'),
     ('M30', 'history', 'self.acked = absolute', 'self.acked = 0 if self.sent > 500 else absolute'),
     (
@@ -149,7 +166,7 @@ EDITS = [
     (
         'R08',
         'socket_gates',
-        "if parsed.netloc != self.place.endpoint or parsed.netloc != self.endpoint or parsed.scheme != 'wss':",
+        "if parsed.netloc != self.place.endpoint or not self.serves(parsed.netloc) or parsed.scheme != 'wss':",
         'if False:',
     ),
     ('R10', 'discovery_order', 'self.delayed.popleft()', 'self.delayed.pop()'),
@@ -188,12 +205,12 @@ EDITS = [
     ),
     ('initial_sequence', 'replay', '(self.buffer.sent + 1) % 65536', 'self.buffer.sent % 65536'),
     (
-        'credential_reuse',
-        'gateway',
-        'if channel is not None and changed:',
-        'if channel is not None and changed and not self.session:',
+        'new_session_id',
+        'measured_moves',
+        'if channel is not None and session is not None:\n            self.session = str(session)',
+        "if channel is not None and changed:\n            self.session = f's{self.generation + 1}'",
     ),
-    ('null', 'gateway', 'self.endpoint = endpoint\n        body', 'self.endpoint = endpoint or HOST\n        body'),
+    ('null', 'gateway', 'self.endpoint = endpoint\n        if new', 'self.endpoint = endpoint or HOST\n        if new'),
     (
         'peer_ready',
         'graph_group',
@@ -249,7 +266,7 @@ EDITS = [
         'self.candidates[ip, port] = address',
         'if self.sees_port is not None: self.candidates[ip, port] = address',
     ),
-    ('udp_error', 'udp_error', 'self.errors.append(exc)\n\n    def say', 'pass\n\n    def say'),
+    ('udp_error', 'udp_error', 'self.errors.append(exc)\n\n    async def judge', 'pass\n\n    async def judge'),
     ('media_owner', 'say_requires_current_transport', 'or self.rules.generation != self.place.generation', 'or False'),
     ('held_writes', 'socket_gates', 'self.pending.clear()\n        self.outbox', 'self.outbox'),
 ]
@@ -271,6 +288,10 @@ def check(sources, name):
         in {
             'history',
             'policy',
+            'audio_overtakes_speaking',
+            'audio_without_speaking',
+            'audio_without_speaking_until_the_end',
+            'link_seen',
             'transition_history',
             'delivery',
             'host_change',
@@ -300,6 +321,10 @@ def check(sources, name):
         tests['test_identity'](name + '_id', dict(user=4004, session=4006, server=4011)[name])
     elif name == 'transport':
         tests['test_transport'](tests['MODE'])
+    elif name == 'link_seen':
+        asyncio.run(tests['test_link_seen'](memory=True))
+    elif name == 'audio_without_speaking':
+        asyncio.run(tests['test_audio_without_speaking'](late=False))
     elif name == 'cancel_exit':
         asyncio.run(tests['test_cancel_exit'](memory=True, move=True))
     elif name == 'wrong_discovery_port':
@@ -316,7 +341,16 @@ def main():
     cases = []
     for rule, name, old, new in EDITS:
         if name == 'complete_graph':
-            area = {'G1': 'place', 'G2': 'place', 'D3': 'dave', 'D4': 'dave', 'D6': 'group', 'D7': 'group', 'D8': 'dave'}
+            area = {
+                'G1': 'place',
+                'G2': 'place',
+                'G3': 'place',
+                'D3': 'dave',
+                'D4': 'dave',
+                'D6': 'group',
+                'D7': 'group',
+                'D8': 'dave',
+            }
             name = 'graph_' + area.get(rule, 'session')
         matches = [p for p, text in sources.items() if old in text]
         assert len(matches) == 1 and sources[matches[0]].count(old) == 1, old

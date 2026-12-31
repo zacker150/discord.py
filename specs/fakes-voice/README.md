@@ -24,10 +24,14 @@ A transport-only call takes **both** `legacy=True, peer_version=0`. Setting only
 The in-memory option `Call(memory=True)` goes through the same gateway dispatch,
 voice JSON and binary handlers. It substitutes the discovery round trip for
 discord.py's UDP I/O. In memory, `say` delivers to registered packet listeners
-on the event loop. Real RTP playback uses the loopback adapter. Set `hold`
+on the event loop. The bot's own audio isn't carried in memory: its UDP socket
+leads nowhere, and discord.py drops the packets. Use loopback, or replace
+`call.state.send_packet` with a function that passes each packet to
+`loop.call_soon_threadsafe(call.datagram_received, packet, call.rules.source)`. Set `hold`
 and call `arrive(event)` on entries of `pending` to choose exact order. Use
-`queue(place.join(101))` to move, `queue([place.allocate(None)])` for a lost
-server and `queue(place.join(None))` for a kick. An external gateway controls its
+`queue(place.join(101))` for a move by somebody else,
+`queue([place.allocate(None)])` for a lost server and `queue(place.join(None))`
+for a kick. `place.update(data)` is what the bot asks for itself. An external gateway controls its
 own delivery. `ops`, `links`, `link.received`, `link.sent`, `rules.datagrams`,
 `chosen`, `speaking`, `audio`, `nonces` and `commits` are observations. Compare
 `place.violations` with the exact list `server.expected` on normal exit.
@@ -69,12 +73,12 @@ identifies scope limits. The short quoted field or phrase locates each rule.
 |---|---|---|---|
 | G1 | V Retrieving Voice Server Information “two” | A successful join or move produces state and server events. | TLC |
 | G2 | V same “MOVE_MEMBERS” | A full channel is silent unless the bot can override capacity. | TLC |
-| G3 | V same “token” | A move changes the token and invalidates the old session even at the same host. | Fuzz |
+| G3 | V same “token” | The bot's own move changes the token and the endpoint name. A move by request changes only the name. The session ID stays. Sockets from before a move are stale. | Fuzz |
 | G4 | G Voice Server Update “null endpoint” | Allocation or failover sends a host or null. A null allocation precludes connection until replaced. | Conformance |
 | G5 | G Update Voice State “self_deaf”, R Voice State Structure “self_video” | Guild and channel, local flags, user, session, server flags and nullable request timestamp. Null channel means leave. | Schema |
 | V1 | V Voice Gateway Versioning “below 4” | Reject absent and discontinued versions. Support 4–8 with legacy heartbeat shape below 8. | Conformance |
 | V2 | V same “v” | Cap future versions at 8 and report the negotiated version and millisecond interval in Hello. | Schema |
-| A1 | V Establishing a Voice Websocket Connection “session_id” | Identify must match server, user, session and token. The stale token case uses 4004. Field-specific identity checks are examples. | TLC |
+| A1 | V Establishing a Voice Websocket Connection “session_id” | Identify must match server, user, session and token. A wrong token uses 4004, one from before a join or move 4006. Field-specific identity checks are examples. | TLC |
 | A2 | O Voice Close Event Codes “4002” | Bad identity data, premature payloads and duplicate authentication close with 4002, 4003 and 4005. Other malformed requests give 4020. | Conformance |
 | A3 | O Voice Opcodes “Ready” | An unknown JSON opcode gives 4001. Success returns 2 with IP, port, modes and SSRC. | TLC |
 | A4 | V Indicating DAVE Protocol Support “max_dave_protocol_version”, O “4017” | Negotiate the lowest shared maximum up to v1. Absent or zero means unsupported and is refused by default since March 1, 2026. | TLC |
@@ -85,7 +89,7 @@ identifies scope limits. The short quoted field or phrase locates each rule.
 | U2 | V Establishing a Voice UDP Connection “once” | Select UDP at most once per session, even after resume. A duplicate gives 4006, unknown protocol 4012. | TLC |
 | U3 | V Transport Encryption Modes “secret_key” | Offer XChaCha20-Poly1305, optionally AES-256-GCM. Reject unavailable and retired modes with 4016. Return chosen mode, 32 bytes and DAVE version. | Schema |
 | U4 | V Transport Encryption and Sending Voice “RTP” | Authenticate the variable header, strip the incremental four-byte nonce, and decrypt transport audio. Check version, payload type and SSRC. | Fuzz |
-| S1 | V Speaking “delay” | Require a speaking message before audio. Accept masks 0–7. Bot delay is zero. Invalid SSRC disconnects. | TLC |
+| S1 | V Speaking “delay” | Require a speaking message before audio. A server on loopback can get the audio first although the bot sent it later, so it keeps early audio until the bot has answered a ping. Accept masks 0–7. Bot delay is zero. Invalid SSRC disconnects. | TLC |
 | S2 | V Media Sink Wants “any” | From v5 after Ready, replace the map. Default all, range 0–100, zero blocks the SSRC. | Conformance |
 | S3 | V Speaking “user_id”, D Voice Gateway Opcodes “user_ids” | Peer speaking identifies user and stream. Connect lists users and disconnect names one. | Schema |
 | R1 | V Resuming Voice Connection “Resumed” | Resume authenticates a live session. Opcode 9 has null data and retains selection. Failure requires a fresh connection. | TLC |
@@ -157,6 +161,8 @@ or replacement raises. A server close can cross an in-flight client write.
 | Control | Effect |
 |---|---|
 | `place.join(channel, full=True, move_members=False)` | Exercise capacity denial. Set `move_members=True` to override. |
+| `place.join(channel)`, `place.update(data)` | A move, or with None a kick, by somebody else, and the bot's own request. |
+| `place.endpoint`, `server.endpoint` | The current name of the server, such as `voice2.127.0.0.1:5000`. Connecting under an older name is a violation. |
 | `place.allocate(None)`, `other.allocate()` | Lose a host or assign a new one. Start the other server with the same placement. |
 | `gates['open']`, `gates['sent']`, `gates['close']` | Clear to hold the connection attempt, return from a main gateway write, or return from an in-memory close. |
 | `gates['handshake']` | Hold processing of the first client message. Later writes queue behind it. |
@@ -181,13 +187,32 @@ an unretrieved exception on Python 3.10.
 
 ### Undocumented choices and limits
 
-* **Placement order.** The default is state then server. Measurements supplied
-  for 2026-12-30 show that order on 12 of 12 joins and leave-state, state,
-  server on 12 of 12 immediate leave/rejoins. Moves were not measured.
-  `state_first=False` reverses the pair. A same-channel update returns only
-  state. A move rotates the session string and token even at the same host.
-  Reallocation alone rotates only the token. Leave restores the join host.
-  A socket opened before a move gets 4006 even with new credentials.
+* **Placement order.** The default is state then server, as in all
+  [measured](../discord-behaviour.md) joins and moves. The server event followed
+  after 0.07 to 0.42 seconds.
+  Leave, kick and mute produce only state. The documentation leaves the order
+  open, and `state_first=False` reverses the pair. The fake returns both events
+  at once.
+* **Placement credentials.** [Measured](../discord-behaviour.md) with two bots in
+  11 steps each. The voice session ID is the ID of the gateway session that joined, and stays
+  through moves, kicks and rejoins. `Gateway(voice=[place])` supplies it. Without
+  a gateway it is `s1`. Each join and move has a new endpoint (14 of 14), also in the
+  same region. The names here differ only in a `voiceN.` prefix, and lead to the same
+  server. The bot's own moves and joins change the token. Moves by
+  request (4 of 4) keep it. A login with the data from before the bot's own move
+  gets 4006. After a move by request the old token is still right, and the fake
+  accepts it. How Discord answers that was not measured. A socket opened before a
+  move gets 4006 even with new credentials. Reallocation alone rotates only the
+  token. Leave restores the join host.
+* **End of the gateway session.** When a bot closes its session with 1000, its
+  other sessions and other bots in the guild get a voice state without a channel
+  0.1 to 0.2 seconds later (6 of 6). With 4000 the session lives on, and nobody
+  hears anything within 5 seconds. `Gateway` tells the bot's own other sessions.
+  A test with several bots passes `(VOICE_STATE_UPDATE, place.state)` to their
+  gateways. Sessions that end in other ways were not measured, and are treated
+  the same. A leave sent by a session that didn't join does nothing, as measured.
+  A join or mute by such a session was not measured. Here it takes the call over
+  and gets both events, also for the same channel, since the session ID changes.
 * **Authentication and buffering.** Hello precedes authentication and uses
   the example interval. Supply `heartbeat_timeout` and `transition_timeout`
   in seconds. There is no inferred timeout or buffer capacity. Wrong users
@@ -236,8 +261,8 @@ Four bounded scenarios start from an unopened connection or an empty
 placement. In the placement graph, two channels distinguish same-channel
 requests from moves. State and server events are independently pending.
 A stale socket can send a heartbeat. A reconnect can present the original
-Identify or Resume bytes, current credentials with an old token, or the
-new credentials in a Resume. A null endpoint and replacement host exercise
+Identify or Resume bytes, or the new credentials in a Resume. After a move
+by request the original Identify still succeeds. A null endpoint and replacement host exercise
 failover. The replay checks queued event bodies and removes individual
 events. Production gateway dispatch and scheduling are integration tests.
 
@@ -260,15 +285,15 @@ prove arbitrary group sizes or histories.
 
 `verify.py` uses the supplied runner and exports all action-labelled DOT
 edges. Each sorted row in `graph.json` contains area, state tuple, prior
-tuple, input, output and successor indices. TLC explores 1,148 rows and
-4,462 edges. The rows represent 325 distinct protocol states and 1,144
+tuple, input, output and successor indices. TLC explores 1,170 rows and
+4,528 edges. The rows represent 332 distinct protocol states and 1,166
 distinct state/input pairs.
 Rows include different incoming histories of the same protocol state.
 Input counts exclude the initial marker.
 
 | Scenario | Protocol states | Inputs | State/input pairs | Rows | Edges |
 |---|---:|---:|---:|---:|---:|
-| Placement | 33 | 18 | 162 | 163 | 700 |
+| Placement | 40 | 18 | 184 | 185 | 766 |
 | Session | 276 | 23 | 945 | 946 | 3,675 |
 | Downgrade | 5 | 9 | 11 | 12 | 27 |
 | Group | 11 | 9 | 26 | 27 | 60 |
@@ -286,12 +311,12 @@ does not discover arbitrary inputs accepted by Python. Paths merged at the
 same row can differ in unmodelled state. The walks sample those differences
 and cannot establish that every such history has identical future behavior.
 
-The 18 named safety mutations and one liveness mutation are checked with
+The 19 named safety mutations and one liveness mutation are checked with
 the named properties in isolation from `Contracts`. The combined mutation
-violates `EventOrder`. All 18 independent action substitutions fail
+violates `EventOrder`. All 19 independent action substitutions fail
 `Contracts`, including lost outputs, unexpected updates and missing
 rejections. The Python runner changes one source fragment per case and
-first runs each targeted test on the unchanged module. Its 137 substitutions
+first runs each targeted test on the unchanged module. Its 149 substitutions
 include four divergent replay histories or observations, a fresh nonce,
 and 27 applicable behaviors from a separate 40-case set. The other 13 target
 removed controls. The mutation results only cover those substitutions.

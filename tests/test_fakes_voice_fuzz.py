@@ -170,8 +170,10 @@ def test_placements(actions):
         if full and not override:
             assert not events and old == (p.channel, p.session, p.token)
         elif str(channel) != old[0]:
-            assert p.token not in issued
-            issued.add(p.token)
+            # A move by request keeps the token, a join gets a new one. The session ID stays.
+            assert (p.token == old[2]) == (old[0] is not None) and p.session == old[1]
+            assert p.endpoint not in issued
+            issued.add(p.endpoint)
             assert len(events) == 2 and events[int(reverse)][1]['channel_id'] == str(channel)
             assert events[int(not reverse)][1]['token'] == p.token
 
@@ -180,7 +182,7 @@ async def exchange(memory, reverse, nonce, port):
     async with Call(memory=memory, sees_port=port, place=Placement(state_first=not reverse)) as call:
         link = await call.join()
         await call.state.ws.send_as_json({'op': 3, 'd': dict(t=nonce, seq_ack=-1)})
-        await asyncio.wait_for(until(lambda: any(f.op == 6 for f in link.sent)), 10)
+        await asyncio.wait_for(until(lambda: any(f.op == 6 and f.data['t'] == nonce for f in link.sent)), 10)
         assert call.bot.is_connected() and call.rules.speaking == [0]
         assert not call.place.violations and call.rules.chosen is not None
         return (

@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import sys
 import threading
+import time
 import zlib
 from typing import Any
 
@@ -17,8 +19,9 @@ from hypothesis import given, settings, strategies as st
 import discord
 from discord.gateway import DiscordWebSocket, KeepAliveHandler
 from fakes import payloads as p
-from fakes.clock import until
-from fakes.gateway import Gateway, Plan, Policy, Server
+from fakes.clock import fake_clock, run, until
+from fakes.gateway import Gateway, Plan, Policy, PRIVILEGED, Server
+from fakes.http import Limits, Rest, memory as http_memory, server as http_server
 
 LONG = os.getenv('GATEWAY_LONG') == '1'
 WIRE = settings(max_examples=150 if LONG else 8, deadline=None, derandomize=True)
@@ -75,7 +78,7 @@ async def test_plans():
 @pytest.mark.asyncio
 async def test_silent():
     gw = Gateway(asyncio.get_running_loop().time, interval=30, timeout=0.03)
-    async with Server(gw) as server:
+    async with Server(gw):
         async with aiohttp.ClientSession() as http:
             async with http.ws_connect(gw.url) as socket:
                 assert json.loads(await message(socket))['op'] == 10
@@ -89,6 +92,37 @@ async def test_cleanup():
         async with Server(Gateway(lambda: 0)) as server:
             wire = await server.memory()
             await wire.send_str('bad')
+
+
+@pytest.mark.asyncio
+async def test_compressed_packets():
+    """Without `compress=` in the address, `compress: true` in IDENTIFY compresses READY and GUILD_CREATE, each by itself."""
+    guild = p.guild(1, channels=[p.channel(10)])
+    big = p.message(30, channel_id='10', guild_id='1', content='x' * 2000)
+    for address in ('', '?v=10&encoding=json'):
+        for compress in (True, False):
+            for memory in (True, False):
+                gw = Gateway(asyncio.get_running_loop().time, [guild], privileged=PRIVILEGED)
+                async with Server(gw) as server, aiohttp.ClientSession() as http:
+                    url = gw.url.partition('?')[0] + address
+                    socket = await (server.memory(url) if memory else http.ws_connect(url))
+                    await socket.send_str(identify(intents=1 | 1 << 9 | 1 << 15, compress=compress))
+                    await socket.send_str('{"op":1,"d":null}')
+                    await socket.send_str('{"op":8,"d":{"guild_id":"1","query":"zzz","limit":1}}')
+                    await asyncio.wait_for(until(lambda: 8 in [m['op'] for m in gw.connections[0].received]), 5)
+                    gw.dispatch('MESSAGE_CREATE', big)
+                    await server.flush()
+                    kinds = {}
+                    for _ in range(6):
+                        raw = await message(socket)
+                        data = json.loads(zlib.decompress(raw) if isinstance(raw, bytes) else raw)
+                        kinds[data['t'] or data['op']] = type(raw)
+                    packed = bytes if compress else str
+                    assert kinds == {
+                        **{10: str, 'READY': packed, 'GUILD_CREATE': packed, 11: str},
+                        **{'GUILD_MEMBERS_CHUNK': str, 'MESSAGE_CREATE': str},
+                    }
+                    await socket.close()
 
 
 @WIRE
@@ -114,7 +148,11 @@ def test_same_wire(method, names, uid):
                     assert raw == await message(b)
                     if method == 'zlib-stream':
                         assert raw.endswith(b'\x00\x00\xff\xff')
-                    result = json.loads(decoder.decompress(raw) if method else raw)
+                    if method:
+                        raw = decoder.decompress(raw)
+                    elif isinstance(raw, bytes):
+                        raw = zlib.decompress(raw)
+                    result = json.loads(raw)
                     if method:
                         assert not decoder.eof
                     return result
@@ -172,7 +210,8 @@ def test_real_client(sharded, memory, uid, name):
 @pytest.mark.parametrize('memory', [True, False])
 @pytest.mark.parametrize('cls', [discord.Client, discord.AutoShardedClient])
 async def test_short_interval(cls, memory, interval):
-    gw = Gateway(asyncio.get_running_loop().time, interval=interval)
+    # On a busy computer the event loop can stand still for more than a second. This isn't about the deadline.
+    gw = Gateway(asyncio.get_running_loop().time, interval=interval, timeout=math.inf)
     client = cls(intents=discord.Intents.none(), guild_ready_timeout=0)
     async with Server(gw) as server:
         async with server.running(client, memory=memory, reconnect=False):
@@ -810,3 +849,301 @@ async def test_live_takeover(memory):
         await server.flush()
         assert json.loads(await message(new))['s'] == 3
         await new.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('cls', [discord.Client, discord.AutoShardedClient])
+async def test_with_rest(cls):
+    """A bot on the gateway and the HTTP fake at once. Only a user's message starts what happens."""
+    guild = p.guild(5, channels=[p.channel(6)], members=[p.member(1), p.member(2, nick='nick')], member_count=2)
+    gw = Gateway(asyncio.get_running_loop().time, [guild], privileged=PRIVILEGED)
+    events: asyncio.Queue = asyncio.Queue()
+
+    class Bot(cls):
+        async def on_message(self, message):
+            events.put_nowait(('message', message))
+            if message.author != self.user:
+                await (await message.reply('pong')).delete()
+
+        async def on_message_delete(self, message):
+            events.put_nowait(('delete', message))
+
+        async def on_guild_role_create(self, role):
+            events.put_nowait(('role', role))
+
+        async def on_typing(self, channel, user, when):
+            events.put_nowait(('typing', user))
+
+    bot = Bot(intents=discord.Intents.all(), guild_ready_timeout=0)
+    rest = Rest(gateways=[gw])
+    async with Server(gw) as server, http_server(rest):
+        server.link(rest.store)
+        async with server.running(bot, login=False, reconnect=False):
+            await asyncio.wait_for(until(bot.is_ready), 10)
+            assert bot.user and bot.user.id == 1
+            if isinstance(bot, discord.AutoShardedClient):
+                assert '/gateway/bot' in [request.path for request in rest.requests]
+            rest.store.write({'content': 'ping'}, time.time(), '6', author=p.user(2))
+            seen = [await asyncio.wait_for(events.get(), 10) for _ in range(3)]
+            assert [(kind, message.content) for kind, message in seen] == [
+                ('message', 'ping'),
+                ('message', 'pong'),
+                ('delete', 'pong'),
+            ]
+            ping, pong = seen[0][1], seen[1][1]
+            assert ping.guild.id == 5 and ping.author.nick == 'nick' and pong.reference.guild_id == 5
+            server.dispatch('GUILD_ROLE_CREATE', dict(guild_id='5', role=p.role(8, name='new')))
+            server.dispatch('TYPING_START', dict(guild_id='5', channel_id='6', user_id='2', timestamp=1))
+            assert (await asyncio.wait_for(events.get(), 10))[1].name == 'new'
+            assert (await asyncio.wait_for(events.get(), 10))[1].id == 2
+    assert not server.flushes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('memory', [True, False])
+async def test_event_before_reply(memory):
+    """On the real Discord MESSAGE_CREATE came before the reply to the request (30 of 30)."""
+    guild = p.guild(5, channels=[p.channel(6)], members=[p.member(1)], member_count=1)
+    gw = Gateway(lambda: 0, [guild])
+    client = discord.Client(intents=discord.Intents(guilds=True, guild_messages=True), guild_ready_timeout=0)
+    rest = Rest(gateways=[gw], limits=Limits.measured(scale=0.01))
+    plan = Plan()
+    async with Server(gw, plan) as server, http_server(rest):
+        server.link(rest.store)
+        async with server.running(client, memory=memory, login=False):
+            await asyncio.wait_for(until(client.is_ready), 10)
+            channel = client.get_partial_messageable(6)
+            for _ in range(4):  # The channel's rate limit is 5.
+                sent = await channel.send('hello')
+                assert sent.id in [message.id for message in client.cached_messages]
+
+            # The other order
+            plan.hold.add('MESSAGE_CREATE')
+            sent = await channel.send('hello')
+            assert sent.id not in [message.id for message in client.cached_messages]
+            plan.hold.clear()
+            await server.wires[0].release()
+            await asyncio.wait_for(until(lambda: sent.id in [m.id for m in client.cached_messages]), 5)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('event_first', [True, False])
+@pytest.mark.parametrize('memory', [True, False])
+async def test_reply_without_a_reader(memory, event_first):
+    """A bot that doesn't read its events still gets the replies to its requests."""
+    gw = Gateway(lambda: 0, [p.guild(5, channels=[p.channel(6)], members=[p.member(1)], member_count=1)])
+    rest = Rest(gateways=[gw])
+    async with Server(gw) as server, http_server(rest) as url, aiohttp.ClientSession() as http:
+        server.link(rest.store, event_first=event_first)
+        ws = await (server.memory() if memory else http.ws_connect(gw.url))
+        await message(ws)
+        await ws.send_str(identify(intents=1 << 9 | 1))
+        assert [json.loads(await message(ws))['t'] for _ in range(2)] == ['READY', 'GUILD_CREATE']
+        async with http.post(
+            f'{url}/channels/6/messages', json=dict(content='hello'), headers=dict(Authorization='Bot test')
+        ) as reply:
+            assert reply.status == 200
+        assert bool(rest.requests[-1].arrivals) == event_first
+        assert json.loads(await message(ws))['t'] == 'MESSAGE_CREATE'
+        await ws.close()
+
+
+@pytest.mark.parametrize('reads_after,answered_after', [(0.05, 0.05), (3600, 0.1)])
+@fake_clock
+async def test_reply_waits_for_the_reader(reads_after, answered_after):
+    """The reply waits until the bot has read the event, but only 0.1 s."""
+    now = asyncio.get_running_loop().time
+    gw = Gateway(lambda: 0, [p.guild(5, channels=[p.channel(6)], members=[p.member(1)], member_count=1)])
+    rest = Rest(gateways=[gw])
+    server = Server(gw)
+    server.link(rest.store)
+    ws = await server.memory()
+    await ws.send_str(identify(intents=1 << 9 | 1))
+    for _ in range(3):
+        await message(ws)
+    with http_memory(rest):
+        async with aiohttp.ClientSession() as http:
+            start = now()
+
+            async def ask():
+                url = 'https://discord.com/api/v10/channels/6/messages'
+                headers = dict(Authorization='Bot test')
+                async with http.request('POST', url, json=dict(content='hello'), headers=headers) as reply:
+                    assert reply.status == 200
+                return now() - start
+
+            asking = asyncio.create_task(ask())
+            await asyncio.sleep(reads_after)
+            assert json.loads(await message(ws))['t'] == 'MESSAGE_CREATE'
+            reading = asyncio.create_task(ws.receive())
+            assert await asking == pytest.approx(answered_after, abs=0.01)
+            reading.cancel()
+    await ws.close()
+    await server.cleanup()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('memory', [True, False])
+async def test_refusals(memory):
+    """A server that takes the connection, and then refuses the login, or is about to end the connection."""
+    gate = asyncio.Event()
+    gw = Gateway(lambda: 0)
+    plans = Plan(login=4000), Plan(login=9), Plan(first=4000, hello_gate=gate)
+    async with Server(gw, *plans) as server, aiohttp.ClientSession() as http:
+
+        def connect():
+            return server.memory() if memory else http.ws_connect(gw.url)
+
+        for answer in (4000, 9):
+            ws = await connect()
+            assert json.loads(await message(ws))['op'] == 10
+            await ws.send_str(identify())
+            msg = await ws.receive(timeout=5)
+            assert (msg.data if answer == 4000 else json.loads(msg.data)['op']) == answer
+            await ws.close()
+
+        opening = asyncio.ensure_future(connect())
+        await asyncio.wait_for(until(lambda: len(server.wires) == 3), 5)
+        await server.flush()
+        reading = asyncio.ensure_future(opening if memory else (await opening).receive())
+        assert not (await asyncio.wait({reading}, timeout=0.05))[0]
+        gate.set()
+        msg = await reading
+        msg = await msg.receive() if memory else msg
+        assert msg.type == aiohttp.WSMsgType.CLOSE and msg.data == 4000
+        await opening.result().close()
+        assert not gw.sessions
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('memory', [True, False])
+async def test_seen(memory):
+    """After seen() the client has handled what was sent, and has not only received it."""
+    gw = Gateway(lambda: 0)
+    client = discord.Client(intents=discord.Intents.none(), guild_ready_timeout=0)
+    async with Server(gw) as server:
+        async with server.running(client, memory=memory):
+            await asyncio.wait_for(until(client.is_ready), 10)
+            (wire,) = server.wires
+            assert client.user
+            for number in range(20):
+                beats = len(wire.conn.data(1))  # The client's own first one may still be on its way.
+                gw.dispatch('USER_UPDATE', p.user(1, username=f'name{number}'))
+                wire.conn.signal(1)
+                await asyncio.wait_for(wire.seen(), 5)
+                assert client.user.name == f'name{number}' and len(wire.conn.data(1)) > beats
+
+        ws = await server.memory() if memory else None
+        async with aiohttp.ClientSession() as http:
+            ws = ws or await http.ws_connect(gw.url)
+            waiting = asyncio.ensure_future(server.wires[-1].seen())
+            assert not (await asyncio.wait({waiting}, timeout=0.05))[0]
+            await message(ws)
+            # The client has taken everything, but hasn't come back for more.
+            again = asyncio.ensure_future(server.wires[-1].seen())
+            if memory:  # On loopback aiohttp may answer the ping together with the message before it.
+                assert not (await asyncio.wait({again}, timeout=0.05))[0]
+            reading = asyncio.ensure_future(ws.receive())
+            await asyncio.wait_for(asyncio.gather(waiting, again), 5)
+            assert not reading.done()
+            waiting = asyncio.ensure_future(server.wires[-1].seen())
+            reading.cancel()
+            await ws.close()
+            await asyncio.wait_for(waiting, 5)
+
+
+@pytest.mark.parametrize('turns', range(6))
+def test_seen_between_turns(turns):
+    """wait_for() can take a few turns to pass a message on. During these the client hasn't handled it."""
+
+    async def scenario():
+        gw = Gateway(lambda: 0)
+        server = Server(gw)
+        client = discord.Client(intents=discord.Intents.none(), guild_ready_timeout=0)
+        async with server.running(client, memory=True):
+            await asyncio.wait_for(until(client.is_ready), 600)
+            (wire,) = server.wires
+            await wire.seen()
+            gw.dispatch('USER_UPDATE', p.user(1, username='new'))
+            await wire.flush()
+            for _ in range(turns):
+                await asyncio.sleep(0)
+            await wire.seen()
+            assert client.user and client.user.name == 'new'
+        await server.cleanup()
+
+    run(scenario())
+
+
+@pytest.mark.asyncio
+async def test_pause():
+    """A server that hangs doesn't answer a close frame either."""
+    now = [0.0]
+    async with Server(Gateway(lambda: now[0])) as server, aiohttp.ClientSession() as http:
+        for resumed in (True, False):
+            async with http.ws_connect(server.gateway.url) as ws:
+                await message(ws)
+                wire = server.wires[-1]
+                wire.pause()
+                await ws.send_str(identify())
+                closing = asyncio.ensure_future(ws.close())
+                assert not (await asyncio.wait({closing}, timeout=0.05))[0]
+                assert not wire.conn.received and not wire.closed
+                if resumed:
+                    wire.resume()
+                    await asyncio.wait_for(until(lambda: wire.closed), 5)
+                    assert [m['op'] for m in wire.conn.received] == [2] and wire.close_code == 1000
+                else:
+                    await wire.abort()
+                    assert not wire.conn.received
+                await asyncio.wait_for(closing, 5)
+
+        async with http.ws_connect(server.gateway.url) as ws:
+            await message(ws)
+            wire = server.wires[-1]
+            await asyncio.sleep(0.05)  # The server waits for a message by now, and the next one is the close frame.
+            wire.pause()
+            closing = asyncio.ensure_future(ws.close())
+            assert not (await asyncio.wait({closing}, timeout=0.05))[0]
+            wire.resume()
+            await asyncio.wait_for(closing, 5)
+
+        now[0] = 5
+        wire = await server.memory()
+        wire.pause()
+        writing = asyncio.ensure_future(wire.send_str(identify()))
+        assert not (await asyncio.wait({writing}, timeout=0.05))[0]
+        wire.resume()
+        await writing
+        assert wire.conn.session
+        await wire.close()
+
+    server = Server(Gateway(time.monotonic))
+    client = discord.Client(intents=discord.Intents.none(), guild_ready_timeout=0)
+    async with server:
+        async with server.running(client):
+            await asyncio.wait_for(until(client.is_ready), 10)
+            server.wires[-1].pause()
+            leaving = time.monotonic()
+        assert time.monotonic() - leaving < 5  # aiohttp waits 10 seconds for the answer to a close frame
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('memory', [True, False])
+async def test_serving(memory):
+    """A test can start, close and reopen the client itself."""
+    gw = Gateway(lambda: 0)
+    client = discord.Client(intents=discord.Intents.none(), guild_ready_timeout=0)
+    async with Server(gw) as server:
+        with server.serving(client, memory=memory):
+            for number in (1, 2):
+                client.http.connector = discord.utils.MISSING
+                async with client:
+                    running = asyncio.ensure_future(client.start('test'))
+                    await asyncio.wait_for(until(client.is_ready), 10)
+                    await client.close()
+                    await running
+                assert len(gw.sessions) == number and server.wires[-1].closed
+                client.clear()
+                gw.now = lambda: 5
+        assert 'request' not in vars(client.http) and 'ws_connect' not in vars(client.http)

@@ -6,6 +6,7 @@ import asyncio
 import collections
 import ipaddress
 import json
+import re
 import socket
 import struct
 import threading
@@ -19,12 +20,15 @@ import nacl.bindings
 import nacl.exceptions
 import nacl.secret
 from aiohttp import web
+from multidict import CIMultiDict, CIMultiDictProxy
+from yarl import URL
 from discord import Client, Guild, Intents
 from discord.user import ClientUser
 from discord.gateway import VoiceKeepAliveHandler
 from discord.voice_state import SocketReader
 
 from . import payloads
+from .clock import until
 from .voice_peer import Mls as Mls, Peer as Peer, Reader as Reader, reference, validate_package, vec as vec
 
 IDENTIFY, SELECT_PROTOCOL, READY, HEARTBEAT, SESSION_DESCRIPTION, SPEAKING, ACK, RESUME, HELLO, RESUMED = range(10)
@@ -76,30 +80,50 @@ class Frame:
         return self._wire
 
 
+def host_of(endpoint):
+    """The address behind a name that Placement.renamed made up."""
+    return endpoint and re.sub(r'^voice\d+\.', '', endpoint)
+
+
 class Placement:
-    """Feed update the data of main gateway opcode 4. Dispatch each returned (name, data) pair."""
+    """Feed update the data of main gateway opcode 4. Dispatch each returned (name, data) pair.
+
+    Use join for what somebody else does to the bot: a move or a kick by request.
+    """
 
     def __init__(self, endpoint=HOST, *, guild=1, user=BOT, state_first=True):
         self.endpoint, self.guild, self.user = endpoint, str(guild), str(user)
         self.state_first = state_first
         self.channel = None
-        self.generation = 0
+        self.generation = 0  # Allocations of a voice server so far. A socket belongs to one of them.
+        self.token = 't0'
+        self.expired = set()  # Tokens from before a join or a move
         self.violations = []
-        self.session = ''
+        # On the real Discord this is the ID of the gateway session that joined. Moves, kicks and rejoins keep it.
+        self.session = 's1'
+        self.state: dict = {}
         self.link: Optional[Link] = None
 
-    @property
-    def token(self):
-        return f't{self.generation}'
+    def renamed(self):
+        """The name of the next voice server. Each measured join and move had a new one, also in the same region.
 
-    def allocate(self, endpoint):
+        All of them lead to the same VoiceServer. The first name is its plain address.
+        """
+        if self.endpoint is None or not self.generation:
+            return self.endpoint
+        return f'voice{self.generation + 1}.{host_of(self.endpoint)}'
+
+    def allocate(self, endpoint, *, new_token=True):
         self.generation += 1
         self.endpoint = endpoint
+        if new_token:
+            self.token = f't{self.generation}'
         body = dict(guild_id=self.guild, token=self.token, endpoint=endpoint)
         payloads.validate('voice_server_update', body)
         return SERVER, body
 
-    def update(self, data, *, full=False, move_members=False, others_stay=False):
+    def update(self, data, *, full=False, move_members=False, others_stay=False, session=None, requested=False):
+        """session is the ID of the gateway session that asks. Without one, the ID stays as it is."""
         if not (
             isinstance(data, dict)
             and str(data.get('guild_id')) == self.guild
@@ -118,14 +142,18 @@ class Placement:
                 return []
         elif self.channel is None:
             return []
-        changed = channel != self.channel
+        # Another gateway session has another ID, and a login needs the ID and the token of one allocation.
+        taken = None not in (session, channel, self.channel) and str(session) != self.session
+        changed = channel != self.channel or taken
+        # Measured, specs/discord-behaviour.md: a move by request kept the token. The bot's own moves and joins changed it.
+        keeps_token = requested and self.channel is not None
         if changed and self.channel is not None and self.link is not None:
             self.link.end(4014 if others_stay else 4022)
         if self.channel is None:
             self.join_host = self.endpoint
         self.channel = channel
-        if channel is not None and changed:
-            self.session = f's{self.generation + 1}'
+        if channel is not None and session is not None:
+            self.session = str(session)
         state = payloads.voice_state(
             self.user,
             guild_id=self.guild,
@@ -134,20 +162,28 @@ class Placement:
             self_mute=data['self_mute'],
             self_deaf=data['self_deaf'],
         )
+        self.state = state
         events: list = [(STATE, state)]
         if channel is None:
             self.generation += 1
             self.endpoint = self.join_host
         elif changed:
-            events.append(self.allocate(self.endpoint))
+            if not keeps_token:
+                self.expired.add(self.token)
+            events.append(self.allocate(self.renamed(), new_token=not keeps_token))
             if not self.state_first:
                 events.reverse()
         return events
 
+    def drop(self):
+        """The main gateway session was dropped, which close code 4014 is for. Gateway(voice=[place]) calls this."""
+        data = dict(guild_id=self.guild, channel_id=None, self_mute=False, self_deaf=False)
+        return self.update(data, others_stay=True)
+
     def join(self, channel, *, self_mute=False, self_deaf=False, **options):
-        return self.update(
-            dict(guild_id=self.guild, channel_id=channel, self_mute=self_mute, self_deaf=self_deaf), **options
-        )
+        """Put the bot into a channel, move it, or kick it with None, as somebody with the permission can."""
+        data = dict(guild_id=self.guild, channel_id=channel, self_mute=self_mute, self_deaf=self_deaf)
+        return self.update(data, requested=True, **options)
 
 
 def snowflake(value):
@@ -525,9 +561,10 @@ class VoiceRules:
             return self.reject(4002, 'malformed credentials')
         if data['server_id'] != p.guild:
             return self.reject(4011, 'unknown server')
-        if self.endpoint is not None and self.endpoint != p.endpoint:
+        if self.endpoint is not None and self.endpoint != host_of(p.endpoint):
             return self.reject(4006, 'replaced endpoint')
-        if not p.endpoint or not p.channel or data['session_id'] != p.session:
+        # Measured: a login with the data from before a move gets 4006, although only its token is wrong.
+        if not p.endpoint or not p.channel or data['session_id'] != p.session or data['token'] in p.expired:
             return self.reject(4006, 'unknown session or unavailable server')
         if data['token'] != p.token or (op == IDENTIFY and data['user_id'] != p.user):
             return self.reject(4004, 'incorrect token or user')
@@ -582,8 +619,13 @@ class VoiceRules:
     def wanted(self, ssrc):
         return self.wants.get(str(ssrc), self.wants.get('any', 100)) > 0
 
+    def expects(self, address):
+        """Is this where the bot of the current connection sends its audio from?"""
+        return self.authenticated and self.generation == self.place.generation and self.source == address
+
     def udp(self, packet, address):
         """Return a discovery response, a close, or nothing for an accepted audio packet."""
+        packet = bytes(packet)  # discord.py sends a bytearray
         self.datagrams.append(packet)
         if packet[:1] == b'\0':
             if len(packet) != DISCOVERY.size:
@@ -595,7 +637,7 @@ class VoiceRules:
             port = self.sees_port if self.sees_port is not None else source
             self.candidates[ip, port] = address
             return [DISCOVERY.pack(2, 70, self.ssrc, ip.encode('ascii'), port)]
-        if not self.authenticated or self.generation != self.place.generation or self.source != address:
+        if not self.expects(address):
             self.dropped.append((packet, address))
             return []
         if not self.speaking:
@@ -775,10 +817,15 @@ class Link:
 
     def __init__(self, server, version):
         self.server = server
+        self.socket: Optional[web.WebSocketResponse] = None
+        self.reading = False
+        self.pings = self.pongs = 0
         self.outbox = asyncio.Queue()
         self.close_code = None
         self.ended = asyncio.Event()
         self.received, self.sent, self.pending = [], [], []
+        self.early = []  # audio that arrived before SPEAKING
+        self.left = False  # The bot closed the websocket, so everything it sent has arrived.
         self.processor = None
         self.allocation = server.place.generation
         if server.owner is not None:
@@ -827,6 +874,10 @@ class Link:
             return
         try:
             self.push(self.server.rules.receive(raw))
+            if self.early and self.server.rules.speaking:
+                early, self.early = self.early, []
+                for packet, address in early:
+                    self.server.datagram_received(packet, address)
             if self.authenticated:
                 self.server.place.link = self
         except Exception as exc:
@@ -856,8 +907,29 @@ class Link:
 
     send_bytes = send_str
 
+    async def seen(self):
+        """Wait until the bot has handled every frame that was pushed so far, or the link has ended.
+
+        What it sent meanwhile on this websocket has arrived by then. UDP has no such order. On loopback this
+        is a WebSocket ping (RFC 6455, section 5.5.2), which aiohttp answers when the bot reads the next frame.
+        """
+        await until(lambda: self.ended.is_set() or self.reading and self.outbox.empty())
+        if self.socket is None or self.ended.is_set():
+            return
+        self.pings += 1
+        number = self.pings
+        try:
+            await self.socket.ping(str(number).encode())
+        except ConnectionError:
+            pass  # The bot is leaving. The task that reads from it notices that.
+        await until(lambda: self.ended.is_set() or self.pongs >= number)
+
     async def next_frame(self):
-        frame = await self.outbox.get()
+        self.reading = True
+        try:
+            frame = await self.outbox.get()
+        finally:
+            self.reading = False
         if isinstance(frame, Frame) and not self.ended.is_set():
             gate = self.server.gates[frame.op]
             if not gate.is_set():
@@ -889,6 +961,7 @@ class Link:
 
     async def close(self, code=1000):
         if self.close_code is None:
+            self.left = not self.ended.is_set()
             self.end(code)
             self.close_code = self.terminal.code
             await self.server.gates['close'].wait()
@@ -918,16 +991,27 @@ class VoiceServer(asyncio.DatagramProtocol):
     def __init__(self, *, memory=False, place=None, **options):
         self.memory, self.options = memory, options
         self.place = place or Placement()
+        self.host = host_of(self.place.endpoint)
         self.gates = collections.defaultdict(open_gate)
         self.links, self.plan = [], collections.deque()
+        self.refuse = collections.deque()  # HTTP statuses for the next websockets, or 0 to hang up
         self.owner = None
         self.errors, self.expected = [], []
         self.delayed, self.incoming = collections.deque(), asyncio.Queue()
         self.asked = asyncio.Event()
+        self.judging = set()
 
     @property
     def link(self):
         return self.links[-1]
+
+    @property
+    def endpoint(self):
+        """The name under which the bot finds this server now. It changes with each move."""
+        return self.place.endpoint if self.serves(self.place.endpoint) else self.host
+
+    def serves(self, endpoint):
+        return host_of(endpoint) == self.host
 
     async def __aenter__(self):
         try:
@@ -939,7 +1023,6 @@ class VoiceServer(asyncio.DatagramProtocol):
 
     async def start(self):
         loop = asyncio.get_running_loop()
-        self.endpoint = self.place.endpoint
         port = 5000
         if not self.memory:
             self.udp, _ = await loop.create_datagram_endpoint(lambda: self, local_addr=(HOST, 0), family=socket.AF_INET)
@@ -949,10 +1032,10 @@ class VoiceServer(asyncio.DatagramProtocol):
             self.runner = web.AppRunner(app)
             await self.runner.setup()
             await web.TCPSite(self.runner, HOST, 0).start()
-            self.endpoint = f'{HOST}:{self.runner.addresses[0][1]}'
+            self.host = f'{HOST}:{self.runner.addresses[0][1]}'
             if self.place.endpoint == HOST and not self.place.generation:
-                self.place.endpoint = self.endpoint
-        self.rules = VoiceRules(self.place, loop.time, port=port, endpoint=self.endpoint, **self.options)
+                self.place.endpoint = self.host
+        self.rules = VoiceRules(self.place, loop.time, port=port, endpoint=self.host, **self.options)
         self.session = aiohttp.ClientSession(connector=aiohttp.TCPConnector(limit=0))
 
     def allocate(self):
@@ -961,10 +1044,12 @@ class VoiceServer(asyncio.DatagramProtocol):
     async def shutdown(self):
         for gate in self.gates.values():
             gate.set()
+        if self.judging:
+            await asyncio.wait(self.judging, timeout=0.1)  # A bot that doesn't read may never answer.
         for link in self.links:
             link.end(1000)
         processors = (link.processor for link in self.links if link.processor)
-        results = await asyncio.gather(*processors, return_exceptions=True)
+        results = await asyncio.gather(*processors, *self.judging, return_exceptions=True)
         self.errors.extend(error for error in results if isinstance(error, Exception))
         if hasattr(self, 'session'):
             await self.session.close()
@@ -1010,6 +1095,13 @@ class VoiceServer(asyncio.DatagramProtocol):
 
     def datagram_received(self, data, addr):
         try:
+            if data[:1] != b'\0' and self.owner and self.rules.expects(addr) and not self.rules.speaking:
+                self.owner.early.append((data, addr))
+                if len(self.owner.early) == 1:
+                    task = asyncio.ensure_future(self.judge(self.owner))
+                    self.judging.add(task)
+                    task.add_done_callback(self.judging.discard)
+                return
             for reply in self.discovery(data, addr):
                 if isinstance(reply, Close):
                     if self.owner is not None:
@@ -1018,6 +1110,24 @@ class VoiceServer(asyncio.DatagramProtocol):
                     self.deliver(reply, addr)
         except Exception as exc:
             self.errors.append(exc)
+
+    async def judge(self, link):
+        """Audio came before SPEAKING. Is that the bot's mistake?
+
+        UDP can overtake the websocket. But the websocket keeps its order: what the bot sent there before the
+        audio arrives before its answer to a ping that is sent now. A close by the bot comes last, too.
+        """
+        await link.seen()
+        early, link.early = link.early, []
+        if not early:
+            return
+        if link.ended.is_set() and not link.left:
+            self.rules.dropped.extend(early)  # Nobody knows if SPEAKING was on its way.
+            return
+        if self.owner is link:
+            link.push(self.rules.reject(4020, 'audio before speaking'))
+        else:
+            self.place.violations.append('4020 audio before speaking')
 
     def say(self, packet, *, ssrc=None):
         if (
@@ -1033,13 +1143,19 @@ class VoiceServer(asyncio.DatagramProtocol):
     async def connect(self, url, **kwargs):
         await self.gates['open'].wait()
         parsed = urlsplit(url)
-        if parsed.netloc != self.place.endpoint or parsed.netloc != self.endpoint or parsed.scheme != 'wss':
+        if parsed.netloc != self.place.endpoint or not self.serves(parsed.netloc) or parsed.scheme != 'wss':
             self.place.violations.append('wrong endpoint')
             raise ConnectionResetError('wrong endpoint')
         if self.memory:
+            if self.refuse:
+                status = self.refuse.popleft()
+                if not status:
+                    raise ConnectionResetError('refused')
+                info = aiohttp.RequestInfo(URL(url), 'GET', CIMultiDictProxy(CIMultiDict()), URL(url))
+                raise aiohttp.WSServerHandshakeError(info, (), status=status)
             return self.accept(parse_qs(parsed.query).get('v', [None])[0])
         kwargs.setdefault('max_msg_size', 0)
-        return await self.session.ws_connect(parsed._replace(scheme='ws').geturl(), **kwargs)
+        return await self.session.ws_connect(parsed._replace(scheme='ws', netloc=self.host).geturl(), **kwargs)
 
     def accept(self, version):
         try:
@@ -1060,18 +1176,29 @@ class VoiceServer(asyncio.DatagramProtocol):
             raise
 
     async def _serve(self, request):
-        ws = web.WebSocketResponse(max_msg_size=0)
+        if self.refuse:
+            status = self.refuse.popleft()
+            if not status:
+                request.transport.abort()
+            return web.Response(status=status or 503)
+        ws = web.WebSocketResponse(max_msg_size=0, autoping=False)
         await ws.prepare(request)
         link = self.accept(request.query.get('v'))
+        link.socket = ws
         writer = asyncio.create_task(link.write(ws))
         try:
             async for message in ws:
                 if message.type in (aiohttp.WSMsgType.BINARY, aiohttp.WSMsgType.TEXT):
                     await link.send_str(message.data)
+                elif message.type == aiohttp.WSMsgType.PING:
+                    await ws.pong(message.data)
+                elif message.type == aiohttp.WSMsgType.PONG:
+                    link.pongs = max(link.pongs, int(message.data or 0))
         except ConnectionResetError:
             if not link.ended.is_set():
                 raise
         finally:
+            link.left = not link.ended.is_set() and ws.close_code not in (None, 1006)
             link.end(ws.close_code or 1000)
             # aiohttp 3.7 wakes the reader before sending the server's close frame.
             if link.close_code is None:

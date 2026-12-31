@@ -1,5 +1,8 @@
 """Discord's side of interactions. One instance per application, no transport or clock.
 
+Give the applications of one test the same Ids. Their tokens contain the application ID, so a
+transport can find the instance that a callback belongs to. Discord's own tokens are opaque.
+
 Use 'with Interactions() as api' to fail at cleanup on unexpected client errors.
 Pass the same clock to event creation and handle(). Send the returned dictionaries
 through the gateway parser whenever (and as often as) the test wants.
@@ -71,6 +74,13 @@ def project_localizations(data, locale):
             project_localizations(child, locale)
 
 
+# Application Command Naming: ^[-_\u02BC\p{L}\p{N}\p{sc=Deva}\p{sc=Thai}]{1,32}$
+# re has no \p. U+02BC is a letter anyway. The two scripts are the ranges in Scripts.txt of Unicode 18.
+NAME_EXTRA = re.compile(
+    '[-_\u0900-\u0950\u0955-\u0963\u0966-\u097f\ua8e0-\ua8ff\U00011b00-\U00011b0a\u0e01-\u0e3a\u0e40-\u0e5b]'
+)
+
+
 def localized(data, field, maximum, slash=False):
     translations = data.get(field + '_localizations')
     check(translations is None or isinstance(translations, dict) and translations.keys() <= LOCALES, 'Invalid localizations')
@@ -79,13 +89,7 @@ def localized(data, field, maximum, slash=False):
         string(value, maximum, 1)
         if slash:
             check(
-                value == value.lower()
-                and all(
-                    c in '-_ÃŠÂ¼'
-                    or unicodedata.category(c)[0] in 'LN'
-                    or unicodedata.name(c, '').startswith(('DEVANAGARI ', 'THAI '))
-                    for c in value
-                ),
+                value == value.lower() and all(NAME_EXTRA.match(c) or unicodedata.category(c)[0] in 'LN' for c in value),
                 'Invalid slash name',
             )
     if translations:
@@ -237,6 +241,19 @@ class Response:
         return result
 
 
+def _deprecated(event):
+    """Message Interaction Object. The name includes subcommands and subcommand groups."""
+    names, options = [event['data']['name']], event['data'].get('options')
+    while options and options[0]['type'] in (1, 2):
+        names.append(options[0]['name'])
+        options = options[0].get('options')
+    result = dict(id=event['id'], type=2, name=' '.join(names))
+    if 'member' in event:
+        member = {key: value for key, value in event['member'].items() if key not in ('user', 'permissions')}
+        return dict(result, user=event['member']['user'], member=member)
+    return dict(result, user=event['user'])
+
+
 class Interactions:
     """A synchronous route handler. See specs/fakes-interactions for the policy choices."""
 
@@ -267,6 +284,7 @@ class Interactions:
         pre_ack_code=10015,
         post_after_delete=True,
         channel_contexts=None,
+        ids=None,
     ):
         check(late_code in (40060, 10062) and expired_code in (10015, 50027), 'Unknown error policy')
         self.app = str(application_id)
@@ -291,7 +309,8 @@ class Interactions:
         self.pre_ack_code = pre_ack_code
         self.post_after_delete = post_after_delete
         self.channel_contexts = channel_contexts or {}
-        self.store = MessageStore(append_files=append_files)
+        self.store = MessageStore(append_files=append_files, ids=ids)
+        self.ids = self.store.ids
         self.allow_blank_optional = allow_blank_optional
         self.use_deleted_snapshot = use_deleted_snapshot
         self.messages = self.store.messages
@@ -301,7 +320,6 @@ class Interactions:
         self.events = self.store.events
         self.requests = []
         self.violations = []
-        self._last = 0
 
     def __enter__(self):
         return self
@@ -315,10 +333,7 @@ class Interactions:
         self.violations.clear()
 
     def _id(self, at):
-        # Relative clocks start at a fixed Unix time.
-        base = int(payloads.snowflake(at if at >= 1420070400 else 1700000000 + at))
-        self._last = max(base, self._last + 1)
-        return str(self._last)
+        return self.ids(at)
 
     def deliver(
         self,
@@ -345,7 +360,7 @@ class Interactions:
             application_id=self.app,
             channel_id=str(channel_id),
             channel=channel,
-            token=f'interaction-{ident}',
+            token=f'interaction-{self.app}-{ident}',
             authorizing_integration_owners=owners if owners is not None else {'0': str(guild_id) if guild else '0'},
             app_permissions='0' if guild else str(0x4000 | 0x8000 | 0x20000 | 0x40000),
             context=0 if guild else 1,
@@ -671,6 +686,9 @@ class Interactions:
                     meta['original_response_message_id'] = response.original
                 if not post and meta['type'] == 2:
                     fields['type'] = 23 if response.event['data']['type'] in (2, 3) else 20
+                    # The docs exclude answers to components. They don't say whether follow-ups have the field, nor
+                    # answers to a modal, which has no command name. Here they don't.
+                    fields['interaction'] = _deprecated(response.event)
                     if 'target_message_id' in meta:
                         fields['message_reference'] = dict(channel_id=channel, message_id=meta['target_message_id'])
                         fields['referenced_message'] = response.event['data']['resolved']['messages'][

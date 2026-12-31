@@ -10,10 +10,12 @@ import sys
 import threading
 import time
 
+import discord
 import pytest
+from discord.ext import tasks
 from hypothesis import given, settings, strategies as st
 
-from fakes.clock import FakeClockLoop, Hang, ThreadClock, UnsafeJump, fake_clock, run, settle, skip, until
+from fakes.clock import EndlessLoop, FakeClockLoop, Hang, ThreadClock, UnsafeJump, fake_clock, run, settle, skip, until, wall
 
 fuzz = settings(max_examples=1000 if os.getenv('FAKES_LONG') else 40, deadline=None, derandomize=True)
 
@@ -87,6 +89,57 @@ def test_hang():
         run(stuck())
     with pytest.raises(Hang):
         run(until(lambda: False))
+
+
+@pytest.mark.parametrize('restarts', [False, True])
+def test_endless_loop(monkeypatch, restarts):
+    monkeypatch.setattr(FakeClockLoop, 'endless', 1000)
+
+    async def spinning():
+        while not restarts:
+            await asyncio.sleep(0)
+
+    def start(_=None):
+        asyncio.get_running_loop().create_task(spinning()).add_done_callback(start)
+
+    async def scenario():
+        await asyncio.sleep(5)
+        start()
+        await asyncio.sleep(100)
+
+    with pytest.raises(EndlessLoop, match=r'1000 turns at 5.0 s.*spinning'):
+        run(scenario())
+
+
+def test_long_runs(monkeypatch):
+    monkeypatch.setattr(FakeClockLoop, 'endless', 1000)
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        for turn in range(5000):
+            await asyncio.sleep(turn % 500 == 0)
+        for _ in range(5):
+            for _ in range(400):
+                await asyncio.sleep(0)
+            skip(1)
+        job = loop.run_in_executor(None, threading.Event().wait, 0.2)
+        turns = 0
+        while not job.done():
+            await asyncio.sleep(0)
+            turns += 1
+        assert turns > 1000
+
+    run(scenario())
+
+
+def test_dates_of_a_decorated_test():
+    async def trace():
+        start = discord.utils.utcnow().timestamp()
+        await asyncio.sleep(7)
+        return start, time.time() - discord.utils.utcnow().timestamp()
+
+    assert fake_clock(patch_datetime=True, wall_start=1e9)(trace)() == (1e9, 0)
+    assert fake_clock(trace)()[0] > 1.7e9 + 7
 
 
 @fake_clock
@@ -1111,3 +1164,60 @@ def test_asyncio_shutdown(program):
     asyncio.run(main(expected))
     run(main(actual))
     assert actual == expected
+
+
+def test_wall():
+    """Real sockets and timers go on while the wall clock stands still."""
+    now = 1700000000.0
+
+    async def scenario():
+        nonlocal now
+        done = asyncio.Event()
+
+        async def answer(reader, writer):
+            writer.write(await reader.readline())
+            writer.close()
+            done.set()
+
+        server = await asyncio.start_server(answer, '127.0.0.1', 0)
+        with wall(lambda: now):
+            start = time.monotonic()
+            for seconds in (0, 60, -30):
+                now += seconds
+                assert time.time() == now == discord.utils.utcnow().timestamp()
+            reader, writer = await asyncio.open_connection(*server.sockets[0].getsockname())
+            writer.write(b'hello\n')
+            assert await asyncio.wait_for(reader.readline(), 10) == b'hello\n'
+            await done.wait()
+            writer.close()
+            await asyncio.sleep(0.05)
+            assert time.monotonic() > start and time.time() == now
+        server.close()
+        await server.wait_closed()
+
+    asyncio.run(scenario())
+    assert time.time() > 1700000030
+    assert discord.utils.datetime is datetime
+
+
+def test_late_timers():
+    """The daily loop runs again and again if its timer fires on time, since the date is then not past it."""
+    runs = []
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        loop.late = 1e-5
+
+        @tasks.loop(time=datetime.time(8, tzinfo=datetime.timezone.utc))
+        async def job():
+            runs.append(discord.utils.utcnow())
+
+        job.start()
+        await asyncio.sleep(50 * 3600)
+        job.cancel()
+        return loop.time()
+
+    start = datetime.datetime(2030, 1, 1, 7, tzinfo=datetime.timezone.utc)
+    end = run(scenario(), wall_start=start.timestamp(), patch_datetime=True)
+    assert end == pytest.approx(50 * 3600 + 1e-5, abs=1e-9)
+    assert [(at.day, at.hour, at.minute, at.second) for at in runs] == [(1, 8, 0, 0), (2, 8, 0, 0), (3, 8, 0, 0)]
