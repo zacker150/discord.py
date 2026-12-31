@@ -1,0 +1,272 @@
+"""Loading, unloading and reloading extensions, also if something fails, is cancelled, or happens at the same time."""
+
+from __future__ import annotations
+
+import asyncio
+
+import pytest
+
+from discord.ext import commands
+
+from extension_files import bot, cancel, ext, finish, gates, make_bot, outcome, registered  # noqa: F401
+
+pytestmark = pytest.mark.asyncio
+
+EMPTY = 'async def setup(bot): pass\n'
+
+# Its hooks wait at a gate if the test holds them
+TWO_COGS = """
+VERSION = {version}
+class One(commands.Cog):
+    async def cog_load(self):
+        if 'load' in gates.hold: await gates.wait('one.load')
+    async def cog_unload(self):
+        if 'unload' in gates.hold: await gates.wait('one.unload')
+    @commands.Cog.listener()
+    async def on_one(self): pass
+class Two(commands.Cog):
+    async def cog_load(self):
+        if 'load' in gates.hold: await gates.wait('two.load')
+    @commands.command()
+    async def two(self, ctx): pass
+async def setup(bot):
+    await bot.add_cog(One())
+    await bot.add_cog(Two())
+async def teardown(bot):
+    if 'teardown' in gates.hold: await gates.wait('teardown')
+"""
+
+
+async def test_load_reload_and_unload(bot, ext):
+    ext('ext_a.py', TWO_COGS.format(version=1))
+    await bot.load_extension('ext_a')
+    ext('ext_a.py', TWO_COGS.format(version=2))
+    await bot.reload_extension('ext_a')
+    assert bot.extensions['ext_a'].VERSION == 2
+    assert sorted(bot.cogs) == ['One', 'Two']
+    await bot.unload_extension('ext_a')
+    assert registered(bot, 'ext_a') == {}
+
+
+async def test_setup_and_teardown_use_other_extensions(bot, ext):
+    ext('ext_b.py', EMPTY)
+    ext('ext_c.py', EMPTY)
+    ext(
+        'ext_a.py',
+        """
+        async def setup(bot):
+            await bot.load_extension('ext_b')
+            await bot.reload_extension('ext_c')
+        async def teardown(bot):
+            await bot.reload_extension('ext_c')
+            await bot.unload_extension('ext_b')
+        """,
+    )
+    await bot.load_extension('ext_c')
+    await finish(bot.load_extension('ext_a'))
+    assert sorted(bot.extensions) == ['ext_a', 'ext_b', 'ext_c']
+    await finish(bot.reload_extension('ext_a'))
+    assert sorted(bot.extensions) == ['ext_a', 'ext_b', 'ext_c']
+    await finish(bot.unload_extension('ext_a'))
+    assert sorted(bot.extensions) == ['ext_c']
+
+
+# ---- two operations on one extension
+
+
+async def test_second_load_is_refused(bot, ext, gates):
+    gates.hold = {'load'}
+    ext('ext_a.py', TWO_COGS.format(version=1))
+    first = await gates.start(bot.load_extension('ext_a'))
+    second = await gates.start(bot.load_extension('ext_a'))
+    gates.release('one.load')
+    gates.release('two.load')
+    assert [await outcome(first), await outcome(second)] == ['ok', 'ExtensionAlreadyLoaded']
+    assert (sorted(bot.cogs), list(bot.extensions)) == (['One', 'Two'], ['ext_a'])
+
+
+async def test_second_reload_is_refused(bot, ext, gates):
+    """If it failed, it would bring back the version from before the first one."""
+    ext('ext_a.py', TWO_COGS.format(version=1))
+    await bot.load_extension('ext_a')
+    before = registered(bot, 'ext_a')
+    ext('ext_a.py', TWO_COGS.format(version=2))
+    gates.hold = {'unload'}
+    first = await gates.start(bot.reload_extension('ext_a'))
+    gates.hold = {'teardown'}
+    second = await gates.start(bot.reload_extension('ext_a'))
+    gates.hold = set()
+    gates.release('one.unload')
+    results = [await outcome(first)]
+    gates.release('teardown')
+    results.append(await outcome(second))
+    assert results == ['ok', 'ExtensionNotLoaded']
+    assert bot.extensions['ext_a'].VERSION == 2
+    assert registered(bot, 'ext_a') == before
+
+
+async def test_second_unload_is_refused(bot, ext, gates):
+    """If it ended late, it would take away what was loaded meanwhile."""
+    gates.hold = {'teardown'}
+    ext('ext_a.py', TWO_COGS.format(version=1))
+    await bot.load_extension('ext_a')
+    before = registered(bot, 'ext_a')
+    first = await gates.start(bot.unload_extension('ext_a'))
+    gates.close('teardown')
+    second = await gates.start(bot.unload_extension('ext_a'))
+    await finish(first)
+    await bot.load_extension('ext_a')
+    gates.release('teardown')
+    assert await outcome(second) == 'ExtensionNotLoaded'
+    assert registered(bot, 'ext_a') == before
+
+
+@pytest.mark.parametrize('where', ['one.load'])
+async def test_refusal_says_why(bot, ext, gates, where):
+    ext('ext_a.py', TWO_COGS.format(version=1))
+    await bot.load_extension('ext_a')
+    gates.hold = {where.partition('.')[2]}
+    task = await gates.start(bot.reload_extension('ext_a'))
+    for method, error in [
+        (bot.load_extension, commands.ExtensionAlreadyLoaded),
+        (bot.unload_extension, commands.ExtensionNotLoaded),
+        (bot.reload_extension, commands.ExtensionNotLoaded),
+    ]:
+        with pytest.raises(error, match="'ext_a' is still being loaded, unloaded or reloaded") as info:
+            await finish(method('ext_a'))
+        assert info.value.name == 'ext_a'
+    await cancel(task)
+    with pytest.raises(commands.ExtensionNotLoaded, match='has not been loaded'):
+        await bot.unload_extension('ext_a')
+
+
+async def test_refusal_has_no_mention(bot, ext, gates):
+    """Like the other messages of ExtensionError."""
+    ext('ext_@everyone.py', "async def setup(bot): await gates.wait('setup')\n")
+    task = await gates.start(bot.load_extension('ext_@everyone'))
+    with pytest.raises(commands.ExtensionAlreadyLoaded, match='is still being loaded') as info:
+        await finish(bot.load_extension('ext_@everyone'))
+    assert '@everyone' not in str(info.value)
+    assert info.value.name == 'ext_@everyone'
+    await cancel(task)
+
+
+async def test_extension_may_not_use_its_own_name(bot, ext, gates):
+    """It would wait for itself, so it is refused at once."""
+    ext(
+        'ext_a.py',
+        """
+        async def attempt(where, awaitable):
+            gates.calls += 1
+            if gates.calls > 20: return awaitable.close()  # it would never end
+            try: await awaitable
+            except Exception as e: gates.log.append((where, type(e).__name__))
+            else: gates.log.append((where, 'ok'))
+        class One(commands.Cog):
+            def __init__(self, bot): self.bot = bot
+            async def cog_load(self): await attempt('cog_load', self.bot.unload_extension('ext_a'))
+            async def cog_unload(self): await attempt('cog_unload', self.bot.unload_extension('ext_a'))
+        async def setup(bot):
+            await attempt('setup', bot.load_extension('ext_a'))
+            await bot.add_cog(One(bot))
+        async def teardown(bot): await attempt('teardown', bot.reload_extension('ext_a'))
+        """,
+    )
+    await finish(bot.load_extension('ext_a'))
+    await finish(bot.unload_extension('ext_a'))
+    assert registered(bot, 'ext_a') == {}
+    assert gates.log == [
+        ('setup', 'ExtensionAlreadyLoaded'),
+        ('cog_load', 'ExtensionNotLoaded'),
+        ('cog_unload', 'ExtensionNotLoaded'),
+        ('teardown', 'ExtensionNotLoaded'),
+    ]
+
+
+async def test_setup_may_not_load_its_own_name_during_a_reload(bot, ext, gates):
+    ext('ext_a.py', EMPTY)
+    await bot.load_extension('ext_a')
+    ext(
+        'ext_a.py',
+        """
+        async def setup(bot):
+            gates.calls += 1
+            if gates.calls > 5: return  # it would never end
+            try: await bot.load_extension('ext_a')
+            except commands.ExtensionAlreadyLoaded as e: gates.log.append(str(e))
+            else: gates.log.append('loaded twice')
+        """,
+    )
+    await bot.reload_extension('ext_a')
+    assert gates.log == ["Extension 'ext_a' is still being loaded, unloaded or reloaded."]
+
+
+async def test_command_reloads_its_own_extension(bot, ext, gates):
+    source = """
+        VERSION = {}
+        class Admin(commands.Cog):
+            @commands.command()
+            async def update(self, ctx):
+                await ctx.reload_extension('ext_a')
+                gates.log.append('done')
+        async def setup(bot): await bot.add_cog(Admin())
+        """
+    ext('ext_a.py', source.format(1))
+    await bot.load_extension('ext_a')
+    ext('ext_a.py', source.format(2))
+    command = bot.get_command('update')
+    await finish(command.callback(command.cog, bot))
+    assert gates.log == ['done']
+    assert bot.extensions['ext_a'].VERSION == 2
+
+
+@pytest.mark.parametrize('where', ['one.load', 'one.unload', 'teardown'])
+async def test_close_while_an_operation_is_stuck(bot, ext, gates, where):
+    ext('ext_a.py', TWO_COGS.format(version=1))
+    ext('ext_b.py', 'async def setup(bot): pass\nasync def teardown(bot): gates.log.append("b")\n')
+    await bot.load_extension('ext_a')
+    await bot.load_extension('ext_b')
+    gates.hold = {where.rpartition('.')[2]}
+    task = await gates.start(bot.reload_extension('ext_a'))
+    gates.hold = set()
+    await finish(bot.close())
+    assert bot.is_closed()
+    assert 'b' in gates.log
+    assert not task.done()
+    await cancel(task)
+
+
+async def test_close_does_not_stop_a_load(bot, ext, gates):
+    """A load that is in progress goes on, and its extension stays loaded."""
+    gates.hold = {'load'}
+    ext('ext_a.py', TWO_COGS.format(version=1))
+    task = await gates.start(bot.load_extension('ext_a'))
+    await finish(bot.close())
+    gates.release('one.load')
+    gates.release('two.load')
+    await finish(task)
+    assert list(bot.extensions) == ['ext_a']
+
+
+async def test_override_of_load_extension_that_waits_first(ext, gates):
+    """Nobody else can take the name while the override of a reload waits, even if it uses another task."""
+
+    class Bot(commands.Bot):
+        async def load_extension(self, name, *, package=None):
+            if gates.hold:
+                await gates.wait('override')
+            await finish(asyncio.ensure_future(super().load_extension(name, package=package)))
+
+    bot = make_bot(Bot)
+    ext('ext_a.py', TWO_COGS.format(version=1))
+    await bot.load_extension('ext_a')
+    before = registered(bot, 'ext_a')
+    ext('ext_a.py', TWO_COGS.format(version=2))
+    gates.hold = {'override'}
+    task = await gates.start(bot.reload_extension('ext_a'))
+    assert await outcome(commands.Bot.load_extension(bot, 'ext_a')) == 'ExtensionAlreadyLoaded'
+    gates.hold = set()
+    gates.release('override')
+    await finish(task)
+    assert bot.extensions['ext_a'].VERSION == 2
+    assert registered(bot, 'ext_a') == before

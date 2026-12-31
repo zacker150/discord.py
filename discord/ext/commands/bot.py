@@ -27,6 +27,8 @@ from __future__ import annotations
 
 import collections
 import collections.abc
+import contextlib
+import contextvars
 import inspect
 import importlib.util
 import sys
@@ -35,12 +37,14 @@ import types
 from typing import (
     Any,
     Callable,
+    Iterator,
     Mapping,
     List,
     Dict,
     TYPE_CHECKING,
     Optional,
     Sequence,
+    Set,
     Tuple,
     TypeVar,
     Type,
@@ -111,6 +115,23 @@ T = TypeVar('T')
 CFT = TypeVar('CFT', bound='CoroFunc')
 
 _log = logging.getLogger(__name__)
+
+# The extension that reload_extension is calling load_extension for, which may use the name although it is busy.
+# A context variable, since subclasses can override load_extension and do other things before they call it.
+_reloading: contextvars.ContextVar[Optional[Tuple[Any, str]]] = contextvars.ContextVar(
+    'discord_ext_commands_reloading', default=None
+)
+
+
+@contextlib.contextmanager
+def _set_variable(variable: contextvars.ContextVar[Any], value: Any) -> Iterator[None]:
+    token = variable.set(value)
+    try:
+        yield
+    finally:
+        # Not possible when Python closes a task that never ended, since that happens in another context
+        with contextlib.suppress(ValueError):
+            variable.reset(token)
 
 
 def when_mentioned(bot: _Bot, msg: Message, /) -> List[str]:
@@ -198,6 +219,8 @@ class BotBase(GroupMixin[None]):
         self.__cogs: Dict[str, Cog] = {}
         self.__extensions: Dict[str, types.ModuleType] = {}
         self.__places: _Places = {}
+        # The names that an extension operation is busy with
+        self.__busy_extensions: Set[str] = set()
         self._checks: List[UserCheck] = []
         self._check_once: List[UserCheck] = []
         self._before_invoke: Optional[CoroFunc] = None
@@ -935,6 +958,22 @@ class BotBase(GroupMixin[None]):
 
     # extensions
 
+    @contextlib.contextmanager
+    def _reserve_extension(self, name: str, error: Type[errors.ExtensionError]) -> Iterator[None]:
+        # Two operations on one extension would undo each other's work. The second one is refused, since
+        # waiting for the first can take forever: it runs user code, which can even be what called us.
+        if name in self.__busy_extensions:
+            exc = error(name=name)
+            message = f'Extension {name!r} is still being loaded, unloaded or reloaded.'
+            errors.ExtensionError.__init__(exc, message, name=name)
+            raise exc
+
+        self.__busy_extensions.add(name)
+        try:
+            yield
+        finally:
+            self.__busy_extensions.discard(name)
+
     async def _remove_module_references(self, name: str) -> None:
         # find all references to the module
         # remove the cogs registered from the module
@@ -1050,7 +1089,7 @@ class BotBase(GroupMixin[None]):
             This is also raised if the name of the extension could not
             be resolved using the provided ``package`` parameter.
         ExtensionAlreadyLoaded
-            The extension is already loaded.
+            The extension is already loaded, or is being loaded, unloaded or reloaded.
         NoEntryPointError
             The extension does not have a setup function.
         ExtensionFailed
@@ -1058,6 +1097,15 @@ class BotBase(GroupMixin[None]):
         """
 
         name = self._resolve_name(name, package)
+        if _reloading.get() == (self, name):
+            # reload_extension has reserved the name for us, but not for what setup does
+            with _set_variable(_reloading, None):
+                await self._find_and_load(name)
+        else:
+            with self._reserve_extension(name, errors.ExtensionAlreadyLoaded):
+                await self._find_and_load(name)
+
+    async def _find_and_load(self, name: str) -> None:
         if name in self.__extensions:
             raise errors.ExtensionAlreadyLoaded(name)
 
@@ -1103,16 +1151,17 @@ class BotBase(GroupMixin[None]):
             The name of the extension could not
             be resolved using the provided ``package`` parameter.
         ExtensionNotLoaded
-            The extension was not loaded.
+            The extension was not loaded, or is being loaded, unloaded or reloaded.
         """
 
         name = self._resolve_name(name, package)
-        lib = self.__extensions.get(name)
-        if lib is None:
-            raise errors.ExtensionNotLoaded(name)
+        with self._reserve_extension(name, errors.ExtensionNotLoaded):
+            lib = self.__extensions.get(name)
+            if lib is None:
+                raise errors.ExtensionNotLoaded(name)
 
-        await self._remove_module_references(lib.__name__)
-        await self._call_module_finalizers(lib, name)
+            await self._remove_module_references(lib.__name__)
+            await self._call_module_finalizers(lib, name)
 
     async def reload_extension(self, name: str, *, package: Optional[str] = None) -> None:
         """|coro|
@@ -1140,7 +1189,7 @@ class BotBase(GroupMixin[None]):
         Raises
         -------
         ExtensionNotLoaded
-            The extension was not loaded.
+            The extension was not loaded, or is being loaded, unloaded or reloaded.
         ExtensionNotFound
             The extension could not be imported.
             This is also raised if the name of the extension could not
@@ -1152,34 +1201,36 @@ class BotBase(GroupMixin[None]):
         """
 
         name = self._resolve_name(name, package)
-        lib = self.__extensions.get(name)
-        if lib is None:
-            raise errors.ExtensionNotLoaded(name)
+        with self._reserve_extension(name, errors.ExtensionNotLoaded):
+            lib = self.__extensions.get(name)
+            if lib is None:
+                raise errors.ExtensionNotLoaded(name)
 
-        # get the previous module states from sys modules
-        # fmt: off
-        modules = {
-            name: module
-            for name, module in sys.modules.items()
-            if _is_submodule(lib.__name__, name)
-        }
-        # fmt: on
+            # get the previous module states from sys modules
+            # fmt: off
+            modules = {
+                name: module
+                for name, module in sys.modules.items()
+                if _is_submodule(lib.__name__, name)
+            }
+            # fmt: on
 
-        try:
-            # Unload and then load the module...
-            await self._remove_module_references(lib.__name__)
-            await self._call_module_finalizers(lib, name)
-            await self.load_extension(name)
-        except Exception:
-            # if the load failed, the remnants should have been
-            # cleaned from the load_extension function call
-            # so let's load it from our old compiled library.
-            await lib.setup(self)
-            self.__extensions[name] = lib
+            try:
+                # Unload and then load the module...
+                await self._remove_module_references(lib.__name__)
+                await self._call_module_finalizers(lib, name)
+                with _set_variable(_reloading, (self, name)):
+                    await self.load_extension(name)
+            except Exception:
+                # if the load failed, the remnants should have been
+                # cleaned from the load_extension function call
+                # so let's load it from our old compiled library.
+                await lib.setup(self)
+                self.__extensions[name] = lib
 
-            # revert sys.modules back to normal and raise back to caller
-            sys.modules.update(modules)
-            raise
+                # revert sys.modules back to normal and raise back to caller
+                sys.modules.update(modules)
+                raise
 
     @property
     def extensions(self) -> Mapping[str, types.ModuleType]:
