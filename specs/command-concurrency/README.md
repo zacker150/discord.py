@@ -115,8 +115,12 @@ This is what each name in `Fixed` stands for.
   in a context variable, not in the `Context`: a hook, callback or override of `prepare` can invoke other commands with
   the same `Context`. `prepare` claims it before the checks run, and only one call can use it at a time. A further
   call inside of it gets a record of its own, so if that one fails, it only gives back what it acquired itself. So does
-  a call for another `Context`, and one by a task that was started during `prepare` and is still there after it. The record only calls `limiter.acquire(ctx)` and
-  `limiter.release(ctx)`, so subclasses of `MaxConcurrency` can override them.
+  a call for another `Context`, and one by a task that was started during `prepare` and is still there after it. The
+  record only calls `limiter.acquire(ctx)` and `limiter.release(ctx)`, so subclasses of `MaxConcurrency` can override
+  them. An override of `prepare` can also do everything itself, and call `limiter.acquire(ctx)` without
+  `super().prepare`. So `MaxConcurrency.acquire` and `release` tell the record of the running `prepare` about direct
+  calls for the command's own limiter and its `Context` or message. If such a slot is left when `prepare` ends, the
+  record holds it from then on. An override that acquires nothing gives nothing back.
 - `UpdateDropsLimiter`: `update` keeps the limiter and the cooldown, unless it gets a new one as an argument. After a
   replacement, whoever holds a slot of the old limiter gives it back there. The `SharedLimiter` fix needs this as well:
   otherwise `update` would bring back the limiter below `@command`, which all instances share.
@@ -159,8 +163,12 @@ repository with `python -m pytest tests`.
 
 - A subclass of `MaxConcurrency` whose `acquire` fails after `super().acquire()` succeeded has to release that slot
   itself. The library cannot know that there is one.
-- An override of `prepare` that calls `super().prepare` with another `Context` has to release the slot itself. The
-  invocation only gives back what was acquired for its own `Context`.
+- An override of `prepare` that calls `super().prepare` with another `Context`, or in a task with an empty
+  `contextvars.Context`, has to release the slot itself. The invocation only gives back what was acquired for its own
+  `Context`, and finds it with a context variable.
+- An override of `prepare` that calls `acquire` itself, on a subclass of `MaxConcurrency` whose `acquire` does not call
+  the one of the base class, has to release the slot itself. The library does not learn of that call. With the library's
+  own `prepare`, such a subclass gets its slots back.
 
 ## Looked like bugs, but aren't
 

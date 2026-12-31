@@ -30,6 +30,7 @@ from discord.enums import Enum
 from discord.abc import PrivateChannel
 import time
 import asyncio
+import contextvars
 from collections import deque
 
 from .errors import MaxConcurrencyReached
@@ -40,6 +41,7 @@ if TYPE_CHECKING:
     from typing_extensions import Self
 
     from ...message import Message
+    from .core import _Invocation
 
 __all__ = (
     'BucketType',
@@ -50,6 +52,13 @@ __all__ = (
 )
 
 T_contra = TypeVar('T_contra', contravariant=True)
+
+# The invocation whose Command.prepare runs in this task. Not kept in the Context, since
+# hooks, callbacks and overrides of prepare can invoke other commands with the same one.
+# Tasks that are started meanwhile inherit it, and can outlive that prepare.
+_preparing: contextvars.ContextVar[Optional[_Invocation]] = contextvars.ContextVar(
+    'discord_ext_commands_preparing', default=None
+)
 
 
 class BucketType(Enum):
@@ -266,9 +275,17 @@ class MaxConcurrency:
         if not acquired:
             raise MaxConcurrencyReached(self.number, self.per)
 
+        invocation = _preparing.get()
+        if invocation is not None:
+            invocation.acquired(self, message)
+
     async def release(self, message: Union[Message, Context[Any]]) -> None:
         # Technically there's no reason for this function to be async
         # But it might be more useful in the future
+        invocation = _preparing.get()
+        if invocation is not None:
+            invocation.released(self, message)
+
         key = self.get_key(message)
 
         try:

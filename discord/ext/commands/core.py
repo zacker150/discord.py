@@ -25,7 +25,6 @@ DEALINGS IN THE SOFTWARE.
 from __future__ import annotations
 
 import asyncio
-import contextvars
 import datetime
 import functools
 import inspect
@@ -33,7 +32,6 @@ from typing import (
     TYPE_CHECKING,
     Any,
     Callable,
-    ClassVar,
     Dict,
     Generator,
     Generic,
@@ -56,7 +54,7 @@ from ._types import _BaseCommand, CogT
 from .cog import Cog
 from .context import Context
 from .converter import Greedy, run_converters
-from .cooldowns import BucketType, Cooldown, CooldownMapping, DynamicCooldownMapping, MaxConcurrency
+from .cooldowns import BucketType, Cooldown, CooldownMapping, DynamicCooldownMapping, MaxConcurrency, _preparing
 from .errors import *
 from .parameters import Parameter, Signature
 from discord.app_commands.commands import NUMPY_DOCSTRING_ARG_REGEX
@@ -66,6 +64,7 @@ if TYPE_CHECKING:
 
     from ._types import BotT, Check, ContextT, Coro, CoroFunc, Error, Hook, UserCheck
 
+    from discord.message import Message
     from discord.permissions import _PermissionsKwargs
 
     class _CommandDecoratorKwargs(TypedDict, total=False):
@@ -262,14 +261,7 @@ def wrap_callback(coro: Callable[P, Coro[T]], /) -> Callable[P, Coro[Optional[T]
 class _Invocation:
     """Owns the max_concurrency slot of one invocation of a command, from prepare to the end of the callback."""
 
-    __slots__ = ('command', 'ctx', '_active', '_claimed', '_held')
-
-    # The invocation whose Command.prepare runs in this task. Not kept in the Context, since
-    # hooks, callbacks and overrides of prepare can invoke other commands with the same one.
-    # Tasks that are started meanwhile inherit it, and can outlive that prepare.
-    _preparing: ClassVar[contextvars.ContextVar[Optional[_Invocation]]] = contextvars.ContextVar(
-        'discord_ext_commands_preparing', default=None
-    )
+    __slots__ = ('command', 'ctx', '_active', '_claimed', '_held', '_direct')
 
     def __init__(self, command: Command[Any, ..., Any], ctx: Context[Any]) -> None:
         self.command: Command[Any, ..., Any] = command
@@ -277,32 +269,41 @@ class _Invocation:
         self._active: bool = False  # while prepare runs
         self._claimed: bool = False
         self._held: Optional[Tuple[MaxConcurrency, Context[Any]]] = None
+        # Slots that an override of prepare acquired itself, without Command.prepare
+        self._direct: List[MaxConcurrency] = []
+
+    def _is_free(self, ctx: Union[Message, Context[Any]]) -> bool:
+        # An override of prepare can acquire with the Message as well
+        return self._active and not self._claimed and (ctx is self.ctx or ctx is self.ctx.message)
 
     @classmethod
     def claim(cls, command: Command[Any, ..., Any], ctx: Context[Any]) -> _Invocation:
         """The invocation that a call of Command.prepare acquires for."""
-        invocation = cls._preparing.get()
-        if (
-            invocation is None
-            or invocation.command is not command
-            or invocation.ctx is not ctx
-            or invocation._claimed
-            or not invocation._active
-        ):
+        invocation = _preparing.get()
+        if invocation is None or invocation.command is not command or not invocation._is_free(ctx):
             # prepare was called directly, maybe inside of the command's own prepare. Then the caller has to release
             invocation = cls(command, ctx)
         invocation._claimed = True
         return invocation
 
     async def prepare(self) -> None:
-        previous = self._preparing.get()
-        self._preparing.set(self)
+        _preparing.set(self)
         self._active = True
         try:
             await self.command.prepare(self.ctx)
         finally:
             self._active = False
-            self._preparing.set(previous)
+            if self._direct:
+                self._held = (self._direct.pop(), self.ctx)
+
+    def acquired(self, limiter: MaxConcurrency, ctx: Union[Message, Context[Any]]) -> None:
+        """Called for each slot that is acquired while prepare runs."""
+        if self._is_free(ctx) and limiter is self.command._max_concurrency:
+            self._direct.append(limiter)
+
+    def released(self, limiter: MaxConcurrency, ctx: Union[Message, Context[Any]]) -> None:
+        if self._is_free(ctx) and limiter in self._direct:
+            self._direct.remove(limiter)
 
     async def acquire(self, limiter: MaxConcurrency, ctx: Context[Any]) -> None:
         # For this application, context can be duck-typed as a Message
@@ -310,10 +311,12 @@ class _Invocation:
         self._held = (limiter, ctx)
 
     async def release(self) -> None:
-        held, self._held, self._claimed = self._held, None, False
+        held, self._held = self._held, None
         if held is not None:
             limiter, ctx = held
             await limiter.release(ctx)
+        # Not earlier, or `released` would take this for a slot of an override
+        self._claimed = False
 
 
 def hooked_wrapped_callback(
