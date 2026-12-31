@@ -426,6 +426,27 @@ def test_heartbeat_thread_ends_with_the_loop(monkeypatch, heartbeat_timeout):
         thread.join(10)
 
 
+# CloseCalledTwice: connect() calls the bot's own close() again after the bot closed itself
+
+
+@pytest.mark.asyncio
+async def test_overridden_close_runs_once(world):
+    class Counting(Client):
+        calls = 0
+
+        async def on_ready(self):
+            await self.close()
+
+        async def close(self):
+            self.calls += 1
+            await super().close()
+
+    client = world.client(Counting)
+    async with client:  # as in Client.run
+        await ended(world.start(client, reconnect=False), 'start() to return')
+    assert client.calls == 1
+
+
 # PrivilegedLeavesOpen: PrivilegedIntentsRequired is raised with the client and its HTTP session still open
 
 
