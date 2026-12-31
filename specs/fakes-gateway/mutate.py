@@ -159,6 +159,15 @@ CASES = [
     ('M1', 'selectors', 'if not q and not limit:', 'if not q:'),
     ('M1', 'selectors', 'ids = [ids]', "return self.invalid('scalar')"),
     ('M1', 'selectors', 'if not all(snow(i) for i in ids):', 'if not all(type(i) is int and snow(i) for i in ids):'),
+    ('C3', 'retention_deadline', 'if lifetime is None:', 'if not lifetime:'),
+    ('C3', 'retention_deadline', 'session.disconnected = None', 'session.disconnected = session.disconnected'),
+    ('C3', 'retention_deadline', 'session.disconnected = None', 'session.disconnected = 1'),
+    (
+        'S1',
+        'repeated',
+        'if self.connection is not None:\n            self.connection.enqueue(event)',
+        "if self.connection is not None and not (name=='USER_UPDATE' and len(self.connection.data(1))==4 and self.connection.owed):\n            self.connection.enqueue(event)",
+    ),
     ('C3', 'expiry', 'self.session.disconnected = self.gateway.now()', 'self.session.disconnected = None'),
     ('R3', 'identity', 'gw.starts.append(now)', "if 'shard' not in d: gw.starts.append(now)"),
     (

@@ -213,8 +213,9 @@ def test_walks():
 
 def test_repeated():
     rows = [json.loads(line) for line in GRAPH.read_text().splitlines()]
-    observer = Observer()
-    current = 0
-    for i in (1, 5, 2, 2, 2, 3, 6, 8, 1, 21, 3, 2, 6):
-        current = next(t for t in rows[current][1] if rows[t][0][3] == i)
-        observer.step(rows[current][0])
+    for beats in range(1, 6):
+        observer = Observer()
+        current = 0
+        for i in (1, 5) + (2,) * beats + (3, 6, 8, 1, 21, 3, 2, 6):
+            current = next(t for t in rows[current][1] if rows[t][0][3] == i)
+            observer.step(rows[current][0])
