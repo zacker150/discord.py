@@ -12,9 +12,9 @@ import struct
 import threading
 import time
 from collections import defaultdict, deque
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from decimal import Decimal, ROUND_CEILING
 from http import HTTPStatus
 from typing import Any, Optional, Tuple, cast
@@ -27,7 +27,7 @@ from yarl import URL
 
 from . import payloads
 from .forms import JSON, decode, encode, oversized
-from .messages import SILENT, V2, Invalid, MessageStore, snowflake as _id
+from .messages import ARRIVALS, SILENT, V2, Invalid, MessageStore, snowflake as _id, unix
 
 AGENT = 'DiscordBot (https://example.invalid, 1.0)'
 BOOLEAN = {'true': True, 'True': True, '1': True, 'false': False, 'False': False, '0': False}
@@ -50,13 +50,28 @@ class Bucket:
 
 @dataclass
 class Fault:
-    """A one-shot plan. An Event gate holds the reply after work. A script can supply any response triple."""
+    """A one-shot plan. An Event gate holds the reply after work. A script can supply any response triple.
+
+    It is for the next request, or for the next one that fits only=(method, full path regex), as in Rest.mount.
+
+    'html' is a 429 from a proxy between the bot and the API. It has a Via header, which the library looks for, as
+    every measured reply did. The ban for too many invalid requests, which Limits gives, doesn't have one.
+
+    errno is the number of a 'reset' in memory: 104 on Linux, 54 on macOS and 10054 on Windows, unless the test
+    chooses one. The library repeats requests only after 54 and 10054, so without a choice such a test differs
+    between systems. On loopback the operating system resets the connection, and gives its own number.
+    """
 
     kind: Any = None  # status, exception, triple, 'drop', 'reset', 'hang', 'html', 'type', 'json'
     after: bool = False
     gate: Any = None
     body_delay: float = 0
     delay: float = 0
+    only: Optional[tuple] = None
+    errno: int = errno.ECONNRESET
+
+    def fits(self, method, path):
+        return self.only is None or self.only[0] in (method, '*') and re.fullmatch(self.only[1], path) is not None
 
 
 @dataclass
@@ -71,6 +86,7 @@ class Exchange:
     ip: str
     fault: Fault
     status: Optional[int] = None
+    arrivals: list = field(default_factory=list)
 
 
 def _error(status, code, message):
@@ -93,12 +109,19 @@ def _major(path, with_token):
     return tuple(parts[1:3])
 
 
-def _html():
-    return 429, {'Content-Type': 'text/html'}, b'<html>Too many requests</html>'
+def _html(via=None):
+    headers = {'Content-Type': 'text/html'}
+    if via is not None:
+        headers['Via'] = via
+    return 429, headers, b'<html>Too many requests</html>'
 
 
 class Limits:
-    """Step buckets, fixed windows and a rolling invalid request log per IP."""
+    """Step buckets, fixed windows and a rolling invalid request log per IP.
+
+    They count on the clock of the transport, or on now(). If a test sets the transport's clock by
+    hand, no limit ends until it does. Give the limits time.monotonic then.
+    """
 
     def __init__(
         self,
@@ -114,7 +137,9 @@ class Limits:
         charge_shared=True,
         aligned=False,
         code=None,
+        now=None,
     ):
+        self.now = now
         self.global_limit = global_limit
         self.invalid_limit = invalid_limit
         self.invalid_seconds = invalid_seconds
@@ -133,9 +158,15 @@ class Limits:
         self.global_until = 0.0
 
     @classmethod
-    def measured(cls):
-        """API v10 samples in specs/discord-behaviour.md. Hash names are local."""
-        limits = cls()
+    def measured(cls, *, scale=1, now=None):
+        """API v10 samples in specs/discord-behaviour.md. Hash names are local.
+
+        On a real loop the library really sleeps until a bucket has room again. scale=0.01 makes the buckets
+        refill 100 times as fast. Those times are not measured, but the docs (Rate Limits) tell apps to read
+        the limits from the headers, since they can change. The global limit and the least retry_after stay.
+        In memory on fakes.clock no scale is needed, since sleeping takes no time there.
+        """
+        limits = cls(now=now)
         messages = r'/channels/\d+/messages'
         item = messages + r'/\d+'
         limits.bind(Bucket('send', 5, 1), ('POST', messages))
@@ -151,12 +182,16 @@ class Limits:
         limits.bind(Bucket('delete-command', 5, 4), ('DELETE', commands + r'/\d+'))
         limits.bind(Bucket('replace-commands', 2, 30), ('PUT', commands))
         limits.bind(Bucket('gateway-bot', 2, 5, fixed=True), ('GET', '/gateway/bot'))
+        limits.routes = [(m, p, replace(bucket, seconds=bucket.seconds * scale)) for m, p, bucket in limits.routes]
         return limits
 
     def bind(self, bucket, *routes):
         """Routes are (method, full path regex) pairs, without the API prefix. Last match wins."""
         for method, pattern in routes:
             self.routes.append((method, re.compile(pattern), bucket))
+
+    def _time(self, req):
+        return Decimal(str(req.at if self.now is None else unix(self.now())))
 
     def _ms(self, value):
         rounded = value.quantize(Decimal('0.001'), rounding=self.rounding)
@@ -197,7 +232,7 @@ class Limits:
         return '', 0, True
 
     def check(self, req, interaction, bot, version='10'):
-        now = Decimal(str(req.at))
+        now = self._time(req)
         invalid = self.invalid[req.ip]
         while invalid and invalid[0] <= now - Decimal(str(self.invalid_seconds)):
             invalid.popleft()
@@ -260,11 +295,16 @@ class Limits:
     def count(self, req, status, headers):
         if status in (401, 403) or (status == 429 and headers.get('X-RateLimit-Scope') != 'shared'):
             if len(self.invalid[req.ip]) < self.invalid_limit:
-                self.invalid[req.ip].append(Decimal(str(req.at)))
+                self.invalid[req.ip].append(self._time(req))
 
 
 class Rest:
-    """Use as a context manager for strict cleanup or call assert_clean yourself."""
+    """Use as a context manager for strict cleanup or call assert_clean yourself.
+
+    Give it the Gateways of the bots to let them log in with their tokens. Get Gateway Bot then has the
+    URL and the session start limit of the calling bot's gateway instead of an unreachable address.
+    With delay each reply takes that many seconds after the work, unless a Fault says something else.
+    """
 
     def __init__(
         self,
@@ -277,11 +317,18 @@ class Rest:
         clock_epoch=1700000000,
         require_thread=True,
         save_quiet=True,
+        ids=None,
+        gateways=(),
+        delay=0,
     ):
+        self.delay = delay
         self.limits = limits if limits is not None else Limits.measured()
         if agent not in ('strict', 'allow'):
             raise ValueError(agent)
         self.agent = agent
+        self.gateways = {gateway.user['id']: gateway for gateway in gateways}
+        if self.gateways:
+            bots = {**{gateway.token: id for id, gateway in self.gateways.items()}, **(bots or {})}
         self.bots = {'bot': '1'} if bots is None else bots
         self.file_size = file_size
         self.bad_token_status = bad_token_status
@@ -293,7 +340,8 @@ class Rest:
         self.hooks = {}
         self.forums = set()
         self.threads = {}
-        self.store = MessageStore()
+        self.store = MessageStore(ids=ids)
+        self.ids = self.store.ids
         self.messages = self.store.messages
         self.nonces = {}
         self.replies = defaultdict(list)
@@ -302,7 +350,6 @@ class Rest:
         self.violations = []
         self.expected = deque()
         self.plans = deque()
-        self._last_id = 0
         self._lock = threading.Lock()
 
     def __enter__(self):
@@ -328,15 +375,14 @@ class Rest:
         self.hooks[str(id)] = hook
         return hook
 
-    def mount(self, handler, *routes, interaction=False, auth=False):
-        """Delegate (method, path regex) pairs. Mark followup routes interaction=True."""
+    def mount(self, handler, *routes, interaction=False, auth=False, caller=False):
+        """Delegate (method, path regex) pairs. Mark followup routes interaction=True.
+
+        With caller=True, the handler gets the ID of the calling bot as bot=. It is None without a valid bot token.
+        """
         handle = handler.handle
         for method, pattern in routes:
-            self.mounts.append((method, re.compile(pattern), handle, interaction, auth))
-
-    def _new_id(self, at):
-        self._last_id = max(self._last_id + 1, int(payloads.snowflake(at)))
-        return str(self._last_id)
+            self.mounts.append((method, re.compile(pattern), handle, interaction, auth, caller))
 
     def handle(self, method, path, query, body, now, **kwargs) -> Tuple[Optional[int], CIMultiDict, Any]:
         return self.exchange(method, path, query, body, now, **kwargs)[1]
@@ -348,7 +394,12 @@ class Rest:
             if prefix:
                 version = prefix[1] or '6'
                 path = path[prefix.end() :]
-            plan = self.plans.popleft() if self.plans else Fault()
+            index = next((i for i, plan in enumerate(self.plans) if plan.fits(method, path)), None)
+            if index is None:
+                plan = Fault(delay=self.delay)
+            else:
+                plan = self.plans[index]
+                del self.plans[index]
             req = Exchange(
                 method,
                 path,
@@ -366,7 +417,11 @@ class Rest:
             fault = plan.kind
             result = None
             if fault in ('json', 'type', None) or plan.after:
-                result = self._serve(req, version, size, malformed, now)
+                token = ARRIVALS.set(req.arrivals)
+                try:
+                    result = self._serve(req, version, size, malformed, now)
+                finally:
+                    ARRIVALS.reset(token)
                 status, response_headers, data = result
                 self.limits.count(req, status, CIMultiDict(response_headers))
                 if 400 <= status < 500 and status != 429:
@@ -379,7 +434,7 @@ class Rest:
             elif isinstance(fault, tuple):
                 result = fault
             elif fault == 'html':
-                result = _html()
+                result = _html(self.limits.via)
             elif fault in ('drop', 'reset', 'hang') or isinstance(fault, Exception):
                 return req, (None, CIMultiDict(), None)
             elif fault == 'json':
@@ -434,10 +489,16 @@ class Rest:
         public = path == '/gateway' or (hook and hook[2])
         if (mount[4] if mount else not public) and bot is None:
             return _error(401, 40001, 'Unauthorized')
+        told = {'bot': bot} if mount and mount[5] else {}
         if mount:
-            return mount[2](m, path, deepcopy(req.query), deepcopy(req.body), now, files=deepcopy(req.files))
+            return mount[2](m, path, deepcopy(req.query), deepcopy(req.body), now, files=deepcopy(req.files), **told)
         if m == 'GET':
+            gateway = self.gateways.get(str(bot))
             if path == '/gateway':
+                # Discord has one URL for all bots. This route needs no token, so any of ours will do.
+                for any_gateway in (gateway, *self.gateways.values()):
+                    if any_gateway:
+                        return 200, {}, dict(url=any_gateway.url)
                 return 200, {}, dict(url=GATEWAY)
             if path == '/gateway/bot':
                 for field in ('total', 'remaining', 'reset_after', 'max_concurrency'):
@@ -445,6 +506,8 @@ class Rest:
                         raise ValueError(f'Expected integer session_start_limit.{field}')
                 if type(self.shards) is not int:
                     raise ValueError('Invalid gateway metadata')
+                if gateway:
+                    return 200, {}, dict(url=gateway.url, shards=self.shards, session_start_limit=gateway.limit())
                 return 200, {}, dict(url=GATEWAY, shards=self.shards, session_start_limit=self.session_start)
             if path == '/users/@me':
                 return 200, {}, payloads.user(bot, bot=True)
@@ -509,7 +572,7 @@ class Rest:
             if name:
                 if not isinstance(name, str):
                     return _invalid('thread_name')
-                thread = self._new_id(req.at)
+                thread = self.ids(req.at)
         if thread and not (name and req.method == 'POST') and self.threads.get(thread, {}).get('parent_id') != channel:
             return _invalid('thread_id')
         if message_id and thread is None and not self.require_thread and message_id in self.messages:
@@ -571,7 +634,7 @@ class Rest:
                 body,
                 req.at,
                 channel,
-                self._new_id,
+                self.ids,
                 previous=old,
                 author=author,
                 fields=fields,
@@ -619,7 +682,10 @@ def _wire(rules, method, url, headers, raw, now, ip='127.0.0.1'):
     return req, status, headers, data
 
 
-async def _wait(plan):
+async def _wait(req):
+    for arrived in dict.fromkeys(req.arrivals):
+        await arrived()
+    plan = req.fault
     if plan.gate is not None:
         if not isinstance(plan.gate, asyncio.Event):
             raise TypeError('An async gate must be an asyncio.Event')
@@ -725,13 +791,13 @@ class FakeSession:
             url = url.with_query([*url.query.items(), *URL().with_query(params).query.items()])
         req, status, response_headers, body = _wire(self.rules, method, url, h, raw, self.now)
         # Even an immediate reply gives other tasks a chance to cancel the request.
-        await self._during(_wait(req.fault), _remaining(deadline, read_timeout))
+        await self._during(_wait(req), _remaining(deadline, read_timeout))
         if isinstance(req.fault.kind, Exception):
             raise req.fault.kind
         if req.fault.kind == 'drop':
             raise aiohttp.ServerDisconnectedError()
         if req.fault.kind == 'reset':
-            raise ConnectionResetError(errno.ECONNRESET, 'Reset by fake')
+            raise ConnectionResetError(req.fault.errno, 'Reset by fake')
         info = aiohttp.RequestInfo(url, method, cast(Any, h), url)
         yield FakeResponse(
             status,
@@ -832,7 +898,7 @@ def FakeSyncSession(rules, *, now=None, sleep=None, headers=None):
             if isinstance(plan.kind, Exception):
                 raise plan.kind
             if plan.kind in ('drop', 'reset'):
-                cause = ConnectionResetError(errno.ECONNRESET, 'Reset by fake') if plan.kind == 'reset' else EOFError()
+                cause = ConnectionResetError(plan.errno, 'Reset by fake') if plan.kind == 'reset' else EOFError()
                 raise requests.ConnectionError(cause)
             if data:
                 self.delay(plan.body_delay, read_timeout)
@@ -858,6 +924,17 @@ def FakeSyncSession(rules, *, now=None, sleep=None, headers=None):
                 rules.assert_clean()
 
     return Session()
+
+
+@contextmanager
+def memory(rules, *, now=None):
+    """Clients that log in within this context get a FakeSession, so they can run on fakes.clock.
+
+    For their websockets use fakes.gateway.Server.running(memory=True, login=False).
+    """
+    with patch.object(aiohttp, 'ClientSession', lambda **_: FakeSession(rules, now=now)):
+        yield
+    rules.assert_clean()
 
 
 def _reset(transport):
@@ -900,7 +977,7 @@ async def server(rules, *, now=None):
                 now or time.time,
                 request.remote,
             )
-            await _wait(req.fault)
+            await _wait(req)
             if req.fault.kind in ('drop', 'reset') or isinstance(req.fault.kind, Exception):
                 transport = request.transport
                 if transport is None or transport.is_closing():

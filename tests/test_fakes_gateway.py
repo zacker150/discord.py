@@ -8,7 +8,8 @@ from typing import Optional
 import pytest
 
 from fakes import payloads as p
-from fakes.gateway import Gateway, Policy, PRIVILEGED, FATAL, RECONNECT
+from fakes.gateway import Gateway, Policy, PRIVILEGED, FATAL, RECONNECT, VALID
+from fakes.messages import MessageStore
 
 
 def send(c, op, data):
@@ -887,3 +888,264 @@ def test_refused():
     gw = Gateway(lambda: 0)
     assert send(gw.connect(first=None), 2, {}) == 4003
     gw.check('command before HELLO')
+
+
+STAMP = '2024-01-01T00:00:00+00:00'
+IN_GUILD = dict(guild_id='1')
+REACTION = dict(channel_id='2', message_id='3', emoji=dict(id=None, name='x'))
+RULE = dict(
+    IN_GUILD,
+    id='5',
+    name='rule',
+    creator_id='2',
+    event_type=1,
+    trigger_type=1,
+    trigger_metadata={},
+    actions=[dict(type=1)],
+    enabled=True,
+    exempt_roles=[],
+    exempt_channels=['2'],
+)
+SOUND = dict(name='s', sound_id='5', volume=1.0, emoji_id=None, emoji_name='x', available=True)
+SCHEDULED = dict(
+    IN_GUILD,
+    id='5',
+    channel_id='2',
+    name='event',
+    scheduled_start_time=STAMP,
+    scheduled_end_time=None,
+    privacy_level=2,
+    status=1,
+    entity_type=2,
+    entity_id=None,
+    entity_metadata=None,
+    recurrence_rule=None,
+)
+STAGE = dict(
+    IN_GUILD,
+    id='5',
+    channel_id='2',
+    topic='t',
+    privacy_level=2,
+    discoverable_disabled=False,
+    guild_scheduled_event_id=None,
+)
+INTEGRATION = dict(IN_GUILD, id='5', name='i', type='discord', enabled=True, account=dict(id='5', name='i'))
+ENTITLEMENT = dict(id='5', sku_id='6', application_id='1', type=8, deleted=False, starts_at=None, ends_at=STAMP)
+SUBSCRIPTION = dict(
+    id='5',
+    user_id='2',
+    sku_ids=['6'],
+    entitlement_ids=[],
+    renewal_sku_ids=None,
+    current_period_start=STAMP,
+    current_period_end=STAMP,
+    status=0,
+    canceled_at=None,
+)
+# Every dispatch under Receive Events that has no test of its own, with its required fields.
+EVENTS = {
+    'APPLICATION_COMMAND_PERMISSIONS_UPDATE': dict(IN_GUILD, id='5', application_id='1', permissions=[dict(id='2')]),
+    'AUTO_MODERATION_RULE_CREATE': RULE,
+    'AUTO_MODERATION_RULE_UPDATE': RULE,
+    'AUTO_MODERATION_RULE_DELETE': RULE,
+    'AUTO_MODERATION_ACTION_EXECUTION': dict(
+        IN_GUILD,
+        action=dict(type=1),
+        rule_id='5',
+        rule_trigger_type=1,
+        user_id='2',
+        content='bad word',
+        matched_keyword='bad',
+        matched_content='bad',
+    ),
+    'CHANNEL_INFO': dict(IN_GUILD, channels=[dict(id='2', status='s', voice_start_time=None)]),
+    'VOICE_CHANNEL_STATUS_UPDATE': dict(IN_GUILD, id='2', status=None),
+    'VOICE_CHANNEL_START_TIME_UPDATE': dict(IN_GUILD, id='2'),
+    'THREAD_CREATE': p.thread(5, guild_id='1', newly_created=True, allow_extra=True),
+    'THREAD_UPDATE': p.thread(5, guild_id='1'),
+    'THREAD_DELETE': dict(IN_GUILD, id='5', parent_id='2', type=11),
+    'THREAD_LIST_SYNC': dict(
+        IN_GUILD, threads=[p.thread(5)], members=[dict(id='5', user_id='1', join_timestamp=STAMP, flags=0)]
+    ),
+    'THREAD_MEMBER_UPDATE': dict(IN_GUILD, join_timestamp=STAMP, flags=0),
+    'CHANNEL_PINS_UPDATE': dict(channel_id='2'),
+    'ENTITLEMENT_CREATE': ENTITLEMENT,
+    'ENTITLEMENT_UPDATE': ENTITLEMENT,
+    'ENTITLEMENT_DELETE': ENTITLEMENT,
+    'GUILD_AUDIT_LOG_ENTRY_CREATE': dict(IN_GUILD, target_id=None, user_id='2', id='5', action_type=1),
+    'GUILD_BAN_ADD': dict(IN_GUILD, user=p.user(2)),
+    'GUILD_BAN_REMOVE': dict(IN_GUILD, user=p.user(2)),
+    'GUILD_EMOJIS_UPDATE': dict(IN_GUILD, emojis=[dict(id='5', name='e')]),
+    'GUILD_STICKERS_UPDATE': dict(IN_GUILD, stickers=[]),
+    'GUILD_INTEGRATIONS_UPDATE': IN_GUILD,
+    'GUILD_ROLE_CREATE': dict(IN_GUILD, role=p.role(5)),
+    'GUILD_ROLE_UPDATE': dict(IN_GUILD, role=p.role(5)),
+    'GUILD_ROLE_DELETE': dict(IN_GUILD, role_id='5'),
+    'GUILD_SCHEDULED_EVENT_CREATE': SCHEDULED,
+    'GUILD_SCHEDULED_EVENT_UPDATE': SCHEDULED,
+    'GUILD_SCHEDULED_EVENT_DELETE': SCHEDULED,
+    'GUILD_SCHEDULED_EVENT_USER_ADD': dict(IN_GUILD, guild_scheduled_event_id='5', user_id='2'),
+    'GUILD_SCHEDULED_EVENT_USER_REMOVE': dict(IN_GUILD, guild_scheduled_event_id='5', user_id='2'),
+    'GUILD_SOUNDBOARD_SOUND_CREATE': SOUND,
+    'GUILD_SOUNDBOARD_SOUND_UPDATE': SOUND,
+    'GUILD_SOUNDBOARD_SOUND_DELETE': dict(IN_GUILD, sound_id='5'),
+    'GUILD_SOUNDBOARD_SOUNDS_UPDATE': dict(IN_GUILD, soundboard_sounds=[SOUND]),
+    'SOUNDBOARD_SOUNDS': dict(IN_GUILD, soundboard_sounds=[SOUND]),
+    'INTEGRATION_CREATE': INTEGRATION,
+    'INTEGRATION_UPDATE': INTEGRATION,
+    'INTEGRATION_DELETE': dict(IN_GUILD, id='5'),
+    'INVITE_CREATE': dict(
+        channel_id='2', code='c', created_at=STAMP, max_age=0, max_uses=0, temporary=False, uses=0, expires_at=None
+    ),
+    'INVITE_DELETE': dict(channel_id='2', code='c'),
+    'MESSAGE_DELETE': dict(id='3', channel_id='2'),
+    'MESSAGE_DELETE_BULK': dict(ids=['3'], channel_id='2'),
+    'MESSAGE_REACTION_ADD': dict(REACTION, user_id='2', burst=False, type=0),
+    'MESSAGE_REACTION_REMOVE': dict(REACTION, user_id='2', burst=False, type=0),
+    'MESSAGE_REACTION_REMOVE_ALL': dict(channel_id='2', message_id='3'),
+    'MESSAGE_REACTION_REMOVE_EMOJI': REACTION,
+    'TYPING_START': dict(channel_id='2', user_id='2', timestamp=1),
+    'VOICE_CHANNEL_EFFECT_SEND': dict(IN_GUILD, channel_id='2', user_id='2'),
+    'WEBHOOKS_UPDATE': dict(IN_GUILD, channel_id='2'),
+    'STAGE_INSTANCE_CREATE': STAGE,
+    'STAGE_INSTANCE_UPDATE': STAGE,
+    'STAGE_INSTANCE_DELETE': STAGE,
+    'SUBSCRIPTION_CREATE': SUBSCRIPTION,
+    'SUBSCRIPTION_UPDATE': SUBSCRIPTION,
+    'SUBSCRIPTION_DELETE': SUBSCRIPTION,
+}
+
+
+@pytest.mark.parametrize('name', EVENTS)
+def test_documented_events(name):
+    gw = Gateway(lambda: 0, [p.guild(1)], privileged=PRIVILEGED)
+    c = login(gw, intents=VALID)
+    data = EVENTS[name]
+    gw.dispatch(name, data)
+    assert c.out[-1]['t'] == name and c.out[-1]['d'] == data
+    if name not in ('THREAD_CREATE', 'THREAD_UPDATE'):  # They consist of the channel object, which has its own test.
+        for key in data:
+            with pytest.raises(ValueError, match=key):
+                gw.dispatch(name, {k: v for k, v in data.items() if k != key})
+    gw.check()
+
+
+def test_event_routing():
+    gw = Gateway(lambda: 0, [p.guild(1)], privileged=PRIVILEGED)
+    c = login(gw, intents=1 << 11 | 1 << 20 | 1 << 21)
+    count = len(c.out)
+    typing = EVENTS['TYPING_START']
+    for name in ('GUILD_ROLE_CREATE', 'MESSAGE_DELETE', 'MESSAGE_REACTION_ADD'):
+        gw.dispatch(name, dict(EVENTS[name], guild_id='1'))
+    gw.dispatch('TYPING_START', typing)  # Without a guild this needs the intent for direct messages.
+    assert len(c.out) == count
+    gw.dispatch('TYPING_START', dict(typing, guild_id='1', member=p.member(2)))
+    assert c.out[-1]['t'] == 'TYPING_START'
+    # Entitlements are in no intent, so everybody gets them.
+    gw.dispatch('ENTITLEMENT_CREATE', ENTITLEMENT)
+    assert c.out[-1]['t'] == 'ENTITLEMENT_CREATE'
+    blocked = EVENTS['AUTO_MODERATION_ACTION_EXECUTION']
+    gw.dispatch('AUTO_MODERATION_ACTION_EXECUTION', blocked)
+    assert c.out[-1]['d'] == dict(blocked, content='', matched_content='')
+    for name in ('RECONNECT', 'INVALID_SESSION', 'GUILD_ROLE_CREATED'):
+        with pytest.raises(ValueError, match='Unknown payload kind'):
+            gw.dispatch(name, {})
+    gw.check()
+
+
+def test_publish():
+    members = [p.member(i, nick=f'nick{i}') for i in (1, 2, 3)]
+    gw = Gateway(
+        lambda: 0, [p.guild(5, channels=[p.channel(6)], threads=[p.thread(7)], members=members)], privileged=PRIVILEGED
+    )
+    c = login(gw, intents=VALID)
+
+    def publish(name, data):
+        gw.publish(name, data)
+        assert c.out[-1]['t'] == name
+        return c.out[-1]['d']
+
+    partial = {k: v for k, v in members[1].items() if k not in ('user', 'pending')}
+    store = MessageStore()
+    store.listeners.append(gw.publish)
+    first = store.write({'content': '<@3> <@4>'}, 0, '6', author=p.user(2))
+    data = c.out[-1]['d']
+    assert data['guild_id'] == '5' and data['member'] == partial and partial['nick'] == 'nick2'
+    # User 4 is mentioned, but not a member.
+    assert [(user['id'], user.get('member', {}).get('nick')) for user in data['mentions']] == [('3', 'nick3'), ('4', None)]
+    store.write({'content': 'reply', 'message_reference': {'message_id': first['id']}}, 0, '6', author=p.user(1))
+    assert c.out[-1]['d']['message_reference'] == dict(guild_id='5', channel_id='6', message_id=first['id'])
+    assert 'guild_id' not in first and 'member' not in first
+    store.write({'content': 'edited'}, 0, '6', previous=first)
+    assert c.out[-1]['t'] == 'MESSAGE_UPDATE' and c.out[-1]['d']['guild_id'] == '5'
+    store.delete(first)
+    assert c.out[-1]['d'] == dict(id=first['id'], channel_id='6', guild_id='5')
+
+    assert publish('MESSAGE_CREATE', p.message(9, channel_id='7'))['guild_id'] == '5'
+    assert 'member' not in publish('MESSAGE_CREATE', p.message(9, channel_id='6', webhook_id='1'))
+    assert publish('MESSAGE_CREATE', p.message(9, channel_id='6', tts=True))['tts'] is True
+    assert publish('MESSAGE_UPDATE', p.message(9, channel_id='6', tts=True))['tts'] is False
+    for name, message in (
+        ('MESSAGE_CREATE', p.message(9, channel_id='8')),
+        ('MESSAGE_DELETE', dict(id='9', channel_id='8')),
+    ):
+        assert publish(name, message) == message  # a DM
+    gw.check()
+
+
+def test_refused_resume_only():
+    gw = Gateway(lambda: 0)
+    login(gw).close(4000, client=True)
+    for op, expected in ((6, [4000]), (2, [])):
+        gw.now = lambda: 5
+        c = gw.connect()
+        c.login = lambda op, d: 4000 if op == 6 and d['session_id'] == '1' else None
+        data = dict(session_id='1', seq=1) if op == 6 else dict(properties=dict(os='', browser='', device=''), intents=0)
+        c.receive(json.dumps(dict(op=op, d=dict(data, token='test'))))
+        assert [item for item in c.out if type(item) is int] == expected and c.open == (op == 2)
+    assert len(gw.sessions) == 2
+    gw.check()
+
+
+def test_ended_session_stays_ended():
+    gw = Gateway(lambda: 0)
+    first = login(gw)
+    gw.sessions['1'].alive = False
+    first.close(4000, client=True)
+    assert send(gw.connect(), 6, dict(token='test', session_id='1', seq=1)) == dict(op=9, d=False, s=None, t=None)
+    gw.check()
+
+
+@pytest.mark.parametrize('code, survives', [(9, True), (4000, True), (4007, False), (4009, False), (4014, False)])
+def test_refused_login(code, survives):
+    gw = Gateway(lambda: 0)
+    old = login(gw)
+    old.close(4000, client=True)
+    session = gw.sessions['1']
+    for op, data in ((2, dict(token='test')), (6, dict(token='test', session_id='1', seq=1))):
+        c = gw.connect()
+        c.login = code
+        answer = send(c, op, data)
+        assert answer == dict(op=9, d=False, s=None, t=None) if code == 9 else answer == code
+        assert c.open == (code == 9) and c.session is None
+        assert session.alive == (survives or op == 2)
+    assert len(gw.sessions) == 1 and gw.limit()['remaining'] == 999
+    gw.check()
+
+
+@pytest.mark.parametrize('scripted', [False, True])
+def test_measured_daily_limit(scripted):
+    """On the real Discord 4013 used up a login, and 4010 none (6 of 6 each)."""
+    gw = Gateway(lambda: 0)
+    for code, options, remaining in ((4010, dict(shard=[1, 1]), 1000), (4013, dict(intents=1 << 17), 999)):
+        c = gw.connect()
+        if scripted:
+            c.login, options = code, {}
+        data = dict(token='test', intents=0, properties=dict(os='', browser='', device=''))
+        assert send(c, 2, dict(data, **options)) == code
+        assert gw.limit()['remaining'] == remaining
+    c = gw.connect()
+    c.login = 4013
+    assert send(c, 6, dict(token='test', session_id='1', seq=1)) == 4013
+    assert gw.limit()['remaining'] == 999  # RESUME isn't a login.

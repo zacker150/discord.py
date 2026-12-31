@@ -139,11 +139,11 @@ def test_gateway():
     assert first[0][1]['self_mute'] is True
     old = login(p)
     p.state_first = False
-    moved = p.join(101)
+    moved = p.update(dict(guild_id=1, channel_id=101, self_mute=False, self_deaf=False))
     check_events(moved)
-    assert moved[0][1]['endpoint'] == first[1][1]['endpoint']
+    assert moved[0][1]['endpoint'] != first[1][1]['endpoint']
     assert moved[0][1]['token'] != first[1][1]['token']
-    assert moved[1][1]['session_id'] != first[0][1]['session_id']
+    assert moved[1][1]['session_id'] == first[0][1]['session_id']
     rules = VoiceRules(p, lambda: 0)
     rules.open()
     assert rules.receive(old) == [Close(4006)]
@@ -160,6 +160,69 @@ def test_gateway():
     check_events(left)
     assert left[0][1]['channel_id'] is None
     assert rules.receive(select()) == [Close(4006)]
+
+
+def test_measured_moves():
+    """One bot's calls on the real Discord. See specs/discord-behaviour.md, Session ID, token and endpoint."""
+    p = Placement()
+    tokens: list = []
+    endpoints: list = []
+
+    def number(names, name):
+        if name not in names:
+            names.append(name)
+        return names.index(name) + 1
+
+    def seen(events):
+        result = []
+        for name, body in events:
+            if name == STATE:
+                assert body['session_id'] == p.session == 's1'
+                result.append(body['channel_id'])
+            else:
+                result.append((number(tokens, body['token']), number(endpoints, body['endpoint'])))
+        return result
+
+    def ask(channel):
+        return seen(p.update(dict(guild_id=1, channel_id=channel, self_mute=False, self_deaf=False)))
+
+    # The state event has the channel. The server event has the number of the token and of the endpoint.
+    assert ask(1) == ['1', (1, 1)]
+    assert ask(2) == ['2', (2, 2)]
+    assert ask(3) == ['3', (3, 3)]
+    assert seen(p.join(1)) == ['1', (3, 4)]
+    assert seen(p.join(3)) == ['3', (3, 5)]
+    assert ask(3) == ['3']
+    assert ask(None) == [None]
+    assert ask(1) == ['1', (4, 6)]
+    assert seen(p.join(None)) == [None]
+    assert ask(2) == ['2', (5, 7)]
+    assert ask(None) == [None]
+
+
+@pytest.mark.parametrize('requested', [False, True])
+def test_login_after_a_move(requested):
+    r = session()
+    old = login(r.place)
+    r.place.update(dict(guild_id=1, channel_id=101, self_mute=False, self_deaf=False), requested=requested)
+    r.open()
+    (answer,) = r.receive(old)
+    if requested:
+        assert answer.op == 2
+    else:
+        assert answer == Close(4006)
+    r.open()
+    assert r.receive(login(r.place))[0].op == 2
+
+
+def test_server_event_alone():
+    """The session ID that the bot knows already fits the new server, so it needn't wait for the state event."""
+    p = Placement(state_first=False)
+    state = p.join(100)[1][1]
+    server = p.update(dict(guild_id=1, channel_id=101, self_mute=False, self_deaf=False))[0][1]
+    r = VoiceRules(p, lambda: 0)
+    r.open()
+    assert r.receive(login(p, session_id=state['session_id'], token=server['token']))[0].op == 2
 
 
 def test_advice():
@@ -290,7 +353,7 @@ def test_transport(mode):
     r = session(legacy=True, peer_version=0, aes=True)
     schema(r.receive(select(mode))[0])
     assert speak(r) == []
-    assert r.udp(packet, addr) == []
+    assert r.udp(bytearray(packet), addr) == []  # as discord.py sends it
     assert r.audio == [b'hello'] and r.nonces == [packet[-4:]]
     assert r.udp(packet[:-4] + bytes(4), addr) == [Close(4020)]
     for mask in (None, 0, 1):

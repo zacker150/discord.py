@@ -10,6 +10,7 @@ import pytest
 
 from fakes import payloads
 from fakes.interactions import Interactions, Invalid
+from fakes.messages import Ids
 
 CHANNEL = '/channels/1/messages'
 COMMANDS = '/applications/1/commands'
@@ -1193,6 +1194,28 @@ def test_modal_source_and_optional_fields():
             assert not api.messages
 
 
+def test_deprecated_interaction():
+    command = dict(
+        id='2', name='tag', type=1, options=[dict(name='edit', type=2, options=[dict(name='title', type=1, options=[])])]
+    )
+    for guild in (True, False):
+        options = dict(guild_id=5, channel_id=1) if guild else dict(context=1, channel_id=1)
+        with Interactions() as api:
+            event = api.deliver(lambda: 0, data=command, user_id=7, **options)
+            callback, hook = paths(event)[:2]
+            components = [dict(type=1, components=[dict(type=2, style=1, label='x', custom_id='x')])]
+            send(api, 'POST', callback, dict(type=5), with_response='1')
+            reply = send(api, 'PATCH', hook + '/messages/@original', dict(content='hi', components=components))
+            info = reply['interaction']
+            assert (info['id'], info['type'], info['name'], info['user']['id']) == (event['id'], 2, 'tag edit title', '7')
+            assert ('member' in info) == guild and not {'user', 'permissions'} & set(info.get('member', ()))
+            payloads.validate('message', reply)
+            assert 'interaction' not in send(api, 'POST', hook, dict(content='follow-up'))
+            click = api.click(lambda: 0, reply['id'], 'x', user_id=7)
+            answer = send(api, 'POST', paths(click)[0], dict(type=4, data=dict(content='clicked')), with_response='1')
+            assert 'interaction' not in answer['resource']['message']
+
+
 def test_interaction_fields():
     with Interactions(channel_contexts={'1': dict(locale='fr')}) as api:
         choices = [dict(label=x, value=x) for x in 'ab']
@@ -1432,3 +1455,70 @@ def test_limits_and_copied_fields():
             if n == 1024:
                 audio.pop('id')
                 contains(result['attachments'][0], dict(audio, filename='test.ogg', size=3))
+
+
+def test_slash_name_characters():
+    # The accepted ones include U+02BC and each edge of the Devanagari and Thai scripts.
+    good = '-_\u02bc\u00e9\u4e00\u0661\u0900\u0950\u0955\u0963\u0966\u097f\ua8e0\ua8ff\U00011b0a\u0e01\u0e3a\u0e40\u0e5b'
+    # Two punctuation marks, an accent and the currency symbol have the scripts' names, but belong to all scripts.
+    # The last two are unassigned neighbours of the Thai letters.
+    bad = ' .!\u00c9\u0964\u0965\u0951\u0e3f\u0301\u0e00\u0e5c'
+    with Interactions() as api:
+        for char in good:
+            assert send(api, 'POST', COMMANDS, dict(COMMAND, name='a' + char), 201)['name'] == 'a' + char
+        for char in bad:
+            send(api, 'POST', COMMANDS, dict(COMMAND, name='a' + char), 400, 50035)
+
+
+def test_shared_ids():
+    # The two applications of one test. Discord never gives out an ID twice.
+    ids = Ids()
+    apps = [Interactions(app, ids=ids) for app in (1, 2)]
+    events = [api.deliver(lambda: 0) for api in apps for _ in range(2)]
+    assert len({event['id'] for event in events}) == len({event['token'] for event in events}) == 4
+    sent = apps[0].store.write({'content': 'hi'}, 0, '1', author=payloads.user(7))
+    assert sent['author']['id'] == '7' and int(sent['id']) == int(events[-1]['id']) + 1
+    # Without shared IDs the tokens still tell the applications apart.
+    one, two = (Interactions(app).deliver(lambda: 0) for app in (1, 2))
+    assert one['id'] == two['id'] and one['token'] != two['token']
+
+
+def test_ids_keep_their_time():
+    ids = Ids()
+    assert [int(ids(at)) >> 22 for at in (5, 5, 6, 5)] == [
+        int(payloads.snowflake(1700000000 + at)) >> 22 for at in (5, 5, 6, 5)
+    ]
+    assert len({ids(at) for at in (5, 6, 5, 6)}) == 4
+    # A millisecond has 2**22 IDs. The next one would have the timestamp of the following millisecond.
+    api = Interactions()
+    first = int(payloads.snowflake(1700000000))
+    api.ids.used[first] = 2**22 - 1
+    assert int(api.deliver(lambda: 0)['id']) >> 22 == first >> 22
+    with pytest.raises(RuntimeError, match='No free ID'):
+        api.deliver(lambda: 0)
+    api.deliver(lambda: 0.001)
+
+
+def test_listeners():
+    seen = []
+    with Interactions() as api:
+        api.store.listeners.append(lambda *event: seen.append(event))
+        sent = send(api, 'POST', CHANNEL, {'content': 'a'})
+        path = f'{CHANNEL}/{sent["id"]}'
+        send(api, 'PATCH', path, {'content': 'b'})
+        seen[-1][1]['content'] = 'changed by a listener'
+        assert send(api, 'GET', path)['content'] == api.events[-1][1]['content'] == 'b'
+        send(api, 'DELETE', path, None, 204)
+        assert [name for name, _ in seen] == [name for name, _ in api.events]
+        assert [name for name, _ in seen] == ['MESSAGE_CREATE', 'MESSAGE_UPDATE', 'MESSAGE_DELETE']
+        event = api.deliver(lambda: 0)
+        send(api, 'POST', paths(event)[0], {'type': 4, 'data': {'content': 'private', 'flags': 64}}, 204)
+        assert len(seen) == 3
+
+        def broken(name, data):
+            raise ValueError('bug in the test')
+
+        # The bot must not see this as a rejected request.
+        api.store.listeners.append(broken)
+        with pytest.raises(RuntimeError, match='MESSAGE_CREATE'):
+            api.handle('POST', CHANNEL, {}, {'content': 'c'}, lambda: 0)

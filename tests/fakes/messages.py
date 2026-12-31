@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import datetime
 import re
+from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass
 from functools import wraps
+from typing import Optional
 from urllib.parse import quote
 
 from fakes import payloads
@@ -326,8 +328,37 @@ def attachments(data, previous, files, new_id, at, voice, limit, append):
     return result
 
 
+def unix(at):
+    """Relative clocks start at a fixed Unix time."""
+    return at if at >= 1420070400 else 1700000000 + at
+
+
 def timestamp(at):
-    return datetime.datetime.fromtimestamp(at if at >= 1420070400 else 1700000000 + at, datetime.timezone.utc)
+    return datetime.datetime.fromtimestamp(unix(at), datetime.timezone.utc)
+
+
+# During an HTTP request: functions that wait until the bots have got the events of this request.
+ARRIVALS: ContextVar[Optional[list]] = ContextVar('arrivals', default=None)
+
+
+class Ids:
+    """Create snowflakes. IDs are unique across all of Discord, so give fakes that meet in one test the same instance.
+
+    Each ID holds the millisecond of its creation, also if the clock goes back or another fake's clock is ahead.
+    """
+
+    def __init__(self):
+        self.used = {}
+
+    def __call__(self, at):
+        at = unix(at)
+        first = int(payloads.snowflake(at))
+        index = self.used.get(first, 0)
+        # Snowflakes have 22 bits below the timestamp. The docs don't say what Discord does without a free one.
+        if index >= 1 << 22:
+            raise RuntimeError('No free ID in this millisecond. Let the clock advance')
+        self.used[first] = index + 1
+        return str(first + index)
 
 
 def create_poll(data, at):
@@ -389,11 +420,22 @@ class Source:
 class MessageStore:
     """Store serialized messages, with source defaults and suppressed embeds kept separately."""
 
-    def __init__(self, *, append_files=False):
+    def __init__(self, *, append_files=False, ids=None):
         self.append_files = append_files
+        self.ids = Ids() if ids is None else ids
         self.messages: dict[str, dict] = {}
         self.sources: dict[str, Source] = {}
         self.events = []
+        self.listeners = []
+
+    def emit(self, name, data):
+        self.events.append((name, data))
+        for listener in self.listeners:
+            try:
+                listener(name, deepcopy(data))
+            except Exception as exc:
+                # The request was fine, so this must not become an HTTP error.
+                raise RuntimeError(f'A listener failed on {name}') from exc
 
     @validate_fields
     def delete(self, message):
@@ -401,7 +443,7 @@ class MessageStore:
         del self.messages[message['id']]
         self.sources.pop(message['id'], None)
         if not message['flags'] & EPHEMERAL:
-            self.events.append(('MESSAGE_DELETE', dict(id=message['id'], channel_id=message['channel_id'])))
+            self.emit('MESSAGE_DELETE', dict(id=message['id'], channel_id=message['channel_id']))
 
     @validate_fields
     def write(
@@ -409,7 +451,7 @@ class MessageStore:
         data,
         at,
         channel,
-        new_id,
+        new_id=None,
         *,
         author=None,
         fields=None,
@@ -428,6 +470,7 @@ class MessageStore:
         commit=True,
     ):
         # The caller supplies the effective author, channel and route-specific capabilities.
+        new_id = new_id or self.ids
         check(isinstance(data, dict), 'Expected a message object')
         data = deepcopy(data)
         if previous is not None:
@@ -538,5 +581,5 @@ class MessageStore:
         self.sources[msg['id']] = Source(deepcopy(context or {}), defaults, rich)
         self.messages[msg['id']] = msg
         if not msg['flags'] & EPHEMERAL:
-            self.events.append(('MESSAGE_UPDATE' if previous else 'MESSAGE_CREATE', deepcopy(msg)))
+            self.emit('MESSAGE_UPDATE' if previous else 'MESSAGE_CREATE', deepcopy(msg))
         return msg

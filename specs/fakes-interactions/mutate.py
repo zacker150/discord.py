@@ -12,6 +12,9 @@ tests = import_module('test_fakes_interactions')
 
 # One targeted source edit per line. A missing or ambiguous site fails the run.
 EDITS = r"""
+DEP|fields['interaction'] = _deprecated(response.event)|pass
+DEP|names.append(options[0]['name'])|pass
+DEP|if key not in ('user', 'permissions')|if True
 I1|if response.accepted and|if False and
 I2|self._expired(response, at, 3)|self._expired(response, at, 5)
 I3|self._expired(response, at, 900)|self._expired(response, at, 902)
