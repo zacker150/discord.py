@@ -229,14 +229,12 @@ Each property has a deterministic short profile of 12 examples and a long profil
 
 ## Client findings
 
-The HTTP suite has 55 passing tests and four strict expected failures on Python 3.10.8 with aiohttp 3.7.4 and yarl 1.0.0. The real client tests isolate the documented User-Agent format by using explicit headers or the permissive fixture policy in unrelated scenarios.
+The HTTP suite has 67 passing tests on Python 3.14. The real client tests isolate the documented User-Agent format by using explicit headers or the permissive fixture policy in unrelated scenarios.
 
 | Test | Observation |
 |---|---|
-| test_http_user_agent | HTTPClient separates URL and version with a space. The reference includes a comma. |
-| test_webhook_user_agent | Webhook sends no DiscordBot identifier by default. |
-| test_sync_user_agent | SyncWebhook also relies on its session's generic agent. |
-| test_sync_exhausted | A requests error response is false in a boolean context. After five 503 replies SyncWebhook raises RuntimeError instead of DiscordServerError. |
+| test_http_user_agent, test_webhook_user_agent, test_sync_user_agent | HTTPClient, Webhook and SyncWebhook send a User-Agent in the documented format. |
+| test_webhook_keeps_the_user_agent_of_its_session, test_sync_keeps_the_user_agent_of_its_session | One that the caller has set in the session is sent instead. |
 
 ## Running the checks
 
@@ -248,7 +246,7 @@ FAKES_HTTP_LONG=1 python -m pytest tests/test_fakes_http_fuzz.py --hypothesis-sh
 python "$GUARD" python specs/fakes-http/mutate.py
 ```
 
-The audit uses the external memory guard `$GUARD` for intentionally broken code. Outside the audit environment, omit the `python "$GUARD"` prefix. The sync examples skip if requests is absent. Tests with real library clients use strict xfails for the User-Agent format in HTTPClient, missing DiscordBot identification in Webhook and SyncWebhook, and the RuntimeError after five sync server errors. The fake does not patch library behavior.
+The audit uses the external memory guard `$GUARD` for intentionally broken code. Outside the audit environment, omit the `python "$GUARD"` prefix. The sync examples skip if requests is absent. The fake does not patch library behavior.
 
 From `specs/fakes-http`, use the audit's external TLC runner and a scratch directory. The second graph command generates 49 negative configurations in scratch and submits them together. Each checks one property.
 

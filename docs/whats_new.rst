@@ -19,6 +19,8 @@ Webhooks:
 - Return from a webhook call as soon as it has its result. If no requests are left, the
   next call to that :class:`Webhook` or :class:`SyncWebhook` waits until the rate limit
   resets, not the call that used the last one.
+- Send a ``User-Agent`` in the format that Discord asks for with webhook requests, unless
+  the session has its own.
 - Apply the rate limit of a webhook to all threads and event loops. Several event loops
   can use one :class:`Webhook`.
 - Raise :exc:`HTTPException` for a 429 without a usable ``retry_after``, for example from

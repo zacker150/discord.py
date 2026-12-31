@@ -43,7 +43,7 @@ import weakref
 from .. import utils
 from ..errors import HTTPException, Forbidden, NotFound, DiscordServerError
 from ..message import Message, MessageFlags
-from ..http import Route, handle_message_parameters
+from ..http import USER_AGENT, Route, handle_message_parameters
 from ..channel import PartialMessageable, ForumTag
 
 from .async_ import BaseWebhook, _ResetTimes, _WebhookState
@@ -100,7 +100,12 @@ class WebhookAdapter:
         auth_token: Optional[str] = None,
         params: Optional[Dict[str, Any]] = None,
     ) -> Any:
+        from requests.utils import default_user_agent
+
         headers: Dict[str, str] = {}
+        default = default_user_agent()  # What requests puts into every session
+        if session.headers.get('User-Agent', default) == default:
+            headers['User-Agent'] = USER_AGENT
         files = files or []
         to_send: Optional[Union[str, bytes, Dict[str, Any]]] = None
         bucket = (route.webhook_id, route.webhook_token)

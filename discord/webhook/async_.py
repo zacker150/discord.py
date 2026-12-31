@@ -46,7 +46,7 @@ from ..user import BaseUser, User
 from ..flags import MessageFlags
 from ..asset import Asset
 from ..partial_emoji import PartialEmoji
-from ..http import Route, handle_message_parameters, MultipartParameters, HTTPClient, json_or_text
+from ..http import USER_AGENT, Route, handle_message_parameters, MultipartParameters, HTTPClient, json_or_text
 from ..mixins import Hashable
 from ..channel import TextChannel, ForumChannel, PartialMessageable, ForumTag
 from ..file import File
@@ -145,6 +145,8 @@ class AsyncWebhookAdapter:
         params: Optional[Dict[str, Any]] = None,
     ) -> Any:
         headers: Dict[str, str] = {}
+        if 'User-Agent' not in session.headers:
+            headers['User-Agent'] = USER_AGENT
         files = files or []
         to_send: Optional[Union[str, aiohttp.FormData]] = None
         bucket = (route.webhook_id, route.webhook_token)
