@@ -18,7 +18,7 @@ from hypothesis import given, settings, strategies as st
 import discord
 from discord.gateway import DiscordWebSocket, KeepAliveHandler
 from fakes import payloads as p
-from fakes.clock import until
+from fakes.clock import run, until
 from fakes.gateway import Gateway, Plan, Policy, PRIVILEGED, Server
 from fakes.http import Rest, server as http_server
 
@@ -975,6 +975,29 @@ async def test_seen(memory):
             reading.cancel()
             await ws.close()
             await asyncio.wait_for(waiting, 5)
+
+
+@pytest.mark.parametrize('turns', range(6))
+def test_seen_between_turns(turns):
+    """wait_for() can take a few turns to pass a message on. During these the client hasn't handled it."""
+
+    async def scenario():
+        gw = Gateway(lambda: 0)
+        server = Server(gw)
+        client = discord.Client(intents=discord.Intents.none(), guild_ready_timeout=0)
+        async with server.running(client, memory=True):
+            await until(client.is_ready)
+            (wire,) = server.wires
+            await wire.seen()
+            gw.dispatch('USER_UPDATE', p.user(1, username='new'))
+            await wire.flush()
+            for _ in range(turns):
+                await asyncio.sleep(0)
+            await wire.seen()
+            assert client.user and client.user.name == 'new'
+        await server.cleanup()
+
+    run(scenario())
 
 
 @pytest.mark.asyncio

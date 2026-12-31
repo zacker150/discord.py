@@ -975,6 +975,30 @@ async def test_session_with_a_call_ends():
 
 
 @pytest.mark.asyncio
+async def test_rejoin_under_a_new_name():
+    async with both_gateways() as (server, voice, client):
+        first = voice.endpoint
+        await client.disconnect()
+        client = await client.channel.connect(reconnect=False, timeout=20)
+        assert client.is_connected() and len(voice.links) == 2
+        assert voice.endpoint == voice.place.endpoint == f'voice{voice.place.generation}.{first}'
+        assert client.session_id == next(iter(server.gateway.sessions))
+
+
+@pytest.mark.asyncio
+async def test_name_of_another_server():
+    place = Placement()
+    async with VoiceServer(place=place) as first, VoiceServer(place=place) as second:
+        place.join(100)
+        place.allocate(second.host)
+        with pytest.raises(ConnectionResetError):
+            await first.connect(f'wss://{place.endpoint}/?v=8')
+        first.expected.append('wrong endpoint')
+        second.expected.append('wrong endpoint')
+        await (await second.connect(f'wss://{place.endpoint}/?v=8')).close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('paused', [False, True])
 async def test_client_closes_during_a_call(caplog, paused):
     caplog.set_level('DEBUG', 'discord.voice_state')

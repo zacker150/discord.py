@@ -1113,6 +1113,11 @@ class Wire:
         if self.check:
             self.check(exc)
 
+    async def take(self):
+        item = await self.messages.get()
+        self.reading = False  # Before Python 3.12 wait_for() passes the item on later. Until then it isn't handled.
+        return item
+
     async def receive(self, timeout=None):
         if self.messages.empty():
             if self.closed:
@@ -1120,7 +1125,7 @@ class Wire:
             self.reading = True
             self.changed.set()
             try:
-                item = await self.messages.get() if timeout is None else await asyncio.wait_for(self.messages.get(), timeout)
+                item = await (self.take() if timeout is None else asyncio.wait_for(self.take(), timeout))
             finally:
                 self.reading = False
         else:
