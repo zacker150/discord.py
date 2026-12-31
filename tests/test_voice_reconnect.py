@@ -332,8 +332,7 @@ async def test_a_move_while_joining_starts_over(monkeypatch):
         monkeypatch.setattr(discord.state, '_handshake_websocket', handshake)
         discord.answer_joins = False
         discord.moved_to(11)
-        with pytest.raises(asyncio.CancelledError):
-            await joining
+        await joining  # It follows the move, and nobody cancelled it.
         await discord.served_by(2)
         await discord.settle()
         assert discord.served
