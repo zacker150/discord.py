@@ -179,6 +179,11 @@ class WrittenOut(commands.HybridCommand):
             raise
 
 
+class WrittenOutGroup(commands.Group):
+    with_message = False
+    prepare = WrittenOut.prepare
+
+
 # max_concurrency
 
 
@@ -1523,6 +1528,26 @@ async def test_prepare_override_that_acquires_itself_gives_the_slot_back(kind, w
     assert slots(command) == {}
 
 
+@pytest.mark.parametrize('cls', [commands.Group, WrittenOutGroup])
+@pytest.mark.asyncio
+async def test_groups_give_back_their_own_slot_only(cls):
+    bot = await FakeBot.create()
+
+    @commands.max_concurrency(2)
+    async def work(ctx):
+        await bot.body(ctx)
+
+    command = cls(work, name='work')
+    bot.add_command(command)
+    for user in (1, 2):
+        await invoke(bot, 'text', 'work', user)
+    (semaphore,) = slots(command).values()
+    await end(bot, 1)
+    assert semaphore.value == 1
+    await end(bot, 2)
+    assert slots(command) == {}
+
+
 @text_and_slash
 @pytest.mark.asyncio
 async def test_failed_prepare_inside_an_override_that_acquires_itself_keeps_the_slot(kind):
@@ -1701,6 +1726,35 @@ async def test_prepare_override_may_prepare_another_command_first(kind):
     assert slots(other) != {}
     await other._max_concurrency.release(contexts[0])
     assert slots(other) == {}
+
+
+@pytest.mark.parametrize('cls', ['library', 'written out'])
+@text_and_slash
+@pytest.mark.asyncio
+async def test_prepare_override_may_invoke_another_command_first(kind, cls):
+    class Early(commands.HybridCommand if cls == 'library' else WrittenOut):
+        async def prepare(self, ctx):
+            await other.invoke(ctx)
+            await super().prepare(ctx)
+
+    bot = await FakeBot.create()
+
+    @bot.command()
+    @commands.max_concurrency(1)
+    async def other(ctx):
+        bot.order.append('other')
+
+    @commands.max_concurrency(1)
+    async def work(ctx):
+        await bot.body(ctx)
+
+    command = Early(work, name='work')
+    bot.add_command(command)
+    await invoke(bot, kind, 'work', 1)
+    assert bot.order == ['other', 1]
+    assert slots(other) == {}
+    await end(bot, 1)
+    assert slots(command) == {}
 
 
 @text_and_slash
