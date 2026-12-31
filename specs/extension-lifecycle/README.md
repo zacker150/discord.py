@@ -74,7 +74,7 @@ without its fix.
 | Name | What goes wrong | Trigger | Where | Severity | Violates | Config | Fixed |
 |---|---|---|---|---|---|---|---|
 | `Overlap` | A successful load is wiped, or a successful reload is reverted to the old version | Two operations on one extension overlap, for example `!reload` typed twice | `bot.py` 956, 1041, 1088 | high | `OwnCode`, `LastSuccessWins` | `ExtOverlap` | yes |
-| `RollbackNewCode` | The roll-back runs the old `setup` with the new, broken submodule. The extension is lost | A failed reload, if `setup` itself imports a submodule | `bot.py` 1148-1152 | high | `OwnCode` | `ExtRollbackNewCode` | no |
+| `RollbackNewCode` | The roll-back runs the old `setup` with the new, broken submodule. The extension is lost | A failed reload, if `setup` itself imports a submodule | `bot.py` 1148-1152 | high | `OwnCode` | `ExtRollbackNewCode` | yes |
 | `InjectNoUndo` | Commands, listeners and the bot-wide check of a failed cog stay. The check can block every command | A slash command of the cog has a name that is taken | `cog.py` 709-751, `bot.py` 262 | high | `AllOrNothing`, `HooksPaired` | `CogInjectNoUndo` | yes |
 | `RemoveByName` | Cleaning up a hybrid command deletes a slash command of another cog | A hybrid command fails to load because its name or alias is taken | `bot.py` 273-287 | high | `OthersUntouched` | `CogRemoveByName` | yes |
 | `GroupNotRemoved` | `remove_cog` looks for the slash group under the cog's name. The group stays, and a command with the cog's name is deleted | The group's name differs from the cog's, which is the default, or the group is for a guild | `bot.py` 892-898 | medium | `AllOrNothing` | `CogGroupNotRemoved` | no |
@@ -141,6 +141,7 @@ But `setup` doesn't bring back what decorators had added. So the roll-back remem
 - A second operation on an extension that is being loaded, unloaded or reloaded raises `ExtensionAlreadyLoaded` (load)
   or `ExtensionNotLoaded` (unload, reload), with the message "Extension 'x' is still being loaded, unloaded or reloaded."
   If a hook never returns, the name stays refused until that task is cancelled.
+- If a reload fails, then the old `setup` gets the old submodules when it imports them.
 
 ## Looked like bugs, but aren't
 

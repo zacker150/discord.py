@@ -974,6 +974,14 @@ class BotBase(GroupMixin[None]):
         finally:
             self.__busy_extensions.discard(name)
 
+    def _get_modules(self, name: str) -> Dict[str, types.ModuleType]:
+        return {key: module for key, module in list(sys.modules.items()) if _is_submodule(name, key)}
+
+    def _restore_modules(self, name: str, modules: Dict[str, types.ModuleType]) -> None:
+        for key in self._get_modules(name):
+            del sys.modules[key]
+        sys.modules.update(modules)
+
     async def _remove_module_references(self, name: str) -> None:
         # find all references to the module
         # remove the cogs registered from the module
@@ -1207,13 +1215,7 @@ class BotBase(GroupMixin[None]):
                 raise errors.ExtensionNotLoaded(name)
 
             # get the previous module states from sys modules
-            # fmt: off
-            modules = {
-                name: module
-                for name, module in sys.modules.items()
-                if _is_submodule(lib.__name__, name)
-            }
-            # fmt: on
+            modules = self._get_modules(lib.__name__)
 
             try:
                 # Unload and then load the module...
@@ -1225,11 +1227,14 @@ class BotBase(GroupMixin[None]):
                 # if the load failed, the remnants should have been
                 # cleaned from the load_extension function call
                 # so let's load it from our old compiled library.
-                await lib.setup(self)
+                # its modules have to be back before that, since setup can import them
+                self._restore_modules(lib.__name__, modules)
+                try:
+                    await lib.setup(self)
+                except Exception:
+                    self._restore_modules(lib.__name__, {})
+                    raise
                 self.__extensions[name] = lib
-
-                # revert sys.modules back to normal and raise back to caller
-                sys.modules.update(modules)
                 raise
 
     @property

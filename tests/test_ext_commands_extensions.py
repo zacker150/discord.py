@@ -48,6 +48,17 @@ async def test_load_reload_and_unload(bot, ext):
     assert registered(bot, 'ext_a') == {}
 
 
+async def test_failed_reload_brings_the_old_version_back(bot, ext):
+    ext('ext_a.py', TWO_COGS.format(version=1))
+    await bot.load_extension('ext_a')
+    before = registered(bot, 'ext_a')
+    ext('ext_a.py', TWO_COGS.format(version=2) + '\nraise RuntimeError\n')
+    for _ in range(2):
+        assert await outcome(bot.reload_extension('ext_a')) == 'ExtensionFailed'
+        assert bot.extensions['ext_a'].VERSION == 1
+        assert registered(bot, 'ext_a') == before
+
+
 async def test_setup_and_teardown_use_other_extensions(bot, ext):
     ext('ext_b.py', EMPTY)
     ext('ext_c.py', EMPTY)
@@ -270,3 +281,31 @@ async def test_override_of_load_extension_that_waits_first(ext, gates):
     await finish(task)
     assert bot.extensions['ext_a'].VERSION == 2
     assert registered(bot, 'ext_a') == before
+
+
+# ---- a failed reload
+
+
+async def test_roll_back_uses_the_old_submodules(bot, ext):
+    """setup imports a submodule, and the new one is broken."""
+    ext('ext_p/__init__.py', 'async def setup(bot):\n    from .core import Core\n    await bot.add_cog(Core())\n')
+    ext('ext_p/core.py', 'class Core(commands.Cog):\n    version = 1\n')
+    await bot.load_extension('ext_p')
+    ext('ext_p/core.py', 'this is a syntax error')
+    assert await outcome(bot.reload_extension('ext_p')) == 'ExtensionFailed'
+    assert list(bot.extensions) == ['ext_p']
+    assert bot.cogs['Core'].version == 1
+
+
+# ---- modules
+
+
+async def test_reload_reads_submodules_again(bot, ext):
+    ext('ext_p/__init__.py', 'async def setup(bot):\n    from .cog import C\n    await bot.add_cog(C())\n')
+    ext('ext_p/cog.py', 'class C(commands.Cog):\n    version = 1\n')
+    await bot.load_extension('ext_p')
+    ext('ext_p/cog.py', 'class C(commands.Cog):\n    version = 2\n')
+    await bot.reload_extension('ext_p')
+    assert bot.cogs['C'].version == 2
+    await bot.unload_extension('ext_p')
+    assert registered(bot, 'ext_p') == {}
