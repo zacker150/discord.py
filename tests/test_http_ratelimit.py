@@ -6,8 +6,10 @@ The sections have the names of the bugs in specs/http-ratelimit/README.md.
 from __future__ import annotations
 
 import asyncio
+import collections
 import json
 import math
+import random
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any, Callable, Iterable, List, Optional
@@ -15,6 +17,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
+from discord import http as http_module
 from discord.http import HTTPClient, Route
 
 from fakes import clock
@@ -186,7 +189,7 @@ async def learn(http: Any) -> None:
 
 def token(bucket: Any) -> Any:
     """What a request holds while it uses a bucket."""
-    return bucket
+    return http_module._RatelimitToken(bucket)
 
 
 # -- ResetErrno
@@ -720,3 +723,333 @@ def test_requests_of_the_last_loop_are_gone():
     bot.run(first)
     bot.run(second, start=100)
     assert server.count(429) == 0
+
+
+# -- LimitHeaderLost
+
+
+@pytest.mark.parametrize('how', ['cancelled', 'connection lost'])
+@fake_clock
+async def test_body_never_arrives(how):
+    """The headers say "0 left". That counts even if the body doesn't arrive."""
+
+    server = Server(1)
+    http = client(server, [Trip(body=100 if how == 'cancelled' else 0)])
+    if how == 'connection lost':
+        with patch('discord.http.json_or_text', side_effect=OSError('connection lost')):
+            assert await outcome(send(http)) == 'OSError'
+    else:
+        assert await outcome(asyncio.wait_for(send(http), 0.5)) == 'TimeoutError'
+    await send(http)
+    assert server.count(429) == 0
+
+
+@fake_clock
+async def test_429_says_that_the_bucket_is_empty():
+    """Another program has used it up. After one 429 that says so, the others wait."""
+    server = Server()
+    http = client(server, then=Trip(there=0.1))
+    await send(http)
+    await asyncio.sleep(1)
+    server.others(4)
+    await asyncio.gather(send(http), send(http, 2, at=2))
+    assert server.count(429) == 1
+
+
+@pytest.mark.parametrize('is_global, when', [(True, 5)])
+@fake_clock
+async def test_429_with_two_times(is_global, when):
+    """The body says 1 s, and the headers 5 s. After a global 429 wait for both. Else one request is free after 1 s."""
+    server = Server()
+    await send(client(server, [Trip(reply=refusal(1, 0, 5, is_global=is_global))]))
+    assert server.times(None) == close(0, when)
+
+
+@fake_clock
+async def test_another_limit_that_lasts_longer():
+    """A 429 says "0 left, resets in 2 s", but also "retry after 8 s". Only that request waits for 8 s."""
+    server = Server()
+    http = client(server, [Trip(reply=refusal(8, 0, 2))])
+    await asyncio.gather(send(http, name='a'), send(http, name='b'))
+    assert server.names() == [(0, 'a'), (2, 'b'), (8, 'a')]
+
+
+@fake_clock
+async def test_global_429_for_an_empty_bucket_and_the_maximum():
+    """The maximum is 30 s, and the bucket is empty for 100 s. A global limit never raises."""
+    server = Server()
+    http = client(server, [Trip(reply=refusal(2, 0, 100, is_global=True))], maximum=30)
+    assert await outcome(send(http)) == 'ok'
+    assert now() == pytest.approx(100, abs=0.1)
+
+
+# -- RetryBeforeReset
+
+
+@fake_clock
+async def test_502_for_an_empty_bucket():
+    """It says "0 left, resets in 5 s", so it isn't retried after 1 s."""
+    server = Server()
+    await send(client(server, [Trip(reply=answer(502, 0, 5))]))
+    assert server.times(None) == close(0, 5)
+
+
+@fake_clock
+async def test_502_for_an_empty_bucket_and_the_maximum():
+    """The same, but the reset is in 600 s and the maximum is 30 s. Raise at once."""
+    server = Server()
+    assert await outcome(send(client(server, [Trip(reply=answer(502, 0, 600))], maximum=30))) == 'RateLimited'
+    assert (now(), len(server.requests)) == (0, 1)
+
+
+# -- 429s that name another bucket
+
+
+@pytest.mark.parametrize('left', [0, 3])
+@fake_clock
+async def test_429_that_names_another_bucket(left):
+    """A second limit of the route has its own bucket. The usual bucket stays, with its hash and its tokens."""
+    server = Server()
+    http = client(server, [Trip(), Trip(reply=refusal(2, left, 8, limit=4, bucket='OTHER'))])
+    await send(http)
+    bucket = http._buckets['H:1']
+    refused = start(send(http))
+    await asyncio.sleep(1)
+    assert http._bucket_hashes == {route().key: 'H'}
+    assert http._buckets['H:1'] is bucket
+    assert (bucket.limit, bucket.remaining, bucket.outgoing) == (5, 3, 1)
+    await send(http, 3)  # the other limit doesn't stop them
+    assert now() == pytest.approx(1, abs=0.01)
+    await refused
+    assert server.times()[-1] == pytest.approx(2, abs=0.01)
+
+
+@fake_clock
+async def test_429_that_names_the_first_bucket():
+    """Nobody knows the bucket of the route yet, so the one that the 429 names is the best guess."""
+    server = Server()
+    http = client(server, [Trip(reply=refusal(1, 0, 5))])
+    await send(http)
+    assert http._bucket_hashes == {route().key: 'H'}
+
+
+@fake_clock
+async def test_429_that_names_a_bucket_of_another_route():
+    """A route moves to the bucket of another route, and a 429 is the first reply to say so."""
+    server = Server()
+    trips = [Trip(), Trip(reply=answer(200, 0, 5, bucket='NEW')), Trip(reply=refusal(4, 0, 4, bucket='NEW'))]
+    http = client(server, trips, Trip(reply=answer(200, 4, 5, bucket='NEW')))
+    await send(http)
+    await send(http, kind=PINS)
+    call = start(send(http))
+    await asyncio.sleep(1)  # it was refused, and waits
+    assert set(http._bucket_hashes.values()) == {'NEW'}
+    await call
+
+
+@fake_clock
+async def test_success_that_names_another_bucket():
+    """That is a new hash, and not a second limit."""
+    http = client(Server(), [Trip(), Trip(reply=answer(200, 4, 5, bucket='NEW'))])
+    for _ in range(2):
+        await send(http)
+    assert http._bucket_hashes == {route().key: 'NEW'}
+
+
+# -- The order after a 429
+
+
+@fake_clock
+async def test_refused_requests_go_first():
+    """a, b and c get a 429. When the window ends, a asks alone. The others follow, and then those that were never sent."""
+    server = Server(3)
+    http = client(server, then=Trip(back=0.1))
+    await learn(http)
+    begin = now()
+    server.others(3)
+    await asyncio.gather(*(send(http, name=name) for name in 'abcde'))
+    names = [(round(when - begin, 1), name) for when, name in server.names() if name in 'abcde']
+    assert names == [*[(0, name) for name in 'abc'], (5.1, 'a'), (5.2, 'b'), (5.2, 'c'), (10.2, 'd'), (10.2, 'e')]
+
+
+@fake_clock
+async def test_more_refusals_go_first():
+    http = client(Server())
+    bucket = http.get_ratelimit('x')
+    order = []
+
+    async def use(name, user):
+        async with user:
+            order.append(name)
+
+    users = []
+    for name, refusals in (('new', 0), ('once', 1), ('three times', 3), ('twice', 2), ('last', 0)):
+        users.append((name, token(bucket)))
+        async with users[-1][1] as user:
+            for _ in range(refusals):
+                await user.acquire_again()
+    async with token(bucket):
+        tasks = [start(use(*user)) for user in users]
+        await asyncio.sleep(1)
+    await asyncio.gather(*tasks)
+    assert order == ['three times', 'twice', 'once', 'new', 'last']
+
+
+@pytest.mark.parametrize('what', ['slow', 'cancelled'])
+@fake_clock
+async def test_nobody_waits_long_for_the_one_that_asks(what):
+    """a asks what is left in the new window. Its reply takes 100 s, or it is cancelled. The others go after 1 s."""
+    server = Server(3)
+    http = client(server)
+    await learn(http)
+    begin = now()
+    server.others(3)
+    change_trips(http, server, [Trip()], Trip(back=100))
+    first = start(outcome(send(http, name='a')))
+    rest = start(send(http, 2, at=begin + 1))
+    await asyncio.sleep(5.5)
+    if what == 'cancelled':
+        first.cancel()
+    await asyncio.sleep(1)
+    assert [when - begin for when in server.times()[-3:]] == close(5, 6, 6)
+    await asyncio.gather(first, rest)
+
+
+@fake_clock
+async def test_new_request_waits_for_the_one_that_asks():
+    """a asks at 5.1 s, and its reply arrives at 5.2 s. b is called in between."""
+    server = Server(3)
+    http = client(server, then=Trip(back=0.1))
+    await learn(http)
+    begin = now()
+    server.others(3)
+    await asyncio.gather(send(http), send(http, at=begin + 5.15))
+    assert [when - begin for when in server.times()[-2:]] == close(5.1, 5.2)
+
+
+@fake_clock
+async def test_the_one_that_asks_is_cancelled():
+    """The bucket allows one request per window. a asks and is cancelled, and b goes at once."""
+    server = Server(1)
+    http = client(server, [Trip()], Trip(there=100))
+    server.others()
+    first, second = start(outcome(send(http))), start(outcome(send(http)))
+    await asyncio.sleep(5.5)
+    first.cancel()
+    await asyncio.sleep(0.01)
+    assert http._buckets['H:1'].outgoing == 1
+    second.cancel()
+
+
+@fake_clock
+async def test_last_refusal():
+    """The request a has used up its tries. It leaves the first place in the next window to b."""
+    server = Server()
+    http = client(server, [Trip(reply=refusal(5, 0, 5))] * 5)
+    results = asyncio.gather(outcome(send(http, name='a')), outcome(send(http, name='b')))
+    assert await results == ['HTTPException', 'ok']
+    assert [(round(when), name) for when, name in server.names()] == [*[(i * 5, 'a') for i in range(5)], (25, 'b')]
+    assert http._buckets['H:1'].outgoing == 0
+
+
+@pytest.mark.parametrize('window, result, sent', [(20, 'ok', [0, 20]), (40, 'RateLimited', [0])])
+@fake_clock
+async def test_refused_request_and_the_maximum(window, result, sent):
+    """The maximum is 30 s. A refused request waits for 20 s, but not for 40 s."""
+    server = Server()
+    http = client(server, [Trip(reply=refusal(window, 0, window))], maximum=30)
+    assert await outcome(send(http)) == result
+    assert server.times(None) == close(*sent)
+    assert http._buckets['H:1'].outgoing == 0
+
+
+@fake_clock
+async def test_refused_request_is_cancelled():
+    """It waits for the next window and gives up. Nothing is left of it, and the next request goes on time."""
+    server = Server()
+    server.others(5)
+    http = client(server)
+    assert await outcome(asyncio.wait_for(send(http), 1)) == 'TimeoutError'
+    assert now() == pytest.approx(1)
+    await send(http)
+    assert server.times()[-1] == pytest.approx(5, abs=0.02)
+    await asyncio.sleep(1000)
+    assert http._buckets['H:1'].is_inactive()
+
+
+@fake_clock
+async def test_refused_request_and_a_second_bucket():
+    """The route changes back and forth between two buckets. The window of the other one ends first. That is no reason to go."""
+    server = Server()
+    http = client(server)
+    await learn(http)
+    begin = now()
+    trips = [Trip(back=0.1, reply=refusal(4, 0, 4)), Trip(back=0.2, reply=answer(200, 4, 1, bucket='OTHER'))]
+    change_trips(http, server, trips)
+    await send(http, 2)
+    assert [when - begin for when in server.times(None)[-3:]] == close(0, 0, 4)
+
+
+@fake_clock
+async def test_slow_body_of_a_429():
+    """The body arrives after the window. It says nothing about the next one: b still asks alone."""
+    server = Server(3)
+    http = client(server, then=Trip(back=0.5))
+    await learn(http)
+    begin = now()
+    server.others(3)
+    change_trips(http, server, [Trip(back=0.5, body=5.2)], Trip(back=0.5))
+    tasks = [start(send(http, name=name)) for name in 'a']
+    await asyncio.sleep(1)
+    await asyncio.gather(*tasks, *(send(http, name=name) for name in 'bcd'))
+    sent = [(round(when - begin, 1), name) for when, name in server.names() if name in 'abcd']
+    assert sent[:3] == [(0, 'a'), (5.5, 'b'), (6, 'a')]
+    assert server.count(429) == 1
+
+
+def shaky(seed: Any, lowest: float, highest: float) -> Iterable[Trip]:
+    rnd = random.Random(seed)
+    while True:
+        yield Trip(there=rnd.uniform(lowest, highest), back=rnd.uniform(lowest, highest))
+
+
+@pytest.mark.parametrize(
+    'programs, lowest, highest, calls, limit',
+    [(2, 0.02, 0.06, 30, 5), (3, 0.02, 0.06, 12, 5), (3, 0.05, 0.3, 12, 5), (4, 0.02, 0.06, 12, 5), (2, 0.02, 0.022, 12, 1)],
+)
+def test_several_programs(programs, lowest, highest, calls, limit):
+    """Each limiter hands out the whole bucket, so there are 429s. But every call gets through within five tries."""
+
+    async def main(seed):
+        server = Server(limit)
+        clients = [client(server, shaky(f'{seed} {i}', lowest, highest)) for i in range(programs)]
+        results = await asyncio.gather(*(outcome(send(http)) for http in clients for _ in range(calls)))
+        assert collections.Counter(results) == {'ok': programs * calls}
+
+    for seed in range(8):
+        clock.run(main(seed), patch_time=False)
+
+
+@fake_clock
+async def test_new_requests_get_their_turn():
+    """Two programs use one bucket all the time. Nobody waits much longer than the bucket is overloaded."""
+    server = Server()
+    clients = [client(server, shaky(i, 0.02, 0.06)) for i in range(2)]
+    rnd = random.Random(1)
+
+    async def call(http, at):
+        await send(http, at=at)
+        return now() - at
+
+    # 0.8 requests per second for 500 s. The bucket allows 1.
+    waited = await asyncio.gather(*(call(rnd.choice(clients), rnd.uniform(0, 500)) for _ in range(400)))
+    assert max(waited) < 40
+
+
+@fake_clock
+async def test_window_changes_while_the_body_is_read():
+    """A 502 says "0 left". When its body arrives, that window is over and the next one is used up. Wait for the backoff."""
+    server = Server(2)
+    http = client(server, [Trip(), Trip(body=6, status=502)])
+    await asyncio.gather(send(http, 2), send(http, at=5.5))
+    assert server.times(None) == close(0, 0, 5.5, 7)
