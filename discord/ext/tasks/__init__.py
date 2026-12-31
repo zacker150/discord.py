@@ -790,6 +790,10 @@ class Loop(Generic[LF]):
         .. versionchanged:: 2.8
             This now also adjusts the wait for the first iteration.
 
+        .. versionchanged:: 2.8
+            Switching to a shorter interval no longer runs the iterations that the
+            new interval would have had in the past.
+
         .. versionadded:: 1.2
 
         Parameters
@@ -820,6 +824,9 @@ class Loop(Generic[LF]):
             ``time`` parameter was passed in conjunction with relative time parameters.
         """
 
+        running = self.is_running()
+        was_relative = running and self._is_relative_time()
+
         if time is MISSING:
             seconds = seconds or 0
             minutes = minutes or 0
@@ -841,17 +848,24 @@ class Loop(Generic[LF]):
 
         # A timer that has fired is about to wake up the loop for the iteration that is due.
         # The one after it uses the new interval.
-        if not self.is_running() or (self._handle and self._handle.done()):
+        if not running or (self._handle and self._handle.done()):
             return
 
         now = datetime.datetime.now(datetime.timezone.utc)
         if self._handle and self._next_iteration is not None and self._next_iteration <= now:
             pass  # the same, but the timer is late
-        elif self._is_explicit_time() or self._last_iteration is not MISSING:
+        elif self._is_explicit_time():
             self._next_iteration = self._get_next_sleep_time()
         else:
-            # The first iteration of an interval is due at once
-            self._next_iteration = now
+            # The new interval must not add iterations in the past. Those that
+            # the loop already had to catch up on are kept.
+            earliest = now
+            if was_relative and self._next_iteration is not None:
+                earliest = min(now, self._next_iteration)
+            if self._last_iteration is MISSING:
+                self._next_iteration = earliest
+            else:
+                self._next_iteration = max(earliest, self._get_next_sleep_time())
 
         if self._handle:
             # the loop is sleeping, recalculate based on new interval
