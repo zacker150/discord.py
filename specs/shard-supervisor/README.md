@@ -279,56 +279,57 @@ python repro/stress.py 60      (random failures and user calls on the library he
 
 | Config | What is fixed | Result | Distinct states | Time |
 | --- | --- | --- | --- | --- |
-| `ShardSupervisor.cfg` | all fixed, 1 shard, 1 user call | no error | 5,892 (all) | 1 min 15 s |
-| `NoReconnect.cfg` | the same with `reconnect=False` | no error | 6,661 (all) | 1 min 30 s |
-| `TwoShards.cfg` | all fixed, 2 shards, of which 1 may fail forever | no error | 40,697 (all) | 2 min 27 s |
-| `Reopen.cfg` | all fixed, 1 shard, close, clear and start again; liveness only of `ShardsComeBack` | no error | 106,692 (all) | 35 min 8 s |
-| `ReopenCloses.cfg` | the same, only `CloseEndsConnect` | no error | 106,692 (all) | 91 min 35 s |
-| `ReopenSafety.cfg` | the same with 1 user call, safety only | no error | 1,361,560 (all) | 11 min 59 s |
-| `TwoUsersSafety.cfg` | all fixed, 1 shard, 2 user calls, safety only | no error | 23,675 (all) | 13 s |
-| `TwoShardsSafety.cfg` | all fixed, 2 shards, 1 user call, safety only | no error | 511,826 (all) | 3 min 58 s |
-| `UserCallsHang.cfg` | all fixed, 1 shard, 1 user call that may stop forever; only liveness | no error | 5,892 (all) | 18 s |
-| `Coverage.cfg` | nothing fixed, 1 shard, 1 user call, checks only `TypeOK` | no error | 1,451,365 (all) | 4 min 37 s |
-| `AsWritten.cfg` | nothing fixed, 2 shards, 1 user call | `FailuresArePaced` fails | 26 | 7 s |
-| `BackoffInSupervisor.cfg` | all but this one | `NobodyWaitsForAnothersBackoff` fails | 2,355 | 11 s |
-| `CancelledCallLosesShard.cfg` | all but this one | `ShardsComeBack` fails | 5,812 | 15 s |
-| `CancelledCloseStopsHalfway.cfg` | all but this one | `CloseEndsConnect` fails | 800 | 9 s |
-| `CancelledDisconnect.cfg` | all but this one | `NoOrphans` fails | 115 | 6 s |
-| `ClearDuringClose.cfg` | all but this one | `OpenClientWorks` fails | 392 | 6 s |
-| `CloseStopsOnError.cfg` | all but this one | `CloseEndsConnect` fails | 1,132 | 8 s |
-| `CloseWaitsForItself.cfg` | all but this one | `CloseFinishes` fails | 1,112 | 9 s |
-| `ConcurrentConnects.cfg` | all but this one | `OneSocketPerShard` fails | 1,387 | 7 s |
-| `DeadResumeUrl.cfg` | all but this one | `ShardsComeBack` fails | 588 | 8 s |
-| `ErrorAfterClose.cfg` | all but this one | `NoSelfInflictedStop` fails | 2,365 | 8 s |
-| `HiddenError.cfg` | all but this one | `NoHiddenError` fails | 375 | 7 s |
-| `LaunchIgnoresClose.cfg` | all but this one | `CloseEndsConnect` fails | 854 | 16 s |
-| `LaunchRecursion.cfg` | all but this one | `NoSelfInflictedStop` fails | 887 | 12 s |
-| `LockWaitIgnoresClose.cfg` | all but this one, 1 user call that may stop forever | `CloseEndsConnect` fails | 5,892 | 17 s |
-| `NoBackoff.cfg` | all but this one | `FailuresArePaced` fails | 153 | 12 s |
-| `OldOpeningSurvives.cfg` | all but this one | `OldConnectIsQuiet` fails | 562 | 7 s |
-| `OldShardSurvives.cfg` | all but this one | `OldShardIsQuiet` fails | 1,737 | 11 s |
-| `OrphanConnection.cfg` | all but this one | `NoOrphans` fails | 29 | 11 s |
-| `PauseCutShort.cfg` | all but this one | `FailuresArePaced` fails | 1,653 | 8 s |
-| `QueueStarvation.cfg` | all but this one | `ShardsComeBack` fails | 47,820 | 38 s |
-| `ReconnectErrorKillsBot.cfg` | all but this one | `NoSelfInflictedStop` fails | 498 | 7 s |
-| `ReconnectFalseIgnored.cfg` | all but this one | `ReconnectFalseHolds` fails | 70 | 6 s |
-| `ResumeUrlForgotten.cfg` | all but this one | `ResumeUrlIsKept` fails | 776 | 6 s |
-| `ResumeWithoutSession.cfg` | all but this one | `ResumeHasSession` fails | 902 | 13 s |
-| `ReturnsWhileClosing.cfg` | all but this one | `ReturnMeansClosed` fails | 93 | 7 s |
-| `SessionGivenUp.cfg` | all but this one | `SessionsAreKept` fails | 524 | 6 s |
-| `SocketOpenedDuringClose.cfg` | all but this one | `NothingLeftOpen` fails | 591 | 9 s |
-| `StaleEvent.cfg` | all but this one | `DisconnectSticks` fails | 12,495 | 17 s |
-| `SwallowedCancel.cfg` | all but this one | `CancelEndsConnect` fails | 956 | 8 s |
-| `BreaksBoundsAreEnough.cfg` | nothing fixed | `BoundsAreEnough` fails | 255,305 | 49 s |
-| `BreaksCloseCalledOnce.cfg` | nothing fixed | `CloseCalledOnce` fails | 647 | 6 s |
-| `BreaksFatalErrorsEndConnect.cfg` | all but `QueueStarvation` | `FatalErrorsEndConnect` fails | 47,820 | 41 s |
-| `BreaksLaunchFinishes.cfg` | all fixed, but a launch need not ever succeed | `LaunchFinishes` fails | 854 | 8 s |
-| `BreaksOneWorkerPerShard.cfg` | nothing fixed | `OneWorkerPerShard` fails | 1,953 | 8 s |
-| `BreaksUserCallsEnd.cfg` | all fixed, but a lock need not ever be handed out | `UserCallsEnd` fails | 5,892 | 9 s |
+| `ShardSupervisor.cfg` | all fixed, 1 shard, 1 user call | no error | 5,970 (all) | 13 s |
+| `NoReconnect.cfg` | the same with `reconnect=False` | no error | 6,747 (all) | 13 s |
+| `TwoShards.cfg` | all fixed, 2 shards, of which 1 may fail forever | no error | 42,124 (all) | 28 s |
+| `Reopen.cfg` | all fixed, 1 shard, close, clear and start again; liveness only of `ShardsComeBack` | no error | 108,120 (all) | 12 min 7 s |
+| `ReopenCloses.cfg` | the same, only `CloseEndsConnect` | no error | 108,120 (all) | 25 min 54 s |
+| `ReopenSafety.cfg` | the same with 1 user call, safety only | no error | 1,379,428 (all) | 1 min 3 s |
+| `TwoUsersSafety.cfg` | all fixed, 1 shard, 2 user calls, safety only | no error | 23,978 (all) | 5 s |
+| `TwoShardsSafety.cfg` | all fixed, 2 shards, 1 user call, safety only | no error | 527,408 (all) | 24 s |
+| `UserCallsHang.cfg` | all fixed, 1 shard, 1 user call that may stop forever; only liveness | no error | 5,970 (all) | 9 s |
+| `Coverage.cfg` | nothing fixed, 1 shard, 1 user call, checks only `TypeOK` | no error | 1,451,365 (all) | 46 s |
+| `AsWritten.cfg` | nothing fixed, 2 shards, 1 user call | `FailuresArePaced` fails | 22 | 5 s |
+| `BackoffInSupervisor.cfg` | all but this one | `NobodyWaitsForAnothersBackoff` fails | 2,493 | 6 s |
+| `CancelledCallLosesShard.cfg` | all but this one | `ShardsComeBack` fails | 5,890 | 6 s |
+| `CancelledCloseStopsHalfway.cfg` | all but this one | `CloseEndsConnect` fails | 814 | 5 s |
+| `CancelledDisconnect.cfg` | all but this one | `NoOrphans` fails | 77 | 4 s |
+| `ClearDuringClose.cfg` | all but this one | `OpenClientWorks` fails | 247 | 4 s |
+| `CloseStopsOnError.cfg` | all but this one | `CloseEndsConnect` fails | 1,152 | 5 s |
+| `CloseWaitsForItself.cfg` | all but this one | `CloseFinishes` fails | 1,132 | 5 s |
+| `ConcurrentConnects.cfg` | all but this one | `OneSocketPerShard` fails | 1,026 | 5 s |
+| `DeadResumeUrl.cfg` | all but this one | `ShardsComeBack` fails | 588 | 5 s |
+| `ErrorAfterClose.cfg` | all but this one | `NoSelfInflictedStop` fails | 2,298 | 4 s |
+| `HiddenError.cfg` | all but this one | `NoHiddenError` fails | 255 | 4 s |
+| `LaunchIgnoresClose.cfg` | all but this one | `CloseEndsConnect` fails | 866 | 5 s |
+| `LaunchRecursion.cfg` | all but this one | `NoSelfInflictedStop` fails | 712 | 5 s |
+| `LockWaitIgnoresClose.cfg` | all but this one, 1 user call that may stop forever | `CloseEndsConnect` fails | 5,970 | 7 s |
+| `NoBackoff.cfg` | all but this one | `FailuresArePaced` fails | 11 | 4 s |
+| `OldOpeningSurvives.cfg` | all but this one | `OldConnectIsQuiet` fails | 456 | 5 s |
+| `OldShardSurvives.cfg` | all but this one | `OldShardIsQuiet` fails | 1,579 | 7 s |
+| `OrphanConnection.cfg` | all but this one | `NoOrphans` fails | 19 | 7 s |
+| `PauseCutShort.cfg` | all but this one | `FailuresArePaced` fails | 1,452 | 5 s |
+| `QueueStarvation.cfg` | all but this one | `ShardsComeBack` fails | 49,367 | 17 s |
+| `ReconnectErrorKillsBot.cfg` | all but this one | `NoSelfInflictedStop` fails | 326 | 5 s |
+| `ReconnectFalseIgnored.cfg` | all but this one | `ReconnectFalseHolds` fails | 18 | 5 s |
+| `ResumeUrlForgotten.cfg` | all but this one | `ResumeUrlIsKept` fails | 578 | 4 s |
+| `ResumeWithoutSession.cfg` | all but this one | `ResumeHasSession` fails | 520 | 4 s |
+| `ReturnsWhileClosing.cfg` | all but this one | `ReturnMeansClosed` fails | 78 | 5 s |
+| `SessionGivenUp.cfg` | all but this one | `SessionsAreKept` fails | 332 | 5 s |
+| `SocketOpenedDuringClose.cfg` | all but this one | `NothingLeftOpen` fails | 280 | 5 s |
+| `StaleEvent.cfg` | all but this one | `DisconnectSticks` fails | 11,785 | 6 s |
+| `SwallowedCancel.cfg` | all but this one | `CancelEndsConnect` fails | 968 | 5 s |
+| `BreaksBoundsAreEnough.cfg` | nothing fixed | `BoundsAreEnough` fails | 255,268 | 15 s |
+| `BreaksCloseCalledOnce.cfg` | nothing fixed | `CloseCalledOnce` fails | 464 | 5 s |
+| `BreaksFatalErrorsEndConnect.cfg` | all but `QueueStarvation` | `FatalErrorsEndConnect` fails | 49,367 | 20 s |
+| `BreaksLaunchFinishes.cfg` | all fixed, but a launch need not ever succeed | `LaunchFinishes` fails | 866 | 6 s |
+| `BreaksOneWorkerPerShard.cfg` | nothing fixed | `OneWorkerPerShard` fails | 1,234 | 5 s |
+| `BreaksUserCallsEnd.cfg` | all fixed, but a lock need not ever be handed out | `UserCallsEnd` fails | 5,970 | 7 s |
 
 "(all)" means that TLC visited every state the model can reach. For `Coverage.cfg`, that is every state in which no shard has
-run out of ids. A run that breaks an invariant stops there, so its number of states varies a little. All numbers are with four
-workers on a busy PC. In `Reopen.cfg` and `ReopenCloses.cfg`, nearly all the time goes into liveness.
+run out of ids. A run that breaks an invariant stops there, so its number of states varies a little. The runs without an
+error had four workers and the others two, on a busy PC. In `Reopen.cfg` and `ReopenCloses.cfg`, nearly all the time goes into
+liveness.
 
 **Every action is taken.** `Coverage.cfg` takes all but six. `SupLocks`, `SupStopsWaiting`, `UserLocks` and `SupWaited`
 only exist as fixes and are taken in `ShardSupervisor.cfg`. `Reopens` is taken in `Reopen.cfg`, and `CloseWaitsForItself`
