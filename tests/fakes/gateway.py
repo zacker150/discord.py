@@ -510,6 +510,7 @@ class Connection:
             self.version = None
         self.encoding = url.query.get('encoding', 'json')
         self.compression = url.query.get('compress')
+        self.packets = False  # `compress` in IDENTIFY
         self.open = True
         self.owed = False
         self.session: Optional[Session] = None
@@ -752,6 +753,7 @@ class Connection:
             gw.violations.append('shard order')
         gw.buckets[key] = now
         gw.started.add((shard, count))
+        self.packets = d.get('compress', False)
         self.sent.clear()
         session = self.session = Session(self, d)
         ready = dict(
@@ -1024,7 +1026,13 @@ class Wire:
             self.conn.hello = True
             self.conn.restart_timer()
         raw = json.dumps(item, separators=(',', ':'))
-        data = self.encoder.compress(raw.encode()) + self.encoder.flush(self.mode) if self.encoder else raw
+        data: Any = raw
+        if self.encoder:
+            data = self.encoder.compress(raw.encode()) + self.encoder.flush(self.mode)
+        elif self.conn.packets and item['t'] in ('READY', 'GUILD_CREATE'):
+            # Measured: each is a zlib stream of its own. Other messages stay text, a MESSAGE_CREATE up to 2,881
+            # bytes at least. Not measured: larger ones, and events that are repeated after a RESUME. They are text here.
+            data = zlib.compress(raw.encode())
         if self.socket is None:
             kind = aiohttp.WSMsgType.TEXT if isinstance(data, str) else aiohttp.WSMsgType.BINARY
             self.messages.put_nowait((aiohttp.WSMessage(kind, data, ''), item['s']))

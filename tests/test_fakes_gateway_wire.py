@@ -93,6 +93,33 @@ async def test_cleanup():
             await wire.send_str('bad')
 
 
+@pytest.mark.asyncio
+async def test_compressed_packets():
+    """Without `compress=` in the address, `compress: true` in IDENTIFY compresses READY and GUILD_CREATE, each by itself."""
+    guild = p.guild(1, channels=[p.channel(10)])
+    big = p.message(30, channel_id='10', guild_id='1', content='x' * 2000)
+    for address in ('', '?v=10&encoding=json'):
+        for compress in (True, False):
+            for memory in (True, False):
+                gw = Gateway(asyncio.get_running_loop().time, [guild], privileged=PRIVILEGED)
+                async with Server(gw) as server, aiohttp.ClientSession() as http:
+                    url = gw.url.partition('?')[0] + address
+                    socket = await (server.memory(url) if memory else http.ws_connect(url))
+                    await socket.send_str(identify(intents=1 | 1 << 9 | 1 << 15, compress=compress))
+                    await socket.send_str('{"op":1,"d":null}')
+                    await until(lambda: 1 in [m['op'] for m in gw.connections[0].received])
+                    gw.dispatch('MESSAGE_CREATE', big)
+                    await server.flush()
+                    kinds = {}
+                    for _ in range(5):
+                        raw = await message(socket)
+                        data = json.loads(zlib.decompress(raw) if isinstance(raw, bytes) else raw)
+                        kinds[data['t'] or data['op']] = type(raw)
+                    packed = bytes if compress else str
+                    assert kinds == {10: str, 'READY': packed, 'GUILD_CREATE': packed, 11: str, 'MESSAGE_CREATE': str}
+                    await socket.close()
+
+
 @WIRE
 @given(st.sampled_from(METHODS), st.lists(st.text(max_size=100), min_size=1, max_size=12), st.integers(1, 10**10))
 def test_same_wire(method, names, uid):
@@ -116,7 +143,11 @@ def test_same_wire(method, names, uid):
                     assert raw == await message(b)
                     if method == 'zlib-stream':
                         assert raw.endswith(b'\x00\x00\xff\xff')
-                    result = json.loads(decoder.decompress(raw) if method else raw)
+                    if method:
+                        raw = decoder.decompress(raw)
+                    elif isinstance(raw, bytes):
+                        raw = zlib.decompress(raw)
+                    result = json.loads(raw)
                     if method:
                         assert not decoder.eof
                     return result

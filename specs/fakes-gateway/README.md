@@ -79,7 +79,7 @@ References below use G for [Gateway](https://docs.discord.com/developers/events/
 | M3 | L What's changing, E Rate Limited `retry_after` | Empty query and zero limit once per bot and guild per 30 seconds. Return RATE_LIMITED with opcode 8, seconds, guild and valid nonce. | schema, test |
 | V1 | E Update Voice State `channel_id` | Require a guild owned by the shard, nullable channel and mute and deaf booleans. Ignore unknown guilds. Placements or a callback supply events. Diagnose their absence. | test |
 | A1 | E Request Soundboard Sounds, Request Channel Info `fields` | Soundboard enumeration and channel status or start time queries. | not checked, opcodes 31 and 43 are refused as not modelled |
-| Z1 | G Payload Compression `compress` | Optional independent zlib packets for JSON. | not checked, the client uses transport compression and the fake declines optional per-packet compression |
+| Z1 | G Payload Compression `compress` | Optional independent zlib packets for JSON. | test. The docs don't say which messages are compressed. [Measured](../discord-behaviour.md#close-codes-and-payloads): READY and GUILD_CREATE. The fake sends everything else as text, also where nothing was measured |
 | Z2 | G Transport Compression `Z_SYNC_FLUSH` | Per-connection zlib stream with flush suffix. | fuzz |
 | Z3 | G Transport Compression `zstd-stream` | One packet per message, persistent context, no frame end. | fuzz |
 | N1 | G Connecting, Disconnecting, E Reconnect | Discovery and client URL cache lifetime, greater disconnect probability on the initial URL, exact reconnect delay, client retry policy, heartbeat jitter distribution and handling of missing ACKs. | not checked, client scheduling and network behavior |

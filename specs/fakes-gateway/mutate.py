@@ -161,6 +161,10 @@ CASES = [
     ('M3', 'members', 'retry_after=float(until - now)', 'retry_after=0.0'),
     ('V1', 'other_requests', 'self.gateway.voice(d)', '[]'),
     ('V1', 'other_requests', "return self.invalid('voice')", 'return None'),
+    ('Z1', 'compressed_packets', 'data = zlib.compress(raw.encode())', 'pass'),
+    ('Z1', 'compressed_packets', 'elif self.conn.packets and item', 'elif item'),
+    ('Z1', 'compressed_packets', "self.conn.packets and item['t'] in ('READY', 'GUILD_CREATE')", 'self.conn.packets'),
+    ('Z1', 'compressed_packets', "('READY', 'GUILD_CREATE')", "('READY',)"),
     ('Z2', 'same_wire', 'zlib.Z_SYNC_FLUSH', 'zlib.Z_FINISH'),
     ('Z3', 'same_wire', 'self.encoder.FLUSH_BLOCK', 'self.encoder.FLUSH_FRAME'),
     ('S2', 'identity', 'session_id=session.id', "session_id='bogus'"),
@@ -247,6 +251,7 @@ def check(source, name):
     exec(compile(source, str(SOURCE), 'exec'), module.__dict__)
     wire = name in (
         'same_wire',
+        'compressed_packets',
         'threshold',
         'delivered_cursor',
         'yield_memory',
