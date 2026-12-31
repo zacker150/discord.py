@@ -1333,6 +1333,20 @@ async def test_failed_load_leaves_no_submodules_in_packages_that_stay(bot, ext, 
     assert bot.extensions['ext_p'].good.VALUE == 2
 
 
+async def test_failed_load_keeps_the_attribute_of_a_module_that_stays(bot, ext):
+    """ext_p.parts gets its attribute "child" back during the load. That module was imported before, so both stay."""
+    ext('ext_p/__init__.py', '')
+    ext('ext_p/parts/__init__.py', '')
+    ext('ext_p/parts/child.py', '')
+    child = importlib.import_module('ext_p.parts.child')
+    parts = sys.modules['ext_p.parts']
+    del parts.child
+    ext('ext_p/__init__.py', 'from . import parts\nfrom .parts import child\nparts.child = child\nraise RuntimeError\n')
+    assert await outcome(bot.load_extension('ext_p')) == 'ExtensionFailed'
+    assert sys.modules['ext_p.parts.child'] is child
+    assert getattr(parts, 'child', None) is child
+
+
 async def test_reload_reads_submodules_again(bot, ext):
     ext('ext_p/__init__.py', 'async def setup(bot):\n    from .cog import C\n    await bot.add_cog(C())\n')
     ext('ext_p/cog.py', 'class C(commands.Cog):\n    version = 1\n')
