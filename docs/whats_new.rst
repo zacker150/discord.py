@@ -52,6 +52,9 @@ validated for DAVE and emits a warning at import.
   DAVE is negotiated but not ready, counting them in ``_dave_frames_dropped``
   and logging once per readiness gap. Frames are not buffered; consumers should
   wait for readiness before starting playback. Version 0 retains plaintext audio.
+- Connect to voice on Linux and macOS when the process has more than a thousand
+  open files and connections. The thread that reads voice packets could not watch
+  such a socket, and kept a CPU core busy.
 - Keep reconnecting to voice until it works or someone else disconnects the
   client, instead of giving up on the first error that isn't a timeout. A voice
   server crash (4015) reconnects from scratch, because the resume never finished.
