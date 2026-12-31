@@ -142,6 +142,16 @@ Three simpler fixes are wrong:
 - `mapping.setdefault` after the factory. It can keep an entry that expired while the factory was awaited. `mutations.py`
   shows it.
 
+## The library with the fixes
+
+`tests/test_ext_commands_limits.py` tests each fix with a real `Bot` and fake events.
+`tests/test_ext_commands_end_to_end.py` logs a `Bot` in to a fake Discord on 127.0.0.1. Run them from the root of the
+repository with `python -m pytest tests`.
+
+### Behavior that differs from `6a4a72e4`
+
+- Waiting commands run in the order they came. A new one does not get a free slot before them.
+
 ## Looked like bugs, but aren't
 
 - **Cancelling a woken waiter** does not lose the wake-up. The `except` block in `_Semaphore.acquire` wakes the next one.
