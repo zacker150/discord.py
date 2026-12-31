@@ -45,7 +45,7 @@ from .utils import MISSING
 
 from .enums import Status
 
-from typing import TYPE_CHECKING, Any, Callable, Tuple, Type, Optional, List, Dict
+from typing import TYPE_CHECKING, Any, Callable, Coroutine, Tuple, Type, Optional, List, Dict
 
 if TYPE_CHECKING:
     from typing_extensions import Unpack
@@ -109,6 +109,7 @@ class Shard:
         self._disconnect: bool = False
         self._reconnect = client._reconnect
         self._backoff: ExponentialBackoff = ExponentialBackoff()
+        # Reads the connection, or waits before the next attempt
         self._task: Optional[asyncio.Task] = None
         self._handled_exceptions: Tuple[Type[Exception], ...] = (
             OSError,
@@ -124,8 +125,11 @@ class Shard:
         # DiscordWebSocket.shard_id is set in the from_client classmethod
         return self.ws.shard_id  # type: ignore
 
+    def _start_task(self, coro: Coroutine[Any, Any, None]) -> None:
+        self._task = asyncio.create_task(coro)
+
     def launch(self) -> None:
-        self._task = self._client.loop.create_task(self.worker())
+        self._start_task(self.worker())
 
     def _cancel_task(self) -> None:
         if self._task is not None and not self._task.done():
@@ -205,15 +209,19 @@ class Shard:
             coro = DiscordWebSocket.from_client(self._client, shard_id=self.id, **params)
             self.ws = await asyncio.wait_for(coro, timeout=60.0)
         except ReconnectWebSocket as e:
-            await self._handle_reconnect(e)
+            retry = self._handle_reconnect(e)
         except self._handled_exceptions as e:
-            await self._handle_disconnect(e)
+            retry = self._handle_disconnect(e)
         except asyncio.CancelledError:
             return
         except Exception as e:
             self._queue_put(EventItem(EventType.terminate, self, e))
+            return
         else:
-            self.launch()
+            retry = self.worker()
+
+        # Neither the caller nor the other shards wait for this
+        self._start_task(retry)
 
     async def reidentify(self, exc: ReconnectWebSocket) -> None:
         self._dispatch('disconnect')

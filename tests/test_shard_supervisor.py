@@ -19,9 +19,10 @@ from discord import app_commands
 from discord.backoff import ExponentialBackoff
 
 from fakes import clock, http
+from fakes.clock import settle
 from fakes.gateway import Gateway, Plan, Server
 
-IDENTIFY, RESUME, RECONNECT = 2, 6, 7
+IDENTIFY, RESUME, RECONNECT, INVALID_SESSION = 2, 6, 7, 9
 
 DEFAULT, RESUME_URL = '/gw', '/resume'
 
@@ -402,6 +403,59 @@ async def test_user_call_that_is_dropped_before_hello_is_repeated(world, call):
     await world.connection(4, login=True)
     await up(world, client, 0, 1, task=task)
     await closed(client, task)
+
+
+# BackoffInSupervisor: the pause of one shard holds up all others, and the end of start()
+
+
+async def with_a_shard_in_a_pause(world):
+    """Shard 1 waits before its next attempt."""
+    client, task = await started(world)
+    world.delay = 1000.0
+    world.server.plans.extend([Plan(refuse=0)])
+    await world.connections[1].abort()
+    await until(lambda: 'pause' in world.history, 'a pause')
+    await settle()
+    return client, task
+
+
+@pytest.mark.asyncio
+async def test_pause_of_one_shard_does_not_delay_another(world):
+    client, task = await with_a_shard_in_a_pause(world)
+    await send(world.connections[0], RECONNECT)
+    await world.connection(3, login=True)
+    await up(world, client, 0, task=task)
+    assert world.history.count('pause') == 1
+    assert client.get_shard(1).is_closed()
+    await closed(client, task)
+
+
+@pytest.mark.asyncio
+async def test_close_ends_the_pause_of_a_shard(world):
+    client, task = await with_a_shard_in_a_pause(world)
+    await closed(client, task)
+
+
+@pytest.mark.parametrize('error', [None, OSError('no network')], ids=['cut off', 'raises'])
+@pytest.mark.asyncio
+async def test_attempt_that_fails_after_close_leaves_no_pause_behind(world, error):
+    client, task = await started(world)
+    gate = client.held[0] = world.gate()
+
+    async def hook(shard_id, *, initial=False):
+        await gate.wait()
+        if error is not None:
+            raise error
+
+    client.before_identify_hook = hook
+    world.delay = 1000.0
+    await send(world.connections[0], INVALID_SESSION, False)
+    await gate.reached()
+    await close(client)
+    gate.set()
+    await ended(task, 'start() to return')
+    await settle()
+    assert 'pause' not in world.history
 
 
 # ResumeUrlForgotten: a session that was resumed at the default gateway never goes back to its resume URL
