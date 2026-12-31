@@ -409,6 +409,8 @@ async def test_client_in_memory(shards):
     await gateway.cleanup()
     assert loop.time() > 3600
     assert {'GET /users/@me', 'POST /channels/2/messages'} <= {f'{r.method} {r.path}' for r in rest.requests}
+    with pytest.raises(AssertionError, match='Unused plans'), memory(rest):
+        rest.plans.append(Fault(500))
 
 
 @clock.fake_clock
@@ -1296,6 +1298,7 @@ def test_fault_for_one_route():
     assert call(rest, HOOK, 'POST', {'content': 'x'})[0] == 502
     assert call(rest, HOOK, 'POST', {'content': 'x'})[0] == 204
     rest.assert_clean()
+    assert not Fault(only=('GET', '/users')).fits('GET', '/users/@me')
 
 
 def test_slow_server():

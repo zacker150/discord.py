@@ -961,6 +961,15 @@ async def test_pause():
         assert wire.conn.session
         await wire.close()
 
+    server = Server(Gateway(time.monotonic))
+    client = discord.Client(intents=discord.Intents.none(), guild_ready_timeout=0)
+    async with server:
+        async with server.running(client):
+            await asyncio.wait_for(until(client.is_ready), 10)
+            server.wires[-1].pause()
+            leaving = time.monotonic()
+        assert time.monotonic() - leaving < 5  # aiohttp waits 10 seconds for the answer to a close frame
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('memory', [True, False])

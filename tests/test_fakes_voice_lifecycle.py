@@ -811,6 +811,18 @@ async def test_link_seen(memory):
         link.end(4015)
         await asyncio.wait_for(link.seen(), 5)
 
+    async with VoiceServer(memory=memory) as s:
+        s.place.join(100)
+        ws = await s.connect('wss://' + s.endpoint + '/?v=8')
+        waiting = asyncio.ensure_future(s.links[-1].seen())
+        assert not (await asyncio.wait({waiting}, timeout=0.05))[0]
+        assert json.loads((await ws.receive()).data)['op'] == 8
+        reading = asyncio.ensure_future(ws.receive())
+        await asyncio.wait_for(waiting, 5)
+        assert not reading.done()
+        reading.cancel()
+        await ws.close()
+
 
 def test_dropped_session():
     """Voice Close Event Codes, 4014: 'the main gateway session was dropped'."""
