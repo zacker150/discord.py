@@ -19,20 +19,7 @@ import pytest
 import pytest_asyncio
 
 from fakes.clock import settle, wall
-from limits_application import BOT, CATEGORY_A, CATEGORY_B, HIGH_ROLE, LOW_ROLE, Application, World
-from fake_discord import (
-    CATEGORY_A,
-    CATEGORY_B,
-    CHANNEL,
-    HIGH_ROLE,
-    LOW_ROLE,
-    NOW,
-    THREAD,
-    FakeBot,
-    message_data,
-    seconds,
-    settle,
-)
+from limits_application import BOT, CATEGORY_A, CATEGORY_B, HIGH_ROLE, LOW_ROLE, Application, World, sent
 
 BucketType = commands.BucketType
 
@@ -3501,7 +3488,7 @@ def add_limited(bot, kind, check=None):
         @bot.command()
         @commands.cooldown(1, 60, BucketType.user)
         async def work(ctx):
-            accepted.append(seconds(ctx.message))
+            accepted.append(sent(ctx.message))
 
         if check:
             work.add_check(lambda ctx: check(ctx.message))
@@ -3511,7 +3498,7 @@ def add_limited(bot, kind, check=None):
         @app_commands.checks.cooldown(1, 60)
         @app_commands.check(check or (lambda interaction: True))
         async def work(interaction):
-            accepted.append(seconds(interaction))
+            accepted.append(sent(interaction))
 
     return accepted
 
@@ -3522,7 +3509,7 @@ def add_dynamic(bot, kind):
 
     def factory(source):
         source = source if kind == 'slash' else source.message
-        made.append(commands.Cooldown(1, 10 if seconds(source) == 0 else 60))
+        made.append(commands.Cooldown(1, 10 if sent(source) == 0 else 60))
         return made[-1]
 
     if kind == 'text':
@@ -3530,14 +3517,14 @@ def add_dynamic(bot, kind):
         @bot.command()
         @commands.dynamic_cooldown(factory, BucketType.user)
         async def work(ctx):
-            accepted.append(seconds(ctx.message))
+            accepted.append(sent(ctx.message))
 
     else:
 
         @bot.tree.command(description='...')
         @app_commands.checks.dynamic_cooldown(factory)
         async def work(interaction):
-            accepted.append(seconds(interaction))
+            accepted.append(sent(interaction))
 
     return accepted, made
 
@@ -3548,7 +3535,7 @@ async def test_refused_use_does_not_keep_an_expired_dynamic_cooldown(kind):
     bot = await FakeBot.create()
     accepted, _ = add_dynamic(bot, kind)
     for at in (0, 9, 11, 25, 70, 72):
-        await invoke(bot, kind, 'work', 1, at=NOW + at)
+        await invoke(bot, kind, 'work', 1, at=at)
     assert accepted == [0, 11, 72]
 
 
@@ -3557,39 +3544,39 @@ async def test_refused_use_does_not_keep_an_expired_dynamic_cooldown(kind):
 async def test_use_after_a_reset_gets_a_new_dynamic_cooldown(kind):
     bot = await FakeBot.create()
     accepted, made = add_dynamic(bot, kind)
-    await invoke(bot, kind, 'work', 1, at=NOW)
+    await invoke(bot, kind, 'work', 1, at=0)
     made[0].reset()
     for at in (3, 20):
-        await invoke(bot, kind, 'work', 1, at=NOW + at)
+        await invoke(bot, kind, 'work', 1, at=at)
     assert accepted == [0, 3]
     assert [cooldown.per for cooldown in made] == [10, 60]
 
 
 @pytest.mark.asyncio
-async def test_reset_for_a_message_without_a_cooldown_ends_the_old_one(monkeypatch):
-    monkeypatch.setattr('discord.ext.commands.cooldowns.time', SimpleNamespace(time=lambda: NOW + 12))
+async def test_reset_for_a_message_without_a_cooldown_ends_the_old_one():
     bot = await FakeBot.create()
     accepted, ready = [], asyncio.Event()
 
     def factory(ctx):
-        return None if seconds(ctx.message) == 12 else commands.Cooldown(1, 10)
+        return None if sent(ctx.message) == 12 else commands.Cooldown(1, 10)
 
     @bot.command()
     @commands.dynamic_cooldown(factory, BucketType.user)
     async def work(ctx):
-        accepted.append(seconds(ctx.message))
+        accepted.append(sent(ctx.message))
 
     @work.add_check
     async def check(ctx):
-        if seconds(ctx.message) == 5:
+        if sent(ctx.message) == 5:
             await ready.wait()
         return True
 
     # The refused use of second 4 makes the limiter keep the cooldown until second 14
     for at in (0, 4, 5):
-        await invoke(bot, 'text', 'work', 1, at=NOW + at)
-    data = message_data('!work', 1, at=NOW + 12)
-    message = discord.Message(state=bot._connection, channel=bot.get_channel(CHANNEL), data=data)
+        await invoke(bot, 'text', 'work', 1, at=at)
+    bot.app.wait_until(12)
+    data = bot.app.message_data('!work', 1, at=12)
+    message = discord.Message(state=bot._connection, channel=bot.get_channel(int(data['channel_id'])), data=data)
     work.reset_cooldown(await bot.get_context(message))
     ready.set()
     await settle()
@@ -3622,8 +3609,8 @@ async def test_cooldowns_that_are_long_over_are_not_kept(kind):
         @app_commands.checks.dynamic_cooldown(factory)
         async def work(interaction): ...
 
-    await invoke(bot, kind, 'work', 1, at=NOW)
-    await invoke(bot, kind, 'work', 2, at=NOW + 200)
+    await invoke(bot, kind, 'work', 1, at=0)
+    await invoke(bot, kind, 'work', 2, at=200)
     gc.collect()
     assert [cooldown() is None for cooldown in made] == [True, False]
 
@@ -3636,15 +3623,15 @@ async def test_use_of_somebody_else_does_not_end_the_cooldown_for_a_use_that_wai
     ready = asyncio.Event()
 
     async def check(source):
-        if seconds(source) == 59:
+        if sent(source) == 59:
             await ready.wait()
         return True
 
     accepted = add_limited(bot, kind, check)
     for at in earlier:
-        await invoke(bot, kind, 'work', 1, at=NOW + at)
-    await invoke(bot, kind, 'work', 1, at=NOW + 59)
-    await invoke(bot, kind, 'work', 2, at=NOW + other)
+        await invoke(bot, kind, 'work', 1, at=at)
+    await invoke(bot, kind, 'work', 1, at=59)
+    await invoke(bot, kind, 'work', 2, at=other)
     # The use of second 59 goes on only now
     ready.set()
     await settle()
@@ -3658,16 +3645,16 @@ async def test_late_old_message_does_not_end_the_cooldown(kind):
     slow = asyncio.Event()
 
     async def check(source):
-        if seconds(source) == 0:
+        if sent(source) == 0:
             await slow.wait()
         return True
 
     accepted = add_limited(bot, kind, check)
-    await invoke(bot, kind, 'work', 1, at=NOW)
-    await invoke(bot, kind, 'work', 1, at=NOW + 50)
+    await invoke(bot, kind, 'work', 1, at=0)
+    await invoke(bot, kind, 'work', 1, at=50)
     slow.set()
     await settle()
-    await invoke(bot, kind, 'work', 1, at=NOW + 61)
+    await invoke(bot, kind, 'work', 1, at=61)
     assert accepted == [50]
 
 
@@ -3681,7 +3668,7 @@ async def test_message_that_waited_is_measured_by_the_time_it_was_sent():
     async def work(ctx):
         await bot.body(ctx)
 
-    await invoke(bot, 'text', 'work', 1, at=NOW)
-    await invoke(bot, 'text', 'work', 2, at=NOW + 1)
+    await invoke(bot, 'text', 'work', 1, at=0)
+    await invoke(bot, 'text', 'work', 2, at=1)
     await end(bot, 1)
     assert bot.error_types == [commands.CommandOnCooldown]
