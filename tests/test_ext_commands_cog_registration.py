@@ -601,6 +601,52 @@ async def test_group_cog_with_hybrid_commands(bot):
     assert registered(bot) == {}
 
 
+# ---- two operations at once
+
+
+async def test_add_cog_is_refused_while_an_override_removes_the_old_cog(bot, gates):
+    class Same(commands.Cog):
+        async def cog_unload(self):
+            if 'unload' in gates.hold:
+                await gates.wait('unload')
+
+        @commands.Cog.listener()
+        async def on_x(self): ...
+
+    await bot.add_cog(Same())
+    gates.hold = {'unload'}
+    first = await gates.start(bot.add_cog(Same(), override=True))
+    second = await outcome(bot.add_cog(Same()))
+    gates.hold = set()
+    gates.release('unload')
+    assert (await outcome(first), second) == ('ok', 'ClientException')
+    await bot.remove_cog('Same')
+    assert registered(bot) == {}
+
+
+async def test_second_add_cog_with_the_same_name_is_refused(bot, gates):
+    """If both succeeded, then the checks and listeners of one could never be removed."""
+
+    class Same(commands.Cog):
+        async def cog_load(self):
+            await gates.wait('load')
+
+        async def bot_check(self, ctx):
+            return False
+
+        @commands.Cog.listener()
+        async def on_x(self): ...
+
+    first = await gates.start(bot.add_cog(Same()))
+    second = await gates.start(bot.add_cog(Same()))
+    third = await gates.start(bot.add_cog(Same(), override=True))
+    gates.release('load')
+    assert [await outcome(task) for task in (first, second, third)] == ['ok', 'ClientException', 'ClientException']
+    await bot.remove_cog('Same')
+    assert registered(bot) == {}
+    await bot.add_cog(Same())
+
+
 # ---- the arguments guild and guilds
 
 

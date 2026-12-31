@@ -193,6 +193,8 @@ Extensions and cogs:
   ``cog_load`` fails or is cancelled.
 - |commands| Remove the slash command group of a :class:`.ext.commands.GroupCog` with the cog.
   A command with the name of the cog was removed instead.
+- |commands| Refuse to add a cog while another one with the same name is being added. Both
+  calls could succeed, and then the listeners of one could never be removed.
 
 The fork requires Python 3.10 or newer and validates CI on Python 3.14.
 Install the ``voice`` extra for DAVE support. Free-threaded Python is not yet

@@ -198,6 +198,26 @@ async def test_extension_may_not_use_its_own_name(bot, ext, gates):
     ]
 
 
+async def test_cog_may_not_add_itself_while_it_is_added(bot, ext, gates):
+    ext(
+        'ext_a.py',
+        """
+        class One(commands.Cog):
+            def __init__(self, bot): self.bot = bot
+            async def cog_load(self):
+                gates.calls += 1
+                if gates.calls > 5: return  # it would never end
+                try: await self.bot.add_cog(One(self.bot))
+                except Exception as e: gates.log.append(type(e).__name__)
+        async def setup(bot): await bot.add_cog(One(bot))
+        """,
+    )
+    await bot.load_extension('ext_a')
+    assert gates.log == ['ClientException']
+    await bot.unload_extension('ext_a')
+    assert registered(bot, 'ext_a') == {}
+
+
 async def test_setup_may_not_load_its_own_name_during_a_reload(bot, ext, gates):
     ext('ext_a.py', EMPTY)
     await bot.load_extension('ext_a')
