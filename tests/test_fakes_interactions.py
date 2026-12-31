@@ -1462,7 +1462,9 @@ def test_shared_ids():
 
 def test_ids_keep_their_time():
     ids = Ids()
-    assert [int(ids(at)) >> 22 for at in (5, 5, 6, 5)] == [int(payloads.snowflake(1700000000 + at)) >> 22 for at in (5, 5, 6, 5)]
+    assert [int(ids(at)) >> 22 for at in (5, 5, 6, 5)] == [
+        int(payloads.snowflake(1700000000 + at)) >> 22 for at in (5, 5, 6, 5)
+    ]
     assert len({ids(at) for at in (5, 6, 5, 6)}) == 4
     # A millisecond has 2**22 IDs. The next one would have the timestamp of the following millisecond.
     api = Interactions()

@@ -1086,7 +1086,10 @@ def test_publish():
     assert 'member' not in publish('MESSAGE_CREATE', p.message(9, channel_id='6', webhook_id='1'))
     assert publish('MESSAGE_CREATE', p.message(9, channel_id='6', tts=True))['tts'] is True
     assert publish('MESSAGE_UPDATE', p.message(9, channel_id='6', tts=True))['tts'] is False
-    for name, message in (('MESSAGE_CREATE', p.message(9, channel_id='8')), ('MESSAGE_DELETE', dict(id='9', channel_id='8'))):
+    for name, message in (
+        ('MESSAGE_CREATE', p.message(9, channel_id='8')),
+        ('MESSAGE_DELETE', dict(id='9', channel_id='8')),
+    ):
         assert publish(name, message) == message  # a DM
     gw.check()
 

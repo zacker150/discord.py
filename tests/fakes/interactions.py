@@ -89,8 +89,7 @@ def localized(data, field, maximum, slash=False):
         string(value, maximum, 1)
         if slash:
             check(
-                value == value.lower()
-                and all(NAME_EXTRA.match(c) or unicodedata.category(c)[0] in 'LN' for c in value),
+                value == value.lower() and all(NAME_EXTRA.match(c) or unicodedata.category(c)[0] in 'LN' for c in value),
                 'Invalid slash name',
             )
     if translations:
