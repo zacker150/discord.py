@@ -275,7 +275,83 @@ async def resume(bot, other, rest, server):
             await bot.go(None)
 
 
-PARTS = {f.__name__: f for f in (moves, socket, resume)}
+async def session(bot, other, rest, server):
+    """Which of session ID, token and endpoint change when a bot moves? The same number means the same value."""
+    known = collections.defaultdict(list)
+
+    def number(kind, value):
+        if value not in known[kind]:
+            known[kind].append(value)
+        return f'{kind} {known[kind].index(value) + 1}'
+
+    login = next(d for _, _, name, d in bot.gateway.log if name == 'READY')['session_id']
+    async with channels(rest, server, 'v1', 'v2', 'v3', kind=2) as (one, two, three):
+        await rest('PATCH', f'/channels/{three}', {'rtc_region': 'rotterdam'})
+        for label, by_request, change in (
+            ('join', False, {'channel_id': one}),
+            ('move', False, {'channel_id': two}),
+            ('move to another region', False, {'channel_id': three}),
+            ('moved by request', True, {'channel_id': one}),
+            ('moved by request to another region', True, {'channel_id': three}),
+            ('mute', False, {'channel_id': three, 'self_mute': False}),
+            ('leave', False, {'channel_id': None}),
+            ('join again', False, {'channel_id': one}),
+            ('disconnected by request', True, {'channel_id': None}),
+            ('join after that', False, {'channel_id': two}),
+            ('leave', False, {'channel_id': None}),
+        ):
+            start = time.monotonic()
+            if by_request:
+                await rest('PATCH', f'/guilds/{server}/members/{bot.gateway.me}', change)
+            else:
+                await bot.gateway.send(4, {'guild_id': server, 'self_mute': True, 'self_deaf': True} | change)
+            await asyncio.sleep(3)
+            seen = []
+            for t, _, name, d in bot.gateway.log:
+                if t >= start and name == 'VOICE_STATE_UPDATE' and d['user_id'] == bot.gateway.me:
+                    seen.append(f'state after {t - start:.2f} s, {number("session", d["session_id"])}')
+                    seen[-1] += ' (the one of the gateway)' if d['session_id'] == login else ''
+                elif t >= start and name == 'VOICE_SERVER_UPDATE':
+                    seen.append(f'server after {t - start:.2f} s, {number("token", d["token"])}')
+                    seen[-1] += f', {number("endpoint", d["endpoint"])}'
+            print(f'  {label}: {"; ".join(seen) or "nothing"}')
+
+
+async def ended(bot, other, rest, server):
+    """A gateway session ends while its bot is in a voice channel. Who hears it: a second session of the bot, the other bot?
+
+    After 4000 the session goes on. It is resumed later and closed with 1000. If that is heard, the bot was still there."""
+    listeners = {'the other session of the bot': bot.gateway, 'the other bot': other.gateway}
+
+    async def heard(start, wait=5):
+        await asyncio.sleep(wait)
+        found = [
+            f'{who} after {t - start:.1f} s'
+            for who, link in listeners.items()
+            for t, _, name, d in link.log
+            if t >= start and name == 'VOICE_STATE_UPDATE' and d['user_id'] == bot.gateway.me and not d['channel_id']
+        ]
+        return ', '.join(found) or 'nobody'
+
+    async with channels(rest, server, 'v1', kind=2) as (one,):
+        for code in (1000, 1000, 4000, 4000):
+            link = await Gateway(bot.http, bot.gateway.file, bot.gateway.intents).open()
+            await link.identify()
+            await link.send(4, {'guild_id': server, 'channel_id': one, 'self_mute': True, 'self_deaf': True})
+            await asyncio.sleep(2)
+            start = time.monotonic()
+            await link.close(code)
+            print(f'  closed with {code}, the end is heard by: {await heard(start)}')
+            if code == 4000:
+                again = await Gateway(bot.http, bot.gateway.file).open(link.resume_url + '/?v=10&encoding=json')
+                start = time.monotonic()
+                await again.send(6, {'token': link.token, 'session_id': link.session, 'seq': link.seq})
+                answer, start = await again.answer(start), time.monotonic()
+                await again.close(1000)
+                print(f'    then {answer} and closed with 1000, the end is heard by: {await heard(start)}')
+
+
+PARTS = {f.__name__: f for f in (moves, socket, resume, session, ended)}
 
 
 async def main():

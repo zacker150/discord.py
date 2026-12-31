@@ -400,10 +400,49 @@ async def intents(http, args, b_file):
         await bot.close()
 
 
+async def refused(http, args, b_file):
+    """Which refused logins use up one of the logins of the day?"""
+    rest = Rest(http, args.token)
+    await asyncio.sleep(5)  # asking for the number of logins is allowed twice in 5 s
+    before, _ = await logins_left(rest)
+    for _ in range(3):
+        for label, extra in (('unknown intent 1 << 40', {'intents': 1 << 40}), ('shard [2, 2]', {'shard': [2, 2]})):
+            link = await Gateway(http, args.token).open()
+            await link.identify(**extra)
+            await asyncio.sleep(5)
+            left, _ = await logins_left(rest)
+            print(f'  {label}: closed with {link.close_code}, logins used: {before - left}')
+            before = left
+            await link.close()
+
+
+async def order(http, args, b_file, rounds=15):
+    """What comes first after a message was sent: its MESSAGE_CREATE or the reply to the request?"""
+    rest = Rest(http, args.token)
+    bot = await Gateway(http, args.token, 1 | 1 << 9).open()
+    await bot.identify()
+    leads = []
+    async with channels(rest, args.server, 'order') as (channel,):
+        for number in range(rounds):
+            start = time.monotonic()
+            message = (await rest('POST', f'/channels/{channel}/messages', {'content': str(number)})).body['id']
+            replied = time.monotonic()
+            event = await bot.until(lambda e: e[2] == 'MESSAGE_CREATE' and e[3]['id'] == message, start)
+            if event:
+                leads.append((replied - event[0]) * 1000)
+            await asyncio.sleep(1.05)
+    print(f'  the event came first {sum(lead > 0 for lead in leads)} of {rounds} times, {rounds - len(leads)} never came')
+    if leads:
+        print(f'  from the event to the reply: {min(leads):.0f} to {max(leads):.0f} ms')
+    await bot.close()
+
+
 PARTS = {
     f.__name__: f
-    for f in (resume, replay, twice, closes, silent, presence_limit, presence_fields, members, intents, lifetime)
-}
+    for f in (
+        resume, replay, twice, closes, silent, presence_limit, presence_fields, members, intents, refused, order, lifetime
+    )
+}  # fmt: skip
 
 
 async def main():
