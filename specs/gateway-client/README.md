@@ -7,7 +7,7 @@ The model finds 27 bugs in the library at commit `6a4a72e4`. Each was reproduced
 described [below](#fixes), TLC finds no error within the limits listed under [Results](#results).
 
 So far, the library here has the fixes for `CloseCodeLost`, `BareFallbackUrl`, `HeartbeatReplyQueued`,
-`ThreadOutlivesLoop`, `PrivilegedLeavesOpen` and `CloseCalledTwice`.
+`ThreadOutlivesLoop`, `PrivilegedLeavesOpen`, `CloseCalledTwice` and `OrphanConnection`.
 
 ## How it works
 

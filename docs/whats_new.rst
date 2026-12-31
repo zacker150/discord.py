@@ -256,6 +256,8 @@ Connecting, reconnecting and closing:
   errors that end the connection.
 - Don't call an overridden :meth:`Client.close` again after the bot closed itself with
   ``reconnect=False``.
+- Close a connection that the client gives up, for example because logging in took too
+  long. It stayed open and kept sending heartbeats.
 
 .. _vp2p7p1:
 

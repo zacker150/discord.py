@@ -723,12 +723,13 @@ class Client:
             'shard_id': self.shard_id,
         }
         while not self.is_closed():
+            ws = None
             try:
                 coro = DiscordWebSocket.from_client(self, **ws_params)
-                self.ws = await asyncio.wait_for(coro, timeout=60.0)
+                ws = self.ws = await asyncio.wait_for(coro, timeout=60.0)
                 ws_params['initial'] = False
                 while True:
-                    await self.ws.poll_event()
+                    await ws.poll_event()
             except ReconnectWebSocket as e:
                 _log.debug('Got a request to %s the websocket.', e.op)
                 self.dispatch('disconnect')
@@ -744,7 +745,10 @@ class Client:
                 aiohttp.ClientError,
                 asyncio.TimeoutError,
             ) as exc:
+                # First, because closing waits for Discord and can be cancelled
                 self.dispatch('disconnect')
+                if ws is not None:
+                    await ws.close()
                 if self.is_closed():
                     return
                 if not reconnect:

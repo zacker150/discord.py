@@ -279,6 +279,33 @@ async def world(monkeypatch):
         yield world
 
 
+class HeldClient(Client):
+    """Stays in the hook with this name when it gets there for the first time."""
+
+    def __init__(self, hook, gate, **options):
+        super().__init__(**options)
+        self.hold = hook
+        self.gate = gate
+
+    async def _pause(self, hook):
+        if self.hold == hook:
+            self.hold = None
+            await self.gate()
+
+    async def setup_hook(self):
+        await self._pause('setup_hook')
+
+    async def before_identify_hook(self, shard_id, *, initial=False):
+        await super().before_identify_hook(shard_id, initial=initial)
+        await self._pause('before_identify_hook')
+
+
+def held_client(world, hook, cls=HeldClient):
+    """A client that is held in a hook, and the gate that holds it."""
+    gate = world.gate()
+    return world.client(lambda **options: cls(hook, gate, **options)), gate
+
+
 async def close(client):
     await ended(asyncio.create_task(client.close()), 'close()')
 
@@ -366,6 +393,103 @@ async def test_answer_to_a_heartbeat_request_is_a_debug_event(world, ratelimited
     await until(lambda: heartbeats(connection) > before, 'the heartbeat')
     await settle()
     assert client.sent == [connection.conn.received[-1]]
+    await closed(client, task)
+
+
+# OrphanConnection: a connection that the client gave up stays open, and its thread keeps sending heartbeats
+
+
+@pytest.mark.asyncio
+async def test_attempt_that_is_cancelled_is_closed(world):
+    client, gate = held_client(world, 'before_identify_hook')
+    task = world.start(client)
+    await gate.reached()
+    connection = await world.connection(1)
+
+    task.cancel()
+    await until(task.done, 'start() to end')
+    assert task.cancelled()
+    await until(lambda: connection.closed, 'the connection to close')
+    await until(lambda: not world.threads, 'the heartbeat thread to end')
+
+
+@pytest.mark.asyncio
+async def test_cancelled_attempt_does_not_wait_for_discord(world):
+    client, gate = held_client(world, 'before_identify_hook')
+    task = world.start(client)
+    await gate.reached()
+    connection = await world.connection(1)
+    connection.pause()
+
+    task.cancel()
+    await until(task.done, 'start() to end')
+    assert task.cancelled()
+    await connection.abort()
+
+
+@pytest.mark.asyncio
+async def test_attempt_is_closed_if_its_hook_closes_the_client(world):
+    class Closing(Client):
+        async def before_identify_hook(self, shard_id, *, initial=False):
+            await self.close()
+
+    client = world.client(Closing)
+    await ended(world.start(client), 'start() to return')
+    assert client.is_closed()
+    await until(lambda: not world.threads, 'the heartbeat thread to end')
+
+
+def fail_next_send(monkeypatch, error):
+    """Raise this error when a client sends its next message."""
+    send_str = aiohttp.ClientWebSocketResponse.send_str
+    failures = [error]
+
+    async def fail_once(self, *args, **kwargs):
+        if failures:
+            raise failures.pop()
+        return await send_str(self, *args, **kwargs)
+
+    monkeypatch.setattr(aiohttp.ClientWebSocketResponse, 'send_str', fail_once)
+
+
+@pytest.mark.asyncio
+async def test_disconnect_event_does_not_wait_for_discord(world, monkeypatch):
+    class Listening(Client):
+        disconnects = 0
+
+        async def on_disconnect(self):
+            self.disconnects += 1
+
+    client = world.client(Listening)
+    task, connection = await world.connected(client)
+    connection.pause()
+    fail_next_send(monkeypatch, ConnectionResetError('the network is gone'))
+    await send(connection, HEARTBEAT)
+
+    await until(lambda: client.disconnects == 1, 'on_disconnect')
+    # The client waits for the answer to its close frame now, and can be cancelled there
+    assert not task.done()
+    task.cancel()
+    await until(task.done, 'start() to end')
+    await settle()
+    assert client.disconnects == 1
+    await connection.abort()
+
+
+@pytest.mark.parametrize('errno', [32, 10054])
+@pytest.mark.asyncio
+async def test_connection_is_closed_if_a_reply_fails(world, monkeypatch, errno):
+    client = world.client()
+    task, first = await world.connected(client)
+    fail_next_send(monkeypatch, ConnectionResetError(errno, 'the network is gone'))
+    await send(first, HEARTBEAT)
+
+    second = await world.connection(2, logged_in=True)
+    await until(lambda: first.closed, 'the first connection to close')
+    await until(lambda: len(world.threads) == 1, 'the first heartbeat thread to end')
+    # The connection had worked, so the session goes on at the resume URL. After a reset that happens at once
+    assert (path(second), login(second)) == (RESUME_HOST, RESUME)
+    assert world.history.count('pause') == (0 if errno == 10054 else 1)
     await closed(client, task)
 
 
