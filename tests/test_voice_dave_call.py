@@ -666,3 +666,42 @@ async def test_executed_callback_is_only_for_transitions_that_were_executed():
         assert executed == []
         await admit(link, group, 8)
         assert executed == [(8, 1)]
+
+
+# --- Moving to another channel ---------------------------------------------
+
+
+@pytest.mark.parametrize('state_first', [True, False])
+@pytest.mark.asyncio
+async def test_bot_is_heard_after_a_move(state_first):
+    async with Call() as call:
+        await in_group(call)
+        call.place.state_first = state_first
+        call.hold = True
+        call.gates['open'].clear()
+        call.queue(call.place.join(101))
+        first, second = call.pending
+        call.arrive(first)
+        # The bot has dealt with it, and the other one still comes before it logs in at the new server.
+        await wait(lambda: call.bot.channel.id == 101 if state_first else not call.bot.is_connected())
+        call.arrive(second)
+        call.gates['open'].set()
+        await wait(lambda: len(call.links) == 2 and call.link.authenticated and call.rules.package)
+        assert call.bot.channel.id == 101
+        group = Group(call.rules)
+        call.link.push(group.start() + group.admit(1))
+        assert await heard(call, group) == 'heard'
+        assert transitions(call.link, INVALID) == []
+
+
+@pytest.mark.parametrize('state_first', [True, False])
+@pytest.mark.asyncio
+async def test_joining_keeps_a_channel_that_is_not_cached(state_first):
+    # fetch_guild and fetch_channel give such a channel.
+    async with Call() as call:
+        channel = call.bot.channel
+        call.guild._remove_channel(channel)
+        call.place.state_first = state_first
+        await call.join()
+        now, call.bot.channel = call.bot.channel, channel  # disconnect() needs one.
+        assert now is channel
