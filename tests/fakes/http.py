@@ -14,7 +14,7 @@ import time
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal, ROUND_CEILING
 from http import HTTPStatus
 from typing import Any, Optional, Tuple, cast
@@ -27,7 +27,7 @@ from yarl import URL
 
 from . import payloads
 from .forms import JSON, decode, encode, oversized
-from .messages import SILENT, V2, Invalid, MessageStore, snowflake as _id
+from .messages import SILENT, V2, Invalid, MessageStore, snowflake as _id, unix
 
 AGENT = 'DiscordBot (https://example.invalid, 1.0)'
 BOOLEAN = {'true': True, 'True': True, '1': True, 'false': False, 'False': False, '0': False}
@@ -98,7 +98,11 @@ def _html():
 
 
 class Limits:
-    """Step buckets, fixed windows and a rolling invalid request log per IP."""
+    """Step buckets, fixed windows and a rolling invalid request log per IP.
+
+    They count on the clock of the transport, or on now(). If a test sets the transport's clock by
+    hand, no limit ends until it does. Give the limits time.monotonic then.
+    """
 
     def __init__(
         self,
@@ -114,7 +118,9 @@ class Limits:
         charge_shared=True,
         aligned=False,
         code=None,
+        now=None,
     ):
+        self.now = now
         self.global_limit = global_limit
         self.invalid_limit = invalid_limit
         self.invalid_seconds = invalid_seconds
@@ -133,9 +139,15 @@ class Limits:
         self.global_until = 0.0
 
     @classmethod
-    def measured(cls):
-        """API v10 samples in specs/discord-behaviour.md. Hash names are local."""
-        limits = cls()
+    def measured(cls, *, scale=1, now=None):
+        """API v10 samples in specs/discord-behaviour.md. Hash names are local.
+
+        On a real loop the library really sleeps until a bucket has room again. scale=0.01 makes the buckets
+        refill 100 times as fast. Those times are not measured, but the docs (Rate Limits) tell apps to read
+        the limits from the headers, since they can change. The global limit and the least retry_after stay.
+        In memory on fakes.clock no scale is needed, since sleeping takes no time there.
+        """
+        limits = cls(now=now)
         messages = r'/channels/\d+/messages'
         item = messages + r'/\d+'
         limits.bind(Bucket('send', 5, 1), ('POST', messages))
@@ -151,12 +163,16 @@ class Limits:
         limits.bind(Bucket('delete-command', 5, 4), ('DELETE', commands + r'/\d+'))
         limits.bind(Bucket('replace-commands', 2, 30), ('PUT', commands))
         limits.bind(Bucket('gateway-bot', 2, 5, fixed=True), ('GET', '/gateway/bot'))
+        limits.routes = [(m, p, replace(bucket, seconds=bucket.seconds * scale)) for m, p, bucket in limits.routes]
         return limits
 
     def bind(self, bucket, *routes):
         """Routes are (method, full path regex) pairs, without the API prefix. Last match wins."""
         for method, pattern in routes:
             self.routes.append((method, re.compile(pattern), bucket))
+
+    def _time(self, req):
+        return Decimal(str(req.at if self.now is None else unix(self.now())))
 
     def _ms(self, value):
         rounded = value.quantize(Decimal('0.001'), rounding=self.rounding)
@@ -197,7 +213,7 @@ class Limits:
         return '', 0, True
 
     def check(self, req, interaction, bot, version='10'):
-        now = Decimal(str(req.at))
+        now = self._time(req)
         invalid = self.invalid[req.ip]
         while invalid and invalid[0] <= now - Decimal(str(self.invalid_seconds)):
             invalid.popleft()
@@ -260,11 +276,15 @@ class Limits:
     def count(self, req, status, headers):
         if status in (401, 403) or (status == 429 and headers.get('X-RateLimit-Scope') != 'shared'):
             if len(self.invalid[req.ip]) < self.invalid_limit:
-                self.invalid[req.ip].append(Decimal(str(req.at)))
+                self.invalid[req.ip].append(self._time(req))
 
 
 class Rest:
-    """Use as a context manager for strict cleanup or call assert_clean yourself."""
+    """Use as a context manager for strict cleanup or call assert_clean yourself.
+
+    Give it the Gateways of the bots to let them log in with their tokens. Get Gateway Bot then has the
+    URL and the session start limit of the calling bot's gateway instead of an unreachable address.
+    """
 
     def __init__(
         self,
@@ -278,11 +298,15 @@ class Rest:
         require_thread=True,
         save_quiet=True,
         ids=None,
+        gateways=(),
     ):
         self.limits = limits if limits is not None else Limits.measured()
         if agent not in ('strict', 'allow'):
             raise ValueError(agent)
         self.agent = agent
+        self.gateways = {gateway.user['id']: gateway for gateway in gateways}
+        if self.gateways:
+            bots = {**{gateway.token: id for id, gateway in self.gateways.items()}, **(bots or {})}
         self.bots = {'bot': '1'} if bots is None else bots
         self.file_size = file_size
         self.bad_token_status = bad_token_status
@@ -438,15 +462,22 @@ class Rest:
             told = {'bot': bot} if mount[5] else {}
             return mount[2](m, path, deepcopy(req.query), deepcopy(req.body), now, files=deepcopy(req.files), **told)
         if m == 'GET':
+            gateway = self.gateways.get(str(bot))
             if path == '/gateway':
+                # Discord has one URL for all bots. This route needs no token, so any of ours will do.
+                for any_gateway in (gateway, *self.gateways.values()):
+                    if any_gateway:
+                        return 200, {}, dict(url=any_gateway.url)
                 return 200, {}, dict(url=GATEWAY)
             if path == '/gateway/bot':
+                url = gateway.url if gateway else GATEWAY
+                session_start = gateway.limit() if gateway else self.session_start
                 for field in ('total', 'remaining', 'reset_after', 'max_concurrency'):
-                    if type(self.session_start[field]) is not int:
+                    if type(session_start[field]) is not int:
                         raise ValueError(f'Expected integer session_start_limit.{field}')
                 if type(self.shards) is not int:
                     raise ValueError('Invalid gateway metadata')
-                return 200, {}, dict(url=GATEWAY, shards=self.shards, session_start_limit=self.session_start)
+                return 200, {}, dict(url=url, shards=self.shards, session_start_limit=session_start)
             if path == '/users/@me':
                 return 200, {}, payloads.user(bot, bot=True)
             if path in ('/applications/@me', '/oauth2/applications/@me'):

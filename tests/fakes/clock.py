@@ -295,6 +295,33 @@ class FakeClockLoop(asyncio.SelectorEventLoop):
 
 
 @contextlib.contextmanager
+def _datetimes(wall):
+    import discord.utils
+    from discord.ext import tasks
+
+    class DateTime(datetime.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls.fromtimestamp(wall(), tz)
+
+    shim = types.SimpleNamespace(**vars(datetime))
+    shim.datetime = DateTime
+    with patch.object(discord.utils, 'datetime', shim), patch.object(tasks, 'datetime', shim):
+        yield
+
+
+@contextlib.contextmanager
+def wall(now):
+    """Let time.time() and the library's datetimes follow now(), in Unix seconds. For real loops and sockets.
+
+    These need the monotonic clocks, which keep running. The patch is process-wide, so fakes without a clock of
+    their own follow now() too. Give them the other one if the bot's clock shall differ from Discord's.
+    """
+    with patch.object(time, 'time', now), _datetimes(now):
+        yield
+
+
+@contextlib.contextmanager
 def _clocks(loop, wall_start, patch_datetime):
     def wall():
         return wall_start + loop.time() + loop.wall_offset
@@ -302,18 +329,7 @@ def _clocks(loop, wall_start, patch_datetime):
     with contextlib.ExitStack() as stack:
         stack.enter_context(patch.multiple(time, monotonic=loop.time, perf_counter=loop.time, time=wall))
         if patch_datetime:
-            import discord.utils
-            from discord.ext import tasks
-
-            class DateTime(datetime.datetime):
-                @classmethod
-                def now(cls, tz=None):
-                    return cls.fromtimestamp(wall(), tz)
-
-            shim = types.SimpleNamespace(**vars(datetime))
-            shim.datetime = DateTime
-            for module in (discord.utils, tasks):
-                stack.enter_context(patch.object(module, 'datetime', shim))
+            stack.enter_context(_datetimes(wall))
         yield
 
 

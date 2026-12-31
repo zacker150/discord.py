@@ -9,6 +9,7 @@ import pytest
 
 from fakes import payloads as p
 from fakes.gateway import Gateway, Policy, PRIVILEGED, FATAL, RECONNECT, VALID
+from fakes.messages import MessageStore
 
 
 def send(c, op, data):
@@ -1050,4 +1051,41 @@ def test_event_routing():
     for name in ('RECONNECT', 'INVALID_SESSION', 'GUILD_ROLE_CREATED'):
         with pytest.raises(ValueError, match='Unknown payload kind'):
             gw.dispatch(name, {})
+    gw.check()
+
+
+def test_publish():
+    members = [p.member(i, nick=f'nick{i}') for i in (1, 2, 3)]
+    gw = Gateway(
+        lambda: 0, [p.guild(5, channels=[p.channel(6)], threads=[p.thread(7)], members=members)], privileged=PRIVILEGED
+    )
+    c = login(gw, intents=VALID)
+
+    def publish(name, data):
+        gw.publish(name, data)
+        assert c.out[-1]['t'] == name
+        return c.out[-1]['d']
+
+    partial = {k: v for k, v in members[1].items() if k not in ('user', 'pending')}
+    store = MessageStore()
+    store.listeners.append(gw.publish)
+    first = store.write({'content': '<@3> <@4>'}, 0, '6', author=p.user(2))
+    data = c.out[-1]['d']
+    assert data['guild_id'] == '5' and data['member'] == partial and partial['nick'] == 'nick2'
+    # User 4 is mentioned, but not a member.
+    assert [(user['id'], user.get('member', {}).get('nick')) for user in data['mentions']] == [('3', 'nick3'), ('4', None)]
+    store.write({'content': 'reply', 'message_reference': {'message_id': first['id']}}, 0, '6', author=p.user(1))
+    assert c.out[-1]['d']['message_reference'] == dict(guild_id='5', channel_id='6', message_id=first['id'])
+    assert 'guild_id' not in first and 'member' not in first
+    store.write({'content': 'edited'}, 0, '6', previous=first)
+    assert c.out[-1]['t'] == 'MESSAGE_UPDATE' and c.out[-1]['d']['guild_id'] == '5'
+    store.delete(first)
+    assert c.out[-1]['d'] == dict(id=first['id'], channel_id='6', guild_id='5')
+
+    assert publish('MESSAGE_CREATE', p.message(9, channel_id='7'))['guild_id'] == '5'
+    assert 'member' not in publish('MESSAGE_CREATE', p.message(9, channel_id='6', webhook_id='1'))
+    assert publish('MESSAGE_CREATE', p.message(9, channel_id='6', tts=True))['tts'] is True
+    assert publish('MESSAGE_UPDATE', p.message(9, channel_id='6', tts=True))['tts'] is False
+    for name, message in (('MESSAGE_CREATE', p.message(9, channel_id='8')), ('MESSAGE_DELETE', dict(id='9', channel_id='8'))):
+        assert publish(name, message) == message  # a DM
     gw.check()

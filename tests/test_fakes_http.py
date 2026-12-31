@@ -17,6 +17,7 @@ import pytest
 from discord.http import HTTPClient, Route
 
 from fakes import clock, payloads
+from fakes.gateway import Gateway
 from fakes.interactions import Interactions
 from fakes.messages import Ids
 from fakes.http import AGENT, JSON, MIB, Bucket, FakeSession, FakeSyncSession, Fault, Limits, Rest, server
@@ -1205,3 +1206,48 @@ def test_shared_ids():
     with Rest(ids=ids) as rest:
         message = call(rest, CHANNEL, 'POST', {'content': 'x'})[2]
         assert api.deliver(lambda: NOW)['id'] != message['id']
+
+
+def test_gateways():
+    one, two = (Gateway(lambda: 0, token=f'token{i}', bot_id=i, max_concurrency=i) for i in (1, 2))
+    two.url = 'ws://127.0.0.1:2/gw'
+    with Rest(gateways=[one, two], bots={'third': '3'}) as rest:
+        for gw, url in ((one, 'ws://127.0.0.1/gw'), (two, 'ws://127.0.0.1:2/gw')):
+            auth = {'Authorization': 'Bot ' + gw.token}
+            assert call(rest, '/users/@me', headers=auth)[2] == gw.user
+            assert call(rest, '/gateway/bot', headers=auth)[2] == dict(url=url, shards=1, session_start_limit=gw.limit())
+            assert call(rest, '/gateway', headers=auth)[2] == dict(url=url)
+        assert call(rest, '/gateway', headers=UA)[2] == dict(url=one.url)
+        # A bot without a gateway still gets the unreachable URL.
+        other = call(rest, '/gateway/bot', headers={'Authorization': 'Bot third'})[2]
+        assert other['url'] == 'wss://gateway.invalid/' and other['session_start_limit'] == rest.session_start
+
+
+@pytest.mark.parametrize('scale', [1, 0.01])
+def test_limit_scale(scale):
+    async def send():
+        rest = Rest(limits=Limits.measured(scale=scale))
+        async with FakeSession(rest) as session:
+            http = client(session)
+            start = asyncio.get_running_loop().time()
+            for _ in range(20):
+                await http.request(Route('POST', CHANNEL), json={'content': 'x'})
+            assert {request.status for request in rest.requests} == {200}
+            return asyncio.get_running_loop().time() - start
+
+    # Five messages at once, and then one per second. The library waits until all five are back.
+    assert clock.run(send()) == pytest.approx(20 * scale, abs=0.05)
+
+
+def test_limit_clock():
+    limited = lambda **kwargs: [call(rest, '/gateway/bot', **kwargs)[0] for _ in range(3)]
+    for now in (0, NOW):
+        at = now
+        with Rest(limits=Limits.measured(now=lambda: at)) as rest:
+            assert limited() == [200, 200, 429]
+            headers = call(rest, '/gateway/bot')[1]
+            assert headers['X-RateLimit-Reset'] == f'{NOW + 5}.000' and headers['X-RateLimit-Reset-After'] == '5.000'
+            at += 5
+            assert limited() == [200, 200, 429]  # though the transport's clock stands still
+    with Rest() as rest:
+        assert limited() == [200, 200, 429] and limited() == [429] * 3

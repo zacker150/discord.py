@@ -7,6 +7,7 @@ import json
 import os
 import sys
 import threading
+import time
 import zlib
 from typing import Any
 
@@ -18,7 +19,8 @@ import discord
 from discord.gateway import DiscordWebSocket, KeepAliveHandler
 from fakes import payloads as p
 from fakes.clock import until
-from fakes.gateway import Gateway, Plan, Policy, Server
+from fakes.gateway import Gateway, Plan, Policy, PRIVILEGED, Server
+from fakes.http import Rest, server as http_server
 
 LONG = os.getenv('GATEWAY_LONG') == '1'
 WIRE = settings(max_examples=150 if LONG else 8, deadline=None, derandomize=True)
@@ -810,3 +812,51 @@ async def test_live_takeover(memory):
         await server.flush()
         assert json.loads(await message(new))['s'] == 3
         await new.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('cls', [discord.Client, discord.AutoShardedClient])
+async def test_with_rest(cls):
+    """A bot on the gateway and the HTTP fake at once. Only a user's message starts what happens."""
+    guild = p.guild(5, channels=[p.channel(6)], members=[p.member(1), p.member(2, nick='nick')], member_count=2)
+    gw = Gateway(asyncio.get_running_loop().time, [guild], privileged=PRIVILEGED)
+    events: asyncio.Queue = asyncio.Queue()
+
+    class Bot(cls):
+        async def on_message(self, message):
+            events.put_nowait(('message', message))
+            if message.author != self.user:
+                await (await message.reply('pong')).delete()
+
+        async def on_message_delete(self, message):
+            events.put_nowait(('delete', message))
+
+        async def on_guild_role_create(self, role):
+            events.put_nowait(('role', role))
+
+        async def on_typing(self, channel, user, when):
+            events.put_nowait(('typing', user))
+
+    bot = Bot(intents=discord.Intents.all(), guild_ready_timeout=0)
+    rest = Rest(gateways=[gw])
+    async with Server(gw) as server, http_server(rest):
+        server.link(rest.store)
+        async with server.running(bot, login=False, reconnect=False):
+            await asyncio.wait_for(until(bot.is_ready), 10)
+            assert bot.user and bot.user.id == 1
+            if isinstance(bot, discord.AutoShardedClient):
+                assert '/gateway/bot' in [request.path for request in rest.requests]
+            rest.store.write({'content': 'ping'}, time.time(), '6', author=p.user(2))
+            seen = [await asyncio.wait_for(events.get(), 10) for _ in range(3)]
+            assert [(kind, message.content) for kind, message in seen] == [
+                ('message', 'ping'),
+                ('message', 'pong'),
+                ('delete', 'pong'),
+            ]
+            ping, pong = seen[0][1], seen[1][1]
+            assert ping.guild.id == 5 and ping.author.nick == 'nick' and pong.reference.guild_id == 5
+            server.dispatch('GUILD_ROLE_CREATE', dict(guild_id='5', role=p.role(8, name='new')))
+            server.dispatch('TYPING_START', dict(guild_id='5', channel_id='6', user_id='2', timestamp=1))
+            assert (await asyncio.wait_for(events.get(), 10))[1].name == 'new'
+            assert (await asyncio.wait_for(events.get(), 10))[1].id == 2
+    assert not server.flushes

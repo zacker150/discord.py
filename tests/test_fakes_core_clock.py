@@ -10,10 +10,11 @@ import sys
 import threading
 import time
 
+import discord
 import pytest
 from hypothesis import given, settings, strategies as st
 
-from fakes.clock import FakeClockLoop, Hang, ThreadClock, UnsafeJump, fake_clock, run, settle, skip, until
+from fakes.clock import FakeClockLoop, Hang, ThreadClock, UnsafeJump, fake_clock, run, settle, skip, until, wall
 
 fuzz = settings(max_examples=1000 if os.getenv('FAKES_LONG') else 40, deadline=None, derandomize=True)
 
@@ -1111,3 +1112,37 @@ def test_asyncio_shutdown(program):
     asyncio.run(main(expected))
     run(main(actual))
     assert actual == expected
+
+
+def test_wall():
+    """Real sockets and timers go on while the wall clock stands still."""
+    now = 1700000000.0
+
+    async def scenario():
+        nonlocal now
+        done = asyncio.Event()
+
+        async def answer(reader, writer):
+            writer.write(await reader.readline())
+            writer.close()
+            done.set()
+
+        server = await asyncio.start_server(answer, '127.0.0.1', 0)
+        with wall(lambda: now):
+            start = time.monotonic()
+            for seconds in (0, 60, -30):
+                now += seconds
+                assert time.time() == now == discord.utils.utcnow().timestamp()
+            reader, writer = await asyncio.open_connection(*server.sockets[0].getsockname())
+            writer.write(b'hello\n')
+            assert await asyncio.wait_for(reader.readline(), 10) == b'hello\n'
+            await done.wait()
+            writer.close()
+            await asyncio.sleep(0.05)
+            assert time.monotonic() > start and time.time() == now
+        server.close()
+        await server.wait_closed()
+
+    asyncio.run(scenario())
+    assert time.time() > 1700000030
+    assert discord.utils.datetime is datetime

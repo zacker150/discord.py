@@ -9,7 +9,7 @@ import threading
 import time
 import zlib
 from collections import deque
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, field
 from importlib import import_module
@@ -283,6 +283,42 @@ class Gateway:
             session.expire(self.now())
             if session.alive:
                 session.route(name, data)
+
+    def publish(self, name, data):
+        """Route an event of a MessageStore, with what Message Create Extra Fields adds to it in a guild.
+
+        A channel that belongs to no guild of this gateway is a DM. The optional channel_type is left out.
+        """
+        channel = data['channel_id']
+        for guild in self.guilds.values():
+            if any(c['id'] == channel for c in (*guild.get('channels', ()), *guild.get('threads', ()))):
+                data = self.in_guild(name, data, guild)
+                break
+        if name == 'MESSAGE_UPDATE':
+            data = dict(data, tts=False)
+        self.dispatch(name, data)
+
+    @staticmethod
+    def in_guild(name, data, guild):
+        data = dict(data, guild_id=guild['id'])
+        if name == 'MESSAGE_DELETE':
+            return data
+        author = data['author']['id']
+        ids = {author, *(user['id'] for user in data['mentions'])}
+        # Only GUILD_ events have pending members, says the Guild Member Object.
+        members = {
+            m['user']['id']: {k: v for k, v in m.items() if k not in ('user', 'pending')}
+            for m in guild.get('members', ())
+            if m['user']['id'] in ids
+        }
+        if author in members and 'webhook_id' not in data:
+            data['member'] = members[author]
+        data['mentions'] = [
+            dict(user, member=members[user['id']]) if user['id'] in members else user for user in data['mentions']
+        ]
+        if 'message_reference' in data:
+            data['message_reference'] = dict(data['message_reference'], guild_id=guild['id'])
+        return data
 
     def delete(self, guild_id, *, outage):
         key = str(guild_id)
@@ -988,12 +1024,51 @@ class Server:
         self.wires: list[Wire] = []
         self.errors: list[Exception] = []
         self.tasks: set[asyncio.Task] = set()
+        self.flushes: set[asyncio.Task] = set()
         self.runner: Optional[web.AppRunner] = None
         self.check: Optional[Callable] = None
 
+    def link(self, *stores):
+        """Send the events of message stores, such as Rest().store, to the bots as they happen.
+
+        Requests must arrive on the loop of the connections. The docs don't say whether an event or the
+        response to its request comes first. Here it can be either, so a test must not rely on the order.
+        """
+        for store in stores:
+            store.listeners.append(self.publish)
+
+    def publish(self, name, data):
+        self.gateway.publish(name, data)
+        self.send_soon()
+
+    def dispatch(self, name, data):
+        """Like Gateway.dispatch, but also send the event. Call it on the loop of the connections."""
+        self.gateway.dispatch(name, data)
+        self.send_soon()
+
+    def send_soon(self):
+        async def send():
+            for wire in self.wires:
+                try:
+                    if not wire.closed:
+                        await wire.flush()
+                except ConnectionError:
+                    pass  # The bot has left. The task that reads from it handles that.
+                except Exception as exc:
+                    self.errors.append(exc)
+
+        task = asyncio.get_running_loop().create_task(send())
+        self.flushes.add(task)
+        task.add_done_callback(self.flushes.discard)
+
     @asynccontextmanager
-    async def running(self, client, *, memory=False, shards=1, expected=(), **options) -> AsyncIterator[asyncio.Task]:
-        """Start a real client using local login responses. Other HTTP calls are errors."""
+    async def running(
+        self, client, *, memory=False, shards=1, expected=(), login=True, **options
+    ) -> AsyncIterator[asyncio.Task]:
+        """Start a real client using local login responses. Other HTTP calls are errors.
+
+        With login=False the client's HTTP calls are left alone, so that fakes.http.server() can answer them.
+        """
         from discord.gateway import DiscordWebSocket, KeepAliveHandler
 
         gw = self.gateway
@@ -1026,7 +1101,7 @@ class Server:
             sockets.append(socket)
             return socket
 
-        http = patch.object(client.http, 'request', request)
+        http = patch.object(client.http, 'request', request) if login else nullcontext()
         with http, patch.object(client.http, 'ws_connect', local):
             task = asyncio.create_task(client.start(gw.token, **options))
             owner = asyncio.current_task()
@@ -1222,7 +1297,10 @@ class Server:
         for wire in self.wires:
             if not wire.closed:
                 await wire.abort()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        flushes = tuple(self.flushes)
+        for task in flushes:
+            task.cancel()
+        await asyncio.gather(*tasks, *flushes, return_exceptions=True)
         if self.runner:
             await self.runner.cleanup()
             self.runner = None
