@@ -123,6 +123,17 @@ guild the bot is in, so a guild from READY is never mistaken for a new one, what
 joins a guild and a new session starts before `on_guild_join`, READY lists the guild too. The event then comes with the
 GUILD_CREATE of the new session. Dropping it would be wrong: the bot would never hear that it joined the guild.
 
+## The library with the fixes
+
+These tests in `tests/` run the real library:
+
+- `test_state_ready.py` tests the ready tasks, guild events and `close()`.
+- `test_state_end_to_end.py` logs clients in to a fake Discord on 127.0.0.1.
+
+### Behavior that differs from `6a4a72e4`
+
+- With shards, `on_ready` comes even if a shard's ready task failed.
+
 ## Looked like bugs, but aren't
 
 - A READY ends `chunk()` with the members that arrived so far, maybe none. That is a deliberate change (issue 9571).
