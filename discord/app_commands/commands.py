@@ -297,28 +297,22 @@ def _populate_descriptions(params: Dict[str, CommandParameter], descriptions: Di
 
 
 def _populate_renames(params: Dict[str, CommandParameter], renames: Dict[str, Union[str, locale_str]]) -> None:
-    rename_map: Dict[str, str] = {}
+    for name, new_name in renames.items():
+        if name not in params:
+            raise ValueError(f'unknown parameter given: {name}')
+        validate_name(new_name if isinstance(new_name, str) else new_name.message)
 
-    for name in params.keys():
-        new_name = renames.pop(name, MISSING)
+    # Parameters that aren't in renames can have a new name already, from a decorator below the command decorator
+    used: Dict[str, str] = {}
+    for name, param in params.items():
+        display_name = str(renames.get(name, param.display_name))
+        if display_name in used:
+            raise ValueError(f'parameters {used[display_name]!r} and {name!r} are both named {display_name!r}')
+        used[display_name] = name
 
-        if new_name is MISSING:
-            display_name = name
-        elif isinstance(new_name, str):
-            display_name = validate_name(new_name)
-        else:
-            display_name = validate_name(new_name.message)
-
-        if display_name in rename_map:
-            raise ValueError(f'{display_name} is already used')
-
-        rename_map[display_name] = name
-        if new_name is not MISSING:
-            params[name]._rename = new_name
-
-    if renames:
-        first = next(iter(renames))
-        raise ValueError(f'unknown parameter given: {first}')
+    # Nothing is renamed until every name has been checked
+    for name, new_name in renames.items():
+        params[name]._rename = new_name
 
 
 def _populate_choices(params: Dict[str, CommandParameter], all_choices: Dict[str, List[Choice]]) -> None:
@@ -2233,9 +2227,8 @@ def rename(**parameters: Union[str, locale_str]) -> Callable[[T], T]:
     Raises
     --------
     ValueError
-        The parameter name is already used by another parameter.
-    TypeError
-        The parameter name is not found.
+        The new name is invalid or already used by another parameter,
+        or the parameter name is not found.
     """
 
     def decorator(inner: T) -> T:
