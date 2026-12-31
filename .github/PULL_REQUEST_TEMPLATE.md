@@ -38,7 +38,8 @@ something a reviewer could rerun. Aim for as many of these as apply:
   Report what you saw: numbers, timings, counts, log lines.
 - **Fails before, passes after.** Name a test that
   fails on `master` (or on the commit before the fix) and passes here. A test
-  that never failed proves nothing.
+  that never failed proves nothing. If this relies on a new test, then describe
+  what the test does, and how does it prove it.
 - **Mutation check.** Break the fix on purpose (remove the guard, revert the
   line) and show which test catches it.
 - **Old vs new.** For a refactor or migration, run `master` and this branch
