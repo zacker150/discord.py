@@ -608,9 +608,6 @@ class VoiceConnectionState:
             _log.info('Starting voice handshake... (connection attempt %d)', i + 1)
 
             await self._voice_connect(self_deaf=self_deaf, self_mute=self_mute)
-            # Setting this unnecessarily will break reconnecting
-            if self.state is ConnectionFlowState.disconnected:
-                self.state = ConnectionFlowState.set_guild_voice_state
 
             await self._wait_for_state(ConnectionFlowState.got_both_voice_updates, ConnectionFlowState.disconnected)
             if self.state is ConnectionFlowState.disconnected:
@@ -794,6 +791,10 @@ class VoiceConnectionState:
                 self._state_waiters.discard(waiter)
 
     async def _voice_connect(self, *, self_deaf: bool = False, self_mute: bool = False) -> None:
+        # The answer can arrive before sending the join returns.
+        # Setting this unnecessarily will break reconnecting
+        if self.state is ConnectionFlowState.disconnected:
+            self.state = ConnectionFlowState.set_guild_voice_state
         channel = self.voice_client.channel
         await channel.guild.change_voice_state(channel=channel, self_deaf=self_deaf, self_mute=self_mute)
 
@@ -804,9 +805,14 @@ class VoiceConnectionState:
             self.voice_client.guild.id,
         )
         self.state = ConnectionFlowState.disconnected
-        await self.voice_client.channel.guild.change_voice_state(channel=None)
+        # The answer can arrive before sending this returns.
         self._expecting_disconnect = True
         self._disconnected.clear()
+        try:
+            await self.voice_client.channel.guild.change_voice_state(channel=None)
+        except BaseException:
+            self._expecting_disconnect = False
+            raise
 
     async def _connect_websocket(self, resume: bool) -> DiscordVoiceWebSocket:
         seq_ack = -1
