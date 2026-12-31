@@ -19,21 +19,7 @@ import pytest
 import pytest_asyncio
 
 from fakes.clock import settle, wall
-from limits_application import BOT, CATEGORY_A, CATEGORY_B, HIGH_ROLE, LOW_ROLE, Application, World, sent
-from fake_discord import (
-    CATEGORY_A,
-    CATEGORY_B,
-    CHANNEL,
-    GUILD,
-    HIGH_ROLE,
-    LOW_ROLE,
-    NOW,
-    THREAD,
-    FakeBot,
-    message_data,
-    seconds,
-    settle,
-)
+from limits_application import BOT, CATEGORY_A, CATEGORY_B, GUILD, HIGH_ROLE, LOW_ROLE, Application, World, sent
 
 BucketType = commands.BucketType
 
@@ -2320,7 +2306,8 @@ async def test_cancelled_waiters_leave_nothing_behind():
 async def test_waiter_that_is_cancelled_before_the_limiter_is_used_again_keeps_the_limit():
     bot = await FakeBot.create()
     for user in (1, 2, 3, 4):
-        bot.message('hello', user)
+        bot.app.message('hello', user)
+    await settle()
     first, second, third, fourth = bot.cached_messages
     limiter = commands.MaxConcurrency(1, per=BucketType.guild, wait=True)
     await limiter.acquire(first)
