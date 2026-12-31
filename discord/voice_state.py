@@ -661,9 +661,6 @@ class VoiceConnectionState:
             self._runner = self.voice_client.loop.create_task(self._poll_voice_ws(reconnect), name='Voice websocket poller')
 
     async def disconnect(self, *, force: bool = True, cleanup: bool = True, wait: bool = False) -> None:
-        if not force and not self.is_connected():
-            return
-
         if cleanup:
             if self._closed:
                 # Only the first call has something to do. Wait for it, so that connecting works afterwards.

@@ -458,7 +458,13 @@ class VoiceClient(VoiceProtocol):
     async def disconnect(self, *, force: bool = False) -> None:
         """|coro|
 
-        Disconnects this voice client from voice.
+        Disconnects this voice client from voice, also while it's still connecting or reconnecting.
+        Afterwards, connecting to the channel again needs a new voice client.
+
+        Parameters
+        -----------
+        force: :class:`bool`
+            This has no effect.
         """
         self.stop()
         await self._connection.disconnect(force=force, wait=True)
