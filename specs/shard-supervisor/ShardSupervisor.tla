@@ -570,6 +570,16 @@ SupLocks(g) ==
                 /\ lock' = [lock EXCEPT ![o] = TRUE]
         /\ UNCHANGED <<cur, ws, sock, conn, want, user, closing, closer, cancelled>>
 
+\* Proposed: close() ends that wait. A user call can hold the lock for as long as
+\* a before_identify_hook takes, and close() doesn't end the calls of others.
+SupStopsWaiting(g) ==
+    /\ Is("LockWaitIgnoresClose")
+    /\ sup[g].pc = "lock"
+    /\ SupSees(g)
+    /\ SupContinue(g)
+    /\ UNCHANGED <<cur, ws, sock, conn, task, work, queue, want, user, lock,
+                   closing, closer, cancelled>>
+
 \* `await self.close()` came back, then `raise item.error`. As written, an
 \* error that isn't a ConnectionClosed is dropped.
 SupClosed(g) ==
@@ -809,7 +819,7 @@ Attempts(a, o) ==
 
 SupStep(g) ==
     \/ LaunchOk(g) \/ LaunchRetries(g) \/ \E asked \in BOOLEAN : LaunchFails(g, asked)
-    \/ SupTakesEvent(g) \/ SupClosed(g) \/ SupWaited(g)
+    \/ SupTakesEvent(g) \/ SupStopsWaiting(g) \/ SupClosed(g) \/ SupWaited(g)
     \/ \E o \in Objs : Attempts(<<"sup", g>>, o)
 UserStep(u) ==
     \/ UserShuts(u) \/ UserDisconnected(u)
@@ -846,22 +856,26 @@ Next ==
 (***************************************************************************)
 TasksRun ==
     /\ \A g \in Gens : WF_vars(SupStep(g))
-    /\ \A u \in Users : WF_vars(UserStep(u))
     /\ \A o \in Objs : /\ WF_vars(\E w \in Slots : SocketGone(o, w) \/ BackoffEnds(o, w))
                        /\ Id(o) \in Healthy =>
                             /\ SF_vars(\E a \in Callers : AttemptOk(a, o))
                             /\ SF_vars(LogsIn(o))
     /\ WF_vars(ExitCloses \/ CloseStep)
+UserCallsRun == \A u \in Users : WF_vars(UserStep(u))
 LocksInTurn == /\ \A g \in Gens : SF_vars(SupLocks(g))
                /\ \A u \in Users : SF_vars(UserLocks(u))
 LaunchSucceeds == \A g \in Gens : SF_vars(LaunchOk(g))
-Fairness == TasksRun /\ LocksInTurn /\ LaunchSucceeds
+Fairness == TasksRun /\ UserCallsRun /\ LocksInTurn /\ LaunchSucceeds
 
 Spec == Init /\ [][Next]_vars /\ Fairness
 
 \* Two wrong worlds, which show that LaunchFinishes and UserCallsEnd can fail.
-SpecLaunchNeverSucceeds == Init /\ [][Next]_vars /\ TasksRun /\ LocksInTurn
-SpecLockNeverComes == Init /\ [][Next]_vars /\ TasksRun /\ LaunchSucceeds
+SpecLaunchNeverSucceeds == Init /\ [][Next]_vars /\ TasksRun /\ UserCallsRun /\ LocksInTurn
+SpecLockNeverComes == Init /\ [][Next]_vars /\ TasksRun /\ UserCallsRun /\ LaunchSucceeds
+
+\* A harsher world, where a call on a shard may stop forever in the middle. The
+\* 60 seconds that an attempt can take are long for a client that is closed.
+SpecUserCallsHang == Init /\ [][Next]_vars /\ TasksRun /\ LocksInTurn /\ LaunchSucceeds
 
 \* User tasks are interchangeable. Only used where no liveness is checked.
 Symmetry == Permutations(Users)
@@ -874,20 +888,49 @@ Up(o) == /\ IsOpen(o)
          /\ conn[o].logged
          /\ \E w \in Slots : work[o][w] = Reading(ws[o])
 
+\* What a record can hold, field by field. An action that writes a misspelled
+\* value breaks this, also where nothing else would notice.
+SupTypes == [pc    : {"none", "launch", "launch_sleep", "get", "lock", "attempt",
+                      "backoff", "close", "wait", "done"},
+             shard : {0} \cup Objs,
+             kind  : {"", "reconnect", "reidentify", "resume", "identify"},
+             dial  : {"", "identify", "default", "url"},
+             sid   : {0} \cup Socks,
+             net   : {0} \cup Gens,
+             depth : 0..MaxDepth,
+             then  : {"", "reconnect", "resume", "twice"},
+             why   : {"", "closed", "cancelled", "fatal", "lost", "hidden",
+                      "internal", "unwanted", "cut"}]
+UserTypes == [pc    : {"idle", "lock", "shut", "disconnect", "attempt", "backoff", "done"},
+              op    : {"", "disconnect", "connect", "reconnect"},
+              shard : {0} \cup Objs,
+              net   : {0} \cup Gens,
+              then  : {"", "reconnect", "resume"}]
+WorkTypes == [pc   : {"none", "read", "backoff"},
+              sid  : {0} \cup Socks,
+              then : {"", "reconnect", "resume", "identify"}]
+ConnTypes == [logged : BOOLEAN, session : BOOLEAN, gate : {"default", "url"}]
+EventRecords == [type  : EventTypes,
+                 shard : {0} \cup Objs,
+                 sid   : {0} \cup Socks,
+                 why   : {"", "fatal", "lost", "internal", "rushed", "unwanted"}]
+
 TypeOK ==
     /\ cur \in Gens
-    /\ \A g \in Gens :
-          /\ sup[g].pc \in {"none", "launch", "launch_sleep", "get", "lock",
-                            "attempt", "backoff", "close", "wait", "done"}
-          /\ sup[g].why \in {"", "closed", "cancelled", "fatal", "lost",
-                             "hidden", "internal", "unwanted", "cut"}
-          /\ closing[g] \in {"no", "voice", "shards", "http", "done", "late", "broken", "stuck"}
-          /\ \A q \in 1..Len(queue[g]) : queue[g][q].type \in EventTypes
-    /\ ws \in [Objs -> 0..MaxSock]
+    /\ sup \in [Gens -> SupTypes]
+    /\ ws \in [Objs -> {0} \cup Socks]
     /\ sock \in [Objs -> [Socks -> SockStates]]
-    /\ task \in [Objs -> 0..MaxWork]
+    /\ conn \in [Objs -> ConnTypes]
+    /\ task \in [Objs -> {0} \cup Slots]
+    /\ work \in [Objs -> [Slots -> WorkTypes]]
+    /\ DOMAIN queue = Gens
+    /\ \A g \in Gens : \A q \in 1..Len(queue[g]) : queue[g][q] \in EventRecords
     /\ want \in [Objs -> BOOLEAN]
+    /\ user \in [Users -> UserTypes]
     /\ lock \in [Objs -> BOOLEAN]
+    /\ closing \in [Gens -> {"no", "voice", "shards", "http", "done", "late", "broken", "stuck"}]
+    /\ closer \in BOOLEAN
+    /\ cancelled \in {0} \cup Gens
 
 \* The bounds never get in the way: there is always a free id and slot.
 BoundsAreEnough == \A o \in Objs : FreeSocks(o) # {} /\ FreeSlots(o) # {}
