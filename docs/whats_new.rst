@@ -60,6 +60,8 @@ validated for DAVE and emits a warning at import.
   thread that reads them could take a full CPU core or never end.
 - Give a voice packet to every socket listener, also when another one removes
   itself while it handles that packet.
+- Drop packets of the previous voice server after a move. An old answer to IP
+  discovery could be taken for the new server's.
 - Keep reconnecting to voice until it works or someone else disconnects the
   client, instead of giving up on the first error that isn't a timeout. A voice
   server crash (4015) reconnects from scratch, because the resume never finished.

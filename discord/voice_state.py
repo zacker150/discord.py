@@ -186,15 +186,24 @@ class SocketReader(threading.Thread):
                 continue
 
             try:
-                data = self.state.socket.recv(2048)
+                data, sender = self.state.socket.recvfrom(2048)
             except OSError:
                 _log.debug('Error reading from socket in %s, this should be safe to ignore', self, exc_info=True)
             else:
-                self._deliver(data)
+                self._deliver(data, sender)
 
-    def _deliver(self, data: bytes) -> None:
-        # A copy, because callbacks come and go while we call them.
+    def _deliver(self, data: bytes, sender: Tuple[Any, ...]) -> None:
+        # A copy, because callbacks come and go while we call them. It's taken before looking at the server,
+        # so a callback for a new server can't get a packet from the old one.
         callbacks = list(self._callbacks)
+        try:
+            server = self.state.socket.getpeername()
+        except OSError:
+            server = sender  # Not connected.
+        # Only host and port: IPv6 addresses have more fields, which can differ for the same server.
+        if sender[:2] != server[:2]:
+            # It has been waiting since before the socket was connected to another server.
+            return
         for cb in callbacks:
             # Another callback or another thread may have removed it meanwhile.
             if cb not in self._callbacks:
