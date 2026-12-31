@@ -1,4 +1,4 @@
-"""Gateway rules at the documented boundaries."""
+"""Gateway boundaries, including measurements from specs/discord-behaviour.md, Gateway sections 4 and 5."""
 
 from __future__ import annotations
 
@@ -40,7 +40,7 @@ def test_disconnect(code):
         assert (code in FATAL) == (code in [4004, 4010, 4011, 4012, 4013, 4014])
         assert (code in RECONNECT) == (code not in FATAL)
     r = resume(gw)
-    if code in (4000, 4001, 4002, 4003, 4005, 4008, 1006):
+    if code in (4000, 4002, 4003, 4008, 1006):
         assert r.out[-1]['t'] == 'RESUMED'
     else:
         assert r.out[-1] == dict(op=9, d=False, t=None, s=None)
@@ -66,11 +66,12 @@ def test_parameters():
     assert gw.connect(gw.url + '?compress=zlib').out == [4002]
     assert gw.connect(gw.url + '?compress=random').out == [4002]
     assert gw.connect(first=7).out == [dict(op=7, d=None, s=None, t=None)]
-    c = login(gw)
+    c = gw.connect(gw.url + '?v=10')
+    send(c, 2, dict(token='test', intents=0, properties=dict(os='', browser='', device='')))
     assert c.out[1]['d']['resume_gateway_url'] == gw.resume_url
     c.close()
-    assert resume(gw, gw.resume_url + '?v=9').out[-1] == 4012
-    r = resume(gw, gw.url)
+    assert resume(gw, gw.resume_url + '?v=9').out[-1] == dict(op=9, d=False, t=None, s=None)
+    r = resume(gw, gw.url + '?v=10')
     assert r.session is c.session
     r.close()
     t = 60
@@ -81,7 +82,6 @@ def test_parameters():
         'encoding or compression',
         'encoding or compression',
         'resume parameters',
-        'resume URL',
     )
 
 
@@ -102,7 +102,7 @@ def test_heartbeat():
     assert c.open
     t = math.nextafter(t, 4)
     gw.tick()
-    assert c.out[-1] == 4000
+    assert c.out[-1] == 1000
     assert resume(gw).session is c.session
     gw.check('heartbeat sequence', 'heartbeat timeout')
 
@@ -357,13 +357,11 @@ def test_other_requests():
 def test_wire_size():
     gw = Gateway(lambda: 0)
     raw = '{"op":1,"d":null,"text":"é"}'
-    raw += ' ' * (4096 - len(raw.encode()))
     c = gw.connect()
-    c.receive(raw)
-    assert c.out[-1]['op'] == 11
-    c.receive(raw + ' ')
-    assert c.out[-1] == 4002
-    gw.check('decode')
+    for size in (4096, 4097, 20000):
+        c.receive(raw + ' ' * (size - len(raw.encode())))
+        assert c.out.pop()['op'] == 11
+    gw.check()
 
 
 def test_protocol_errors():
@@ -372,9 +370,9 @@ def test_protocol_errors():
     assert send(gw.connect(), 3, {}) == 4003
     c = login(gw)
     assert send(c, 2, {}) == 4005
-    assert resume(gw, seq=2).out[-1] == 4007
+    assert resume(gw, seq=2).out[-1]['d'] is False
     assert resume(gw).out[-1]['d'] is False
-    gw.check('opcode', 'unauthenticated', 'duplicate login', 'resume sequence')
+    gw.check('opcode', 'unauthenticated', 'duplicate login')
 
 
 def test_replay():
@@ -427,7 +425,7 @@ def test_identity():
         ready = c.out[1]['d']
         expected = dict(
             session_id=str(i + 1),
-            v=10,
+            v=6,
             application=dict(id='1', flags=0, flags_new='0'),
             user=p.user(1, bot=True),
             guilds=[],
@@ -480,24 +478,37 @@ def test_windows():
     t = 0
     gw = Gateway(lambda: t, interval=61000)
     c = login(gw)
-    for value in (None, 0.0, 1.5, 0, 'text'):
+    for t, value in zip((0, 4, 8, 12, 16), (None, 0.0, 1.5, 0, 'text')):
         d = dict(activities=[], since=value, afk=False, status='online')
         send(c, 3, d)
         assert c.session and c.session.presence == d
     t = 20
     send(c, 3, dict(d, status='idle'))
     assert c.session and c.session.presence['status'] == 'idle'
-    for _ in range(113):
+    for t in (20.6, 21.2, 21.8, 22.4):
+        update = dict(d, since=t)
+        send(c, 3, update)
+        assert c.session.presence == update
+    for _ in range(109):
         send(c, 1, 1)
     t = 60
     assert send(c, 1, 1)['op'] == 11
     gw.check()
 
 
+def test_presence_legacy_update():
+    gw = Gateway(lambda: 0)
+    c = login(gw)
+    d = dict(game=dict(name='hi', type=0), status='unknown', since={}, afk='text')
+    send(c, 3, d)
+    assert c.session and c.session.presence == dict(d, status='online', activities=[d['game']])
+    gw.check()
+
+
 def test_activities():
     for changes in ({}, dict(activities=[dict(name='a', type=6)])):
         gw = Gateway(lambda: 0)
-        assert send(login(gw), 3, dict(since=None, afk=False, status='online', **changes)) == 4001
+        assert send(login(gw), 3, dict(since=None, afk=False, status='online', **changes)) == 4002
         gw.check('presence')
 
 
@@ -550,7 +561,7 @@ def test_retention_deadline():
     now = 0
     gw = Gateway(lambda: now, policy=Policy(lifetime=0))
     login(gw).close(1006)
-    assert resume(gw).invalidated
+    assert resume(gw).out[-1]['op'] == 9
     gw.check()
 
     gw = Gateway(lambda: now, policy=Policy(lifetime=5))
@@ -562,30 +573,35 @@ def test_retention_deadline():
     assert r.open and r.session and r.session.alive
     r.close(1006)
     now = 15
-    assert resume(gw).invalidated
+    assert resume(gw).out[-1]['op'] == 9
     gw.check()
 
 
 def test_second_resume():
     gw = Gateway(lambda: 0)
     c = login(gw)
-    assert resume(gw, seq=9).out[-1]['d'] is True
+    assert resume(gw, seq=9).out[-1]['d'] is False
     assert c.session and c.session.alive and c.session.connection is c
-    gw.policy.concurrent_resume = True
-    assert resume(gw, seq=9).out[-1] == 4007
-    assert c.session.alive and c.session.connection is c
     r = resume(gw)
-    assert not c.open and r.session is c.session and c.session.connection is r and c.session.alive
+    assert r.session and r.session.connection is r and r.session.alive
+    assert c.open and not c.session and c.out[-1]['op'] == 9
+    assert send(c, 1, 1)['op'] == 11
+    assert send(r, 1, 2)['op'] == 11
     gw.dispatch('USER_UPDATE', p.user(1))
-    assert r.out[-1]['t'] == 'USER_UPDATE'
+    assert r.out[-1]['t'] == 'USER_UPDATE' and c.out[-1]['op'] == 11
     gw.check('resume sequence')
 
 
 def test_invalidated():
-    gw = Gateway(lambda: 0)
-    c = resume(gw)
-    assert send(c, 2, dict(token='test', intents=0, properties=dict(browser='', os='', device=''))) == 4003
-    gw.check('invalidated')
+    now = 0
+    gw = Gateway(lambda: now)
+    c = login(gw)
+    gw.dispatch('USER_UPDATE', p.user(1))
+    c.signal(9, False)
+    now = 5
+    assert send(c, 2, dict(token='test', intents=0, properties=dict(browser='', os='', device='')))['t'] == 'READY'
+    assert c.sent == {1}
+    gw.check()
 
 
 @pytest.mark.parametrize('initial', [False, True])
@@ -650,31 +666,109 @@ def test_resume_negotiation():
     gw.check('resume compression')
 
 
-def test_bad_resume_policy():
-    gw = Gateway(lambda: 0, policy=Policy(malformed_resume=None))
-    c = login(gw)
-    c.close()
-    assert resume(gw, seq=None).out[-1] == dict(op=9, d=False, s=None, t=None)
-    assert c.session and not c.session.alive and not resume(gw).session
-    gw.check('resume fields')
+def test_wrong_resume():
+    valid = dict(token='test', session_id='1', seq=1)
+    for key, value, diagnostic in [
+        ('seq', 2, 'resume sequence'),
+        ('seq', 1001, 'resume sequence'),
+        ('seq', 0, 'resume sequence'),
+        ('seq', -1, 'resume sequence'),
+        ('seq', 1.5, 'resume fields'),
+        ('seq', '1', 'resume fields'),
+        ('seq', None, 'resume fields'),
+        ('session_id', None, 'resume fields'),
+        ('session_id', 'unknown', None),
+        ('token', 'wrong', 'authentication'),
+        ('seq', ..., 'resume fields'),
+        ('session_id', ..., None),
+    ]:
+        gw = Gateway(lambda: 0)
+        original = login(gw)
+        original.close(1006)
+        c = gw.connect(gw.resume_url)
+        wrong = dict(valid)
+        if value is ...:
+            del wrong[key]
+        else:
+            wrong[key] = value
+        c.out.clear()
+        c.receive(json.dumps(dict(op=6, d=wrong)))
+        assert c.open and not c.session
+        assert c.out == ([] if 'session_id' not in wrong else [dict(op=9, d=False, t=None, s=None)])
+        assert send(c, 6, valid)['t'] == 'RESUMED' and c.session is original.session
+        gw.check(*([diagnostic] if diagnostic else []))
 
 
 def test_retention():
+    for now_after_close, works in [(20, True), (114, True), (115, False), (120, False)]:
+        now = 0
+        gw = Gateway(lambda: now)
+        login(gw).close(1006)
+        now = now_after_close
+        gw.tick()
+        assert bool(resume(gw).session) == works
+        gw.check()
+
+
+def test_confirmed():
+    for beat in (False, True):
+        gw = Gateway(lambda: 0)
+        c = login(gw)
+        for i in range(3):
+            gw.dispatch('USER_UPDATE', p.user(i + 1))
+        if beat:
+            assert send(c, 1, 4)['op'] == 11
+        c.close(1006)
+        if beat:
+            assert resume(gw, seq=3).out[-1] == dict(op=9, d=False, s=None, t=None)
+        r = resume(gw, seq=4 if beat else 1)
+        assert r.out[-1] == dict(op=0, t='RESUMED', s=5, d={})
+        r.close(1006)
+        assert resume(gw, seq=4).out[-1]['op'] == 9
+        assert resume(gw, seq=5).out[-1]['s'] == 6
+        gw.check()
+
+
+def test_measured_close():
     now = 0
     gw = Gateway(lambda: now)
-    login(gw).close(4000, client=True)
-    now = 86400
-    with pytest.raises(ValueError, match='Policy.lifetime'):
-        gw.tick()
-    with pytest.raises(ValueError, match='Policy.lifetime'):
-        resume(gw)
+    c = login(gw)
+    assert c.out[0]['d']['heartbeat_interval'] == 41250
+    now = 41.25
+    gw.tick()
+    assert c.open
+    now = 60.6
+    gw.tick()
+    assert c.out[-1] == 1000
+    assert resume(gw).session is c.session
+    gw.check('heartbeat timeout')
+    for raw, survives in [('bad', True), ('{}', True), ('{"op":3,"d":1}', False)]:
+        gw = Gateway(lambda: 0)
+        c = login(gw)
+        c.receive(raw)
+        assert c.out[-1] == 4002
+        assert bool(resume(gw).session) == survives
+        gw.check('decode' if survives else 'data')
+
+
+def test_measured_login():
+    for suffix, version in [('', 6), ('?v=99', 99)]:
+        gw = Gateway(lambda: 0)
+        c = gw.connect(gw.url + suffix)
+        assert send(c, 2, dict(token='test', intents=0, properties=None))['op'] == 9
+        ready = send(c, 2, dict(token='test', intents=0, properties=dict(browser='', os='', device='')))
+        assert ready['d']['v'] == version
+        assert send(c, 1, 1001)['op'] == 11
+        c.close()
+        assert resume(gw, gw.resume_url + suffix).session is c.session
+        gw.check('heartbeat sequence')
 
 
 def test_impossible():
     gw = Gateway(lambda: 0)
     login(gw).close()
     gw.dispatch('USER_UPDATE', p.user(2))
-    assert resume(gw, seq=2).out[-1] == 4007
+    assert resume(gw, seq=2).out[-1] == dict(op=9, d=False, s=None, t=None)
     gw.check('resume sequence')
 
 
@@ -682,8 +776,8 @@ def test_presence_fields():
     d = dict(activities=[dict(name='ok', type=0)], since=None, afk=False, status='online')
     c = login(Gateway(lambda: 0), presence=d)
     assert c.session and c.session.presence == d
-    for k in ('afk', 'since'):
-        assert send(login(Gateway(lambda: 0)), 3, {key: v for key, v in d.items() if k != key}) == 4001
+    for k in ('afk', 'since', 'status'):
+        assert send(login(Gateway(lambda: 0)), 3, {key: v for key, v in d.items() if k != key}) == 4002
     for a in [
         dict(type=0),
         dict(name='x', type=True),
@@ -696,21 +790,27 @@ def test_presence_fields():
         dict(name='x', type=1, application_id=0),
         dict(name='x', type=1, unknown='x'),
     ]:
-        assert send(login(Gateway(lambda: 0)), 3, dict(d, activities=[a])) == 4001
+        assert send(login(Gateway(lambda: 0)), 3, dict(d, activities=[a])) == 4002
     gw = Gateway(lambda: 0, policy=Policy(strict_since=True, legacy_game=False))
     assert login(gw, presence=dict(game=None, status='online', afk=False, since=0)).out[-1] == 4001
     c = login(gw)
     for val in (None, 1):
         send(c, 3, dict(d, since=val))
         assert c.open
-    assert send(c, 3, dict(d, since=1.5)) == 4001
+    assert send(c, 3, dict(d, since=1.5)) == 4002
     gw.check('identify fields', 'presence')
 
 
 def test_extra_members():
     gw = Gateway(lambda: 0, [p.guild(1, members=[p.member(1)])])
     c = login(gw)
-    assert send(c, 8, dict(guild_id=1, user_ids=['1', 1]))['d']['members'] == [p.member(1)]
+    data = send(c, 8, dict(guild_id=1, user_ids=['1', 1]))['d']
+    assert data['members'] == [p.member(1)] and data['not_found'] == ['1']
+    assert send(c, 8, dict(guild_id=1, query='Us', limit=0))['d']['members'] == [p.member(1)]
+    assert send(c, 8, dict(guild_id=1, user_ids=[]))['d']['members'] == []
+    c.out.clear()
+    c.receive(json.dumps(dict(op=8, d=dict(guild_id=2, user_ids=[1]))))
+    assert not c.out and c.open
     assert send(c, 8, dict(guild_id=1, user_ids=[3]))['d']['not_found'] == ['3']
     gw.check()
 
@@ -747,15 +847,21 @@ def test_refused():
         gw.check(f'opcode {op} not modelled')
     for d in (dict(guild_id=1), dict(guild_id=1, user_ids=[False]), dict(guild_id=1, query='', limit='0')):
         gw = Gateway(lambda: 0, [p.unavailable_guild(1)])
-        assert send(login(gw), 8, d) == 4001
+        assert send(login(gw), 8, d) == (4002 if len(d) == 1 else 4001)
     for d in (dict(self_mute='no', channel_id=2), dict(self_mute=False)):
         gw = Gateway(lambda: 0, [p.guild(1)], voice=lambda x: [])
         assert send(login(gw), 4, dict(d, guild_id=1, self_deaf=False)) == 4001
         gw.check('voice')
-    for guild, reason in ((1, 'voice placement not modelled'), (2, 'voice guild')):
+    for guild in (1, 2):
         gw = Gateway(lambda: 0, [p.guild(1)])
-        assert send(login(gw), 4, dict(guild_id=guild, channel_id=2, self_deaf=False, self_mute=False)) == 4001
-        gw.check(reason)
+        c = login(gw)
+        result = send(c, 4, dict(guild_id=guild, channel_id=2, self_deaf=False, self_mute=False))
+        if guild == 2:
+            assert c.open and result['t'] == 'READY'
+            gw.check()
+        else:
+            assert result == 4001
+            gw.check('voice placement not modelled')
     gw = Gateway(lambda: 0)
     assert send(gw.connect(first=None), 2, {}) == 4003
     gw.check('command before HELLO')

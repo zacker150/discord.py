@@ -118,6 +118,7 @@ class Replay(RuleBasedStateMachine):
         self.c = self.gw.connect()
         send(self.c, 2, LOGIN)
         self.history = [self.c.out[-1]]
+        self.minimum = 1
 
     @rule(uid=st.integers(1, 2**63))
     def event(self, uid):
@@ -133,14 +134,22 @@ class Replay(RuleBasedStateMachine):
             self.event(i + 1)
         self.c = self.gw.connect(self.gw.resume_url)
         send(self.c, 6, dict(token='test', session_id='1', seq=seq))
+        self.c.out.pop(0)  # HELLO
+        if seq < self.minimum:
+            assert self.c.out == [dict(op=9, d=False, t=None, s=None)]
+            self.c.out.clear()
+            seq = self.minimum
+            send(self.c, 6, dict(token='test', session_id='1', seq=seq))
         self.history.append(dict(op=0, t='RESUMED', s=len(self.history) + 1, d={}))
-        assert self.c.out[1:] == self.history[seq:]
+        assert self.c.out == self.history[seq:]
+        self.minimum = len(self.history)
 
     @rule()
     def beat(self):
         self.c.signal(1)
         send(self.c, 1, len(self.history))
         assert self.c.out[-1]['op'] == 11
+        self.minimum = len(self.history)
 
     @invariant()
     def same_log(self):

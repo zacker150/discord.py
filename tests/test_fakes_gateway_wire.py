@@ -79,7 +79,7 @@ async def test_silent():
         async with aiohttp.ClientSession() as http:
             async with http.ws_connect(gw.url) as socket:
                 assert json.loads(await message(socket))['op'] == 10
-                assert (await socket.receive(timeout=5)).data == 4000
+                assert (await socket.receive(timeout=5)).data == 1000
         gw.check('heartbeat timeout')
 
 
@@ -325,7 +325,7 @@ async def test_manual_watchdog():
             assert wire.conn.open
             now = 1.1
             ticking = asyncio.create_task(server.tick())
-            assert (await ws.receive(timeout=5)).data == 4000
+            assert (await ws.receive(timeout=5)).data == 1000
             await ticking
             gw.check('heartbeat timeout')
 
@@ -530,7 +530,9 @@ async def test_memory_read():
         await w.abort()
         r = await server.memory(gw.resume_url)
         await r.send_str('{"op":6,"d":{"token":"test","session_id":"1","seq":2}}')
-        assert r.close_code == 4007
+        assert r.conn.open
+        await message(r)
+        assert json.loads(await message(r)) == dict(op=9, d=False, t=None, s=None)
         gw.check('resume sequence')
 
 
@@ -602,7 +604,9 @@ async def test_held_cursor():
         await wire.abort()
         r = await server.memory(gw.resume_url)
         await r.send_str('{"op":6,"d":{"token":"test","session_id":"1","seq":2}}')
-        assert r.close_code == 4007
+        assert r.conn.open
+        await message(r)
+        assert json.loads(await message(r)) == dict(op=9, d=False, t=None, s=None)
         gw.check('resume sequence')
 
 
@@ -758,3 +762,64 @@ async def test_cancel_identify(memory):
         if isinstance(t, KeepAliveHandler):
             await asyncio.get_running_loop().run_in_executor(None, t.join, 1)
             assert not t.is_alive()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('memory', [True, False])
+async def test_interrupted_replay(memory):
+    # specs/discord-behaviour.md section 5. Break after RESUME, before reading the replay.
+    gw = Gateway(lambda: 0)
+    async with Server(gw, Plan(), Plan(hold={'USER_UPDATE', 'RESUMED'})) as server, aiohttp.ClientSession() as http:
+
+        async def connect(url):
+            socket = await server.memory(url) if memory else await http.ws_connect(url)
+            assert json.loads(await message(socket))['op'] == 10
+            return socket
+
+        first = await connect(gw.url)
+        await first.send_str(identify())
+        ready = json.loads(await message(first))
+        await first.close(code=4000)
+        await asyncio.wait_for(until(lambda: not gw.connections[0].open), 5)
+        gw.dispatch('USER_UPDATE', p.user(1))
+        data = dict(token='test', session_id=ready['d']['session_id'], seq=ready['s'])
+        attempt = json.dumps(dict(op=6, d=data))
+        second = await connect(gw.resume_url)
+        await second.send_str(attempt)
+        await asyncio.wait_for(until(lambda: len(server.wires[1].held) == 2), 5)
+        assert [m['s'] for m in server.wires[1].held] == [2, 3]
+        await server.wires[1].abort()
+        await second.close()
+        third = await connect(gw.resume_url)
+        await third.send_str(attempt)
+        assert json.loads(await message(third)) == dict(op=9, d=False, t=None, s=None)
+        await third.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('memory', [True, False])
+async def test_live_takeover(memory):
+    # specs/discord-behaviour.md section 5. The original connection stays open.
+    gw = Gateway(lambda: 0)
+    async with Server(gw) as server, aiohttp.ClientSession() as http:
+        connect = server.memory if memory else http.ws_connect
+        old = await connect(gw.url)
+        await message(old)
+        await old.send_str(identify())
+        ready = json.loads(await message(old))
+        new = await connect(gw.resume_url)
+        await message(new)
+        beat = json.dumps(dict(op=1, d=ready['s']))
+        await new.send_str(beat)
+        assert json.loads(await message(new))['op'] == 11
+        data = dict(token='test', session_id=ready['d']['session_id'], seq=ready['s'])
+        await new.send_str(json.dumps(dict(op=6, d=data)))
+        assert json.loads(await message(new))['t'] == 'RESUMED'
+        assert json.loads(await message(old))['op'] == 9
+        await old.send_str(beat)
+        assert json.loads(await message(old))['op'] == 11
+        await old.close()
+        gw.dispatch('USER_UPDATE', p.user(1))
+        await server.flush()
+        assert json.loads(await message(new))['s'] == 3
+        await new.close()
