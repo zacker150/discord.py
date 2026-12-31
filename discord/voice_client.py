@@ -484,6 +484,8 @@ class VoiceClient(VoiceProtocol):
         -------
         asyncio.TimeoutError
             The move did not complete in time, but may still be ongoing.
+        ~discord.ClientException
+            The client isn't connected to voice anymore.
         """
         await self._connection.move_to(channel, timeout)
 

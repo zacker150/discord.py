@@ -648,6 +648,20 @@ async def test_closing_the_client_does_not_wait_for_events():
 
 
 @fake_clock
+async def test_closing_the_client_sends_the_leave():
+    for reads in (True, False):
+        async with Discord() as discord:
+            await discord.a.connect(timeout=30)
+            waiting = asyncio.ensure_future(outcome(discord.registered.move_to(discord.b)))
+            await turns(2)
+            discord.hold = not reads
+            await asyncio.wait_for(discord.client.close(), 2)
+            assert discord.ops[-1] is None and discord.channel is None
+            assert discord.registered is None
+            assert isinstance(await asyncio.wait_for(waiting, 1), ClientException)
+
+
+@fake_clock
 async def test_closing_while_somebody_waits_for_the_leave():
     async with Discord() as discord:
         vc = await discord.a.connect(timeout=30)
@@ -785,6 +799,33 @@ async def test_moving_to_the_current_channel():
         discord.gates['open'].set()
         await moving
         assert discord.served(vc)
+
+
+# --- gone -----------------------------------------------------------------------
+
+
+@fake_clock
+async def test_a_kick_ends_a_move():
+    async with Discord() as discord:
+        vc = await discord.a.connect(timeout=0.5)
+        discord.full = True
+        moving = asyncio.ensure_future(outcome(vc.move_to(discord.b, timeout=None)))
+        await asyncio.sleep(0.02)
+        discord.kick()
+        await asyncio.sleep(0.5)
+        assert discord.registered is None
+        assert isinstance(moving.result(), ClientException)
+
+
+@fake_clock
+async def test_a_disconnected_client_cannot_move():
+    async with Discord(latency=0.05) as discord:
+        vc = await discord.a.connect(timeout=0.5)
+        leaving = asyncio.ensure_future(vc.disconnect())
+        await asyncio.sleep(0.01)
+        assert isinstance(await outcome(vc.move_to(discord.b, timeout=0.3)), ClientException)
+        await leaving
+        assert discord.channel is None
 
 
 # --- swallow --------------------------------------------------------------------
@@ -1177,6 +1218,25 @@ async def test_a_client_that_gives_up_closes_its_websocket():
 
 
 # --- Calls from events ----------------------------------------------------------
+
+
+@fake_clock
+async def test_calls_from_a_voice_state_event():
+    async with Discord() as discord:
+        results = []
+
+        async def on_voice_state_update(member, before, after):
+            if after.channel is None and before.channel is not None:
+                results.append(await outcome(vc.disconnect()))
+                results.append(await outcome(vc.move_to(discord.b)))
+                results.append(await outcome(discord.b.connect(timeout=1)))
+
+        vc = await discord.a.connect(timeout=0.5)
+        discord.client.on_voice_state_update = on_voice_state_update
+        discord.kick()
+        await soon(lambda: len(results) == 3)
+        assert results[0] is None and isinstance(results[1], ClientException) and results[2] is None
+        assert discord.channel == B and discord.served(discord.registered)
 
 
 @fake_clock
