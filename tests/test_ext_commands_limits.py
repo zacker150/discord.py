@@ -3796,3 +3796,39 @@ async def test_message_that_waited_is_measured_by_the_time_it_was_sent():
     await invoke(bot, 'text', 'work', 2, at=1)
     await end(bot, 1)
     assert bot.error_types == [commands.CommandOnCooldown]
+
+
+@pytest.mark.parametrize('slow', ['key', 'factory'])
+@pytest.mark.parametrize('end', [1, 10])
+@pytest.mark.asyncio
+async def test_dynamic_cooldown_that_expired_while_waiting_is_not_used(slow, end):
+    """The use of second 0 gets a cooldown of 1 second, and later ones get 60 seconds. It is over at second 1."""
+    bot = await FakeBot.create()
+    first, second = asyncio.Event(), asyncio.Event()
+    accepted = []
+
+    async def key(interaction):
+        if slow == 'key' and sent(interaction) == end:
+            await second.wait()
+        return 1
+
+    async def factory(interaction):
+        if sent(interaction) == 0:
+            await first.wait()
+            return app_commands.Cooldown(1, 1)
+        if slow == 'factory' and sent(interaction) == end:
+            await second.wait()
+        return app_commands.Cooldown(1, 60)
+
+    @bot.tree.command(description='...')
+    @app_commands.checks.dynamic_cooldown(factory, key=key)
+    async def work(interaction):
+        accepted.append(sent(interaction))
+
+    for at in (0, end):
+        await invoke(bot, 'slash', 'work', 1, at=at)
+    for event in (first, second):
+        event.set()
+        await settle()
+    await invoke(bot, 'slash', 'work', 1, at=12)
+    assert accepted == [0, end]

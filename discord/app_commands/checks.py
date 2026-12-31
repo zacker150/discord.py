@@ -387,16 +387,21 @@ def _create_cooldown_decorator(
             mapping = cooldowns.setdefault(predicate, {})
 
         current = interaction.created_at.timestamp()
-        # The ones that are over for this use. They are thrown away later than that, since the checks of an earlier
-        # interaction can take longer
-        over = [v for v in mapping.values() if current >= v._window + v.per]
+        # Later than necessary, since the checks of an earlier interaction can take longer
         dead_keys = [k for k, v in mapping.items() if current > max(v._last, v._window) + v.per]
         for k in dead_keys:
             del mapping[k]
 
+        def get_live_bucket() -> Optional[Cooldown]:
+            # An entry can expire while the key is awaited
+            bucket = mapping.get(k)
+            if bucket is None or current >= bucket._window + bucket.per:
+                return None
+            return bucket
+
         k = await maybe_coroutine(key, interaction)
-        bucket = mapping.get(k)
-        if bucket is None or bucket in over:
+        bucket = get_live_bucket()
+        if bucket is None:
             bucket = await maybe_coroutine(factory, interaction)
             if bucket is not None:
                 mapping[k] = bucket
