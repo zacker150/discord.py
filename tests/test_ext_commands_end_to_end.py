@@ -14,7 +14,9 @@ import pytest
 
 from fakes.clock import wall
 from fakes.http import Limits, Rest, server
-from limits_application import BOT, USERS, Application, World
+from limits_application import BOT, CATEGORY_B, HIGH_ROLE, LOW_ROLE, USERS, Application, World
+
+BucketType = commands.BucketType
 
 
 class Online(Application):
@@ -254,3 +256,38 @@ async def test_failed_prepare_override_gives_the_slot_back(cls):
         app.message('!work', 2)
         await app.replied('start 2')
         await app.finish(2)
+
+
+@pytest.mark.parametrize('kind, per', [('text', 'role'), ('text', 'category'), ('slash', 'category')])
+@pytest.mark.asyncio
+async def test_slot_is_given_back_under_the_key_it_was_taken_with(kind, per):
+    # A slash command has the roles that the member had when it was sent, so its key can only change with the category
+    bot = Bot()
+
+    @bot.hybrid_command()
+    @commands.max_concurrency(1, getattr(BucketType, per))
+    async def work(ctx):
+        await bot.work(ctx)
+
+    async with discord_with(bot) as (app,):
+
+        def invoke(user):
+            app.invoke(kind, 'work', user, channel={1: 0, 2: 1, 3: 2, 4: 2}[user])
+
+        # First 1 and 2 have the same key, and 3 and 4 have another one
+        for user, roles in ((1, [LOW_ROLE, HIGH_ROLE]), (2, [HIGH_ROLE]), (3, [LOW_ROLE]), (4, [LOW_ROLE])):
+            app.change_roles(user, roles)
+        for user in (1, 3):
+            invoke(user)
+            await app.replied(f'start {user}')
+        # Then 1 has the key of 3 and 4
+        app.change_roles(1, [LOW_ROLE])
+        app.move_channel(0, CATEGORY_B)
+        await app.settled()
+        await app.finish(1)
+        invoke(4)
+        await app.replied('MaxConcurrencyReached 4')
+        invoke(2)
+        await app.replied('start 2')
+        await app.finish(2)
+        await app.finish(3)

@@ -18,7 +18,7 @@ import pytest
 import pytest_asyncio
 
 from fakes.clock import settle, wall
-from limits_application import BOT, Application, World
+from limits_application import BOT, CATEGORY_A, CATEGORY_B, HIGH_ROLE, LOW_ROLE, Application, World
 
 BucketType = commands.BucketType
 
@@ -93,6 +93,14 @@ class FakeBot(commands.Bot):
         command.add_check(check)
 
     # Changes in Discord. They return when the bot has noticed
+
+    async def change_roles(self, user, roles):
+        self.app.change_roles(user, roles)
+        await self.wait_for('member_update')
+
+    async def move_channel(self, category):
+        self.app.move_channel(0, category)
+        await self.wait_for('guild_channel_update')
 
     async def delete_channel(self):
         self.app.delete_channel(0)
@@ -179,6 +187,10 @@ class WrittenOut(commands.HybridCommand):
             raise
 
 
+class WrittenOutWithMessage(WrittenOut):
+    with_message = True
+
+
 class WrittenOutGroup(commands.Group):
     with_message = False
     prepare = WrittenOut.prepare
@@ -263,6 +275,372 @@ async def test_failed_invocation_does_not_free_a_slot(kind, reason):
     assert bot.errors[0][0] == 3
     for user in list(bot.running):
         await end(bot, user)
+    assert slots(work) == {}
+
+
+@pytest.mark.parametrize('cls', [commands.Command, OldInvoke, WrittenOut, WrittenOutWithMessage])
+@pytest.mark.parametrize('wait', [False, True])
+@pytest.mark.asyncio
+async def test_slot_is_given_back_after_the_top_role_changed(wait, cls):
+    bot = await FakeBot.create({1: [LOW_ROLE], 2: [LOW_ROLE], 3: [HIGH_ROLE], 4: [HIGH_ROLE]})
+
+    @bot.command(cls=cls)
+    @commands.max_concurrency(1, BucketType.role, wait=wait)
+    async def work(ctx):
+        await bot.body(ctx)
+
+    await invoke(bot, 'text', 'work', 1)
+    await invoke(bot, 'text', 'work', 3)
+    if wait:
+        await invoke(bot, 'text', 'work', 2)
+    await bot.change_roles(1, [LOW_ROLE, HIGH_ROLE])
+    await end(bot, 1)
+    if not wait:
+        await invoke(bot, 'text', 'work', 2)
+    # The slot of 3, who has the new role of 1, is still taken
+    await invoke(bot, 'text', 'work', 4)
+    assert bot.running == {2, 3}
+
+
+@pytest.mark.asyncio
+async def test_command_may_invoke_itself_after_its_channel_moved():
+    bot = await FakeBot.create()
+    taken = []
+
+    @bot.command()
+    @commands.max_concurrency(1, BucketType.category)
+    async def work(ctx):
+        taken.append(list(slots(work)))
+        if len(taken) == 1:
+            await bot.move_channel(CATEGORY_B)
+            await work.invoke(ctx)
+            taken.append(list(slots(work)))
+
+    await invoke(bot, 'text', 'work', 1)
+    outer, both, after = taken
+    assert len(both) == 2
+    # The inner invocation gave back its own slot, not the older one
+    assert after == outer
+    assert slots(work) == {}
+
+
+@pytest.mark.asyncio
+async def test_copy_of_a_context_remembers_its_own_slots():
+    bot = await FakeBot.create()
+    tasks = []
+    taken = []
+    finish = asyncio.Event()
+
+    @bot.command()
+    @commands.max_concurrency(1, BucketType.category)
+    async def work(ctx):
+        taken.append(set(slots(work)))
+        if len(taken) == 1:
+            await bot.move_channel(CATEGORY_B)
+            tasks.append(asyncio.create_task(work.invoke(copy.copy(ctx))))
+            await settle()
+        else:
+            await finish.wait()
+
+    await invoke(bot, 'text', 'work', 1)
+    await settle()
+    outer, both = taken
+    # Only the invocation with the copy still runs
+    assert set(slots(work)) == both - outer
+    finish.set()
+    await tasks[0]
+    assert slots(work) == {}
+
+
+@pytest.mark.parametrize('first', [0, 1])
+@pytest.mark.asyncio
+async def test_simultaneous_uses_with_one_context_give_back_their_own_slots(first):
+    bot = await FakeBot.create()
+    finish = [asyncio.Event(), asyncio.Event()]
+    taken = []
+
+    @bot.command()
+    @commands.max_concurrency(1, BucketType.category)
+    async def work(ctx):
+        taken.append(set(slots(work)))
+        await finish[len(taken) - 1].wait()
+
+    ctx = await make_context(bot, 'work', 1)
+    tasks = []
+    for _ in finish:
+        tasks.append(asyncio.create_task(work.invoke(ctx)))
+        await settle()
+        await bot.move_channel(CATEGORY_B)
+    keys = [taken[0], taken[1] - taken[0]]
+    finish[first].set()
+    await tasks[first]
+    # The other one still runs
+    assert set(slots(work)) == keys[1 - first]
+    finish[1 - first].set()
+    await tasks[1 - first]
+    assert slots(work) == {}
+
+
+@pytest.mark.parametrize('acquired', ['alone', 'by prepare', 'by prepare and its hook'])
+@pytest.mark.parametrize('with_message', [False, True])
+@pytest.mark.asyncio
+async def test_release_by_hand_begins_with_the_slots_that_were_acquired_by_hand(acquired, with_message):
+    bot = await FakeBot.create()
+    in_callback = False
+
+    @bot.command()
+    @commands.max_concurrency(2, BucketType.category)
+    async def work(ctx):
+        nonlocal in_callback
+        in_callback = True
+        limiter = work._max_concurrency
+        source = ctx.message if with_message else ctx
+        own = set(slots(work))
+        await bot.move_channel(CATEGORY_B)
+        if acquired == 'alone':
+            await limiter.acquire(source)
+        else:
+            await work.prepare(ctx)
+        assert len(slots(work)) == 2
+        for _ in range(2 if acquired == 'by prepare and its hook' else 1):
+            await limiter.release(source)
+        assert set(slots(work)) == own
+        await limiter.release(source)
+        assert slots(work) == {}
+
+    @work.before_invoke
+    async def before(ctx):
+        if in_callback and acquired == 'by prepare and its hook':
+            await work._max_concurrency.acquire(ctx)
+
+    await invoke(bot, 'text', 'work', 1)
+    assert in_callback
+    assert bot.errors == []
+
+
+@pytest.mark.parametrize('other', ['ended', 'running', 'running and prepared'])
+@pytest.mark.asyncio
+async def test_release_by_hand_leaves_the_slots_of_other_invocations_with_the_message(other):
+    bot = await FakeBot.create()
+    tasks = []
+    finish = asyncio.Event()
+
+    @bot.command()
+    @commands.max_concurrency(2, BucketType.category)
+    async def work(ctx):
+        if tasks:
+            if other == 'running and prepared':
+                await work.prepare(ctx)
+            await finish.wait()
+            return
+        own = set(slots(work))
+        await bot.move_channel(CATEGORY_B)
+        tasks.append(asyncio.create_task(work.invoke(ctx)))
+        if other == 'ended':
+            finish.set()
+        await settle()
+        assert len(slots(work)) == 2
+        await work._max_concurrency.release(ctx)
+        assert len(slots(work)) == 1
+        assert not own & set(slots(work))
+
+    @work.after_invoke
+    async def after(ctx):
+        if other == 'ended' and asyncio.current_task() in tasks:
+            await work._max_concurrency.acquire(ctx)
+
+    ctx = await make_context(bot, 'work', 1)
+    await work.invoke(ctx)
+    # The end of the command that released by hand has not given back the other slot
+    assert len(slots(work)) == 1
+    finish.set()
+    await tasks[0]
+    if other != 'running':
+        await work._max_concurrency.release(ctx)
+    assert slots(work) == {}
+
+
+@pytest.mark.asyncio
+async def test_slots_that_are_acquired_by_hand_are_released_by_hand():
+    bot = await FakeBot.create()
+    taken = []
+
+    @bot.command()
+    @commands.max_concurrency(2, BucketType.category)
+    async def work(ctx):
+        limiter = work._max_concurrency
+        for key in (CATEGORY_B, CATEGORY_A):
+            await bot.move_channel(key)
+            await limiter.acquire(ctx)
+        # The latest one, so the older one is left with its key
+        await limiter.release(ctx)
+        taken.append({key: semaphore.value for key, semaphore in slots(work).items()})
+
+    ctx = await make_context(bot, 'work', 1)
+    await work.invoke(ctx)
+    assert taken == [{CATEGORY_A: 1, CATEGORY_B: 1}]
+    # The end of the command gave back its own slot, and not the later one
+    assert set(slots(work)) == {CATEGORY_B}
+    await work._max_concurrency.release(ctx)
+    assert slots(work) == {}
+
+
+@pytest.mark.parametrize('place', ['callback', 'outside'])
+@pytest.mark.asyncio
+async def test_slot_that_a_check_acquired_is_not_the_one_of_the_command(place):
+    bot = await FakeBot.create()
+
+    @bot.command()
+    @commands.max_concurrency(1, BucketType.category)
+    async def work(ctx):
+        if place == 'callback':
+            await work._max_concurrency.release(ctx)
+        await bot.body(ctx)
+
+    @work.add_check
+    async def check(ctx):
+        await work._max_concurrency.acquire(ctx)
+        await bot.move_channel(CATEGORY_B)
+        return True
+
+    ctx = await make_context(bot, 'work', 1)
+    task = asyncio.create_task(work.invoke(ctx))
+    await settle()
+    if place == 'outside':
+        await work._max_concurrency.release(ctx)
+    # This released the one of the check, although the one of the command is later
+    assert set(slots(work)) == {CATEGORY_B}
+    await end(bot, 1)
+    await task
+    assert slots(work) == {}
+
+
+@pytest.mark.asyncio
+async def test_equal_messages_have_their_own_slots():
+    bot = await FakeBot.create()
+    limiter = commands.MaxConcurrency(1, per=BucketType.category, wait=False)
+    data = bot.app.message_data('!work', 1)
+
+    def message():
+        return discord.Message(state=bot._connection, channel=bot.get_channel(int(data['channel_id'])), data=data)
+
+    first, second = message(), message()
+    assert first == second
+    await limiter.acquire(first)
+    await limiter.release(first)
+    await limiter.acquire(second)
+    del first
+    gc.collect()
+    await bot.move_channel(CATEGORY_B)
+    await limiter.release(second)
+    assert limiter._mapping == {}
+
+
+@pytest.mark.asyncio
+async def test_equal_messages_with_other_keys_release_their_own_slots():
+    bot = await FakeBot.create()
+    limiter = commands.MaxConcurrency(1, per=BucketType.category, wait=False)
+    data = bot.app.message_data('!work', 1)
+
+    def message():
+        # The category does not change later
+        channel = copy.copy(bot.get_channel(int(data['channel_id'])))
+        return discord.Message(state=bot._connection, channel=channel, data=data)
+
+    first = message()
+    await limiter.acquire(first)
+    await bot.move_channel(CATEGORY_B)
+    second = message()
+    assert first == second
+    await limiter.acquire(second)
+    await limiter.release(first)
+    assert set(limiter._mapping) == {CATEGORY_B}
+    await bot.move_channel(CATEGORY_A)
+    # That one has no slot
+    await limiter.release(message())
+    assert set(limiter._mapping) == {CATEGORY_B}
+    await limiter.release(second)
+    assert limiter._mapping == {}
+
+
+@pytest.mark.asyncio
+async def test_release_outside_of_commands_leaves_the_slots_of_running_ones():
+    bot = await FakeBot.create()
+    finish = asyncio.Event()
+
+    @bot.command()
+    @commands.max_concurrency(1, BucketType.category)
+    async def work(ctx):
+        await finish.wait()
+
+    @work.after_invoke
+    async def after(ctx):
+        if len(slots(work)) == 0:
+            await work._max_concurrency.acquire(ctx)
+
+    ctx = await make_context(bot, 'work', 1)
+    finish.set()
+    await work.invoke(ctx)
+    ended = set(slots(work))
+    finish.clear()
+    await bot.move_channel(CATEGORY_B)
+    task = asyncio.create_task(work.invoke(ctx))
+    await settle()
+    assert len(slots(work)) == 2
+    await work._max_concurrency.release(ctx)
+    assert len(slots(work)) == 1
+    assert not ended & set(slots(work))
+    # Its after hook finds the slot of nobody, so it takes one again
+    finish.set()
+    await task
+    await work._max_concurrency.release(ctx)
+    assert slots(work) == {}
+
+
+@pytest.mark.asyncio
+async def test_commands_with_one_context_give_back_their_own_slots():
+    bot = await FakeBot.create()
+    tasks = []
+    finish = asyncio.Event()
+
+    @bot.command()
+    @commands.max_concurrency(1, BucketType.user)
+    async def background(ctx):
+        await finish.wait()
+
+    @bot.command()
+    @commands.max_concurrency(1, BucketType.guild)
+    async def work(ctx):
+        tasks.append(asyncio.create_task(background.invoke(ctx)))
+        await settle()
+
+    await invoke(bot, 'text', 'work', 1)
+    await settle()
+    assert slots(work) == {}
+    assert slots(background) != {}
+    finish.set()
+    await tasks[0]
+    assert slots(background) == {}
+
+
+@pytest.mark.parametrize('change', ['moved', 'deleted'])
+@pytest.mark.asyncio
+async def test_slot_is_given_back_after_the_channel_changed(change):
+    bot = await FakeBot.create()
+
+    @bot.command()
+    @commands.max_concurrency(1, BucketType.category)
+    async def work(ctx):
+        await bot.body(ctx)
+
+    if change == 'moved':
+        await invoke(bot, 'text', 'work', 1)
+        await bot.move_channel(CATEGORY_B)
+    else:
+        # A thread has no category without its parent
+        await invoke(bot, 'text', 'work', 1, thread=True)
+        await bot.delete_channel()
+    await end(bot, 1)
     assert slots(work) == {}
 
 
