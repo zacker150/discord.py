@@ -439,6 +439,65 @@ async def test_a_lost_cancellation_does_not_bring_the_client_back(during, monkey
         await nothing_left(discord)
 
 
+# --- handler --------------------------------------------------------------------
+
+
+@pytest.mark.parametrize('event', ['a move', 'a new server'])
+@fake_clock
+async def test_an_event_does_not_bring_a_disconnected_client_back(caplog, event):
+    gc.collect()  # An unretrieved error of an earlier test is logged now, not in the middle of this one.
+    caplog.clear()
+    async with Discord() as discord:
+        discord.gates['handshake'].clear()
+        asyncio.ensure_future(outcome(discord.a.connect(timeout=0.5)))
+        await soon(lambda: discord.links)
+        discord.gates['close'].clear()
+        discord.closes_sockets = False
+        if event == 'a move':
+            discord.move(B)
+        else:
+            discord.new_server()
+        await quiet(discord)  # The library is closing the socket, to start over.
+        vc = discord.registered
+        await vc.disconnect(force=True)
+        discord.ops.clear()
+        discord.gates['close'].set()
+        await asyncio.sleep(0.1)
+        assert discord.ops == []
+        assert vc._connection.socket.fileno() == -1  # Closed.
+        assert not caplog.records
+
+
+@fake_clock
+async def test_an_old_event_does_not_restart_the_connection():
+    async with Discord() as discord:
+        discord.closes_sockets = False
+        discord.gates['handshake'].clear()
+        discord.gates['close'].clear()
+        asyncio.ensure_future(outcome(discord.a.connect(timeout=0.5)))
+        await soon(lambda: discord.links)
+        discord.move(B)  # Its handler closes the websocket, which takes a while.
+        await quiet(discord)
+        discord.gates['handshake'].set()
+        discord.move(A)
+        await soon(lambda: discord.registered and discord.served(discord.registered))
+        discord.gates['close'].set()  # The first handler goes on, but there's nothing left to do.
+        await asyncio.sleep(0.7)
+        assert discord.registered and discord.served(discord.registered)
+
+
+@fake_clock
+async def test_a_disconnected_client_cannot_connect_again():
+    async with Discord() as discord:
+        vc = await discord.a.connect(timeout=5)
+        await vc.disconnect()
+        discord.ops.clear()
+        with pytest.raises(ClientException):
+            await vc.connect(timeout=5, reconnect=True)
+        await asyncio.sleep(1)
+        assert discord.ops == []
+
+
 # --- force ----------------------------------------------------------------------
 
 

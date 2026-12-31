@@ -512,15 +512,7 @@ class VoiceConnectionState:
                 _log.info('Handling channel move while connecting...')
 
                 self._update_voice_channel(channel_id)
-                await self.soft_disconnect(with_state=ConnectionFlowState.got_voice_state_update)
-                await self.connect(
-                    reconnect=self.reconnect,
-                    timeout=self.timeout,
-                    self_deaf=(self.self_voice_state or self).self_deaf,
-                    self_mute=(self.self_voice_state or self).self_mute,
-                    resume=False,
-                    wait=False,
-                )
+                await self._start_over(ConnectionFlowState.got_voice_state_update)
             else:
                 _log.debug('Ignoring unexpected voice_state_update event')
 
@@ -570,20 +562,30 @@ class VoiceConnectionState:
 
             _log.debug('Unexpected server update event, attempting to handle')
 
-            await self.soft_disconnect(with_state=ConnectionFlowState.got_voice_server_update)
-            await self.connect(
-                reconnect=self.reconnect,
-                timeout=self.timeout,
-                self_deaf=(self.self_voice_state or self).self_deaf,
-                self_mute=(self.self_voice_state or self).self_mute,
-                resume=False,
-                wait=False,
-            )
-            self._create_socket()
+            await self._start_over(ConnectionFlowState.got_voice_server_update)
+
+    async def _start_over(self, with_state: ConnectionFlowState) -> None:
+        await self.soft_disconnect(with_state=with_state)
+        # Closing the websocket takes a while. Meanwhile, we may have been disconnected, or moved again.
+        if self._closed or self._connector:
+            return
+        await self.connect(
+            reconnect=self.reconnect,
+            timeout=self.timeout,
+            self_deaf=(self.self_voice_state or self).self_deaf,
+            self_mute=(self.self_voice_state or self).self_mute,
+            resume=False,
+            wait=False,
+        )
+        if with_state is not ConnectionFlowState.got_voice_state_update:
+            self._create_socket()  # Otherwise, the voice server's event does it.
 
     async def connect(
         self, *, reconnect: bool, timeout: float, self_deaf: bool, self_mute: bool, resume: bool, wait: bool = True
     ) -> None:
+        if self._closed:
+            raise ClientException('This voice client was disconnected. Connect to the channel again instead.')
+
         if self._connector:
             self._connector.cancel()
             self._connector = None
