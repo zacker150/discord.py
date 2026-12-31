@@ -242,6 +242,30 @@ async def test_the_basics():
         assert discord.served(await discord.a.connect(timeout=0.5))
 
 
+# --- stale ----------------------------------------------------------------------
+
+
+@fake_clock
+async def test_a_kick_after_a_failed_leave_is_noticed():
+    async with Discord() as discord:
+        vc = await discord.a.connect(timeout=5)
+        voice_state = discord.voice_state
+
+        async def fail_to_leave(guild_id, channel_id, *args, **kwargs):
+            if channel_id is None:
+                raise ConnectionResetError('down')
+            await voice_state(guild_id, channel_id, *args, **kwargs)
+
+        discord.voice_state = fail_to_leave
+        discord.link.end(1006)
+        await soon(lambda: discord.ops == [A, A], 5)
+        await quiet(discord)
+        discord.kick()
+        await quiet(discord)
+        assert discord.registered is None
+        assert not vc.is_connected()
+
+
 # --- oldpython ------------------------------------------------------------------
 
 
@@ -272,6 +296,35 @@ async def test_the_old_socket_closes_slowly():
         await soon(lambda: len(discord.links) >= 2 and vc.is_connected())
         discord.gates['close'].set()  # The old server answers the close.
         await asyncio.sleep(0.2)
+        assert discord.served(vc)
+
+
+# --- early ----------------------------------------------------------------------
+
+
+@fake_clock
+async def test_a_join_is_answered_before_it_is_sent():
+    async with Discord() as discord:
+        discord.gates['sent'].clear()
+        joining = asyncio.ensure_future(outcome(discord.a.connect(timeout=0.5)))
+        await soon(lambda: discord.ops)
+        await quiet(discord)
+        discord.gates['sent'].set()
+        assert await joining is None
+
+
+@fake_clock
+async def test_a_leave_is_answered_before_it_is_sent():
+    async with Discord() as discord:
+        vc = await discord.a.connect(timeout=0.5)
+        discord.ops.clear()
+        discord.gates['sent'].clear()
+        discord.link.end(1006)
+        await soon(lambda: discord.ops == [None], 5)
+        await quiet(discord)
+        discord.gates['sent'].set()
+        await asyncio.sleep(0.2)
+        assert discord.registered is vc
         assert discord.served(vc)
 
 
