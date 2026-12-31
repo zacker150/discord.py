@@ -281,6 +281,8 @@ Connecting, reconnecting and closing:
   client tried the same address forever.
 - Return from :meth:`Client.start` when the client is closed during a pause between
   attempts. It could take up to 17 minutes.
+- Start a new session if Discord says that the old one has timed out or its sequence
+  number is invalid (close codes 4009 and 4007). The client tried to resume it forever.
 
 .. _vp2p7p1:
 
