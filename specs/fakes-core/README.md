@@ -35,9 +35,12 @@ For a known cross-thread producer, enter `with loop.external():` on the loop thr
 
 Executor jobs register automatically. While a job runs, an otherwise idle loop waits up to the next deadline in real time and advances by elapsed time. This lets a worker await a coroutine that sleeps. The guard covers both the job and delivery to its asyncio future. Either callback can arrive first, even during registration. Cancelling the wrapper leaves a running job guarded. Once both futures are done, the job no longer blocks `skip()`, even if bookkeeping callbacks are still queued. Combining a worker with a frozen promise or a quiet socket still requires a real wake-up. Manual skips reject nonfinite or negative steps, positive steps lost to rounding, and real-loop offsets that would make the clock resolution ineffective.
 
-When the main coroutine ends, the runner cancels ordinary tasks once, starts closing retained async generators and lets automatic finalizers continue on the same turn. Cleanup can await other tasks, release a peer or create more work. The runner checks for remaining work after each turn. If nothing can wake it, `Hang` names the pending tasks and generators. A task that ignores cancellation and keeps scheduling work can keep the runner active indefinitely.
+**Shutdown** works like `asyncio.run`, with the following differences. The runner cancels a snapshot of pending tasks and waits for them before closing the remaining async generators together. An async context manager in a cancelled task can therefore finish its own exit. New tasks created by a cancellation handler or generator can run while it awaits them.
 
-Generator cleanup failures, including `pytest.fail()`, fail the scenario. If the main coroutine already raised an exception, cancellation or interrupt, that remains the primary failure and the runner chains any shutdown failure to it.
+* Automatic generator finalizers continue through the generator phase. An ordinary child task already pending at the cancellation snapshot still receives cancellation, even if a finalizer awaits it. The child in `test_existing_finalizer_child` is cancelled by both runners on all four tested Python versions.
+* The fake waits for registered workers and declared producers, runs a batch of callbacks that are ready or due and repeats the phases for remaining work. This cancels a heartbeat started during cleanup. Draining callbacks alone does not advance to future timers.
+* Unobserved task errors, callback errors and generator cleanup failures, including `pytest.fail()`, fail the scenario. A main exception, cancellation or interrupt stays primary. An explicit cause survives, with the cleanup failure attached as context and, where available, a note.
+* If nothing can wake cleanup, the fake cancels the stalled work and lets cooperative cancellation handlers finish before reporting `Hang`. Like `asyncio.run`, it can run forever if a cancellation handler or generator never finishes while timers keep firing. A producer that never fulfils its promise can also block shutdown. Cleanup that stalls a second time after that cancellation is abandoned, so its tasks and sockets can stay open after `Hang`.
 
 `payloads` supplies `user`, `member`, `role`, `channel`, `thread`, `guild`, `unavailable_guild`, `message`, `voice_state`, `application` and `interaction`. The first argument is an integer or decimal string. For members and voice states it identifies the user. Overrides use wire types. `snowflake(at)` takes Unix seconds or an aware datetime and returns a string. `validate(kind, body)` accepts object names and supported dispatch names case-insensitively, raising ValueError on a violation. Call it again after modifying a payload.
 
@@ -59,7 +62,7 @@ The table groups field-level rules by the check that enforces them. Every field 
 | C6 | An idle closed system with no live finite timer raises Hang. | Test policy for Event loop, Running and stopping the loop | TLC, replay, test |
 | C7 | With eventual absence of other work and weakly fair polling, each live timer fires unless cancelled or closed. | Fixture policy for Coroutines and tasks, Sleeping | TLC, replay |
 | C8 | Unhandled callbacks and task failures fail the scenario, including retained tasks. | Developing with asyncio, Detect never-retrieved exceptions, “Task exception was never retrieved” | TLC, replay, test |
-| C9 | Model close clears pending work. The runner tests cooperative cancellation, active and retained async-generator cleanup, the default executor, deadlock reporting and patch restoration. | Runners, asyncio.run, “finalizing asynchronous generators” | TLC, replay, test |
+| C9 | Model Close clears pending work. Python tests compare cancellation and generator cleanup with asyncio.run and check the fixture differences above. | Runners, asyncio.run, “finalizing asynchronous generators” | TLC, replay, fuzz, test |
 | C10 | Manual advancement rejects negative and nonfinite steps and guards active producers on the fake loop. | Test policy for Event loop, loop.time | test |
 | C11 | Synchronous sleeps add their durations under a lock, unless interrupted. | Test policy for thread-based adapters | test |
 | C12 | Concurrent settle calls drain ready work and due timers. Virtual until uses one private context for the first and all later evaluations. | Fixture policy for Event loop, Scheduling callbacks | test |
@@ -110,7 +113,7 @@ Two ordered future instants are the smallest domain that distinguishes first fro
 
 TLC generated 2,159 states including repeated successors, found 280 distinct states, and completed in 2 s. The action-labelled dump contains 2,158 edges over 14 labels, including 274 polls, 274 closes and six terminal self-loops. Counts for negative runs vary with parallel search order. An invariant violation at initialization counts as one generated and one distinct state. Times use TLC’s own elapsed time, excluding the scheduling queue.
 
-Replay walks a path from Init to every edge on a single loop per path. Each step compares live handles by identity and multiplicity, their callbacks and arguments, the ready queue and every dequeued handle, socket registration and readiness, time, errors and outputs. A three-poll path delivers both timers and observes Hang. The test uses a real socket pair, posts a thread-safe callback before releasing the promise, and calls finish on Close. It observes a blocking request by calling the event's wait with zero timeout. A separate real thread wakes a blocking loop.
+Replay walks a path from Init to every edge on a single loop per path. Each step compares live handles by identity and multiplicity, their callbacks and arguments, the ready queue and every dequeued handle, socket registration and readiness, time, errors and outputs. A three-poll path delivers both timers and observes Hang. The test uses a real socket pair, posts a thread-safe callback before releasing the promise, and checks terminal `loop.close()` and `check_errors()` on Close. Replay observes a blocking request by calling the event's wait with zero timeout. A separate real thread wakes a blocking loop. The model has no tasks or generator phases. A separate comparison exercises `finish()` on complete scenarios.
 
 For each tested input sequence the deterministic projection checks the model's predicted effect and rejects extra effects. This does not enumerate every possible Python input or history leading to the same vertex. C4–C5 model one promised or ready source, C8 models a reported error bit, and C9 models terminal clearing. Task lifetimes, concurrent cleanup, threads, patched clocks and OS socket behavior have separate tests. The replay checks individual C7 transitions. TLC checks liveness.
 
@@ -156,33 +159,39 @@ For each tested input sequence the deterministic projection checks the model's p
 | SwapSource | Contracts | 1 | 1 | 2 s |
 | wake | Wake | 180 | 75 | 2 s |
 
-Each Python mutation runs in a temporary copy against a selected test. All 55 clock and 87 payload faults failed a test. The four deterministic Hypothesis properties each run 40 examples in CI and passed 1,000 examples in the long profile.
+Each Python mutation runs in a temporary copy against a selected test. All 60 clock and 87 payload faults failed a test. The five deterministic Hypothesis properties each run 40 examples in CI and passed 1,000 examples in the long profile.
 
 | Property | Oracle |
 |---|---|
 | test_asyncio_order | Identical schedules and cancellations on an unmodified asyncio selector loop, the fake and independently sorted live deadlines. Deadlines are distinct. |
+| test_asyncio_shutdown | Each program runs on plain asyncio.run with short real sleeps and on the fake. Traces preserve order and multiplicity per owner, allowing different interleavings across owners. Programs include cancellation in progress, retained and dropped generators, async context managers, done and call_soon callbacks, tasks created during cleanup, shield, gather and nested gather, wait, as_completed, wait_for and, when available, TaskGroup and timeout. |
 | test_exact_deadlines | Each wake equals the sorted floating-point sum of start and delay, including subnormal and large values. |
 | test_overrides_and_wire | Every builder accepts both ID representations. Unicode overrides and IDs survive JSON round trips. Independent epoch arithmetic checks message time. |
 | test_malformed_overrides | Random field substitutions raise ValueError or retain the supplied value and validate after a JSON round trip. This checks consistency, not an independent Discord oracle. |
 
 ## Windows verification
 
-Python 3.14 runs 506 passing tests and one strict expected failure at the repository root. The core suite on Python 3.10 and 3.14 has 75 passes and the same expected failure. Python 3.8 passes 73 tests and skips three requiring discord.py. An instrumented core run counted 2,293 closed loops, ten socket pairs and no live unclosed loops. The graph used one pair for 2,159 paths. These checks cannot guarantee that a real socket pair can always be allocated under system-wide port pressure.
+The Python 3.14 repository suite has 530 passes and one strict expected failure. These core counts include the clock, graph and payload tests.
 
-On Python 3.10 and 3.14, 24 shutdown and executor cases each passed 200 repetitions per interpreter under competing CPU load, for 4,800 passes on each version. The test process and a CPU-bound process shared the same two logical CPUs.
+| Python | Passed | Expected failures | Skipped |
+|---|---:|---:|---:|
+| 3.8 | 94 | 0 | 4 |
+| 3.10 | 97 | 1 | 0 |
+| 3.12 | 99 | 1 | 0 |
+| 3.14 | 99 | 1 | 0 |
+
+The four skipped tests require discord.py on Python 3.10 or later. TaskGroup and timeout cases run on Python 3.11 or later. The real-loop comparison uses a fresh `asyncio.run` per program. Its socket allocation depends on the host.
 
 ## Caller compatibility
 
-Each Windows run used Python 3.14 and a separate archive of the indicated revision with the shared core files from `8ea1deab` overlaid.
+Each Windows run used Python 3.14 and a separate archive of the indicated revision with the shared core files from `0e5a6bba` overlaid.
 
 | Suite | Revision | Passed | Expected failures | Failed |
 |---|---|---:|---:|---:|
-| Interactions | `18bd83fe` | 46 | 1 | 0 |
-| HTTP | `071b5698` | 43 | 4 | 0 |
+| Interactions | `5a9f6e57` | 48 | 1 | 0 |
+| HTTP | `d1965419` | 52 | 4 | 0 |
 | Voice | `3f7714d5` | 54 | 3 | 0 |
-| Gateway | `182b2e40` | 109 | 5 | 1 |
-
-Gateway's `test_nested_messages` combines a reply and a forward snapshot without a reference. The fixture needs separate messages, each with its own reference. HTTP and interactions also have different versions of `tests/fakes/messages.py`. Running HTTP with the interactions copy fails `test_attachments` and `test_field_limits`.
+| Gateway | `f60af8ad` | 134 | 7 | 0 |
 
 The shared public builder names, signatures and defaults are stable. Validation requires the final wire shape at construction. For example, use `interaction(1, guild_id='9', member=member(2))` for a guild actor. A temporary DM with a nonzero guild installation owner fails validation. Use received button labels, select values, valid channel types, compatible message extras and the partial field sets described above. Supply timezone-aware timestamps and references that identify the original message for replies, thread starters and forwards. Both message and MESSAGE_CREATE check mention members. Use a real-loop receipt barrier before manual advancement. An unresolved worker still guards the clock after cancellation of its wrapper. Explicitly observe expected task exceptions.
 
@@ -192,11 +201,13 @@ The field tables are a snapshot. No live Discord account, network endpoint or un
 
 **Undocumented choices and options**
 
-* Ties follow asyncio. Selector internals, task exception bookkeeping and clock resolution depend on CPython. The real-time oracle checks order only. Plain task construction is observed via scheduling of the first step. Direct eager tasks that never schedule a step are outside that check.
+* Ties follow asyncio. Selector internals, task exception bookkeeping and clock resolution depend on CPython. The timer oracle checks order only. Plain task construction is observed via scheduling of the first step. Direct eager tasks that never schedule a step are outside that check.
 * Virtual `until` checks immediately and after each turn in the same copied context. Predicate writes persist between checks and stay local to that copy. A real loop evaluates in the calling task and polls every millisecond. A zero-duration ThreadClock sleep skips the hook. Clock pacing during executor work depends on actual scheduling.
+* Like `asyncio.run`, shutdown can issue a second cancellation to a task already handling the caller’s first one, so await the task when its cleanup must finish.
+* `discord.py` resolves command users and members by exact string keys, so numerically equal IDs with different leading zeros can validate yet resolve to a `User` or `Object` instead of a `Member`.
 * Caller-scheduled `aclose()` tasks are ordinary tasks and must be awaited by the caller if closure must finish before shutdown.
 * Pin sources, consistency between DM channel types and guild references, and agreement between context-command target IDs and message references are unchecked.
-* Snowflakes accept leading zeros and compare by numeric value. Numeric seconds use their decimal spelling and integer arithmetic to truncate to milliseconds independently of the caller's decimal context. The fixture accepts calendar dates in `YYYY-MM-DDTHH:MM:SS` form, an optional decimal fraction, and either `Z` or a signed `HH:MM` offset. Hours are 00–23, minutes and seconds 00–59. Fractional digits beyond microseconds are truncated. Tests cover Python 3.8, 3.10 and 3.14.
+* Snowflakes accept leading zeros and compare by numeric value. Numeric seconds use their decimal spelling and integer arithmetic to truncate to milliseconds independently of the caller's decimal context. The fixture accepts calendar dates in `YYYY-MM-DDTHH:MM:SS` form, an optional decimal fraction, and either `Z` or a signed `HH:MM` offset. Hours are 00–23, minutes and seconds 00–59. Fractional digits beyond microseconds are truncated. Tests cover Python 3.8, 3.10, 3.12 and 3.14.
 * Where Discord gives no minimum set of partial fields, both omission and presence are accepted. The field-specific minima in `_PARTIAL` cover reaction emoji IDs and names, resolved channel IDs and types, and resolved member roles and join times. The Guild Member table requires `flags` and the Resolved Data omissions do not list it. Discord's [User Command Interaction example](https://docs.discord.com/developers/interactions/application-commands.md#user-commands) omits it. Resolved members accept either form and check the type when present. Full members still require flags.
 * A partial message may omit its reference. Only the listed keys are accepted in a snapshot. A user context command can have no target message. A reference can identify a guild even when the enclosing resource lacks a guild ID. The owner of a user installation need not match the actor. The default DM permission bits and owner are examples, overridable by the caller.
 * `run` starts at zero unless given `start`. By default it temporarily patches time.monotonic, time.perf_counter and time.time process-wide. `patch_time=False` leaves all three real. Use `wall_start` for the Unix epoch offset, `loop.wall_offset` for wall-clock changes, and `patch_datetime=True` with clock patching to replace datetime in discord.utils and discord.ext.tasks. Keep unrelated threaded work outside those patches.
