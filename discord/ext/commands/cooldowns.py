@@ -252,12 +252,14 @@ class _Slot:
 
 
 class MaxConcurrency:
-    __slots__ = ('number', 'per', 'wait', '_mapping', '_slots')
+    __slots__ = ('number', 'per', 'wait', '_mapping', '_slots', '_noted')
 
     def __init__(self, number: int, *, per: BucketType, wait: bool) -> None:
         self._mapping: Dict[Any, _Semaphore] = {}
-        # The taken slots of each message that acquired one. An empty list if it gave all of them back
+        # The taken slots of each message that acquired one or invoked a command with this limiter
         self._slots: weakref.WeakKeyDictionary[Message, List[_Slot]] = weakref.WeakKeyDictionary()
+        # Whether a slot was ever noted there. An override of acquire can count without it
+        self._noted: bool = False
         self.per: BucketType = per
         self.number: int = number
         self.wait: bool = wait
@@ -277,6 +279,14 @@ class MaxConcurrency:
     def get_key(self, message: Union[Message, Context[Any]]) -> Any:
         return self.per.get_key(message)
 
+    def _get_slots(self, message: Union[Message, Context[Any]]) -> List[_Slot]:
+        """The slots of the message. From now on, release does not free those of other messages for it."""
+        try:
+            return self._slots.setdefault(message.message if isinstance(message, Context) else message, [])
+        except (AttributeError, TypeError):
+            # A subclass without our attributes, or a message that cannot be referenced weakly
+            return []
+
     async def acquire(self, message: Union[Message, Context[Any]]) -> None:
         key = self.get_key(message)
         invocation = _invocation.get()
@@ -293,11 +303,8 @@ class MaxConcurrency:
             raise MaxConcurrencyReached(self.number, self.per)
 
         slot = _Slot(self, invocation and invocation.holder)
-        try:
-            self._slots.setdefault(message.message if isinstance(message, Context) else message, []).append(slot)
-        except TypeError:
-            # Something else that has the attributes for the key, but cannot be referenced weakly
-            pass
+        self._get_slots(message).append(slot)
+        self._noted = True
         if own:
             invocation.acquired(slot)  # type: ignore
 
@@ -310,8 +317,8 @@ class MaxConcurrency:
             slots = None
 
         slot = self._choose_slot(slots or [])
-        if slot is None and slots is not None:
-            # Released already. Once more would free the slot of somebody else
+        if slot is None and slots is not None and self._noted:
+            # Released already, or it never got one. This would free the slot of somebody else
             return
 
         if slot is not None:

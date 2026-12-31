@@ -47,6 +47,7 @@ from typing import (
     TypedDict,
 )
 import re
+import weakref
 
 import discord
 
@@ -280,6 +281,8 @@ class _Invocation:
     async def __aenter__(self) -> Self:
         self._previous = _invocation.get()
         _invocation.set(self)
+        if self.command is not None and self.ctx is not None:
+            self.command._remember(self.ctx.message)
         return self
 
     async def __aexit__(self, *args: Any) -> None:
@@ -487,6 +490,7 @@ class Command(_BaseCommand, Generic[CogT, P, T]):
     """
 
     __original_kwargs__: Dict[str, Any]
+    _messages: weakref.WeakSet[Message]
 
     def __new__(cls, *args: Any, **kwargs: Any) -> Self:
         # if you're wondering why this is done, it's because we need to ensure
@@ -502,6 +506,8 @@ class Command(_BaseCommand, Generic[CogT, P, T]):
         # while it's in movement, but for now this is the cheapest and
         # fastest way to do what we want.
         self.__original_kwargs__ = kwargs.copy()
+        # Also kept by update
+        self._messages = weakref.WeakSet()
         return self
 
     def __init__(
@@ -688,10 +694,22 @@ class Command(_BaseCommand, Generic[CogT, P, T]):
         checks = self.checks.copy()
         cog = self.cog
         self.__init__(self.callback, **dict(self.__original_kwargs__, **kwargs))
+        for message in list(self._messages):
+            self._remember(message)
         self.cog = cog
         # Checks of decorators below the command take precedence over kwargs
         if 'checks' not in kwargs or hasattr(self.callback, '__commands_checks__'):
             self.checks = checks
+
+    def _remember(self, message: Message) -> None:
+        """Lets a release by hand free nothing if the invocation with this message got no slot."""
+        try:
+            self._messages.add(message)
+        except TypeError:
+            # Something else that cannot be referenced weakly
+            return
+        if isinstance(self._max_concurrency, MaxConcurrency):
+            self._max_concurrency._get_slots(message)
 
     async def __call__(self, context: Context[BotT], /, *args: P.args, **kwargs: P.kwargs) -> T:
         """|coro|

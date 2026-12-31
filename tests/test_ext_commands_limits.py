@@ -389,6 +389,171 @@ async def test_slot_may_be_released_by_hand(kind, place, with_message):
     assert slots(command) == {}
 
 
+class Logged(commands.MaxConcurrency):
+    async def acquire(self, message):
+        await super().acquire(message)
+
+
+@pytest.mark.parametrize('limiter', [commands.MaxConcurrency, Logged])
+@pytest.mark.parametrize(
+    ('place', 'reason'),
+    [
+        ('prepare', 'refused'),
+        ('prepare', 'failed check'),
+        ('prepare', 'cancelled'),
+        ('prepare', 'update'),
+        ('error handler', 'refused'),
+        ('error handler', 'failed check'),
+        ('error handler', 'update'),
+    ],
+)
+@pytest.mark.parametrize('kind', ['slash'])
+@pytest.mark.asyncio
+async def test_release_by_hand_without_a_slot_frees_none(kind, place, reason, limiter):
+    def limit():
+        return limiter(1, per=BucketType.default, wait=reason == 'cancelled')
+
+    async def release(ctx):
+        if reason == 'update':
+            # 3 takes the slot of the new limiter
+            command.update(max_concurrency=limit())
+            await invoke(bot, kind, 'work', 3)
+        await command._max_concurrency.release(ctx)
+
+    class Careful(commands.HybridCommand):
+        async def prepare(self, ctx):
+            try:
+                await super().prepare(ctx)
+            except BaseException:
+                if ctx.author.id == 2 and place == 'prepare':
+                    await release(ctx)
+                raise
+
+    bot = await FakeBot.create()
+
+    async def work(ctx):
+        await bot.body(ctx)
+
+    command = Careful(work, name='work', max_concurrency=limit())
+    bot.add_command(command)
+    bot.remember_tasks(command)
+    command.add_check(lambda ctx: reason != 'failed check' or ctx.author.id != 2)
+
+    @command.error
+    async def on_error(ctx, error):
+        if ctx.author.id == 2 and place == 'error handler':
+            await release(ctx)
+
+    await invoke(bot, kind, 'work', 1)
+    await invoke(bot, kind, 'work', 2)
+    if reason == 'cancelled':
+        bot.tasks[2].cancel()
+        await settle()
+    await invoke(bot, kind, 'work', 4)
+    assert bot.running == ({1, 3} if reason == 'update' else {1})
+
+
+@pytest.mark.parametrize('limited', [False, True])
+@pytest.mark.parametrize('kind', ['slash'])
+@pytest.mark.asyncio
+async def test_release_by_hand_after_an_update_leaves_the_new_limiter_alone(kind, limited):
+    bot = await FakeBot.create()
+    contexts = {}
+
+    def limit():
+        return commands.MaxConcurrency(1, per=BucketType.default, wait=False)
+
+    @bot.hybrid_command(max_concurrency=limit() if limited else None)
+    async def work(ctx):
+        contexts[ctx.author.id] = ctx
+        await bot.body(ctx)
+        # The new one, although this slot is of the old one
+        await work._max_concurrency.release(ctx)
+
+    old = work._max_concurrency
+    await invoke(bot, kind, 'work', 1)
+    work.update(max_concurrency=limit())
+    await invoke(bot, kind, 'work', 2)
+    assert bot.running == {1, 2}
+    # From outside, and at the end of the callback
+    await work._max_concurrency.release(contexts[1])
+    await invoke(bot, kind, 'work', 3)
+    await end(bot, 1)
+    await invoke(bot, kind, 'work', 4)
+    assert bot.running == {2}
+    assert old is None or old._mapping == {}
+
+
+@pytest.mark.parametrize('kind', ['slash'])
+@pytest.mark.asyncio
+async def test_refused_invocation_may_acquire_and_release_by_hand(kind):
+    bot = await FakeBot.create()
+    refused = {}
+
+    @bot.hybrid_command()
+    @commands.max_concurrency(1)
+    async def work(ctx):
+        await bot.body(ctx)
+
+    @work.error
+    async def on_error(ctx, error):
+        refused[ctx.author.id] = ctx
+
+    for user in (1, 2):
+        await invoke(bot, kind, 'work', user)
+    await end(bot, 1)
+    await work._max_concurrency.acquire(refused[2])
+    await invoke(bot, kind, 'work', 3)
+    assert set(refused) == {2, 3}
+    await work._max_concurrency.release(refused[2])
+    await invoke(bot, kind, 'work', 4)
+    assert bot.running == {4}
+
+
+@pytest.mark.asyncio
+async def test_command_without_a_limit_may_release_the_slot_of_another_message():
+    bot = await FakeBot.create()
+    limiter = commands.MaxConcurrency(1, per=BucketType.default, wait=False)
+
+    @bot.command()
+    async def lock(ctx):
+        await limiter.acquire(ctx)
+
+    @bot.command()
+    async def unlock(ctx):
+        await limiter.release(ctx)
+
+    for name in ('lock', 'unlock', 'lock'):
+        await invoke(bot, 'text', name, 1)
+    assert bot.errors == []
+    await invoke(bot, 'text', 'unlock', 1)
+    assert limiter._mapping == {}
+
+
+@pytest.mark.parametrize('kind', ['slash'])
+@pytest.mark.asyncio
+async def test_limiter_subclass_with_its_own_acquire_can_be_released_by_hand(kind):
+    class Limiter(commands.MaxConcurrency):
+        async def acquire(self, message):
+            semaphore = self._mapping.setdefault(self.get_key(message), commands.cooldowns._Semaphore(self.number))
+            assert await semaphore.acquire()
+
+    bot = await FakeBot.create()
+
+    @bot.hybrid_command(max_concurrency=Limiter(2, per=BucketType.default, wait=False))
+    async def work(ctx):
+        # A second slot
+        await work._max_concurrency.acquire(ctx)
+        await work._max_concurrency.release(ctx)
+        await bot.body(ctx)
+
+    await invoke(bot, kind, 'work', 1)
+    assert bot.running == {1}
+    assert [semaphore.value for semaphore in slots(work).values()] == [1]
+    await end(bot, 1)
+    assert slots(work) == {}
+
+
 @pytest.mark.parametrize('kind', ['slash'])
 @pytest.mark.asyncio
 async def test_task_of_a_prepare_override_that_waits_gives_the_slot_back(kind):
@@ -661,8 +826,7 @@ async def test_ended_invocation_keeps_nothing(kind):
     invocations = []
 
     @bot.command()
-    async def inner(ctx):
-        ...
+    async def inner(ctx): ...
 
     @bot.hybrid_command()
     async def work(ctx):
@@ -812,8 +976,7 @@ async def test_prepare_override_keeps_the_slot_of_another_limiter(kind):
     bot = await FakeBot.create()
 
     @commands.max_concurrency(1)
-    async def work(ctx):
-        ...
+    async def work(ctx): ...
 
     bot.add_command(Reserving(work, name='work'))
     await invoke(bot, kind, 'work', 1)
@@ -870,8 +1033,7 @@ async def test_prepare_override_may_prepare_another_command_first(kind):
 
     @bot.command()
     @commands.max_concurrency(1)
-    async def other(ctx):
-        ...
+    async def other(ctx): ...
 
     @commands.max_concurrency(1)
     async def work(ctx):
@@ -957,8 +1119,7 @@ async def test_prepare_during_the_error_handler_takes_a_slot_of_its_own(kind):
 
     @bot.hybrid_command()
     @commands.max_concurrency(1)
-    async def work(ctx):
-        ...
+    async def work(ctx): ...
 
     async def prepare_later(ctx):
         await handling.wait()

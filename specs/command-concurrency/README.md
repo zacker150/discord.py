@@ -111,7 +111,10 @@ This is what each name in `Fixed` stands for.
   `release(ctx)` takes them from there. With a plain message, `release` computes the key.
 - `ExtraRelease` and `OverrideLeaks` have one fix: each acquired slot has one record (`_Slot`), and each invocation owns
   at most one of them. `MaxConcurrency.acquire` makes the record and keeps it with the message, which a `Context` and its
-  copies share. `release` takes the record away. If the message has none left, `release` does nothing.
+  copies share. `release` takes the record away. A command remembers the messages that invoked it, as long as they
+  exist, and makes them known to its limiter, also to a new one from `Command.update`. For such a message without a slot,
+  because it was refused, failed a check, was cancelled or has given the slot back, `release` does nothing. For any other
+  message, it goes by the key: a command without a limit can release what another message acquired.
   `Command.invoke`, `Group.invoke` and `_invoke_with_namespace` run as an `_Invocation`. A context variable says which
   one runs, not the `Context`: a hook, callback or override of `prepare` can invoke other commands with the same
   `Context`. The first slot of the command's own limiter that is acquired for the invocation is its own, no matter if
@@ -173,6 +176,11 @@ repository with `python -m pytest tests`.
 - An override of `prepare` that calls `acquire` itself, on a subclass of `MaxConcurrency` whose `acquire` does not call
   the one of the base class, has to release the slot itself. The library does not learn of that call. With the library's
   own `prepare`, such a subclass gets its slots back.
+
+- `release` by hand without a slot still frees one with the same key in two cases, as on `6a4a72e4`. The limiter is a
+  subclass whose `acquire` does not call the one of the base class. Or the message is not a `discord.Message`, but an
+  object that cannot be referenced weakly. An error handler runs after the invocation has ended, and by then nothing
+  could tell that such an object got no slot, unless the limiter kept it for good.
 
 ## Looked like bugs, but aren't
 
