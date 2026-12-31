@@ -176,6 +176,19 @@ def close(*times: float, by: float = 0.02) -> Any:
     return pytest.approx(list(times), abs=by)
 
 
+async def learn(http: Any) -> None:
+    """The client finds out what kind of bucket it is. Then all requests are free again."""
+    await send(http)
+    await asyncio.sleep(200)
+    await send(http, 2)
+    await asyncio.sleep(200)
+
+
+def token(bucket: Any) -> Any:
+    """What a request holds while it uses a bucket."""
+    return bucket
+
+
 # -- ResetErrno
 
 
@@ -397,3 +410,313 @@ def test_global_limit_after_a_second_login():
 
     bot.run(main)
     assert server.count(429) == 1
+
+
+# -- SleeperOwnsReset, CancelSleeps
+
+
+@fake_clock
+async def test_request_that_waits_for_the_window_is_cancelled():
+    """Then the next one doesn't wait for a second window."""
+    server = Server(1)
+    http = client(server)
+    first = start(outcome(asyncio.wait_for(send(http, 2), 4)))
+    await send(http, at=1)
+    await first
+    assert server.times()[:2] == close(0, 5)
+
+
+@fake_clock
+async def test_request_that_fails_ends_at_once():
+    """It fails near the end of the window. It doesn't wait, and the next window begins on time."""
+    server = Server(2)
+    http = client(server, [Trip(), Trip(back=4, lost=True)])
+    await send(http)
+    failed = start(outcome(send(http)))
+    await send(http, at=1)
+    assert await failed == 'OSError'
+    assert server.times(200)[-1] == pytest.approx(5, abs=0.02)
+
+
+@fake_clock
+async def test_cancelled_requests_leave_nothing_behind():
+    http = client(Server(1))
+    await send(http)
+    for _ in range(2):
+        assert await outcome(asyncio.wait_for(send(http), 1)) == 'TimeoutError'
+    await asyncio.sleep(1000)
+    assert http._buckets['H:1'].is_inactive()
+
+
+@fake_clock
+async def test_cancelled_request_ends_at_once():
+    """wait_for(..., 3) ends after 3 s, not after 3 s plus the rest of the window."""
+    http = client(Server(2, 600), [Trip(), Trip(there=100)])
+    await send(http)
+    assert await outcome(asyncio.wait_for(send(http), 3)) == 'TimeoutError'
+    assert now() == pytest.approx(3, abs=0.02)
+
+
+@fake_clock
+async def test_waiters_behind_cancelled_ones():
+    """Two waiters gave up. That doesn't use up the tokens of the next window."""
+    server = Server(2)
+    http = client(server)
+    tasks = [start(outcome(send(http))) for _ in range(6)]
+    await asyncio.sleep(1)
+    for task in tasks[2:4]:
+        task.cancel()
+    await asyncio.gather(*tasks)
+    assert now() < 6
+
+
+@fake_clock
+async def test_woken_waiter_passes_its_token_on():
+    """The waiter is woken and cancelled in the same moment. The next one gets the token."""
+    bucket = client(Server()).get_ratelimit('x')
+    async with token(bucket):
+        first, second = (start(outcome(token(bucket).__aenter__())) for _ in range(2))
+        await asyncio.sleep(1)
+    first.cancel()
+    await asyncio.sleep(0.1)
+    assert second.done()
+
+
+@fake_clock
+async def test_waiters_are_served_in_order():
+    server = Server(2)
+    http = client(server, then=Trip(there=0.1))
+    await asyncio.gather(*(send(http, name=name) for name in '0123456'))
+    assert [request.path[-1] for request in server.requests] == list('0123456')
+
+
+@fake_clock
+async def test_ten_at_once():
+    """One request finds the bucket. Then as many go as are free, and the others when the window ends."""
+    server = Server()
+    await send(client(server, then=Trip(back=0.05)), 10)
+    assert server.times() == close(*[0] * 5, *[5] * 5, by=0.1)
+
+
+@fake_clock
+async def test_timer_that_fires_early():
+    """The clock of a loop can be so coarse that this happens."""
+    server = Server(1)
+    http = client(server)
+    await send(http)
+    http._buckets['H:1']._on_timer()
+    await send(http)
+    assert server.times(None) == close(0, 5)
+
+
+@fake_clock
+async def test_refused_request_of_another_program_goes_first():
+    """Both programs try again when the window ends. The one that Discord has refused reaches it before the other one."""
+    server = Server(1)
+    first, second = client(server), client(server)
+    waiting = start(send(first, 2))
+    await asyncio.sleep(0)
+    await asyncio.gather(waiting, send(second, name='b', at=1))
+    assert [name for when, name in server.names() if when == 5] == ['b', 'x']
+
+
+@fake_clock
+async def test_clock_of_the_event_loop():
+    """Only that clock counts. A loop can have a clock of its own, which must not run out of step with the timer."""
+    server = Server(1, 3600)
+    http = client(server)
+    with patch('time.monotonic', lambda: 0.0):
+        await send(http, 2)
+    assert server.times() == close(0, 3600)
+    assert server.count(429) == 0
+
+
+# -- TimeoutIgnored, TokensRefused
+
+
+@fake_clock
+async def test_window_that_is_longer_than_the_maximum():
+    """The bucket is empty for 600 s, and the maximum is 30 s. Raise without asking Discord."""
+    server = Server(1, 600)
+    http = client(server, then=Trip(there=0.1), maximum=30)
+    results = await asyncio.gather(*(outcome(send(http)) for _ in range(3)))
+    assert [*results, await outcome(send(http))] == ['ok', *['RateLimited'] * 3]
+    assert len(server.requests) == 1
+
+
+@fake_clock
+async def test_maximum_while_a_token_is_on_its_way():
+    """The same with 2 per 600 s. One request says that the window is long, and the other one is slow."""
+    http = client(Server(2, 600), [Trip(), Trip(there=1, reply=OSError('lost'))], maximum=30)
+    tasks = [start(outcome(send(http))) for _ in range(3)]
+    await asyncio.sleep(5)
+    assert [task.done() and task.result() for task in tasks] == ['ok', 'OSError', 'RateLimited']
+
+
+@fake_clock
+async def test_maximum_does_not_matter_while_tokens_are_left():
+    http = client(Server(5, 600), maximum=30)
+    assert [await outcome(send(http)) for _ in range(5)] == ['ok'] * 5
+
+
+# -- EvictsLive
+
+
+@fake_clock
+async def test_empty_bucket_is_not_forgotten():
+    """2 per 600 s, like renaming a channel. After 300 idle seconds the bucket is still empty."""
+    server = Server(2, 600)
+    http = client(server)
+    await send(http, 2)
+    await asyncio.sleep(301)
+    for channel in range(260):
+        http.get_ratelimit(f'other:{channel}')
+    third = start(send(http))
+    await asyncio.sleep(1)
+    assert len(server.requests) == 2
+    await third
+
+
+@pytest.mark.parametrize('what', ['on its way', 'waiting'])
+@fake_clock
+async def test_bucket_in_use_is_not_forgotten(what):
+    """A request needs more than 300 s, or many wait and the window has just ended."""
+    http = client(Server(1, 600), [Trip()], Trip(there=400 if what == 'on its way' else 0))
+    await send(http)
+    bucket = http._buckets['H:1']
+    await asyncio.sleep(601 if what == 'on its way' else 1)
+    task = start(outcome(send(http, 1 if what == 'on its way' else 3)))
+    await asyncio.sleep(350)
+    if what == 'waiting':
+        bucket.reset()  # as the timer does. Nobody whom it woke has run yet.
+    for channel in range(260):
+        http.get_ratelimit(f'other:{channel}')
+    assert http._buckets['H:1'] is bucket
+    task.cancel()
+
+
+@fake_clock
+async def test_bucket_that_was_used_lately_is_not_forgotten():
+    http = client(Server())
+    await send(http)
+    await asyncio.sleep(400)
+    assert http._buckets['H:1'].is_inactive()
+    await send(http)
+    await asyncio.sleep(200)
+    assert not http._buckets['H:1'].is_inactive()
+
+
+# -- Counting tokens
+
+
+@fake_clock
+async def test_requests_on_their_way_are_counted():
+    """10 at once, and one more a moment later. The client counts them all itself."""
+    server = Server()
+    http = client(server, [Trip(back=0.1 * i) for i in range(1, 12)])
+    await asyncio.gather(send(http, 10), send(http, at=0.35))
+    assert server.count(429) == 0
+
+
+@fake_clock
+async def test_request_on_its_way_counts_in_the_next_window():
+    """It was sent in the last window, but Discord gets it in this one."""
+    server = Server()
+    http = client(server, [Trip(), Trip(there=3)])
+    await asyncio.gather(send(http), send(http, at=4), send(http, 5, at=5.5))
+    assert server.count(429) == 0
+
+
+@fake_clock
+async def test_lost_request_keeps_its_token():
+    """The window is over, and no reply of the next one is there yet. Discord may have counted the lost request."""
+    server = Server()
+    http = client(server, [Trip(), Trip(back=0.1, lost=True)], Trip(back=1))
+    await send(http)
+    await asyncio.sleep(6)
+    first = start(outcome(send(http, 4)))
+    await asyncio.sleep(0.5)
+    more = start(send(http, 2))
+    await asyncio.sleep(0.4)
+    assert len(server.requests) == 6  # 5 in the new window, and one waits
+    await asyncio.gather(first, more)
+
+
+@fake_clock
+async def test_hidden_limit_stops_nobody_else():
+    """A 429 with tokens left is about another limit of that request only."""
+    server = Server()
+    http = client(server)
+    await learn(http)
+    begin = now()
+    change_trips(http, server, [Trip(back=0.3, reply=refusal(50, 3, 600))], Trip(back=0.3, reply=answer(200, 0, 5)))
+    limited = start(send(http))
+    await asyncio.sleep(1)
+    await send(http)
+    await send(http, 2)
+    await limited
+    assert [when - begin for when in server.times(None)[-5:]] == close(0, 1, 6.3, 6.3, 50.3, by=0.1)
+
+
+@pytest.mark.parametrize('status', [502, 429])
+@fake_clock
+async def test_nothing_to_wait_for_after_the_last_try(status):
+    retry = Trip(reply=lambda: (status, {'Via': '1.1 google'}, {'retry_after': 1}))
+    server = Server()
+    task = start(outcome(send(client(server, [retry] * 4, Trip(reply=answer(status, 0, 600, body={'retry_after': 1}))))))
+    await asyncio.sleep(40)
+    assert len(server.requests) == 5
+    assert task.done()
+
+
+# -- A second event loop
+
+
+def test_window_of_the_last_loop_is_still_open():
+    """The client starts again without knowledge. It gets one 429 and then waits for the right time."""
+    server = Server(2, 60)
+    bot = Restarted(server)
+
+    async def main(http):
+        await send(http, 2)
+
+    bot.run(main)
+    bot.run(main, start=20)
+    assert server.count(429) == 1
+    assert server.times()[-1] == pytest.approx(60, abs=1)
+
+
+def test_window_after_a_second_login():
+    """In the same loop the client still knows that no request is left."""
+    server = Server(2, 60)
+    bot = Restarted(server)
+
+    async def main(http):
+        await send(http, 2)
+        await bot.login()
+        await send(http)
+        assert now() == pytest.approx(60, abs=1)
+
+    bot.run(main)
+    assert server.count(429) == 0
+
+
+def test_requests_of_the_last_loop_are_gone():
+    """The last loop ends with requests that wait and that are on their way. The next one starts with every token."""
+    server = Server(2, 5)
+    bot = Restarted(server)
+
+    async def first(http):
+        await send(http)
+        await asyncio.sleep(10)
+        start(outcome(send(http, 3)))
+        await asyncio.sleep(0.05)
+        assert http._buckets['H:1'].outgoing == 2
+
+    async def second(http):
+        await send(http, 2)
+        assert now() < 101
+
+    bot.run(first)
+    bot.run(second, start=100)
+    assert server.count(429) == 0

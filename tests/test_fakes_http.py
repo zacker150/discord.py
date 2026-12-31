@@ -1310,8 +1310,8 @@ def test_limit_scale(scale):
             assert {request.status for request in rest.requests} == {200}
             return asyncio.get_running_loop().time() - start
 
-    # Five messages at once, and then one per second. The library waits until all five are back.
-    assert clock.run(send()) == pytest.approx(20 * scale, abs=0.05)
+    # Five messages at once, and then one per second. The library waits until all five are back, but not after the last one.
+    assert clock.run(send()) == pytest.approx(15 * scale, abs=0.05)
 
 
 def test_limit_clock():
