@@ -2316,6 +2316,32 @@ async def test_cancelled_waiters_leave_nothing_behind():
     assert len(slots(work)[GUILD]._waiters) == 0
 
 
+@pytest.mark.asyncio
+async def test_waiter_that_is_cancelled_before_the_limiter_is_used_again_keeps_the_limit():
+    bot = await FakeBot.create()
+    for user in (1, 2, 3, 4):
+        bot.message('hello', user)
+    first, second, third, fourth = bot.cached_messages
+    limiter = commands.MaxConcurrency(1, per=BucketType.guild, wait=True)
+    await limiter.acquire(first)
+    waiter = asyncio.create_task(limiter.acquire(second))
+    await settle()
+    # All of this happens before the cancelled task runs again
+    waiter.cancel()
+    await limiter.release(first)
+    await limiter.acquire(third)
+    assert not waiter.done()
+    await settle()
+    assert waiter.cancelled()
+    last = asyncio.create_task(limiter.acquire(fourth))
+    await settle()
+    assert not last.done()
+    await limiter.release(third)
+    await last
+    await limiter.release(fourth)
+    assert limiter._mapping == {}
+
+
 class OnlyAuthor:
     """Each one is only equal to itself."""
 
