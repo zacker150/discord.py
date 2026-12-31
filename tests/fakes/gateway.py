@@ -142,6 +142,8 @@ def validate_event(name, data):
             'CHANNEL_DELETE': 'channel',
             'VOICE_STATE_UPDATE': 'voice_state',
             'INTERACTION_CREATE': 'interaction',
+            'THREAD_CREATE': 'thread',
+            'THREAD_UPDATE': 'thread',
         }.get(name, name.lower())
         payloads.validate(kind, data, allow_extra=True)
         return
@@ -362,6 +364,9 @@ class Session:
             data = self.initial(data)
         if name in ('MESSAGE_CREATE', 'MESSAGE_UPDATE') and gid is not None and not self.intents & 32768:
             data = self.redact(data, me)
+        if name == 'AUTO_MODERATION_ACTION_EXECUTION' and not self.intents & 32768:
+            # The docs promise 'empty values', but not whether matched_content is then '' or null.
+            data = dict(data, content='', matched_content='')
         self.emit(name, data)
 
     def redact(self, data, me):
