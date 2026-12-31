@@ -416,6 +416,11 @@ class VoiceConnectionState:
         channel_id = data['channel_id']
 
         if channel_id is None:
+            if self.session_id is None:
+                # Discord confirms our join before anything else, so an earlier client left.
+                _log.debug('Ignoring a disconnect from before we joined.')
+                return
+
             self._disconnected.set()
 
             # If we know we're going to get a voice_state_update where we have no channel due to

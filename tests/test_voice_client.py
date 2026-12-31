@@ -245,6 +245,21 @@ async def test_the_basics():
 # --- stale ----------------------------------------------------------------------
 
 
+@pytest.mark.parametrize('why', ['timeout', 'rejected'])
+@fake_clock
+async def test_connecting_after_a_failed_join(why):
+    async with Discord() as discord:
+        if why == 'timeout':
+            discord.gates['handshake'].clear()
+        else:
+            discord.plan.append(4006)
+        failure = await outcome(discord.a.connect(timeout=0.2, reconnect=False))
+        assert failure is not None
+        discord.gates['handshake'].set()
+        await discord.a.connect(timeout=0.5)
+        assert discord.served(discord.registered)
+
+
 @fake_clock
 async def test_a_kick_after_a_failed_leave_is_noticed():
     async with Discord() as discord:
@@ -264,6 +279,23 @@ async def test_a_kick_after_a_failed_leave_is_noticed():
         await quiet(discord)
         assert discord.registered is None
         assert not vc.is_connected()
+
+
+@fake_clock
+async def test_connecting_while_a_reconnect_is_unanswered():
+    """A known limit: Discord's events don't say which client they are for. Only the first attempt may fail."""
+    async with Discord(latency=0.05) as discord:
+        vc = await discord.a.connect(timeout=0.5)
+        discord.ops.clear()
+        discord.link.end(1006)
+        await soon(lambda: discord.ops == [None, A], 5)  # It has left and joined again, and heard of neither.
+        await asyncio.sleep(0.001)
+        await vc.disconnect(force=True)
+        # It gets the answers to the old client's join and leave.
+        await outcome(discord.a.connect(timeout=0.5))
+        if discord.registered:
+            await discord.registered.disconnect()
+        await discord.a.connect(timeout=0.5)
 
 
 # --- oldpython ------------------------------------------------------------------
