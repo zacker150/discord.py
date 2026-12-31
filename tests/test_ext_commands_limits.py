@@ -3625,6 +3625,49 @@ async def test_one_use_is_accepted_when_the_cooldown_ends(kind):
     assert accepted == [0, 60, 120]
 
 
+@text_and_slash
+@pytest.mark.asyncio
+async def test_use_at_the_end_of_a_dynamic_cooldown_gets_its_own_length(kind):
+    """The use of second 0 gets a cooldown of 10 seconds, and later ones get 60 seconds."""
+    bot = await FakeBot.create()
+    accepted = []
+
+    def per(source):
+        return 10 if seconds(source) == 0 else 60
+
+    if kind == 'text':
+
+        @bot.command()
+        @commands.dynamic_cooldown(lambda ctx: commands.Cooldown(1, per(ctx.message)), BucketType.user)
+        async def work(ctx):
+            accepted.append(seconds(ctx.message))
+
+    else:
+
+        @bot.tree.command(description='...')
+        @app_commands.checks.dynamic_cooldown(lambda interaction: app_commands.Cooldown(1, per(interaction)))
+        async def work(interaction):
+            accepted.append(seconds(interaction))
+
+    for at in (0, 10, 25, 69, 70):
+        await invoke(bot, kind, 'work', 1, at=NOW + at)
+    assert accepted == [0, 10, 70]
+
+
+@pytest.mark.asyncio
+async def test_cooldown_without_uses_and_length_refuses():
+    bot = await FakeBot.create()
+
+    @bot.command()
+    @commands.cooldown(0, 0)
+    async def work(ctx):
+        await bot.body(ctx)
+
+    await invoke(bot, 'text', 'work', 1)
+    assert bot.order == []
+    assert bot.error_types == [commands.CommandOnCooldown]
+
+
 @pytest.mark.parametrize(('earlier', 'other'), [((0,), 60), ((0, 30), 61)])
 @text_and_slash
 @pytest.mark.asyncio
