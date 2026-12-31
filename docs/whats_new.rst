@@ -91,6 +91,11 @@ Views and modals:
   the message are under way.
 - Update the view in a reply to an interaction when its message changes, as before 2.7.1.
 
+HTTP requests:
+
+- Retry fetches and deletions on every platform if the connection was reset. Discord may
+  have handled other requests, so they aren't repeated in any new case.
+
 The fork requires Python 3.10 or newer and validates CI on Python 3.14.
 Install the ``voice`` extra for DAVE support. Free-threaded Python is not yet
 validated for DAVE and emits a warning at import.
