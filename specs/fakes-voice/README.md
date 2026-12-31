@@ -89,7 +89,7 @@ identifies scope limits. The short quoted field or phrase locates each rule.
 | U2 | V Establishing a Voice UDP Connection “once” | Select UDP at most once per session, even after resume. A duplicate gives 4006, unknown protocol 4012. | TLC |
 | U3 | V Transport Encryption Modes “secret_key” | Offer XChaCha20-Poly1305, optionally AES-256-GCM. Reject unavailable and retired modes with 4016. Return chosen mode, 32 bytes and DAVE version. | Schema |
 | U4 | V Transport Encryption and Sending Voice “RTP” | Authenticate the variable header, strip the incremental four-byte nonce, and decrypt transport audio. Check version, payload type and SSRC. | Fuzz |
-| S1 | V Speaking “delay” | Require a speaking message before audio. A server on loopback can get the audio first although the bot sent it later, so it keeps early audio until the bot has answered a ping. Accept masks 0–7. Bot delay is zero. Invalid SSRC disconnects. | TLC |
+| S1 | V Speaking “delay” | Require a speaking message before audio. A server on loopback can get the audio first although the bot sent it later, so it keeps early audio until the bot has answered a ping or left. If the server stops first, it waits up to a second for the answer. SPEAKING counts from Identify on. The SSRC in the last one must be the session's when audio comes, else the audio is refused in the same way. SPEAKING with another valid SSRC doesn't disconnect by itself. Accept masks 0–7. Bot delay is zero. | TLC |
 | S2 | V Media Sink Wants “any” | From v5 after Ready, replace the map. Default all, range 0–100, zero blocks the SSRC. | Conformance |
 | S3 | V Speaking “user_id”, D Voice Gateway Opcodes “user_ids” | Peer speaking identifies user and stream. Connect lists users and disconnect names one. | Schema |
 | R1 | V Resuming Voice Connection “Resumed” | Resume authenticates a live session. Opcode 9 has null data and retains selection. Failure requires a fresh connection. | TLC |
@@ -216,8 +216,8 @@ an unretrieved exception on Python 3.10.
 * **Authentication and buffering.** Hello precedes authentication and uses
   the example interval. Supply `heartbeat_timeout` and `transition_timeout`
   in seconds. There is no inferred timeout or buffer capacity. Wrong users
-  give 4004, unavailable sessions and evicted gaps give 4006, invalid SSRCs,
-  old versions and malformed non-identity payloads give 4020. A fresh
+  give 4004, unavailable sessions and evicted gaps give 4006, SSRCs that
+  aren't 32-bit numbers, old versions and malformed non-identity payloads give 4020. A fresh
   Identify may reuse current credentials after 4006. The v8 replay counter
   starts at one. JSON uses the binary 16-bit width. Ambiguous wrapped ACKs
   select the newest occurrence, and ACKs cannot decrease. Hello, Ready,
@@ -231,15 +231,25 @@ an unretrieved exception on Python 3.10.
   audio goes to `rules.dropped`. Identical reused source, SSRC and test key
   make delayed media indistinguishable. Normal `say` requires a selected,
   current transport. Zero is a valid sink SSRC and a zero speaking mask
-  counts as a speaking indication. A player stopping during a move may send
-  that zero mask after Identify and before Select Protocol. A nonzero mask
-  still requires selection. Each accepted nonce must exceed the previous
+  counts as a speaking indication. SPEAKING is accepted from Identify on, with any
+  32-bit SSRC, as [measured](../discord-behaviour.md#7-the-last-speaking-decides-which-audio-is-heard).
+  `rules.speaking` has the masks and `rules.announced` the SSRCs of the session.
+  A zero mask sets the SSRC, too (12 of 12).
+  Discord doesn't close the connection for audio after the wrong SSRC, but nobody
+  hears it. The fake refuses such audio with 4020, so that a test notices. A player
+  that stops or resumes during a reconnect announces the old SSRC. discord.py then
+  announces the new one on each new websocket. Discord also plays audio without any
+  SPEAKING (5 of 5). The fake refuses it, because the documentation requires one.
+  Refused early audio is in `rules.datagrams`. If the connection broke before the bot could
+  answer, the audio is in `rules.dropped`, too. Each accepted nonce must exceed the previous
   one in the session, including after resume. A failed send can consume a
   nonce before the packet reaches the receiver. The playback test checks
   consecutive values in the lossless part of its trace. Wrap within a
   session is rejected.
-  `aes` advertises optional AES on capable CPUs. Ports, SSRC and keys are
-  test values.
+  `aes` advertises optional AES on capable CPUs. Ports and keys are
+  test values. The first Identify of a placement gets SSRC 1 and each later one
+  an SSRC that is 4 higher, since Discord gives a new one each time. Resume keeps
+  it. `VoiceRules(ssrc=...)` sets one for all sessions.
 * **DAVE.** `peer_version` supplies the other participant's maximum.
   Strict preparation rejects overlap. In an explicit script, a later
   announcement supersedes a pending one. Duplicate or unrelated executions
@@ -266,8 +276,8 @@ by request the original Identify still succeeds. A null endpoint and replacement
 failover. The replay checks queued event bodies and removes individual
 events. Production gateway dispatch and scheduling are integration tests.
 
-The session graph combines transport selection, speaking, two accepted
-packets, heartbeat ACKs, explicit eviction and reconnect. Three events
+The session graph combines transport selection, speaking with the session's
+SSRC or another one, two accepted packets, heartbeat ACKs, explicit eviction and reconnect. Three events
 distinguish a prefix, an interior gap and a suffix. The middle event is a
 pending DAVE transition. A cut includes both 4015 and Hello. A failed
 resume keeps its closed state until a fresh Identify. The downgrade graph
@@ -285,8 +295,8 @@ prove arbitrary group sizes or histories.
 
 `verify.py` uses the supplied runner and exports all action-labelled DOT
 edges. Each sorted row in `graph.json` contains area, state tuple, prior
-tuple, input, output and successor indices. TLC explores 1,170 rows and
-4,528 edges. The rows represent 332 distinct protocol states and 1,166
+tuple, input, output and successor indices. TLC explores 1,213 rows and
+4,815 edges. The rows represent 346 distinct protocol states and 1,209
 distinct state/input pairs.
 Rows include different incoming histories of the same protocol state.
 Input counts exclude the initial marker.
@@ -294,7 +304,7 @@ Input counts exclude the initial marker.
 | Scenario | Protocol states | Inputs | State/input pairs | Rows | Edges |
 |---|---:|---:|---:|---:|---:|
 | Placement | 40 | 18 | 184 | 185 | 766 |
-| Session | 276 | 23 | 945 | 946 | 3,675 |
+| Session | 290 | 24 | 988 | 989 | 3,962 |
 | Downgrade | 5 | 9 | 11 | 12 | 27 |
 | Group | 11 | 9 | 26 | 27 | 60 |
 
@@ -313,10 +323,10 @@ and cannot establish that every such history has identical future behavior.
 
 The 19 named safety mutations and one liveness mutation are checked with
 the named properties in isolation from `Contracts`. The combined mutation
-violates `EventOrder`. All 19 independent action substitutions fail
+violates `EventOrder`. All 20 independent action substitutions fail
 `Contracts`, including lost outputs, unexpected updates and missing
 rejections. The Python runner changes one source fragment per case and
-first runs each targeted test on the unchanged module. Its 149 substitutions
+first runs each targeted test on the unchanged module. Its 167 substitutions
 include four divergent replay histories or observations, a fresh nonce,
 and 27 applicable behaviors from a separate 40-case set. The other 13 target
 removed controls. The mutation results only cover those substitutions.

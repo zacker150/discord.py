@@ -5,6 +5,7 @@ import contextlib
 import json
 import socket
 import threading
+import time
 from unittest.mock import patch
 
 import aiohttp
@@ -15,6 +16,7 @@ from discord import ConnectionClosed
 from discord.gateway import DiscordVoiceWebSocket, VoiceKeepAliveHandler
 from discord.voice_state import SocketReader
 from fakes import payloads
+from fakes.clock import fake_clock
 from fakes.gateway import Gateway, Server
 from fakes.voice import (
     AES,
@@ -243,8 +245,7 @@ async def test_late_audio():
         s.place.join(100)
         a = s.accept(8)
         await a.send_str(login(s.place))
-        request = DISCOVERY.pack(1, 70, 1, b'', 0)
-        s.datagram_received(request, old)
+        s.datagram_received(DISCOVERY.pack(1, 70, 1, b'', 0), old)
         await a.send_str(select())
         a.end(4015)
         b = s.accept(8)
@@ -256,11 +257,12 @@ async def test_late_audio():
         c = s.accept(8)
         await c.send_str(login(s.place))
         s.datagram_received(packet, old)
-        s.datagram_received(request, new)
+        ssrc = s.rules.ssrc
+        s.datagram_received(DISCOVERY.pack(1, 70, ssrc, b'', 0), new)
         await c.send_str(select(port=7777))
-        await c.send_str(Frame(5, dict(ssrc=1, delay=0, speaking=1)).wire())
+        await c.send_str(Frame(5, dict(ssrc=ssrc, delay=0, speaking=1)).wire())
         s.datagram_received(packet, old)
-        s.datagram_received(packet, new)
+        s.datagram_received(audio(MODE, ssrc=ssrc), new)
         assert s.rules.dropped == [(b'x', old)] + [(packet, old)] * 3
         assert s.rules.audio == [b'hello'] and s.rules.authenticated
 
@@ -280,7 +282,7 @@ async def test_host_change():
                 ws = host.accept(8)
                 await ws.send_str(login(host.place))
                 host.gates['udp'].clear()
-                client.sendto(DISCOVERY.pack(1, 70, 1, b'', 0), (HOST, host.rules.port))
+                client.sendto(DISCOVERY.pack(1, 70, host.rules.ssrc, b'', 0), (HOST, host.rules.port))
                 await wait(lambda: host.delayed)
             for host, expected in ((new, 2222), (old, 1111)):
                 host.answer()
@@ -409,6 +411,35 @@ async def test_stop_before_reader_entry(monkeypatch, memory, join):
     assert not c.reader.is_alive() and c.session.closed
 
 
+@fake_clock
+async def test_reader_that_starts_late(monkeypatch):
+    run = SocketReader.run
+
+    def late(reader):
+        time.sleep(0.1)
+        run(reader)
+
+    monkeypatch.setattr(SocketReader, 'run', late)
+    async with Call(memory=True) as c:
+        await c.join()
+        assert c.state.is_connected()
+
+
+@pytest.mark.asyncio
+async def test_reader_that_never_stops(monkeypatch):
+    release = threading.Event()
+    monkeypatch.setattr(SocketReader, 'run', lambda reader: release.wait())
+    c = Call(memory=True, wait_reader=False)
+    c.stop_timeout = 0.1
+    try:
+        with pytest.raises(AssertionError, match='does not stop'):
+            async with c:
+                pass
+        assert c.session.closed
+    finally:
+        release.set()
+
+
 @pytest.mark.asyncio
 async def test_held_move_cleanup():
     import gc
@@ -511,7 +542,7 @@ async def test_playback():
 def test_source_binding():
     old, new = (HOST, 5555), (HOST, 7777)
     request = DISCOVERY.pack(1, 70, 1, b'', 0)
-    r = session(legacy=True, peer_version=0)
+    r = session(ssrc=1, legacy=True, peer_version=0)
     for source in [old, new, new]:
         for addr in [old, new]:
             assert r.udp(request, addr) == [DISCOVERY.pack(2, 70, 1, HOST.encode(), addr[1])]
@@ -528,7 +559,7 @@ def test_source_binding():
 
 def test_nonce():
     addr = (HOST, 5555)
-    r = session(legacy=True, peer_version=0)
+    r = session(ssrc=1, legacy=True, peer_version=0)
     for nonce in [8, 1]:
         assert r.receive(select())[0].op == 4
         assert speak(r, 0) == []
@@ -772,7 +803,7 @@ async def test_say_requires_current_transport():
 
 @pytest.mark.asyncio
 async def test_discovery_order():
-    async with VoiceServer(memory=True) as s:
+    async with VoiceServer(memory=True, ssrc=1) as s:
         s.gates['udp'].clear()
         request = DISCOVERY.pack(1, 70, 1, b'', 0)
         for port in (5001, 5002):
@@ -831,7 +862,8 @@ async def test_link_seen(memory):
 
 
 SPEAK = Frame(5, dict(ssrc=1, delay=0, speaking=1)).wire()
-BLAME = '4020 audio before speaking'
+MISSPEAK = Frame(5, dict(ssrc=2, delay=0, speaking=1)).wire()
+BLAME = {None: '4020 audio before speaking', MISSPEAK: '4020 audio after speaking with another SSRC'}
 
 
 @contextlib.asynccontextmanager
@@ -842,6 +874,13 @@ async def transport(server):
     await ws.receive()
     await ws.send_str(login(server.place))
     await ws.receive()
+    nonces = iter(range(1, 100))
+    if server.memory:
+        await ws.send_str(select())
+        await ws.receive()
+        yield ws, lambda: server.datagram_received(audio(MODE, nonce=next(nonces)), (HOST, 5555))
+        await ws.close()
+        return
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
         udp.bind((HOST, 0))
         udp.connect((HOST, server.rules.port))
@@ -849,16 +888,19 @@ async def transport(server):
         await wait(server.asked.is_set)
         await ws.send_str(select(port=udp.getsockname()[1]))
         await ws.receive()
-        nonces = iter(range(1, 100))
         yield ws, lambda: udp.send(audio(MODE, nonce=next(nonces)))
     await ws.close()
 
 
 @pytest.mark.asyncio
-async def test_audio_overtakes_speaking():
+@pytest.mark.parametrize('before', [None, MISSPEAK])
+async def test_audio_overtakes_speaking(before):
     """The bot sent SPEAKING first. The server gets the audio first, because UDP and TCP have no common order."""
     async with VoiceServer(legacy=True, peer_version=0) as s, transport(s) as (ws, send):
         link, held = s.link, []
+        if before:
+            await ws.send_str(before)
+            await wait(lambda: s.rules.announced == [2])
         process, link.process = link.process, held.append  # SPEAKING is still on its way
         await ws.send_str(SPEAK)
         send()
@@ -868,7 +910,7 @@ async def test_audio_overtakes_speaking():
         reading = asyncio.ensure_future(ws.receive())
         link.process = process
         process(held[0])
-        assert s.rules.audio == [b'hello'] * 2 and s.rules.speaking == [1]
+        assert s.rules.audio == [b'hello'] * 2 and s.rules.announced[-1] == 1
         await wait(lambda: not s.judging)
         assert s.link.authenticated and not s.place.violations and not s.rules.dropped
         reading.cancel()
@@ -876,10 +918,14 @@ async def test_audio_overtakes_speaking():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('late', [False, True])
-async def test_audio_without_speaking(late):
-    """A bot that never sends SPEAKING, or sends it after its audio, gets the same close as before."""
+@pytest.mark.parametrize('before', [None, MISSPEAK])
+async def test_audio_without_speaking(late, before):
+    """A bot that never sends SPEAKING with its SSRC, or sends it after its audio."""
     async with VoiceServer(legacy=True, peer_version=0) as s, transport(s) as (ws, send):
-        s.expected.append(BLAME)
+        s.expected.append(BLAME[before])
+        if before:
+            await ws.send_str(before)
+            await wait(lambda: s.rules.announced)
         send()
         reading = asyncio.ensure_future(ws.receive())
         await wait(lambda: s.place.violations)
@@ -888,27 +934,96 @@ async def test_audio_without_speaking(late):
                 await ws.send_str(SPEAK)
         msg = await asyncio.wait_for(reading, 5)
         assert msg.type == aiohttp.WSMsgType.CLOSE and msg.data == 4020
-        assert not s.rules.audio
+        assert not s.rules.audio and not s.rules.dropped
+        assert audio(MODE, nonce=1) in s.rules.datagrams
 
 
 @pytest.mark.asyncio
-async def test_audio_without_speaking_until_the_end():
+@pytest.mark.parametrize('memory', [True, False])
+@pytest.mark.parametrize('before', [None, MISSPEAK])
+async def test_audio_without_speaking_until_the_end(memory, before):
     """The bot doesn't read, so that it never answers a ping. It leaves without SPEAKING."""
-    async with VoiceServer(legacy=True, peer_version=0) as s:
-        s.expected.append(BLAME)
-        async with transport(s) as (_, send):
+    async with VoiceServer(memory=memory, legacy=True, peer_version=0) as s:
+        s.expected.append(BLAME[before])
+        async with transport(s) as (ws, send):
+            if before:
+                await ws.send_str(before)
+                await wait(lambda: s.rules.announced)
             send()
             await wait(lambda: s.link.early)
             assert not s.place.violations
         await wait(lambda: s.place.violations)
 
     # If the server ends the connection, SPEAKING may have been on its way.
-    async with VoiceServer(legacy=True, peer_version=0) as s, transport(s) as (_, send):
+    async with VoiceServer(memory=memory, legacy=True, peer_version=0) as s, transport(s) as (_, send):
         send()
         await wait(lambda: s.link.early)
         s.link.end(4015)
         await wait(lambda: s.rules.dropped)
-        assert not s.judging
+        assert s.rules.datagrams[-1] == audio(MODE, nonce=1)
+        await wait(lambda: not s.judging)
+
+
+@pytest.mark.asyncio
+async def test_connection_breaks_before_speaking():
+    """Without a close frame, SPEAKING may be lost. So nobody knows if the bot made a mistake."""
+    async with VoiceServer(legacy=True, peer_version=0) as s, transport(s) as (_, send):
+        send()
+        await wait(lambda: s.link.early)
+        await s.session.close()  # This closes only the TCP connection.
+        await wait(lambda: s.rules.dropped)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('memory', [True, False])
+async def test_server_stops_before_speaking(memory):
+    """The bot stays connected to the end. If it never sent SPEAKING, that is found although it doesn't read."""
+    s = VoiceServer(memory=memory, legacy=True, peer_version=0)
+    s.expected.append(BLAME[None])
+    async with s:
+        async with contextlib.AsyncExitStack() as stack:
+            _, send = await stack.enter_async_context(transport(s))
+            send()
+            await wait(lambda: s.link.early)
+            left = stack.pop_all()
+    await left.aclose()
+
+
+@pytest.mark.asyncio
+async def test_server_stops_while_speaking_arrives():
+    async with VoiceServer(legacy=True, peer_version=0) as s:
+        async with contextlib.AsyncExitStack() as stack:
+            ws, send = await stack.enter_async_context(transport(s))
+            link = s.link
+            process, link.process = link.process, lambda raw: loop.call_later(0.05, process, raw)
+            loop = asyncio.get_running_loop()
+            await ws.send_str(SPEAK)
+            send()
+            await wait(lambda: link.early)
+            left = stack.pop_all()
+    assert s.rules.audio == [b'hello']
+    await left.aclose()
+
+
+@pytest.mark.asyncio
+async def test_discovery_before_speaking():
+    """A bot can repeat its request after it has selected the protocol. That isn't audio."""
+    async with VoiceServer(memory=True, legacy=True, peer_version=0) as s, transport(s):
+        s.datagram_received(DISCOVERY.pack(1, 70, 1, b'', 0), (HOST, 5555))
+        assert DISCOVERY.unpack(s.incoming.get_nowait())[-1] == 5555
+
+
+@pytest.mark.asyncio
+async def test_judge_error():
+    error = RuntimeError('no judgement')
+    s = VoiceServer(memory=True, legacy=True, peer_version=0)
+    with pytest.raises(AssertionError, match='no judgement'):
+        async with s, transport(s) as (ws, send):
+            with patch.object(s.link, 'seen', side_effect=error):
+                send()
+                await wait(lambda: s.errors)
+            await ws.send_str(SPEAK)
+    assert s.errors == [error]
 
 
 def test_dropped_session():

@@ -12,6 +12,7 @@ from test_fakes_voice import audio, check_events, login, schema, select
 
 ACKS = ['none', 'one', 'two', 'three']
 START = [0] * 5
+OTHER = 2  # The SSRC of somebody else
 
 
 class Trace:
@@ -26,6 +27,7 @@ class Trace:
         self.pushed = False
         self.inputs, self.errors, self.packets, self.nonces = [], [], [], []
         self.audio_start = 0
+        self.ssrc = -3
         self.opened = False
         self.history = []
         if area != 'place':
@@ -62,16 +64,17 @@ class Trace:
             if r.closed is not None:
                 assert not r.authenticated
             assert list(buf.history) == [event(i) for i in range(buf.floor + 1, buf.sent + 1)]
-            assert r.speaking in ([], [1])
+            assert len(r.speaking) == len(r.announced)
+            said = {None: 0, self.ssrc: 1, OTHER: 2}[r.announced[-1] if r.announced else None]
             if r.mode:
                 assert r.mode == MODE and r.source == (HOST, 5555)
                 assert r.chosen == dict(address=HOST, port=5555, mode=MODE)
-            phase = 4 if r.speaking else 3 if r.mode else 2
+            phase = 3 if r.mode else 2
             if r.closed is not None:
                 phase = 8
             elif not r.authenticated:
                 phase = 1 if r.generation is None else phase + 3
-            return [phase, buf.sent, buf.floor, buf.acked, len(r.audio) - self.audio_start]
+            return [phase, buf.sent, buf.floor, buf.acked, len(r.audio) - self.audio_start + 3 * said]
         if r.closed is not None:
             assert r.closed == 4020
             return START
@@ -96,7 +99,8 @@ class Trace:
         return [phase, t.epoch, 0, 0, 0]
 
     def actions(self):
-        p, sent, floor, ack, count = self.state()
+        p, sent, floor, ack, media = self.state()
+        said, count = divmod(media, 3)
         if self.area == 'place':
             _, state_pending, server_pending, socket, host = self.state()
             result = ['full']
@@ -128,14 +132,17 @@ class Trace:
                 return ['restart']
             result = ACKS[: sent + 1] if p >= 5 else ['beat', 'cut']
             if p == 2:
-                result += ['select', 'tcp', 'mode', 'speak', 'duplicate']
+                result += ['select', 'tcp', 'mode', 'duplicate']
+            if p in (2, 3):
+                if said != 1:
+                    result.append('speak')
+                if said != 2 and not sent:
+                    result.append('misspeak')
             if p == 3:
-                result += ['speak', 'audio', 'again']
-            if p == 4:
                 result.append('again')
-                if count < 2:
+                if said != 1 or count < 2:
                     result.append('audio')
-            if p in (4, 7):
+            if p in (3, 6) and said == 1:
                 if sent < 3:
                     result.append('emit')
                 if floor < sent:
@@ -238,7 +245,7 @@ class Trace:
         if action == 'audio':
             count = len(r.audio)
             nonce = count - self.audio_start
-            self.packets.append(audio(MODE, b'\xf8\xff\xfe', nonce))
+            self.packets.append(audio(MODE, b'\xf8\xff\xfe', nonce, ssrc=self.ssrc))
             replies = r.udp(self.packets[-1], (HOST, 5555))
             if replies:
                 assert len(r.audio) == count
@@ -246,8 +253,9 @@ class Trace:
             assert len(r.audio) == count + 1 and r.audio[-1] == b'\xf8\xff\xfe'
             self.nonces.append(nonce.to_bytes(4, 'big'))
             return [100]
-        if action == 'speak':
-            return self.receive(Frame(5, dict(ssrc=1, delay=0, speaking=1)).wire())
+        if action in ('speak', 'misspeak'):
+            ssrc = self.ssrc if action == 'speak' else OTHER
+            return self.receive(Frame(5, dict(ssrc=ssrc, delay=0, speaking=1)).wire())
         raw = {
             'identify': login(p),
             'duplicate': login(p),
@@ -317,7 +325,8 @@ class Trace:
         return self.rules.receive(raw)
 
     def expected_violation(self, action):
-        phase, _, _, ack, host = self.state()
+        _, _, _, ack, host = self.state()
+        said = host // 3
         pushed = self.area == 'place' and ack == 3
         if action in ACKS and ACKS.index(action) < ack:
             return '4006 invalid resume sequence'
@@ -340,8 +349,7 @@ class Trace:
             'tcp': '4012 unknown transport',
             'mode': '4016 unavailable encryption mode',
             'again': '4006 second protocol selection',
-            'speak': '4020 select protocol first' if phase == 2 else None,
-            'audio': '4020 audio before speaking' if phase == 3 else None,
+            'audio': ['4020 audio before speaking', None, '4020 audio after speaking with another SSRC'][said],
             'wrong': '4020 unannounced transition',
             'unknownID': '4020 unannounced transition',
         }.get(action)
@@ -365,12 +373,14 @@ class Trace:
                 output.append(f.code)
             else:
                 schema(f)
+                if f.op == 2:
+                    self.ssrc += 4  # Each login has a new one, and a resume keeps it.
                 if f.op in (8, 2, 4, 6):
                     assert (
                         f
                         == {
                             8: Frame(8, dict(v=8, heartbeat_interval=41250)),
-                            2: Frame(2, dict(ssrc=1, ip=HOST, port=5000, modes=[MODE])),
+                            2: Frame(2, dict(ssrc=self.ssrc, ip=HOST, port=5000, modes=[MODE])),
                             4: Frame(4, dict(mode=MODE, secret_key=list(KEY), dave_protocol_version=1)),
                             6: Frame(6, dict(t=42)),
                         }[f.op]
@@ -446,6 +456,7 @@ def walks(rows, wanted):
             prefixes += ['open identify select speak emit emit emit ' + 'cut one ' * n for n in range(2, 5)]
             prefixes += ['open identify select speak ' + 'cut none ' * n for n in range(3, 6)]
             prefixes += ['open identify select ' + 'beat ' * n + 'speak' for n in (8, 16, 32)]
+            prefixes += ['open identify misspeak cut none select speak audio misspeak ' + 'cut none ' * 3 + 'speak audio']
         if area == 'place':
             prefixes += [
                 'join state server attach null server ' + middle + 'leave join state server attach'

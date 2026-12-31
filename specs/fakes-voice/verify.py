@@ -48,6 +48,7 @@ CONTRACT_EDITS = [
     ('Step("select",Phase(3),<<4>>)', 'Step("select",Phase(3),<<>>)'),
     ('Step("cut",Phase(P+3),', 'Step("cut",[s EXCEPT ![1]=P+3,![4]=0],'),
     ('Step("beat",[s EXCEPT ![4]=Sent]', 'Step("beat",[s EXCEPT ![4]=Sent,![5]=0]'),
+    ('Step("misspeak",Say(2),<<>>)', 'Step("misspeak",s,<<>>)'),
     ('Step("audio",[s EXCEPT ![5]=@+1]', 'Step("audio",s'),
     ('Step("evict",[s EXCEPT ![3]=@+1]', 'Step("evict",[s EXCEPT ![3]=Sent]'),
     ('Step("duplicateReady",s,<<>>)', 'Step("duplicateReady",Phase(3),<<22>>)'),

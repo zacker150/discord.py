@@ -12,6 +12,7 @@ import pytest
 
 import discord
 from discord import opus, player as player_module
+from discord.enums import SpeakingState
 from discord.player import AudioPlayer
 from discord.voice_client import VoiceClient
 from discord.voice_state import ConnectionFlowState
@@ -958,26 +959,25 @@ def test_a_pause_during_a_slow_read_is_not_caught_up_by_a_burst(rig, clock):
     assert not burst, f'{burst} of 40 packets were sent without a gap after the pause'
 
 
-SPOKE_TOO_EARLY = '4020 select protocol first'
-
-
-@pytest.mark.xfail(strict=True, reason='resume() announces speaking on a websocket that has yet to select its protocol')
-def test_resuming_during_a_reconnect_announces_nothing_too_early(rig):
-    rig.play(Source())
+def test_resuming_during_a_reconnect_announces_the_new_ssrc(rig):
+    """resume() says so with the SSRC of the last connection, as READY hasn't come. Discord plays audio with the last one."""
+    player = rig.play(Source())
     given(until(lambda: rig.sent))
     rig.pause()
     rig.lose_connection()
-    ws = rig.state.ws
+    ws, old = rig.state.ws, rig.state.ssrc
     rig.call.gates[READY].clear()  # The server doesn't answer IDENTIFY.
     rig.loop.call_soon_threadsafe(rig.gate.set)
     given(until(lambda: rig.state.ws is not ws))
     rig.vc.resume()
-    rig.run(asyncio.sleep(0))
-    violations = rig.call.place.violations
-    given(violations in ([], [SPOKE_TOO_EARLY]))
-    early = violations.copy()
-    violations.clear()
-    assert not early
+    rules = rig.call.rules
+    given(until(lambda: rules.announced == [old] and rules.speaking == [SpeakingState.voice.value]))
+    rig.loop.call_soon_threadsafe(rig.call.gates[READY].set)
+    heard = len(rules.audio)
+    assert rig.is_sending(player)
+    assert until(lambda: len(rules.audio) >= heard + 3), 'Discord plays nothing'
+    assert rules.announced[-1] == rules.ssrc != old
+    assert rig.speaking == 'voice'
 
 
 # All of it together.
@@ -1043,5 +1043,3 @@ def test_random_calls_from_three_threads_during_outages(rig):
     assert everything and all(len(afters) == 1 for afters in everything)
     nonces = [bytes(packet[-4:]) for _, packet in rig.sent]
     assert len(set(nonces)) == len(nonces)
-    violations = rig.call.place.violations
-    violations[:] = [text for text in violations if text != SPOKE_TOO_EARLY]

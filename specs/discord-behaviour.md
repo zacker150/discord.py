@@ -6,8 +6,10 @@ Discord, for authors of the test fakes in `tests/fakes`, and for the design of t
 - **Measured** on 2026-12-30 (31 December, 00:33 to 01:15 UTC) with two bots in one small server, from one place. The logins
   without the guilds intent, refused logins, [the order of a message and its reply](#a-message-and-the-reply-to-its-request),
   [voice session IDs](#session-id-token-and-endpoint) and [the end of a session in a call](#when-the-gateway-session-ends) came later
-  the same day, [the order of messages](#the-order-of-messages) and [`compress: true`](#close-codes-and-payloads) on 2026-12-31. API v10
-  and gateway v10 unless the text says otherwise. Limits can differ between bots and change at any time.
+  the same day, [the order of messages](#the-order-of-messages), [`compress: true`](#close-codes-and-payloads), what happens to
+  [a client that goes quiet](#close-codes-and-payloads) and [SPEAKING](#7-the-last-speaking-decides-which-audio-is-heard) on
+  2026-12-31. The scripts don't cover the last two. API v10 and gateway v10 unless the text says otherwise. Limits can differ
+  between bots and change at any time.
 - **Library** and **fakes** mean `discord/` and `tests/fakes` next to this file. [The fakes](#the-fakes) lists where the fakes do
   something else.
 - **Documentation** as of 2026-12-30, from [docs.discord.com](https://docs.discord.com/developers/intro).
@@ -25,6 +27,7 @@ Discord, for authors of the test fakes in `tests/fakes`, and for the design of t
 | [4](#4-a-wrong-resume-gives-invalid_session-not-a-close-code) | RESUME | A wrong sequence number closes with 4007. | Opcode 9 with `false`. The session is still there. |
 | [5](#5-a-session-forgets-events-that-count-as-delivered) | RESUME | Missed events are replayed. | Not after a RESUME that broke off: the same RESUME is refused then, and the events are lost. |
 | [6](#6-a-voice-server-can-close-with-4022-when-the-bot-only-moves) | Voice | After 4014 and 4022, don't reconnect. | Every move closes the old websocket with one of them. |
+| [7](#7-the-last-speaking-decides-which-audio-is-heard) | Voice | Audio without SPEAKING closes with an "invalid SSRC error". | Nothing closes. Audio without any SPEAKING is heard, audio after a SPEAKING with a wrong SSRC isn't. |
 
 ## Rate limits
 
@@ -206,7 +209,8 @@ before.
 |---|---|---|---|
 | Payload over 4096 bytes | "the connection will be closed with a 4002" | A heartbeat of 4097 or 20,000 bytes (filled up with spaces) gets its ACK. | 4 of 4 |
 | Gateway version | 4012 for "an invalid version" | 5 gives 4012. 99 gives READY with `v: 99`. No version gives READY with `v: 6`. | 3 of 3 each |
-| No heartbeats | No code or time | Closed after 60.6 s (interval 41.25 s) with **1000**. The session can be resumed, although a 1000 from the client ends it. | once |
+| No heartbeat at all | No code or time | Closed 60.6 s after HELLO (interval 41.25 s), once with **1000** and once without a close code (1006 in the client). After the 1000 the session could be resumed, although a 1000 from the client ends it. | 2 of 2 closed, RESUME once |
+| At least one heartbeat, then none | Discord may ask for one with opcode 1. It doesn't say when. | Asked with opcode 1, each time 49.5 or 49.6 s after the last heartbeat (interval 41.25 s). A client that answers stays connected. | Asked 4 times in one session. 3 of 3 sessions stayed open: 200 s, 200 s and 30 minutes |
 | Session after a close by Discord | "Reconnect: true" for 4001, 4002, 4005 | It survives 4002 for text that isn't JSON or has no `op`. It is gone after 4001, 4005, and 4002 for wrong data in a known opcode. | 3 of 3, 4005 once |
 | IDENTIFY with `properties: null` | - | Opcode 9 with `false`, no close code | 3 of 3 |
 | Voice state for a server that the bot isn't in | - | Nothing happens | 3 of 3 |
@@ -301,6 +305,43 @@ If the main gateway connection closes with 4000, the voice connection stays for 
 
 **What it means:** after a move the bot must connect again, whatever the code. Only the state event says whether it was a move. The
 library waits for a new server event after both codes, which is right.
+
+### 7. The last SPEAKING decides which audio is heard
+
+**Documentation** ([Speaking](https://docs.discord.com/developers/topics/voice-connections#speaking)): "You must send at least one
+Opcode 5 Speaking payload before sending voice data, or you will be disconnected with an invalid SSRC error." It doesn't say what
+happens to one with another SSRC than the one from READY, or to one that comes early.
+
+**Discord** closed none of these connections. It takes a SPEAKING at any time after IDENTIFY, also before READY. The SSRC in the last
+one decides whether others hear the bot, also if that one has no flags. A bot joined, sent SPEAKING as in the table and played a tone for 3 s, while another bot
+listened:
+
+| SPEAKING from the bot | The tone is heard | Tries |
+|---|---|---|
+| none | yes | 5 of 5 |
+| right SSRC, after the handshake | yes | 6 of 6 |
+| right SSRC, between READY and Select Protocol | yes | 6 of 6 |
+| wrong SSRC, after the handshake | no | 5 of 5 |
+| wrong SSRC, between READY and Select Protocol | no | 6 of 6 |
+| SSRC of the connection before, before READY | no | 5 of 5 |
+| SSRC of the connection before, before READY. Then the right one after the handshake | yes | 5 of 5 |
+| wrong SSRC, between READY and Select Protocol. Then the right one after the handshake | yes | 6 of 6 |
+| right SSRC, then a wrong one, both after the handshake | no | 5 of 5 |
+| wrong SSRC without flags (`speaking: 0`), after the handshake | no | 4 of 4 |
+| right SSRC, then a wrong one without flags, both after the handshake | no | 4 of 4 |
+| wrong SSRC, then the right one without flags, both after the handshake | yes | 4 of 4 |
+
+"Yes" means that 149 or 150 of the 150 packets arrived, "no" that none did. The other bot was told of each SPEAKING with the flag for
+voice, but of none without flags. Every connection got a new SSRC, 3 to 5 higher than the one before.
+
+**How sure:** certain, 61 connections, and all tries of a row agree.
+
+**What it means**
+
+- Library: a player that stops or resumes while the voice client reconnects sends a SPEAKING with the old SSRC. The library sends
+  one with the new SSRC after each handshake, and another one before it plays. Without them the bot would be silent, and no error
+  would say so.
+- Models: SPEAKING is allowed in every state after IDENTIFY. Two logins never had the same SSRC.
 
 ### Order of the events
 
@@ -423,6 +464,7 @@ The defaults of the fakes in `tests/fakes` follow these measurements where they 
 | Fake | Discord | Fake |
 |---|---|---|
 | Gateway | A wrong RESUME is answered after 2 to 6 s, unless the session is unknown. | At once |
+| Gateway | A client that goes quiet is asked for a heartbeat about 50 s after its last one, and stays connected if it answers. | Never asked. Without a heartbeat for 60 s the connection closes with 1000. A test asks with `signal(1)`. |
 | Gateway | A request for an empty list of IDs brings an empty `not_found`. | No `not_found` |
 | HTTP | All limits in [1](#1-many-limits-count-by-steps-not-by-windows) | Those for sending, editing and getting messages, reactions, webhooks with a token, server commands and GET gateway/bot. A test adds others with `Limits.bind`. |
 | HTTP | The limits in [3](#3-one-route-can-have-several-limits) that no header names | Only if a test adds them with `shared=` |
@@ -430,6 +472,8 @@ The defaults of the fakes in `tests/fakes` follow these measurements where they 
 | Voice | Nothing happens after an unknown opcode. | 4001 |
 | Voice | Text that isn't JSON closes with 4002. | 4020 |
 | Voice | Version 3 gets READY. | 4020 |
+| Voice | Audio without any SPEAKING is heard (5 of 5). | 4020, and the test fails, because the documentation requires a SPEAKING. |
+| Voice | Audio after a SPEAKING with a wrong SSRC isn't heard, and nothing says so. | 4020, and the test fails |
 | Voice | A login at the address from before a move gets 4006. | The connection is refused, and the test fails with `wrong endpoint`. |
 | Voice | A second login with the same data closes the older connection with 4006. | 1000, as soon as the second one connects |
 | Voice | A RESUME before a protocol was selected, or after a close with 1000, closes with 4006. | RESUMED |

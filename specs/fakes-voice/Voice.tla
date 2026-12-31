@@ -46,12 +46,16 @@ Place ==
        \/ /\ s[5]=1 /\ s[4]=0 /\ Step("unavailable",s,<<8,4006>>)
 
 \* A1-A4, H1-H2, R1-R3, U2, S1. Phase, sent, evicted, acknowledged,
-\* accepted media. 0 unopened, 1 Hello, 2..4 ready/selected/speaking,
-\* 5..7 the corresponding detached phases after another Hello, 8 closed.
+\* media. 0 unopened, 1 Hello, 2..3 ready/selected, 5..6 the same detached
+\* after another Hello, 8 closed. Media is the accepted packets (0..2) plus
+\* 3 times what the bot said last: 0 nothing, 1 its SSRC, 2 another one.
 P == s[1]
 Sent == s[2]
 Floor == s[3]
 Ack == s[4]
+Packets == s[5] % 3
+Said == s[5] \div 3
+Say(n) == [s EXCEPT ![5]=Packets+3*n]
 Phase(n) == [s EXCEPT ![1]=n]
 Reject(i,c) == Step(i,Phase(8),<<c>>)
 Names == <<"none","one","two","three">>
@@ -75,20 +79,23 @@ Session ==
           /\ \/ Reject("duplicate",4005)
              \/ Reject("tcp",4012)
              \/ Reject("mode",4016)
-             \/ Reject("speak",4020)
              \/ Step("select",Phase(3),<<4>>)
+       \* What the bot says counts from Ready on. Other SSRCs only before the first event, to bound the graph.
+       \/ /\ P \in 2..3
+          /\ \/ /\ Said#1 /\ Step("speak",Say(1),<<>>)
+             \/ /\ Said#2 /\ Sent=0 /\ Step("misspeak",Say(2),<<>>)
        \/ /\ P=3
-          /\ \/ Step("speak",Phase(4),<<>>)
-             \/ IF Bad("audio") THEN Step("audio",s,<<100>>) ELSE Reject("audio",4020)
-       \/ /\ P=4 /\ s[5]<2 /\ Step("audio",[s EXCEPT ![5]=@+1],<<100>>)
-       \/ /\ P \in 2..4
+          /\ \/ /\ Said=1 /\ Packets<2 /\ Step("audio",[s EXCEPT ![5]=@+1],<<100>>)
+             \/ /\ Said#1
+                /\ IF Bad("audio") THEN Step("audio",s,<<100>>) ELSE Reject("audio",4020)
+       \/ /\ P \in 2..3
           /\ \/ Step("cut",Phase(P+3),<<4015,8>>)
              \/ /\ P>2 /\ Reject("again",IF Bad("select") THEN 4016 ELSE 4006)
              \/ Step("beat",[s EXCEPT ![4]=Sent],IF Bad("beat") THEN <<>> ELSE <<6>>)
-       \/ /\ P \in {4,7}
+       \/ /\ P \in {3,6} /\ Said=1
           /\ \/ /\ Sent<3 /\ Step("emit",[s EXCEPT ![2]=@+1],<<Sent+1>>)
              \/ /\ Floor<Sent /\ Step("evict",[s EXCEPT ![3]=@+1],<<>>)
-       \/ /\ P \in 5..7 /\ \E a \in 0..Sent : Replay(a)
+       \/ /\ P \in 5..6 /\ \E a \in 0..Sent : Replay(a)
 
 \* D3-D5. A downgrade waiting for the client or for a held peer.
 Expire == /\ area="dave" /\ P \in {1,2}
@@ -136,7 +143,7 @@ Suffix == \A a \in 0..3 : input=Names[a+1] =>
     IF a<before[3] \/ a<before[4] THEN out= <<4006>> ELSE
     /\ Len(out)=1+before[2]-a /\ out[1]=9 /\ \A j \in 2..Len(out) : out[j]=a+j-1
 NoEarlySwitch == input="wrong" => out= <<4020>>
-SpeakingFirst == input="audio" /\ out= <<100>> => before[1]=4
+SpeakingFirst == input="audio" /\ out= <<100>> => before[1]=3 /\ before[5] \in 3..4
 ReAdd == input="invalid" => P=3 /\ out= <<>>
 Execute == input \in {"accept","expire"} => out= <<22>> /\ P=2 /\ s[2]=before[2]
 EventOrder == input="reverse" => out= <<2,1>>
@@ -184,7 +191,7 @@ Denied(i,guard,code) == Matches(i,guard,At(8),<<code>>)
 ResumeContract(a) ==
     LET ok == a>=Ack /\ a>=Floor
         suffix == SubSeq(<<1,2,3>>, a+1, Sent)
-    IN Matches(Names[a+1], P \in 5..7 /\ a<=Sent,
+    IN Matches(Names[a+1], P \in {5,6} /\ a<=Sent,
                IF ok THEN <<P-3,Sent,a,a,s[5]>> ELSE At(8),
                IF ok THEN <<9>> \o suffix ELSE <<4006>>)
 SessionContracts ==
@@ -200,14 +207,15 @@ SessionContracts ==
     /\ Denied("tcp", P=2, 4012)
     /\ Denied("mode", P=2, 4016)
     /\ Matches("select", P=2, At(3), <<4>>)
-    /\ Matches("speak", P \in {2,3}, At(IF P=2 THEN 8 ELSE 4), IF P=2 THEN <<4020>> ELSE <<>>)
-    /\ Matches("audio", P=3 \/ (P=4 /\ s[5]<2), IF P=3 THEN At(8) ELSE [s EXCEPT ![5]=@+1],
-               IF P=3 THEN <<4020>> ELSE <<100>>)
-    /\ Matches("cut", P \in 2..4, At(P+3), <<4015,8>>)
-    /\ Denied("again", P \in {3,4}, 4006)
-    /\ Matches("beat", P \in 2..4, [s EXCEPT ![4]=s[2]], <<6>>)
-    /\ Matches("emit", P \in {4,7} /\ Sent<3, [s EXCEPT ![2]=@+1], <<Sent+1>>)
-    /\ Matches("evict", P \in {4,7} /\ Floor<Sent, [s EXCEPT ![3]=Floor+1], <<>>)
+    /\ Matches("speak", P \in {2,3} /\ s[5]\notin 3..5, <<P,Sent,Floor,Ack,3+Packets>>, <<>>)
+    /\ Matches("misspeak", P \in {2,3} /\ s[5]<6 /\ Sent=0, <<P,0,0,0,6+Packets>>, <<>>)
+    /\ Matches("audio", P=3 /\ s[5]#5, IF s[5] \in {3,4} THEN [s EXCEPT ![5]=@+1] ELSE At(8),
+               IF s[5] \in {3,4} THEN <<100>> ELSE <<4020>>)
+    /\ Matches("cut", P \in {2,3}, At(P+3), <<4015,8>>)
+    /\ Denied("again", P=3, 4006)
+    /\ Matches("beat", P \in {2,3}, [s EXCEPT ![4]=s[2]], <<6>>)
+    /\ Matches("emit", P \in {3,6} /\ Said=1 /\ Sent<3, [s EXCEPT ![2]=@+1], <<Sent+1>>)
+    /\ Matches("evict", P \in {3,6} /\ Said=1 /\ Floor<Sent, [s EXCEPT ![3]=Floor+1], <<>>)
     /\ \A a \in 0..3 : ResumeContract(a)
 
 DaveContracts ==
