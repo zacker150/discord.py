@@ -10,7 +10,7 @@ So far, the library here has the fixes for `CloseCodeLost`, `BareFallbackUrl`, `
 `ThreadOutlivesLoop`, `PrivilegedLeavesOpen`, `CloseCalledTwice`, `OrphanConnection`, `DispatchAfterClose`,
 `CancelledClose`, `CloseWaitsForItself`, `CloseStepRaises`, `NoSocketYet`, `IdentifyAtResumeUrl`,
 `ResumeWithoutSession`, `NoBackoff`, `ResumeUrlForgotten`, `DeadResumeUrl`, `BackoffIgnoresClose`, `RefusedSessionLoop`,
-`CloseCodeOverwritten`, `ReconnectFalseIgnored` and `ReopenWithoutLoop`.
+`CloseCodeOverwritten`, `ReconnectFalseIgnored`, `ReopenWithoutLoop` and `ReturnsWhileClosing`.
 
 ## How it works
 

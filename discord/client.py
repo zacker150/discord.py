@@ -784,7 +784,7 @@ class Client:
                 _log.debug('Got a request to %s the websocket.', e.op)
                 self.dispatch('disconnect')
                 if self.is_closed():
-                    return
+                    break
                 if e.lost is not None and not reconnect:
                     await self.close()
                     if e.lost.code == 1000:
@@ -812,7 +812,7 @@ class Client:
                 if ws is not None:
                     await ws.close()
                 if self.is_closed():
-                    return
+                    break
                 logged_in = ws is not None and ws._logged_in
                 if not reconnect:
                     await self.close()
@@ -844,6 +844,16 @@ class Client:
                 # If the connection is not RESUME-able then the gateway will invalidate the session.
                 # This is apparently what the official Discord client does.
                 next_attempt(logged_in, True)
+
+        # If clear() came first, the closing task can already be the one of the next opening.
+        # One that is done can belong to an event loop that is closed.
+        if (
+            closing is self._closing
+            and self._closing_task not in (None, asyncio.current_task())
+            and not self._closing_task.done()
+        ):
+            # Return once the client is closed, so that clear() can follow. Errors go to whoever called close().
+            await asyncio.wait([self._closing_task])
 
     async def close(self) -> None:
         """|coro|
