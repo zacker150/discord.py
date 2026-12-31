@@ -804,22 +804,25 @@ class VoiceConnectionState:
             await self.disconnect(wait=True)
             return
 
-        if channel.id != self.voice_client.channel.id:
-            if self.is_connected() and self._requested_channel_id in (None, self.voice_client.channel.id):
+        # Otherwise, an earlier move of ours may still be on its way.
+        if self.is_connected() and self._requested_channel_id in (None, self.voice_client.channel.id):
+            if self._connected_to(channel):
+                return
+            if channel.id != self.voice_client.channel.id:
                 # Nothing of ours is on its way, so these servers came without a new channel.
                 self._events.note_server_changes()
 
-            self._requested_channel_id = channel.id
-            if self.state is ConnectionFlowState.disconnected:
-                # The next join takes us there. If we went ahead of it, it would change nothing and get no server.
-                self._update_voice_channel(channel.id)
-            else:
-                # Discord answers as it does when somebody else moves us, so that's how we follow. Until then we stay connected.
-                try:
-                    await self.voice_client.channel.guild.change_voice_state(channel=channel)
-                except BaseException:
-                    self._requested_channel_id = 0
-                    raise
+        self._requested_channel_id = channel.id
+        if self.state is ConnectionFlowState.disconnected:
+            # The next join takes us there. If we went ahead of it, it would change nothing and get no server.
+            self._update_voice_channel(channel.id)
+        else:
+            # Discord answers as it does when somebody else moves us, so that's how we follow. Until then we stay connected.
+            try:
+                await self.voice_client.channel.guild.change_voice_state(channel=channel)
+            except BaseException:
+                self._requested_channel_id = 0
+                raise
         await self._wait_until(lambda: self._closed or self._connected_to(channel), timeout=timeout)
         if self._closed:
             raise ClientException('Disconnected from voice while moving.')
