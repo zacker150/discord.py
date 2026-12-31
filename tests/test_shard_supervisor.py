@@ -1358,6 +1358,60 @@ async def test_change_presence_during_the_launch(gateway):
     await closed(client, task)
 
 
+async def guild_of(gateway, client, shard):
+    """Discord sends a guild of this shard, where the bot is online."""
+    id = shard + 6 << 22  # with one, two or three shards
+    me = {'user': {'id': '1', 'username': 'bot', 'discriminator': '0', 'avatar': None}, 'roles': [], 'flags': 0}
+    data = {
+        'id': str(id),
+        'name': 'guild',
+        'member_count': 1,
+        'members': [{**me, 'joined_at': '2023-11-14T22:13:20+00:00', 'deaf': False, 'mute': False}],
+        'presences': [{'user': {'id': '1'}, 'status': 'online', 'activities': [], 'client_status': {}}],
+        'roles': [],
+        'emojis': [],
+    }
+    await live(gateway, shard)[0].session.dispatch('GUILD_CREATE', data)
+    await until(lambda: client.get_guild(id) is not None, 'the guild')
+    guild = client.get_guild(id)
+    assert (guild.shard_id, guild.me.status) == (shard, discord.Status.online)
+    return guild
+
+
+@pytest.mark.asyncio
+async def test_change_presence_during_the_launch_leaves_the_guilds_of_a_new_shard(gateway):
+    client = gateway.client(Bot, shard_count=2)
+    gate = client.held[1] = gateway.gate()
+    task = gateway.start(client)
+    await gate.reached()
+    await up(gateway, client, 0)
+    old = await guild_of(gateway, client, 0)
+    async with client.get_shard(0)._parent.ws._rate_limiter.lock:  # as when the shard is rate limited
+        call = asyncio.create_task(client.change_presence(status=discord.Status.idle))
+        await settle()
+        gate.open()
+        await up(gateway, client, 0, 1, task=task)
+        new = await guild_of(gateway, client, 1)
+    await ended(call, 'change_presence()')
+    assert (old.me.status, new.me.status) == (discord.Status.idle, discord.Status.online)
+    await closed(client, task)
+
+
+@pytest.mark.asyncio
+async def test_change_presence_that_fails_at_a_shard_updates_the_guilds_of_those_before(gateway):
+    client, task = await started(gateway, 3)
+    guilds = [await guild_of(gateway, client, shard) for shard in range(3)]
+    await client.get_shard(1).disconnect()
+    with pytest.raises(aiohttp.ClientConnectionResetError):
+        await client.change_presence(status=discord.Status.idle, activity=discord.Game('chess'))
+    assert [guild.me.status for guild in guilds] == [discord.Status.idle, discord.Status.online, discord.Status.online]
+    assert [len(guild.me.activities) for guild in guilds] == [1, 0, 0]
+    presence = 3
+    await until(lambda: live(gateway, 0)[0].data(presence), 'the presence of shard 0')
+    assert live(gateway, 2)[0].data(presence) == []
+    await closed(client, task)
+
+
 # What has to stay as it is
 
 
