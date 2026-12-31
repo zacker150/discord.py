@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import sys
 import threading
@@ -23,7 +24,6 @@ from multidict import CIMultiDict, CIMultiDictProxy
 from yarl import URL
 
 from fakes import payloads
-from fakes.clock import until
 from fakes.messages import ARRIVALS
 
 # Gateway Close Event Codes. 4007 and 4009 allow a new login only.
@@ -947,6 +947,7 @@ class Wire:
         self.paused: Optional[asyncio.Event] = None
         self.reading = False
         self.pings = self.pongs = 0
+        self.changed = asyncio.Event()  # For seen(). Polling would delay each HTTP reply by a timer tick.
         self.closed = False
         self.close_code: Optional[int] = None
         self.encoder: Any = None
@@ -965,6 +966,7 @@ class Wire:
 
     def finish(self, code, *, discard=False):
         self.closed = True
+        self.changed.set()
         self.close_code = code
         self.held.clear()
         self.plan.unblock()
@@ -1041,14 +1043,19 @@ class Wire:
         """
         await self.flush()
         if self.socket is None:
-            return await until(lambda: self.closed or self.reading and self.messages.empty())
+            return await self.when(lambda: self.reading and self.messages.empty())
         self.pings += 1
         number = self.pings
         try:
             await self.socket.ping(str(number).encode())
         except ConnectionError:
             pass  # The client is leaving. The task that reads from it notices that.
-        await until(lambda: self.closed or self.pongs >= number)
+        await self.when(lambda: self.pongs >= number)
+
+    async def when(self, condition):
+        while not self.closed and not condition():
+            self.changed.clear()
+            await self.changed.wait()
 
     def pause(self):
         """Leave what the client sends unread from now on, even a close frame, as a server that hangs does."""
@@ -1111,6 +1118,7 @@ class Wire:
             if self.closed:
                 return aiohttp.WSMessage(aiohttp.WSMsgType.CLOSED, None, '')
             self.reading = True
+            self.changed.set()
             try:
                 item = await self.messages.get() if timeout is None else await asyncio.wait_for(self.messages.get(), timeout)
             finally:
@@ -1155,7 +1163,7 @@ class Server:
         self.check: Optional[Callable] = None
         gateway.wake = self.wake
 
-    def link(self, *stores):
+    def link(self, *stores, event_first=True):
         """Send the events of message stores, such as Rest().store, to the bots as they happen.
 
         Requests must arrive on the loop of the connections. The docs don't say whether an event or the
@@ -1163,15 +1171,18 @@ class Server:
         (15 of 15), so the HTTP fake waits with its reply until the bots have read the events. Other requests were
         not measured, and are treated the same. For the other order hold the event with
         Plan(hold={'MESSAGE_CREATE'}), and call release() on the wire after the reply.
+
+        So a message in the store doesn't mean that the bot's send() has returned. With event_first=False the reply
+        doesn't wait. Then either can come first.
         """
         for store in stores:
-            store.listeners.append(self.publish)
+            store.listeners.append(functools.partial(self.publish, event_first=event_first))
 
-    def publish(self, name, data):
+    def publish(self, name, data, *, event_first=False):
         self.gateway.publish(name, data)
         self.send_soon()
         arrivals = ARRIVALS.get()
-        if arrivals is not None:
+        if event_first and arrivals is not None:
             arrivals.append(self.arrived)
 
     async def arrived(self):
@@ -1423,6 +1434,7 @@ class Server:
                     await socket.pong(msg.data)
                 elif msg.type == aiohttp.WSMsgType.PONG:
                     wire.pongs = max(wire.pongs, int(msg.data or 0))
+                    wire.changed.set()
                 else:
                     break
         except ConnectionError as exc:

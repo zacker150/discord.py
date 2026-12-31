@@ -890,13 +890,14 @@ async def test_event_before_reply(memory):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('event_first', [True, False])
 @pytest.mark.parametrize('memory', [True, False])
-async def test_reply_without_a_reader(memory):
+async def test_reply_without_a_reader(memory, event_first):
     """A bot that doesn't read its events still gets the replies to its requests."""
     gw = Gateway(lambda: 0, [p.guild(5, channels=[p.channel(6)], members=[p.member(1)], member_count=1)])
     rest = Rest(gateways=[gw])
     async with Server(gw) as server, http_server(rest) as url, aiohttp.ClientSession() as http:
-        server.link(rest.store)
+        server.link(rest.store, event_first=event_first)
         ws = await (server.memory() if memory else http.ws_connect(gw.url))
         await message(ws)
         await ws.send_str(identify(intents=1 << 9 | 1))
@@ -905,6 +906,7 @@ async def test_reply_without_a_reader(memory):
             f'{url}/channels/6/messages', json=dict(content='hello'), headers=dict(Authorization='Bot test')
         ) as reply:
             assert reply.status == 200
+        assert bool(rest.requests[-1].arrivals) == event_first
         assert json.loads(await message(ws))['t'] == 'MESSAGE_CREATE'
         await ws.close()
 
