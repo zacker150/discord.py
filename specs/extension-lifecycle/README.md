@@ -79,7 +79,7 @@ without its fix.
 | `RemoveByName` | Cleaning up a hybrid command deletes a slash command of another cog | A hybrid command fails to load because its name or alias is taken | `bot.py` 273-287 | high | `OthersUntouched` | `CogRemoveByName` | yes |
 | `GroupNotRemoved` | `remove_cog` looks for the slash group under the cog's name. The group stays, and a command with the cog's name is deleted | The group's name differs from the cog's, which is the default, or the group is for a guild | `bot.py` 892-898 | medium | `AllOrNothing` | `CogGroupNotRemoved` | no |
 | `GroupEmptied` | Command groups of the extension come back without their subcommands, as text and as slash commands | A failed reload, if decorators at module level add the subcommands | `bot.py` 922 | medium | `GroupsIntact` | `ExtGroupEmptied` | no |
-| `CancelLoad` | Cogs, listeners and the module stay, but the extension isn't listed | A load or reload is cancelled in `setup` or `cog_load`, for example by a timeout | `bot.py` 974 | medium | `AllOrNothing` | `ExtCancelLoad` | no |
+| `CancelLoad` | Cogs, listeners and the module stay, but the extension isn't listed | A load or reload is cancelled in `setup` or `cog_load`, for example by a timeout | `bot.py` 974 | medium | `AllOrNothing` | `ExtCancelLoad` | yes |
 | `CancelUnload` | Half of the extension stays | An unload or reload is cancelled in `cog_unload` | `bot.py` 911, 1041 | medium | `AllOrNothing` | `ExtCancelUnload` | yes |
 | `AddCogRace` | Both calls succeed. Listeners and checks of the first cog can never be removed | Two `add_cog` calls with one name overlap, and the cogs have no commands | `bot.py` 797-810 | medium | `AllOrNothing`, `SuccessLasts` | `CogAddCogRace` | no |
 | `RollbackRemnants` | Cogs of the old version stay, but the extension isn't listed | The old `setup` fails in the roll-back | `bot.py` 1148 | medium | `AllOrNothing` | `ExtRollbackRemnants` | no |
@@ -142,7 +142,7 @@ But `setup` doesn't bring back what decorators had added. So the roll-back remem
   or `ExtensionNotLoaded` (unload, reload), with the message "Extension 'x' is still being loaded, unloaded or reloaded."
   If a hook never returns, the name stays refused until that task is cancelled.
 - If a reload fails, then the old `setup` gets the old submodules when it imports them.
-- A cancelled unload finishes the clean-up before it raises `CancelledError`, so it can end later than before. The
+- A cancelled operation finishes the clean-up before it raises `CancelledError`, so it can end later than before. The
   cancellation ends the hook that is running. If another clean-up hook then hangs, the operation may never end, and a
   second cancellation is needed. That one also ends all hooks that are left, each where it first waits. `asyncio.wait_for`
   and `asyncio.run` cancel only once. See `ExtHangOneCancel.cfg`.
@@ -159,6 +159,7 @@ But `setup` doesn't bring back what decorators had added. So the roll-back remem
   task it cancelled. There, two such hooks also end the hooks that are left.
 - If an overridden `remove_cog` or `remove_command` raises, the cog or command is removed nevertheless, and the unload
   finishes before it raises the error. A reload then rolls back.
+- A cancelled load leaves nothing behind. A cancelled reload leaves the extension unloaded.
 
 ## Looked like bugs, but aren't
 

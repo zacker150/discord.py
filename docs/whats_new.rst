@@ -165,6 +165,9 @@ Extensions and cogs:
 - |commands| Finish unloading an extension when that is cancelled, and raise
   :exc:`asyncio.CancelledError` afterwards. Half of the extension stayed. The cancellation
   ends one ``cog_unload`` or ``teardown``, and a second one ends all that are left.
+- |commands| Remove everything of an extension whose load is cancelled, for example by a
+  timeout. Its cogs and listeners stayed. A reload that is cancelled leaves the extension
+  unloaded.
 
 The fork requires Python 3.10 or newer and validates CI on Python 3.14.
 Install the ``voice`` extra for DAVE support. Free-threaded Python is not yet

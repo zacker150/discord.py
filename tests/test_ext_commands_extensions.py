@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import sys
+import weakref
 
 import pytest
 
@@ -335,7 +337,19 @@ async def test_cancelled_unload_is_complete(bot, ext, gates):
         assert registered(bot, 'ext_a') == {}
 
 
-@pytest.mark.parametrize('where', ['one.unload', 'teardown'])
+async def test_cancelled_load_leaves_nothing(bot, ext, gates):
+    gates.hold = {'load'}
+    ext('ext_a.py', TWO_COGS.format(version=1))
+    task = await gates.start(bot.load_extension('ext_a'))
+    gates.release('one.load')
+    await gates.until('two.load')
+    await cancel(task)
+    assert registered(bot, 'ext_a') == {}
+    gates.hold = set()
+    await bot.load_extension('ext_a')
+
+
+@pytest.mark.parametrize('where', ['one.unload', 'one.load', 'teardown'])
 async def test_cancelled_reload_unloads_the_extension(bot, ext, gates, where):
     """It doesn't run the old setup, since whatever made the new one hang can also hang the old one."""
     ext('ext_a.py', TWO_COGS.format(version=1))
@@ -345,6 +359,34 @@ async def test_cancelled_reload_unloads_the_extension(bot, ext, gates, where):
     await cancel(task)
     assert gates.log == [where]
     assert registered(bot, 'ext_a') == {}
+
+
+async def test_cancellation_during_the_clean_up_of_a_failure(bot, ext, gates):
+    ext(
+        'ext_a.py',
+        """
+        async def setup(bot): raise RuntimeError
+        async def teardown(bot): await gates.wait('teardown')
+        """,
+    )
+    task = await gates.start(bot.load_extension('ext_a'))
+    await cancel(task)
+    assert registered(bot, 'ext_a') == {}
+
+
+@pytest.mark.parametrize('second', ['one.unload', 'teardown'])
+async def test_second_cancellation_during_the_clean_up_of_a_load(bot, ext, gates, second):
+    gates.hold = {'load', second.rpartition('.')[2]}
+    ext('ext_a.py', TWO_COGS.format(version=1))
+    task = await gates.start(bot.load_extension('ext_a'))
+    gates.release('one.load')
+    await gates.until('two.load')
+    task.cancel()
+    await gates.until(second)
+    await cancel(task)
+    assert registered(bot, 'ext_a') == {}
+    gates.hold = set()
+    await bot.load_extension('ext_a')
 
 
 # Cogs whose cog_unload waits at a gate
@@ -777,3 +819,36 @@ async def test_reload_reads_submodules_again(bot, ext):
     assert bot.cogs['C'].version == 2
     await bot.unload_extension('ext_p')
     assert registered(bot, 'ext_p') == {}
+
+
+# ---- memory
+
+
+@pytest.mark.parametrize('how', ['unload', 'fail', 'cancel'])
+async def test_modules_and_cogs_are_collected(ext, gates, how):
+    refs = []
+
+    class Bot(commands.Bot):
+        async def add_cog(self, cog, /, **kwargs):
+            refs.extend((weakref.ref(cog), weakref.ref(sys.modules[cog.__module__])))
+            await super().add_cog(cog, **kwargs)
+
+    bot = make_bot(Bot)
+    ext('ext_a.py', TWO_COGS.format(version=1))
+    if how == 'unload':
+        await bot.load_extension('ext_a')
+        await bot.reload_extension('ext_a')
+        await bot.unload_extension('ext_a')
+    elif how == 'fail':
+
+        @bot.command()
+        async def two(ctx): ...
+
+        assert await outcome(bot.load_extension('ext_a')) == 'ExtensionFailed'
+    else:
+        gates.hold = {'load'}
+        task = await gates.start(bot.load_extension('ext_a'))
+        await cancel(task)
+        del task
+    gc.collect()
+    assert refs and [ref() for ref in refs] == [None] * len(refs)
