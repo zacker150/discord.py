@@ -75,7 +75,7 @@ without its fix.
 |---|---|---|---|---|---|---|---|
 | `Overlap` | A successful load is wiped, or a successful reload is reverted to the old version | Two operations on one extension overlap, for example `!reload` typed twice | `bot.py` 956, 1041, 1088 | high | `OwnCode`, `LastSuccessWins` | `ExtOverlap` | no |
 | `RollbackNewCode` | The roll-back runs the old `setup` with the new, broken submodule. The extension is lost | A failed reload, if `setup` itself imports a submodule | `bot.py` 1148-1152 | high | `OwnCode` | `ExtRollbackNewCode` | no |
-| `InjectNoUndo` | Commands, listeners and the bot-wide check of a failed cog stay. The check can block every command | A slash command of the cog has a name that is taken | `cog.py` 709-751, `bot.py` 262 | high | `AllOrNothing`, `HooksPaired` | `CogInjectNoUndo` | no |
+| `InjectNoUndo` | Commands, listeners and the bot-wide check of a failed cog stay. The check can block every command | A slash command of the cog has a name that is taken | `cog.py` 709-751, `bot.py` 262 | high | `AllOrNothing`, `HooksPaired` | `CogInjectNoUndo` | yes |
 | `RemoveByName` | Cleaning up a hybrid command deletes a slash command of another cog | A hybrid command fails to load because its name or alias is taken | `bot.py` 273-287 | high | `OthersUntouched` | `CogRemoveByName` | yes |
 | `GroupNotRemoved` | `remove_cog` looks for the slash group under the cog's name. The group stays, and a command with the cog's name is deleted | The group's name differs from the cog's, which is the default, or the group is for a guild | `bot.py` 892-898 | medium | `AllOrNothing` | `CogGroupNotRemoved` | no |
 | `GroupEmptied` | Command groups of the extension come back without their subcommands, as text and as slash commands | A failed reload, if decorators at module level add the subcommands | `bot.py` 922 | medium | `GroupsIntact` | `ExtGroupEmptied` | no |
@@ -136,6 +136,8 @@ But `setup` doesn't bring back what decorators had added. So the roll-back remem
   extension and for each call of `remove_command`. In a bot with 50 slash commands in each of 2,000 guilds, removing a cog
   with 100 hybrid commands takes about 70 ms instead of less than 1 ms, and one `remove_command` about 40 ms.
 - `remove_cog` removes all slash commands of a cog that has some for one guild and some for all guilds.
+- A cog or hybrid command that can't be added leaves nothing behind. `cog_unload` is now also called if a slash command of the
+  cog can't be added.
 
 ## Looked like bugs, but aren't
 

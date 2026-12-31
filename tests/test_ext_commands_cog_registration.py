@@ -443,3 +443,68 @@ class Loses(commands.Cog):
 
     @app_commands.command()
     async def taken(self, interaction): ...
+
+
+async def test_cog_with_a_taken_slash_command_leaves_nothing(bot, gates):
+    bot.tree.add_command(slash_command('taken'))
+    assert await outcome(bot.add_cog(Loses(gates))) == 'CommandAlreadyRegistered'
+    assert (registered(bot), gates.log) == ({'global slash commands': ['taken']}, ['unload'])
+
+
+async def test_extension_with_a_taken_slash_command_leaves_nothing(bot, ext):
+    """A check that stays would block every command of the bot."""
+    bot.tree.add_command(slash_command('taken'))
+    ext(
+        'ext_a.py',
+        """
+        class Loses(commands.Cog):
+            async def bot_check(self, ctx): return False
+            @app_commands.command()
+            async def taken(self, interaction): pass
+        async def setup(bot): await bot.add_cog(Loses())
+        """,
+    )
+    assert await outcome(bot.load_extension('ext_a')) == 'ExtensionFailed'
+    assert registered(bot, 'ext_a') == {'global slash commands': ['taken']}
+
+
+@pytest.mark.parametrize('how', ['command', 'cog'])
+async def test_hybrid_command_with_a_taken_slash_command_leaves_nothing(bot, how):
+    taken = slash_command('one')
+    bot.tree.add_command(taken)
+    with pytest.raises(app_commands.CommandAlreadyRegistered):
+        await add_hybrids(bot, how)
+    assert registered(bot) == {'global slash commands': ['one']}
+    assert bot.tree.get_command('one') is taken
+
+
+async def test_hooks_without_async(bot, gates):
+    class Sync(commands.Cog):
+        def cog_load(self):
+            gates.log.append('load')
+
+        def cog_unload(self):
+            gates.log.append('unload')
+            raise RuntimeError('ignored')
+
+        @commands.command()
+        async def taken(self, ctx): ...
+
+    await bot.add_cog(Sync())
+    await bot.remove_cog('Sync')
+    bot.add_command(text_command)
+    assert await outcome(bot.add_cog(Sync())) == 'CommandRegistrationError'
+    assert gates.log == ['load', 'unload'] * 2
+    assert registered(bot) == {'commands': ['taken']}
+
+
+async def test_cog_that_was_overridden_does_not_come_back(bot, gates):
+    class Same(commands.Cog):
+        async def cog_load(self):
+            if gates.fail:
+                raise RuntimeError
+
+    await bot.add_cog(Same())
+    gates.fail.add('load')
+    assert await outcome(bot.add_cog(Same(), override=True)) == 'RuntimeError'
+    assert registered(bot) == {}
