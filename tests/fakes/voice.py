@@ -19,12 +19,15 @@ import nacl.bindings
 import nacl.exceptions
 import nacl.secret
 from aiohttp import web
+from multidict import CIMultiDict, CIMultiDictProxy
+from yarl import URL
 from discord import Client, Guild, Intents
 from discord.user import ClientUser
 from discord.gateway import VoiceKeepAliveHandler
 from discord.voice_state import SocketReader
 
 from . import payloads
+from .clock import until
 from .voice_peer import Mls as Mls, Peer as Peer, Reader as Reader, reference, validate_package, vec as vec
 
 IDENTIFY, SELECT_PROTOCOL, READY, HEARTBEAT, SESSION_DESCRIPTION, SPEAKING, ACK, RESUME, HELLO, RESUMED = range(10)
@@ -86,6 +89,7 @@ class Placement:
         self.generation = 0
         self.violations = []
         self.session = ''
+        self.state: dict = {}
         self.link: Optional[Link] = None
 
     @property
@@ -134,6 +138,7 @@ class Placement:
             self_mute=data['self_mute'],
             self_deaf=data['self_deaf'],
         )
+        self.state = state
         events: list = [(STATE, state)]
         if channel is None:
             self.generation += 1
@@ -143,6 +148,14 @@ class Placement:
             if not self.state_first:
                 events.reverse()
         return events
+
+    def drop(self):
+        """The main gateway session was dropped, which close code 4014 is for. Gateway(voice=[place]) calls this."""
+        if self.channel is not None:
+            if self.link is not None:
+                self.link.end(4014)
+            self.channel, self.endpoint = None, self.join_host
+            self.generation += 1
 
     def join(self, channel, *, self_mute=False, self_deaf=False, **options):
         return self.update(
@@ -775,6 +788,9 @@ class Link:
 
     def __init__(self, server, version):
         self.server = server
+        self.socket: Optional[web.WebSocketResponse] = None
+        self.reading = False
+        self.pings = self.pongs = 0
         self.outbox = asyncio.Queue()
         self.close_code = None
         self.ended = asyncio.Event()
@@ -856,8 +872,29 @@ class Link:
 
     send_bytes = send_str
 
+    async def seen(self):
+        """Wait until the bot has handled every frame that was pushed so far, or the link has ended.
+
+        What it sent meanwhile on this websocket has arrived by then. UDP has no such order. On loopback this
+        is a WebSocket ping (RFC 6455, section 5.5.2), which aiohttp answers when the bot reads the next frame.
+        """
+        await until(lambda: self.ended.is_set() or self.reading and self.outbox.empty())
+        if self.socket is None or self.ended.is_set():
+            return
+        self.pings += 1
+        number = self.pings
+        try:
+            await self.socket.ping(str(number).encode())
+        except ConnectionError:
+            pass  # The bot is leaving. The task that reads from it notices that.
+        await until(lambda: self.ended.is_set() or self.pongs >= number)
+
     async def next_frame(self):
-        frame = await self.outbox.get()
+        self.reading = True
+        try:
+            frame = await self.outbox.get()
+        finally:
+            self.reading = False
         if isinstance(frame, Frame) and not self.ended.is_set():
             gate = self.server.gates[frame.op]
             if not gate.is_set():
@@ -920,6 +957,7 @@ class VoiceServer(asyncio.DatagramProtocol):
         self.place = place or Placement()
         self.gates = collections.defaultdict(open_gate)
         self.links, self.plan = [], collections.deque()
+        self.refuse = collections.deque()  # HTTP statuses for the next websockets, or 0 to hang up
         self.owner = None
         self.errors, self.expected = [], []
         self.delayed, self.incoming = collections.deque(), asyncio.Queue()
@@ -1037,6 +1075,12 @@ class VoiceServer(asyncio.DatagramProtocol):
             self.place.violations.append('wrong endpoint')
             raise ConnectionResetError('wrong endpoint')
         if self.memory:
+            if self.refuse:
+                status = self.refuse.popleft()
+                if not status:
+                    raise ConnectionResetError('refused')
+                info = aiohttp.RequestInfo(URL(url), 'GET', CIMultiDictProxy(CIMultiDict()), URL(url))
+                raise aiohttp.WSServerHandshakeError(info, (), status=status)
             return self.accept(parse_qs(parsed.query).get('v', [None])[0])
         kwargs.setdefault('max_msg_size', 0)
         return await self.session.ws_connect(parsed._replace(scheme='ws').geturl(), **kwargs)
@@ -1060,14 +1104,24 @@ class VoiceServer(asyncio.DatagramProtocol):
             raise
 
     async def _serve(self, request):
-        ws = web.WebSocketResponse(max_msg_size=0)
+        if self.refuse:
+            status = self.refuse.popleft()
+            if not status:
+                request.transport.abort()
+            return web.Response(status=status or 503)
+        ws = web.WebSocketResponse(max_msg_size=0, autoping=False)
         await ws.prepare(request)
         link = self.accept(request.query.get('v'))
+        link.socket = ws
         writer = asyncio.create_task(link.write(ws))
         try:
             async for message in ws:
                 if message.type in (aiohttp.WSMsgType.BINARY, aiohttp.WSMsgType.TEXT):
                     await link.send_str(message.data)
+                elif message.type == aiohttp.WSMsgType.PING:
+                    await ws.pong(message.data)
+                elif message.type == aiohttp.WSMsgType.PONG:
+                    link.pongs = max(link.pongs, int(message.data or 0))
         except ConnectionResetError:
             if not link.ended.is_set():
                 raise

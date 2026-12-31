@@ -7,11 +7,14 @@ import threading
 from unittest.mock import patch
 
 import aiohttp
+import discord
 import pytest
 
 from discord import ConnectionClosed
 from discord.gateway import DiscordVoiceWebSocket, VoiceKeepAliveHandler
 from discord.voice_state import SocketReader
+from fakes import payloads
+from fakes.gateway import Gateway, Server
 from fakes.voice import (
     AES,
     BOT,
@@ -23,6 +26,7 @@ from fakes.voice import (
     Frame,
     Group,
     Peer,
+    Placement,
     VoiceServer,
 )
 from test_fakes_voice import audio, login, select, session, speak, wait
@@ -773,3 +777,121 @@ async def test_discovery_order():
             s.answer()
             assert DISCOVERY.unpack(s.incoming.get_nowait())[-1] == port
         assert not s.delayed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('memory', [True, False])
+async def test_refused_websocket(memory):
+    async with VoiceServer(memory=memory) as s:
+        s.place.join(100)
+        s.refuse.extend([503, 0] if memory else [503, 0, 0])  # aiohttp repeats a GET once if the server hangs up
+        url = 'wss://' + s.endpoint + '/?v=8'
+        with pytest.raises(aiohttp.WSServerHandshakeError) as error:
+            await s.connect(url)
+        assert error.value.status == 503
+        with pytest.raises((ConnectionResetError, aiohttp.ClientConnectionError)):
+            await s.connect(url)
+        assert not s.links and not s.refuse
+        ws = await s.connect(url)
+        assert json.loads((await ws.receive()).data)['op'] == 8
+        await ws.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('memory', [True, False])
+async def test_link_seen(memory):
+    async with Call(memory=memory) as c:
+        link = await c.join()
+        for number in range(1, 20):
+            link.push([c.rules.send(11, dict(user_ids=[str(number)]))])
+            await asyncio.wait_for(link.seen(), 5)
+            assert c.state.ws.seq_ack == number
+        link.push([c.rules.send(11, dict(user_ids=['30']))])
+        link.end(4015)
+        await asyncio.wait_for(link.seen(), 5)
+
+
+def test_dropped_session():
+    """Voice Close Event Codes, 4014: 'the main gateway session was dropped'."""
+    place = Placement(guild=1)
+    gw = Gateway(lambda: 0, [payloads.guild(1), payloads.guild(2)], bot_id=BOT, voice=[place])
+
+    def connect(op, **data):
+        c = gw.connect()
+        data = dict(dict(token='test', intents=129, properties=dict(os='', browser='', device='')), **data)
+        c.receive(json.dumps(dict(op=op, d=data)))
+        return c
+
+    def ask(c, channel, guild=1):
+        c.out.clear()
+        data = dict(guild_id=guild, channel_id=channel, self_mute=False, self_deaf=False)
+        c.receive(json.dumps(dict(op=4, d=data)))
+        return [event['t'] for event in c.out]
+
+    def states(c):
+        return [event['d']['voice_states'] for event in c.out if event['t'] == 'GUILD_CREATE' and event['d']['id'] == '1']
+
+    first = connect(2)
+    assert states(first) == [[]]
+    assert ask(first, 100) == ['VOICE_STATE_UPDATE', 'VOICE_SERVER_UPDATE']
+    assert ask(first, 100, guild=2) == []
+
+    # The connection can break without an end of the session, and of the call.
+    first.close(4000, client=True)
+    seq = len(gw.sessions['1'].events)
+    first = connect(6, session_id='1', seq=seq)
+    assert place.channel == '100' and first.session
+
+    # Discord may still have the old session when the bot starts another one.
+    gw.now = lambda: 5
+    second = connect(2)
+    ((state,),) = states(second)
+    assert (state['user_id'], state['channel_id'], state['session_id']) == (str(BOT), '100', place.session)
+    assert 'guild_id' not in state
+
+    # The call belongs to the session that asked for it last.
+    assert ask(second, 101) == ['VOICE_STATE_UPDATE', 'VOICE_SERVER_UPDATE']
+    token = place.token
+    first.signal(9, False)
+    assert place.channel == '101'
+    second.out.clear()
+    second.close(1000, client=True)
+    assert place.channel is None and place.token != token and not second.out
+    gw.now = lambda: 10
+    assert states(connect(2)) == [[]]
+    gw.check()
+
+
+@pytest.mark.asyncio
+async def test_client_on_both_gateways():
+    """A real client joins with the websocket and the UDP socket of a voice server, and its session ends."""
+
+    class Bot(discord.Client):
+        async def before_identify_hook(self, shard_id, *, initial=False):
+            pass
+
+    guild = payloads.guild(
+        1,
+        channels=[payloads.channel(100, type=2, bitrate=64000, user_limit=0)],
+        members=[payloads.member(BOT, user=payloads.user(BOT, bot=True))],
+        member_count=1,
+    )
+    place = Placement(guild=1)
+    now = [0.0]
+    gw = Gateway(lambda: now[0], [guild], bot_id=BOT, voice=[place])
+    bot = Bot(intents=discord.Intents(guilds=True, voice_states=True), guild_ready_timeout=0)
+    async with VoiceServer(place=place) as voice, Server(gw) as server:
+        async with server.running(bot, voice=[voice]):
+            await asyncio.wait_for(wait(bot.is_ready), 10)
+            channel = bot.get_channel(100)
+            assert isinstance(channel, discord.VoiceChannel)
+            client = await channel.connect(reconnect=False, timeout=20)
+            assert client.is_connected() and voice.rules.chosen['address'] == HOST and place.channel == '100'
+            link = voice.link
+            now[0] = 5
+            gw.connections[0].signal(9, False)
+            await server.flush()
+            await asyncio.wait_for(wait(lambda: link.close_code == 4014), 10)
+            assert place.channel is None
+            # The client can't tell this from a move, and would wait for another server.
+            await client.disconnect(force=True)
