@@ -167,7 +167,13 @@ class KeepAliveHandler(threading.Thread):
                 f = asyncio.run_coroutine_threadsafe(coro, loop=self.ws.loop)
 
                 try:
-                    f.result()
+                    while True:
+                        try:
+                            f.result(10)
+                            break
+                        except concurrent.futures.TimeoutError:
+                            if f.done() or self.ws.loop.is_closed():
+                                break
                 except Exception:
                     _log.exception('An error occurred while stopping the gateway. Ignoring.')
                 except BaseException as exc:
@@ -187,6 +193,8 @@ class KeepAliveHandler(threading.Thread):
                         f.result(10)
                         break
                     except concurrent.futures.TimeoutError:
+                        if self.ws.loop.is_closed():
+                            return
                         total += 10
                         try:
                             frame = sys._current_frames()[self._main_thread_id]
