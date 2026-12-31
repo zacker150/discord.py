@@ -46,16 +46,19 @@ def test_discovery(ssrc, port, pos, change):
     packet = struct.pack('>HHI66x', 1, 70, ssrc)
     assert r.udp(packet, (HOST, port)) == [struct.pack('>HHI64sH', 2, 70, ssrc, HOST.encode(), port)]
     bad = packet[:pos] + bytes([packet[pos] ^ change]) + packet[pos + 1 :]
-    assert r.udp(bad, (HOST, port)) == [Close(4020)]
+    if pos == 0:  # No longer a discovery datagram, and no selected media transport yet.
+        assert r.udp(bad, (HOST, port)) == [] and r.dropped == [(bad, (HOST, port))]
+    else:
+        assert r.udp(bad, (HOST, port)) == [Close(4020)]
 
 
 @budget()
-@given(st.integers(0, 65535), st.lists(st.booleans(), min_size=1, max_size=200), st.data())
-def test_buffer(first, binary, data):
-    r = ready(now=lambda: 0, first_seq=first)
+@given(st.lists(st.booleans(), min_size=1, max_size=200), st.data())
+def test_buffer(binary, data):
+    r = ready(now=lambda: 0)
     messages = []
     for i, is_binary in enumerate(binary):
-        seq = (first + i) % 65536
+        seq = i + 1
         if is_binary:
             messages.append(struct.pack('>HB', seq, 25) + b'payload')
             r.send(25, b'payload')
@@ -68,11 +71,7 @@ def test_buffer(first, binary, data):
     r.buffer.evict(evict)
     r.open()
     p = r.place
-    response = r.receive(
-        Frame(
-            7, dict(server_id=p.guild, session_id=p.session, token=p.token, seq_ack=(first + ack - 1) % 65536 if ack else -1)
-        ).wire()
-    )
+    response = r.receive(Frame(7, dict(server_id=p.guild, session_id=p.session, token=p.token, seq_ack=ack or -1)).wire())
     if ack < evict:
         assert response == [Close(4006)] and not r.authenticated
     else:

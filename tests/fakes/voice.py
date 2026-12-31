@@ -8,7 +8,9 @@ import ipaddress
 import json
 import socket
 import struct
-from dataclasses import dataclass, field
+import threading
+from dataclasses import dataclass
+from unittest.mock import patch
 from typing import Any, Optional, cast
 from urllib.parse import parse_qs, urlsplit
 
@@ -19,6 +21,8 @@ import nacl.secret
 from aiohttp import web
 from discord import Client, Guild, Intents
 from discord.user import ClientUser
+from discord.gateway import VoiceKeepAliveHandler
+from discord.voice_state import SocketReader
 
 from . import payloads
 from .voice_peer import Mls as Mls, Peer as Peer, Reader as Reader, reference, validate_package, vec as vec
@@ -34,6 +38,7 @@ HOST = '127.0.0.1'
 KEY = bytes(range(32))  # Test traffic only.
 DISCOVERY = struct.Struct('>HHI64sH')
 BOT, ALICE = 42, 10
+UNNUMBERED = (HELLO, READY, SESSION_DESCRIPTION, ACK, RESUMED)
 STATE, SERVER = 'VOICE_STATE_UPDATE', 'VOICE_SERVER_UPDATE'
 # Only these four codes have specific reconnect instructions besides 4006.
 ADVICE = dict.fromkeys([4001, 4002, 4003, 4004, 4005, 4009, 4011, 4012, 4016, 4017, 4020], 'unspecified')
@@ -45,37 +50,38 @@ class Close:
     code: int
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, init=False)
 class Frame:
     op: int
-    data: Any
-    seq: Optional[int] = None
+    seq: Optional[int]
+    _wire: Any
 
-    _wire: Any = field(init=False, repr=False, compare=False)
+    def __init__(self, op, data, seq=None):
+        object.__setattr__(self, 'op', op)
+        object.__setattr__(self, 'seq', seq)
+        if isinstance(data, bytes):
+            prefix = b'' if seq is None else struct.pack('>H', seq)
+            raw = prefix + bytes([op]) + data
+        else:
+            raw = json.dumps(dict(op=op, d=data, **({} if seq is None else {'seq': seq})))
+        object.__setattr__(self, '_wire', raw)
 
-    def __post_init__(self):
-        object.__setattr__(self, '_wire', self._encode())
+    @property
+    def data(self) -> Any:
+        if isinstance(self._wire, bytes):
+            return self._wire[1 if self.seq is None else 3 :]
+        return json.loads(self._wire)['d']
 
     def wire(self):
         return self._wire
-
-    def _encode(self):
-        if isinstance(self.data, bytes):
-            prefix = b'' if self.seq is None else struct.pack('>H', self.seq)
-            return prefix + bytes([self.op]) + self.data
-        body = {'op': self.op, 'd': self.data}
-        if self.seq is not None:
-            body['seq'] = self.seq
-        return json.dumps(body)
 
 
 class Placement:
     """Feed update the data of main gateway opcode 4. Dispatch each returned (name, data) pair."""
 
-    def __init__(self, endpoint=HOST, *, guild=1, user=BOT, state_first=True, repeat_pair=False, rotate_session=True):
+    def __init__(self, endpoint=HOST, *, guild=1, user=BOT, state_first=True):
         self.endpoint, self.guild, self.user = endpoint, str(guild), str(user)
-        self.state_first, self.repeat_pair = state_first, repeat_pair
-        self.rotate_session = rotate_session
+        self.state_first = state_first
         self.channel = None
         self.generation = 0
         self.violations = []
@@ -112,8 +118,10 @@ class Placement:
         elif self.channel is None:
             return []
         changed = channel != self.channel
+        if self.channel is None:
+            self.join_host = self.endpoint
         self.channel = channel
-        if channel is not None and (changed or self.repeat_pair) and (self.rotate_session or not self.session):
+        if channel is not None and changed:
             self.session = f's{self.generation + 1}'
         state = payloads.voice_state(
             self.user,
@@ -126,7 +134,8 @@ class Placement:
         events: list = [(STATE, state)]
         if channel is None:
             self.generation += 1
-        elif changed or self.repeat_pair:
+            self.endpoint = self.join_host
+        elif changed:
             events.append(self.allocate(self.endpoint))
             if not self.state_first:
                 events.reverse()
@@ -148,8 +157,18 @@ def snowflake(value):
     )
 
 
-def validate_event(op, data):
-    """Field shapes for scripted server events. Tests can opt out to send deliberate faults."""
+def validate_event(frame, version):
+    op, data, seq = frame.op, frame.data, frame.seq
+    if op == WANTS:
+        raise NotImplementedError('server Media Sink Wants not modelled')
+    if type(op) is not int or (seq is not None and (type(seq) is not int or not 0 <= seq < 65536)):
+        raise ValueError('invalid voice envelope')
+    if seq is not None and (op in UNNUMBERED or (version < 8 and not isinstance(data, bytes))):
+        raise ValueError('unexpected sequence')
+    if op == ACK and version < 8:
+        if type(data) is not int:
+            raise ValueError('expected integer heartbeat reply')
+        return
     fields = {
         HELLO: {'v': int, 'heartbeat_interval': int},
         READY: {'ssrc': int, 'ip': str, 'port': int, 'modes': list},
@@ -162,10 +181,10 @@ def validate_event(op, data):
         EXECUTE: {'transition_id': int},
         EPOCH: {'epoch': int, 'protocol_version': int},
     }
-    if (op == RESUMED and data is None) or (op == ACK and type(data) is int):
+    if op == RESUMED and data is None:
         return
     if op in (SENDER, PROPOSALS, COMMIT, WELCOME):
-        if not isinstance(data, bytes) or not data:
+        if seq is None or not isinstance(data, bytes) or not data:
             raise ValueError('expected binary voice event')
         return
     if op not in fields or not isinstance(data, dict) or any(type(data.get(k)) is not t for k, t in fields[op].items()):
@@ -176,20 +195,20 @@ def validate_event(op, data):
         raise ValueError('invalid session key')
     if op == READY and not all(isinstance(mode, str) for mode in data['modes']):
         raise ValueError('invalid modes')
-    if op == CONNECT and not all(isinstance(uid, str) and snowflake(uid) for uid in data['user_ids']):
+    if op == CONNECT and (
+        not data['user_ids'] or not all(isinstance(uid, str) and snowflake(uid) for uid in data['user_ids'])
+    ):
         raise ValueError('invalid user list')
 
 
 class Buffer:
     """Absolute positions internally. Only the wire counter wraps. Eviction is explicit."""
 
-    def __init__(self, *, first=1, newest=True):
-        self.first, self.newest = first, newest
+    def __init__(self):
         self.sent = self.floor = self.acked = 0
         self.history = collections.deque()
 
-    def send(self, op, data):
-        item = Frame(op, data, (self.first + self.sent) % 65536)
+    def send(self, item):
         self.sent += 1
         self.history.append(item)
         return item
@@ -205,11 +224,7 @@ class Buffer:
         if seq == -1:
             absolute = 0
         else:
-            absolute = 1 + (seq - self.first) % 65536
-            if self.newest:
-                absolute += ((self.sent - absolute) // 65536) * 65536
-            else:
-                absolute += max(0, (self.acked - absolute + 65535) // 65536) * 65536
+            absolute = self.sent - (self.sent - seq) % 65536
             if absolute <= 0:
                 raise ValueError('unknown seq_ack')
         if not self.acked <= absolute <= self.sent:
@@ -225,24 +240,17 @@ class Buffer:
 class Transitions:
     """DAVE send context. Other members are ready unless the test holds them."""
 
-    def __init__(self, now, version, *, timeout=None, allow_legacy=False, immediate_membership=True):
+    def __init__(self, now, version, *, timeout=None, allow_legacy=False):
         self.now, self.version, self.timeout = now, version, timeout
         self.allow_legacy = allow_legacy
-        self.immediate_membership = immediate_membership
-        self.membership_ids = set()
+        self.finished, self.membership_ids = set(), set()
         self.group: Optional[Group] = None
-        self.package = None
-        self.epoch = 0
-        self.pending = None
-        self.preparing = version
-        self.others_ready = True
-        self.ready = False
-        self.readd = False
+        self.package, self.epoch = None, 0
+        self.pending, self.preparing = None, version
+        self.others_ready, self.ready, self.readd = True, False, False
 
     def _reset_group(self):
-        self.epoch = 0
-        self.package = None
-        self.readd = False
+        self.epoch, self.package, self.readd = 0, None, False
         self.membership_ids.clear()
         if self.group is not None:
             self.group._reset()
@@ -255,43 +263,57 @@ class Transitions:
             self._reset_group()
         return Frame(EPOCH, dict(epoch=epoch, protocol_version=version))
 
-    def check_id(self, tid, op):
+    def check_id(self, tid):
         if self.pending is not None or type(tid) is not int or not 0 <= tid < 65536:
             raise ValueError('overlapping transition or invalid ID')
-        if tid == 0 and op != PREPARE and not self.immediate_membership:
-            raise ValueError('membership requires a nonzero ID')
 
     def prepare(self, tid, version, *, op=PREPARE, message=b''):
-        self.check_id(tid, op)
+        self.check_id(tid)
         if version not in (0, 1) or (not version and not self.allow_legacy):
             raise ValueError('unsupported DAVE version')
         if op == PREPARE:
             frame = Frame(op, dict(protocol_version=version, transition_id=tid))
+            self.membership_ids.discard(tid)
         elif op in (WELCOME, COMMIT) and message:
             frame = Frame(op, struct.pack('>H', tid) + message)
-        else:
-            raise ValueError('missing commit or welcome')
-        if op in (WELCOME, COMMIT):
             self.membership_ids.add(tid)
             self.epoch += 1
             self.readd = False
         else:
-            self.membership_ids.discard(tid)
+            raise ValueError('missing commit or welcome')
         self.pending = tid
-        self.operation, self.preparing = op, version
+        self.preparing = version
         self.started = self.now()
         self.ready = False
         if self.pending == 0:
             self._execute()
         return frame
 
+    def script(self, op, data):
+        """Explicit server schedule. New announcements overtake old ones, stale executions only go on the wire."""
+        if op == EXECUTE:
+            if data['transition_id'] == self.pending:
+                self.advance(expired=True)
+        elif op in (PREPARE, EPOCH, WELCOME, COMMIT):
+            if self.pending is not None:
+                self.finished.add(self.pending)
+                self.pending = None
+            if op == EPOCH:
+                self.prepare_epoch(data['epoch'], data['protocol_version'])
+            elif op == PREPARE:
+                self.prepare(data['transition_id'], data['protocol_version'])
+            else:
+                self.prepare(int.from_bytes(data[:2], 'big'), 1, op=op, message=data[2:])
+        else:
+            raise ValueError('not a transition')
+        return Frame(op, data)
+
     def sole(self):
         return [self.prepare_epoch(1), self.prepare(0, 1)]
 
     def _execute(self):
-        if self.pending is None:
-            raise ValueError('no transition')
         tid, self.pending = self.pending, None
+        self.finished.add(tid)
         self.version = self.preparing
         if not self.version:
             self._reset_group()
@@ -315,6 +337,8 @@ class Transitions:
                 self.pending = None
             self.readd = True
             return []
+        if op == TRANSITION_READY and tid in self.finished and tid != self.pending:
+            return []
         if tid != self.pending:
             raise ValueError('unannounced transition')
         if op != TRANSITION_READY:
@@ -333,69 +357,35 @@ class VoiceRules:
         *,
         port=5000,
         ssrc=1,
-        interval=41250,
         aes=False,
         legacy=False,
         peer_version=1,
         sees_port=None,
-        invalid_ssrc=4020,
-        bad_version=4020,
-        missed=4006,
         heartbeat_timeout=None,
         transition_timeout=None,
-        strict_padding=True,
-        require_speaking=True,
-        contiguous_nonce=True,
-        first_seq=1,
-        late_media='drop',
-        hello_first=True,
-        numbered=None,
-        close_codes=None,
-        reuse_allocation=True,
-        zero_ssrc=True,
-        immediate_membership=True,
-        bare_packages=True,
-        validate_output=True,
         endpoint=None,
     ):
         self.place, self.now, self.port, self.ssrc = place, now, port, ssrc
-        if late_media not in ('drop', 'violation'):
-            raise ValueError('unknown late media policy')
-        self.late_media, self.dropped = late_media, []
-        self.endpoint = endpoint
-        self.hello_first, self.numbered = hello_first, numbered
-        self.close_codes = close_codes or {}
-        self.reuse_allocation, self.invalidated = reuse_allocation, None
-        self.zero_ssrc, self.immediate_membership = zero_ssrc, immediate_membership
-        self.bare_packages = bare_packages
-        self.validate_output = validate_output
-        self.contiguous_nonce = contiguous_nonce
-        self.interval, self.legacy, self.peer_version = interval, legacy, peer_version
+        self.dropped = []
+        self.endpoint, self.sees_port = endpoint, sees_port
+        self.legacy, self.peer_version = legacy, peer_version
         self.modes = [AES, MODE] if aes else [MODE]
-        self.sees_port, self.invalid_ssrc, self.bad_version = sees_port, invalid_ssrc, bad_version
-        self.missed, self.heartbeat_timeout, self.transition_timeout = missed, heartbeat_timeout, transition_timeout
-        self.strict_padding, self.require_speaking, self.first_seq = strict_padding, require_speaking, first_seq
+        self.heartbeat_timeout, self.transition_timeout = heartbeat_timeout, transition_timeout
         self.violations = place.violations
         self.received, self.datagrams, self.audio, self.nonces = [], [], [], []
         self.used_packages = set()
-        self.generation = None
-        self.authenticated = False
-        self.closed = None
-        self.version = 8
+        self.generation = self.closed = None
+        self.authenticated, self.version = False, 8
         self._reset(0)
 
     def _reset(self, version):
         self.last_nonce = None
-        self.buffer = Buffer(first=self.first_seq)
-        self.mode = self.discovered = self.source = self.chosen = None
+        self.gap = False
+        self.buffer = Buffer()
+        self.candidates = {}
+        self.mode = self.source = self.chosen = None
         self.speaking, self.wants, self.commits = [], {}, []
-        self.dave = Transitions(
-            self.now,
-            version,
-            timeout=self.transition_timeout,
-            allow_legacy=self.legacy,
-            immediate_membership=self.immediate_membership,
-        )
+        self.dave = Transitions(self.now, version, timeout=self.transition_timeout, allow_legacy=self.legacy)
 
     @property
     def group(self):
@@ -408,47 +398,43 @@ class VoiceRules:
     def open(self, version=8):
         self.authenticated, self.closed = False, None
         if type(version) is not int or version < 4:
-            return self.reject(self.bad_version, 'missing or discontinued gateway version')
+            return self.reject(4020, 'missing or discontinued gateway version')
         self.version = min(version, 8)
         self.last_beat = self.now()
-        return [self.hello()] if self.hello_first else []
-
-    def hello(self):
-        return Frame(HELLO, dict(v=self.version, heartbeat_interval=self.interval))
+        return [Frame(HELLO, dict(v=self.version, heartbeat_interval=41250))]
 
     def close(self, code):
         self.closed = code
         self.authenticated = False
         if code in (4006, 4009, 4014, 4021, 4022):
-            if code == 4006 and self.generation is not None:
-                self.invalidated = self.generation
             self.generation = None
         return [Close(code)]
 
     def reject(self, code, reason):
-        code = self.close_codes.get(reason, code)
         self.violations.append(f'{code} {reason}')
         return self.close(code)
 
     def send(self, op, data):
         """Number replayable events even while no socket is connected."""
-        if self.validate_output:
-            validate_event(op, data)
-        if self.version < 8 and not isinstance(data, bytes):
-            return Frame(op, data)
-        if self.numbered is not None and op not in self.numbered and not isinstance(data, bytes):
-            return Frame(op, data)
-        return self.buffer.send(op, data)
+        numbered = isinstance(data, bytes) or (self.version >= 8 and op not in UNNUMBERED)
+        frame = Frame(op, data, (self.buffer.sent + 1) % 65536 if numbered else None)
+        validate_event(frame, self.version)
+        return self.buffer.send(frame) if numbered else frame
 
     def emit(self, frames):
         return [self.send(f.op, f.data) for f in frames]
 
     def tick(self):
-        if self.closed is not None:
-            return []
-        if self.heartbeat_timeout is not None and self.now() >= self.last_beat + self.heartbeat_timeout:
+        if (
+            self.closed is None
+            and self.heartbeat_timeout is not None
+            and self.now() >= self.last_beat + self.heartbeat_timeout
+        ):
             return self.close(4009)
-        return self.emit(self.dave.advance())
+        if self.generation != self.place.generation:
+            return []
+        frames = self.emit(self.dave.advance())
+        return frames if self.authenticated else []
 
     def receive(self, raw) -> list:
         if self.closed is not None:
@@ -470,22 +456,12 @@ class VoiceRules:
                 return self.reject(4001, 'unknown JSON opcode')
             if not (op == HEARTBEAT and self.version < 8) and not isinstance(data, dict):
                 return self.reject(4002 if op == IDENTIFY else 4020, 'invalid payload')
-        replies = self._handle(op, data)
-        if self.numbered is None:
-            return replies
-        # The session starts at authentication. Never renumber buffered events.
-        return [
-            self.send(f.op, f.data) if isinstance(f, Frame) and f.seq is None and f.op in self.numbered else f
-            for f in replies
-        ]
+        return self._handle(op, data)
 
     def _handle(self, op, data: Any):
         try:
             if op in (IDENTIFY, RESUME):
-                frames: list = self._authenticate(op, data)
-                if not self.hello_first and self.authenticated:
-                    frames.insert(0, self.hello())
-                return frames
+                return self._authenticate(op, data)
             if not self.authenticated:
                 return self.reject(4003, 'identify first')
             if self.generation != self.place.generation:
@@ -502,7 +478,7 @@ class VoiceRules:
                 return self._select(data)
             if op == WANTS and self.version >= 5:
                 for key, value in data.items():
-                    valid = key == 'any' or (key == '0' and self.zero_ssrc) or (snowflake(key) and int(key) < 2**32)
+                    valid = key == 'any' or key == '0' or (snowflake(key) and int(key) < 2**32)
                     if not valid or type(value) is not int or not 0 <= value <= 100:
                         raise ValueError('invalid sink map')
                 self.wants = data
@@ -514,7 +490,7 @@ class VoiceRules:
                 if type(mask) is not int or not 0 <= mask <= 7 or type(data['delay']) is not int or data['delay'] != 0:
                     raise ValueError('invalid speaking flags or delay')
                 if type(data['ssrc']) is not int or data['ssrc'] != self.ssrc:
-                    return self.reject(self.invalid_ssrc, 'wrong SSRC')
+                    return self.reject(4020, 'wrong SSRC')
                 self.speaking.append(mask)
                 return []
             if op in (TRANSITION_READY, INVALID):
@@ -523,14 +499,14 @@ class VoiceRules:
                 # The whitepaper specifies MLSMessage. davey sends its KeyPackage body.
                 if data.startswith(b'\0\1\0\5'):
                     data = data[4:]
-                elif not self.bare_packages:
-                    raise ValueError('expected MLSMessage wrapper')
                 if not self.dave.preparing or data in self.used_packages or (self.dave.epoch and not self.dave.readd):
                     raise ValueError('unexpected or reused key package')
                 validate_package(data, int(self.place.user))
                 self.dave.package = data
                 return []
             if op == COMMIT_WELCOME and self.group is not None:
+                if not self.dave.epoch and not self.package:
+                    raise ValueError('missing initial key package')
                 return self.group.submit(data)
             raise ValueError('unexpected opcode')
         except (ValueError, KeyError, TypeError, IndexError, struct.error) as exc:
@@ -548,8 +524,6 @@ class VoiceRules:
             return self.reject(4011, 'unknown server')
         if self.endpoint is not None and self.endpoint != p.endpoint:
             return self.reject(4006, 'replaced endpoint')
-        if not self.reuse_allocation and self.invalidated == p.generation:
-            return self.reject(4006, 'new allocation required')
         if not p.endpoint or not p.channel or data['session_id'] != p.session:
             return self.reject(4006, 'unknown session or unavailable server')
         if data['token'] != p.token or (op == IDENTIFY and data['user_id'] != p.user):
@@ -568,9 +542,10 @@ class VoiceRules:
                 replay = self.buffer.replay()
                 if replay is None:
                     self.buffer.acked = previous
-                    return self.close(self.missed)
+                    return self.close(4006)
                 self.buffer.evict(self.buffer.acked)
             self.authenticated = True
+            self.gap = True
             return [Frame(RESUMED, None), *replay]
         maximum = data.get('max_dave_protocol_version', 0)
         if type(maximum) is not int or maximum < 0:
@@ -596,11 +571,10 @@ class VoiceRules:
         if not isinstance(address, str) or type(port) is not int or not 0 < port < 65536:
             raise ValueError('bad address or port')
         ipaddress.ip_address(address)
-        if self.discovered and self.discovered != (address, port):
+        if self.candidates and (address, port) not in self.candidates:
             raise ValueError('wrong discovery address')
         self.mode, self.chosen = mode, chosen
-        if self.source is None:
-            self.source = address, port
+        self.source = self.candidates.get((address, port), (address, port))
         return [Frame(SESSION_DESCRIPTION, dict(mode=mode, secret_key=list(KEY), dave_protocol_version=self.dave.version))]
 
     def wanted(self, ssrc):
@@ -609,35 +583,30 @@ class VoiceRules:
     def udp(self, packet, address):
         """Return a discovery response, a close, or nothing for an accepted audio packet."""
         self.datagrams.append(packet)
-        discovery = packet[:1] == b'\0'
-        if (
-            not self.authenticated
-            or self.generation != self.place.generation
-            or (self.source != address and (self.source is not None or not discovery))
-        ):
-            self.dropped.append((packet, address))
-            if self.late_media == 'violation':
-                self.violations.append('UDP without a current session')
-            return []
-        if discovery:
+        if packet[:1] == b'\0':
             if len(packet) != DISCOVERY.size:
                 return self.reject(4020, 'bad discovery length')
             kind, size, ssrc, padding, port = DISCOVERY.unpack(packet)
-            if (kind, size, ssrc) != (1, 70, self.ssrc) or (self.strict_padding and (any(padding) or port)):
+            if (kind, size, ssrc) != (1, 70, self.ssrc) or any(padding) or port:
                 return self.reject(4020, 'bad discovery fields')
-            self.source = address
             ip, source = address
-            self.discovered = ip, self.sees_port if self.sees_port is not None else source
-            return [DISCOVERY.pack(2, 70, self.ssrc, ip.encode('ascii'), self.discovered[1])]
-        if not self.speaking or (self.require_speaking and not self.speaking[-1]):
-            return self.reject(self.invalid_ssrc, 'audio before speaking')
+            port = self.sees_port if self.sees_port is not None else source
+            if self.sees_port is not None:
+                self.candidates[ip, port] = address
+            return [DISCOVERY.pack(2, 70, self.ssrc, ip.encode('ascii'), port)]
+        if not self.authenticated or self.generation != self.place.generation or self.source != address:
+            self.dropped.append((packet, address))
+            self.gap = True
+            return []
+        if not self.speaking:
+            return self.reject(4020, 'audio before speaking')
         if (
             len(packet) < 32
             or packet[0] >> 6 != 2
             or packet[1] != 120
             or struct.unpack_from('>I', packet, 8)[0] != self.ssrc
         ):
-            return self.reject(self.invalid_ssrc, 'invalid RTP header')
+            return self.reject(4020, 'invalid RTP header')
         header = 12 + 4 * (packet[0] & 15) + (4 if packet[0] & 16 else 0)
         if len(packet) < header + 20:
             return self.reject(4020, 'short RTP packet')
@@ -654,8 +623,11 @@ class VoiceRules:
         if self.dave.version and not frame.endswith(b'\xfa\xfa') and frame != b'\xf8\xff\xfe':
             return self.reject(4020, 'unencrypted DAVE frame')
         counter = int.from_bytes(nonce, 'big')
-        if self.contiguous_nonce and self.last_nonce is not None and counter != (self.last_nonce + 1) % 2**32:
+        if self.last_nonce is not None and (
+            counter <= self.last_nonce if self.gap else counter != (self.last_nonce + 1) % 2**32
+        ):
             return self.reject(4020, 'non-incrementing nonce')
+        self.gap = False
         self.last_nonce = counter
         self.nonces.append(nonce)
         self.audio.append(frame)
@@ -674,10 +646,13 @@ class Group:
         rules.dave.group = self
         self._reset()
 
-    @property
-    def epoch(self):
+    def check_owner(self):
         if self.rules.group is not self:
             raise ValueError('replaced group')
+
+    @property
+    def epoch(self):
+        self.check_owner()
         return self.rules.dave.epoch
 
     def _reset(self):
@@ -688,6 +663,7 @@ class Group:
         self.bot_leaf = 1
 
     def start(self):
+        self.check_owner()
         return [
             self.rules.send(CONNECT, dict(user_ids=[str(ALICE)])),
             self.rules.send(SENDER, self.mls.sender),
@@ -708,14 +684,16 @@ class Group:
         return b'\0' + vec(b''.join(messages))
 
     def revoke(self, ref):
+        self.check_owner()
         del self.proposals[ref]
         self.additions.pop(ref, None)
         return self.rules.send(PROPOSALS, b'\1' + vec(vec(ref)))
 
     def admit(self, tid, *, corrupt=False):
         """Alice wins. A single commit can remove and re-add the bot."""
+        self.check_owner()
         r = self.rules
-        r.dave.check_id(tid, WELCOME)
+        r.dave.check_id(tid)
         if not r.package:
             raise ValueError('no new package')
         proposals = self.propose(add=r.package, remove=self.bot_leaf if r.dave.readd else None)
@@ -781,7 +759,7 @@ class Group:
                 raise ValueError('wrong welcome recipients')
             r.vector()
         r.end()
-        self.rules.dave.check_id(self.transition_id, COMMIT)
+        self.rules.dave.check_id(self.transition_id)
         if self.epoch == 0 and self.additions:
             self.alice.enter(welcome=data[len(commit) :])
         frame = self.rules.dave.prepare(self.transition_id, 1, op=COMMIT, message=commit)
@@ -802,9 +780,7 @@ class Link:
         self.outbox = asyncio.Queue()
         self.close_code = None
         self.ended = asyncio.Event()
-        self.received = []
-        self.sent = []
-        self.pending = []
+        self.received, self.sent, self.pending = [], [], []
         self.processor = None
         self.allocation = server.place.generation
         if server.owner is not None:
@@ -824,11 +800,9 @@ class Link:
             if isinstance(frame, Close):
                 self.end(frame.code)
                 return
-            if self.server.rules.validate_output:
-                validate_event(frame.op, frame.data)
-            if self.server.loss[frame.op]:
-                self.server.loss[frame.op] -= 1
-                continue
+            validate_event(frame, self.server.rules.version)
+            if frame.op != HELLO and not self.authenticated:
+                raise ValueError('unauthenticated voice link')
             self.outbox.put_nowait(frame)
 
     def end(self, code):
@@ -851,14 +825,18 @@ class Link:
         if self.allocation != self.server.place.generation:
             self.end(4006)
             return
-        self.push(self.server.rules.receive(raw))
+        try:
+            self.push(self.server.rules.receive(raw))
+        except Exception as exc:
+            self.server.errors.append(exc)
+            self.end(1011)
 
     async def release(self):
         await self.server.gates['handshake'].wait()
-        self.processor = None
         batch, self.pending = self.pending, []
         for raw in batch:
             self.process(raw)
+        self.processor = None
 
     async def send_str(self, raw):
         if self.ended.is_set():
@@ -939,16 +917,11 @@ class VoiceServer(asyncio.DatagramProtocol):
         self.memory, self.options = memory, options
         self.place = place or Placement()
         self.gates = collections.defaultdict(open_gate)
-        self.loss = collections.Counter()
         self.links, self.plan = [], collections.deque()
         self.owner = None
-        self.expected = []
-        self.delayed = collections.deque()
-        self.discoveries = []
-        self.incoming = asyncio.Queue()
-        self.address = None
+        self.errors, self.expected = [], []
+        self.delayed, self.incoming = collections.deque(), asyncio.Queue()
         self.asked = asyncio.Event()
-        self.errors = []
 
     @property
     def link(self):
@@ -973,10 +946,8 @@ class VoiceServer(asyncio.DatagramProtocol):
             app.router.add_get('/', self.serve)
             self.runner = web.AppRunner(app)
             await self.runner.setup()
-            self.listener = socket.socket()
-            self.listener.bind((HOST, 0))
-            await web.SockSite(self.runner, self.listener).start()
-            self.endpoint = f'{HOST}:{self.listener.getsockname()[1]}'
+            await web.TCPSite(self.runner, HOST, 0).start()
+            self.endpoint = f'{HOST}:{self.runner.addresses[0][1]}'
             if self.place.endpoint == HOST and not self.place.generation:
                 self.place.endpoint = self.endpoint
         self.rules = VoiceRules(self.place, loop.time, port=port, endpoint=self.endpoint, **self.options)
@@ -990,15 +961,15 @@ class VoiceServer(asyncio.DatagramProtocol):
             gate.set()
         for link in self.links:
             link.end(1000)
-        await asyncio.gather(*(link.processor for link in self.links if link.processor), return_exceptions=True)
+        processors = (link.processor for link in self.links if link.processor)
+        results = await asyncio.gather(*processors, return_exceptions=True)
+        self.errors.extend(error for error in results if isinstance(error, Exception))
         if hasattr(self, 'session'):
             await self.session.close()
         if hasattr(self, 'udp'):
             self.udp.close()
         if hasattr(self, 'runner'):
             await self.runner.cleanup()
-        if hasattr(self, 'listener'):
-            self.listener.close()
 
     async def __aexit__(self, kind, *_):
         await self.shutdown()
@@ -1009,12 +980,7 @@ class VoiceServer(asyncio.DatagramProtocol):
     def discovery(self, packet, address):
         result = self.rules.udp(packet, address)
         if result and isinstance(result[0], bytes):
-            self.address = address
-            self.discoveries.append((result[0], address))
             self.asked.set()
-            if self.loss['udp']:
-                self.loss['udp'] -= 1
-                return []
             if not self.gates['udp'].is_set():
                 self.delayed.append((result[0], address))
                 return []
@@ -1022,8 +988,7 @@ class VoiceServer(asyncio.DatagramProtocol):
 
     def answer(self):
         """Deliver one saved reply from its original host to its original destination."""
-        packet, address = self.delayed.popleft() if self.delayed else self.discoveries[-1]
-        self.deliver(packet, address)
+        self.deliver(*self.delayed.popleft())
 
     def deliver(self, packet, address):
         if self.memory:
@@ -1040,6 +1005,13 @@ class VoiceServer(asyncio.DatagramProtocol):
                 self.deliver(reply, addr)
 
     def say(self, packet, *, ssrc=None):
+        if (
+            not self.owner
+            or not self.owner.authenticated
+            or self.rules.generation != self.place.generation
+            or not self.rules.source
+        ):
+            raise ValueError('no current voice transport')
         if ssrc is None or self.rules.wanted(ssrc):
             self.deliver(packet, self.rules.source)
 
@@ -1049,8 +1021,6 @@ class VoiceServer(asyncio.DatagramProtocol):
         if parsed.netloc != self.place.endpoint or parsed.netloc != self.endpoint or parsed.scheme != 'wss':
             self.place.violations.append('wrong endpoint')
             raise ConnectionResetError('wrong endpoint')
-        if self.plan and isinstance(self.plan[0], BaseException):
-            raise self.plan.popleft()
         if self.memory:
             return self.accept(parse_qs(parsed.query).get('v', [None])[0])
         kwargs.setdefault('max_msg_size', 0)
@@ -1064,12 +1034,17 @@ class VoiceServer(asyncio.DatagramProtocol):
         link = Link(self, version)
         self.links.append(link)
         if self.plan:
-            code = self.plan.popleft()
-            if code is not None:
-                link.end(code)
+            link.end(self.plan.popleft())
         return link
 
     async def serve(self, request):
+        try:
+            return await self._serve(request)
+        except Exception as exc:
+            self.errors.append(exc)
+            raise
+
+    async def _serve(self, request):
         ws = web.WebSocketResponse(max_msg_size=0)
         await ws.prepare(request)
         link = self.accept(request.query.get('v'))
@@ -1079,7 +1054,8 @@ class VoiceServer(asyncio.DatagramProtocol):
                 if message.type in (aiohttp.WSMsgType.BINARY, aiohttp.WSMsgType.TEXT):
                     await link.send_str(message.data)
         except ConnectionResetError:
-            pass
+            if not link.ended.is_set():
+                raise
         finally:
             link.end(ws.close_code or 1000)
             writer.cancel()
@@ -1104,38 +1080,20 @@ class Call(VoiceServer):
     async def close(self, *, code=1000):
         self.gateway_close_code = code
         self.open = False
-        self.gateway_down = True
 
     def deliver(self, packet, address):
-        if self.memory:
-            if len(packet) == DISCOVERY.size and packet.startswith(b'\0\2'):
-                self.incoming.put_nowait(packet)
-                return
-            for callback in tuple(self.reader._callbacks):
-                callback(packet)
-        else:
-            super().deliver(packet, address)
+        if not self.memory or (len(packet) == DISCOVERY.size and packet.startswith(b'\0\2')):
+            return super().deliver(packet, address)
+        for callback in tuple(self.reader._callbacks):
+            callback(packet)
 
-    async def __aenter__(self):
-        await super().__aenter__()
-        try:
-            await self.start_client()
-        except BaseException as exc:
-            if hasattr(self, 'reader'):
-                await self.__aexit__(type(exc), exc, exc.__traceback__)
-            else:
-                await self.shutdown()
-            raise
-        return self
-
-    async def start_client(self):
+    async def start(self):
         from discord import VoiceClient
 
+        await super().start()
         loop = asyncio.get_running_loop()
         self.pending, self.ops = [], []
-        self.hold = self.full = self.gateway_down = False
-        self.latency = lambda name: 0.0
-        self.timers = []
+        self.hold = False
         self.client: Any = Client(intents=Intents(guilds=True, voice_states=True))
         state = self.client._connection
         self.client.loop = self.client.http.loop = state.loop = loop
@@ -1148,11 +1106,44 @@ class Call(VoiceServer):
             state=state,
         )
         state._add_guild(self.guild)
-        self.bot: Any = VoiceClient(self.client, self.guild.get_channel(100))
+        started = asyncio.Event()
+        stopping = self.stopping = threading.Event()
+
+        class ReaderThread(SocketReader):
+            def _do_run(self):
+                # run() clears any stop sent before this point.
+                loop.call_soon_threadsafe(started.set)
+                if stopping.is_set():
+                    self.stop()
+                super()._do_run()
+
+        with patch('discord.voice_state.SocketReader', ReaderThread):
+            self.bot: Any = VoiceClient(self.client, self.guild.get_channel(100))
         self.state = self.bot._connection
         self.reader = self.state._socket_reader
-        while self.wait_reader and self.reader._idle_paused:
-            await asyncio.sleep(0)
+        self.tasks = set()
+
+        # wait_for creates separate children on 3.10. Keep them even when their
+        # parent has been cancelled or replaced during a move.
+        def track(method):
+            async def owned(*args, **kwargs):
+                if self.stopping.is_set():
+                    raise asyncio.CancelledError
+                self.tasks.add(asyncio.current_task())
+                return await method(*args, **kwargs)
+
+            return owned
+
+        for name in (
+            '_inner_connect',
+            '_handshake_websocket',
+            '_wrap_connect',
+            '_poll_voice_ws',
+            '_reconnect_until_connected',
+        ):
+            setattr(self.state, name, track(getattr(self.state, name)))
+        if self.wait_reader:
+            await started.wait()
         if self.memory:
             original = self.state._connect_websocket
 
@@ -1162,21 +1153,13 @@ class Call(VoiceServer):
                 return ws
 
             self.state._connect_websocket = memory_socket
-        return self
 
     async def memory_ready(self, ready):
         """Substitute only the UDP round trip. WebSocket frames still pass through discord.py."""
         state = self.state
         state.ssrc, state.voice_port, state.endpoint_ip = ready['ssrc'], ready['port'], ready['ip']
         request = DISCOVERY.pack(1, 70, state.ssrc, b'', 0)
-        while True:
-            replies = self.discovery(request, (HOST, 12345))
-            if replies:
-                break
-            if self.delayed:
-                replies = [await self.incoming.get()]
-                break
-            await asyncio.sleep(1)
+        replies = self.discovery(request, (HOST, 12345)) or [await self.incoming.get()]
         assert isinstance(replies[0], bytes)
         _, _, _, ip, state.port = DISCOVERY.unpack(replies[0])
         state.ip = ip.rstrip(b'\0').decode('ascii')
@@ -1184,61 +1167,60 @@ class Call(VoiceServer):
         await state.ws.select_protocol(state.ip, state.port, mode)
 
     async def voice_state(self, guild_id, channel_id, self_mute=False, self_deaf=False):
-        if self.gateway_down:
+        if not self.open:
             raise ConnectionResetError('gateway unavailable')
         self.ops.append(channel_id)
         self.queue(
-            self.place.update(
-                dict(guild_id=guild_id, channel_id=channel_id, self_deaf=self_deaf, self_mute=self_mute), full=self.full
-            )
+            self.place.update(dict(guild_id=guild_id, channel_id=channel_id, self_deaf=self_deaf, self_mute=self_mute))
         )
         await self.gates['sent'].wait()
 
     def queue(self, events):
         for event in events:
-            if self.loss[event[0]]:
-                self.loss[event[0]] -= 1
-                continue
             self.pending.append(event)
             if not self.hold:
-                self.timers.append(asyncio.get_running_loop().call_later(self.latency(event[0]), self.arrive, event))
+                asyncio.get_running_loop().call_soon(self.arrive, event)
 
     def arrive(self, event):
         if event in self.pending:
             self.pending.remove(event)
             name, data = event
             state = self.client._connection
-            if name == STATE:
-                state.parse_voice_state_update(data)
-            else:
-                state.parse_voice_server_update(data)
+            before = asyncio.all_tasks()
+            dispatch = state.parse_voice_state_update if name == STATE else state.parse_voice_server_update
+            dispatch(data)
+            self.tasks.update(asyncio.all_tasks() - before)
 
     async def join(self, **kwargs):
         self.client._connection._add_voice_client(self.guild.id, self.bot)
         await self.bot.connect(**{'reconnect': True, 'timeout': 30.0, **kwargs})
         return self.link
 
-    async def __aexit__(self, kind, *args):
-        for timer in self.timers:
-            timer.cancel()
-        self.gateway_down = True
+    async def shutdown(self):
+        if not hasattr(self, 'reader'):
+            return await super().shutdown()
+        self.pending.clear()
+        self.open = False
         for gate in self.gates.values():
             gate.set()
+        self.stopping.set()
         try:
-            active = [task for task in (self.state._connector, self.state._runner) if task and not task.done()]
-            for task in active:
+            # Let gateway callbacks that already own a coroutine enter it before cancellation.
+            await asyncio.sleep(0)
+            self.tasks.update(t for t in (self.state._connector, self.state._runner) if t)
+            self.tasks.discard(asyncio.current_task())
+            for task in self.tasks:
                 task.cancel()
-            # A completed receive can swallow cancellation in asyncio.wait_for on 3.10.
-            # Close its socket before waiting for the poller.
-            # SocketReader.run clears an earlier stop request. A thread still
-            # held by a test must exit on entry, even after cancellation.
-            starting = self.reader._idle_paused and not self.state.socket and self.reader.is_alive()
-            if starting:
-                self.reader._do_run = self.reader.stop
             await self.state.disconnect(force=True, wait=False)
-            await asyncio.gather(*active, return_exceptions=True)
-            if not starting:
-                await asyncio.get_running_loop().run_in_executor(None, self.reader.join)
-                assert not self.reader.is_alive()
+            await asyncio.gather(*self.tasks, return_exceptions=True)
+            threads = [
+                t for t in threading.enumerate() if isinstance(t, VoiceKeepAliveHandler) and t.ws._connection is self.state
+            ]
+            for thread in threads:
+                thread.stop()
+            for thread in [self.reader, *threads]:
+                await asyncio.get_running_loop().run_in_executor(None, thread.join)
+                assert not thread.is_alive()
+            assert all(task.done() for task in self.tasks)
         finally:
-            await super().__aexit__(kind, *args)
+            await super().shutdown()

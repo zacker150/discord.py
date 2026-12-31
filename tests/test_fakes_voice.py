@@ -212,9 +212,12 @@ def test_version():
 
 
 def test_replay():
-    r = session(first_seq=65535)
+    r = session()
     assert r.receive(Frame(3, dict(t=0)).wire()) == [Frame(6, {'t': 0})]
     schema(r.receive(select())[0])
+    for _ in range(65534):
+        r.send(25, b'event')
+    r.buffer.evict(65534)
     first = r.send(11, dict(user_ids=['10']))
     r.close(4015)
     second = r.send(5, dict(user_id='10', ssrc=2, speaking=1))
@@ -296,7 +299,7 @@ def test_transport(mode):
         if mask is not None:
             speak(r, mask)
         assert r.udp(packet, addr) == [Close(4020)]
-        assert ('before speaking' if mask != 1 else 'unencrypted') in r.violations[-1]
+        assert ('before speaking' if mask is None else 'unencrypted') in r.violations[-1]
 
 
 def test_epochs():
@@ -352,15 +355,12 @@ def test_first_valid_commit():
     r.receive(select())
     g = Group(r)
     bot = Peer(g.mls, BOT, 100)
+    assert r.receive(bytes([26]) + bot.key_package) == []
     proposals = g.propose(add=g.alice.key_package)
     schema(r.send(27, proposals))
     result = bot.commit(proposals)
     assert result is not None and result.welcome
     packet = bytes([28]) + result.commit + result.welcome
-    assert g.submit(result.commit.replace(next(iter(g.proposals)), bytes(32)) + result.welcome) == []
-    with pytest.raises(ValueError):
-        g.submit(result.commit)
-    assert g.submit(result.commit[:13] + struct.pack('>Q', 1) + result.commit[21:] + result.welcome) == []
     response = r.receive(packet)
     schema(response[0])
     assert response[0].op == 29 and response[0].data == b'\0\1' + result.commit
@@ -397,15 +397,6 @@ async def test_hold_and_reverse():
         c.queue(c.place.join(101))
         await wait(lambda: len(c.links) == 2 and c.bot.is_connected())
         assert c.bot.channel.id == 101 and c.rules.generation == c.place.generation
-
-
-@pytest.mark.asyncio
-async def test_lost_discovery():
-    async with Call(sees_port=2234) as c:
-        c.loss['udp'] = 1
-        await c.join()
-        assert len(c.rules.datagrams) >= 2
-        assert c.rules.chosen and c.rules.chosen['port'] == 2234
 
 
 @pytest.mark.asyncio
@@ -524,3 +515,18 @@ def test_wire_key_package():
     lifetime = b'\1' + bytes(8) + b'\xff' * 8
     with pytest.raises(ValueError, match='lifetime'):
         validate_package(bot.key_package.replace(lifetime, bytes(17)), BOT)
+
+
+def test_commit_fields():
+    r = session()
+    r.receive(select())
+    g = Group(r)
+    bot = Peer(g.mls, BOT, 100)
+    result = bot.commit(g.propose(add=g.alice.key_package))
+    assert result and result.welcome
+    assert g.submit(result.commit.replace(next(iter(g.proposals)), bytes(32)) + result.welcome) == []
+    with pytest.raises(ValueError):
+        g.submit(result.commit)
+    assert g.submit(result.commit[:13] + struct.pack('>Q', 1) + result.commit[21:] + result.welcome) == []
+    assert r.receive(bytes([28]) + result.commit + result.welcome) == [Close(4020)]
+    assert r.violations == ['4020 missing initial key package'] and not r.commits

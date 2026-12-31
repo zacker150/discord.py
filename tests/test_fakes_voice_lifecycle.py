@@ -15,14 +15,11 @@ from fakes.voice import (
     DISCOVERY,
     HOST,
     MODE,
-    Buffer,
     Call,
     Close,
     Frame,
     Group,
     Peer,
-    Placement,
-    VoiceRules,
     VoiceServer,
 )
 from test_fakes_voice import audio, login, select, session, speak, wait
@@ -33,26 +30,28 @@ def test_history():
     data = dict(user_ids=['10'])
     sent = r.send(11, data)
     original = sent.wire()
+    assert original == json.dumps(dict(op=11, d=data, seq=1))
     data['user_ids'].append('11')
     sent.data['user_ids'].append('12')
     r.close(4015)
     r.open()
     assert r.receive(login(r.place, 7))[-1].wire() == original
-    b = Buffer()
+    r = session()
+    b = r.buffer
     for i in range(65537):
-        b.send(25, b'event')
+        r.send(25, b'event')
     b.acknowledge(1)
     assert b.acked == 65537
-    r = session(missed=4009)
+    r = session()
     r.send(13, dict(user_id='10'))
     r.buffer.evict(1)
     r.open()
-    assert r.receive(login(r.place, 7)) == [Close(4009)]
+    assert r.receive(login(r.place, 7)) == [Close(4006)]
 
 
 def test_policy():
     r = session(heartbeat_timeout=0)
-    for code in (4009, 4021):
+    for code in (4009, 4021, 4022):
         r.open()
         assert r.receive(login(r.place))[0].op == 2
         r.close(code)
@@ -64,30 +63,12 @@ def test_policy():
         assert r.open(v) == [Frame(8, dict(v=v, heartbeat_interval=41250))]
         assert r.receive(login(r.place))[0].op == 2
         assert r.send(11, dict(user_ids=['10'])).seq is None
+        assert r.receive(Frame(3, 12).wire()) == [Frame(6, 12)]
     assert r.receive(Frame(15, {'any': 0}).wire()) == [Close(4020)]
-    r = session(reuse_allocation=False)
-    r.close(4006)
-    r.open()
-    assert r.receive(login(r.place)) == [Close(4006)]
-    p = Placement(rotate_session=False)
-    p.join(1)
-    original = p.session
-    p.join(2)
-    assert p.session == original
-    r = VoiceRules(p, lambda: 0, hello_first=False, numbered=(), close_codes={'invalid JSON': 4002})
-    assert r.open() == []
-    assert [f.op for f in r.receive(login(p))] == [8, 2]
-    assert r.send(13, dict(user_id='10')).seq is None
+    r = session()
     assert r.receive(Frame(15, {'0': 0}).wire()) == [] and not r.wanted(0)
     with pytest.raises(ValueError):
         r.send(11, dict(user_ids=1))
-    assert r.receive('{') == [Close(4002)]
-    r = VoiceRules(p, lambda: 0, hello_first=False, numbered={2, 4, 8}, bare_packages=False)
-    assert r.open() == []
-    assert [f.seq for f in r.receive(login(p))] == [1, 2]
-    assert r.receive(select())[0].seq == 3
-    package = Peer(Group(r).mls, BOT, 2).key_package
-    assert r.receive(b'\x1a' + package) == [Close(4020)] and 'wrapper' in r.violations[-1]
 
 
 def test_transition_history():
@@ -119,9 +100,6 @@ def test_transition_history():
     t.prepare_epoch(1)
     t.prepare(45, 1)
     assert r.receive(Frame(31, dict(transition_id=45)).wire()) == [Close(4020)]
-    r = session(immediate_membership=False)
-    with pytest.raises(ValueError):
-        r.dave.prepare(0, 1, op=30, message=b'event')
 
 
 def test_reset_group():
@@ -152,8 +130,6 @@ def test_media():
     speak(r)
     r.place.join(101)
     assert r.udp(packet, addr) == [] and r.dropped == [(packet, addr)] and not r.audio
-    r = session(late_media='violation')
-    assert r.udp(packet, addr) == [] and r.violations == ['UDP without a current session']
     r = session(legacy=True, peer_version=0, aes=True)
     r.receive(select(AES))
     speak(r)
@@ -282,7 +258,7 @@ async def test_host_change():
                 host.answer()
                 packet = await asyncio.wait_for(loop.sock_recv(client, 74), 5)
                 assert DISCOVERY.unpack(packet)[-1] == expected
-            assert new.rules.discovered == (HOST, 2222)
+            assert (HOST, 2222) in new.rules.candidates and new.asked.is_set()
 
 
 @pytest.mark.asyncio
@@ -295,11 +271,10 @@ async def test_delivery():
         assert c.pending[0][1]['self_deaf'] and not task.done()
         c.gates['sent'].set()
         await task
-        c.loss[2] = 1
         ws = c.accept(8)
         await ws.receive()
         await ws.send_str(login(c.place))
-        assert ws.outbox.empty() and c.loss[2] == 0
+        assert json.loads((await ws.receive()).data)['op'] == 2
         with pytest.raises(ValueError):
             ws.push([Frame(11, {'user_ids': None})])
     async with Call(memory=True) as c:
@@ -333,6 +308,8 @@ async def test_delayed_reader(monkeypatch, cancel):
         await wait(lambda: hasattr(c, 'reader'))
         if cancel:
             entering.cancel()
+            await wait(c.reader._end.is_set)
+            go.set()
             with pytest.raises(asyncio.CancelledError):
                 await entering
             assert c.session.closed and c.udp.is_closing() and not c.runner.sites
@@ -375,3 +352,328 @@ async def test_memory_discovery():
         c.answer()
         await joining
         assert c.rules.chosen and c.rules.chosen['port'] == 4567
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('memory, join', [(True, False), (False, False), (True, True)])
+async def test_stop_before_reader_entry(monkeypatch, memory, join):
+    release = threading.Event()
+    run = SocketReader.run
+
+    def delayed(reader):
+        release.wait()
+        run(reader)
+
+    monkeypatch.setattr(SocketReader, 'run', delayed)
+    c = Call(memory=memory, wait_reader=False)
+    await c.__aenter__()
+    try:
+        if join:
+            await c.join()
+        else:
+            c.state.add_socket_listener(lambda packet: None)
+    finally:
+        closing = asyncio.create_task(c.__aexit__(None, None, None))
+        try:
+            await wait(c.reader._end.is_set)
+        finally:
+            release.set()
+        await asyncio.wait_for(closing, 10)
+    assert not c.reader.is_alive() and c.session.closed
+
+
+@pytest.mark.asyncio
+async def test_held_move_cleanup():
+    import gc
+    from discord.gateway import VoiceKeepAliveHandler
+
+    loop = asyncio.get_running_loop()
+    errors = []
+    previous = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _, context: errors.append(context))
+    try:
+        for _ in range(4):
+            async with Call(memory=True, legacy=True, peer_version=0) as c:
+                await c.join()
+                c.gates['handshake'].clear()
+                c.queue(c.place.join(101))
+                await wait(lambda: len(c.links) == 2 and c.link.pending)
+            assert all(t.done() for t in c.tasks)
+            assert not any(
+                isinstance(t, VoiceKeepAliveHandler) and t.ws._connection is c.state for t in threading.enumerate()
+            )
+            await asyncio.sleep(0)
+            gc.collect()
+        assert not errors
+    finally:
+        loop.set_exception_handler(previous)
+
+
+def test_source_binding():
+    old, new = (HOST, 5555), (HOST, 7777)
+    request = DISCOVERY.pack(1, 70, 1, b'', 0)
+    r = session(legacy=True, peer_version=0)
+    for source in [old, new, new]:
+        for addr in [old, new]:
+            assert r.udp(request, addr) == [DISCOVERY.pack(2, 70, 1, HOST.encode(), addr[1])]
+            assert r.source is None
+        assert r.receive(select(port=source[1]))[0].op == 4
+        assert r.udp(request, old) and r.source == source
+        assert speak(r, 5) == [] and r.speaking == [5]
+        assert r.udp(audio(MODE, nonce=8), source) == []
+        r.close(4006)
+        r.open()
+        r.receive(login(r.place))
+    assert not r.violations
+
+
+def test_nonce():
+    addr = (HOST, 5555)
+    r = session(legacy=True, peer_version=0)
+    for nonce in [8, 1]:
+        assert r.receive(select())[0].op == 4
+        assert speak(r, 0) == []
+        assert r.udp(audio(MODE, nonce=nonce), addr) == []
+        assert r.receive(Frame(15, {'any': 0}).wire()) == []
+        r.close(4006)
+        r.open()
+        r.receive(login(r.place))
+        assert r.wanted(1)
+    r.receive(select())
+    speak(r)
+    assert r.udp(audio(MODE, nonce=1), addr) == []
+    r.close(4015)
+    r.open()
+    assert r.udp(audio(MODE, nonce=2), addr) == [] and len(r.dropped) == 1
+    assert r.receive(login(r.place, 7)) == [Frame(9, None)]
+    assert r.udp(audio(MODE, nonce=3), addr) == []
+    assert r.udp(audio(MODE, nonce=4), (HOST, 7777)) == []
+    assert r.udp(audio(MODE, nonce=5), addr) == []
+    assert r.udp(audio(MODE, nonce=7), addr) == [Close(4020)]
+    r.open()
+    assert r.receive(login(r.place, 7)) == [Frame(9, None)]
+    assert r.udp(audio(MODE, nonce=5), addr) == [Close(4020)]
+
+
+def test_deadline_reset():
+    now = [0]
+    r = session(now=lambda: now[0], heartbeat_timeout=1)
+    now[0] = 2
+    r.open()
+    assert r.tick() == []
+    assert r.receive(login(r.place, 7, seq_ack=1)) == [Close(4006)]
+    assert r.violations == ['4006 invalid resume sequence']
+
+
+def test_group_ownership():
+    r = session()
+    r.receive(select())
+    old = Group(r)
+    r.open()
+    r.receive(login(r.place))
+    r.receive(select())
+    with pytest.raises(ValueError, match='replaced group'):
+        old.start()
+    assert r.buffer.sent == 0 and not r.buffer.history
+    g = Group(r)
+    bot = Peer(g.mls, BOT, 100)
+    for package in (Peer(g.mls, BOT, 100).key_package, bot.key_package):
+        assert r.receive(b'\x1a' + package) == [] and r.package == package
+    g.propose(add=g.alice.key_package)
+    g.revoke(next(iter(g.additions)))
+    assert not g.additions
+    g.admit(42)
+    assert r.dave.advance(expired=True) == [Frame(22, dict(transition_id=42))]
+    assert r.receive(Frame(23, dict(transition_id=42)).wire()) == []
+    assert r.receive(Frame(23, dict(transition_id=43)).wire()) == [Close(4020)]
+
+
+def test_script():
+    t = session(legacy=True).dave
+    t.script(21, dict(transition_id=3, protocol_version=0))
+    t.script(24, dict(epoch=1, protocol_version=1))
+    assert t.answer(23, 3) == []
+    t.script(21, dict(transition_id=4, protocol_version=1))
+    t.script(21, dict(transition_id=5, protocol_version=1))
+    for tid in (3, 3, 4, 6):
+        assert t.script(22, dict(transition_id=tid)) == Frame(22, dict(transition_id=tid))
+        assert t.pending == 5 and t.version == 1
+    t.script(22, dict(transition_id=5))
+    assert t.pending is None
+    with pytest.raises(ValueError):
+        t.answer(23, 6)
+    with pytest.raises(ValueError):
+        t.prepare(65536, 1)
+    for reuse in (False, True):
+        t.script(30, b'\0\7welcome')
+        t.script(22, dict(transition_id=7))
+        if reuse:
+            t.prepare(7, 1)
+        else:
+            assert t.answer(31, 7) == []
+        with pytest.raises(ValueError):
+            t.answer(31, 7)
+
+
+@pytest.mark.asyncio
+async def test_envelope():
+    async with VoiceServer(memory=True) as s:
+        s.place.join(100)
+        ws = s.accept(8)
+        await ws.receive()
+        await ws.send_str(login(s.place))
+        await ws.receive()
+        bad = Frame(11, {'user_ids': None})
+        bad.data['user_ids'] = ['10']
+        for f in [
+            bad,
+            Frame(11, {'user_ids': []}),
+            Frame(25, b'x'),
+            Frame(6, 12),
+            Frame(9, None, 1),
+            Frame(13, {'user_id': '10'}, -99),
+            Frame(13, {'user_id': '10'}, 65536),
+        ]:
+            with pytest.raises(ValueError):
+                ws.push([f])
+        with pytest.raises(NotImplementedError, match='not modelled'):
+            ws.push([Frame(15, {'any': 0})])
+        assert ws.outbox.empty()
+        for f in (s.rules.send(6, dict(t=12)), s.rules.send(9, None)):
+            assert f.seq is None
+        assert s.rules.buffer.sent == 0
+        f = s.rules.send(11, dict(user_ids=['10']))
+        ws.push([f])
+        original = (await ws.receive()).data
+        f.data.clear()
+        ws.end(4015)
+        ws = s.accept(8)
+        await ws.receive()
+        s.gates['handshake'].clear()
+        await ws.send_str(login(s.place, 7))
+        s.gates['handshake'].set()
+        assert (await ws.receive()).data == Frame(9, None).wire()
+        assert (await ws.receive()).data == original
+        assert ws.sent[-1].data == {'user_ids': ['10']}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('memory', [True, False])
+async def test_processor_failure(memory):
+    with pytest.raises(AssertionError, match='processor failed'):
+        async with VoiceServer(memory=memory) as s:
+            s.place.join(100)
+            ws = await s.connect('wss://' + s.endpoint + '/?v=8')
+            await ws.receive()
+
+            def fail(raw):
+                raise RuntimeError('processor failed')
+
+            s.rules.receive = fail
+            s.gates['handshake'].clear()
+            await ws.send_str(login(s.place))
+            await wait(lambda: s.link.pending)
+            s.gates['handshake'].set()
+            assert (await asyncio.wait_for(ws.receive(), 5)).data == 1011
+            await ws.close()
+
+
+@pytest.mark.asyncio
+async def test_handler_failure():
+    with pytest.raises(AssertionError, match='handler failed'):
+        async with VoiceServer() as s:
+
+            def fail(version):
+                raise RuntimeError('handler failed')
+
+            s.accept = fail
+            ws = await s.connect('wss://' + s.endpoint + '/?v=8')
+            await asyncio.wait_for(ws.receive(), 5)
+            await ws.close()
+
+
+@pytest.mark.asyncio
+async def test_detached_tick():
+    for resume in (False, True):
+        async with VoiceServer(memory=True, transition_timeout=0, legacy=True) as s:
+            s.place.join(100)
+            w = s.accept(8)
+            await w.send_str(login(s.place))
+            await w.send_str(select())
+            r = s.rules
+            w.push(r.emit([r.dave.prepare(5, 0)]))
+            w.end(4015)
+            assert r.tick() == [] and r.dave.version == 0 and r.buffer.sent == 2
+            w = s.accept(8)
+            await w.receive()
+            w.push(r.tick())
+            assert w.outbox.empty()
+            with pytest.raises(ValueError, match='unauthenticated'):
+                w.push([Frame(22, dict(transition_id=5))])
+            if resume:
+                await w.send_str(login(s.place, 7, seq_ack=1))
+                assert (await w.receive()).data == Frame(9, None).wire()
+                assert (await w.receive()).data == Frame(22, dict(transition_id=5), 2).wire()
+            else:
+                await w.send_str(login(s.place))
+                assert json.loads((await w.receive()).data)['op'] == 2 and r.buffer.sent == 0
+            assert w.outbox.empty()
+
+
+@pytest.mark.asyncio
+async def test_socket_gates():
+    async with VoiceServer(memory=True) as s:
+        s.place.join(100)
+        url = 'wss://' + s.endpoint + '/?v=8'
+        for invalid in (url.replace('wss', 'ws'), url.replace(s.endpoint, 'wrong')):
+            with pytest.raises(ConnectionResetError):
+                await s.connect(invalid)
+            s.expected.append('wrong endpoint')
+        s.gates['open'].clear()
+        opening = asyncio.create_task(s.connect(url))
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert not opening.done()
+        s.gates['open'].set()
+        w = await opening
+        await w.receive()
+        s.place.join(101)
+        await w.send_str(login(s.place))
+        assert (await w.receive()).data == 4006
+        w = await s.connect(url)
+        s.gates['handshake'].clear()
+        await w.send_str(login(s.place))
+        assert s.link.pending
+        s.gates['close'].clear()
+        closing = asyncio.create_task(w.close())
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert s.link.ended.is_set() and not s.link.pending and not closing.done()
+        s.gates['close'].set()
+        await closing
+
+
+@pytest.mark.asyncio
+async def test_say_requires_current_transport():
+    async with Call(memory=True) as c:
+        link = await c.join()
+        c.place.join(101)
+        with pytest.raises(ValueError):
+            c.say(b'old')
+        link.end(4015)
+        with pytest.raises(ValueError):
+            c.say(b'detached')
+
+
+@pytest.mark.asyncio
+async def test_discovery_order():
+    async with VoiceServer(memory=True) as s:
+        s.gates['udp'].clear()
+        request = DISCOVERY.pack(1, 70, 1, b'', 0)
+        for port in (5001, 5002):
+            s.datagram_received(request, (HOST, port))
+        assert s.asked.is_set() and s.incoming.empty()
+        for port in (5001, 5002):
+            s.answer()
+            assert DISCOVERY.unpack(s.incoming.get_nowait())[-1] == port
+        assert not s.delayed
