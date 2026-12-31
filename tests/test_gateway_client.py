@@ -1165,6 +1165,58 @@ async def test_expired_session_on_a_dying_connection_is_not_resumed(world, end_o
     await closed(client, task)
 
 
+# ReconnectFalseIgnored: connect(reconnect=False) reconnects after a lost connection
+
+
+@pytest.mark.parametrize('cls', [Client, ShardedClient])
+@pytest.mark.parametrize('how', [4000, 4007, 4009, 'network', 'silence'])
+@pytest.mark.asyncio
+async def test_lost_connection_ends_start_without_reconnect(world, how, cls):
+    client = world.client(cls, shard_count=1)
+    task, connection = await world.connected(client, reconnect=False)
+    await settle()
+    if isinstance(how, int):
+        await hang_up(connection, how)
+    elif how == 'network':
+        await connection.abort()
+    else:
+        clock.skip(61)
+
+    with pytest.raises(discord.ConnectionClosed) as caught:
+        await ended(task, 'start() to raise')
+    if isinstance(how, int):
+        assert caught.value.code == how
+    assert client.is_closed()
+    assert world.history == [DEFAULT]
+
+
+@pytest.mark.parametrize('cls', [Client, ShardedClient])
+@pytest.mark.asyncio
+async def test_connection_lost_before_the_login_ends_start_without_reconnect(world, cls):
+    # Discord asks for a reconnect, which is followed. The next connection is lost
+    client = world.client(cls, shard_count=1)
+    task, first = await world.connected(client, reconnect=False)
+    world.server.hosts[RESUME_HOST] = Plan(first=4000)
+    await send(first, RECONNECT)
+
+    with pytest.raises(discord.ConnectionClosed):
+        await ended(task, 'start() to raise')
+    assert client.is_closed()
+    assert world.history == [DEFAULT, RESUME_HOST]
+
+
+@pytest.mark.parametrize('cls', [Client, ShardedClient])
+@pytest.mark.asyncio
+async def test_start_without_reconnect_returns_after_code_1000(world, cls):
+    client = world.client(cls, shard_count=1)
+    task, connection = await world.connected(client, reconnect=False)
+    await hang_up(connection, 1000)
+
+    await ended(task, 'start() to return')
+    assert client.is_closed()
+    assert world.history == [DEFAULT]
+
+
 # CloseCalledTwice: connect() calls the bot's own close() again after the bot closed itself
 
 
@@ -1259,6 +1311,18 @@ async def test_session_is_resumed_after_a_fallback_was_dropped(world):
     second, third = await world.connection(2, logged_in=True), await world.connection(3, logged_in=True)
     assert login(second) == IDENTIFY
     assert third.conn.data(RESUME)[0]['session_id'] == '1'
+    await closed(client, task)
+
+
+@pytest.mark.parametrize('request_', [RECONNECT, INVALID_SESSION], ids=['RECONNECT', 'INVALID_SESSION'])
+@pytest.mark.asyncio
+async def test_discord_can_ask_for_a_reconnect_without_reconnect(world, request_):
+    client = world.client()
+    task, first = await world.connected(client, reconnect=False)
+    await send(first, request_, None if request_ == RECONNECT else False)
+
+    second = await world.connection(2, logged_in=True)
+    assert login(second) == (RESUME if request_ == RECONNECT else IDENTIFY)
     await closed(client, task)
 
 
