@@ -5,6 +5,7 @@ import errno
 import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 import time
 from decimal import ROUND_HALF_UP, ROUND_FLOOR, Decimal
 from typing import Any
@@ -975,6 +976,60 @@ async def test_close_pending():
         for task in tasks:
             with pytest.raises(aiohttp.ServerDisconnectedError):
                 await task
+
+
+@asynccontextmanager
+async def webhook_client(rest, network):
+    rest.webhook()
+    session: Any = aiohttp.ClientSession() if network else FakeSession(rest)
+    async with session:
+        yield discord.Webhook.partial(1, 'hook', session=session)
+
+
+@pytest.mark.asyncio
+async def test_empty_webhook_responses():
+    for network in (True, False):
+        rest = Rest()
+        rest.plans.extend([Fault(body_delay=10), Fault(body_delay=10)])
+        async with server(rest), webhook_client(rest, network) as hook:
+            await asyncio.wait_for(hook.send('quiet'), timeout=2)
+            await asyncio.wait_for(hook.delete(), timeout=2)
+        assert [r.status for r in rest.requests] == [204, 204]
+
+
+def test_sync_empty_webhook_responses():
+    pytest.importorskip('requests')
+    rest = Rest()
+    rest.webhook()
+    rest.plans.extend([Fault(body_delay=10), Fault(body_delay=10), Fault(body_delay=10)])
+    delays = []
+    with FakeSyncSession(rest, sleep=delays.append) as session:
+        hook = discord.SyncWebhook.partial(1, 'hook', session=session)
+        hook.send('quiet')
+        assert not delays
+        assert hook.send('visible', wait=True).content == 'visible'
+        hook.delete()
+    assert [r.status for r in rest.requests] == [204, 200, 204]
+    assert delays == [10]
+
+
+@pytest.mark.asyncio
+async def test_cancel_webhook_batch():
+    for network in (True, False):
+        rest = Rest()
+        async with server(rest), webhook_client(rest, network) as hook:
+
+            async def batch():
+                for i in range(5):
+                    await hook.send(str(i))
+                    if i == 0:
+                        asyncio.get_running_loop().call_soon(task.cancel)
+
+            task = asyncio.create_task(batch())
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        # Cancellation can race the second write, before its acknowledgement.
+        assert 1 <= len(rest.requests) <= 2
 
 
 @pytest.mark.asyncio

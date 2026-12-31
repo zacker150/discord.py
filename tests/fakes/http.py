@@ -604,7 +604,7 @@ class FakeResponse:
         self.body_delay = body_delay
 
     async def read(self):
-        if self.body_delay:
+        if self.body_delay and self.body:
             await self.wait(asyncio.sleep(self.body_delay), _remaining(self.deadline, self.read_timeout))
             self.body_delay = 0
         return self.body
@@ -676,8 +676,8 @@ class FakeSession:
         if params:
             url = url.with_query([*url.query.items(), *URL().with_query(params).query.items()])
         req, status, response_headers, body = _wire(self.rules, method, url, h, raw, self.now)
-        if req.fault.gate is not None or req.fault.kind == 'hang' or req.fault.delay:
-            await self._during(_wait(req.fault), _remaining(deadline, read_timeout))
+        # Even an immediate reply gives other tasks a chance to cancel the request.
+        await self._during(_wait(req.fault), _remaining(deadline, read_timeout))
         if isinstance(req.fault.kind, Exception):
             raise req.fault.kind
         if req.fault.kind == 'drop':
@@ -786,7 +786,8 @@ def FakeSyncSession(rules, *, now=None, sleep=None, headers=None):
             if plan.kind in ('drop', 'reset'):
                 cause = ConnectionResetError(errno.ECONNRESET, 'Reset by fake') if plan.kind == 'reset' else EOFError()
                 raise requests.ConnectionError(cause)
-            self.delay(plan.body_delay, read_timeout)
+            if data:
+                self.delay(plan.body_delay, read_timeout)
             response = requests.Response()
             response.status_code = status
             response.headers.update(h)
