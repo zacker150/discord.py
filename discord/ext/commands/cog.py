@@ -750,8 +750,6 @@ class Cog(metaclass=CogMeta):
         # Removes whatever _inject added, and nothing that belongs to someone else
         cls = self.__class__
 
-        bot._remove_commands([command for command in self.__cog_commands__ if command.parent is None])
-
         if not self.__cog_app_commands_group__:
             for command in self.__cog_app_commands__:
                 bot.tree._remove_exact(command, guild=guild, guilds=guilds)
@@ -764,6 +762,9 @@ class Cog(metaclass=CogMeta):
 
         if cls.bot_check_once is not Cog.bot_check_once:
             bot.remove_check(self.bot_check_once, call_once=True)
+
+        # This is last since an overridden remove_command can fail
+        bot._remove_commands([command for command in self.__cog_commands__ if command.parent is None])
 
     async def _eject(self, bot: BotBase, guild: Optional[Snowflake], guilds: Sequence[Snowflake]) -> None:
         try:
