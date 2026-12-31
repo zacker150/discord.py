@@ -614,9 +614,10 @@ class VoiceConnectionState:
             # Discord can't confirm a leave it never got.
             wait = False
         finally:
+            # Before the reset: a reset state looks like an unencrypted call to the player.
+            self.state = ConnectionFlowState.disconnected
             if cleanup:
                 self._reset_dave_state()
-            self.state = ConnectionFlowState.disconnected
             self._socket_reader.pause()
 
             # Stop threads before we unlock waiters so they end properly

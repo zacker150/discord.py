@@ -3,6 +3,7 @@
 import asyncio
 import json
 import struct
+import threading
 
 import pytest
 
@@ -10,16 +11,20 @@ pytest.importorskip('davey')
 pytest.importorskip('nacl')
 
 import davey
+from nacl.secret import Aead
 
+from discord.player import AudioSource
 from fakes.clock import fake_clock, until
 from fakes.voice import (
     COMMIT,
     CONNECT,
     DISCOVERY,
     INVALID,
+    KEY,
     PACKAGE,
     PROPOSALS,
     SENDER,
+    SESSION_DESCRIPTION,
     TRANSITION_READY,
     WELCOME,
     Call,
@@ -377,3 +382,104 @@ async def test_sender_of_the_last_server_is_forgotten():
         call.queue(call.place.join(101))
         await wait(lambda: len(call.links) == 2 and call.bot.is_connected())
         assert call.state.dave_external_sender is None
+
+
+# --- The player while the connection goes away -----------------------------
+
+
+class HeldSource(AudioSource):
+    """`is_opus` runs between the player's look at the connection and its use of the DAVE state. It can wait there."""
+
+    def __init__(self):
+        self.reads = 0
+        self.hold, self.held, self.go = False, threading.Event(), threading.Event()
+
+    def read(self):
+        self.reads += 1  # The player has dealt with the frame before.
+        return b'\xfcsecret speech'
+
+    def is_opus(self):
+        if self.hold:
+            self.held.set()
+            self.go.wait(30)
+            self.hold = False
+        return True
+
+
+def plaintext(call):
+    """The packets that carry the speech of `HeldSource` without DAVE. The server drops some before it looks inside."""
+    packets = [packet for packet in call.rules.datagrams if packet[0] >> 6 == 2]
+    opened = [Aead(KEY).decrypt(packet[12:-4], packet[:12], packet[-4:] + bytes(20)) for packet in packets]
+    return [frame for frame in opened if b'secret' in frame]
+
+
+@pytest.mark.asyncio
+async def test_player_never_sends_plaintext_when_the_bot_is_moved():
+    async with Call() as call:
+        await in_group(call)
+        source = HeldSource()
+        call.bot.play(source)
+        await wait(lambda: call.rules.audio)
+        source.hold = True
+        await wait(source.held.is_set)
+
+        # The bot has a socket for the new server, and doesn't know yet that this call is encrypted too.
+        call.gates[SESSION_DESCRIPTION].clear()
+        call.queue(call.place.join(101))
+        await wait(lambda: len(call.links) == 2 and call.link.authenticated and call.rules.chosen)
+        assert call.bot.dave_protocol_version == 0
+        reads = source.reads
+        source.go.set()
+        await wait(lambda: source.reads > reads)
+        await udp_arrived(call)
+        assert plaintext(call) == []
+
+        player = call.bot._player
+        call.bot.stop()
+        call.gates[SESSION_DESCRIPTION].set()  # The player is waiting for the new connection.
+        await asyncio.get_running_loop().run_in_executor(None, player.join)
+        await wait(call.bot.is_connected)
+        await udp_arrived(call)
+        assert plaintext(call) == []
+
+
+@pytest.mark.parametrize('cached', [True, False])
+@pytest.mark.asyncio
+async def test_player_never_sends_plaintext_when_the_bot_disconnects(cached):
+    # An unknown channel is None, and leaving that fails early.
+    async with Call() as call:
+        await in_group(call)
+        channel = call.bot.channel
+        if not cached:
+            call.guild._remove_channel(call.guild.get_channel(101))
+            call.hold = True
+            call.place.link = None  # Discord hasn't closed the old websocket yet.
+            call.queue(call.place.join(101))
+            call.arrive(call.pending[0])
+            await wait(lambda: call.bot.channel is None)
+        assert call.bot.is_connected()
+        packets = []
+        reset = call.state._reset_dave_state
+
+        def reset_then_play():
+            reset()
+            packets.append((call.bot.is_connected(), call.bot._get_voice_packet(b'\xfcsecret speech')))
+            call.bot.channel = channel  # Only what happens up to here matters.
+
+        call.state._reset_dave_state = reset_then_play
+        await call.bot.disconnect(force=True)
+        assert packets == [(False, None)]
+
+
+@pytest.mark.asyncio
+async def test_sending_while_not_connected_does_not_blame_the_group(caplog):
+    async with Call() as call:
+        await call.join()
+        await call.bot.disconnect(force=True)
+        timestamp = call.bot.timestamp
+        with caplog.at_level('DEBUG', logger='discord.voice_client'):
+            call.bot.send_audio_packet(b'\xfcopus', encode=False)
+        assert 'not connected' in caplog.text
+        assert 'DAVE' not in caplog.text
+        assert call.bot._dave_frames_dropped == 0
+        assert call.bot.timestamp == timestamp + 960
