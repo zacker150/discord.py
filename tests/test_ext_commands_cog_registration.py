@@ -667,6 +667,30 @@ async def test_cancellation_during_the_undo_of_add_cog(bot, gates):
 # ---- the arguments guild and guilds
 
 
+@pytest.mark.parametrize('method', ['add_cog', 'remove_cog'])
+async def test_guild_together_with_guilds_changes_nothing(bot, method):
+    """They exclude each other."""
+
+    class Both(commands.Cog):
+        async def bot_check(self, ctx):
+            return True
+
+        @commands.Cog.listener()
+        async def on_x(self): ...
+
+        @app_commands.command()
+        async def slash(self, interaction): ...
+
+    cog = Both()
+    if method == 'remove_cog':
+        await bot.add_cog(cog)
+    before = registered(bot)
+    argument = cog if method == 'add_cog' else 'Both'
+    with pytest.raises(TypeError, match='cannot mix guild and guilds'):
+        await getattr(bot, method)(argument, guild=GUILD, guilds=[GUILD])
+    assert registered(bot) == before
+
+
 async def test_add_cog_and_remove_cog_with_the_same_guild_arguments(bot):
     other = discord.Object(id=2)
 

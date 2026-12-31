@@ -963,6 +963,8 @@ class BotBase(GroupMixin[None]):
 
         if not isinstance(cog, Cog):
             raise TypeError('cogs must derive from Cog')
+        if guild is not MISSING and guilds is not MISSING:
+            raise TypeError('cannot mix guild and guilds keyword arguments')
 
         cog_name = cog.__cog_name__
         existing = self.__cogs.get(cog_name)
@@ -1053,6 +1055,9 @@ class BotBase(GroupMixin[None]):
         Optional[:class:`.Cog`]
              The cog that was removed. ``None`` if not found.
         """
+
+        if guild is not MISSING and guilds is not MISSING:
+            raise TypeError('cannot mix guild and guilds keyword arguments')
 
         cog = self.__cogs.pop(name, None)
         if cog is None:
