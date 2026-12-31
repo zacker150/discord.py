@@ -1089,3 +1089,20 @@ def test_publish():
     for name, message in (('MESSAGE_CREATE', p.message(9, channel_id='8')), ('MESSAGE_DELETE', dict(id='9', channel_id='8'))):
         assert publish(name, message) == message  # a DM
     gw.check()
+
+
+@pytest.mark.parametrize('code, survives', [(9, True), (4000, True), (4007, False), (4009, False), (4014, False)])
+def test_refused_login(code, survives):
+    gw = Gateway(lambda: 0)
+    old = login(gw)
+    old.close(4000, client=True)
+    session = gw.sessions['1']
+    for op, data in ((2, dict(token='test')), (6, dict(token='test', session_id='1', seq=1))):
+        c = gw.connect()
+        c.login = code
+        answer = send(c, op, data)
+        assert answer == dict(op=9, d=False, s=None, t=None) if code == 9 else answer == code
+        assert c.open == (code == 9) and c.session is None
+        assert session.alive == (survives or op == 2)
+    assert len(gw.sessions) == 1 and gw.limit()['remaining'] == 999
+    gw.check()

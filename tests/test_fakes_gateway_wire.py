@@ -860,3 +860,124 @@ async def test_with_rest(cls):
             assert (await asyncio.wait_for(events.get(), 10))[1].name == 'new'
             assert (await asyncio.wait_for(events.get(), 10))[1].id == 2
     assert not server.flushes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('memory', [True, False])
+async def test_refusals(memory):
+    """A server that takes the connection, and then refuses the login, or is about to end the connection."""
+    gate = asyncio.Event()
+    gw = Gateway(lambda: 0)
+    plans = Plan(login=4000), Plan(login=9), Plan(first=4000, hello_gate=gate)
+    async with Server(gw, *plans) as server, aiohttp.ClientSession() as http:
+
+        def connect():
+            return server.memory() if memory else http.ws_connect(gw.url)
+
+        for answer in (4000, 9):
+            ws = await connect()
+            assert json.loads(await message(ws))['op'] == 10
+            await ws.send_str(identify())
+            msg = await ws.receive(timeout=5)
+            assert (msg.data if answer == 4000 else json.loads(msg.data)['op']) == answer
+            await ws.close()
+
+        opening = asyncio.ensure_future(connect())
+        await asyncio.wait_for(until(lambda: len(server.wires) == 3), 5)
+        await server.flush()
+        reading = asyncio.ensure_future(opening if memory else (await opening).receive())
+        assert not (await asyncio.wait({reading}, timeout=0.05))[0]
+        gate.set()
+        msg = await reading
+        msg = await msg.receive() if memory else msg
+        assert msg.type == aiohttp.WSMsgType.CLOSE and msg.data == 4000
+        await opening.result().close()
+        assert not gw.sessions
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('memory', [True, False])
+async def test_seen(memory):
+    """After seen() the client has handled what was sent, and has not only received it."""
+    gw = Gateway(lambda: 0)
+    client = discord.Client(intents=discord.Intents.none(), guild_ready_timeout=0)
+    async with Server(gw) as server:
+        async with server.running(client, memory=memory):
+            await asyncio.wait_for(until(client.is_ready), 10)
+            (wire,) = server.wires
+            assert client.user
+            for number in range(20):
+                beats = len(wire.conn.data(1))  # The client's own first one may still be on its way.
+                gw.dispatch('USER_UPDATE', p.user(1, username=f'name{number}'))
+                wire.conn.signal(1)
+                await asyncio.wait_for(wire.seen(), 5)
+                assert client.user.name == f'name{number}' and len(wire.conn.data(1)) > beats
+
+        ws = await server.memory() if memory else None
+        async with aiohttp.ClientSession() as http:
+            ws = ws or await http.ws_connect(gw.url)
+            waiting = asyncio.ensure_future(server.wires[-1].seen())
+            assert not (await asyncio.wait({waiting}, timeout=0.05))[0]
+            await message(ws)
+            reading = asyncio.ensure_future(ws.receive())
+            await asyncio.wait_for(waiting, 5)
+            assert not reading.done()
+            waiting = asyncio.ensure_future(server.wires[-1].seen())
+            reading.cancel()
+            await ws.close()
+            await asyncio.wait_for(waiting, 5)
+
+
+@pytest.mark.asyncio
+async def test_pause():
+    """A server that hangs doesn't answer a close frame either."""
+    now = [0.0]
+    async with Server(Gateway(lambda: now[0])) as server, aiohttp.ClientSession() as http:
+        for resumed in (True, False):
+            async with http.ws_connect(server.gateway.url) as ws:
+                await message(ws)
+                wire = server.wires[-1]
+                wire.pause()
+                await ws.send_str(identify())
+                closing = asyncio.ensure_future(ws.close())
+                assert not (await asyncio.wait({closing}, timeout=0.05))[0]
+                assert not wire.conn.received and not wire.closed
+                if resumed:
+                    wire.resume()
+                    await asyncio.wait_for(until(lambda: wire.closed), 5)
+                    assert [m['op'] for m in wire.conn.received] == [2] and wire.close_code == 1000
+                else:
+                    await wire.abort()
+                    assert not wire.conn.received
+                await asyncio.wait_for(closing, 5)
+
+        now[0] = 5
+        wire = await server.memory()
+        wire.pause()
+        writing = asyncio.ensure_future(wire.send_str(identify()))
+        assert not (await asyncio.wait({writing}, timeout=0.05))[0]
+        wire.resume()
+        await writing
+        assert wire.conn.session
+        await wire.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('memory', [True, False])
+async def test_serving(memory):
+    """A test can start, close and reopen the client itself."""
+    gw = Gateway(lambda: 0)
+    client = discord.Client(intents=discord.Intents.none(), guild_ready_timeout=0)
+    async with Server(gw) as server:
+        with server.serving(client, memory=memory):
+            for number in (1, 2):
+                client.http.connector = discord.utils.MISSING
+                async with client:
+                    running = asyncio.ensure_future(client.start('test'))
+                    await asyncio.wait_for(until(client.is_ready), 10)
+                    await client.close()
+                    await running
+                assert len(gw.sessions) == number and server.wires[-1].closed
+                client.clear()
+                gw.now = lambda: 5
+        assert 'request' not in vars(client.http) and 'ws_connect' not in vars(client.http)

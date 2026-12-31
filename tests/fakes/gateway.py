@@ -9,11 +9,12 @@ import threading
 import time
 import zlib
 from collections import deque
-from contextlib import asynccontextmanager, nullcontext
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, field
 from importlib import import_module
-from typing import Any, AsyncIterator, Callable, Optional
+from types import SimpleNamespace
+from typing import Any, AsyncIterator, Callable, Iterator, Optional
 from unittest.mock import patch
 
 import aiohttp
@@ -22,6 +23,7 @@ from multidict import CIMultiDict, CIMultiDictProxy
 from yarl import URL
 
 from fakes import payloads
+from fakes.clock import until
 
 # Gateway Close Event Codes. 4007 and 4009 allow a new login only.
 RECONNECT = {4000, 4001, 4002, 4003, 4005, 4007, 4008, 4009}
@@ -192,7 +194,12 @@ def prune(times, now, seconds):
 
 
 class Gateway:
-    """One application, including its disconnected sessions and shared rate limits."""
+    """One application, including its disconnected sessions and shared rate limits.
+
+    voice answers opcode 4. It is a callback that returns the events, or the bot's fakes.voice.Placement
+    objects, one per guild. With these a session that ends takes the bot out of the voice channels that it
+    joined, and Guild Create says where the bot is.
+    """
 
     def __init__(
         self,
@@ -221,7 +228,8 @@ class Gateway:
         # Allow at least one second of scheduling slack on short test intervals.
         self.timeout = max(interval * 60 / 41250, interval / 1000 + 1) if timeout is None else timeout
         self.policy: Policy = policy or Policy()
-        self.voice = voice
+        self.places = {} if voice is None or callable(voice) else {place.guild: place for place in voice}
+        self.voice: Optional[Callable] = None if voice is None else voice if callable(voice) else self.place
         self.url = 'ws://127.0.0.1/gw'
         self.resume_url = 'ws://127.0.0.1/resume'
         self.sessions: dict[str, Session] = {}
@@ -276,6 +284,10 @@ class Gateway:
                 c.reject(1000, 'heartbeat timeout')
         for session in self.sessions.values():
             session.expire(now)
+
+    def place(self, data):
+        place = self.places.get(str(data['guild_id']))
+        return place.update(data) if place else []
 
     def dispatch(self, name, data):
         """Route an externally supplied event, including to disconnected sessions."""
@@ -354,11 +366,26 @@ class Session:
         self.threshold = d.get('large_threshold', 50)
         self.intents = d['intents']
         self.presence = d.get('presence')
+        self.voice = set()  # guilds in which it joined a voice channel
         self.alive = True
         self.disconnected: Optional[float] = None
         self.events: list[dict] = []
         self.delivered: set[int] = set()
         self.min_seq = 1
+
+    @property
+    def alive(self):
+        return self._alive
+
+    @alive.setter
+    def alive(self, value):
+        self._alive = value
+        if not value:
+            # Voice Close Event Codes, 4014: 'the main gateway session was dropped'. The docs don't say whether
+            # another session of the bot hears of this. Here none does.
+            for guild in self.voice:
+                self.gateway.places[guild].drop()
+            self.voice.clear()
 
     def expire(self, now=None):
         """Force expiry, or check a configured deadline at now."""
@@ -400,7 +427,7 @@ class Session:
             data = self.initial(data)
         if name in ('MESSAGE_CREATE', 'MESSAGE_UPDATE') and gid is not None and not self.intents & 32768:
             data = self.redact(data, me)
-        if name == 'AUTO_MODERATION_ACTION_EXECUTION' and not self.intents & 32768:
+        if name == 'AUTO_MODERATION_ACTION_EXECUTION' and self.intents & 32768 == 0:
             # The docs promise 'empty values', but not whether matched_content is then '' or null.
             data = dict(data, content='', matched_content='')
         self.emit(name, data)
@@ -434,6 +461,9 @@ class Session:
         members = [m for m in g['members'] if include(m)]
         ids = {m['user']['id'] for m in members}
         presences = [p for p in g['presences'] if p['user']['id'] in ids and (not large or p['status'] != 'offline')]
+        place = self.gateway.places.get(g['id'])
+        if place and place.channel:
+            g = dict(g, voice_states=[s for s in g['voice_states'] if s['user_id'] != place.user] + [place.state])
         states = [{k: v for k, v in state.items() if k != 'guild_id'} for state in g['voice_states']]
         return dict(g, large=large, members=members, presences=presences, voice_states=states)
 
@@ -462,6 +492,7 @@ class Connection:
         self.buffered = False
         self.loopback = False
         self.hello = self.manual_members = self.manual_guilds = False
+        self.login: Optional[int] = None  # answers the login, see Plan
         self.sent: set[int] = set()
         self.restart_timer()
 
@@ -572,6 +603,8 @@ class Connection:
         if op in (2, 6):
             if self.session:
                 return self.reject(4005, 'duplicate login')
+            if self.login is not None:
+                return self.refuse(d)
             if op == 6:
                 return self.resume(d)
             if self.gateway.revoked or d.get('token') != self.gateway.token:
@@ -605,8 +638,22 @@ class Connection:
                 return
             if not self.gateway.voice:
                 return self.invalid('voice placement not modelled')
+            if str(d['guild_id']) in self.gateway.places:
+                # The last session that asked is the one that the bot's place in voice depends on.
+                for session in self.gateway.sessions.values():
+                    session.voice.discard(str(d['guild_id']))
+                self.session.voice.add(str(d['guild_id']))
             for name, body in self.gateway.voice(d):
                 self.gateway.dispatch(name, body)
+
+    def refuse(self, d):
+        """Discord doesn't want this login. The docs don't say whether it counts as a session start. Here it doesn't."""
+        if self.login == 9:
+            return self.signal(9, False)
+        self.close(self.login)
+        session = self.gateway.sessions.get(str(d.get('session_id')))
+        if session and self.login not in RESUMABLE:
+            session.expire()
 
     @staticmethod
     def normalize_presence(activity, *, initial=False):
@@ -816,10 +863,16 @@ def reject_constant(value):
 
 @dataclass
 class Plan:
-    """One connection attempt. Select replies by event name, or by control opcode."""
+    """One connection attempt. Select replies by event name, or by control opcode.
+
+    login answers IDENTIFY or RESUME with a close code, or with INVALID_SESSION if it is 9. The gates hold what
+    the server does until a test sets them: hello_gate the first packet or close code, and close_gate the end of
+    the client's close() in memory.
+    """
 
     refuse: Optional[int] = None
     first: Optional[int] = 10
+    login: Optional[int] = None
     hold: set = field(default_factory=set)
     lose: set = field(default_factory=set)
     intercept: Optional[Callable] = None
@@ -849,6 +902,7 @@ class Wire:
         conn.loopback = socket is not None
         conn.manual_members = plan.manual_members
         conn.manual_guilds = plan.manual_guilds
+        conn.login = plan.login
         conn.hello = False
         self.check: Optional[Callable] = None
         self.failure: Optional[Exception] = None
@@ -857,6 +911,9 @@ class Wire:
         self.transport: Any = None
         self.held: list[dict] = []
         self.messages: asyncio.Queue = asyncio.Queue()
+        self.paused: Optional[asyncio.Event] = None
+        self.reading = False
+        self.pings = self.pongs = 0
         self.closed = False
         self.close_code: Optional[int] = None
         self.encoder: Any = None
@@ -878,6 +935,7 @@ class Wire:
         self.close_code = code
         self.held.clear()
         self.plan.unblock()
+        self.resume()
         self.encoder = self.transport = self.socket = None
         self.conn.out.clear()
         while not self.messages.empty():
@@ -942,7 +1000,38 @@ class Wire:
             await self.socket.send_bytes(data)
         self.conn.deliver(item['s'])
 
+    async def seen(self):
+        """Wait until the client has handled everything that was sent so far, or has left.
+
+        What it sent meanwhile has arrived by then. On loopback this is a WebSocket ping (RFC 6455, section
+        5.5.2), which aiohttp answers when the client reads the next message. Discord's docs mention no pings.
+        """
+        await self.flush()
+        if self.socket is None:
+            return await until(lambda: self.closed or self.reading and self.messages.empty())
+        self.pings += 1
+        number = self.pings
+        try:
+            await self.socket.ping(str(number).encode())
+        except ConnectionError:
+            pass  # The client is leaving. The task that reads from it notices that.
+        await until(lambda: self.closed or self.pongs >= number)
+
+    def pause(self):
+        """Leave what the client sends unread from now on, even a close frame, as a server that hangs does."""
+        self.paused = asyncio.Event()
+        if self.transport:
+            self.transport.pause_reading()
+
+    def resume(self):
+        if self.paused:
+            self.paused.set()
+            if self.transport and not self.transport.is_closing():
+                self.transport.resume_reading()
+
     async def unpause(self):
+        if self.paused:
+            await self.paused.wait()
         gate = self.plan.pause_gate
         if gate and not gate.is_set():
             if self.transport:
@@ -988,7 +1077,11 @@ class Wire:
         if self.messages.empty():
             if self.closed:
                 return aiohttp.WSMessage(aiohttp.WSMsgType.CLOSED, None, '')
-            item = await self.messages.get() if timeout is None else await asyncio.wait_for(self.messages.get(), timeout)
+            self.reading = True
+            try:
+                item = await self.messages.get() if timeout is None else await asyncio.wait_for(self.messages.get(), timeout)
+            finally:
+                self.reading = False
         else:
             item = self.messages.get_nowait()
         if not isinstance(item, aiohttp.WSMessage):
@@ -1061,15 +1154,14 @@ class Server:
         self.flushes.add(task)
         task.add_done_callback(self.flushes.discard)
 
-    @asynccontextmanager
-    async def running(
-        self, client, *, memory=False, shards=1, expected=(), login=True, **options
-    ) -> AsyncIterator[asyncio.Task]:
-        """Start a real client using local login responses. Other HTTP calls are errors.
+    @contextmanager
+    def serving(self, client, *, memory=False, shards=1, login=True, voice=()) -> Iterator[SimpleNamespace]:
+        """Let a client that the test starts itself, perhaps several times, connect to this server.
 
-        With login=False the client's HTTP calls are left alone, so that fakes.http.server() can answer them.
+        It gets local login responses, and other HTTP calls are errors. With login=False its HTTP calls are left
+        alone, so that fakes.http.server() can answer them. voice are fakes.voice.VoiceServer objects on loopback.
         """
-        from discord.gateway import DiscordWebSocket, KeepAliveHandler
+        from discord.gateway import DiscordWebSocket
 
         gw = self.gateway
 
@@ -1083,26 +1175,43 @@ class Server:
             raise AssertionError(route.path)
 
         connect = client.http.ws_connect
-        sockets: list[Any] = []
-        stopping = False
+        route = SimpleNamespace(sockets=[], stopping=False)
 
-        async def local(url, **kwargs):
-            if stopping:
-                raise asyncio.CancelledError
+        async def dial(url, **kwargs):
             target = URL(url)
+            for host in voice:
+                if target.authority == host.endpoint:
+                    return await host.connect(url, **kwargs)
             if target.with_query(None) == DiscordWebSocket.DEFAULT_GATEWAY.with_query(None):
                 target = URL(gw.url).with_query(target.query)
             if target.host != '127.0.0.1':
                 raise ValueError('Expected a loopback gateway')
-            socket = await (self.memory if memory else connect)(str(target), **kwargs)
-            if stopping:
+            return await (self.memory if memory else connect)(str(target), **kwargs)
+
+        async def local(url, **kwargs):
+            if route.stopping:
+                raise asyncio.CancelledError
+            socket = await dial(url, **kwargs)
+            if route.stopping:
                 await socket.close()
                 raise asyncio.CancelledError
-            sockets.append(socket)
+            route.sockets.append(socket)
             return socket
 
         http = patch.object(client.http, 'request', request) if login else nullcontext()
         with http, patch.object(client.http, 'ws_connect', local):
+            yield route
+
+    @asynccontextmanager
+    async def running(
+        self, client, *, memory=False, shards=1, expected=(), login=True, voice=(), **options
+    ) -> AsyncIterator[asyncio.Task]:
+        """Start a real client, and close it at the end. See serving() for memory, shards, login and voice."""
+        from discord.gateway import KeepAliveHandler
+
+        gw = self.gateway
+        with self.serving(client, memory=memory, shards=shards, login=login, voice=voice) as route:
+            sockets = route.sockets
             task = asyncio.create_task(client.start(gw.token, **options))
             owner = asyncio.current_task()
             failure = None
@@ -1138,7 +1247,7 @@ class Server:
                 primary = True
                 raise
             finally:
-                stopping = True
+                route.stopping = True
                 self.check = None
                 for wire in self.wires:
                     wire.check = None
@@ -1172,6 +1281,7 @@ class Server:
     def unblock(self):
         for w in self.wires:
             w.plan.unblock()
+            w.resume()
 
     def attempt(self, url):
         self.history.append(str(url))
@@ -1183,7 +1293,7 @@ class Server:
         self.wires.append(wire)
         wire.check = self.check
         try:
-            if plan.hello_gate and plan.first == 10:
+            if plan.hello_gate:
                 await plan.hello_gate.wait()
             await wire.flush()
         except BaseException:
@@ -1230,7 +1340,7 @@ class Server:
             return web.Response()
         if plan.refuse:
             return web.Response(status=plan.refuse)
-        socket = web.WebSocketResponse(max_msg_size=0, autoclose=False)
+        socket = web.WebSocketResponse(max_msg_size=0, autoclose=False, autoping=False)
         await socket.prepare(request)
         task = asyncio.current_task()
         if task is None:
@@ -1248,6 +1358,10 @@ class Server:
                 elif msg.type == aiohttp.WSMsgType.CLOSE:
                     await wire.close(msg.data)
                     break
+                elif msg.type == aiohttp.WSMsgType.PING:
+                    await socket.pong(msg.data)
+                elif msg.type == aiohttp.WSMsgType.PONG:
+                    wire.pongs = max(wire.pongs, int(msg.data or 0))
                 else:
                     break
         except ConnectionError as exc:
