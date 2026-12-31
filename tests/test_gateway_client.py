@@ -426,6 +426,20 @@ def test_heartbeat_thread_ends_with_the_loop(monkeypatch, heartbeat_timeout):
         thread.join(10)
 
 
+# PrivilegedLeavesOpen: PrivilegedIntentsRequired is raised with the client and its HTTP session still open
+
+
+@pytest.mark.asyncio
+async def test_privileged_intents_required_closes_the_client(world):
+    world.server.hosts[DEFAULT] = Plan(login=4014)
+    client = world.client()
+
+    with pytest.raises(discord.PrivilegedIntentsRequired):
+        await ended(world.start(client), 'start() to raise')
+    assert client.is_closed()
+    assert [session.closed for session in world.http_sessions] == [True]
+
+
 # What works and has to stay that way
 
 

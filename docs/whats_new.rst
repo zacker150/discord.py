@@ -252,6 +252,8 @@ Connecting, reconnecting and closing:
   limit on sending. It received no events until it could send again.
 - End the heartbeat thread when its event loop is closed. It could stay forever and
   log a warning every 10 seconds.
+- Close the client before :exc:`PrivilegedIntentsRequired` is raised, like for other
+  errors that end the connection.
 
 .. _vp2p7p1:
 
