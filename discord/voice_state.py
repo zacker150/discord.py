@@ -578,7 +578,10 @@ class VoiceConnectionState:
                 _log.info('Handling channel move while connecting...')
 
                 self._update_voice_channel(channel_id)
-                await self._start_over(ConnectionFlowState.got_voice_state_update)
+                if self._events.balance < 0:
+                    await self._start_over(ConnectionFlowState.got_voice_state_update)
+                else:  # The new voice server came first.
+                    await self._start_over(ConnectionFlowState.got_both_voice_updates)
             else:
                 _log.debug('Ignoring unexpected voice_state_update event')
 
@@ -629,7 +632,9 @@ class VoiceConnectionState:
 
             _log.debug('Unexpected server update event, attempting to handle')
 
-            await self._start_over(ConnectionFlowState.got_voice_server_update)
+            # The channel hasn't changed, so there may be no voice_state_update to wait for.
+            known = ConnectionFlowState.got_both_voice_updates
+            await self._start_over(known if self.session_id else ConnectionFlowState.got_voice_server_update)
 
     async def _start_over(self, with_state: ConnectionFlowState) -> None:
         await self.soft_disconnect(with_state=with_state)
@@ -928,14 +933,15 @@ class VoiceConnectionState:
                 timer.cancel()
 
     async def _voice_connect(self, *, self_deaf: bool = False, self_mute: bool = False) -> None:
-        # Setting this unnecessarily will break reconnecting
-        if self.state is ConnectionFlowState.disconnected:
-            if self.session_id is None:
-                # We haven't been in voice yet, so whatever came was for an earlier client.
-                self._events = VoiceEvents()
-            # The answer can arrive before sending the join returns.
-            self._events.ask_to_join()
-            self.state = ConnectionFlowState.set_guild_voice_state
+        if self.state is not ConnectionFlowState.disconnected:
+            # We were moved, so we're in voice already. Joining again could undo another move that is on its way.
+            return
+        if self.session_id is None:
+            # We haven't been in voice yet, so whatever came was for an earlier client.
+            self._events = VoiceEvents()
+        # The answer can arrive before sending the join returns.
+        self._events.ask_to_join()
+        self.state = ConnectionFlowState.set_guild_voice_state
         channel = self.voice_client.channel
         try:
             await channel.guild.change_voice_state(channel=channel, self_deaf=self_deaf, self_mute=self_mute)
