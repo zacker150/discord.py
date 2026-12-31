@@ -4,6 +4,7 @@ import asyncio
 import json
 import struct
 import threading
+import types
 
 import pytest
 
@@ -16,6 +17,7 @@ from nacl.secret import Aead
 from discord.player import AudioSource
 from fakes.clock import fake_clock, until
 from fakes.voice import (
+    ALICE,
     COMMIT,
     CONNECT,
     DISCOVERY,
@@ -526,3 +528,96 @@ async def test_bot_recovers_from_a_damaged_welcome_after_an_overtaken_downgrade(
         assert len(key_packages(link)) == packages + 1
         await admit(link, group, 5)
         assert await heard(call, group) == 'heard'
+
+
+# --- Accepting unencrypted audio after a downgrade -------------------------
+
+
+@pytest.fixture
+def grace(monkeypatch):
+    """The grace periods with which passthrough was closed. Set `grace.seconds` to use another one."""
+    grace = types.SimpleNamespace(seconds=None, asked=[])
+
+    class Session:
+        def __init__(self, *args):
+            self.dave = original(*args)
+
+        def __getattr__(self, name):
+            return getattr(self.dave, name)
+
+        def set_passthrough_mode(self, enabled, expiry):
+            if not enabled:
+                grace.asked.append(expiry)
+                expiry = expiry if grace.seconds is None else grace.seconds
+            self.dave.set_passthrough_mode(enabled, expiry)
+
+    original = davey.DaveSession
+    monkeypatch.setattr(davey, 'DaveSession', Session)
+    return grace
+
+
+@pytest.mark.parametrize(
+    'executed, transition_id',
+    [(True, 0), (True, 4), (False, 0), (False, 4)],
+)
+@pytest.mark.asyncio
+async def test_encrypted_call_stops_accepting_plaintext(grace, executed, transition_id):
+    grace.seconds = 0
+    async with Call(legacy=True) as call:
+        link, group = await join(call)
+        link.push([call.rules.send(SENDER, group.mls.sender)])
+        script(call, (PREPARE, {'transition_id': 3, 'protocol_version': 0}))
+        if executed:
+            script(call, (EXECUTE, {'transition_id': 3}))
+        script(call, (EPOCH, {'epoch': 1, 'protocol_version': 1}))
+        await settled(link)
+        await admit(link, group, transition_id)
+        assert await heard(call, group) == 'heard'
+        assert not call.state.dave_session.can_passthrough(ALICE)
+
+
+@pytest.mark.parametrize('transition_id', [0, 4])
+@pytest.mark.asyncio
+async def test_bot_that_encrypts_the_call_stops_accepting_plaintext(grace, transition_id):
+    grace.seconds = 0
+    async with Call(legacy=True) as call:
+        link, group = await join(call)
+        link.push([call.rules.send(SENDER, group.mls.sender)])
+        script(
+            call,
+            (PREPARE, {'transition_id': 3, 'protocol_version': 0}),
+            (EPOCH, {'epoch': 1, 'protocol_version': 1}),
+        )
+        await settled(link)
+        group.transition_id = transition_id
+        link.push([call.rules.send(PROPOSALS, group.propose(add=group.alice.key_package))])
+        assert await heard(call, group) == 'heard'
+        assert len(call.rules.commits) == 1
+        assert not call.state.dave_session.can_passthrough(ALICE)
+
+
+@pytest.mark.asyncio
+async def test_late_plaintext_is_accepted_for_ten_seconds(grace):
+    async with Call(legacy=True) as call:
+        link, group = await join(call)
+        session = call.state.dave_session
+        link.push([call.rules.send(SENDER, group.mls.sender)])
+        script(
+            call,
+            (PREPARE, {'transition_id': 3, 'protocol_version': 0}),
+            (EXECUTE, {'transition_id': 3}),
+            (EPOCH, {'epoch': 1, 'protocol_version': 1}),
+        )
+        await settled(link)
+        await admit(link, group, 4)
+        assert grace.asked == [10]
+        # davey before 0.2.0 forgets it in a new group.
+        assert session.can_passthrough(ALICE) is NEW_DAVEY
+
+        # The ten seconds are over. Later transitions don't start them again.
+        session.dave.set_passthrough_mode(False, 0)
+        send_bob(call, group, 5)
+        await settled(link)
+        assert call.bot.dave_epoch == group.epoch == 2
+        assert transitions(link, TRANSITION_READY)[-1] == 5 and call.rules.dave.pending is None
+        assert not session.can_passthrough(ALICE)

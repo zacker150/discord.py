@@ -49,6 +49,8 @@ validated for DAVE and emits a warning at import.
   playing. Frames sent while not connected are dropped.
 - Forget announced transitions when a new DAVE group is created. An old downgrade
   executed after that turned off encryption for a call that needs it.
+- Stop accepting unencrypted audio when a call is encrypted again after a
+  downgrade that was never executed, or by a transition that takes effect at once.
 
 Task loops:
 
