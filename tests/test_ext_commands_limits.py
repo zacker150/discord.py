@@ -3565,6 +3565,69 @@ async def test_use_after_a_reset_gets_a_new_dynamic_cooldown(kind):
     assert [cooldown.per for cooldown in made] == [10, 60]
 
 
+@pytest.mark.asyncio
+async def test_reset_for_a_message_without_a_cooldown_ends_the_old_one(monkeypatch):
+    monkeypatch.setattr('discord.ext.commands.cooldowns.time', SimpleNamespace(time=lambda: NOW + 12))
+    bot = await FakeBot.create()
+    accepted, ready = [], asyncio.Event()
+
+    def factory(ctx):
+        return None if seconds(ctx.message) == 12 else commands.Cooldown(1, 10)
+
+    @bot.command()
+    @commands.dynamic_cooldown(factory, BucketType.user)
+    async def work(ctx):
+        accepted.append(seconds(ctx.message))
+
+    @work.add_check
+    async def check(ctx):
+        if seconds(ctx.message) == 5:
+            await ready.wait()
+        return True
+
+    # The refused use of second 4 makes the limiter keep the cooldown until second 14
+    for at in (0, 4, 5):
+        await invoke(bot, 'text', 'work', 1, at=NOW + at)
+    data = message_data('!work', 1, at=NOW + 12)
+    message = discord.Message(state=bot._connection, channel=bot.get_channel(CHANNEL), data=data)
+    work.reset_cooldown(await bot.get_context(message))
+    ready.set()
+    await settle()
+    assert accepted == [0, 5]
+
+
+@text_and_slash
+@pytest.mark.asyncio
+async def test_cooldowns_that_are_long_over_are_not_kept(kind):
+    class Cooldown(commands.Cooldown):
+        """Unlike the one of the library, this can be referenced weakly."""
+
+    made = []
+
+    def factory(source):
+        cooldown = Cooldown(1, 60)
+        made.append(weakref.ref(cooldown))
+        return cooldown
+
+    bot = await FakeBot.create()
+    if kind == 'text':
+
+        @bot.command()
+        @commands.dynamic_cooldown(factory, BucketType.user)
+        async def work(ctx): ...
+
+    else:
+
+        @bot.tree.command(description='...')
+        @app_commands.checks.dynamic_cooldown(factory)
+        async def work(interaction): ...
+
+    await invoke(bot, kind, 'work', 1, at=NOW)
+    await invoke(bot, kind, 'work', 2, at=NOW + 200)
+    gc.collect()
+    assert [cooldown() is None for cooldown in made] == [True, False]
+
+
 @pytest.mark.parametrize(('earlier', 'other'), [((0, 30), 61)])
 @text_and_slash
 @pytest.mark.asyncio
