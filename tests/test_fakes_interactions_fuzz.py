@@ -379,6 +379,22 @@ async def test_opaque_file_parts():
 
 
 @pytest.mark.asyncio
+async def test_multipart_bodies():
+    headers = {'Content-Type': 'multipart/form-data; boundary=B'}
+    with Interactions() as api:
+        async with socket(api, lambda: 0, []) as base, aiohttp.ClientSession() as client:
+            for suffix, buffer, status in (
+                ('filename="x"', bytearray, 200),
+                ('filename*', bytes, 400),
+                ('filename=', bytes, 400),
+            ):
+                part = f'--B\r\nContent-Disposition: form-data; name="files[0]"; {suffix}\r\n\r\nabc\r\n--B--\r\n'
+                for session in (Memory(api, lambda: 0), client):
+                    async with session.request('POST', base + CHANNEL, headers=headers, data=buffer(part.encode())) as reply:
+                        assert reply.status == status, (suffix, await reply.text())
+
+
+@pytest.mark.asyncio
 async def test_channel_forms():
     assert not forms.oversized('POST', CHANNEL, 25 << 20)
     assert forms.oversized('POST', CHANNEL, (25 << 20) + 1)

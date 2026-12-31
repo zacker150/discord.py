@@ -53,8 +53,11 @@ def decode(headers, raw):
     elif mime == 'multipart/form-data':
         fields, files = {}, {}
         for part, value in _parts(content_type, raw):
-            name = part.get_param('name', header='Content-Disposition')
-            filename = part.get_filename()
+            try:
+                name = part.get_param('name', header='Content-Disposition')
+                filename = part.get_filename()
+            except IndexError:  # The email package's answer to a cut-off parameter.
+                raise ValueError('Invalid Content-Disposition') from None
             if not isinstance(name, str) or not name or part.get_content_disposition() != 'form-data':
                 raise ValueError('Invalid Content-Disposition')
             match = re.fullmatch(r'files\[([0-9]+)\]', name)
@@ -97,7 +100,7 @@ async def encode(headers, data):
     if isinstance(data, str):
         return data.encode()
     if isinstance(data, (bytes, bytearray)):
-        return data
+        return bytes(data)
     if not isinstance(data, aiohttp.FormData):
         headers.setdefault('Content-Type', 'application/x-www-form-urlencoded')
         return urlencode(data, doseq=True).encode()
