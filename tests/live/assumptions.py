@@ -107,9 +107,11 @@ ASSUMPTIONS: Dict[str, Assumption] = {
         'voice.events',
     ),
     'voice-move-both': Assumption(
-        'A move to another channel always brings one state event and one server event.',
+        'A move to another channel brings one state event and one server event. Two moves in a row can bring a single server '
+        'event.',
         'voice-client-api',
         'voice.moves',
+        'Two moves in a row are only written down, because it depends on the timing.',
     ),
     'voice-same-channel': Assumption(
         'Joining the channel the bot is in already brings a state event but no server event.',
@@ -218,7 +220,13 @@ ASSUMPTIONS: Dict[str, Assumption] = {
         why_not="HTTP doesn't go through the proxy, so nothing can break it at the right moment.",
     ),
     # Messages and interactions
-    'message-clock': Assumption('The times of messages never go back.', 'command-concurrency', 'messages.commands'),
+    'message-order': Assumption(
+        'Messages that are sent at the same moment can arrive in another order than their times, also two of one author. '
+        '[#31](https://github.com/zacker150/discord.py/pull/31) keeps a cooldown right then.',
+        'command-concurrency',
+        'http.burst, messages.commands',
+        'How many and by how much is only written down, because it depends on the timing.',
+    ),
     'edit-event': Assumption(
         'An edit brings MESSAGE_UPDATE, which can come before or after the reply to the request.',
         'view-store',

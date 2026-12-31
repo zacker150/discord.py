@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import collections
 import contextlib
+import datetime
 import json
 import struct
 import sys
@@ -217,6 +218,8 @@ class FakeDiscord:
         self.LOGINS_LEFT = 990
         self.PERMISSIONS = str(1 << 3)
         self.REPLY = {}  # (method, beginning of the path) -> (status, body), instead of the real reply
+        self.OVERTAKEN = ''  # the first message with this text arrives after the next one in its channel
+        self._posted: Dict[str, asyncio.Event] = collections.defaultdict(asyncio.Event)
         self.OTHER_SERVERS: List[str] = []  # large ones, where the bots are too
         self.CLICKS = False  # a person uses what the interactive scenario posts
         self.requests: List[str] = []
@@ -636,7 +639,14 @@ class FakeDiscord:
             **extra,
         }
         self.messages[message['id']] = message
+        if self.OVERTAKEN and message['content'] == self.OVERTAKEN:
+            self.OVERTAKEN = ''
+            sent = discord.utils.utcnow() - datetime.timedelta(milliseconds=50)  # some clocks only tick every 16 ms
+            message['timestamp'] = sent.isoformat()
+            self._posted[channel].clear()
+            await self._posted[channel].wait()
         await self.dispatch('MESSAGE_CREATE', {**message, 'guild_id': SERVER, 'member': self.member(author)})
+        self._posted[channel].set()
         if self.CLICKS and message['components']:
             self.later(self._person(author, message))
         return message

@@ -465,6 +465,22 @@ def test_the_order_of_voice_events_is_noted(state_first, arguments):
         assert f'{what}: the {first} event came first, the {second} event' in output
 
 
+@pytest.mark.parametrize('name, text, count', [('messages.commands', 'live!one', 17), ('http.burst', 'burst 1', 12)])
+def test_messages_that_are_overtaken_are_noted(name, text, count, arguments):
+    """It isn't a difference: the real Discord does it."""
+    for overtaken in ('', text):
+        code, output, _ = run(arguments, name, prepare=lambda server: setattr(server, 'OVERTAKEN', overtaken))
+        assert code == 0 and '1 passed, 0 failed, 0 differ' in output
+        if overtaken:
+            found = re.search(
+                rf'1 of {count} messages arrived after a newer one, which is (\d+) to (\d+) ms newer\.', output
+            )
+            assert found and 50 <= int(found[1]) == int(found[2])
+            assert 'For 1 of them it has the same author.' in output
+        else:
+            assert f'0 of {count} messages arrived after a newer one.' in output
+
+
 def test_leftovers_are_found(arguments, monkeypatch):
     kept = []
 

@@ -120,7 +120,7 @@ for which it matters: folders in `specs/`, unless a model isn't merged yet.
 | A chunk may be older than an event that came before it. | ready-chunking | - | Somebody would have to join or change in the same moment, and two bots can't do that. |
 | The state event of a join or a move came before the server event whenever it was measured. Discord promises no order, so both have to work. | voice-client-api, dave-session | voice.moves, voice.events | The order is written down each time and not compared. voice.reordered makes both orders happen. |
 | State events arrive in the order in which things happened, and so do server events. A leave doesn't overtake them. | voice-client-api | voice.events | - |
-| A move to another channel always brings one state event and one server event. | voice-client-api | voice.moves | - |
+| A move to another channel brings one state event and one server event. Two moves in a row can bring a single server event. | voice-client-api | voice.moves | Two moves in a row are only written down, because it depends on the timing. |
 | Joining the channel the bot is in already brings a state event but no server event. | voice-client-api | voice.events | - |
 | Leaving when the bot isn't in voice brings nothing. | voice-client-api | voice.events | - |
 | After a move Discord closes the old voice websocket: with 4014 if somebody stays in the old channel, else with 4022. | voice-client-api | voice.moves | 4014 is compared. The other codes are only written down, because it depends on the timing which of them come. |
@@ -142,7 +142,7 @@ for which it matters: folders in `specs/`, unless a model isn't merged yet.
 | A 429 from Discord has a `Via` header and a JSON body with a finite `retry_after`, which can be shorter than the header `Retry-After`. | http-ratelimit, webhook-ratelimit | http.burst, http.shared-bucket, webhooks.burst | Only the headers, and only if a 429 comes. None is caused on purpose. |
 | A bot has a global limit, and a 429 says if it was that one. | http-ratelimit | - | Reaching it takes a flood of requests. |
 | A connection can break after Discord handled the request. | http-ratelimit, webhook-ratelimit, interaction-response | - | HTTP doesn't go through the proxy, so nothing can break it at the right moment. |
-| The times of messages never go back. | command-concurrency | messages.commands | - |
+| Messages that are sent at the same moment can arrive in another order than their times, also two of one author. [#31](https://github.com/zacker150/discord.py/pull/31) keeps a cooldown right then. | command-concurrency | http.burst, messages.commands | How many and by how much is only written down, because it depends on the timing. |
 | An edit brings MESSAGE_UPDATE, which can come before or after the reply to the request. | view-store | messages.basic | - |
 | Within 3 s, Discord refuses a second response to an interaction with code 40060. | interaction-response | interactive | - |
 | After 3 s, Discord refuses a response with 40060 if there was one before, or with 10062. | interaction-response | interactive | - |

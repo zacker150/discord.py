@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import datetime
 from typing import Any, Awaitable, Callable, Dict, List
 
 import discord
@@ -106,11 +105,7 @@ async def extension_commands(run: Run) -> None:
         await run.until(lambda: a.command_errors, 'the command to be unknown after unloading')
         run.expect(isinstance(a.command_errors.pop(), commands.CommandNotFound), 'the command is gone after unloading')
 
-        # In the order in which Discord delivered them
-        times = [message.info['timestamp'] for message in run.messages('MESSAGE_CREATE', bot='bot-a')]
-        parsed = [datetime.datetime.fromisoformat(time) for time in times if time]
-        back = sum(later < earlier for earlier, later in zip(parsed, parsed[1:]))
-        run.assume('message-clock', not back, f'{back} of {len(parsed)} messages are older than the one before.')
+        run.note_overtaken('bot-a')
 
 
 class _Form(discord.ui.Modal, title='Live test'):

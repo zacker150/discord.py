@@ -174,6 +174,7 @@ async def burst(run: Run) -> None:
         await run.until(lambda: all(bot.has_message(text) for text in texts), 'the events of all messages')
         check_headers(run, sent)
         check_steps(run, sent, 'POST messages', 1.0)
+        run.note_overtaken('bot-a')
 
 
 @scenario(

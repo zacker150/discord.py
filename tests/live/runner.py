@@ -276,6 +276,29 @@ class Run:
             and all(message.info.get(key) == value for key, value in info.items())
         ]
 
+    def note_overtaken(self, bot: str) -> None:
+        """How many messages arrived after a newer one in the same channel, and by how much they are older."""
+        newest: Dict[Any, datetime.datetime] = {}  # for each channel, and for each author in it
+        late: List[float] = []
+        of_one_author = 0
+        messages = self.messages('MESSAGE_CREATE', bot=bot)
+        for message in messages:
+            sent = datetime.datetime.fromisoformat(message.info['timestamp'])
+            channel, author = message.info['channel'], message.info['user']
+            for key in (channel, (channel, author)):
+                before = newest.setdefault(key, sent)
+                newest[key] = max(before, sent)
+                if sent < before and key == channel:
+                    late.append((before - sent).total_seconds() * 1000)
+                elif sent < before:
+                    of_one_author += 1
+        text = f'{len(late)} of {len(messages)} messages arrived after a newer one'
+        if late:
+            text += (
+                f', which is {min(late):.0f} to {max(late):.0f} ms newer. For {of_one_author} of them it has the same author'
+            )
+        self.note(f'{text}.')
+
     async def message(self, what: Any, text: str, *, limit: Optional[float] = None, **match: Any) -> Message:
         """Wait for a message."""
         return (await self.until(lambda: self.messages(what, **match), text, limit))[0]
