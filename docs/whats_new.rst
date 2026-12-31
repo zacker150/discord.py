@@ -288,6 +288,10 @@ Connecting, reconnecting and closing:
 - End :meth:`Client.start` with :exc:`ConnectionClosed` if the connection is lost and
   ``reconnect`` is ``False``. The client reconnected anyway. It still does when Discord
   asks for it.
+- Send heartbeats after the client was closed, cleared and started again without
+  ``async with``. :meth:`Client.wait_for` works from :meth:`Client.clear` on.
+- Let :class:`AutoShardedClient` start again after a cancelled start. It could end at
+  once.
 
 .. _vp2p7p1:
 

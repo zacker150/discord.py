@@ -10,7 +10,7 @@ So far, the library here has the fixes for `CloseCodeLost`, `BareFallbackUrl`, `
 `ThreadOutlivesLoop`, `PrivilegedLeavesOpen`, `CloseCalledTwice`, `OrphanConnection`, `DispatchAfterClose`,
 `CancelledClose`, `CloseWaitsForItself`, `CloseStepRaises`, `NoSocketYet`, `IdentifyAtResumeUrl`,
 `ResumeWithoutSession`, `NoBackoff`, `ResumeUrlForgotten`, `DeadResumeUrl`, `BackoffIgnoresClose`, `RefusedSessionLoop`,
-`CloseCodeOverwritten` and `ReconnectFalseIgnored`.
+`CloseCodeOverwritten`, `ReconnectFalseIgnored` and `ReopenWithoutLoop`.
 
 ## How it works
 
@@ -140,7 +140,7 @@ The model's `Fix(...)` branches describe exactly these.
 | `IdentifyAtResumeUrl` | Forget the resume URL together with the session, and use it only after an attempt that logged in. |
 | `ThreadOutlivesLoop` | When waiting times out, stop if the loop is closed. |
 | `ReopenClosedConnector` | `HTTPClient.clear` also forgets the closed connector, if the library made it. With a closed connector from the user, logging in raises a `RuntimeError` that says to set a new one. |
-| `ReopenWithoutLoop` | `login()` sets up the asyncio objects once per opening, not once per client. `clear()` leaves `self.loop` alone, because `AutoShardedClient.close` still needs it. |
+| `ReopenWithoutLoop` | `login()` sets up the asyncio objects once per opening, not once per client. `clear()` gives the client the loop that its state still has, so `wait_for()` works before `start()`, too. The model doesn't have this line. |
 | `ReopenResumesOldSession` | `Client.clear` sets `self.ws` to None. |
 | `OldLoopSurvivesClear` | One "closing has started" token per opening. `clear()` makes a new one. `connect()` keeps the one it began with, and `login()` raises `ClientException` if the token has changed by the time `setup_hook` returns. |
 | `OldLoopDisturbsNew` | `connect()` returns quietly if its token isn't the client's current one. |
