@@ -28,15 +28,18 @@ CONSTANTS
     Waits,       \* values of `wait` to check
     Routes,      \* "text" = Command.invoke, "slash" = HybridAppCommand
     KeyChanges,  \* TRUE: the key may be different (or raise) at release
+    OwnReleases, \* TRUE: an override of prepare may release the slot itself
+    OneContext,  \* tasks whose invocations share one Context
     Fixed,
     Wrong        \* mistakes that a fix can make; {} except in three configs
 
 BugNames == {"DeletedWhileWoken", "WaiterStarves", "CancelledWaiterLeaks",
              "KeyRecomputed", "ExtraRelease", "SharedLimiter",
-             "OverrideLeaks", "UpdateDropsLimiter"}
+             "OverrideLeaks", "UpdateDropsLimiter", "OwnRelease", "KeyStack"}
 ASSUME Fixed \subseteq BugNames
 ASSUME Wrong \subseteq {"PendingCancelReleases", "SharedRecord", "ClaimAfterChecks"}
 ASSUME Limits \subseteq (Nat \ {0})
+ASSUME OwnReleases \in BOOLEAN /\ OneContext \subseteq Tasks
 
 VARIABLES
     limit, wait, \* MaxConcurrency.number and .wait; never change
@@ -49,10 +52,14 @@ VARIABLES
     waiters,     \* _Semaphore._waiters: task = the future it waits for, 0 =
                  \* one or more futures of waiters that are gone
     dropped,     \* instances whose command lost its limiter
-    lost         \* tasks whose record was taken away: at the end of the
+    lost,        \* tasks whose record was taken away: at the end of the
                  \* invocation nobody knows which slot it holds
+    freed,       \* tasks whose user code gave the slot back itself
+    stack,       \* only without the fix for KeyStack: the keys of the slots
+                 \* that OneContext has, in the order they were acquired
+    wrong        \* history: somebody was refused by mistake
 
-vars == <<limit, wait, pc, key, sem, mapping, value, waiters, dropped, lost>>
+vars == <<limit, wait, pc, key, sem, mapping, value, waiters, dropped, lost, freed, stack, wrong>>
 
 Uses == Instances \X Keys
 AnyUse == CHOOSE u \in Uses : TRUE
@@ -68,7 +75,7 @@ Gone == <<"gone", "gone">>    \* computing the key raises (Thread.category does)
 HandOff == "WaiterStarves" \in Fixed   \* release gives the slot to the waiter
 
 InAcquire(t) == pc[t] \in {"waiting", "woken", "cancelled"}
-Running(t) == pc[t] \in {"prep", "body", "errHold"}
+Running(t) == pc[t] \in {"prep", "body", "errHold"} /\ t \notin freed
 Holds(t) == Running(t) \/ (HandOff /\ pc[t] = "woken")
 
 TypeOK ==
@@ -92,6 +99,7 @@ TypeOK ==
     /\ \A s \in Sems : waiters[s] \in Seq(Tasks \cup {0})
     /\ dropped \subseteq Instances
     /\ lost \subseteq Tasks
+    /\ \A t \in freed : pc[t] \in {"body", "errHold"} /\ sem[t] = 0
 
 Init ==
     /\ limit \in Limits /\ wait \in Waits
@@ -103,26 +111,39 @@ Init ==
     /\ waiters = [s \in Sems |-> <<>>]
     /\ dropped = {}
     /\ lost = {}
+    /\ freed = {}
+    /\ stack = <<>>
+    /\ wrong = FALSE
 
 ---------------------------------------------------------------------------
-(* Helpers.  M is a record [pc, sem, map, val, wtr] of proposed new values. *)
+(* Helpers.  M is a record of proposed new values. *)
 
-Now == [pc |-> pc, sem |-> sem, map |-> mapping, val |-> value, wtr |-> waiters]
+Now == [pc |-> pc, sem |-> sem, map |-> mapping, val |-> value, wtr |-> waiters,
+        free |-> freed, stk |-> stack, wrong |-> wrong]
 
-(* Install M.  Semaphores nobody refers to are reset (garbage collected),  *)
-(* and an idle task forgets its key, so equal states look equal.          *)
+(* Install M.  The queue of a semaphore that nobody refers to is emptied   *)
+(* (garbage collected), and an idle task forgets its key, so equal states  *)
+(* look equal.  The value of such a semaphore stays, for SlotsAccounted.   *)
 Commit(M) ==
     LET Used(s) == (\E u \in Uses : M.map[u] = s) \/ (\E t \in Tasks : M.sem[t] = s)
     IN  /\ pc' = M.pc
         /\ sem' = M.sem
         /\ mapping' = M.map
-        /\ value' = [s \in Sems |-> IF Used(s) THEN M.val[s] ELSE limit]
+        /\ value' = M.val
         /\ waiters' = [s \in Sems |-> IF Used(s) THEN M.wtr[s] ELSE <<>>]
         /\ key' = [t \in Tasks |-> IF M.pc[t] = "idle" THEN AnyUse ELSE key[t]]
         /\ lost' = {t \in lost : M.pc[t] # "idle"}
+        /\ freed' = M.free
+        /\ stack' = M.stk
+        /\ wrong' = M.wrong
         /\ UNCHANGED <<limit, wait, dropped>>
 
-Leave(M, t, where) == [M EXCEPT !.pc[t] = where, !.sem[t] = 0]
+Leave(M, t, where) == [M EXCEPT !.pc[t] = where, !.sem[t] = 0, !.free = @ \ {t}]
+
+(* acquire has a slot for t.  The fix for KeyRecomputed remembers the key  *)
+(* in the context.  Fixed (KeyStack): in the record of the invocation.     *)
+UsesStack(t) == t \in OneContext /\ "KeyRecomputed" \in Fixed /\ "KeyStack" \notin Fixed
+Got(M, t) == [M EXCEPT !.pc[t] = "prep", !.stk = IF UsesStack(t) THEN Append(@, key[t]) ELSE @]
 
 (* Where a failed prepare leads.  Text: the invocation ends (bot.invoke    *)
 (* only reports the error).  Slash: dispatch_error is awaited inside       *)
@@ -157,10 +178,20 @@ Unused(M, s) ==
             THEN ~ \E t \in Tasks : M.sem[t] = s /\ M.pc[t] \in {"waiting", "woken", "cancelled"}
             ELSE M.wtr[s] = <<>>
 
+(* Does a release know from which limiter the slot is?  As written it asks *)
+(* the command, which may have lost its limiter since (Update).  Fixed     *)
+(* (ExtraRelease, and OverrideLeaks for text): the record of the           *)
+(* invocation knows it, and whether there is a slot at all.                *)
+Recorded(route) == IF route = "slash" THEN "ExtraRelease" \in Fixed ELSE "OverrideLeaks" \in Fixed
+
 (* The invocation of t releases, and the key is k.  Without a limiter it   *)
-(* does nothing.                                                           *)
-McRelease(M, t, k) ==
-    IF key[t][1] \in dropped THEN M
+(* does nothing.  The record does not know that user code released the     *)
+(* slot, unless that is fixed (OwnRelease).                                *)
+Nothing(t) == sem[t] = 0 /\ ~(t \in freed /\ "OwnRelease" \notin Fixed)
+McRelease(N, t, k, recorded) ==
+    LET M == IF UsesStack(t) /\ stack # <<>> THEN [N EXCEPT !.stk = SubSeq(@, 1, Len(@) - 1)] ELSE N
+    IN
+    IF IF recorded THEN Nothing(t) ELSE key[t][1] \in dropped THEN N
     ELSE IF k = Gone \/ (k # Gone /\ M.map[Slot(k)] = 0) THEN M    \* raises, or "...? peculiar"
     ELSE LET s == M.map[Slot(k)]
              R == SemRelease(M, s)
@@ -168,13 +199,15 @@ McRelease(M, t, k) ==
 
 (* The same after prepare.  Then it needs the record.  A prepare that       *)
 (* fails knows itself what it acquired.                                    *)
-RecordRelease(M, t, k) == IF t \in lost THEN M ELSE McRelease(M, t, k)
+RecordRelease(M, t, k, recorded) == IF t \in lost THEN M ELSE McRelease(M, t, k, recorded)
 
-(* The keys a release may compute.  Fixed: acquire remembers the key in    *)
-(* the context, and release uses it.                                       *)
+(* The keys a release may use.  As written it computes the key again.      *)
+(* Fixed (KeyRecomputed): it uses the one that acquire remembered last in  *)
+(* the context.  Fixed (KeyStack): the one of the slot that it gives back. *)
 ReleaseKeys(t) ==
-    IF KeyChanges /\ "KeyRecomputed" \notin Fixed
-    THEN ({key[t][1]} \X Keys) \cup {Gone} ELSE {key[t]}
+    IF KeyChanges /\ "KeyRecomputed" \notin Fixed THEN ({key[t][1]} \X Keys) \cup {Gone}
+    ELSE IF UsesStack(t) /\ stack # <<>> THEN {stack[Len(stack)]}
+    ELSE {key[t]}
 
 ---------------------------------------------------------------------------
 (* bot.invoke / tree._call: a message or an interaction arrives.  Not fair. *)
@@ -182,12 +215,18 @@ Arrive(t) ==
     /\ pc[t] = "idle"
     /\ \E u \in Uses : key' = [key EXCEPT ![t] = u]
     /\ pc' = [pc EXCEPT ![t] = "checks"]
-    /\ UNCHANGED <<limit, wait, sem, mapping, value, waiters, dropped, lost>>
+    /\ UNCHANGED <<limit, wait, sem, mapping, value, waiters, dropped, lost, freed, stack, wrong>>
 
 (* A check fails, raises or is cancelled, or get_key raises in acquire. *)
 ChecksFail(t) ==
     /\ pc[t] = "checks"
     /\ \E f \in FailTo : Commit(Leave(Now, t, f))
+
+(* MaxConcurrencyReached.  Whether that is right depends only on who runs  *)
+(* the same command with the same key.                                     *)
+Refuse(M, t) ==
+    LET full == Cardinality({u \in Tasks : Running(u) /\ key[u] = key[t]}) >= limit
+    IN  \E f \in FailTo : Commit([Leave(M, t, f) EXCEPT !.wrong = @ \/ wait \/ ~full])
 
 (* Command.prepare after can_run: MaxConcurrency.acquire up to its first   *)
 (* suspension.  A command without a limiter goes on at once.               *)
@@ -196,13 +235,13 @@ TryAcquire(t) ==
     /\ IF key[t][1] \in dropped THEN Commit([Now EXCEPT !.pc[t] = "prep"]) ELSE
        LET k == Slot(key[t])
            free == {s \in Sems : (\A j \in Uses : mapping[j] # s) /\ (\A u \in Tasks : sem[u] # s)}
-           s == IF mapping[k] # 0 THEN mapping[k]
-                ELSE CHOOSE x \in free : \A y \in free : x <= y
-           M == [Now EXCEPT !.map[k] = s]
-       IN  IF value[s] > 0
-           THEN Commit([M EXCEPT !.val[s] = @ - 1, !.sem[t] = s, !.pc[t] = "prep"])
+           new == mapping[k] = 0
+           s == IF new THEN CHOOSE x \in free : \A y \in free : x <= y ELSE mapping[k]
+           M == [Now EXCEPT !.map[k] = s, !.val[s] = IF new THEN limit ELSE @]
+       IN  IF M.val[s] > 0
+           THEN Commit(Got([M EXCEPT !.val[s] = @ - 1, !.sem[t] = s], t))
            ELSE IF ~wait
-           THEN \E f \in FailTo : Commit(Leave(M, t, f))   \* MaxConcurrencyReached
+           THEN Refuse(M, t)
            ELSE Commit([M EXCEPT !.wtr[s] = Append(@, t), !.sem[t] = s, !.pc[t] = "waiting"])
 
 (* task.cancel() while the future is pending cancels the future at once.   *)
@@ -246,9 +285,9 @@ CancelledRuns(t) ==
 WokenRuns(t) ==
     /\ pc[t] = "woken"
     /\ LET s == sem[t]
-       IN  IF HandOff THEN Commit([Now EXCEPT !.pc[t] = "prep"])
+       IN  IF HandOff THEN Commit(Got(Now, t))
            ELSE IF value[s] > 0
-           THEN Commit([Now EXCEPT !.val[s] = @ - 1, !.pc[t] = "prep"])
+           THEN Commit(Got([Now EXCEPT !.val[s] = @ - 1], t))
            ELSE Commit([Now EXCEPT !.wtr[s] = Append(@, t), !.pc[t] = "waiting"])
 
 (* Cancelled after being woken, before running: the except block passes    *)
@@ -262,26 +301,42 @@ WokenCancelled(t) ==
                 ELSE IF value[s] > 0 THEN WakeUp(L, s) ELSE L
        IN  Commit(Forget(M, t, s))
 
-(* Command.prepare: cooldown, a converter or before_invoke raises or is cancelled. *)
+(* Command.prepare: cooldown, a converter or before_invoke raises or is    *)
+(* cancelled.  prepare is the same for both routes, and has a record since *)
+(* the ExtraRelease fix.                                                   *)
 PrepFails(t) ==
     /\ pc[t] = "prep"
-    /\ \E k \in ReleaseKeys(t), f \in FailTo : Commit(McRelease(Leave(Now, t, f), t, k))
+    /\ \E k \in ReleaseKeys(t), f \in FailTo : Commit(McRelease(Leave(Now, t, f), t, k, "ExtraRelease" \in Fixed))
 
 PrepDone(t) ==
     /\ pc[t] = "prep"
     /\ Commit([Now EXCEPT !.pc[t] = "body"])
 
-(* Text only: an override of prepare awaits something after                *)
-(* super().prepare(ctx), and that raises or is cancelled.  As written only *)
-(* hooked_wrapped_callback would release, and it never starts.  Fixed      *)
-(* (OverrideLeaks): invoke releases whatever happened since the acquire.   *)
-(* (For slash, `finally` covers this already; see SlashBodyFails.)  The    *)
-(* model does not store whether the callback has started.                  *)
+(* An override of prepare awaits something after super().prepare(ctx), and  *)
+(* that raises or is cancelled.  As written only hooked_wrapped_callback   *)
+(* would release for text, and it never starts.  For slash, `finally`      *)
+(* releases after the error handler; see SlashBodyFails.  Fixed            *)
+(* (OverrideLeaks): when prepare ends with an error, the slot is released  *)
+(* at once, before the error handler.  The model does not store whether    *)
+(* the callback has started.                                               *)
 OverrideFails(t) ==
-    /\ pc[t] = "body" /\ "text" \in Routes
+    /\ pc[t] = "body"
     /\ IF "OverrideLeaks" \in Fixed
-       THEN \E k \in ReleaseKeys(t) : Commit(RecordRelease(Leave(Now, t, "idle"), t, k))
-       ELSE Commit(Leave(Now, t, "idle"))
+       THEN \E k \in ReleaseKeys(t), f \in FailTo : Commit(RecordRelease(Leave(Now, t, f), t, k, TRUE))
+       ELSE "text" \in Routes /\ Commit(Leave(Now, t, "idle"))
+
+(* User code releases the slot itself: an override of prepare that cleans  *)
+(* up before it raises, the callback, or an error handler.  Without the    *)
+(* fix for OverrideLeaks that is even needed.  The invocation can also go  *)
+(* on without a slot.  Fixed (OwnRelease): each slot is given back once.   *)
+(* The end of the invocation releases nothing then, and neither does user  *)
+(* code if there is no slot (anymore), so that is no step.                 *)
+OwnRelease(t) ==
+    /\ OwnReleases /\ pc[t] \in {"body", "errHold", "errFree", "after"}
+    /\ sem[t] # 0 \/ "OwnRelease" \notin Fixed
+    /\ \E k \in ReleaseKeys(t) :
+         Commit(McRelease([Now EXCEPT !.sem[t] = 0,
+                                      !.free = IF sem[t] # 0 THEN @ \cup {t} ELSE @], t, k, FALSE))
 
 (* User code inside of an invocation invokes or prepares a command.  That  *)
 (* changes nothing here: each invocation has its own record of what it     *)
@@ -294,7 +349,7 @@ NestedInvoke(t) ==
     /\ \/ pc[t] = "body" /\ "SharedRecord" \in Wrong
        \/ pc[t] = "checks" /\ "ClaimAfterChecks" \in Wrong
     /\ lost' = lost \cup {t}
-    /\ UNCHANGED <<limit, wait, pc, key, sem, mapping, value, waiters, dropped>>
+    /\ UNCHANGED <<limit, wait, pc, key, sem, mapping, value, waiters, dropped, freed, stack, wrong>>
 
 (* Command.update(help=...), or any other argument.  It runs __init__      *)
 (* again.  As written, with max_concurrency above @command, the command    *)
@@ -302,18 +357,19 @@ NestedInvoke(t) ==
 Update(i) ==
     /\ "UpdateDropsLimiter" \notin Fixed
     /\ dropped' = dropped \cup {i}
-    /\ UNCHANGED <<limit, wait, pc, key, sem, mapping, value, waiters, lost>>
+    /\ UNCHANGED <<limit, wait, pc, key, sem, mapping, value, waiters, lost, freed, stack, wrong>>
 
 (* The callback returns; for text also: raises or is cancelled.  Then      *)
 (* `finally` in hooked_wrapped_callback or _invoke_with_namespace releases *)
 (* and calls the after hooks.                                              *)
 BodyEnds(t) ==
     /\ pc[t] = "body"
-    /\ \E k \in ReleaseKeys(t) : Commit(RecordRelease(Leave(Now, t, "after"), t, k))
+    /\ \E k \in ReleaseKeys(t), r \in Routes :
+         Commit(RecordRelease(Leave(Now, t, "after"), t, k, Recorded(r)))
 
-(* Slash only: the callback raises, or an override of prepare after        *)
-(* super().prepare.  dispatch_error is awaited before the `finally` block  *)
-(* releases.                                                               *)
+(* Slash only: the callback raises, or, as written, an override of prepare *)
+(* after super().prepare.  dispatch_error is awaited before the `finally`  *)
+(* block releases.                                                         *)
 SlashBodyFails(t) ==
     /\ pc[t] = "body" /\ "slash" \in Routes
     /\ Commit([Now EXCEPT !.pc[t] = "errHold"])
@@ -327,7 +383,8 @@ ErrorHandled(t) ==
     /\ pc[t] \in {"errHold", "errFree"}
     /\ IF pc[t] = "errFree" /\ "ExtraRelease" \in Fixed
        THEN Commit(Leave(Now, t, "idle"))
-       ELSE \E k \in ReleaseKeys(t) : Commit(RecordRelease(Leave(Now, t, "idle"), t, k))
+       ELSE \E k \in ReleaseKeys(t) :
+              Commit(RecordRelease(Leave(Now, t, "idle"), t, k, Recorded("slash")))
 
 (* after_invoke hooks return, raise or are cancelled. *)
 AfterDone(t) ==
@@ -343,8 +400,8 @@ Next ==
     \/ \E t \in Tasks :
         \/ Arrive(t) \/ ChecksFail(t) \/ TryAcquire(t) \/ CancelWaiting(t)
         \/ CancelledRuns(t) \/ WokenRuns(t) \/ WokenCancelled(t) \/ PrepFails(t)
-        \/ PrepDone(t) \/ OverrideFails(t) \/ NestedInvoke(t) \/ BodyEnds(t)
-        \/ SlashBodyFails(t) \/ ErrorHandled(t) \/ AfterDone(t)
+        \/ PrepDone(t) \/ OverrideFails(t) \/ OwnRelease(t) \/ NestedInvoke(t)
+        \/ BodyEnds(t) \/ SlashBodyFails(t) \/ ErrorHandled(t) \/ AfterDone(t)
     \/ \E i \in Instances : Update(i)
 
 Spec == Init /\ [][Next]_vars /\ \A t \in Tasks : WF_vars(Progress(t))
@@ -352,27 +409,50 @@ Spec == Init /\ [][Next]_vars /\ \A t \in Tasks : WF_vars(Progress(t))
 ---------------------------------------------------------------------------
 (* Safety *)
 
+(* The first five are about what users see: who runs, who waits and who is *)
+(* refused.  They never look at a semaphore.  An invocation that gave its  *)
+(* slot back itself does not count as running.                             *)
+
 (* Never more than `number` invocations of a command with one key run at   *)
 (* once.                                                                   *)
 LimitRespected ==
     \A k \in Uses : Cardinality({t \in Tasks : Running(t) /\ key[t] = k}) <= limit
 
-(* Each acquired slot is given back exactly once. *)
+(* Nobody is refused with wait=True, or while fewer than `number`          *)
+(* invocations of the same command and key run; see Refuse.                *)
+RefusedOnlyWhenFull == ~wrong
+
+(* The same for waiting, which needs wait=True.  A woken waiter counts: it *)
+(* is about to run.                                                        *)
+WaitsOnlyWhenFull ==
+    \A t \in Tasks : pc[t] = "waiting" => wait /\
+        Cardinality({u \in Tasks : (Running(u) \/ pc[u] = "woken") /\ key[u] = key[t]}) >= limit
+
+(* An invocation goes through its stages in order.  A waiter ends only if  *)
+(* it is cancelled, and a cancelled one does not run.  Nobody changes the  *)
+(* stage of another one, except that a waiter is woken.                    *)
+Following(stage) ==
+    CASE stage = "idle" -> {"checks"}
+      [] stage = "checks" -> {"prep", "waiting", "idle", "errFree"}
+      [] stage = "waiting" -> {"woken", "cancelled"}
+      [] stage = "woken" -> {"prep", "waiting", "idle", "errFree"}
+      [] stage = "cancelled" -> {"idle", "errFree"}
+      [] stage = "prep" -> {"body", "idle", "errFree"}
+      [] stage = "body" -> {"after", "idle", "errHold", "errFree"}
+      [] stage \in {"errHold", "errFree", "after"} -> {"idle"}
+Woken(t) == pc[t] = "waiting" /\ pc'[t] = "woken"
+StagesInOrder ==
+    [][LET moved == {t \in Tasks : pc'[t] # pc[t]}
+       IN  /\ \A t \in moved : pc'[t] \in Following(pc[t])
+           /\ Cardinality({t \in moved : ~Woken(t)}) <= 1]_vars
+
+(* The rest is about the bookkeeping of the library.  Mistakes there show  *)
+(* later or as memory that is never freed.                                 *)
+
+(* Each acquired slot is given back exactly once.  Also a semaphore that   *)
+(* left the mapping has to be complete.                                    *)
 SlotsAccounted ==
-    \A k \in Uses : mapping[k] # 0 =>
-        value[mapping[k]]
-          + Cardinality({t \in Tasks : sem[t] = mapping[k] /\ Holds(t)}) = limit
-
-(* With wait=False, "full" is true: a newcomer is refused only while       *)
-(* `number` invocations of the same command with its key are running.      *)
-RefusedOnlyWhenFull ==
-    \A k \in Uses : (~wait /\ mapping[Slot(k)] # 0 /\ value[mapping[Slot(k)]] = 0) =>
-        Cardinality({t \in Tasks : Running(t) /\ key[t] = k}) >= limit
-
-(* A free slot is never left lying while someone waits and nobody was woken. *)
-NoLostWakeup ==
-    \A t \in Tasks : pc[t] = "waiting" =>
-        value[sem[t]] <= Cardinality({u \in Tasks : pc[u] = "woken" /\ sem[u] = sem[t]})
+    \A s \in Sems : value[s] + Cardinality({t \in Tasks : sem[t] = s /\ Holds(t)}) = limit
 
 (* The mapping keeps an entry only while some invocation uses it. *)
 NoIdleEntry ==

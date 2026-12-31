@@ -26,7 +26,8 @@ cancelled.
    of futures. The entry is created on first use and deleted when nobody uses it. Waiting has two parts: the future is
    pending, and later it has a result (or is cancelled) but the coroutine has not run yet.
 3. With the slot held: cooldown, converters and `before_invoke` hooks. If one fails, `prepare` releases the slot.
-4. If a subclass overrides `prepare`, the rest of its code runs. It can fail, or invoke another command.
+4. If a subclass overrides `prepare`, the rest of its code runs. It can fail, or invoke another command. It can also give
+   the slot back itself, like the callback and an error handler.
 5. The callback runs. Then the slot is released, then the `after_invoke` hooks run.
 
 `Command.update` can run at any time.
@@ -37,32 +38,57 @@ error handling and their own release.
 A cooldown is measured with the time a message was *sent*, by Discord's clock. Messages can be handled later and in another
 order, because checks, converters and `wait=True` take time. The model has the clock, a local clock that may be ahead,
 messages with their time, and the cache of buckets. For `dynamic_cooldown`, the function can give each message another
-length, or `None` for no cooldown. The model also has the calls that clean up the cache: `is_on_cooldown`,
-`get_cooldown_retry_after` and `reset_cooldown`.
+length, or `None` for no cooldown. The model also has `is_on_cooldown`, `get_cooldown_retry_after` and `reset_cooldown`,
+which clean up the cache at that commit.
 
 Both models have several instances of a cog, for example one in each of two bots. Each has its own copy of the command.
 
+The library with all fixes does the same as the models, step by step, within the bounds of the configs. See
+"Does the library do what the models do?".
+
 ## Properties
+
+These are about what users see. They look at who runs, waits, is accepted and is refused, and at no semaphore or bucket.
 
 | Property | Meaning |
 | --- | --- |
-| `LimitRespected` | At most `number` invocations of a command with the same key run at once. |
-| `SlotsAccounted` | Free slots plus held slots are always `number`: each slot is given back exactly once. |
-| `RefusedOnlyWhenFull` | With `wait=False`, a command counts as full only while `number` invocations of it with that key run. |
-| `NoLostWakeup` | If somebody waits, every free slot already has a woken waiter on its way. |
+| `LimitRespected` | At most `number` invocations of a command with the same key run at once. One whose user code gave its slot back does not count. |
+| `RefusedOnlyWhenFull` | Nobody is refused with `wait=True`, or while fewer than `number` invocations of the command with that key run. |
+| `WaitsOnlyWhenFull` | Nobody waits with `wait=False`, or while fewer than `number` invocations of the command with that key run or were just woken. |
+| `StagesInOrder` | An invocation goes through its steps in order. A waiter ends only if it is cancelled, and nobody but the user cancels it. |
+| `EveryInvocationEnds` | Liveness: every invocation ends, so nobody waits forever. |
+| `CooldownRespected` | While a cooldown window runs, at most `rate` uses are accepted. |
+| `RefusedForAReason` | A message is refused only if `rate` uses were accepted in the window that covers it, and `retry_after` is the time to the end of that window. |
+| `FactoryDecides` | The function of `dynamic_cooldown` is asked for the length of each new window, and not while one runs. |
+| `QueriesAnswered` | `is_on_cooldown` and `get_cooldown_retry_after` say whether, and how long, a message of any time up to now would be refused. |
+| `EveryMessageDecided` | Liveness: every message is accepted, refused or aborted. |
+
+These are about what the library stores. If one fails alone, no user of the command notices, except by the memory in use.
+
+| Property | Meaning |
+| --- | --- |
+| `SlotsAccounted` | Free slots plus held slots are always `number`, also in a semaphore that is not in the mapping anymore: each slot is given back exactly once. |
 | `NoIdleEntry` | The mapping has an entry only while an invocation uses it. |
 | `NoDeadFutures` | The queue has only futures of tasks that are still inside `acquire`. |
-| `EveryInvocationEnds` | Liveness: every invocation ends, so nobody waits forever. |
 | `WokenWaiterRuns` | A waiter whose turn has come runs or is cancelled. It never goes back to the end of the queue. This is not promised by the docs. It is a property of the fix for `WaiterStarves`, so only configs with that fix check it. |
-| `CooldownRespected` | While a cooldown window runs, at most `rate` uses are accepted. |
-| `RefusedForAReason` | A message is refused only if it was sent before the end of a window of the same command and key. |
-| `EveryMessageDecided` | Liveness: every message is accepted, refused or aborted. |
+| `CacheIsCleaned` | After each use, the cache of the command has no bucket that is over. |
 
 A window begins with its first use and ends exactly `per` seconds later. A message sent at that moment begins the next one.
 So messages at 0, 60, 60, 60 and 61 seconds, with one use per 60 seconds, give uses at 0 and 60.
 
 A cooldown is a fixed window, not a sliding one. With `rate` 2, one use at the end of a window and two in the next can be
 close together. That is not counted as a bug.
+
+`CommandCooldown` decides this without the library's buckets: `open` has the windows that explain all decisions about a
+user so far. A decision that no window explains is wrong. There is one exception and one case that is left open:
+
+- `SentBefore`, the exception: a message that was sent before the running window began, but is handled later, counts in
+  this window, however old it is. So it can be refused although no window ran when it was sent, and `retry_after` is then
+  longer than `per`. For example, with one use per 10 seconds, messages sent at 100 and 80 and handled in this order give
+  a use at 100 and a refusal with 30 seconds. Without the exception, `RefusedForAReason` fails.
+- A message from a window that is over by the clock can be handled after its end. Then the window still counts, or is
+  forgotten already. That is why `open` can have more than one window. `DelayedUse.cfg` does not leave this open: there the
+  window counts for every message that was sent in it. The library does not do that, see "Known limits".
 
 ## Bugs
 
@@ -82,6 +108,8 @@ Commit `6a4a72e4` has these bugs. Places and line numbers are those of that comm
 | `ExpiryBoundary` | At exactly `per` seconds after the window began, `ext.commands` accepts every message, and `app_commands` refuses every one with "Try again in 0.00s". The window is compared with `>`. So `update_rate_limit` returns 0.0, and `if retry_after:` takes that for "accepted". | `app_commands/checks.py:119`, `checks.py:384`, `ext/commands/cooldowns.py:124`, `ext/commands/core.py:954` | Equal times, to the millisecond. | `CooldownRespected`, `RefusedForAReason` | `ExpiryBoundary.cfg`, `ExpiryRefuses.cfg` |
 | `FactoryRace` | Simultaneous uses each get a cooldown of their own, so all are accepted. | `app_commands/checks.py:392` | `app_commands.checks.dynamic_cooldown` with a coroutine that really waits. | `CooldownRespected` | `FactoryRace.cfg` |
 | `StaleBucket` | A use gets the length of an old, expired cooldown instead of its own. If the old one was shorter, the next use is accepted too early. | `app_commands/checks.py:389` | `app_commands.checks.dynamic_cooldown` with a `key` coroutine that really waits, and lengths that differ. | `CooldownRespected` | `StaleBucket.cfg` |
+| `KeptAlive` | A refused use keeps an expired cooldown alive, because the end of a bucket is measured from its last use. The next use then gets the old length, and the factory is not asked. If the old one was shorter, the use after that is accepted too early. If it was longer, it is refused too late. | `ext/commands/cooldowns.py:124`, `app_commands/checks.py:384` | A cooldown factory with lengths that differ, and a use shortly before the end of the window. | `CooldownRespected`, `RefusedForAReason`, `FactoryDecides` | `KeptAlive.cfg` |
+| `OwnRelease` | User code that gives the slot back itself, in an override of `prepare`, the callback or an error handler, gives back that of somebody else, because the library releases again. So does an error handler that releases after a refusal or a failed check, when there is no slot to give back. | `ext/commands/core.py:209`, `ext/commands/hybrid.py:531` | A limit of at least 2, or somebody who gets the slot in between. | `LimitRespected` | `OwnRelease.cfg` |
 | `CancelledWaiterLeaks` | Cancelled waiters leave things behind: an entry that nobody uses stays in the mapping until the key is used again, and their futures stay in the queue until the next release. | `ext/commands/cooldowns.py:267`, `cooldowns.py:222` | `wait=True`. For the entry: a waiter is cancelled after it was woken and before it runs, and all others in the queue are cancelled too. For the futures: any waiter is cancelled. | `NoIdleEntry`, `NoDeadFutures` | `CancelledWaiterLeaks.cfg`, `CancelledFuturesStay.cfg` |
 
 ### Is `SharedLimiter` deliberate?
@@ -109,15 +137,17 @@ This is what each name in `Fixed` stands for.
   is still this semaphore.
 - `KeyRecomputed`: the record of an acquired slot, see below, has its key and its semaphore, and `release` uses them. It
   computes the key only for a message without a slot, to find one that was acquired by hand.
-- `ExtraRelease` and `OverrideLeaks` have one fix: each acquired slot has one record (`_Slot`), and each invocation owns
-  at most one of them. `MaxConcurrency.acquire` makes the record, and `release` takes it away.
+- `ExtraRelease`, `OverrideLeaks` and `OwnRelease` have one fix: each acquired slot has one record (`_Slot`), and each
+  invocation owns at most one of them. `MaxConcurrency.acquire` makes the record, and `release` takes it away.
   `Command.invoke`, `Group.invoke` and `_invoke_with_namespace` run as an `_Invocation`. A context variable says which
   one runs, not the `Context`: a hook, callback or override of `prepare` can invoke other commands with the same
   `Context`. The first slot of the command's own limiter that is acquired for the invocation is its own, no matter if
   `Command.prepare` or an override acquired it, and in which task. Slots that a check acquires are not. When the
-  invocation ends, it gives its slot back if nobody did before. If the slot only comes after that, because a task that
-  an override started was still waiting or was still busy with the checks, it is given back at once. After the end the
-  invocation keeps no `Context`.
+  invocation ends, it gives its slot back if nobody did before. If `prepare` fails, also in the code of an override, that
+  is before the error handler runs. After an error of a callback, a slash command still has its slot in the error handler,
+  as on `6a4a72e4`. A slot that comes after the end of the invocation, because a task that an override started was still
+  waiting for it or was still busy with the checks, is given back at once. After the end the invocation keeps no
+  `Context`.
   A call of `Command.prepare` that is not the one of the running invocation, for example in a hook, a check or for
   another `Context`, gives the slot to its caller, who has to release it.
   A subclass can give the base class something else than the message, for example the author, or count by itself. When
@@ -142,6 +172,8 @@ This is what each name in `Fixed` stands for.
   After a replacement, whoever holds a slot of the old limiter, or waits for one, gives it back
   there. This also holds for an override of `prepare` that calls `acquire` itself. The `SharedLimiter` fix needs
   `update` to keep them as well: otherwise it would bring back the limiter below `@command`, which all instances share.
+  The records of slots know their limiter. So with only the fix for `ExtraRelease` and `OverrideLeaks`, nobody waits
+  forever anymore if `update` removes the limiter, but the limit is gone.
 - `SharedLimiter`: copying a command always copies its limiter and its cooldown, with their class. The copies share no
   `Cooldown`. The copies are shallow, so attributes of subclasses are kept, and only the state is new. Commands that were
   given one limiter object as an argument, or with `command_attrs`, share one copy of it in each cog instance, and in a
@@ -150,22 +182,23 @@ This is what each name in `Fixed` stands for.
   instance has a dictionary with the state of each decorator. Commands get it when they are copied into the cog. So one
   decorator object on several commands is one cooldown, within a cog instance or outside of cogs, and a removed cog can be
   freed. Text and slash use of a hybrid command go through one command object, so they still share.
-- `LastGoesBack`: a bucket is not used any more when its window is over, no matter when it was used last. It is thrown
-  away later, when `per` seconds have also passed since its last use, because an older message can still come.
-  `Cooldown.reset` also
-  forgets the window. So a refused use does not keep an expired bucket either: before, a dynamic cooldown could go on
-  with its old length for up to `per` seconds after a refused use.
+- `LastGoesBack` and `KeptAlive`: a bucket is not used any more when its window is over, no matter when it was used last. It
+  is thrown away later, when `per` seconds have also passed since its last use, because an older message can still come.
+  `Cooldown.reset` also forgets the window. So a refused use does not keep an expired bucket either: before, a dynamic
+  cooldown could go on with its old length for up to `per` seconds after a refused use.
 - `QueryClock`: pass the message's time to `get_bucket` in all three methods. `is_on_cooldown` and
   `get_cooldown_retry_after` give it a copy of the cache, so that asking deletes and replaces no bucket.
 - `ExpiryBoundary`: `>=` instead of `>` in all three comparisons, and `if retry_after is not None:`.
 - `StaleBucket` and `FactoryRace`: after `key` and again after the factory, use an entry only if it exists and is not
   expired. If the factory returned `None`, there is no cooldown, whatever the cache has.
 
-Four simpler fixes are wrong:
+Five simpler fixes are wrong:
 
 - A cancelled waiter that releases if `future.cancel()` returns `False`. It also returns `False` if cancelling the task
   has already cancelled the future. Then a waiter gives away a slot it never had, and too many run.
   `PendingCancelReleases.cfg` shows it.
+- The keys of all slots in the `Context`, last one first. Two invocations with one `Context` can end in either order, and
+  the first one to end then gives back the slot of the other. `KeyStack.cfg` shows it.
 - One record in the `Context`. A nested invocation takes it, and the outer slot is never given back. `SharedRecord.cfg`
   shows it.
 - Taking the slot of a check for the invocation's own. A check that calls `prepare` of the same command, for example for
@@ -177,8 +210,9 @@ Four simpler fixes are wrong:
 ## The library with the fixes
 
 `tests/test_ext_commands_limits.py` tests each fix with a real `Bot` and fake events.
-`tests/test_ext_commands_end_to_end.py` logs a `Bot` in to a fake Discord on 127.0.0.1. Run them from the root of the
-repository with `python -m pytest tests`.
+`tests/test_ext_commands_limits_model.py` compares the library with the models, and
+`tests/test_ext_commands_limits_fuzz.py` uses it at random. `tests/test_ext_commands_end_to_end.py` logs a `Bot` in to a
+fake Discord on 127.0.0.1. Run them from the root of the repository with `python -m pytest tests`.
 
 The tests also cover what the models leave out: nested invocations, `Command.update` with a new limiter, and limiters that
 commands share on purpose.
@@ -241,9 +275,12 @@ commands share on purpose.
   gives back that one.
 - A subclass of `MaxConcurrency` that replaces `acquire` without calling the one of the base class has to replace
   `release`, too.
-- A use that is handled late can find that its cooldown was thrown away. For example, a user uses a command with a
-  cooldown of 60 seconds at 0 and at 59, and a slow check holds up the second use. If somebody else uses the command at 61
-  before the check is done, the use of 59 is accepted. This is as on `6a4a72e4`.
+- A message that was sent during a cooldown can be accepted if it is handled after the end of the cooldown, for example
+  after a slow check. The cleanup removes the windows of all users when `per` seconds have passed since their last use, by
+  the time of the message being handled. A user's own window also ends when a later message of the same user is handled.
+  For example, with one use per 60 seconds, one user sends messages at 0 and 59, and the second one waits
+  in a check. If anybody else's message at 61 is handled before it goes on, the one from 59 is accepted. With one from
+  exactly 60, or with none, it is refused. This is as on `6a4a72e4`. `DelayedUse.cfg` shows it.
 
 ## Looked like bugs, but aren't
 
@@ -259,54 +296,61 @@ commands share on purpose.
 - **`Context.invoke` and `reinvoke`** ignore the limit and the cooldown. The docs say so for cooldowns, and that they call
   the callback directly. They acquire nothing and release nothing.
 - **The slot is released before the `after_invoke` hooks.** The limit is about running the command.
-- **The cleanup uses the message time of any key.** It can drop a bucket that an older, still unhandled message would have
-  been refused by. By then the cooldown is over by the clock, so a message sent now would be accepted too.
 
 ## Configs
 
 Each bug config leaves out only the fix for that bug, and fixes that hide it. `DeletedWhileWoken.cfg` also leaves out
-`WaiterStarves`, because handing the slot over fixes both.
+`WaiterStarves`, because handing the slot over fixes both. `UpdateHangs.cfg` also leaves out `ExtraRelease`, whose fix
+remembers the limiter; `UpdateEnds.cfg` is the same with that fix, for text commands. `LastGoesBack.cfg` also leaves out
+`KeptAlive`, whose fix does not look at the last use. `DelayedUse.cfg` has every fix, and a stricter promise. The seven
+configs with every fix check all properties above, also those about liveness.
 
 State counts of failing configs vary a little between runs, because TLC stops at the first violation that a worker finds.
-Times are TLC's own, with 2 workers on a busy PC.
+Times are TLC's own, with 4 workers on a busy PC.
 
 | Config | Bounds | Expected result | Distinct states | Time |
 | --- | --- | --- | --- | --- |
-| `CommandConcurrency.cfg` | 3 tasks, 1 instance, 2 keys, `number` 1 and 2, both `wait` values | no error | 47,542 | 30 s |
-| `FourTasks.cfg` | 4 tasks, 1 instance, 1 key, otherwise the same | no error | 114,748 | 1 min 29 s |
-| `TwoInstances.cfg` | 3 tasks, 2 instances, 1 key, otherwise the same | no error | 47,542 | 28 s |
-| `CommandCooldown.cfg` | 3 messages, 2 instances, 1 key, `rate` 1 and 2, clocks equal or 3 ticks apart, both APIs | no error | 396,816 | 3 min 14 s |
-| `CooldownRateTwo.cfg` | 4 messages, 1 instance, `rate` 2, otherwise the same, safety only | no error | 128,330 | 12 s |
-| `CooldownDynamic.cfg` | 3 messages, 1 instance, `rate` 1, the factory returns `None`, 1 or 3 ticks, safety only | no error | 440,486 | 24 s |
-| `AsWritten.cfg` | 3 tasks, 1 instance, 2 keys, nothing fixed | fails (first found: `SlotsAccounted`) | 164 | 2 s |
-| `DeletedWhileWoken.cfg` | 3 tasks, 2 keys | fails `LimitRespected` | 7,052 | 3 s |
-| `ExtraRelease.cfg` | 3 tasks, 2 keys | fails `LimitRespected` | 4,034 | 3 s |
-| `KeyRecomputed.cfg` | 3 tasks, 2 keys | fails `RefusedOnlyWhenFull` | 212 | 2 s |
-| `KeyRecomputedLimit.cfg` | 3 tasks, 2 keys | fails `LimitRespected` | 7,626 | 3 s |
-| `KeyRecomputedHangs.cfg` | 2 tasks, 2 keys, `wait=True` | fails `EveryInvocationEnds` | 4,209 | 4 s |
-| `OverrideLeaks.cfg` | 3 tasks, 2 keys | fails `RefusedOnlyWhenFull` | 518 | 2 s |
-| `UpdateDropsLimiter.cfg` | 3 tasks, 2 keys | fails `LimitRespected` | 1,611 | 2 s |
-| `UpdateHangs.cfg` | 2 tasks, 2 keys, `wait=True` | fails `EveryInvocationEnds` | 1,768 | 3 s |
-| `WaiterStarves.cfg` | 3 tasks, 1 key, `wait=True` | fails `EveryInvocationEnds` | 471 | 3 s |
-| `CancelledWaiterLeaks.cfg` | 3 tasks, 2 keys | fails `NoIdleEntry` | 2,233 | 2 s |
-| `CancelledFuturesStay.cfg` | 3 tasks, 2 keys | fails `NoDeadFutures` | 2,231 | 2 s |
-| `SharedLimiter.cfg` | 3 tasks, 2 instances, 1 key | fails `RefusedOnlyWhenFull` | 56 | 2 s |
-| `PendingCancelReleases.cfg` | 3 tasks, 2 keys, everything fixed, but one fix is wrong | fails `LimitRespected` | 7,018 | 3 s |
-| `SharedRecord.cfg` | the same, another fix is wrong | fails `SlotsAccounted` | 1,012 | 2 s |
-| `ClaimAfterChecks.cfg` | the same, another fix is wrong | fails `SlotsAccounted` | 2,254 | 5 s |
-| `CooldownAsWritten.cfg` | 3 messages, 2 instances, nothing fixed | fails (first found: `RefusedForAReason`) | 857 | 2 s |
-| `LastGoesBack.cfg` | 3 messages, 2 instances | fails `CooldownRespected` | 19,235 | 3 s |
-| `FactoryRace.cfg` | 3 messages, 2 instances | fails `CooldownRespected` | 27,879 | 3 s |
-| `StaleBucket.cfg` | 3 messages, 1 instance, the factory returns `None`, 1 or 3 ticks | fails `CooldownRespected` | 168,527 | 9 s |
-| `ExpiryBoundary.cfg` | 3 messages, 2 instances | fails `CooldownRespected` | 18,088 | 3 s |
-| `ExpiryRefuses.cfg` | 3 messages, 2 instances, `app_commands` only | fails `RefusedForAReason` | 28,710 | 3 s |
-| `UpdateDropsCooldown.cfg` | 3 messages, 2 instances | fails `CooldownRespected` | 2,328 | 2 s |
-| `QueryClock.cfg` | 3 messages, 2 instances, local clock 3 ticks ahead | fails `CooldownRespected` | 1,683 | 2 s |
-| `SharedCooldown.cfg` | 3 messages, 2 instances | fails `RefusedForAReason` | 488 | 2 s |
+| `CommandConcurrency.cfg` | 3 tasks, 1 instance, 2 keys, `number` 1 and 2, both `wait` values | no error | 82,670 | 1 min 37 s |
+| `FourTasks.cfg` | 4 tasks, 1 instance, 1 key, otherwise the same | no error | 208,692 | 8 min 10 s |
+| `TwoInstances.cfg` | 3 tasks, 2 instances, 1 key, otherwise the same | no error | 82,670 | 1 min 6 s |
+| `CommandCooldown.cfg` | 3 messages, 2 instances, 1 key, `rate` 1 and 2, clocks equal or 3 ticks apart, both APIs | no error | 357,352 | 9 min 16 s |
+| `CooldownRateTwo.cfg` | 4 messages, 1 instance, `rate` 2, otherwise the same | no error | 131,458 | 3 min 22 s |
+| `CooldownDynamic.cfg` | 3 messages, 1 instance, `rate` 1, the factory returns `None`, 1 or 3 ticks | no error | 417,768 | 8 min 23 s |
+| `CooldownKeys.cfg` | 3 messages, 1 instance, 2 keys, `rate` 1, local clock 3 ticks ahead, both APIs | no error | 92,330 | 3 min 6 s |
+| `UpdateEnds.cfg` | 2 tasks, 2 keys, `wait=True`, text only, only `UpdateDropsLimiter` not fixed | no error | 778 | 9 s |
+| `AsWritten.cfg` | 3 tasks, 1 instance, 2 keys, nothing fixed | fails (first found: `SlotsAccounted`) | 180 | 3 s |
+| `DeletedWhileWoken.cfg` | 3 tasks, 2 keys | fails `LimitRespected` | 7,592 | 9 s |
+| `ExtraRelease.cfg` | 3 tasks, 2 keys | fails `LimitRespected` | 4,056 | 14 s |
+| `KeyRecomputed.cfg` | 3 tasks, 2 keys | fails `RefusedOnlyWhenFull` | 2,694 | 4 s |
+| `KeyRecomputedLimit.cfg` | 3 tasks, 2 keys | fails `LimitRespected` | 7,617 | 10 s |
+| `KeyRecomputedHangs.cfg` | 2 tasks, 2 keys, `wait=True` | fails `EveryInvocationEnds` | 6,195 | 10 s |
+| `OverrideLeaks.cfg` | 3 tasks, 2 keys | fails `RefusedOnlyWhenFull` | 2,688 | 9 s |
+| `UpdateDropsLimiter.cfg` | 3 tasks, 2 keys | fails `LimitRespected` | 1,583 | 3 s |
+| `UpdateHangs.cfg` | 2 tasks, 2 keys, `wait=True`, slash only | fails `EveryInvocationEnds` | 8,052 | 16 s |
+| `WaiterStarves.cfg` | 3 tasks, 1 key, `wait=True` | fails `EveryInvocationEnds` | 471 | 4 s |
+| `OwnRelease.cfg` | 3 tasks, 2 keys | fails `LimitRespected` | 4,597 | 6 s |
+| `CancelledWaiterLeaks.cfg` | 3 tasks, 2 keys | fails `NoIdleEntry` | 2,487 | 12 s |
+| `CancelledFuturesStay.cfg` | 3 tasks, 2 keys | fails `NoDeadFutures` | 2,380 | 11 s |
+| `SharedLimiter.cfg` | 3 tasks, 2 instances, 1 key | fails `RefusedOnlyWhenFull` | 425 | 3 s |
+| `PendingCancelReleases.cfg` | 3 tasks, 2 keys, everything fixed, but one fix is wrong | fails `LimitRespected` | 7,425 | 7 s |
+| `SharedRecord.cfg` | the same, another fix is wrong | fails `SlotsAccounted` | 1,254 | 14 s |
+| `ClaimAfterChecks.cfg` | the same, another fix is wrong | fails `SlotsAccounted` | 2,218 | 3 s |
+| `KeyStack.cfg` | the same, another fix is wrong, one `Context` | fails `LimitRespected` | 4,311 | 15 s |
+| `CooldownAsWritten.cfg` | 3 messages, 2 instances, nothing fixed | fails (first found: `RefusedForAReason`) | 1,054 | 9 s |
+| `LastGoesBack.cfg` | 3 messages, 2 instances | fails `CooldownRespected` | 16,519 | 6 s |
+| `FactoryRace.cfg` | 3 messages, 2 instances | fails `CooldownRespected` | 22,974 | 7 s |
+| `StaleBucket.cfg` | 3 messages, 1 instance, the factory returns `None`, 1 or 3 ticks | fails `CooldownRespected` | 170,945 | 40 s |
+| `KeptAlive.cfg` | 4 messages, 1 instance, the factory returns `None`, 2 or 3 ticks | fails `CooldownRespected` | 284,576 | 48 s |
+| `ExpiryBoundary.cfg` | 3 messages, 2 instances | fails `CooldownRespected` | 15,686 | 5 s |
+| `ExpiryRefuses.cfg` | 3 messages, 2 instances, `app_commands` only | fails `RefusedForAReason` | 28,520 | 5 s |
+| `UpdateDropsCooldown.cfg` | 3 messages, 2 instances | fails `CooldownRespected` | 2,359 | 3 s |
+| `QueryClock.cfg` | 3 messages, 2 instances, local clock 3 ticks ahead | fails `CooldownRespected` | 3,186 | 8 s |
+| `SharedCooldown.cfg` | 3 messages, 2 instances | fails `RefusedForAReason` | 912 | 5 s |
+| `DelayedUse.cfg` | 3 messages, 2 keys, `app_commands` only, everything fixed, a window counts for every message sent in it | fails `CooldownRespected` | 21,808 | 7 s |
 
 ### Commands
 
-Run them in this folder. They need Java, `tla2tools.jar` and Python.
+Run them in this folder. They need Java, `tla2tools.jar` and Python. TLC 1.7.4 and 1.8.0 give the same results.
 
 ```
 java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC -lncheck final -coverage 1 -config CommandConcurrency.cfg CommandConcurrency.tla
@@ -314,19 +358,34 @@ java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC -lncheck final -coverage 1 -c
 
 python run_all.py "java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC"      # all configs, one after another
 python mutations.py "java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC"    # can the properties fail?
+python graph.py "java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC"        # write graphs/ after a change; --check compares
+```
+
+These need the packages of the tests. All but the last need no Java.
+
+```
+python walk.py small            # the library along graphs/, as in tests/
+python walk.py undo             # the same without one fix at a time
+python walk.py random           # longer random runs
+python walk.py random-undo      # the same without one fix at a time
+python walk.py full "java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC"    # the graphs of all configs with every fix
 ```
 
 ### Is the model empty or too small?
 
-- `-coverage 1` shows that every action is taken, in both models, except two. `Update` does nothing once
-  `UpdateDropsLimiter` is fixed, and `NestedInvoke` only does something if it can take the slot of the outer
-  invocation. So they are only enabled in the configs that show those mistakes.
-- `mutations.py` breaks a model in one place and checks that the right property notices. It covers `SlotsAccounted`,
-  `NoLostWakeup`, `NoDeadFutures`, `EveryInvocationEnds`, `CooldownRespected` with `rate` 2, `RefusedForAReason`, and the
-  plain `setdefault`. `EveryMessageDecided` and `WokenWaiterRuns` are not covered.
+- `-coverage 1` shows that every action is taken, in both models, except three. `Update` does nothing once
+  `UpdateDropsLimiter` is fixed, nor does `Query` with `QueryClock`, and `NestedInvoke` only does something if it can take
+  the slot of the outer invocation. So they are only enabled in the configs that show those mistakes.
+- `mutations.py` has 82 wrong versions of the models, with some for each action that belongs to the library. Each is
+  checked with the one property that has to notice it. Five are noticed only by a property about what the library stores:
+  the last holder gives its slot back twice, two that leave an entry which nobody uses, a cache that is never cleaned, and
+  a token counter below -1. A user of the command sees nothing of these. All others break one of the properties about
+  what users see.
 - Three tasks are one that holds a slot, one that waits and one that arrives. Every bug found needs at most three. With
   `number` 2, two holders and two waiters need four tasks. `FourTasks.cfg` has them and finds nothing new. Tasks repeat
   without end, so runs are not bounded in length.
+- Two keys in one cog instance matter for cooldowns too: `reset_cooldown` for one key cleans up the cache of all.
+  `CooldownKeys.cfg` has them.
 - Two keys are enough for "release under another key", and two instances for "limited by another instance". Once the
   limiters are separate, an instance is like a further key. That is why `TwoInstances.cfg` has as many states as
   `CommandConcurrency.cfg`.
@@ -334,6 +393,236 @@ python mutations.py "java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC"    # ca
   message, and one more use. `CooldownRateTwo.cfg` has them.
 - The clock runs for 4 or 5 ticks and `per` is 2 ticks, or 1 and 3 for `dynamic_cooldown`. So one window can end and
   another one begin. A local clock that is 3 ticks ahead makes every bucket look expired after a query.
+
+## Does the library do what the models do?
+
+TLC only checks the models. `walk.py` checks the step from there to the Python code, within the bounds of the configs that
+have every fix. It reads the graph of all states and steps from TLC, and makes real commands take every step of
+it, from the initial state on. After each step it compares the state of the library with that of the model. Nothing of the
+library is set or replaced, except the clock of the cooldown modules.
+
+- Messages and interactions come in as gateway events of a `Bot`. Checks, converters, hooks, callbacks, error handlers and
+  cooldown coroutines are user code that waits until the walk lets it go on, raise or be cancelled.
+- The walk decides which task runs next, because the models allow every order. A second test uses the order of a stock
+  event loop, with several events in one iteration.
+- What Discord, user code and the event loop can do in a state does not come from the steps of the model. Each of these
+  things has to be a step that the model allows there, or to change nothing in it, and each step of the model has to be
+  one of them.
+
+`tests/test_ext_commands_limits_model.py` does this with seven small graphs in `graphs/`, without Java. `graph.py` writes
+them. `test_graph_belongs_to_the_model` only compares a hash in each graph file with the model and the config. So it
+notices that one of them was changed, but not that a graph is wrong. `graph.py --check`, which needs Java, is the real
+check: it makes the graphs again and compares them. The complete walk is `walk.py full`.
+
+### What is compared
+
+| Model | In the library |
+| --- | --- |
+| `pc` | Where the coroutine of the task is suspended: at which piece of user code, or in `_Semaphore.acquire` with a future that is pending, done or cancelled. |
+| `key`, `sem`, `freed` | While waiting: the semaphore in the frame of `acquire`. Later: that of the key that the user had on arrival, if the user code stopped at a place where the invocation should have a slot. The library's own record of it is not read. |
+| `mapping`, `value`, `waiters` | `MaxConcurrency._mapping` of each cog instance, `_Semaphore.value`, and the tasks whose futures are in the queue, in order. |
+| `limit`, `wait` | `MaxConcurrency.number` and `wait`. |
+| `stamp`, `use` | The time, the user and the bot of the message that the library works on. |
+| `bucket` | The cache of each cog instance: `_window`, `_tokens` and `per` of each `Cooldown`, and the later one of `_last` and `_window`, by which the cleanup goes. |
+
+In addition, these have to be right after each step, with their types, so 1 is not `True`:
+
+- the errors that the user is told, with everything in them: `number` and `per` of `MaxConcurrencyReached`, the cooldown,
+  `retry_after` and `type` of `CommandOnCooldown`, the texts, and what a wrapped error contains
+- what the queries, `acquire` and `release` return
+- which messages the cooldown factory is asked about
+
+Exactly one piece of code may run between two awaits, only woken and cancelled waiters can go on by themselves, and no
+other task or timer may exist. All expected values come from the model, or from what the walk sent. For keys, the walk
+knows the category and the user that it put into the event. `test_key_of_each_bucket_type` has the key of each
+`BucketType` written out.
+
+`open`, `now`, `skew` and the `per` of a message are the walk's own input or bookkeeping. TLC checks the properties that use
+`open`. After an invocation gave its slot back, the library does not know its key anymore, so the walk remembers it.
+
+### Where the steps differ
+
+The library has fewer or more steps than the models in these places. The comparison covers both.
+
+- **Names of semaphores.** The model numbers them. Two states that differ only in the numbers are one in the walk.
+  `graph.py` checks that both have the same steps.
+- **Steps that the model does not have.** The model does not know if the code of an override of `prepare` runs or the
+  callback, and has no nested invocations and no `update` that changes nothing. The walk makes these as well: the state
+  of the model has to stay the same. It also moves the channel to another category, or deletes it, while a slot is held.
+  And user code without a slot calls `release`: in the error handler after a refusal, after a failed check and after a
+  cancelled wait, in `after_invoke` hooks, and after it gave its slot back. It also does so after `update` has put in a
+  new limiter, of which somebody else has a slot, and after a delete of the channel, when its key cannot be computed.
+  Where it gives its own slot back, it uses the `Context` or a copy of the message. Before an override calls the
+  library, a command that nobody refers to anymore is closed. Python does that at any time when it collects garbage, and
+  the code of that command then runs in the context of the current one. All that has to change nothing.
+- **Commands with a `Context` of their own.** At the same places, user code also makes a second `Context` for its message
+  and invokes the command, or another one with the same limiter. The second invocation fails in a global check, in a check
+  of the command or because the command is full, and its error handler calls `release`. That must not free the slot of the
+  outer one. For the model, a freed slot looks the same whoever had it, so it needs no step of its own.
+- **Global checks.** For every third invocation, the check that waits is a `check_once` of the bot. For a message, it runs
+  before the command knows of the invocation. In the model that is the same step as a check of the command.
+- **Slots that come late.** User code can protect `acquire` with `asyncio.shield`, in a limiter of its own class or in an
+  override of `prepare`. If the invocation is cancelled, `acquire` goes on, and gets a slot for an invocation that is over.
+  An override can also protect all of `super().prepare`. Then the invocation can be cancelled in a check, and asks for the
+  slot after its end.
+  The model does not have that. The walk makes it with a limiter that nothing else uses, next to the commands that it
+  follows, and that limiter has to be empty afterwards. So it is one fixed order of events and not all of them.
+- **Text or slash.** The model picks the route when an invocation fails, the user when it begins. The walk knows the
+  route, and takes the steps of both.
+- **Two steps at once.** A slash invocation that is cancelled, or fails with something that is not a `CommandError`, has no
+  error handler to wait for. That is the failure and `ErrorHandled` in one. A fixed `app_commands.checks.cooldown` has no
+  coroutine for the factory, so `AppKeyKnown` and `AppFactoryDone` are one. If an override of `prepare` calls `acquire`
+  itself, all that it does with the slot belongs to `body`, so the acquisition and `PrepDone` are one. Nothing else can
+  run between two such steps, and the model allows them in a row.
+- **Queries.** `is_on_cooldown` and `get_cooldown_retry_after` are no steps of the model with every fix. The walk asks both
+  in each state, for each user and each time of a message, and the cache has to be the same afterwards.
+- **Unused buckets.** A reset leaves a `Cooldown` with all its tokens. The walk treats it as no bucket. If the
+  next use did not replace it, the length of that window would be wrong.
+- **Any order.** A stock loop runs a woken waiter within a few callbacks. The walk also takes the longer orders, so what it
+  shows is more than asyncio needs.
+
+### The complete walk
+
+The graphs of all configs that have every fix, with TLC 1.8.0 and Python 3.14. The library made every step of
+every graph, and nothing else.
+
+| Config | States of TLC | Steps of TLC | Different states | Different steps | Taken | Walks | Moves | Time |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `CommandConcurrency.cfg` | 82,670 | 668,586 | 28,424 | 206,712 | all | 20 | 15,580,021 | 3.7 h |
+| `FourTasks.cfg` | 208,692 | 1,968,800 | 51,702 | 458,472 | all | 20 | 9,920,151 | 6.9 h |
+| `TwoInstances.cfg` | 82,670 | 668,586 | 28,424 | 206,712 | all | 20 | 15,580,021 | 3.8 h |
+| `CommandCooldown.cfg` | 357,352 | 2,121,288 | 357,352 | 1,791,712 | all | 20 | 26,327,768 | 3.0 h |
+| `CooldownRateTwo.cfg` | 131,458 | 797,208 | 131,458 | 765,908 | all | 10 | 11,043,778 | 77 min |
+| `CooldownDynamic.cfg` | 417,768 | 2,433,956 | 417,768 | 2,302,396 | all | 6 | 22,875,282 | 2.1 h |
+| `CooldownKeys.cfg` | 92,330 | 566,617 | 92,330 | 468,811 | all | 5 | 7,197,834 | 44 min |
+
+States and steps are "different" if more than the numbers of semaphores differs. A step counts once for each action, task
+and result. A move is one thing that the walk makes happen: many are needed again to get somewhere. Times are the sum of
+all walks, which ran in parallel on two busy PCs, one of them half as fast.
+
+Each part of a graph, that is one limit and `wait` or one API, `rate` and clock, is walked several times, with commands
+that are made in different ways:
+
+- a hybrid command with the decorator below `@command`, and a hybrid group with it above
+- a plain `Group`, which has its own branch in `Group.invoke`. It has no slash route, so the steps of that route are left
+  out.
+- an override of `prepare` that calls `acquire` itself. The library's part of `prepare` does not run, so no task ever stops
+  in `prep`.
+- the same with another command that has the same limiter object, and is invoked while the first one has a slot
+- one `Context` for all invocations by message, which end in every order. Each has a message, arguments and a command of
+  its own, so they only share the object and what the library stores in it.
+- `cooldown` and `dynamic_cooldown`. With the fixed `app_commands.checks.cooldown`, no message ever stops in `factory`.
+
+The other walks take the steps that are left out there. In the graphs of `CommandConcurrency.cfg` and `TwoInstances.cfg`,
+the first walk also makes each possible move in each combination of a state, the routes of all tasks, and whether their
+callbacks have started. In each of the two that is 3,436,140 moves in 242,076 combinations. With four tasks this would take
+many hours, so `FourTasks.cfg` is walked until each step is taken.
+
+### Can the walk fail?
+
+`walk.py undo` takes one fix out of a copy of the library and walks the small graphs. `walk.py random-undo` does the same
+with the random tests below.
+
+Each of the 12 fixes is noticed by both. The first mismatch in the walk that finds one soonest:
+
+| Fix taken out | Walks that notice, of 23 | First at | What differs | Random runs that fail, of 36 |
+| --- | --- | --- | --- | --- |
+| `DeletedWhileWoken` and `WaiterStarves` | 6 | step 96, the holder fails and a waiter is woken | no entry, a free slot | 6 |
+| `ExtraRelease` | 12 | step 46, a slash command fails without a slot | the running command loses its slot | 8 |
+| `OverrideLeaks` | 14 | step 31, an override fails | the entry stays, without a free slot | 12 |
+| `KeyRecomputed` | 14 | step 23, `prepare` fails after the key changed | the entry of the old key stays | 12 |
+| `UpdateDropsLimiter` | 12 | run 0, the first `update` | the command has no cooldown or no limiter | 21 |
+| `SharedLimiter` | 12 | run 3, the first accepted use | the other cog instance has a bucket too | 10 |
+| `LastGoesBack` and `KeptAlive` | 9 | run 25, a query by another user | the bucket is gone too early | 19 |
+| `QueryClock` | 4 | run 0, `is_on_cooldown` before any use | the cache has a bucket | 10 |
+| `ExpiryBoundary` | 9 | run 25, a query at the end of a window | the bucket is still there | 24 |
+| `StaleBucket` | 4 | run 187, the key is known after the cooldown ended | the old bucket is used, instead of asking the factory | 8 |
+| `FactoryRace` | 4 | run 53, the second factory is done | its cooldown replaces the first one | 8 |
+| `CancelledWaiterLeaks` | 6 | step 58, a cancelled waiter runs | its future is still in the queue | 6 |
+
+A step is one move of a concurrency walk. A cooldown walk consists of runs from the beginning, because time does not go
+back. `undo.py` also has parts of the fixes, for example `QueryClock` for each of the three methods, and other mistakes.
+Each is noticed by the walk or by the random runs, most by both:
+
+- The small walks miss one: that a cooldown whose window ends exactly now still refuses. 2 of the random runs notice it.
+- The random runs miss four: a waiter that is cancelled after it was woken and leaves its entry behind, `app_commands`
+  checks that never remove old buckets, a `release` with a copy of the message that finds nothing, and one that raises an
+  error if the key cannot be computed. They never release with a copy, and they accept every error of the library's own
+  types.
+
+`DeletedWhileWoken` cannot be taken out alone, because handing the slot over fixes it as well.
+
+Four of the simpler fixes from above that are wrong are noticed as well. The fifth, claiming the record after the checks,
+needs a check that calls `prepare` of its own command. The walk has none; `tests/test_ext_commands_limits.py` tests it.
+
+### Beyond the bounds
+
+`tests/test_ext_commands_limits_fuzz.py` uses the library at random: up to 12 tasks, 4 keys, 2 cog instances and limits up
+to 4, and thousands of messages with 4 users, `rate` up to 4 and several lengths. Some cooldowns are for everybody
+(`BucketType.default`). The library does not keep those in the cache, and the models do not have them. The oracle is the
+list of properties above, computed from what was accepted, refused, asked and running, not from the model or the library's
+buckets. Events come in bursts in the order of a stock event loop. The runs are the same each time. `LIMITS_LONG=1` makes
+more and longer ones.
+
+### Differences that were found
+
+Mistakes in the models, which are corrected:
+
+- `CommandCooldown` cleaned the caches of all cog instances. Each command only cleans its own. The walk found this.
+- `CommandConcurrency` lost a slot if `update` removed the limiter while an invocation held it, even with the fix for
+  `OverrideLeaks`. The record of that fix knows its limiter, so the slot is given back. Reading the code showed this. Now
+  `UpdateHangs.cfg` leaves out `ExtraRelease`, and `UpdateEnds.cfg` shows that nobody waits forever with it.
+- `CommandCooldown` measured the end of a bucket from its last use, like the library, and its properties used the bucket.
+  So neither TLC nor the walk noticed `KeptAlive`. A review found it. The properties do not use the bucket anymore.
+
+Mistakes in earlier versions of the fixes, which are corrected:
+
+- An error handler that calls `release` after a refusal, a failed check or a cancelled wait freed the slot of somebody
+  else. The walk calls `release` there now.
+- If Python collected a command that waited for something nobody refers to, the command that ran at that moment lost track
+  of its slot. The slot was never given back. The walk found this once by chance, and now closes such a command itself.
+- `reset_cooldown` did nothing if the window was over and the factory returned `None` for its message. TLC found this. A use
+  from the old window that was still waiting in a check was then refused.
+- `release` with the `Context` of a use without a slot raised an error if its key could not be computed anymore, for
+  example because the channel was deleted. On `6a4a72e4` it raises that too, but now it does nothing. The walk found this.
+- A review found these three, and the walk has them now: a nested command that was refused freed the slot of the outer
+  one, so did one that failed a global check with the slot of somebody else, and a slot that came to a shielded `acquire`
+  after the end of its invocation was lost.
+
+A mistake in the walk, which is corrected: message IDs have 22 bits for a serial number, and the walk sends more messages
+than that. Then the number ran into the time of the message, and the walk stopped at "a time that nobody asked for". The
+serial number starts again now.
+
+### What the walk does not show
+
+- Anything beyond the bounds of the configs. The random tests go further, but only try some runs.
+- What the models leave out: see "Left out".
+- Keys other than users for cooldowns, and other than categories for `max_concurrency`. Another test has the keys of each
+  type, but not together with waiting, cooldowns or failures.
+- A check that calls `prepare` of its own command, and an override that calls it with another `Context` or in another
+  task. `tests/test_ext_commands_limits.py` tests these.
+- User code that replaces `ctx.message`. `tests/test_ext_commands_limits.py` tests this.
+- Cases in which the library does not promise the right result, see "Known limits". The walk leaves these out:
+  - User code without a slot calls `release` with a `Context` that other invocations use too, so nobody can say whose slot
+    is meant.
+  - User code calls `release` with the bare message instead of the `Context`: without a slot, or in a nested command with a
+    `Context` of its own. That can free a slot that somebody acquired by hand, or the one of the outer command. Or
+    `acquire` by hand is refused, and `release` follows.
+  - User code acquires further slots by hand besides the one of its invocation. A nested command with another `Context` of
+    the same message can release those.
+  - User code releases the slot of its invocation and acquires another one for the same `Context`. The end of the
+    invocation gives that one back, for example if a `before_invoke` hook does this and then fails, as on `6a4a72e4`.
+  - An override of `Command.invoke` calls `prepare` and `hooked_wrapped_callback` itself, and `update` replaces the limiter
+    in between. The slot of the old one is lost.
+  - An override of `prepare` acquires a slot and also calls `super().prepare`. It has to release the second one itself.
+  - An override of `prepare` that is written out goes on in a task of its own, and calls `acquire` or `super().prepare` for
+    the first time after the end of the invocation. The slot stays taken.
+  - User code calls `release` with another object for the message, such as a copy, after the key has changed. Only the end
+    of a use that acquired its slot with a copy of its own message still finds it.
+  - A subclass of `MaxConcurrency` acquires a slot for somebody else while `Command.prepare` calls its `acquire`.
+- Uses that are handled so late that somebody else's use after the end of the window has thrown their cooldown away. The
+  model allows that, and `DelayedUse.cfg` shows it.
+- That user code which really waits for something, such as a network answer, behaves like the user code of the walk.
 
 ## Assumptions that TLC does not check
 
@@ -349,7 +638,8 @@ python mutations.py "java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC"    # ca
 
 ## Left out
 
-- `after_invoke` hooks and error handlers do nothing in the model except take time.
+- The case that `SentBefore` stands for is allowed, not solved. See "Known limits".
+- `after_invoke` hooks and error handlers do nothing in the model except take time, and give the slot back.
 - Nested invocations as invocations of their own. The model has one per task, and `NestedInvoke` is only what a nested one
   can do to the outer one. If the outer one owns its slot, that slot is also given back too early, by the outer
   one. The model does not have that, and neither a nested one that starts after the callback ended.
