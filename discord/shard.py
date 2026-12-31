@@ -170,11 +170,11 @@ class Shard:
         self._dispatch('shard_disconnect', self.id)
 
         await self.ws.close()
-        if not self._reconnect:
-            self._queue_put(EventItem(EventType.close, self, e))
+        if self._client.is_closed():
             return
 
-        if self._client.is_closed():
+        if not self._reconnect:
+            self._queue_put(EventItem(EventType.close, self, e))
             return
 
         if isinstance(e, OSError) and e.errno in (54, 10054):
@@ -215,6 +215,9 @@ class Shard:
     async def reconnect(self) -> None:
         self._cancel_task()
         self._event = None
+        if self._client.is_closed():
+            return
+
         params: Dict[str, Any] = {}
         if self.ws.session_id is not None:
             # Only Discord, or closing the connection ourselves, ends a session. A failed attempt doesn't,
@@ -580,6 +583,8 @@ class AutoShardedClient(Client):
 
         while not self.is_closed():
             item = await self.__queue.get()
+            if self.is_closed():
+                return
             if item.type == EventType.close:
                 await self.close()
                 if isinstance(item.error, ConnectionClosed):
@@ -591,8 +596,6 @@ class AutoShardedClient(Client):
             elif item.type == EventType.terminate:
                 await self.close()
                 raise item.error
-            elif item.type == EventType.clean_close:
-                return
 
             if not await self._lock_shard(item.shard):
                 break
