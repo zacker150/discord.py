@@ -40,6 +40,13 @@ def poll(counts, final=False):
     )
 
 
+def scheduled_event(**fields):
+    data = dict(id=str(EVENT), guild_id=str(GUILD), channel_id=None, creator_id=str(BOT), name='party')
+    data.update(scheduled_start_time=SOON, scheduled_end_time=SOON, privacy_level=2, status=1)
+    data.update(entity_type=3, entity_id=None, entity_metadata=dict(location='here'), recurrence_rule=None)
+    return dict(data, **fields)
+
+
 class Request:
     def __init__(self, name):
         self.name = name
@@ -76,6 +83,7 @@ class Discord:
         self.post = payloads.thread(POST, parent_id=str(FORUM), applied_tags=[], flags=0, **base)
         self.forum = payloads.channel(FORUM, type=15, available_tags=[forum_tag(i) for i in range(1, 7)], **base)
         self.new_ids = iter(range(1000, 2000))
+        self.event_fields = {}
 
     def emit(self, name, data):
         self.events.append((name, copy.deepcopy(data)))
@@ -136,6 +144,16 @@ class Discord:
         """The reply comes from before the exact count, unless the test changes the poll before `reply`."""
         return self._request('end poll', lambda: self.message)
 
+    def interest(self, user_id, added=True):
+        name = 'guild_scheduled_event_user_add' if added else 'guild_scheduled_event_user_remove'
+        self.emit(name, dict(guild_scheduled_event_id=str(EVENT), user_id=str(user_id), guild_id=str(GUILD)))
+
+    def edit_scheduled_event(self, guild_id, event_id, reason=None, **fields):
+        """Neither the reply nor the event has the number of interested users, unless `event_fields` has it."""
+        data = scheduled_event(**self.event_fields, **{key: value for key, value in fields.items() if key in ('name', 'status')})
+        self.emit('guild_scheduled_event_update', data)
+        return self._request('edit event', lambda: data)
+
     def get_channel(self, channel_id):
         return self._request('get channel', lambda: self.post if channel_id == POST else self.forum)
 
@@ -152,7 +170,7 @@ class Discord:
 class World:
     """A client with one guild that has a text channel with one message, and a forum with one post. All are cached."""
 
-    def __init__(self, steps=False, message={}, post={}, **options):
+    def __init__(self, steps=False, message={}, post={}, events=(), **options):
         self.client = discord.Client(**{'intents': discord.Intents.all(), **options})
         self.state = self.client._connection
         self.dispatched = []
@@ -166,7 +184,13 @@ class World:
         forum = {k: v for k, v in self.discord.forum.items() if k != 'guild_id'}
         post = {k: v for k, v in self.discord.post.items() if k != 'guild_id'}
         self.state.parse_guild_create(
-            payloads.guild(GUILD, channels=[text, forum], threads=[post], members=[payloads.member(BOT), payloads.member(2)])
+            payloads.guild(
+                GUILD,
+                channels=[text, forum],
+                threads=[post],
+                members=[payloads.member(BOT), payloads.member(2)],
+                guild_scheduled_events=list(events),
+            )
         )
         self.state.parse_message_create(copy.deepcopy(self.discord.message))
         self.guild = self.client.get_guild(GUILD)
@@ -176,6 +200,10 @@ class World:
     @property
     def post(self):
         return self.guild.get_thread(POST)
+
+    @property
+    def event(self):
+        return self.guild.get_scheduled_event(EVENT)
 
     @property
     def forum(self):
