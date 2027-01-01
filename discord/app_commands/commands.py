@@ -297,31 +297,22 @@ def _populate_descriptions(params: Dict[str, CommandParameter], descriptions: Di
 
 
 def _populate_renames(params: Dict[str, CommandParameter], renames: Dict[str, Union[str, locale_str]]) -> None:
-    rename_map: Dict[str, Union[str, locale_str]] = {}
+    for name, new_name in renames.items():
+        if name not in params:
+            raise ValueError(f'unknown parameter given: {name}')
+        validate_name(new_name if isinstance(new_name, str) else new_name.message)
 
-    # original name to renamed name
+    # Parameters that aren't in renames can have a new name already, from a decorator below the command decorator
+    used: Dict[str, str] = {}
+    for name, param in params.items():
+        display_name = str(renames.get(name, param.display_name))
+        if display_name in used:
+            raise ValueError(f'parameters {used[display_name]!r} and {name!r} are both named {display_name!r}')
+        used[display_name] = name
 
-    for name in params.keys():
-        new_name = renames.pop(name, MISSING)
-
-        if new_name is MISSING:
-            rename_map[name] = name
-            continue
-
-        if name in rename_map:
-            raise ValueError(f'{new_name} is already used')
-
-        if isinstance(new_name, str):
-            new_name = validate_name(new_name)
-        else:
-            validate_name(new_name.message)
-
-        rename_map[name] = new_name
+    # Nothing is renamed until every name has been checked
+    for name, new_name in renames.items():
         params[name]._rename = new_name
-
-    if renames:
-        first = next(iter(renames))
-        raise ValueError(f'unknown parameter given: {first}')
 
 
 def _populate_choices(params: Dict[str, CommandParameter], all_choices: Dict[str, List[Choice]]) -> None:
@@ -412,7 +403,7 @@ def _extract_parameters_from_callback(func: Callable[..., Any], globalns: Dict[s
     except AttributeError:
         pass
     else:
-        _populate_renames(result, renames.copy())
+        _populate_renames(result, renames)
 
     try:
         choices = func.__discord_app_commands_param_choices__
@@ -2219,6 +2210,8 @@ def rename(**parameters: Union[str, locale_str]) -> Callable[[T], T]:
     This renames the parameter within the Discord UI. When referring to the parameter in other
     decorators, the parameter name used in the function is used instead of the renamed one.
 
+    To swap the names of two parameters, give both in the same call.
+
     Example:
 
     .. code-block:: python3
@@ -2236,9 +2229,9 @@ def rename(**parameters: Union[str, locale_str]) -> Callable[[T], T]:
     Raises
     --------
     ValueError
-        The parameter name is already used by another parameter.
-    TypeError
-        The parameter name is not found.
+        The new name is invalid or already used by another parameter,
+        or the parameter name is not found. Below the command decorator,
+        that decorator raises it.
     """
 
     def decorator(inner: T) -> T:
@@ -2249,7 +2242,7 @@ def rename(**parameters: Union[str, locale_str]) -> Callable[[T], T]:
             try:
                 inner.__discord_app_commands_param_rename__.update(parameters)  # type: ignore # Runtime attribute access
             except AttributeError:
-                inner.__discord_app_commands_param_rename__ = parameters  # type: ignore # Runtime attribute assignment
+                inner.__discord_app_commands_param_rename__ = parameters.copy()  # type: ignore # Runtime attribute assignment
 
         return inner
 

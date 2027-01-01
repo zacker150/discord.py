@@ -164,6 +164,16 @@ Limits and cooldowns of commands:
 - |commands| Let a :func:`~ext.commands.cooldown` above ``@command`` beat the one in the
   ``command_attrs`` of the cog, like one below it.
 
+Slash command parameters:
+
+- Raise a :exc:`ValueError` if two parameters of a slash command get the same name with
+  :func:`app_commands.rename` or a flag. Discord refused all commands of that
+  :meth:`app_commands.CommandTree.sync`.
+- Change nothing if :func:`app_commands.rename` raises. Some parameters had their new
+  name already.
+- Allow one ``rename(...)`` decorator to be used on several commands. It mixed up their
+  names, or did nothing from the second one on.
+
 Extensions and cogs:
 
 - |commands| Remove only the slash commands that belong to a cog or a hybrid command. If its
