@@ -15,7 +15,7 @@ can undo another edit at Discord.
 | --- | --- | --- |
 | One value with updates, like `Message.pinned` | When all replies and events have arrived, the cached value is right, unless two changes overlapped and their events changed places. After `await message.pin()` it shows the pin, if nobody else changes it and the events of earlier changes have arrived. | That the value never goes back for a moment. An old event can arrive after the reply, until the next one corrects it. |
 | One value without updates, on a message that was fetched or sent | It shows what the last reply said. If the bot's calls don't overlap, that is its last call. | Changes by others. |
-| A list that can only be replaced, like tags and files | `add` and `remove` undo no earlier call of this bot, and nothing that others did before the call. | What others do between the library's read and its edit, usually a fraction of a second. Discord has no "replace only if unchanged". |
+| A list that can only be replaced, like tags, files and the features of a server | `add`, `remove` and `Guild.edit` undo no earlier call of this bot, and nothing that others did before the call. | What others do between the library's read and its edit, usually a fraction of a second. Discord has no "replace only if unchanged". |
 | The number of votes | The final result of a poll is exact and stays, in whatever order the events come. | Votes while the poll runs, and until its final result arrives, are approximate. |
 | The number of interested users | It is exact for scheduled events that were created while the bot was connected. | For older ones it is 0, because no event has the number. Only a fetch tells it. |
 
@@ -24,7 +24,7 @@ can undo another edit at Discord.
 | Model | What it covers | Code |
 | --- | --- | --- |
 | `OneValue.tla` | A yes/no value, and three kinds of calls: one sets it, one reads it, and one edits something else | `pin`, `unpin` and the `thread` of a fetched message in `message.py`; `parse_message_update` and `parse_thread_update` in `state.py` |
-| `ListEdit.tla` | A list that is replaced as a whole. Five ways to get the rest of the list | `add_tags`, `remove_tags`, `create_tag`, `add_files`, `remove_attachments`; `edit` with tags |
+| `ListEdit.tla` | A list that is replaced as a whole. Five ways to get the rest of the list | `add_tags`, `remove_tags`, `create_tag`, `add_files`, `remove_attachments`; `edit` with tags; `Guild.edit` with `community`, `discoverable`, `invites_disabled` or `raid_alerts_disabled` |
 | `PollCount.tla` | Votes, the end of a poll, and the two events with its result | `poll.py`, and the parsers in `state.py` |
 | `Interested.tla` | The number of users who are interested in a scheduled event | `scheduled_event.py`, and the parsers in `state.py` |
 
@@ -38,7 +38,7 @@ The constant `Fixed` lists the bugs that are treated as fixed. The configs endin
 | --- | --- | --- |
 | `LatePinReply` | The bot pins a message and somebody unpins it. If the reply to the pin comes after both events, `message.pinned` is `True` for good. | `LatePinReply` |
 | `ThreadRewound` | The bot fetches a message that started a thread, and the thread changes meanwhile. The state from before the change is written over the cached thread. | `ThreadRewound` |
-| `StaleList` | `add_tags(a)` and then `add_tags(b)`: the second call doesn't know of `a` yet, and removes it. The same for `remove_tags`, `create_tag`, `add_files` and `remove_attachments`. The objects that `create_thread()`, `send()` and `original_response()` return get no events at all, so there a second call always undid the first. | `StaleList`, `StaleListOthers` |
+| `StaleList` | `add_tags(a)` and then `add_tags(b)`: the second call doesn't know of `a` yet, and removes it. The same for `remove_tags`, `create_tag`, `add_files`, `remove_attachments`, and for the features of a server in `Guild.edit`. The objects that `create_thread()`, `send()` and `original_response()` return get no events at all, so there a second call always undid the first. | `StaleList`, `StaleListOthers` |
 | `FinalIgnored` | The update of a message with the final result of its poll is ignored. | `FinalIgnored`, `FinalIgnoredForGood` |
 | `LateEndReply` | The reply to `Poll.end()` comes after the final result, and puts the earlier count back. | `LateEndReply` |
 | `UncachedVoter` | A vote of a user who isn't cached isn't counted. | `UncachedVoter` |
@@ -107,7 +107,7 @@ an `asyncio.Lock` belongs to one loop. Both still read the list first.
 | --- | --- | --- |
 | The events of one message or thread keep the order of the changes, if the requests didn't overlap | `AssumptionEventOrder`: the cache can stay wrong. No rule without versions could help | Yes. One after another, the last event was right in 24 of 24 tries with pins and 16 of 16 with edits. With `pin()` and `unpin()` at once it was wrong in 2 of 24, and with an edit of the text too in 3 of 16 |
 | No event gets lost while the bot is connected | `AssumptionNoLoss` | No. After a lost connection Discord repeats the missed events |
-| A read right after the reply to an edit has that edit | `AssumptionFreshReads`: the next `add` can undo it | Yes, 24 of 24 for tags and 24 of 24 for messages |
+| A read right after the reply to an edit has that edit | `AssumptionFreshReads`: the next `add` can undo it | Yes, 24 of 24 for tags, 24 of 24 for messages, and 10 of 10 for a server, with its AFK timeout. Not tried with the features of a server: the test server isn't a Community, and Discord refuses `INVITES_DISABLED` there (403, code 50001) |
 | The final result of a poll comes as an update of its message | `FinalIgnoredForGood`: the count stays approximate | Yes, 8 of 8, 140 to 1346 ms after the reply to the end of the poll |
 | No event tells the number of interested users, and a new scheduled event has none | `LimitInterestedAnyOrder` | Yes. The number is only in the reply to a GET that asks for it, and the creator isn't counted |
 
@@ -117,7 +117,6 @@ Left as it is:
 
 | Place | Why |
 | --- | --- |
-| `Guild.edit` with `invites_disabled`, `raid_alerts_disabled`, `discoverable` or `community` | It has the bug `StaleList`: two edits in a row undo each other. Not fixed yet |
 | `Guild.edit_role_positions`, `clone`, and the methods that create channels, emojis and stickers | They write a reply into the cache. This belongs to the copy of the server as a whole |
 | `Member.add_roles` and `remove_roles` | By default they send one request per role. With `atomic=False` they use the cached roles, as documented |
 | `Thread.edit(pinned=...)`, `ForumChannel.edit(require_tag=...)`, `Member.edit(bypass_verification=...)`, `Message.edit(suppress=...)` | They send all flags, but this is the only one that the library can change back and forth |

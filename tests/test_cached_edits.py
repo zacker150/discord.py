@@ -337,6 +337,88 @@ async def test_turns_leave_nothing_behind():
     assert not discord.utils._edit_locks
 
 
+@pytest.mark.asyncio
+async def test_features_of_a_guild_add_up_before_the_events_arrive():
+    w = World(guild={'features': ['NEWS', 'RAID_ALERTS_DISABLED']})
+    await w.guild.edit(invites_disabled=True)
+    await w.guild.edit(raid_alerts_disabled=False)
+    w.discord.change('guild', features=w.discord.guild['features'] + ['COMMUNITY'])  # By somebody else
+    edited = await w.guild.edit(discoverable=True)
+    after = ['COMMUNITY', 'DISCOVERABLE', 'INVITES_DISABLED', 'NEWS']
+    assert sorted(w.discord.guild['features']) == sorted(edited.features) == after
+    w.discord.deliver()
+    assert sorted(w.guild.features) == after
+    await w.guild.edit(community=False, discoverable=False, invites_disabled=False, raid_alerts_disabled=True)
+    assert sorted(w.discord.guild['features']) == ['NEWS', 'RAID_ALERTS_DISABLED']
+
+
+@pytest.mark.asyncio
+async def test_edits_of_the_features_of_a_guild_take_turns():
+    w = World(steps=True)
+    calls = [w.guild.edit(invites_disabled=True), w.guild.edit(raid_alerts_disabled=True), w.guild.edit(name='new')]
+    calls = [asyncio.ensure_future(call) for call in calls]
+    await settle()
+    # An edit without features neither waits nor reads
+    assert [request.name for request in w.discord.requests] == ['get guild', 'edit guild']
+    await finish(w)
+    await asyncio.gather(*calls)
+    assert sorted(w.discord.guild['features']) == ['INVITES_DISABLED', 'RAID_ALERTS_DISABLED']
+    assert w.discord.guild['name'] == 'new'
+
+
+@pytest.mark.asyncio
+async def test_edit_of_the_features_of_a_guild_reads_after_the_reply_to_the_one_before():
+    """Also if one of the calls is on a fetched object of the same guild."""
+    w = World(steps=True)
+    fetched = discord.Guild(data=w.discord.sent_guild(), state=w.state)
+    first, read = await w.start(w.guild.edit(invites_disabled=True))
+    second, _ = await w.start(fetched.edit(raid_alerts_disabled=True))
+    await read.handle()
+    await read.reply()
+    edit = w.discord.requests[-1]
+    for step in (edit.handle, edit.reply):
+        assert [request.name for request in w.discord.requests] == ['get guild', 'edit guild']
+        await step()
+    assert [request.name for request in w.discord.requests] == ['get guild', 'edit guild', 'get guild']
+    w.discord.requests = w.discord.requests[-1:]
+    await finish(w)
+    await asyncio.gather(first, second)
+    assert sorted(w.discord.guild['features']) == ['INVITES_DISABLED', 'RAID_ALERTS_DISABLED']
+
+
+@pytest.mark.asyncio
+async def test_features_of_a_guild_are_not_edited_if_the_read_fails():
+    w = World(steps=True)
+    task, read = await w.start(w.guild.edit(invites_disabled=True))
+    await read.refuse()
+    assert w.discord.requests == [read]
+    with pytest.raises(discord.DiscordServerError):
+        await task
+
+
+@pytest.mark.asyncio
+async def test_edit_of_a_guild_sends_each_feature_once_and_the_reason():
+    w = World(guild={'features': ['INVITES_DISABLED', 'NEWS']})
+    await w.guild.edit(invites_disabled=True, reason='raid')
+    sent = w.discord.requests[-1].sent
+    assert sorted(sent['features']) == ['INVITES_DISABLED', 'NEWS']
+    assert sent['reason'] == 'raid'
+    await w.guild.edit(name='new', reason='other')
+    assert w.discord.requests[-1].sent == dict(name='new', reason='other')
+
+
+@pytest.mark.asyncio
+async def test_guild_becomes_a_community_only_with_its_channels():
+    w = World()
+    channel = w.guild.get_channel(20)
+    with pytest.raises(ValueError):
+        await w.guild.edit(community=True, rules_channel=channel)
+    assert not w.discord.requests
+    await w.guild.edit(community=True, rules_channel=channel, public_updates_channel=channel)
+    assert w.discord.guild['features'] == ['COMMUNITY']
+    assert w.discord.guild['rules_channel_id'] == w.discord.guild['public_updates_channel_id'] == 20
+
+
 def votes(poll):
     return [answer.vote_count for answer in poll.answers]
 

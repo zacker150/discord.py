@@ -278,8 +278,11 @@ wrong. **Fakes:** only MESSAGE_UPDATE has the microseconds. The reply to an edit
 | A new tag of a forum | CHANNEL_UPDATE | 8 of 8, by 9 to 68 ms | - |
 | Name of a scheduled event | GUILD_SCHEDULED_EVENT_UPDATE | 23 of 24, by 1 to 223 ms | 1, by 2 ms |
 
-A GET right after the reply had the change: 24 of 24 for tags, 24 of 24 for messages. Pinning a message that is pinned brings no event
-(8 of 8).
+A GET right after the reply had the change: 24 of 24 for tags, 24 of 24 for messages, and 10 of 10 for the AFK timeout of a server.
+Pinning a message that is pinned brings no event (8 of 8).
+
+The `features` of a server couldn't be measured. In a server that isn't a Community, Discord refuses `INVITES_DISABLED` with 403 (code
+50001, Missing Access), also for an administrator, and ignores `RAID_ALERTS_DISABLED` without an error.
 
 **What it means:** both orders happen, even one edit at a time. Mostly, the gateway has told the change before the reply does, and can
 have told a newer one too. So a reply must not overwrite the copy blindly. And nothing may rely on the event being there already.

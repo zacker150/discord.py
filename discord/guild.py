@@ -2311,39 +2311,19 @@ class Guild(Hashable):
 
             fields['system_channel_flags'] = system_channel_flags.value
 
-        if any(feat is not MISSING for feat in (community, discoverable, invites_disabled, raid_alerts_disabled)):
-            features = set(self.features)
+        if community is not MISSING and community:
+            if 'rules_channel_id' not in fields or 'public_updates_channel_id' not in fields:
+                raise ValueError(
+                    'community field requires both rules_channel and public_updates_channel fields to be provided'
+                )
 
-            if community is not MISSING:
-                if community:
-                    if 'rules_channel_id' in fields and 'public_updates_channel_id' in fields:
-                        features.add('COMMUNITY')
-                    else:
-                        raise ValueError(
-                            'community field requires both rules_channel and public_updates_channel fields to be provided'
-                        )
-                else:
-                    features.discard('COMMUNITY')
-
-            if discoverable is not MISSING:
-                if discoverable:
-                    features.add('DISCOVERABLE')
-                else:
-                    features.discard('DISCOVERABLE')
-
-            if invites_disabled is not MISSING:
-                if invites_disabled:
-                    features.add('INVITES_DISABLED')
-                else:
-                    features.discard('INVITES_DISABLED')
-
-            if raid_alerts_disabled is not MISSING:
-                if raid_alerts_disabled:
-                    features.add('RAID_ALERTS_DISABLED')
-                else:
-                    features.discard('RAID_ALERTS_DISABLED')
-
-            fields['features'] = list(features)
+        features: Dict[GuildFeature, bool] = {
+            'COMMUNITY': community,
+            'DISCOVERABLE': discoverable,
+            'INVITES_DISABLED': invites_disabled,
+            'RAID_ALERTS_DISABLED': raid_alerts_disabled,
+        }
+        features = {feature: enabled for feature, enabled in features.items() if enabled is not MISSING}
 
         if premium_progress_bar_enabled is not MISSING:
             fields['premium_progress_bar_enabled'] = premium_progress_bar_enabled
@@ -2387,7 +2367,16 @@ class Guild(Hashable):
         if incident_actions_payload:
             await http.edit_incident_actions(self.id, payload=incident_actions_payload)
 
-        data = await http.edit_guild(self.id, reason=reason, **fields)
+        if features:
+            async with utils._edit_turn(self.id):
+                # The cached features don't have the last edit until its event arrives
+                current = await http.get_guild(self.id, with_counts=False)
+                kept = [feature for feature in current['features'] if feature not in features]
+                fields['features'] = kept + [feature for feature, enabled in features.items() if enabled]
+                data = await http.edit_guild(self.id, reason=reason, **fields)
+        else:
+            data = await http.edit_guild(self.id, reason=reason, **fields)
+
         return Guild(data=data, state=self._state)
 
     async def fetch_channels(self) -> Sequence[GuildChannel]:

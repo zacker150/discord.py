@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import collections
 import copy
+import functools
 
 import discord
 from fakes import payloads
@@ -48,8 +49,9 @@ def scheduled_event(**fields):
 
 
 class Request:
-    def __init__(self, name):
+    def __init__(self, name, sent):
         self.name = name
+        self.sent = sent
         self.handled = asyncio.get_running_loop().create_future()
         self.replied = asyncio.get_running_loop().create_future()
 
@@ -70,6 +72,18 @@ class _Response:
     status, reason = 500, 'Internal Server Error'
 
 
+@functools.cache
+def _payloads():
+    """The message, post, forum and guild of a new world. Their checks take longer than most tests."""
+    base = dict(guild_id=str(GUILD))
+    return (
+        payloads.message(MESSAGE, channel_id=str(TEXT), author=payloads.user(BOT, bot=True), **base),
+        payloads.thread(POST, parent_id=str(FORUM), applied_tags=[], flags=0, **base),
+        payloads.channel(FORUM, type=15, available_tags=[forum_tag(i) for i in range(1, 7)], **base),
+        payloads.guild(GUILD, channels=[payloads.channel(TEXT)], members=[payloads.member(BOT), payloads.member(2)]),
+    )
+
+
 class Discord:
     """It stands in for the HTTPClient of the library."""
 
@@ -78,10 +92,7 @@ class Discord:
         self.state = client._connection
         self.requests = []
         self.events = collections.deque()
-        base = dict(guild_id=str(GUILD))
-        self.message = payloads.message(MESSAGE, channel_id=str(TEXT), author=payloads.user(BOT, bot=True), **base)
-        self.post = payloads.thread(POST, parent_id=str(FORUM), applied_tags=[], flags=0, **base)
-        self.forum = payloads.channel(FORUM, type=15, available_tags=[forum_tag(i) for i in range(1, 7)], **base)
+        self.message, self.post, self.forum, self.guild = copy.deepcopy(_payloads())
         self.new_ids = iter(range(1000, 2000))
         self.event_fields = {}
 
@@ -94,8 +105,8 @@ class Discord:
             name, data = self.events.popleft()
             getattr(self.state, 'parse_' + name)(data)
 
-    async def _request(self, name, work):
-        request = Request(name)
+    async def _request(self, name, work, sent=None):
+        request = Request(name, sent)
         self.requests.append(request)
         if self.steps:
             await request.handled
@@ -105,10 +116,11 @@ class Discord:
         return result
 
     def change(self, kind, **fields):
-        """Something about the message, post or forum changes. The event has all of it."""
+        """Something about the message, post, forum or guild changes. The event has all of it."""
         data = getattr(self, kind)
         data.update(copy.deepcopy(fields))
-        self.emit({'message': 'message_update', 'post': 'thread_update', 'forum': 'channel_update'}[kind], data)
+        names = dict(message='message_update', post='thread_update', forum='channel_update', guild='guild_update')
+        self.emit(names[kind], self.sent_guild() if kind == 'guild' else data)
         return data
 
     # What the library calls
@@ -160,6 +172,22 @@ class Discord:
     def edit_channel(self, channel_id, reason=None, **fields):
         return self._request('edit channel', lambda: self._edit_channel(channel_id, fields))
 
+    def sent_guild(self):
+        """Only the event of a login has everything that is in a guild."""
+        login_only = ('channels', 'threads', 'members', 'presences', 'voice_states', 'stage_instances')
+        login_only += ('guild_scheduled_events', 'soundboard_sounds', 'joined_at', 'large', 'unavailable', 'member_count')
+        return {key: value for key, value in self.guild.items() if key not in login_only}
+
+    def get_guild(self, guild_id, *, with_counts=True):
+        return self._request('get guild', self.sent_guild)
+
+    def edit_guild(self, guild_id, *, reason=None, **fields):
+        def work():
+            self.change('guild', **fields)
+            return self.sent_guild()
+
+        return self._request('edit guild', work, dict(fields, reason=reason))
+
     def _edit_channel(self, channel_id, fields):
         for tag in fields.get('available_tags', []):
             tag.setdefault('id', str(next(self.new_ids)))
@@ -170,7 +198,7 @@ class Discord:
 class World:
     """A client with one guild that has a text channel with one message, and a forum with one post. All are cached."""
 
-    def __init__(self, steps=False, message={}, post={}, events=(), **options):
+    def __init__(self, steps=False, message={}, post={}, guild={}, events=(), **options):
         self.client = discord.Client(**{'intents': discord.Intents.all(), **options})
         self.state = self.client._connection
         self.dispatched = []
@@ -178,20 +206,14 @@ class World:
         self.discord = Discord(self.client, steps)
         self.discord.message.update(message)
         self.discord.post.update(post)
+        self.discord.guild.update(copy.deepcopy(guild))
         self.state.http = self.discord
         self.state.user = discord.ClientUser(state=self.state, data=payloads.user(BOT, bot=True))
-        text = payloads.channel(TEXT)
-        forum = {k: v for k, v in self.discord.forum.items() if k != 'guild_id'}
-        post = {k: v for k, v in self.discord.post.items() if k != 'guild_id'}
-        self.state.parse_guild_create(
-            payloads.guild(
-                GUILD,
-                channels=[text, forum],
-                threads=[post],
-                members=[payloads.member(BOT), payloads.member(2)],
-                guild_scheduled_events=list(events),
-            )
-        )
+        guild = self.discord.guild
+        guild['channels'].append({k: v for k, v in self.discord.forum.items() if k != 'guild_id'})
+        guild['threads'].append({k: v for k, v in self.discord.post.items() if k != 'guild_id'})
+        guild['guild_scheduled_events'].extend(events)
+        self.state.parse_guild_create(copy.deepcopy(guild))
         self.state.parse_message_create(copy.deepcopy(self.discord.message))
         self.guild = self.client.get_guild(GUILD)
         self.message = self.state._get_message(MESSAGE)
