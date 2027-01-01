@@ -71,9 +71,9 @@ class World:
     def __init__(self, first):
         self.client = discord.Client(intents=discord.Intents.none())
         self.tree = app_commands.CommandTree(self.client)
-        self.group = app_commands.Group(name='all', description='...')
+        self.group = app_commands.Group(name='all', description='0')
         for name in STRINGS:
-            self.group.add_command(app_commands.Command(name=name, description='...', callback=nothing))
+            self.group.add_command(app_commands.Command(name=name, description='0', callback=nothing))
         self.tree.add_command(self.group)
         self.tree._http.bulk_upsert_global_commands = self.upload
         self.translators = {name: Translator(self, name) for name in 'AB'}
@@ -130,7 +130,10 @@ class World:
         options = [option for option in group['options'] if option['name'] in STRINGS]
         names = {option.get('name_localizations', {}).get('de') for option in options} - {None}
         assert len(names) <= 1, 'two translators'
-        self.seen[f'sync {number}'] = f'sends {names.pop() if names else "none"}'
+        extra = {option['name'] for option in group['options']} - set(STRINGS)
+        texts = [group['description'], *(option['description'] for option in options), *(extra or {'0'})]
+        assert len(set(texts)) == 1, 'two states of the commands'
+        self.seen[f'sync {number}'] = f'sends {names.pop() if names else "none"} {texts[0]}'
         self.uploads[number] = asyncio.get_running_loop().create_future()
         await self.uploads[number]
         return []
@@ -233,8 +236,15 @@ class World:
                 future.set_exception(ValueError())
         elif what == 'upload arrives':
             self.uploads.pop(args[0]).set_result(None)
-        elif what == 'group changes':
-            self.group.add_command(app_commands.Command(name='three', description='...', callback=nothing))
+        elif what == 'commands change':
+            text = str(args[0])
+            for command in (self.group, *self.group.commands):
+                if command.name in ('all', *STRINGS):
+                    command.description = text
+                else:
+                    self.group.remove_command(command.name)
+            if args[0]:
+                self.group.add_command(app_commands.Command(name=text, description=text, callback=nothing))
         else:
             raise ValueError(what)
         await settle()
@@ -272,7 +282,7 @@ async def replay(line):
     await asyncio.gather(*world.tasks, return_exceptions=True)
 
 
-@pytest.mark.parametrize('part', range(10))
+@pytest.mark.parametrize('part', range(12))
 def test_library_does_what_the_model_does(part):
-    for line in TRACES[part::10]:
+    for line in TRACES[part::12]:
         run(replay(line))

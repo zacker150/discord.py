@@ -2,7 +2,8 @@
 
 usage: python traces.py <command that runs TLC> [--count 150] [--seed 1] [--out traces.txt]
 
-TLC picks each step at random among those that the model allows (-simulate). Traces.cfg has the setup. The file has one
+TLC picks each step at random among those that the model allows (-simulate). Traces.cfg and TracesSync.cfg have the setups:
+everything, and mostly syncs while the commands change. --count is for the first one, and the second one gets half of that. The file has one
 line per behavior: the translator that is installed at the start, and the steps. A step is what happens, and what can be
 seen in the library after it, as far as that has changed. Nothing is computed here that TLC did not write.
 """
@@ -20,7 +21,8 @@ HERE = pathlib.Path(__file__).resolve().parent
 
 
 def parse(text):
-    """A record of TLA+ as a dict. Functions from 1 to n are tuples, and so lists."""
+    """A record of TLA+ as a dict. Functions from 1 to n are tuples, and so lists. So are sets, which only have numbers."""
+    text = re.sub(r'\{([\d, ]*)\}', r'<<\1>>', text)
     text = text.replace('<<', '\1').replace('>>', '\2').replace('[', '{').replace(']', '}')
     text = text.replace('\1', '[').replace('\2', ']')
     text = re.sub(r'(\w+) \|->', r'"\1":', text)
@@ -53,7 +55,8 @@ def view(state, before, failing):
         if k['pc'] == 'read':
             seen[f'sync {y}'] = f'asks {k["tr"]} {3 - k["left"]}'
         elif k['pc'] == 'send':
-            seen[f'sync {y}'] = f'sends {k["tr"]}'
+            # what the commands said: 0 at the start, and a new number for each change that doesn't take the last one back
+            seen[f'sync {y}'] = f'sends {k["tr"]} {" ".join(map(str, k["seen"]))}'
         elif k['pc'] != 'idle':
             seen[f'sync {y}'] = k['pc']
     return seen
@@ -90,7 +93,7 @@ def what_happened(old, new):
     if new['readies'] > old['readies']:
         return ['ready']
     if new['changes'] > old['changes']:
-        return ['group changes']
+        return ['commands change', new['tree']]
     for y, (a, b) in enumerate(zip(old['sync'], new['sync']), 1):
         if a == b:
             continue
@@ -132,20 +135,22 @@ if __name__ == '__main__':
     parser.add_argument('--seed', type=int, default=1)
     parser.add_argument('--out', default=str(HERE / 'traces.txt'))
     options = parser.parse_args()
-    with tempfile.TemporaryDirectory() as folder:
-        for name in ('CommandTranslator.tla', 'Traces.cfg'):
-            shutil.copy(HERE / name, folder)
-        target = (pathlib.Path(folder) / 'trace').as_posix()
-        # fmt: off
-        arguments = [
-            '-simulate', f'num={options.count},file={target}', '-depth', str(options.depth), '-seed', str(options.seed),
-            '-workers', '1', '-config', 'Traces.cfg', 'CommandTranslator.tla',
-        ]
-        # fmt: on
-        subprocess.run(shlex.split(options.command) + arguments, cwd=folder, check=True)
-        files = sorted(
-            pathlib.Path(folder).glob('trace_*'), key=lambda file: [int(n) for n in re.findall(r'\d+', file.name)]
-        )
-        lines = [convert(file.read_text()) for file in files]
+    lines = []
+    for config, count in (('Traces.cfg', options.count), ('TracesSync.cfg', options.count // 2)):
+        with tempfile.TemporaryDirectory() as folder:
+            for name in ('CommandTranslator.tla', config):
+                shutil.copy(HERE / name, folder)
+            target = (pathlib.Path(folder) / 'trace').as_posix()
+            # fmt: off
+            arguments = [
+                '-simulate', f'num={count},file={target}', '-depth', str(options.depth), '-seed', str(options.seed),
+                '-workers', '1', '-config', config, 'CommandTranslator.tla',
+            ]
+            # fmt: on
+            subprocess.run(shlex.split(options.command) + arguments, cwd=folder, check=True)
+            files = sorted(
+                pathlib.Path(folder).glob('trace_*'), key=lambda file: [int(n) for n in re.findall(r'\d+', file.name)]
+            )
+            lines += [convert(file.read_text()) for file in files]
     pathlib.Path(options.out).write_text('\n'.join(lines) + '\n', newline='\n')
     print(f'{len(lines)} behaviors, {sum(len(json.loads(line)[1]) for line in lines)} steps')

@@ -350,6 +350,16 @@ Translators of slash commands:
   instead of a :exc:`RuntimeError`.
 - Allow adding commands to a group and removing them while
   :meth:`app_commands.CommandTree.sync` translates it. ``sync`` ended in a :exc:`RuntimeError`.
+- Upload the commands as they were when :meth:`app_commands.CommandTree.sync` was called, if they
+  change while they are translated. One upload could have the old description with
+  translations of the new one, or a group without its subcommands because its extension was being
+  reloaded. The next sync uploads the changes.
+- Behavior change: :attr:`app_commands.TranslationContext.data` is a copy of the command, group,
+  context menu or parameter during :meth:`app_commands.CommandTree.sync`. Compare names, not
+  objects. If there is a translator, ``sync`` makes the copies with :func:`copy.copy`.
+  A subclass of a command, a group or :class:`app_commands.CommandTree` for which that fails has to
+  define ``__copy__``. Overrides of ``to_dict`` and ``get_translated_payload`` then get a copy of
+  the tree, too.
 - Use a translator that is empty, such as a subclass of :class:`dict`. It was treated as none.
 
 Cached messages, threads and events:

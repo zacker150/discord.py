@@ -41,10 +41,12 @@ from typing import (
     Sequence,
     Set,
     Tuple,
+    TypeVar,
     Union,
     overload,
 )
 from collections import Counter
+from copy import copy as shallow_copy
 
 
 from .namespace import Namespace, ResolveKey
@@ -80,6 +82,8 @@ if TYPE_CHECKING:
         Coroutine[Any, Any, Any],
     ]
 
+_AnyCommandT = TypeVar('_AnyCommandT', bound=Union[Command, Group, ContextMenu])
+
 __all__ = ('CommandTree',)
 
 _log = logging.getLogger(__name__)
@@ -109,6 +113,21 @@ def _retrieve_guild_ids(
     if guild is None:
         return None
     return {guild.id}
+
+
+def _copy_for_sync(command: _AnyCommandT) -> _AnyCommandT:
+    """A copy with what the upload needs, which changes of the command and of its subcommands don't reach."""
+    copy = shallow_copy(command)
+    # Decorators such as guild_only() change these two in place
+    copy.allowed_contexts = shallow_copy(command.allowed_contexts)
+    copy.allowed_installs = shallow_copy(command.allowed_installs)
+    if isinstance(copy, Group):
+        copy._children = {name: _copy_for_sync(child) for name, child in copy._children.items()}
+        for child in copy._children.values():
+            child.parent = copy
+    elif isinstance(copy, Command):
+        copy._params = {name: shallow_copy(param) for name, param in copy._params.items()}
+    return copy
 
 
 class CommandTree(Generic[ClientT]):
@@ -1115,7 +1134,8 @@ class CommandTree(Generic[ClientT]):
 
         This also runs the translator to get the translated strings necessary for
         feeding back into Discord. If the translator is replaced meanwhile, the new one translates
-        all of them again.
+        all of them again. The upload has the commands as they were when this was called, even if
+        they change meanwhile.
 
         This must be called for the application commands to show up.
 
@@ -1154,7 +1174,13 @@ class CommandTree(Generic[ClientT]):
 
         removed = self._state._closing_removed_translator and self.client._is_closing()
         if self.translator is not None or removed:
-            payload = await self._translate(commands)
+            # The translator can take long, and the bot can change the commands meanwhile
+            commands = [_copy_for_sync(command) for command in commands]
+            # Each command asks the tree for these two
+            defaults = shallow_copy(self)
+            defaults.allowed_contexts = shallow_copy(self.allowed_contexts)
+            defaults.allowed_installs = shallow_copy(self.allowed_installs)
+            payload = await self._translate(commands, defaults)
         else:
             payload = [command.to_dict(self) for command in commands]
 
@@ -1170,7 +1196,9 @@ class CommandTree(Generic[ClientT]):
 
         return [AppCommand(data=d, state=self._state) for d in data]
 
-    async def _translate(self, commands: List[Union[Command[Any, ..., Any], Group, ContextMenu]]) -> List[Dict[str, Any]]:
+    async def _translate(
+        self, commands: List[Union[Command[Any, ..., Any], Group, ContextMenu]], defaults: CommandTree[ClientT]
+    ) -> List[Dict[str, Any]]:
         state = self._state
         while (translator := self.translator) is not None:
             # A subclass can override the property, so it doesn't tell whether something has changed
@@ -1181,7 +1209,7 @@ class CommandTree(Generic[ClientT]):
                 return state._translator is installed and state._translator_decided == number
 
             try:
-                payload = [await command.get_translated_payload(self, translator) for command in commands]
+                payload = [await command.get_translated_payload(defaults, translator) for command in commands]
             except TranslationError:
                 if in_use():
                     raise
