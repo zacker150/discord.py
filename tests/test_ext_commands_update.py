@@ -1492,3 +1492,157 @@ def test_removing_a_command_takes_away_old_aliases_after_an_update_of_its_group(
     assert set(group.all_commands) == {'child', 'old'}
     group.remove_command('child')
     assert not group.all_commands
+
+
+@pytest.mark.parametrize('kind', KINDS)
+def test_update_keeps_earlier_updates(kind):
+    @kind(name='command', help='help', usage='usage')
+    async def command(ctx):
+        ...
+
+    command.update(help='new', hidden=True)
+    command.update(brief='new')
+    command.update(usage=None)
+    assert (command.help, command.hidden, command.brief, command.usage) == ('new', True, 'new', None)
+    copy = command.copy()
+    assert (copy.help, copy.hidden, copy.brief, copy.usage) == ('new', True, 'new', None)
+    copy.update(hidden=False)
+    command.update()
+    assert command.hidden and not copy.hidden
+
+
+@pytest.mark.parametrize('kind', KINDS)
+def test_update_does_not_bring_back_a_refused_one(kind):
+    @kind()
+    async def command(ctx):
+        ...
+
+    with pytest.raises(TypeError):
+        command.update(hidden=True, cooldown='not a cooldown')
+    command.update(help='new')
+    assert not command.hidden
+
+
+def test_second_update_keeps_a_new_name_and_new_guilds_of_a_group():
+    bot = commands.Bot('!', intents=discord.Intents.none(), help_command=None)
+
+    @bot.hybrid_group(name='old', fallback='get', case_insensitive=True)
+    async def group(ctx):
+        ...
+
+    @group.command()
+    async def child(ctx):
+        ...
+
+    group.update(name='new', guild_ids=[10], fallback='show', case_insensitive=False)
+    group.update(description='text')
+    assert bot.remove_command('old') is group
+    bot.add_command(group)
+    (slash,) = bot.tree.get_commands(guild=discord.Object(10))
+    assert (slash.name, slash.description) == ('new', 'text')
+    assert {command.name for command in slash.commands} == {'show', 'child'}
+    assert group.get_command('CHILD') is None
+    assert not bot.tree.get_commands()
+
+
+def test_second_update_keeps_the_slash_command_off():
+    @commands.hybrid_command()
+    async def command(ctx):
+        ...
+
+    command.update(with_app_command=False)
+    command.update(help='new')
+    assert command.app_command is None
+
+
+@pytest.mark.asyncio
+async def test_updates_of_a_cog_class_are_in_its_instances():
+    class Tags(commands.Cog):
+        @commands.hybrid_group(fallback='get')
+        async def tag(self, ctx):
+            ...
+
+        @tag.command(aliases=['plus'])
+        async def add(self, ctx):
+            ...
+
+        @tag.group(fallback='show')
+        async def sub(self, ctx):
+            ...
+
+        @sub.command()
+        async def leaf(self, ctx):
+            ...
+
+        @commands.hybrid_command()
+        async def alone(self, ctx):
+            ...
+
+    old = Tags()
+    others = {old.sub.app_command, Tags.sub.app_command}
+    Tags.add.update(name=app_commands.locale_str('create'), aliases=['make'])
+    Tags.leaf.update(name=app_commands.locale_str('deep'))
+    Tags.tag.update(name='label', description='Labels')
+    Tags.alone.update(name='single')
+    for _ in range(2):  # the second instance must not get anything from the first one
+        bot, cog = commands.Bot('!', intents=discord.Intents.none(), help_command=None), Tags()
+        await bot.add_cog(cog)
+        assert set(bot.all_commands) == {'label', 'single'}
+        assert set(cog.tag.all_commands) == {'create', 'make', 'sub'}
+        label, single = sorted(bot.tree.get_commands(), key=lambda command: command.name)
+        assert (label.name, label.description, single.name) == ('label', 'Labels', 'single')
+        sub = cog.sub.app_command
+        assert {child.name: child.wrapped for child in label.commands} == {'get': cog.tag, 'create': cog.add, 'sub': cog.sub}
+        assert {child.name: child.wrapped for child in sub.commands} == {'show': cog.sub, 'deep': cog.leaf}
+        assert {child.binding for child in label.walk_commands() if child is not sub} == {cog}
+        for command in (cog.add, cog.sub, cog.leaf):
+            slash = command.app_command
+            assert slash is slash.parent.get_command(command.name) and slash.parent is command.parent.app_command
+        assert [command.app_command._locale_name.message for command in (cog.add, cog.leaf)] == ['create', 'deep']
+        assert sub not in others
+        others.add(sub)
+    assert set(old.tag.all_commands) == {'add', 'plus', 'sub'}
+    for group in (old.tag, Tags.tag):  # in the class until it is added again
+        assert {child.name for child in group.app_command.walk_commands()} == {'get', 'add', 'sub', 'show', 'leaf'}
+
+
+@pytest.mark.parametrize('ending', [None, '-DE'], ids=['str', 'locale_str'])
+@pytest.mark.asyncio
+async def test_new_names_in_a_cog_class_are_translated(ending):
+    """A subcommand that wasn't renamed is translated, too."""
+
+    class Tags(commands.Cog):
+        @commands.hybrid_group(fallback='get')
+        async def tag(self, ctx):
+            ...
+
+        @tag.command()
+        async def add(self, ctx):
+            ...
+
+        @tag.group(fallback='show')
+        async def sub(self, ctx):
+            ...
+
+        @sub.command()
+        async def leaf(self, ctx):
+            ...
+
+        @sub.command()
+        async def other(self, ctx):
+            ...
+
+    def new(name):
+        return name if ending is None else app_commands.locale_str(name, ending=ending)
+
+    Tags.tag.update(name=new('label'))
+    Tags.add.update(name=new('create'))
+    Tags.sub.update(name=new('under'), fallback=new('print'))
+    Tags.leaf.update(name=new('deep'))
+    renamed = ['label', 'label create', 'label under', 'label under print', 'label under deep']
+    expected = {path: path.split()[-1] + (ending or '-de') for path in renamed}
+    for _ in range(2):
+        bot = commands.Bot('!', intents=discord.Intents.none(), help_command=None)
+        await bot.add_cog(Tags())
+        names = german_names(await translated(bot, 'label'))
+        assert names == {**expected, 'label get': 'get-de', 'label under other': 'other-de'}

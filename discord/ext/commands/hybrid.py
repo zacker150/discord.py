@@ -378,6 +378,22 @@ def _get_slash_name(command: Any) -> Tuple[str, app_commands.locale_str]:
     return command.name, command._locale_name or app_commands.locale_str(command.name)
 
 
+def _with_new_names(group: app_commands.Group, fallback: Optional[str]) -> Dict[str, Any]:
+    """The children of the slash group of a hybrid group, for a copy of the hybrid group."""
+    children: Dict[str, Any] = {}
+    for name, child in group._children.items():
+        command = getattr(child, 'wrapped', None)
+        # The fallback wraps the group itself
+        if command and name != fallback:
+            # Command.update can have given it a new name, which only waits in this group
+            child = shallow_copy(child)
+            child.name, child._locale_name = _get_slash_name(command)
+            if isinstance(child, app_commands.Group):
+                child._children = _with_new_names(child, command.fallback)
+        children[child.name] = child
+    return children
+
+
 class HybridAppCommand(discord.app_commands.Command[CogT, P, T]):
     __commands_is_hybrid_app_command__: ClassVar[bool] = True
 
@@ -923,7 +939,7 @@ class HybridGroup(Group[CogT, P, T]):
         if copy.app_command and self.app_command:
             # This is a very lazy copy because the CogMeta will properly copy it
             # with bindings and all later
-            copy.app_command._children = self.app_command._children.copy()
+            copy.app_command._children = _with_new_names(self.app_command, self.fallback)
 
         # Ensure the copy's fallback wraps the copy
         if copy._fallback_command and self._fallback_command:

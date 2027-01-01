@@ -28,7 +28,7 @@ CONSTANTS
 
 VARIABLES
   kind, place, setting, other,   \* chosen at the start
-  made,     \* what the command was created with
+  made,     \* what the command was created with. With the fix for Forgets, updates are added to it
   c,        \* the command object
   text,     \* what each name leads to as a text command: "free", "c" or "other"
   first,    \* the name that "c" was added by, or None while it is not added. The other names are aliases
@@ -68,6 +68,8 @@ Fits(args) ==
 
 \* The kwargs of the command, with new ones on top
 Merge(old, args) == [k \in DOMAIN old |-> IF Given(args, k) THEN args[k] ELSE old[k]]
+\* What the next update starts from. A decorator below @command is no kwarg, and stays on the callback.
+Remembered(args) == [Merge(made, args) EXCEPT !.setting = IF made.setting = "below" THEN made.setting ELSE @]
 
 ---------------------------------------------------------------------------
 (* The steps of the library *)
@@ -147,7 +149,7 @@ Update(args) ==
      IN /\ c' = u.cmd
         /\ same' = (u.same /\ sent # NoHalf)
         /\ sent' = Follow(same', u.cmd.half)
-  /\ made' = IF "Forgets" \in Fixed THEN Merge(made, args) ELSE made
+  /\ made' = IF "Forgets" \in Fixed THEN Remembered(args) ELSE made
   /\ want' = Wanted(args)
   /\ UNCHANGED <<kind, place, setting, other, text, first, run, as, keys, wrong>>
 
