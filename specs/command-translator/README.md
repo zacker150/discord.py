@@ -5,7 +5,7 @@ its `load()`, installs it and calls `unload()` of the one before it. `CommandTre
 every string and uploads the commands to Discord. `Client.close` calls `unload()` of the installed one.
 
 `load()`, `unload()` and `translate()` are code of the bot. They can take any time, raise, be cancelled, and call the
-library again. This folder holds a TLA+ model of what can happen meanwhile, and the 8 bugs that it shows in the library at
+library again. This folder holds a TLA+ model of what can happen meanwhile, and the 9 bugs that it shows in the library at
 69436263, called the original library here. A pull request of its own fixes each bug.
 
 | File | Content |
@@ -25,6 +25,8 @@ library again. This folder holds a TLA+ model of what can happen meanwhile, and 
   and wait for it.
 - `Client.close` in its steps: voice, the translator, the sockets. A cancel can hit it in each step that the translator
   depends on. `Client.clear` opens the client again.
+- A `close()` with `asyncio.eager_task_factory` (`Eager`). Its task runs inside `create_task()` until it first waits for
+  something, and nothing else runs meanwhile (`Alone`).
 - `CommandTree.sync`, one string after another, several at once, with the order in which the uploads reach Discord.
 - A command group that changes while a sync reads it.
 
@@ -64,6 +66,7 @@ Lines are those of the original library. All were reproduced with the real libra
 | CloseKeepsIt | The client that is opened again has an unloaded translator, and the next `close()` unloads it again | `close()`, `clear()`, `start()` | `state.py` 344-345 | medium | `close()` removes the translator, like `set_translator(None)` | CloseLeavesNothing, UnloadedOnce |
 | SetWhileClosing | A translator is loaded and never unloaded | `set_translator()` while the client closes, after the translator's step | `tree.py` 1096 | low | don't load it | CloseLeavesNothing |
 | CancelledClose | The translator is never unloaded | the closing is cancelled while it disconnects from voice, for example at the end of `asyncio.run()` | `state.py` 337-345 | low | a `finally` | CloseLeavesNothing |
+| EagerClose | A translator that is set by `unload()` during `close()` stays installed and loaded. `is_closed()` is false there, and a cleanup that calls `close()` begins to close again | `asyncio.eager_task_factory`, and a cleanup that calls the library before it waits for anything | `client.py` 902 | low | the closing task stores itself as `_closing_task` before the first cleanup | CloseLeavesNothing |
 | SyncMixes | Some commands are uploaded without translations, and `sync()` reports success | the translator is replaced while `sync()` translates | `tree.py` 1141-1145 | medium | translate again with the new one, or raise `TranslationError` if there is none, also if the sync begins while the client closes | SyncIsWhole, SyncKeepsTranslations |
 | GroupChanges | `sync()` raises `RuntimeError: dictionary changed size during iteration` | a command is added to a group or removed while `sync()` translates it | `commands.py` 1751 | low | go through a copy of the list | SyncNeverBreaks |
 
@@ -121,6 +124,8 @@ Each has a config that shows it.
 
 Outside the model: a `translate()` that always sets a translator makes `sync()` start again forever. One translator in two clients is loaded by both, each `unload()` included. A `load()` or `unload()` that waits
 for another task is covered only if that task does nothing but call `set_translator` or `close`.
+Without the fix of EagerClose, a cleanup that calls `close()` begins another closing. The model leaves that out. The tests cover
+it.
 
 ## Configs
 
@@ -134,6 +139,7 @@ TLC with 4 workers. State counts of failing runs vary a little, because TLC stop
 | TwoSyncs | the same with two syncs, only safety | no error | 5,639,759 |
 | MoreCalls | 4 calls, one `close()`, only safety | no error | 1,800,802 |
 | MoreTranslators | 3 translators | no error | 492,858 |
+| Eager | the main config with `asyncio.eager_task_factory` | no error | 138,033 |
 | MoreFaults | 3 faults | no error | 193,471 |
 | AsWritten | none of the fixes | InstalledIsLoaded violated | 17 |
 | UnloadedStays | every other bug fixed | InstalledIsLoaded violated | 202 |
@@ -148,6 +154,7 @@ TLC with 4 workers. State counts of failing runs vary a little, because TLC stop
 | CloseKeepsItTwice | every other bug fixed | UnloadedOnce violated | 860 |
 | SetWhileClosing | every other bug fixed | CloseLeavesNothing violated | 49,902 |
 | CancelledClose | every other bug fixed | CloseLeavesNothing violated | 2,911 |
+| EagerClose | every other bug fixed, with `asyncio.eager_task_factory` | CloseLeavesNothing violated | 13,025 |
 | SyncMixes | every other bug fixed | SyncIsWhole violated | 3,048 |
 | SyncAfterClose | every other bug fixed | SyncKeepsTranslations violated | 974 |
 | GroupChanges | every other bug fixed | SyncNeverBreaks violated | 442 |
@@ -160,7 +167,8 @@ TLC with 4 workers. State counts of failing runs vary a little, because TLC stop
 | LimitSyncDuringReload | every bug fixed | LimitSyncDuringReload violated | 121 |
 
 In the configs without an error every action is taken, except those that the config rules out: syncs in the ones without
-syncs, `GetLock` and `SyncWakes`, which belong to the mutants, and `Reopen` in those with one `close()`.
+syncs, `GetLock` and `SyncWakes`, which belong to the mutants, `Reopen` in those with one `close()`, and `CloserWaits`, which
+only `EagerClose` takes: with its fix there is no such moment.
 
 `Calls` in a config counts the `set_translator` calls plus one for the step of each `close()`. `MoreCalls` has one more than
 the main config and finds nothing else.

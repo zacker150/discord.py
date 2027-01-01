@@ -661,6 +661,8 @@ class AutoShardedClient(Client):
             return await asyncio.shield(self._closing_task)
 
         async def _close():
+            # With asyncio.eager_task_factory the cleanups run before create_task() returns
+            self._closing_task = asyncio.current_task()
             try:
                 await self._connection.close()
             finally:

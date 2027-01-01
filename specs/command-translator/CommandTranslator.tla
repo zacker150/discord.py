@@ -13,7 +13,8 @@
 EXTENDS Integers, Sequences, FiniteSets
 
 CONSTANTS Fixed, Break, Translators, Calls, Syncs, MaxFaults, MaxCloses,
-          MaxGroupChanges, Strings
+          MaxGroupChanges, Strings,
+          Eager         \* the program uses asyncio.eager_task_factory
 
 None == "none"
 Ids == 1..Calls
@@ -28,6 +29,8 @@ VARIABLE s
    client     "open", "voice" (closing, disconnects from voice), "unload"
               (closing, in the translator's step), "rest" (closing, sockets),
               "closed"
+   told       _closing_task is set, if the client closes. Only an eager close()
+              can run before that: see Alone.
    call       the set_translator() calls, and the translator's step of close()
      pc       "none", "lock" (only with Break), "before" (unload() before
               load()), "load", "after" (unload() of what was replaced), "done"
@@ -56,7 +59,12 @@ VARIABLE s
 
 vars == <<s>>
 Fix(b) == b \in Fixed
-Closing == s.client \in {"voice", "unload", "rest"}
+CloseRuns == s.client \in {"voice", "unload", "rest"}
+Closing == CloseRuns /\ s.told          \* Client._is_closing()
+
+(* An eager task begins inside create_task(), and nothing else runs until it
+   waits for something. Only then create_task() returns it. *)
+Alone == CloseRuns /\ ~s.told
 
 NoCall == [pc |-> "none", what |-> "set", target |-> None, old |-> None,
            reload |-> FALSE, out |-> "-", child |-> 0, forClose |-> FALSE,
@@ -68,7 +76,7 @@ Init ==
     s = [installed |-> first, decided |-> 0, n |-> 0,
          live |-> [t \in Translators |-> IF t = first THEN 1 ELSE 0],
          busy |-> [t \in Translators |-> 0],
-         client |-> "open", closes |-> 0, faults |-> 0, changes |-> 0,
+         client |-> "open", told |-> TRUE, closes |-> 0, faults |-> 0, changes |-> 0,
          call |-> [c \in Ids |-> NoCall], sync |-> [y \in Syncs |-> NoSync],
          syncs |-> 0, order |-> [y \in Syncs |-> 0], server |-> 0,
          crashed |-> FALSE, asked |-> FALSE, first |-> first]
@@ -147,6 +155,7 @@ Reserved == MaxCloses - s.closes + (IF s.client = "voice" THEN 1 ELSE 0)
 Begin(t, by) ==
   /\ s.n + Reserved < Calls
   /\ by # 0 => Free(by)
+  /\ Alone => by # 0 /\ s.call[by].inClose
   /\ LET c == s.n + 1
          x == New(s, "set", t, by, by # 0 /\ s.call[by].inClose)
      IN s' = IF t # None /\ Fix("SetWhileClosing") /\ Closing
@@ -161,7 +170,7 @@ SetTranslator  == \E t \in Translators \cup {None} : Begin(t, 0)
 SetInsideHook  == \E t \in Translators \cup {None}, by \in Ids : Begin(t, by)
 
 GetLock ==          \* Break "Lock": one call at a time, the oldest first
-  /\ LockFree(s)
+  /\ ~Alone /\ LockFree(s)
   /\ \E c \in Ids :
        /\ s.call[c].pc = "lock"
        /\ \A d \in 1..(c - 1) : s.call[d].pc # "lock"
@@ -170,6 +179,7 @@ GetLock ==          \* Break "Lock": one call at a time, the oldest first
 (* load() or unload() ends. It waits for what it awaits. *)
 CanEnd(c) ==
   /\ InHook(c)
+  /\ Alone => s.call[c].inClose
   /\ s.call[c].child # 0 => s.call[s.call[c].child].pc = "done"
   /\ s.call[c].forClose => ~Closing
 
@@ -203,7 +213,10 @@ HookFails(c) ==
 
 CloseBegins ==
   /\ s.client = "open" /\ s.closes < MaxCloses
-  /\ s' = [s EXCEPT !.client = "voice", !.closes = @ + 1]
+  /\ s' = [s EXCEPT !.client = "voice", !.closes = @ + 1,
+                     !.told = ~Eager \/ Fix("EagerClose")]
+
+CloserWaits == Alone /\ s' = [s EXCEPT !.told = TRUE]
 
 ToUnload(x) ==
   LET c == x.n + 1
@@ -218,7 +231,7 @@ VoiceEnds ==        \* errors are ignored
 (* The closing task is cancelled while it disconnects from voice, for example
    at the end of asyncio.run(). *)
 VoiceCancelled ==
-  /\ s.client = "voice" /\ s.faults < MaxFaults
+  /\ s.client = "voice" /\ ~Alone /\ s.faults < MaxFaults
   /\ LET x == [s EXCEPT !.faults = @ + 1]
      IN s' = IF Fix("CancelledClose") THEN ToUnload(x) ELSE [x EXCEPT !.client = "rest"]
 
@@ -228,7 +241,7 @@ UnloadStepEnds ==
   /\ s.client = "unload" /\ s.call[CloseCall].pc = "done"
   /\ s' = [s EXCEPT !.client = "rest"]
 
-CloseEnds == s.client = "rest" /\ s' = [s EXCEPT !.client = "closed"]
+CloseEnds == s.client = "rest" /\ s' = [s EXCEPT !.client = "closed", !.told = TRUE]
 
 Reopen == s.client = "closed" /\ s.closes < MaxCloses /\ s' = [s EXCEPT !.client = "open"]
 
@@ -256,7 +269,7 @@ ClosingRemovedIt ==
 
 SyncBegins ==
   \E y \in Syncs :
-    /\ s.sync[y].pc = "idle"
+    /\ ~Alone /\ s.sync[y].pc = "idle"
     /\ LET x == [s EXCEPT !.syncs = @ + 1, !.order[y] = s.syncs + 1]
        IN s' = IF Fix("SyncMixes") /\ s.installed = None /\ ClosingRemovedIt
                THEN [x EXCEPT !.sync[y].pc = "raised"] ELSE Translate(x, y)
@@ -270,24 +283,24 @@ SyncChecks(x, y, pc) ==
   ELSE [x EXCEPT !.sync[y].pc = pc]
 
 SyncTranslates(y) ==    \* translate() returns
-  /\ s.sync[y].pc = "read"
+  /\ ~Alone /\ s.sync[y].pc = "read"
   /\ LET x == [s EXCEPT !.sync[y].left = @ - 1, !.asked = @ \/ (s.sync[y].stale /\ s.sync[y].left < Strings)]
      IN s' = IF s.sync[y].left > 1 THEN x ELSE SyncChecks(x, y, "send")
 
 SyncWakes(y) ==         \* Break "SyncWaits": wait for a translator
-  /\ s.sync[y].pc = "wait" /\ s.installed # None
+  /\ ~Alone /\ s.sync[y].pc = "wait" /\ s.installed # None
   /\ s' = Translate(s, y)
 
 SyncFails(y) ==         \* translate() raises
-  /\ s.sync[y].pc = "read" /\ (s.sync[y].stale \/ s.faults < MaxFaults)
+  /\ ~Alone /\ s.sync[y].pc = "read" /\ (s.sync[y].stale \/ s.faults < MaxFaults)
   /\ s' = SyncChecks([s EXCEPT !.faults = IF s.sync[y].stale THEN @ ELSE @ + 1], y, "raised")
 
 SyncArrives(y) ==
-  /\ s.sync[y].pc = "send"
+  /\ ~Alone /\ s.sync[y].pc = "send"
   /\ s' = [s EXCEPT !.sync[y].pc = "done", !.server = s.order[y]]
 
 GroupChanges ==         \* Group.add_command while a sync reads that group
-  /\ s.changes < MaxGroupChanges
+  /\ ~Alone /\ s.changes < MaxGroupChanges
   /\ \E y \in Syncs :
        /\ s.sync[y].pc = "read"
        /\ s' = IF Fix("GroupChanges") THEN [s EXCEPT !.changes = @ + 1]
@@ -297,7 +310,7 @@ GroupChanges ==         \* Group.add_command while a sync reads that group
 Next ==
   \/ SetTranslator \/ SetInsideHook \/ GetLock
   \/ \E c \in Ids : HookReturns(c) \/ HookFails(c)
-  \/ CloseBegins \/ VoiceEnds \/ VoiceCancelled \/ UnloadStepEnds \/ CloseEnds
+  \/ CloseBegins \/ CloserWaits \/ VoiceEnds \/ VoiceCancelled \/ UnloadStepEnds \/ CloseEnds
   \/ Reopen \/ HookAwaitsClose
   \/ SyncBegins \/ GroupChanges
   \/ \E y \in Syncs : SyncTranslates(y) \/ SyncWakes(y) \/ SyncFails(y) \/ SyncArrives(y)
