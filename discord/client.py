@@ -73,7 +73,7 @@ from .voice_client import VoiceClient
 from .http import HTTPClient
 from .state import ConnectionState
 from . import utils
-from .utils import MISSING, time_snowflake, deprecated, _iscoroutinefunction
+from .utils import MISSING, time_snowflake, _iscoroutinefunction
 from .object import Object
 from .webhook import Webhook
 from .appinfo import AppInfo
@@ -836,6 +836,25 @@ class Client:
             The websocket connection has been terminated.
         """
 
+        closing = self._closing
+        try:
+            await self._run_gateway(reconnect=reconnect)
+        finally:
+            # Cancelled by run() on Ctrl+C, for example. The cleanups come after that
+            if not closing.started:
+                self._end_gateway()
+
+    def _end_gateway(self) -> None:
+        # Nobody opens another connection. The closing waits for the cleanups, and they can wait for a change of the presence
+        if self.ws is not None:
+            self.ws._presence_limiter.finish()
+
+    async def _close_after_loss(self) -> None:
+        # Bot.close() runs the cleanups of cogs before the client counts as closed
+        self._end_gateway()
+        await self.close()
+
+    async def _run_gateway(self, *, reconnect: bool) -> None:
         backoff = GatewayBackoff()
         ws_params = {
             'initial': True,
@@ -865,6 +884,9 @@ class Client:
                 coro = DiscordWebSocket.from_client(self, **ws_params)
                 ws = self.ws = await utils._wait_for(coro, 60.0, DiscordWebSocket.abandon, CONNECTION_ERRORS)
                 ws_params['initial'] = False
+                if closing.started:
+                    # close() didn't know this one if it is the first
+                    ws._presence_limiter.finish()
                 while True:
                     await ws.poll_event()
             except ReconnectWebSocket as e:
@@ -877,7 +899,7 @@ class Client:
                 if closing.started:
                     break
                 if e.lost is not None and not reconnect:
-                    await self.close()
+                    await self._close_after_loss()
                     if e.lost.code == 1000:
                         return
                     raise e.lost from None
@@ -911,7 +933,7 @@ class Client:
                     break
                 logged_in = ws is not None and ws._logged_in
                 if not reconnect:
-                    await self.close()
+                    await self._close_after_loss()
                     if isinstance(exc, ConnectionClosed) and exc.code == 1000:
                         # clean close, don't re-raise this
                         return
@@ -933,7 +955,7 @@ class Client:
                 # regardless and rely on is_closed instead
                 if isinstance(exc, ConnectionClosed):
                     if exc.code != 1000:
-                        await self.close()
+                        await self._close_after_loss()
                         if exc.code == 4014:
                             raise PrivilegedIntentsRequired(exc.shard_id) from None
                         raise
@@ -1018,6 +1040,7 @@ class Client:
                         self.loop = MISSING
 
         self._start_closing()
+        self._end_gateway()
         self._closing_task = asyncio.create_task(_close())
         await asyncio.shield(self._closing_task)
 
@@ -2388,7 +2411,8 @@ class Client:
         TypeError
             If the ``activity`` parameter is not the proper type.
         ConnectionResetError
-            The client isn't connected, or was closed before the change could be sent.
+            The client isn't connected, or was closed before the change could be sent. Or it lost
+            its connection while it was closing, and doesn't connect again.
         """
 
         if status is None:
@@ -2642,66 +2666,6 @@ class Client:
         """
         data = await self.http.get_guild_preview(guild_id)
         return GuildPreview(data=data, state=self._connection)
-
-    @deprecated()
-    async def create_guild(
-        self,
-        *,
-        name: str,
-        icon: bytes = MISSING,
-        code: str = MISSING,
-    ) -> Guild:
-        """|coro|
-
-        Creates a :class:`.Guild`.
-
-        Bot accounts in more than 10 guilds are not allowed to create guilds.
-
-        .. versionchanged:: 2.0
-            ``name`` and ``icon`` parameters are now keyword-only. The ``region`` parameter has been removed.
-
-        .. versionchanged:: 2.0
-            This function will now raise :exc:`ValueError` instead of
-            ``InvalidArgument``.
-
-        .. deprecated:: 2.6
-            This function is deprecated and will be removed in a future version.
-
-        Parameters
-        ----------
-        name: :class:`str`
-            The name of the guild.
-        icon: Optional[:class:`bytes`]
-            The :term:`py:bytes-like object` representing the icon. See :meth:`.ClientUser.edit`
-            for more details on what is expected.
-        code: :class:`str`
-            The code for a template to create the guild with.
-
-            .. versionadded:: 1.4
-
-        Raises
-        ------
-        HTTPException
-            Guild creation failed.
-        ValueError
-            Invalid icon image format given. Must be PNG or JPG.
-
-        Returns
-        -------
-        :class:`.Guild`
-            The guild created. This is not the same guild that is
-            added to cache.
-        """
-        if icon is not MISSING:
-            icon_base64 = utils._bytes_to_base64_data(icon)
-        else:
-            icon_base64 = None
-
-        if code:
-            data = await self.http.create_from_template(code, name, icon_base64)
-        else:
-            data = await self.http.create_guild(name, icon_base64)
-        return Guild(data=data, state=self._connection)
 
     async def fetch_stage_instance(self, channel_id: int, /) -> StageInstance:
         """|coro|

@@ -8,6 +8,8 @@ described [below](#fixes), TLC finds no error within the limits listed under [Re
 
 The library here has all of these fixes. `tests/test_gateway_limiter.py` compares it with the rules of the model.
 
+A second module, [`BackgroundSends`](#messages-in-the-background), is about messages that let all others go first.
+
 ## How it works
 
 - Discord [documents](https://docs.discord.com/developers/events/gateway#rate-limiting) a limit of 120 messages per connection every
@@ -103,7 +105,14 @@ and `guild.me` showed a presence that nobody saw. `PresenceRatelimiter` in `disc
 - `GatewayRatelimiter` has a limit of its own, on all messages. Which change goes out is decided when that lets it go, so it is the last one also then.
   A change counts from that moment.
 - Each connection passes the limiter on to the next one. A resumed session goes on counting, as at Discord, and a new one starts afresh.
-  Calls that wait when a connection is lost are sent on the next one, in their turn. They only fail if the client or the shard is closed.
+  Calls that wait when a connection is lost are sent on the next one, in their turn. They fail if the client or the shard is closed, or if no
+  next one comes.
+- Nobody opens another connection once the client has begun to close, or `connect()` is over, for example after Ctrl+C, or a shard has stopped for
+  good. From then on a call waits only as long as there is a connection that is logged in. `close()` waits for the cleanups of cogs and of the
+  translator, and a cleanup can wait for a call, so a call that waits in vain would keep the client open forever. While the connection is there, the
+  last presence of a cleanup is still sent. An attempt that was under way can still succeed, and then calls work again.
+- `ShardInfo.disconnect()` closes the limiter of that shard, so calls fail until somebody connects it again. They could wait for that, but it may never
+  happen, and a call for all shards would wait with them.
 - The limiter is closed just before the socket. A call in between raises an error, because nobody would end its wait.
   A client closes both after its voice clients and its translator are done, and until then calls work as usual.
 - A change counts even if its send fails, because Discord can have it.
@@ -123,29 +132,35 @@ and `guild.me` showed a presence that nobody saw. `PresenceRatelimiter` in `disc
 | `CacheIsRight` | `guild.me` shows what others see, once nothing is on its way. |
 | `NobodyWaitsForClosed` | Nobody waits for a client that is closed. |
 | `EverybodyReturns` (liveness) | Every call ends. |
+| `ClosingEnds` (liveness) | `close()` ends, although a cleanup waits for a call and the connection is lost. |
 
 In the model 2 changes are allowed in 3 ticks, the library waits one tick longer, and a message takes up to one tick. Calls come in any order and
 at any time, also during the closing and after it. A closed shard can connect again with the same limiter, as `ShardInfo.connect()` does it. For a client
 closed is final: `clear()` and `start()` make a new limiter. The model lets such a shard also resume its session, which is more than what can happen.
+The closing of a client has two steps. First nobody opens another connection, which is also so after Ctrl+C. Then the cleanups run, and only after them
+the limiter and the socket are closed. Which calls a cleanup waits for isn't known, so in the model the second step waits for all of them.
 
 | Config | What is different | Result | Distinct states | Time |
 | --- | --- | --- | --- | --- |
-| `Presences.cfg` | all fixed, 3 calls that can be cancelled, the connection can be closed, and it is lost or opened again once | no error | 303,120 (all) | 127 s |
-| `PresencesLarger.cfg` | 5 calls, the connection is lost once but not closed, safety only | no error | 14,902,988 (all) | 6 min 47 s |
-| `PresencesCoverage.cfg` | only `OutlivesClient` and `CallAfterClose` fixed, checks only `TypeOK`, every action is taken | no error | 1,839,431 (all) | 49 s |
-| `PresencesUnlimited.cfg` | as it was | `DoneMeansSeen` fails | 2,113 | 3 s |
-| `PresencesUnlimitedCache.cfg` | as it was | `CacheIsRight` fails | 2,513 | 3 s |
-| `PresencesByArrival.cfg` | calls have no numbers | `NeverOlder` fails | 226 | 3 s |
-| `PresencesForgetsOnResume.cfg` | wrong fix where a resumed session starts a new count | `NothingLost` fails | 9,280 | 3 s |
-| `PresencesCountedEarly.cfg` | wrong fix that counts a change before `GatewayRatelimiter` lets it go | `NothingLost` fails | 32,362 | 4 s |
-| `PresencesReturnsEarly.cfg` | wrong fix where a call returns as soon as a later one waits | `DoneMeansSeen` fails | 13 | 2 s |
-| `PresencesForgetsFailure.cfg` | wrong fix where a call that comes late returns at once, although the later one can fail | `DoneMeansSeen` fails | 583 | 3 s |
-| `PresencesOutlivesClient.cfg` | wrong fix that goes on waiting after the client is closed | `NobodyWaitsForClosed` fails | 40 | 3 s |
-| `PresencesCallAfterClose.cfg` | wrong fix where a call waits that comes between the closing of the limiter and that of the socket | `NobodyWaitsForClosed` fails | 51 | 3 s |
-| `PresencesNoExtra.cfg` | wrong fix without the half second | `NothingLost` fails | 1,811 | 3 s |
+| `Presences.cfg` | all fixed, 3 calls that can be cancelled, the connection can be closed, and it is lost or opened again once | no error | 603,726 (all) | 105 s |
+| `PresencesLarger.cfg` | 5 calls, the connection is lost once but not closed, safety only | no error | 14,902,988 (all) | 2 min 19 s |
+| `PresencesCoverage.cfg` | only `OutlivesClient` and `CallAfterClose` fixed, checks only `TypeOK`, every action is taken | no error | 3,678,862 (all) | 63 s |
+| `PresencesUnlimited.cfg` | as it was | `DoneMeansSeen` fails | 2,149 | 3 s |
+| `PresencesUnlimitedCache.cfg` | as it was | `CacheIsRight` fails | 2,516 | 3 s |
+| `PresencesByArrival.cfg` | calls have no numbers | `NeverOlder` fails | 202 | 3 s |
+| `PresencesForgetsOnResume.cfg` | wrong fix where a resumed session starts a new count | `NothingLost` fails | 9,741 | 3 s |
+| `PresencesCountedEarly.cfg` | wrong fix that counts a change before `GatewayRatelimiter` lets it go | `NothingLost` fails | 32,813 | 4 s |
+| `PresencesReturnsEarly.cfg` | wrong fix where a call returns as soon as a later one waits | `DoneMeansSeen` fails | 10 | 2 s |
+| `PresencesForgetsFailure.cfg` | wrong fix where a call that comes late returns at once, although the later one can fail | `DoneMeansSeen` fails | 740 | 3 s |
+| `PresencesOutlivesClient.cfg` | wrong fix that goes on waiting after the client is closed | `NobodyWaitsForClosed` fails | 61 | 3 s |
+| `PresencesCallAfterClose.cfg` | wrong fix where a call waits that comes between the closing of the limiter and that of the socket | `NobodyWaitsForClosed` fails | 95 | 3 s |
+| `PresencesLostInClosing.cfg` | wrong fix where a call waits for the next connection if this one is lost while the client closes | `ClosingEnds` fails | 15,989 | 4 s |
+| `PresencesClosingWhileLost.cfg` | wrong fix where a call goes on waiting if the client closes while it has no connection | `ClosingEnds` fails | 16,028 | 4 s |
+| `PresencesNoExtra.cfg` | wrong fix without the half second | `NothingLost` fails | 1,812 | 3 s |
 | `PresencesStuck.cfg` | `GatewayRatelimiter` never lets anybody through | `EverybodyReturns` fails | 309 | 4 s |
 
 `tests/test_presence_limit.py` checks `DoneMeansSeen`, `NeverOlder` and `CacheIsRight` on the real library with random calls, cancellations, pauses, lost connections and new sessions.
+`tests/test_presence_cleanup.py` checks `ClosingEnds` with Ctrl+C, lost connections, `close()` and calls in random orders.
 
 **Known limits.**
 
@@ -153,7 +168,55 @@ closed is final: `clear()` and `start()` make a new limiter. The model lets such
 - Nobody tells the library whether Discord got a presence if its call is cancelled during the send. `guild.me` keeps the old one then.
 - The same holds if the connection is lost during the send. Discord may have that presence or not.
 - A call that is made while there is no connection raises an error at once, also if earlier calls still wait. Once there is a new socket, it waits
-  until that is logged in.
+  until that is logged in, or raises the same error if the client closes.
+
+## Messages in the background
+
+After an outage of many servers the library asks for the members of each. These requests aren't urgent, so each first awaits
+`GatewayRatelimiter.wait_for_room()`, and then `block()` like every other message. Only one of them is on its way at a time
+(`_send_chunk_request` in `discord/state.py`). The rule:
+
+- At most half of the 110 messages of 60 seconds are from the background.
+- It waits until there is a free place among the 110: one that nobody has taken for a second.
+- After 60 seconds it stops waiting for a place, and takes its turn. So it gets on even if the bot itself always sends as much as
+  it may.
+
+`BackgroundSends.tla` adds such a sender to the model. The other senders can send whenever they want, forever. The lock serves
+in turn, like `asyncio.Lock`, and no time passes while a task can run. A tick stands for the second. The constant `Rule` chooses
+the rule or a wrong one. With `Steady`, the others send exactly one message in each tick.
+
+| Property | In plain words |
+| --- | --- |
+| `BackgroundGoes` (liveness) | A message in the background goes out in the end, no matter how much the others send. |
+| `RoomIsBounded` | It waits for room for 60 seconds at most. Then it takes its turn. |
+| `HalfHolds` | At most half of the messages in any 60 seconds are from the background. |
+| `OvertakenOnce` | While another message waits for its turn, at most one from the background goes first. |
+| `SteadyNeverWaits` | A bot that sends regularly, and less than the limit, never waits, also not behind a message in the background. |
+| `OthersGo` (liveness) | All other messages go out, too. |
+
+The limit is 4 messages in 4 ticks with 2 other senders, or 5 with a steady one.
+
+| Config | Rule | Result | Distinct states |
+| --- | --- | --- | --- |
+| `Background.cfg` | the one above | no error, also in `LimitHolds`, `DiscordAccepts` and `WaitIsBounded` | 111,099 (all) |
+| `BackgroundSteady.cfg` | the same, with a steady sender | no error | 213 (all) |
+| `BackgroundCountsAll.cfg` | room only while all messages together are less than half | `BackgroundGoes` fails: a bot that sends half of the limit keeps the background out forever | 57,239 |
+| `BackgroundNoEnd.cfg` | waits for a free place without an end | `BackgroundGoes` fails: so does a bot that is always at the limit | 110,881 |
+| `BackgroundNoEndRoom.cfg` | the same, with one other sender | `RoomIsBounded` fails | 9,768 |
+| `BackgroundNoHalf.cfg` | takes every free place | `HalfHolds` fails | 2,276 |
+| `BackgroundNoSecond.cfg` | a place is free at the very end of its 60 seconds | `SteadyNeverWaits` fails: the background takes the place that the steady sender needs in the same moment | 93 |
+| `BackgroundCountsEarly.cfg` | counts a message before it waits for its turn | `HalfHolds` fails: it goes out later than it was counted | 112,659 |
+
+Run them like the others, with `BackgroundSends.tla` as the module. `Background.cfg` takes half a minute.
+
+What the model leaves out:
+
+- how long a bot waits that starts to send right after the background has used its half
+- a background message that is cancelled, and a connection that is lost. Each connection has a limiter of its own, which starts
+  empty.
+- several connections. Each has its own queue.
+
+These, and `wait_for_room()` itself, have tests in the section "Ghosts" of `tests/test_guild_cache.py`.
 
 ## Assumptions that TLC doesn't check
 

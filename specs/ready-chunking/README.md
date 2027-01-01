@@ -17,7 +17,9 @@ One more came up later, `QueuesKept`. The library here has all of these fixes.
 - With shards, one more task waits for all the shards' ready tasks. It dispatches `on_ready`.
 - Loading all members of a guild is called **chunking**: the library sends a request, and the answer comes in one or more
   GUILD_MEMBERS_CHUNK events. Open requests are kept in `_chunk_requests`. Several callers of `Guild.chunk()` share one.
-- After `on_ready`, a guild that arrives gets its own small task, `_chunk_and_dispatch`.
+- After `on_ready`, a guild that arrives gets its own small task, `_chunk_and_dispatch`. This isn't so for one that was
+  loaded before an outage: it is announced at once, and its request waits until the others leave room. See
+  [`../guild-cache`](../guild-cache).
 - When a connection is lost, the session is either **resumed** (RESUMED, no new READY) or replaced (a new READY).
 
 ## What is modeled

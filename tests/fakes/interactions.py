@@ -225,6 +225,7 @@ class Response:
     completions: int = 0
     modal: dict = field(default_factory=dict)
     trigger: dict = field(default_factory=dict)
+    submissions: list = field(default_factory=list)
 
     def metadata(self):
         event = self.event
@@ -435,6 +436,7 @@ class Interactions:
         event = response.event
         form = response.modal
         check(bool(form), 'No modal to submit')
+        check(not any(submission.accepted for submission in response.submissions), 'The modal is closed')
         submitted = []
         for outer in form['components']:
             item = dict(type=outer['type'], id=outer['id'])
@@ -481,7 +483,7 @@ class Interactions:
         source = event.get('message', {}).get('id')
         if source and source not in self.messages and self.use_deleted_snapshot:
             source = event['message']
-        return self.deliver(
+        submitted = self.deliver(
             now,
             kind=5,
             data=data,
@@ -489,6 +491,8 @@ class Interactions:
             trigger=meta,
             **self._context(event),
         )
+        response.submissions.append(self.responses[submitted['token']])
+        return submitted
 
     @staticmethod
     def _context(event):

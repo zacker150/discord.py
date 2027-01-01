@@ -779,7 +779,13 @@ class InteractionCallbackResponse(Generic[ClientT]):
         self._thinking: bool = interaction.get('response_message_loading', False)
         self._ephemeral: bool = interaction.get('response_message_ephemeral', False)
 
+        resource = data.get('resource')
+        message = None if resource is None else resource.get('message')
+
         self.message_id: Optional[int] = utils._get_as_snowflake(interaction, 'response_message_id')
+        if self.message_id is None and message is not None:
+            # Discord documents the field as optional
+            self.message_id = int(message['id'])
         if self.message_id is not None:
             self._parent._original_message_id = self.message_id
         elif self.type is InteractionResponseType.deferred_message_update and self._parent.message is not None:
@@ -789,11 +795,9 @@ class InteractionCallbackResponse(Generic[ClientT]):
 
         self.resource: Optional[InteractionCallbackResource] = None
 
-        resource = data.get('resource')
         if resource is not None:
             self.type = try_enum(InteractionResponseType, resource['type'])
 
-            message = resource.get('message')
             activity_instance = resource.get('activity_instance')
             if message is not None:
                 self.resource = InteractionMessage(
@@ -825,6 +829,8 @@ class InteractionResponse(Generic[ClientT]):
         '_response_type',
         '_acknowledged',
         '_unclear',
+        '_pending',
+        '_elsewhere',
         '_private_defer',
         '_parent',
     )
@@ -834,6 +840,10 @@ class InteractionResponse(Generic[ClientT]):
         self._response_type: Optional[InteractionResponseType] = None
         # A request ended without an answer from Discord, which may have accepted it.
         self._unclear: bool = False
+        # How many requests are under way. Each of them may be accepted.
+        self._pending: int = 0
+        # Discord refused a request because of a response that came from somewhere else.
+        self._elsewhere: bool = False
         # Discord refused a later request, so the unclear one was accepted. Only Context asks for this.
         self._acknowledged: bool = False
         # The accepted response is a private defer, or may be one if that is what was unclear.
@@ -851,6 +861,10 @@ class InteractionResponse(Generic[ClientT]):
         """:class:`InteractionResponseType`: The type of response that was sent, ``None`` if response is not done."""
         return self._response_type
 
+    def _may_be_done(self) -> bool:
+        # Whether the user may have got a response. False is certain, unless another program responds.
+        return self._response_type is not None or self._unclear or self._elsewhere or self._pending > 0
+
     def _allows_public_followup(self) -> bool:
         # Whether Context can send a public answer as a followup, because some response was accepted.
         # The first followup after a private defer is always private, and belongs to whoever deferred.
@@ -861,6 +875,7 @@ class InteractionResponse(Generic[ClientT]):
     ) -> InteractionCallbackPayload:
         parent = self._parent
         http = parent._state.http
+        self._pending += 1
         try:
             data = await async_context.get().create_interaction_response(
                 parent.id,
@@ -875,6 +890,7 @@ class InteractionResponse(Generic[ClientT]):
                 self._unclear = True
                 self._private_defer = self._private_defer or private_defer
             if e.code == 40060:  # Interaction has already been acknowledged
+                self._elsewhere = True
                 # Without an unclear request, the response came from somewhere else, such as a second
                 # delivery of this interaction.
                 if self._unclear:
@@ -892,6 +908,8 @@ class InteractionResponse(Generic[ClientT]):
             self._unclear = True
             self._private_defer = self._private_defer or private_defer
             raise
+        finally:
+            self._pending -= 1
         self._response_type = type
         self._private_defer = private_defer
         return data
@@ -1314,7 +1332,8 @@ class InteractionResponse(Generic[ClientT]):
         Raises
         -------
         HTTPException
-            Sending the modal failed.
+            Sending the modal failed. The user may have the modal open all the same, so it
+            listens for a submission, unless it is certain that Discord refused it.
         InteractionResponded
             This interaction has already been responded to before.
 
@@ -1327,9 +1346,17 @@ class InteractionResponse(Generic[ClientT]):
             raise InteractionResponded(self._parent)
 
         params = interaction_response_params(InteractionResponseType.modal.value, modal.to_dict())
-        response = await self._respond(InteractionResponseType.modal, params)
-        if modal._reusable or not modal.is_finished():
-            self._parent._state.store_modal(modal, self._parent.user.id)
+        refused = False
+        try:
+            response = await self._respond(InteractionResponseType.modal, params)
+        except HTTPException as e:
+            refused = e.status < 500 and not e._unclear
+            raise
+        finally:
+            # Without a clear answer, the user may have the modal open. An older one with the same custom_id must not
+            # get its submission. The user can't have that open, since they did something else after it.
+            if not refused and (modal._reusable or not modal.is_finished()):
+                self._parent._state.store_modal(modal, self._parent.user.id)
 
         return InteractionCallbackResponse(
             data=response,

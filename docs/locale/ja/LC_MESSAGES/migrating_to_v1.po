@@ -176,8 +176,8 @@ msgid "``Client.create_server``"
 msgstr "``Client.create_server``"
 
 #: ../../migrating_to_v1.rst:83
-msgid ":meth:`Client.create_guild`"
-msgstr ":meth:`Client.create_guild`"
+msgid "``Client.create_guild``"
+msgstr "``Client.create_guild``"
 
 #: ../../migrating_to_v1.rst:89
 msgid "Models are Stateful"

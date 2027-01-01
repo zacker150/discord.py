@@ -92,11 +92,27 @@ def _error(status, code, message):
     return status, {}, {'code': code, 'message': message}
 
 
-def _invalid(field, message='Invalid value'):
-    errors = {'_errors': [{'code': 'BASE_TYPE_BAD_VALUE', 'message': message}]}
+def _invalid(field, message='Invalid value', *, code='BASE_TYPE_BAD_VALUE'):
+    errors = {'_errors': [{'code': code, 'message': message}]}
     for part in reversed(field.split('.') if field else []):
         errors = {part: errors}
     return 400, {}, {'code': 50035, 'message': 'Invalid Form Body', 'errors': errors}
+
+
+def _invalid_id_list(values, field):
+    if not isinstance(values, list):
+        return _invalid(field, 'Expected a list')
+    seen = set()
+    for index, value in enumerate(values):
+        if not _id(value):
+            return _invalid(f'{field}.{index}')
+        ident = int(value)
+        if ident in seen:
+            return _invalid(
+                f'{field}.{index}', 'The set already contains this value', code='SET_TYPE_ALREADY_CONTAINS_VALUE'
+            )
+        seen.add(ident)
+    return None
 
 
 def _major(path, with_token):
@@ -339,6 +355,8 @@ class Rest:
         self.hooks = {}
         self.forums = set()
         self.threads = {}
+        self.members = {}
+        self.emojis = {}
         self.store = MessageStore(ids=ids)
         self.ids = self.store.ids
         self.messages = self.store.messages
@@ -520,9 +538,67 @@ class Rest:
             if not _id(channel[1]):
                 return _invalid('channel_id')
             return self._message(req, channel[1], channel[2], bot=str(bot))
+        bulk = re.fullmatch(r'/channels/([0-9]+)/messages/bulk-delete', path)
+        if bulk and m == 'POST':
+            if not _id(bulk[1]):
+                return _invalid('channel_id')
+            return self._bulk_delete(req, bulk[1])
+        member = re.fullmatch(r'/guilds/([0-9]+)/members/([0-9]+)', path)
+        if member and m == 'PATCH' and 'roles' in (req.body or {}):
+            return self._edit_member_roles(req.body['roles'], *member.groups())
+        emoji = re.fullmatch(r'/guilds/([0-9]+)/emojis(?:/([0-9]+))?', path)
+        if emoji and (m == 'PATCH' if emoji[2] else m == 'POST'):
+            return self._write_emoji(req, *emoji.groups(), bot=str(bot))
         if path in ('/gateway', '/gateway/bot', '/users/@me', '/applications/@me'):
             return _error(405, 0, 'Method not allowed')
         return _error(404, 0, 'Unexpected route')
+
+    def _bulk_delete(self, req, channel):
+        ids = (req.body or {}).get('messages')
+        invalid = _invalid_id_list(ids, 'messages')
+        if invalid:
+            return invalid
+        if not 2 <= len(ids) <= 100:
+            return _invalid('messages', 'Must be between 2 and 100 in length.', code='BASE_TYPE_BAD_LENGTH')
+        self.store.delete_bulk(channel, [str(int(ident)) for ident in ids])
+        return 204, {}, None
+
+    def _edit_member_roles(self, roles, guild_id, user_id):
+        member = self.members.get((guild_id, user_id))
+        if member is None:
+            return _error(404, 10007, 'Unknown Member')
+        invalid = _invalid_id_list(roles, 'roles')
+        if invalid:
+            return invalid
+        member['roles'] = [str(int(role)) for role in roles]
+        return 200, {}, member
+
+    def _write_emoji(self, req, guild_id, emoji_id, *, bot):
+        body = req.body or {}
+        if emoji_id is None:
+            if not isinstance(body.get('name'), str):
+                return _invalid('name')
+            if not isinstance(body.get('image'), str):
+                return _invalid('image')
+            emoji = dict(roles=[], user=payloads.user(bot, bot=True))
+        else:
+            emoji = self.emojis.get((guild_id, emoji_id))
+            if emoji is None:
+                return _error(404, 10014, 'Unknown Emoji')
+        if 'roles' in body:
+            roles = body['roles']
+            invalid = _invalid_id_list(roles, 'roles')
+            if invalid:
+                return invalid
+            emoji['roles'] = [str(int(role)) for role in roles]
+        if 'name' in body:
+            emoji['name'] = body['name']
+        if emoji_id is None:
+            emoji_id = self.ids(req.at)
+            emoji['id'] = emoji_id
+            self.emojis[guild_id, emoji_id] = emoji
+            return 201, {}, emoji
+        return 200, {}, emoji
 
     def _webhook(self, req, id, token, message_id):
         hook = self.hooks.get(id)

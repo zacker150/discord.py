@@ -27,6 +27,8 @@ CONSTANTS
     Users,
     Waiting,    \* The users for whom the app calls `await modal.wait()` after send_modal. Subset of Users.
     MaxSends,   \* How many times the app calls send_modal.
+    MaxFails,   \* How many submissions are refused by the modal's check or fail.
+    OneAtATime, \* A user opens a form only when they have no other one on the way or on screen.
     Fixed,      \* Names of the bugs treated as fixed.
     Mutant      \* A mistake made on purpose, to see a property fail. "" is none.
 CONSTANTS
@@ -45,10 +47,11 @@ VARIABLES
     kept,       \* The modals that `_modals` keeps alive in the fix. Today, `table` does that.
     finished,   \* finished[f]: what `is_finished()` returns.
     future,     \* future[f]: `__stopped` exists. Today it is needed to finish.
-    request,    \* request[f][u]: f's last send_modal to u: "none", "sent", "applied", "done", "failed".
+    request,    \* request[f][u]: f's last send_modal to u: "none", "sent", "applied", "done", "failed" (Discord
+                \* refused it), or "lost" (it raised, and Discord may have opened the form).
     open,       \* open[u]: the form on u's screen. Discord shows one at a time.
     inbox,      \* inbox[u]: a submission by u that the bot hasn't handled.
-    running,    \* running[f]: `on_submit` is running.
+    running,    \* running[f][u]: how many submissions of f by u are being handled. See Handler.
     waiter,     \* waiter[f][u]: the task that waits after sending f to u: "no", "waiting", "returned".
     \* Bookkeeping for the properties.
     ended,      \* ended[f]: stopped or timed out, and not sent again since.
@@ -56,9 +59,12 @@ VARIABLES
     handled,    \* handled[f]: the users whose last submission of f was handled by f.
     added,      \* added[f]: f was added for everyone.
     everyone,   \* The last modal added for everyone, until it ends.
-    n
+    answered,   \* answered[f]: a submission of f passed the check and was answered, and f wasn't stored since.
+    back,       \* back[u]: the form that u submitted last, as long as Discord may show it to them again.
+    fails, n
 
-ghosts == <<since, handled, added, everyone>>
+failing == <<answered, back, fails>>
+ghosts == <<since, handled, added, everyone, failing>>
 vars == <<table, storedAt, kept, finished, future, request, open, inbox, running, waiter, ended, ghosts, n>>
 
 \* The entries that change when a modal is stored for e.
@@ -73,7 +79,8 @@ Init ==
     /\ request = [f \in Modals |-> [u \in Users |-> "none"]]
     /\ open \in [Users -> {None, Old}]
     /\ inbox = [u \in Users |-> None]
-    /\ running = [f \in Modals |-> FALSE]
+    /\ running = [f \in Modals |-> [u \in Users |-> 0]]
+    /\ answered = [f \in Modals |-> FALSE] /\ back = [u \in Users |-> None] /\ fails = 0
     /\ waiter = [f \in Modals |-> [u \in Users |-> "no"]]
     /\ ended = [f \in Modals |-> FALSE]
     /\ since = [f \in Modals |-> [u \in Users |-> FALSE]]
@@ -96,6 +103,7 @@ Store(f, e) ==
     /\ storedAt' = [storedAt EXCEPT ![f] = @ \cup Shared(e)]
     /\ finished' = [finished EXCEPT ![f] = FALSE]
     /\ ended' = [ended EXCEPT ![f] = FALSE]
+    /\ answered' = [answered EXCEPT ![f] = FALSE]
 
 \* Whether an imported modal may start again.
 Reusable(f) == f \in Imported /\ Fix("MadeOutsideLoop") /\ Mutant # "NoReuse"
@@ -106,18 +114,21 @@ Add(f) ==
     /\ ~finished[f] \/ Reusable(f)
     /\ added' = [added EXCEPT ![f] = TRUE] /\ everyone' = f
     /\ Store(f, Anyone)
-    /\ UNCHANGED <<future, request, open, inbox, running, waiter, since, handled, n>>
+    /\ UNCHANGED <<future, request, open, inbox, running, waiter, since, handled, back, fails, n>>
 
 \* InteractionResponse.send_modal, up to the request. It answers a click or command of the user, who
 \* can't click anything while a form is on screen. The gateway delivers a user's actions in order.
+\* Without OneAtATime, two commands of the user run at the same time, and both answer with a form.
 \* One modal object may be sent to several users.
 Send(f, u) ==
     /\ n < MaxSends /\ n' = n + 1
     /\ ~ended[f] \/ f \in Imported
-    /\ open[u] = None /\ inbox[u] = None
-    /\ \A g \in Modals : ~InFlight(g, u)
+    /\ OneAtATime => open[u] = None /\ inbox[u] = None /\ \A g \in Modals : ~InFlight(g, u)
+    /\ ~InFlight(f, u)
     /\ request' = [request EXCEPT ![f][u] = "sent"]
-    /\ UNCHANGED <<table, storedAt, kept, finished, future, open, inbox, running, waiter, ended, ghosts>>
+    /\ back' = [back EXCEPT ![u] = None]        \* The user has left the form
+    /\ UNCHANGED <<table, storedAt, kept, finished, future, open, inbox, running, waiter, ended,
+                   since, handled, added, everyone, answered, fails>>
 
 \* Discord opens the form on the user's screen.
 Apply(f, u) ==
@@ -130,16 +141,25 @@ Answer(f, u) ==
     /\ request[f][u] = "applied" /\ request' = [request EXCEPT ![f][u] = "done"]
     /\ IF ~finished[f] \/ Reusable(f)
        THEN Store(f, u)
-       ELSE /\ UNCHANGED <<table, storedAt, kept, finished>>
+       ELSE /\ UNCHANGED <<table, storedAt, kept, finished, answered>>
             /\ ended' = [ended EXCEPT ![f] = @ /\ f \notin Imported]
     /\ since' = [since EXCEPT ![f][u] = ended[f] /\ f \notin Imported]
     /\ waiter' = [waiter EXCEPT ![f][u] = IF @ = "returned" THEN "no" ELSE @]
-    /\ UNCHANGED <<future, open, inbox, running, handled, added, everyone, n>>
+    /\ UNCHANGED <<future, open, inbox, running, handled, added, everyone, back, fails, n>>
 
-\* The request raises. The bot can't know whether the form opened.
-Raise(f, u) ==
-    /\ InFlight(f, u) /\ request' = [request EXCEPT ![f][u] = "failed"]
+\* The request raises, because Discord refused the form.
+Refuse(f, u) ==
+    /\ request[f][u] = "sent" /\ request' = [request EXCEPT ![f][u] = "failed"]
     /\ UNCHANGED <<table, storedAt, kept, finished, future, open, inbox, running, waiter, ended, ghosts, n>>
+
+\* The request raises, and the bot can't know whether the form opened: the connection broke, Discord answered
+\* with a server error, or the task was cancelled. The fix stores the modal as after an answer.
+Lose(f, u) ==
+    /\ InFlight(f, u) /\ request' = [request EXCEPT ![f][u] = "lost"]
+    /\ IF Fix("LostFormReply") /\ (~finished[f] \/ Reusable(f))
+       THEN Store(f, u)
+       ELSE UNCHANGED <<table, storedAt, kept, finished, ended, answered>>
+    /\ UNCHANGED <<future, open, inbox, running, waiter, since, handled, added, everyone, back, fails, n>>
 
 \* `await modal.wait()`, after the answer.
 Wait(f, u) ==
@@ -159,7 +179,13 @@ Submit(u) ==
     /\ inbox' = [inbox EXCEPT ![u] = open[u]]
     /\ open' = [open EXCEPT ![u] = None]
     /\ handled' = [f \in Modals |-> IF f = open[u] THEN handled[f] \ {u} ELSE handled[f]]
-    /\ UNCHANGED <<table, storedAt, kept, finished, future, request, running, waiter, ended, since, added, everyone, n>>
+    /\ back' = [back EXCEPT ![u] = IF MaxFails > 0 /\ open[u] # Old THEN open[u] ELSE None]
+    /\ UNCHANGED <<table, storedAt, kept, finished, future, request, running, waiter, ended, since, added, everyone,
+                   answered, fails, n>>
+
+\* Whose submission a handler has matters only if it can fail: then that user may see the form again. Otherwise, all
+\* are counted for one user, which leaves fewer states.
+Handler(u) == IF MaxFails = 0 THEN CHOOSE v \in Users : TRUE ELSE u
 
 \* The table lookup in ViewStore.dispatch_modal. The fix skips finished modals. Today, they are removed.
 \* The app keeps imported modals. Another one is gone from the table if the library doesn't keep it.
@@ -176,8 +202,9 @@ Dispatch(u) ==
     /\ LET f == Lookup(u)
        IN  IF f = None THEN UNCHANGED <<handled, running>>
            ELSE /\ handled' = [handled EXCEPT ![f] = @ \cup {u}]
-                /\ running' = [running EXCEPT ![f] = TRUE]
-    /\ UNCHANGED <<table, storedAt, kept, finished, future, request, open, waiter, ended, since, added, everyone, n>>
+                /\ running' = [running EXCEPT ![f][Handler(u)] = @ + 1]
+    /\ UNCHANGED <<table, storedAt, kept, finished, future, request, open, waiter, ended, since, added, everyone,
+                   failing, n>>
 
 \* BaseView.stop or _dispatch_timeout, and ViewStore.remove_view.
 Finish(f) ==
@@ -192,26 +219,62 @@ Finish(f) ==
     /\ since' = [since EXCEPT ![f] = [u \in Users |-> TRUE]]
     /\ everyone' = IF everyone = f THEN None ELSE everyone
 
+HandlerEnds(f, u) == running[f][u] > 0 /\ running' = [running EXCEPT ![f][u] = @ - 1]
+\* The user got an answer, which closes the form that they submitted.
+Closed(f, u) == back' = [back EXCEPT ![u] = IF @ = f THEN None ELSE @]
+
 \* Modal._scheduled_task calls stop() after on_submit.
-FinishSubmit(f) ==
-    /\ running[f] /\ running' = [running EXCEPT ![f] = FALSE]
+FinishSubmit(f, u) ==
+    /\ HandlerEnds(f, u) /\ Closed(f, u)
     /\ Finish(f)
+    /\ UNCHANGED <<future, request, open, inbox, handled, added, answered, fails, n>>
+
+\* The modal's check refuses the submission or raises, with or without an answer to the user.
+CheckRefuses(f, u) ==
+    /\ fails < MaxFails /\ fails' = fails + 1
+    /\ HandlerEnds(f, u) /\ (Closed(f, u) \/ UNCHANGED back)
+    /\ UNCHANGED <<table, storedAt, kept, finished, future, request, open, inbox, waiter, ended,
+                   since, handled, added, everyone, answered, n>>
+
+\* The check passes, and on_submit, and maybe on_error, raise or are cancelled. `answer` is what the library knows
+\* when both have ended: "given", "none", or "unclear", for example after a lost reply.
+Fail(f, u, answer) ==
+    /\ fails < MaxFails /\ fails' = fails + 1
+    /\ HandlerEnds(f, u)
+    /\ CASE answer = "given" -> Closed(f, u)
+         [] answer = "none" -> UNCHANGED back
+         [] answer = "unclear" -> Closed(f, u) \/ UNCHANGED back
+    /\ answered' = [answered EXCEPT ![f] = @ \/ answer = "given"]
+    /\ IF Fix("FailedSubmit") /\ (answer # "none" \/ Mutant = "EndUnanswered")
+       THEN Finish(f)
+       ELSE UNCHANGED <<table, storedAt, kept, finished, waiter, ended, since, everyone>>
     /\ UNCHANGED <<future, request, open, inbox, handled, added, n>>
+
+\* Nobody has answered for 3 seconds. Discord shows the form again with "Something went wrong. Try again.". The handler
+\* may still be running. At most two of a user run at once in each modal, or there would be endless states.
+ComesBack(u) ==
+    /\ back[u] # None /\ open[u] = None /\ inbox[u] = None
+    /\ \A f \in Modals : running[f][u] < 2
+    /\ open' = [open EXCEPT ![u] = back[u]] /\ back' = [back EXCEPT ![u] = None]
+    /\ UNCHANGED <<table, storedAt, kept, finished, future, request, inbox, running, waiter, ended,
+                   since, handled, added, everyone, answered, fails, n>>
 
 \* The modal times out, or the app stops it, at any time.
 End(f) ==
     /\ ~ended[f] /\ Finish(f)
-    /\ UNCHANGED <<future, request, open, inbox, running, handled, added, n>>
+    /\ UNCHANGED <<future, request, open, inbox, running, handled, added, failing, n>>
 
 Next ==
-    \/ \E f \in Modals, u \in Users : Send(f, u) \/ Apply(f, u) \/ Answer(f, u) \/ Raise(f, u) \/ Wait(f, u)
-    \/ \E f \in Modals : Add(f) \/ FinishSubmit(f) \/ End(f)
-    \/ \E u \in Users : Close(u) \/ Submit(u) \/ Dispatch(u)
+    \/ \E f \in Modals, u \in Users : 
+        Send(f, u) \/ Apply(f, u) \/ Answer(f, u) \/ Refuse(f, u) \/ Lose(f, u) \/ Wait(f, u)
+    \/ \E f \in Modals : Add(f) \/ End(f)
+    \/ \E f \in Modals, u \in Users : FinishSubmit(f, u) \/ CheckRefuses(f, u)
+    \/ \E f \in Modals, u \in Users, answer \in {"given", "none", "unclear"} : Fail(f, u, answer)
+    \/ \E u \in Users : ComesBack(u) \/ Close(u) \/ Submit(u) \/ Dispatch(u)
 
 \* Requests end, the gateway delivers, and `on_submit` returns. No user has to do anything.
 Fairness ==
-    /\ \A f \in Modals, u \in Users : WF_vars(Apply(f, u)) /\ WF_vars(Answer(f, u))
-    /\ \A f \in Modals : WF_vars(FinishSubmit(f))
+    /\ \A f \in Modals, u \in Users : WF_vars(Apply(f, u)) /\ WF_vars(Answer(f, u)) /\ WF_vars(FinishSubmit(f, u))
     /\ \A u \in Users : WF_vars(Dispatch(u))
 
 Spec == Init /\ [][Next]_vars /\ Fairness
@@ -228,6 +291,7 @@ TypeOK ==
     /\ open \in [Users -> Modals \cup {None, Old}] /\ inbox \in [Users -> Modals \cup {None, Old}]
     /\ waiter \in [Modals -> [Users -> {"no", "waiting", "returned"}]]
     /\ handled \in [Modals -> SUBSET Users]
+    /\ running \in [Modals -> [Users -> Nat]] /\ answered \in [Modals -> BOOLEAN] /\ back \in [Users -> Modals \cup {None}]
     /\ everyone \in Modals \cup {None}
 
 \* The forms of u that are on screen or submitted.
@@ -238,6 +302,10 @@ Forms(u) == {open[u], inbox[u]} \ {None}
 \* going again once it was sent again, to whomever, also for users who had it open before.
 SubmissionReachesModal == \A u \in Users : \A f \in Forms(u) \ {Old} :
     ~ended[f] /\ request[f][u] = "done" => Lookup(u) = f
+
+\* The same after a send_modal that raised, if the form may have opened all the same.
+LostFormReachesModal == \A u \in Users : \A f \in Forms(u) \ {Old} :
+    ~ended[f] /\ request[f][u] = "lost" => Lookup(u) = f
 
 \* The submission of an old form reaches the modal that was added for everyone.
 OldFormReachesEveryone == \A u \in Users : Old \in Forms(u) /\ everyone # None => Lookup(u) = everyone
@@ -257,6 +325,15 @@ WaitForThisSend == \A f \in Modals, u \in Users : waiter[f][u] = "returned" => s
 
 \* Nobody waits for a modal that has ended.
 WaitReturns == \A f \in Modals, u \in Users : waiter[f][u] = "waiting" => ~ended[f]
+
+\* Once a submission has passed the check and was answered, its modal has ended: the form is closed, so nothing else
+\* can end a modal without a timeout.
+AnsweredFormEnds == \A f \in Modals : answered[f] => ended[f]
+
+\* A submission that fails without an answer changes nothing. The user may submit the form again, and other submissions
+\* of it may be running.
+UnansweredChangesNothing ==
+    [][\A f \in Modals, u \in Users : Fail(f, u, "none") => UNCHANGED <<table, kept, finished, ended, waiter>>]_vars
 
 \* A submission is handled in the end, unless the modal ended or the bot never knew that it opened.
 SubmissionHandled == \A u \in Users, f \in Modals :

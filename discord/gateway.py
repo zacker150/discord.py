@@ -140,6 +140,7 @@ class GatewayRatelimiter:
         # When the last messages went out, oldest first. Not the start of a window and a number: a full window can end right
         # before the next one begins, and then twice as many go out at once.
         self.sent: Deque[float] = deque(maxlen=count)
+        self.background: Deque[float] = deque(maxlen=(count + 1) // 2)  # The same for those that waited for room
         self.lock: asyncio.Lock = asyncio.Lock()
         self.shard_id: Optional[int] = None
 
@@ -147,10 +148,13 @@ class GatewayRatelimiter:
         return self.get_delay() > 0
 
     def get_delay(self) -> float:
-        if len(self.sent) < self.max:
+        return self._get_delay(self.sent, self.max, self.per)
+
+    def _get_delay(self, sent: Deque[float], count: int, per: float) -> float:
+        if len(sent) < count:
             return 0.0
         # The wall clock can be set, which would make this wait for hours
-        return max(0.0, self.sent[0] + self.per - time.monotonic())
+        return max(0.0, sent[0] + per - time.monotonic())
 
     async def block(self) -> None:
         async with self.lock:
@@ -162,6 +166,25 @@ class GatewayRatelimiter:
                 await asyncio.sleep(delay)
                 delay = self.get_delay()
             self.sent.append(time.monotonic())
+
+    async def wait_for_room(self) -> None:
+        """Lets other messages go first. Something that sends a lot and isn't urgent calls this before each message.
+
+        Such messages are at most half of what may go out in 60 seconds, and only what the others leave free. But they wait
+        for 60 seconds at most, because a client that always sends as much as it may never leaves anything free.
+        """
+        end = time.monotonic() + self.per
+        while delay := self._get_delay(self.background, (self.max + 1) // 2, self.per):
+            await asyncio.sleep(delay)
+
+        # A place counts as free once nobody has taken it for a second. A client that sends all the time does so right after
+        # the 60 seconds.
+        while (delay := self._get_delay(self.sent, self.max, self.per + 1.0)) and (left := end - time.monotonic()) > 0:
+            await asyncio.sleep(min(delay, left))
+
+    def count_background(self) -> None:
+        """Call this when a message that has waited for room goes out. It may have waited for its turn after that."""
+        self.background.append(time.monotonic())
 
 
 class PresenceChange:
@@ -189,6 +212,7 @@ class PresenceRatelimiter:
     before it are over when that is done. If it is cancelled, the one before it is the last one again.
 
     Each connection passes this on to the next one, also to one with a new session. So those that wait then are not lost.
+    Once nobody opens another connection, they wait only as long as there is one.
     """
 
     def __init__(self, ws: DiscordWebSocket, count: int = 5, per: float = 20.5) -> None:
@@ -206,6 +230,8 @@ class PresenceRatelimiter:
         self.connection: int = 0
         self.ready: bool = True
         self.closed: bool = False
+        # Nobody waits if this is set and ready is not
+        self.final: bool = False
         self._timer: Optional[asyncio.TimerHandle] = None
         # Sends the last one that waits, once GatewayRatelimiter lets it
         self._sending: Optional[asyncio.Task[None]] = None
@@ -218,8 +244,8 @@ class PresenceRatelimiter:
 
     async def send(self, number: int, data: str) -> bool:
         """Returns whether guild.me should show this change: no later one was sent meanwhile, and the connection is still the last one."""
-        if self.closed:
-            # Before the socket is. Nobody would end the wait
+        if self.closed or (self.final and not self.ready):
+            # Nobody would end the wait. The socket can still be open, or a new one not logged in yet
             raise self._closed_error()
 
         change = PresenceChange(number, data)
@@ -274,11 +300,19 @@ class PresenceRatelimiter:
         self._wake()
 
     def lost(self, ws: DiscordWebSocket) -> None:
-        """Changes that wait go on waiting, for the next connection."""
+        """Changes that wait go on waiting for the next connection, if there can be one."""
         if ws is self.ws:
             self.ready = False
             self._interrupt()
             self._wake()
+            if self.final:
+                self._fail()
+
+    def finish(self) -> None:
+        """Nobody opens another connection. As long as there is one, changes still wait for room, so that a cleanup can send a last one."""
+        self.final = True
+        if not self.ready:
+            self._fail()
 
     def close(self) -> None:
         """Nobody tries to connect again by themselves, so this ends the wait of everybody."""
@@ -286,6 +320,9 @@ class PresenceRatelimiter:
         self.connection += 1
         self._interrupt()
         self._wake()
+        self._fail()
+
+    def _fail(self) -> None:
         over, self.waiting = self.waiting, []
         for change in over:
             self._end(change, None, self._closed_error())
@@ -1010,6 +1047,12 @@ class DiscordWebSocket:
             before_write.set(None)  # Tasks that start from here on, like those of an event, have a copy
             data = callback() or data
         return data
+
+    async def wait_for_room(self) -> None:
+        await self._rate_limiter.wait_for_room()
+
+    def count_background(self) -> None:
+        self._rate_limiter.count_background()
 
     async def debug_send(self, data: str, /) -> None:
         data = await self._wait_to_send(data)
