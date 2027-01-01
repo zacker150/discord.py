@@ -371,6 +371,13 @@ Cache of servers:
 
 - Forget the channels, threads, voice states, stages, scheduled events and sounds that were
   deleted while a :class:`Guild` was unavailable. They stayed until the next login.
+- Forget emojis and stickers in :meth:`Client.get_emoji` and :meth:`Client.get_sticker` that
+  were deleted while their guild was unavailable. They stayed even after the bot had left
+  the guild.
+- Behavior change: :meth:`Client.fetch_guild` and the other requests that return a
+  :class:`Guild` no longer add its emojis and stickers to :attr:`Client.emojis` and
+  :attr:`Client.stickers`. A reply that was older than a deletion brought the emoji back for
+  good. Without a gateway connection both are empty.
 
 Extensions and cogs:
 

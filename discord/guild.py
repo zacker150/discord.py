@@ -608,12 +608,12 @@ class Guild(Hashable):
             self._roles[role.id] = role
 
         self.emojis: Tuple[Emoji, ...] = (
-            tuple(map(lambda d: state.store_emoji(self, d), guild.get('emojis', [])))
+            tuple(Emoji(guild=self, state=state, data=d) for d in guild.get('emojis', []))
             if state.cache_guild_expressions
             else ()
         )
         self.stickers: Tuple[GuildSticker, ...] = (
-            tuple(map(lambda d: state.store_sticker(self, d), guild.get('stickers', [])))
+            tuple(GuildSticker(state=state, data=d) for d in guild.get('stickers', []))
             if state.cache_guild_expressions
             else ()
         )
