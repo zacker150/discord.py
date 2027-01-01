@@ -212,6 +212,8 @@ The help command:
 - |commands| Run every check above an override of
   :meth:`HelpCommand.command_callback <.ext.commands.HelpCommand.command_callback>` if several
   people use the help command at once. One could run twice and another one never.
+- |commands| Keep checks from :meth:`HelpCommand.add_check <.ext.commands.HelpCommand.add_check>`
+  when the help command is given to a bot or updated. They were lost.
 
 Slash command parameters:
 

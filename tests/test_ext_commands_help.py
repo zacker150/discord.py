@@ -707,3 +707,108 @@ async def test_commands_with_one_callback_keep_the_order_of_checks():
     assert one.checks == two.checks == [first, second]
     two.add_check(first)
     assert one.checks == [first, second]
+
+
+# KeepsChecks
+
+
+@pytest.mark.parametrize('change', ['given to the bot', 'update', 'assigned again', 'both'])
+@pytest.mark.asyncio
+async def test_added_check_stays(change):
+    help_command = commands.DefaultHelpCommand()
+    help_command.add_check(refuse_one)
+    bot = await logged_in(help_command)
+    command: Any = bot.get_command('help')
+    if change in ('update', 'both'):
+        command.update(hidden=True)
+        assert command.hidden
+    if change in ('assigned again', 'both'):
+        bot.help_command = commands.MinimalHelpCommand()
+        bot.help_command = help_command
+    await bot.use(ONE)
+    await bot.use(TWO)
+    assert bot.channels == [TWO]
+    help_command.remove_check(refuse_one)
+    await bot.use(ONE)
+    assert bot.channels == [TWO, ONE]
+
+
+@pytest.mark.asyncio
+async def test_check_that_init_adds_stays():
+    class Help(commands.DefaultHelpCommand):
+        def __init__(self, **options):
+            super().__init__(**options)
+            self.add_check(refuse_one)
+
+    bot = await logged_in(Help())
+    for channel in (ONE, TWO, ONE):
+        await bot.use(channel)
+    assert bot.channels == [TWO]
+    assert bot.get_command('help').checks == [refuse_one]  # type: ignore # not one for each use
+
+
+@pytest.mark.asyncio
+async def test_changed_command_attrs_apply_when_the_bot_gets_it():
+    help_command = commands.DefaultHelpCommand(command_attrs={'checks': [refuse_one], 'hidden': False})
+    help_command.add_check(added := lambda ctx: True)
+    help_command.command_attrs.update(name='assist', hidden=True)
+    bot = await logged_in(help_command)
+    command: Any = bot.get_command('assist')
+    assert command.hidden and command.checks == [refuse_one, added] and bot.get_command('help') is None
+
+
+@pytest.mark.asyncio
+async def test_checks_of_command_attrs_and_of_add_check_both_stay():
+    def first(ctx): ...
+
+    def second(ctx): ...
+
+    def third(ctx): ...
+
+    def added(ctx): ...
+
+    help_command = commands.DefaultHelpCommand(command_attrs={'checks': [first, second]})
+    command = help_command._command_impl
+    help_command.add_check(added)
+    bot = Bot(help_command)
+    assert command.checks == [first, second, added]
+    help_command.remove_check(first)
+    bot.help_command = help_command
+    assert command.checks == [second, added]  # a removed one doesn't come back
+    help_command.command_attrs['checks'][1:] = [third]
+    bot.help_command = help_command
+    assert command.checks == [third, added]
+    del help_command.command_attrs['checks']
+    bot.help_command = help_command
+    assert command.checks == [added]
+
+
+@pytest.mark.asyncio
+async def test_update_keeps_the_rest():
+    """The state of the limits, the cog, and the callback that finds the copy of a use."""
+    attrs: Any = {'cooldown': commands.CooldownMapping.from_cooldown(1, 60, commands.BucketType.default)}
+    bot = await logged_in(commands.DefaultHelpCommand(command_attrs=attrs))
+    bot.help_command.cog = cog = Cog()
+    await bot.use(ONE)
+    bot.get_command('help').update(brief='Brief')  # type: ignore
+    await bot.use(TWO)
+    await asyncio.sleep(0)
+    assert bot.channels == [ONE] and [type(error) for _, error in bot.errors] == [commands.CommandOnCooldown]
+    assert bot.help_command.cog is cog and bot.get_command('help').brief == 'Brief'  # type: ignore
+    bot.get_command('help').reset_cooldown(await bot.context(TWO))  # type: ignore
+    await bot.use(TWO)
+    assert bot.channels == [ONE, TWO]
+
+
+@pytest.mark.asyncio
+async def test_second_update_keeps_the_first_one():
+    bot = await logged_in()
+    command: Any = bot.get_command('help')
+    command.enabled = False
+    command.extras = {'page': 1}
+    command.update(brief='Brief')
+    command.update(usage='[topic]')
+    assert (command.brief, command.usage, command.enabled, command.extras) == ('Brief', '[topic]', False, {'page': 1})
+    await bot.use(ONE)
+    await asyncio.sleep(0)
+    assert bot.channels == [] and [type(error) for _, error in bot.errors] == [commands.DisabledCommand]

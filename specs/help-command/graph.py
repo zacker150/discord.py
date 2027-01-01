@@ -26,7 +26,7 @@ from typing import Any, Dict, List
 HERE = pathlib.Path(__file__).resolve().parent
 
 # The bugs of the models that are fixed on this branch. Whoever fixes one adds its name here and runs this script
-LIBRARY: List[str] = ['CheckOrder', 'OwnCopy', 'OwnHandler', 'OwnPages', 'CogStays', 'CogHooks', 'DirectUse']
+LIBRARY: List[str] = ['CheckOrder', 'OwnCopy', 'OwnHandler', 'OwnPages', 'CogStays', 'CogHooks', 'DirectUse', 'KeepsChecks']
 ALL = '{"prefix", "send", "direct", "again"}'
 TWO = {'Uses': '{1, 2}', 'Limit': 'FALSE', 'Cogs': '{1}', 'MaxMoves': '0', 'MaxFaults': '0'}
 # Too big for the repository. The script makes them with --big
