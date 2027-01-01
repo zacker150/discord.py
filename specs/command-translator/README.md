@@ -27,7 +27,8 @@ library again. This folder holds a TLA+ model of what can happen meanwhile, and 
   the translator depends on, also before the task has run. After that, `close()` can be called again. `Client.clear` opens the
   client again.
 - A `load()` or `unload()` that waits in `close()` for a closing that is cancelled, and a cancel during the `unload()` of the
-  closing (`Repeats`). To keep the other configs small, only `Waiting`, `WaitingMore` and the replayed behaviors have these two.
+  closing (`Repeats`). To keep the other configs small, only those whose name begins with `Waiting` and the replayed behaviors
+  have these two.
 - A `close()` with `asyncio.eager_task_factory` (`Eager`). Its task runs inside `create_task()` until it first waits for
   something, and nothing else runs meanwhile (`Alone`).
 - `CommandTree.sync`, one string after another, several at once, with the order in which the uploads reach Discord.
@@ -131,6 +132,10 @@ Each has a config that shows it.
   a second `close()`, it opens the client again with the old translator, which the next `close()` unloads.
 - If a cleanup raises after the closing was cancelled, the closing counts as failed, not as cancelled. Every later `close()` raises
   that error and repeats nothing. Voice clients that the cancelled step left connected stay so.
+- `start()` can return before a repeated closing is done, because it waits only for the closing that it finds at its end. Wait for
+  `close()` before `clear()`, which raises a `ClientException` until then.
+- `close()` in another event loop than the one of the client takes the client along only if the old loop is closed. If that one is
+  only paused, the cleanups can't wait for events.
 - If the closing is cancelled after that, `unload()` still runs. If it never ends, or waits for a task that `asyncio.run()` has just
   cancelled, the program doesn't exit. That is the assumption above that `unload()` ends.
 - If a reload of the installed translator fails, none is installed (`LimitFailedReload.cfg`).
@@ -140,7 +145,8 @@ Each has a config that shows it.
 Outside the model: a `translate()` that always sets a translator makes `sync()` start again forever. One translator in two clients is loaded by both, each `unload()` included. A `load()` or `unload()` that waits
 for another task is covered only if that task does nothing but call `set_translator` or `close`.
 Without the fix of EagerClose, a cleanup that calls `close()` begins another closing. The model leaves that out. The tests cover
-it.
+it. With `Repeats`, two more things are left out: a waiting `close()` that is cancelled itself, and a new `close()` that begins the
+repeated closing before the first waiting call does.
 
 ## Configs
 
@@ -155,7 +161,9 @@ TLC with 4 workers. State counts of failing runs vary a little, because TLC stop
 | MoreCalls | 4 calls, one `close()`, only safety | no error | 7,069,420 |
 | MoreTranslators | 3 translators | no error | 1,599,731 |
 | Eager | the main config with `asyncio.eager_task_factory` | no error | 163,654 |
-| Waiting | the main config with `Repeats` | no error | 319,924 |
+| Waiting | the main config with `Repeats`, which takes one `set_translator` call away: see below | no error | 319,924 |
+| WaitingReopen | `Waiting` with two `close()`, which takes another one away | no error | 385,095 |
+| WaitingEager | `Waiting` with `asyncio.eager_task_factory` | no error | 43,969 |
 | WaitingMore | the same with 2 faults and one more call for the step of a closing, only safety | no error | 8,116,496 |
 | MoreFaults | 3 faults | no error | 1,688,074 |
 | AsWritten | none of the fixes | InstalledIsLoaded violated | 12 |
@@ -191,7 +199,8 @@ only `EagerClose` takes: with its fix there is no such moment. `Eager` also rule
 `CloserNeverRuns`, because an eager closing has always begun, and `CloseAgain`, which then needs a second `close()`.
 The same with two `close()` takes it and finds no error either: 70,346 states.
 
-`Calls` in a config counts the `set_translator` calls plus one for the step of each `close()`. `MoreCalls` has one more than
+`Calls` in a config counts the `set_translator` calls plus one for the step of each `close()`. With `Repeats`, each fault that can
+still come keeps one more back, because it can lead to one more closing. `MoreCalls` has one more than
 the main config and finds nothing else.
 
 ## How to run

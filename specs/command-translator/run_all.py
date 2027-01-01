@@ -26,6 +26,8 @@ EXPECTED = {
     'Eager': None,
     'Waiting': None,
     'WaitingMore': None,
+    'WaitingReopen': None,
+    'WaitingEager': None,
     'AsWritten': 'any',
     'UnloadedStays': 'InstalledIsLoaded',
     'UnloadedStaysTwice': 'UnloadedOnce',

@@ -33,7 +33,8 @@ VARIABLE s
               run yet), "voice" (closing, disconnects from voice), "unload"
               (closing, in the translator's step), "rest" (closing, sockets),
               "closed", "cancelled" (the closing task was cancelled before it ran)
-   cut        the closing task was cancelled, whether it had run or not, and no error came after that
+   cut        the closing task was cancelled, whether it had run or not. With Repeats, an error of its unload() after that
+              sets it back, because the task then ends with that error. Without Repeats it stays.
    waits      with Repeats: the calls whose load() or unload() waits for a closing that another close() has begun,
               in the order in which they began to wait
    removed    ConnectionState._closing_removed_translator

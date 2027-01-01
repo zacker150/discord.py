@@ -661,6 +661,13 @@ class Client:
         if not initial:
             await asyncio.sleep(5.0)
 
+    def _move_to_loop(self, loop: asyncio.AbstractEventLoop) -> None:
+        # Unlike login(), this begins no new opening. A client whose close() was cancelled can still be ready.
+        was_ready = self._ready.is_set()
+        self._set_loop(loop)
+        if was_ready:
+            self._ready.set()
+
     async def _async_setup_hook(self) -> None:
         # Called whenever the client needs to initialise asyncio objects with a running loop
         self._set_loop(asyncio.get_running_loop())
@@ -935,14 +942,12 @@ class Client:
     def _start_closing(self) -> None:
         self._closing.start()
 
-        # The cleanups can wait for events and dispatch them, which needs the loop that they run in. An earlier closing that
-        # was cancelled can have taken it away, or the client is from another asyncio.run().
+        # The cleanups can wait for events and dispatch them, so the client needs the running loop. After a closing that was
+        # cancelled it can have none, and in another asyncio.run() a closed one. It stays in any other loop: one that is only
+        # paused may go on later, and has tasks that wait for what the client has now.
         old, loop = self._connection.loop, asyncio.get_running_loop()
-        if self._ready is not MISSING and (old is loop or not old.is_running()):
-            was_ready = self._ready.is_set()
-            self._set_loop(loop)
-            if was_ready:  # until the client is closed
-                self._ready.set()
+        if self._ready is not MISSING and (old is loop or old.is_closed()):
+            self._move_to_loop(loop)
 
     async def close(self) -> None:
         """|coro|

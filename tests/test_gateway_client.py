@@ -9,6 +9,7 @@ import json
 import logging
 import math
 import random
+import sys
 import threading
 import time
 import types
@@ -688,16 +689,21 @@ async def test_calls_that_wait_for_a_cancelled_closing_close_the_client(world, c
     task, connection = await world.connected(client)
     closing = asyncio.create_task(client.close())
     await gate.reached()
-    closings, http_close = [], client.http.close
+    closings, http_close, http_gate = [], client.http.close, asyncio.Event()
 
     async def counted():
         closings.append(client._closing_task)
+        if len(closings) == 2:
+            await http_gate.wait()
         await http_close()
 
     client.http.close = counted
     first, waiting = client._closing_task, [asyncio.create_task(close_again(client, how)) for _ in range(3)]
     await settle()
     first.cancel()
+    await settle()
+    assert len(closings) == 2 and not any(call.done() for call in waiting)  # All wait for the second closing
+    http_gate.set()
     for call in waiting:
         await ended(call, 'a call that waited')
     assert closings == [first, client._closing_task] and first is not client._closing_task
@@ -907,27 +913,40 @@ async def test_cleanup_of_a_repeated_closing_gets_events(cls):
     assert seen == [(loop, 'handler'), (loop, 'waiter')]
 
 
+EAGER = pytest.param(True, marks=pytest.mark.skipif(sys.version_info < (3, 12), reason='asyncio has no eager tasks'))
+
+
+@pytest.mark.parametrize('eager', [False, EAGER], ids=['lazy', 'eager'])
+@pytest.mark.parametrize('was_ready', [False, True], ids=['not ready', 'ready'])
 @pytest.mark.parametrize('first', ['never ran', 'not called'])
 @pytest.mark.parametrize('cls', [Client, ShardedClient])
-def test_cleanup_of_a_closing_in_a_second_event_loop_gets_events(cls, first):
+def test_cleanup_of_a_closing_in_a_second_event_loop_gets_events(cls, first, was_ready, eager):
     client, seen, loops = cls(intents=discord.Intents.none()), [], []
 
     async def leave():
         await client._async_setup_hook()
         ready = asyncio.create_task(client.wait_until_ready())
         await settle()
-        client._ready.set()
-        await ready
+        if was_ready:
+            client._ready.set()
+            await ready
         if first == 'never ran':
             asyncio.create_task(client.close())  # asyncio.run() cancels it in its first turn
 
     async def clean_up():
-        await asyncio.wait_for(client.wait_until_ready(), LIMIT)  # A client stays ready until it is closed
+        # With eager tasks this runs before close() has made its task
         await events_arrive(client, seen)
+        ready = asyncio.ensure_future(client.wait_until_ready())
+        await settle()
+        seen.append(ready.done())  # A client stays ready until it is closed
+        ready.cancel()
 
     async def come_back():
         loops.append(asyncio.get_running_loop())
+        if eager:
+            loops[0].set_task_factory(asyncio.eager_task_factory)
         await client.close()
+        loops[0].set_task_factory(None)
         client.clear()
         # What login() does. Then the client is as new, also if it was never in this loop before
         await client._async_setup_hook()
@@ -942,7 +961,7 @@ def test_cleanup_of_a_closing_in_a_second_event_loop_gets_events(cls, first):
     asyncio.run(leave())
     client._connection._add_voice_client(1, Leaves(client, 1, clean_up))
     asyncio.run(come_back())
-    assert seen == [(loops[0], 'handler'), (loops[0], 'waiter')]
+    assert seen == [(loops[0], 'handler'), (loops[0], 'waiter'), was_ready]
 
 
 @pytest.mark.parametrize('cls', [Client, ShardedClient])
@@ -959,6 +978,36 @@ async def test_closing_leaves_a_client_to_the_event_loop_that_still_runs_it(cls)
         loop.call_soon_threadsafe(loop.stop)
         thread.join(LIMIT)
         loop.close()
+
+
+@pytest.mark.parametrize('first', ['never ran', 'not called'])
+@pytest.mark.parametrize('cls', [Client, ShardedClient])
+def test_closing_leaves_a_client_to_an_event_loop_that_is_paused(cls, first):
+    client, paused = cls(intents=discord.Intents.none()), asyncio.new_event_loop()
+
+    async def leave():
+        await client._async_setup_hook()
+        waiting = asyncio.create_task(client.wait_until_ready())
+        await settle()
+        if first == 'never ran':
+            closing = await cancelled_close(client)
+            await asyncio.gather(closing, return_exceptions=True)
+        return waiting
+
+    async def come_back(waiting):
+        await client._async_setup_hook()  # What login() does
+        client._handle_ready()
+        await asyncio.wait_for(waiting, LIMIT)
+
+    try:
+        waiting = paused.run_until_complete(leave())
+        asyncio.run(client.close())
+        assert client._connection.loop is paused
+        client.clear()
+        paused.run_until_complete(come_back(waiting))
+        paused.run_until_complete(client.close())
+    finally:
+        paused.close()
 
 
 # NoSocketYet: connect() dies of an AttributeError if the very first connection ends before HELLO
