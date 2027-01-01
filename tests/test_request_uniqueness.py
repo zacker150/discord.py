@@ -35,6 +35,7 @@ def test_overlapping_channel_annotations_send_each_type_once():
     tree = discord.app_commands.CommandTree(discord.Client(intents=discord.Intents.none()))
     command = audit.to_dict(tree)
     expected = [13, 2, 0, 5, 4, 15, 16]
+    assert [kind.value for kind in audit.parameters[0].channel_types] == expected
     assert command['options'][0]['channel_types'] == expected
 
     fake = Interactions()
@@ -46,14 +47,55 @@ def test_overlapping_channel_annotations_send_each_type_once():
     assert status == 400 and error['code'] == 50035
 
 
-def test_channel_select_serializes_unique_channel_types():
+@pytest.mark.asyncio
+async def test_channel_select_serializes_unique_channel_types():
     types = [discord.ChannelType.voice, discord.ChannelType.text, discord.ChannelType.category]
     original = [types[0], types[1], types[0], types[2], types[1]]
     select = discord.ui.ChannelSelect(channel_types=original)
 
-    assert select.to_component_dict()['channel_types'] == [channel_type.value for channel_type in types]
+    with Rest() as fake:
+        async with FakeSession(fake) as session, discord.Client(intents=discord.Intents.none()) as client:
+            setattr(client.http, '_HTTPClient__session', session)
+            client.http.token = 'bot'
+            view = discord.ui.View()
+            view.add_item(select)
+            channel = client.get_partial_messageable(2)
+            await channel.send(view=view)
+            component = fake.requests[-1].body['components'][0]['components'][0]
+            assert component['channel_types'] == [channel_type.value for channel_type in types]
+
     assert select.channel_types == original
     assert original == [types[0], types[1], types[0], types[2], types[1]]
+
+
+@pytest.mark.parametrize('transport', ['rest', 'interaction', 'modal'])
+def test_fake_rejects_repeated_channel_types(transport):
+    selector = dict(type=8, custom_id='audit')
+    if transport == 'rest':
+        fake = Rest()
+        path = '/channels/2/messages'
+        auth = {'headers': {'Authorization': 'Bot bot'}}
+    else:
+        fake = Interactions()
+        path = '/channels/2/messages'
+        auth = {}
+    if transport == 'modal':
+        event = fake.deliver(lambda: 0)
+        path = f'/interactions/{event["id"]}/{event["token"]}/callback'
+
+    def send(types):
+        select = dict(selector, channel_types=types)
+        if transport == 'modal':
+            components = [dict(type=18, label='Channel', component=select)]
+            body = dict(type=9, data=dict(title='Audit', custom_id='audit', components=components))
+        else:
+            body = dict(components=[dict(type=1, components=[select])])
+        return fake.handle('POST', path, {}, body, lambda: 0, **auth)
+
+    status, _, error = send([0, 2, 0])
+    assert (status, error['code']) == (400, 50035)
+    assert not fake.messages and not fake.store.events
+    assert send([0, 2])[0] == (204 if transport == 'modal' else 200)
 
 
 @pytest.mark.asyncio

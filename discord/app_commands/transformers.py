@@ -643,7 +643,7 @@ class BaseChannelTransformer(Transformer[ClientT]):
                     raise TypeError('Union type of channels must be entirely made up of channels') from None
 
         self._types: Tuple[Type[Any], ...] = channel_types
-        self._channel_types: List[ChannelType] = types
+        self._channel_types: List[ChannelType] = _unique(types)
         self._display_name = display_name
 
     @property

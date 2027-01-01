@@ -117,6 +117,7 @@ def selection(c, kind, modal):
             kind == 8 and isinstance(c['channel_types'], list) and all(type(t) is int for t in c['channel_types']),
             'Invalid channel types',
         )
+        check(len(set(c['channel_types'])) == len(c['channel_types']), 'Duplicate channel types')
     if kind == 19:
         file_types(c)
 
