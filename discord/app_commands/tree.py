@@ -58,9 +58,10 @@ from .errors import (
     CommandLimitReached,
     CommandSyncFailure,
     MissingApplicationID,
+    TranslationError,
 )
 from .installs import AppCommandContext, AppInstallationType
-from .translator import Translator, locale_str
+from .translator import TranslationContext, TranslationContextLocation, Translator, locale_str
 from ..errors import ClientException, HTTPException
 from ..enums import AppCommandType, InteractionType
 from ..object import Object
@@ -1111,7 +1112,8 @@ class CommandTree(Generic[ClientT]):
         Syncs the application commands to Discord.
 
         This also runs the translator to get the translated strings necessary for
-        feeding back into Discord.
+        feeding back into Discord. If the translator is replaced meanwhile, the new one translates
+        all of them again.
 
         This must be called for the application commands to show up.
 
@@ -1134,7 +1136,8 @@ class CommandTree(Generic[ClientT]):
         MissingApplicationID
             The client does not have an application ID.
         TranslationError
-            An error occurred while translating the commands.
+            An error occurred while translating the commands, or the translator was removed
+            meanwhile, for example because the client closes.
 
         Returns
         --------
@@ -1147,9 +1150,9 @@ class CommandTree(Generic[ClientT]):
 
         commands = self._get_all_commands(guild=guild)
 
-        translator = self.translator
-        if translator:
-            payload = [await command.get_translated_payload(self, translator) for command in commands]
+        removed = self._state._closing_removed_translator and self.client._is_closing()
+        if self.translator is not None or removed:
+            payload = await self._translate(commands)
         else:
             payload = [command.to_dict(self) for command in commands]
 
@@ -1164,6 +1167,28 @@ class CommandTree(Generic[ClientT]):
             raise
 
         return [AppCommand(data=d, state=self._state) for d in data]
+
+    async def _translate(self, commands: List[Union[Command[Any, ..., Any], Group, ContextMenu]]) -> List[Dict[str, Any]]:
+        state = self._state
+        while (translator := self.translator) is not None:
+            # A subclass can override the property, so it doesn't tell whether something has changed
+            installed, number = state._translator, state._translator_decided
+
+            def in_use() -> bool:
+                # The number also changes if the same translator is loaded again
+                return state._translator is installed and state._translator_decided == number
+
+            try:
+                payload = [await command.get_translated_payload(self, translator) for command in commands]
+            except TranslationError:
+                if in_use():
+                    raise
+            else:
+                if in_use():
+                    return payload
+
+        context = TranslationContext(location=TranslationContextLocation.other, data=None)
+        raise TranslationError('The translator was removed before it had translated the commands', context=context)
 
     async def _dispatch_error(self, interaction: Interaction[ClientT], error: AppCommandError, /) -> None:
         command = interaction.command

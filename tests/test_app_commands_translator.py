@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 
 import discord
 import pytest
@@ -364,3 +365,226 @@ async def test_translator_is_unloaded_if_the_closing_is_cancelled():
     with pytest.raises(asyncio.CancelledError):
         await task
     assert tree.translator is None and translator.calls == ['load', 'unload']
+
+
+# SyncMixes
+
+
+class German(Translator):
+    """Puts its name before each German string. `at` has coroutine functions that run before a certain string.
+
+    While it is not loaded it knows no words, or `strict` makes it raise.
+    """
+
+    def __init__(self, name, at=None, *, strict=False, **hooks):
+        super().__init__(**hooks)
+        self.name = name
+        self.strict = strict
+        self.at = at or {}
+        self.asked = []
+
+    async def translate(self, string, locale, context):
+        if locale is discord.Locale.german and string.message != '...':
+            self.asked.append(string.message)
+            if string.message in self.at:
+                await self.at.pop(string.message)()
+            if self.loaded == 1:
+                return f'{self.name}-{string.message}'
+            if self.strict:
+                raise RuntimeError('not loaded')
+
+
+async def nothing(interaction: discord.Interaction): ...
+
+
+def add_group(tree):
+    """The group 'all' with the commands 'one' and 'two'."""
+    group = app_commands.Group(name='all', description='...')
+    for name in ('one', 'two'):
+        group.add_command(app_commands.Command(name=name, description='...', callback=nothing))
+    tree.add_command(group)
+    return group
+
+
+def uploads(tree):
+    """The German names in each upload."""
+    sent = []
+
+    async def upload(application_id, payload):
+        for group in payload:
+            sent.append([entry.get('name_localizations', {}).get('de') for entry in [group, *group['options']]])
+        return []
+
+    tree.client._connection.application_id = 1
+    tree._http.bulk_upsert_global_commands = upload
+    return sent
+
+
+NAMES = ['all', 'one', 'two']
+
+
+@pytest.mark.parametrize('at', NAMES)
+@pytest.mark.parametrize('strict', [True, False])
+@fake_clock
+async def test_sync_starts_again_with_the_new_translator(at, strict):
+    tree, new = make_tree(), German('new')
+    add_group(tree)
+    sent = uploads(tree)
+    await tree.set_translator(German('old', {at: lambda: tree.set_translator(new)}, strict=strict))
+    await tree.sync()
+    assert sent == [['new-all', 'new-one', 'new-two']]
+
+
+@pytest.mark.parametrize('at', NAMES)
+@fake_clock
+async def test_sync_starts_again_if_the_translator_was_loaded_again(at):
+    """It can have other words then."""
+    tree = make_tree()
+    add_group(tree)
+    sent = uploads(tree)
+    translator = German('old', {at: lambda: tree.set_translator(translator)})
+    await tree.set_translator(translator)
+    await tree.sync()
+    assert translator.asked == NAMES + NAMES
+    assert sent == [['old-all', 'old-one', 'old-two']]
+
+
+@fake_clock
+async def test_sync_starts_again_each_time_the_translator_is_replaced():
+    tree = make_tree()
+    add_group(tree)
+    sent = uploads(tree)
+    third = German('third')
+    second = German('second', {'two': lambda: tree.set_translator(third)})
+    await tree.set_translator(German('first', {'one': lambda: tree.set_translator(second)}))
+    await tree.sync()
+    assert sent == [['third-all', 'third-one', 'third-two']]
+
+
+@fake_clock
+async def test_sync_uses_an_overridden_translator_property():
+    class Tree(app_commands.CommandTree):
+        @property
+        def translator(self):
+            mine = German('mine')  # a new one each time
+            mine.loaded = 1
+            return mine
+
+    tree = Tree(discord.Client(intents=discord.Intents.none()))
+    add_group(tree)
+    sent = uploads(tree)
+    await tree.sync()
+    assert sent == [['mine-all', 'mine-one', 'mine-two']]
+
+
+@pytest.mark.parametrize('when', ['in the unload', 'after the unload'])
+@fake_clock
+async def test_sync_that_begins_while_the_client_closes_uploads_nothing(when):
+    tree = make_tree()
+    add_group(tree)
+    sent = uploads(tree)
+    close, errors = tree.client.http.close, []
+
+    async def sync():
+        with pytest.raises(app_commands.TranslationError) as error:
+            await tree.sync()
+        errors.append(error)
+
+    async def sync_and_close():
+        await sync()
+        await close()
+
+    hooks = {'unload': sync} if when == 'in the unload' else {}
+    if when == 'after the unload':
+        tree.client.http.close = sync_and_close
+    await opened(tree.client)
+    await tree.set_translator(German('old', **hooks))
+    await tree.client.close()
+    assert len(errors) == 1 and sent == []
+
+
+@fake_clock
+async def test_bot_without_a_translator_can_sync_while_it_closes():
+    """Also if it had one before it was opened again."""
+    tree = make_tree()
+    add_group(tree)
+    sent = uploads(tree)
+    close = tree.client.http.close
+
+    async def sync_and_close():
+        await tree.sync()
+        await close()
+
+    for had_one in (False, True):
+        await opened(tree.client)
+        if had_one:
+            await tree.set_translator(German('old'))
+            await tree.client.close()
+            tree.client.clear()
+            await opened(tree.client)
+        voice = discord.VoiceProtocol(tree.client, None)
+        voice.disconnect = lambda *, force: tree.sync()
+        tree.client._connection._voice_clients[1] = voice
+        tree.client.http.close = sync_and_close
+        await tree.client.close()
+        assert sent == [[None, None, None]] * 2
+        sent.clear()
+        tree.client.http.close = close
+        tree.client.clear()
+
+
+@pytest.mark.parametrize('how', ['removed', 'closed', 'being loaded again'])
+@fake_clock
+async def test_sync_uploads_nothing_if_the_translator_is_removed(how):
+    tree, gate = make_tree(), asyncio.Event()
+    add_group(tree)
+    sent = uploads(tree)
+    await opened(tree.client)
+    translator = German('old')
+    tasks = []
+
+    async def remove():
+        if how == 'removed':
+            await tree.set_translator(None)
+        elif how == 'closed':
+            await tree.client.close()
+        else:
+            translator.hooks = {'unload': gate.wait}
+            tasks.append(await start(tree.set_translator(translator)))
+
+    translator.at = {'one': remove}
+    await tree.set_translator(translator)
+    with pytest.raises(app_commands.TranslationError):
+        await tree.sync()
+    assert sent == []
+    gate.set()
+    await asyncio.gather(*tasks)
+
+
+@fake_clock
+async def test_sync_raises_the_error_of_the_translator():
+    tree = make_tree()
+    add_group(tree)
+    sent = uploads(tree)
+    translator = German('old', {'one': fail})
+    await tree.set_translator(translator)
+    with pytest.raises(app_commands.TranslationError) as error:
+        await tree.sync()
+    assert isinstance(error.value.__cause__, ValueError) and translator.asked == ['all', 'one'] and sent == []
+
+
+@fake_clock
+async def test_empty_translator_is_used():
+    class Dictionary(German, dict):
+        pass
+
+    tree = make_tree()
+    add_group(tree)
+    sent = uploads(tree)
+    await tree.set_translator(Dictionary('empty'))
+    await tree.sync()
+    assert sent == [['empty-all', 'empty-one', 'empty-two']]
+
+    interaction = SimpleNamespace(_state=tree.client._connection)
+    text = await discord.Interaction.translate(interaction, 'hi', locale=discord.Locale.german, data=interaction)
+    assert text == 'empty-hi'

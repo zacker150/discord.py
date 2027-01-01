@@ -228,6 +228,11 @@ Translators of slash commands:
   the client closes. It was loaded, and never unloaded if the closing had got past that.
 - Behavior change: unload the translator if the closing is cancelled while it disconnects from
   voice, for example because the program ends. The program then waits for ``unload``.
+- Behavior change: :meth:`app_commands.CommandTree.sync` starts the translations again if the
+  translator is replaced meanwhile, and raises :exc:`app_commands.TranslationError` if it is
+  removed, or if the closing of the client has just removed it. It uploaded what the unloaded
+  translator returned, usually without translations.
+- Use a translator that is empty, such as a subclass of :class:`dict`. It was treated as none.
 
 Images and videos:
 
