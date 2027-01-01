@@ -19,7 +19,7 @@ CONSTANTS
     Keyed, Safe,    \* which tasks are of these kinds
     SameKey,        \* TRUE: all keyed tasks use one nonce, like a bot that repeats the call itself
     Memory,         \* for how many ticks Discord remembers a nonce
-    Deadline,       \* for how many ticks after the first try the client sends it again (NONCE_SECONDS)
+    Deadline,       \* for how many ticks after the first try the client sends it again, and waits for that (NONCE_SECONDS)
     Errnos,       \* whether the errno of a lost connection can be 54 or 10054: a subset of BOOLEAN
     Errors,         \* whether a 5xx can come too, maybe after Discord handled the request
     Slips           \* {} is the library as it is here
@@ -28,10 +28,11 @@ CONSTANTS
    RepeatAll    everything is repeated
    NewKey       each try has a nonce of its own
    NoDeadline   a message is sent again, however long ago the first try was
+   SlowTry      the client looks at the time before a try, but a try can take as long as it needs
    KeepToken    the next try uses the token of the last one
    LoseToken    the token isn't given back before the next one is taken
    SendClosed   the wait before the next try doesn't end when the client is closed *)
-ASSUME Slips \subseteq {"GiveUp", "RepeatAll", "NewKey", "NoDeadline", "KeepToken", "LoseToken", "SendClosed"}
+ASSUME Slips \subseteq {"GiveUp", "RepeatAll", "NewKey", "NoDeadline", "SlowTry", "KeepToken", "LoseToken", "SendClosed"}
 ASSUME Keyed \cap Safe = {} /\ Keyed \cup Safe \subseteq Tasks
 ASSUME Deadline < Memory /\ Fixed = AllBugs /\ Wrongs = 0
 
@@ -73,6 +74,11 @@ Track(t) ==
                   ELSE [how EXCEPT ![t] = IF task[t].pc = "body" /\ task[t].resp[1] = "ok" THEN "returned" ELSE "raised"]
        /\ odd'  = odd \cup (IF tries /\ closed THEN {"sent after the client was closed"} ELSE {})
        /\ UNCHANGED closed
+
+\* The timeout of a message that is sent again.  Discord can have handled it just before that.
+Expired(t) ==
+    /\ t \in Keyed /\ doubt[t] /\ task[t].pc \in {"flight", "body"} /\ age[t] > Deadline
+    /\ Slips \cap {"NoDeadline", "SlowTry"} = {}
 
 \* What closing the client ends at once: each wait, and the connections
 Ends(t) == closed /\ Active(t) /\ ~("SendClosed" \in Slips /\ task[t].pc = "again")
@@ -116,7 +122,7 @@ AgainDone(t) ==
 
 \* It is too late, or the client was closed
 Stops(t) ==
-    /\ Ends(t) \/ late[t]
+    /\ Ends(t) \/ late[t] \/ Expired(t)
     /\ LET k == task[t]
        IN /\ Put(t, CASE k.pc \in Waiting -> Done(LeaveQueue(t, b), k, {})
                       [] k.pc = "retry" -> Done([b EXCEPT !.retry = FALSE], k, {})
@@ -156,11 +162,9 @@ Fault(t) ==
     /\ Settles /\ Same
     /\ UNCHANGED <<b, gate, known, until, seen>>
 
-\* A message that is sent again in time also arrives before Discord forgets the first one
-IsOnTime(t) == ~(Flies(t) /\ doubt[t] /\ t \in Keyed /\ age[t] >= Memory)
 TimerNow == (WindowTimer \/ StepTimer \/ QuotaTimer) /\ UNCHANGED ours
 TickNow ==
-    /\ \A t \in Tasks : CanRun(t) /\ IsOnTime(t)
+    /\ \A t \in Tasks : CanRun(t) /\ ~Expired(t)
     /\ Tick
     /\ key' = [t \in Tasks |-> Dec(key[t])]
     /\ age' = [t \in Tasks |-> IF t \in Keyed /\ Active(t) /\ (doubt[t] \/ task[t].pc = "flight" \/ task[t].pc = "body")
@@ -203,6 +207,9 @@ ReturnedMadeOne == \A t \in Tasks : how[t] = "returned" =>
 
 \* A message is never posted twice, however its call ends.  Nor is it if the bot makes the call again with the same nonce
 KeyedNeverTwo == \A t \in Keyed : made[Slot(t)] <= 1
+
+\* The same, only for messages.  A 5xx after which a request is repeated can make anything else twice
+ReturnedMadeOneMessage == \A t \in Keyed : how[t] = "returned" => made[Slot(t)] = 1
 
 \* What has no key is never made twice because of a lost reply
 OthersNeverTwo == \A t \in Tasks \ (Keyed \cup Safe) : made[t] <= 1
