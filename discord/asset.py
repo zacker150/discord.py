@@ -85,7 +85,12 @@ class AssetMixin:
         if self._state is None:
             raise DiscordException('Invalid state (no ConnectionState provided)')
 
-        return await self._state.http.get_from_cdn(self.url)
+        try:
+            get_from_cdn = self._state.http.get_from_cdn
+        except AttributeError as exc:
+            raise DiscordException('Invalid state (a webhook without a client cannot download assets)') from exc
+
+        return await get_from_cdn(self.url)
 
     async def save(self, fp: Union[str, bytes, os.PathLike[Any], io.BufferedIOBase], *, seek_begin: bool = True) -> int:
         """|coro|

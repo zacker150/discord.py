@@ -1066,8 +1066,16 @@ class UnfurledMediaItem(AssetMixin):
         return f'<UnfurledMediaItem url={self.url}>'
 
     def __deepcopy__(self, memo: Dict[int, Any]) -> Self:
-        # ui.Item.copy gets here. The copy shares the state, which can't be copied. Everything else is immutable.
-        return copy.copy(self)
+        # ui.Item.copy gets here. The state can't be copied, and a copy of an enum member is not that member.
+        for shared in (self._state, self.loading_state):
+            memo[id(shared)] = shared
+
+        new = copy.copy(self)
+        memo[id(self)] = new
+        for name in (*get_slots(type(self)), *getattr(self, '__dict__', ())):
+            if hasattr(self, name):
+                setattr(new, name, copy.deepcopy(getattr(self, name), memo))
+        return new
 
     def to_dict(self):
         return {

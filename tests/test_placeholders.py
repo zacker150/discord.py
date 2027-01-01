@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import discord
 import pytest
+import requests
 
 from fake_views import CHANNEL, GUILD, on_fake_clock
 from fakes import payloads
@@ -18,6 +19,9 @@ NOTHING = {'placeholder': None, 'placeholder_version': None}
 URL = 'https://cdn.invalid/3/a.png'
 PICTURE = dict(id='3', filename='a.png', size=3, url=URL, proxy_url=URL, **PREVIEW)
 WHERE = dict(guild_id=GUILD, channel_id=CHANNEL)
+# What the media of a real message have besides the URL
+DETAILS = dict(proxy_url='https://media.invalid/3/a.png', width=128, height=64, content_type='image/png', attachment_id='3')
+DETAILS.update(PREVIEW, loading_state=2, flags=1)
 MEDIA = ('media', 'file')  # The fields of components that have a picture or a file
 
 
@@ -112,15 +116,19 @@ async def test_components_of_a_message(d):
     stored = media_of(d.messages[str(sent.id)]['components'])
     assert len(stored) == 3
     for media in stored:
-        media.update(PREVIEW)
+        media.update(DETAILS)
 
     message = await d.channel.fetch_message(sent.id)
-    section, gallery, file = message.components[0].children
-    assert [read(media) for media in (section.accessory.media, gallery.items[0].media, file.media)] == [PREVIEW] * 3
+    received = pictures(message.components[0])
+    for media in received:
+        assert read(media) == PREVIEW
+        assert (media.proxy_url, media.width, media.height) == (DETAILS['proxy_url'], 128, 64)
+        assert (media.content_type, media.attachment_id, media.flags.value) == ('image/png', 3, 1)
+        assert media.loading_state is discord.MediaItemLoadingState.loaded
 
     view = discord.ui.LayoutView.from_message(message)
-    section, gallery, file = view.children[0].children
-    assert [read(media) for media in (section.accessory.media, gallery.items[0].media, file.media)] == [PREVIEW] * 3
+    for media, original in zip(pictures(view.children[0]), received):
+        assert media is original, 'a view keeps everything that Discord sent'
 
     await message.edit(view=view)
     _, _, _, body, _, status = d.api.requests[-1]
@@ -130,9 +138,10 @@ async def test_components_of_a_message(d):
 def cards():
     """A container with a picture in a thumbnail, in a gallery and as a file."""
     text = dict(type=10, content='text')
-    section = dict(type=9, components=[text], accessory=dict(type=11, media=dict(url=URL)))
-    gallery = dict(type=12, items=[dict(media=dict(url=URL))])
-    return [dict(type=17, components=[section, gallery, dict(type=13, file=dict(url=URL))])]
+    media = dict(url=URL, **DETAILS)
+    section = dict(type=9, components=[text], accessory=dict(type=11, media=media))
+    gallery = dict(type=12, items=[dict(media=media)])
+    return [dict(type=17, components=[section, gallery, dict(type=13, file=media)])]
 
 
 def pictures(container):
@@ -184,10 +193,42 @@ async def test_copies_of_received_components(d):
     item = discord.ui.LayoutView.from_message(message).children[0]
     for original, copied in ((message.components[0], copy.deepcopy(message.components)[0]), (item, item.copy())):
         for old, new in zip(pictures(original), pictures(copied)):
+            assert new.loading_state is discord.MediaItemLoadingState.loaded
             new.url = 'https://cdn.invalid/other.png'
             assert old.url == URL
     for child in (*item.children, item.children[0].accessory):
         assert child.copy() is not child
+
+
+def test_copy_of_a_media_item_with_more_attributes():
+    """A subclass can have mutable attributes, in slots or not."""
+
+    class Slots(discord.UnfurledMediaItem):
+        __slots__ = ('tags', 'unset')
+
+    class Tagged(Slots):
+        pass
+
+    item = Tagged(URL)
+    item.tags, item.notes, item.itself = ['a'], {'b': []}, item
+    copied = copy.deepcopy(item)
+    assert type(copied) is Tagged and (copied.url, copied.tags, copied.notes) == (URL, ['a'], {'b': []})
+    assert copied.tags is not item.tags and copied.notes['b'] is not item.notes['b']
+    assert copied.itself is copied and not hasattr(copied, 'unset')
+
+
+@pytest.mark.parametrize('kind', [discord.Webhook, discord.SyncWebhook])
+@pytest.mark.asyncio
+async def test_download_without_a_client(kind):
+    """A webhook that was made from its URL can't download anything."""
+    author = payloads.user(1, avatar='a' * 32)
+    data = payloads.message(4, flags=1 << 15, components=cards(), author=author)
+    session = requests.Session() if kind is discord.SyncWebhook else SimpleNamespace()
+    message = kind.partial(1, 'token', session=session)._create_message(data, thread=discord.utils.MISSING)
+    for media in (*pictures(message.components[0]), message.author.avatar):
+        for work in (media.read(), media.save(io.BytesIO()), media.to_file()):
+            with pytest.raises(discord.DiscordException, match='without a client'):
+                await work
 
 
 @pytest.mark.parametrize('part', ['image', 'thumbnail', 'video'])
