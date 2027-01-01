@@ -583,6 +583,7 @@ class Client:
         *args: Any,
         **kwargs: Any,
     ) -> asyncio.Task:
+        self._use_running_loop()
         wrapped = self._run_event(coro, event_name, *args, **kwargs)
         # close() and clear() take our loop away, and what they end can still dispatch events
         loop = self._connection.loop or self.loop
@@ -660,6 +661,24 @@ class Client:
 
         if not initial:
             await asyncio.sleep(5.0)
+
+    def _use_running_loop(self) -> None:
+        # A client that was closed still has the event loop of its last opening. If a wait begins in another loop before
+        # login(), the client has to go there already. login() then keeps what the wait uses.
+        if self._closing_task is None:
+            if self._closing.set_up:
+                return
+        elif not self._closing_task.done():
+            return
+
+        old = self._connection.loop
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        if self._ready is not MISSING and old is not loop and old.is_closed():
+            # A loop that is only paused may go on later, and has tasks that wait for what the client has now
+            self._move_to_loop(loop)
 
     def _move_to_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         # Unlike login(), this begins no new opening. A client whose close() was cancelled can still be ready.
@@ -1416,6 +1435,7 @@ class Client:
             Calling this inside :meth:`setup_hook` can lead to a deadlock.
         """
         if self._ready is not MISSING:
+            self._use_running_loop()
             await self._ready.wait()
         else:
             raise RuntimeError(
@@ -2250,6 +2270,7 @@ class Client:
         if self._closing_task is not None and self._closing_task.done():
             raise ClientException('The client is closed. Call clear() first to use it again')
 
+        self._use_running_loop()
         future = self.loop.create_future()
         if check is None:
 
