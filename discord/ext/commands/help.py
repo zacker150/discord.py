@@ -435,7 +435,12 @@ class HelpCommand:
         self._command_impl = _HelpCommandImpl(self, **self.command_attrs)
 
     def copy(self) -> Self:
-        obj = self.__class__(*self.__original_args__, **self.__original_kwargs__)
+        # Not the same objects again, since copies can be in use at the same time and change them, e.g. a Paginator.
+        # __new__ has made copies of them for obj. Those are in use then, so copies of obj start from the first ones too
+        args, kwargs = self.__original_args__, self.__original_kwargs__
+        obj = self.__class__.__new__(self.__class__, *args, **kwargs)
+        obj.__init__(*obj.__original_args__, **obj.__original_kwargs__)
+        obj.__original_args__, obj.__original_kwargs__ = args, kwargs
         obj._command_impl = self._command_impl
         return obj
 
