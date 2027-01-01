@@ -191,6 +191,14 @@ async def test_tags_of_a_post_add_up_before_the_events_arrive():
 
 
 @pytest.mark.asyncio
+async def test_add_does_not_bring_back_a_tag_that_somebody_else_removed():
+    w = World(post={'applied_tags': ['4', '5']})
+    w.discord.change('post', applied_tags=['5'])  # The update hasn't arrived
+    await w.post.add_tags(*tags(1))
+    assert w.discord.post['applied_tags'] == ['5', '1']
+
+
+@pytest.mark.asyncio
 async def test_tags_keep_what_somebody_else_has_done():
     w = World()
     w.discord.change('post', applied_tags=['4', '5'])
@@ -221,6 +229,39 @@ async def test_edits_of_the_same_tags_take_turns():
     await finish(w)
     await asyncio.gather(*calls)
     assert w.discord.post['applied_tags'] == ['1', '2']
+
+
+@pytest.mark.asyncio
+async def test_edits_of_different_things_do_not_wait_for_each_other():
+    w = World(steps=True)
+    add, request = await w.start(w.post.add_tags(*tags(1)))
+    create, other = await w.start(w.forum.create_tag(name='new'))
+    assert other is not request
+    for call in (add, create):
+        call.cancel()
+    await asyncio.gather(add, create, return_exceptions=True)
+
+
+def test_call_that_hangs_in_a_closed_loop_does_not_block_the_next_loop():
+    async def hang():
+        w = World(steps=True)
+        task, _ = await w.start(w.post.add_tags(*tags(1)))
+        return task
+
+    async def again():
+        w = World()
+        await asyncio.wait_for(w.post.add_tags(*tags(2)), 10)
+        assert w.discord.post['applied_tags'] == ['2']
+
+    first, second = asyncio.new_event_loop(), asyncio.new_event_loop()
+    task = first.run_until_complete(hang())
+    try:
+        second.run_until_complete(again())
+    finally:
+        second.close()
+        task.cancel()
+        first.run_until_complete(asyncio.gather(task, return_exceptions=True))
+        first.close()
 
 
 @pytest.mark.asyncio

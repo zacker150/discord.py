@@ -2855,7 +2855,7 @@ class ForumChannel(discord.abc.GuildChannel, Hashable):
         async with utils._edit_turn(self.id):
             # The cached tags don't have the last edit until its event arrives
             data = await self._state.http.get_channel(self.id)
-            tags = [ForumTag.from_data(state=self._state, data=tag) for tag in data.get('available_tags', [])]  # type: ignore
+            tags = [ForumTag.from_data(state=self._state, data=tag) for tag in data.get('available_tags', [])]
             tags.append(result)
             payload = await self._state.http.edit_channel(
                 self.id, reason=reason, available_tags=[tag.to_dict() for tag in tags]
