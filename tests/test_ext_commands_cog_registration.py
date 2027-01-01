@@ -98,7 +98,7 @@ async def test_slash_half_that_the_user_made_is_removed(bot):
     assert registered(bot) == {}
 
 
-# ---- Command.update, which can give a hybrid command a new slash half while the command tree keeps the old one
+# ---- Command.update, which can take the slash half away from a hybrid command while the command tree keeps it
 
 
 class Hybrids(commands.Cog):
@@ -178,13 +178,17 @@ async def test_removal_after_update_keeps_the_slash_commands_of_others(bot, how)
 
 @pytest.mark.parametrize('how', ['command', 'cog'])
 async def test_removal_after_the_new_slash_half_was_registered(bot, how):
-    """The usual way to show an update in Discord. A second update then makes a third slash half."""
+    """Each time it is turned off and on, the command gets another slash half. The tree has the second of three."""
     updated, remove = await add_hybrids(bot, how)
     for command in updated:
-        command.update(help='new')
         guild = GUILD if command.name == 'local' else None
-        bot.tree.add_command(command.app_command, guild=guild, override=True)
-        command.update(help='newer')
+        halves = [bot.tree.get_command(command.name, guild=guild)]
+        for _ in range(2):
+            command.update(with_app_command=False)
+            command.update(with_app_command=True)
+            halves.append(command.app_command)
+        assert len(set(map(id, halves))) == 3
+        bot.tree.add_command(halves[1], guild=guild, override=True)
     await remove()
     assert registered(bot) == {}
 
@@ -201,11 +205,11 @@ async def test_removal_by_the_registered_name(bot, changes):
     assert bot.get_command('one') is None and bot.tree.get_command('one') is None
 
 
-async def test_removal_by_the_registered_name_leaves_old_aliases(bot):
+async def test_removal_by_the_registered_name_removes_old_aliases(bot):
     (command, *_), _ = await add_hybrids(bot, 'command')
     command.update(aliases=[])
     bot.remove_command('one')
-    assert bot.get_command('o') is command and bot.tree.get_command('one') is None
+    assert bot.get_command('o') is None and bot.tree.get_command('one') is None
 
 
 async def test_removal_from_a_case_insensitive_bot():

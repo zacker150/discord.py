@@ -18,7 +18,7 @@ CONSTANTS
   Design,       \* with AddCogRace fixed, a second add_cog for a busy name: "reject" or "wait"
   SlashHalf,    \* with RemoveByName fixed, which slash command belongs to the hybrid command of cog k:
                 \*   "any":     each one that was made for this hybrid command
-                \*   "present": only the one that it has now, which Command.update replaces
+                \*   "present": only the one that it has now. None after TurnOff
   Hang          \* a task whose hooks may never return, or 0
 
 F(bug) == bug \in Fixed
@@ -43,7 +43,7 @@ VARIABLES
   tree,      \* bot.tree: slash command name -> owner
   lis, chk,  \* bot.extra_events, bot._checks: the cogs that have a listener, a check
   at,        \* where each task is suspended
-  updated,   \* cogs whose hybrid command was changed by Command.update after it was registered
+  turnedOff, \* cogs whose hybrid command lost its slash command after that was registered
   op, result, faults, cancels,
   \* history, only read by the properties
   foreign,   \* the slash command that the main program owns, or "no". override=True can take it away
@@ -54,7 +54,7 @@ VARIABLES
 
 regs == <<cogs, cmd, tree, lis, chk>>
 hist == <<live, started, ended>>
-vars == <<regs, updated, at, op, result, faults, cancels, foreign, hist, cancelled>>
+vars == <<regs, turnedOff, at, op, result, faults, cancels, foreign, hist, cancelled>>
 
 Inst(p) == <<p, op[p].cog>>
 Suspended == {"load", "undo", "unload", "replace"}
@@ -68,14 +68,14 @@ Init ==
   /\ at = [p \in Tasks |-> "start"] /\ result = [p \in Tasks |-> "-"]
   /\ op \in [Tasks -> Ops]
   /\ faults = MaxFaults /\ cancels = MaxCancels
-  /\ updated = {} /\ live = {} /\ started = {} /\ ended = {} /\ cancelled = {}
+  /\ turnedOff = {} /\ live = {} /\ started = {} /\ ended = {} /\ cancelled = {}
 
 Finish(p, out) == at' = [at EXCEPT ![p] = "done"] /\ result' = [result EXCEPT ![p] = out]
 Suspend(p, where) == at' = [at EXCEPT ![p] = where] /\ UNCHANGED result
 
 (* Slash commands left when a cog i of kind c lets go of the names ks:      *)
 (* by name, or with RemoveByName fixed only those that are its own.         *)
-Own(t, i, x) == t[x] = i /\ (x = "hyb" /\ i \in updated => SlashHalf = "any")
+Own(t, i, x) == t[x] = i /\ (x = "hyb" /\ i \in turnedOff => SlashHalf = "any")
 Without(t, i, ks) == [x \in Keys |-> IF x \in ks /\ (F("RemoveByName") => Own(t, i, x)) THEN None ELSE t[x]]
 
 (* The synchronous half of remove_cog: pop the cog, then Cog._eject.        *)
@@ -178,17 +178,20 @@ Unloaded(p) == at[p] = "unload" /\ Finish(p, "ok") /\ UNCHANGED <<regs, hist>> /
 UnloadCancelled(p) ==
   /\ at[p] \in {"unload", "replace"} /\ Cancel(p) /\ Finish(p, "cancel") /\ UNCHANGED <<regs, hist, op, foreign>>
 
-(* The main program calls Command.update on the hybrid command of cog k. The *)
-(* tree keeps the slash command that was registered.                        *)
-Update ==
-  /\ cogs["k"] \notin {None} \cup updated /\ updated' = updated \cup {cogs["k"]}
+(* The main program calls update(with_app_command=False) on the hybrid      *)
+(* command of cog k. The command then has no slash command, but the tree    *)
+(* keeps the registered one. with_app_command=True makes a new one, which   *)
+(* the tree doesn't have, so that changes nothing here. Nor does any other  *)
+(* Command.update: it changes the registered slash command in place.        *)
+TurnOff ==
+  /\ cogs["k"] \notin {None} \cup turnedOff /\ turnedOff' = turnedOff \cup {cogs["k"]}
   /\ UNCHANGED <<regs, at, op, result, faults, cancels, foreign, hist, cancelled>>
 
-Start(p)  == (AddCog(p) \/ RemoveCog(p)) /\ UNCHANGED updated
-Resume(p) == /\ UNCHANGED updated
+Start(p)  == (AddCog(p) \/ RemoveCog(p)) /\ UNCHANGED turnedOff
+Resume(p) == /\ UNCHANGED turnedOff
              /\ \/ Replaced(p) \/ CogLoaded(p, FALSE) \/ CogLoaded(p, TRUE) \/ CogLoadRaised(p)
                 \/ CogLoadCancelled(p) \/ UndoDone(p) \/ UndoCancelled(p) \/ Unloaded(p) \/ UnloadCancelled(p)
-Next == Update \/ \E p \in Tasks : Start(p) \/ Resume(p)
+Next == TurnOff \/ \E p \in Tasks : Start(p) \/ Resume(p)
 
 (* A started task runs. Every hook ends, except those of the task Hang.     *)
 Spec == Init /\ [][Next]_vars /\ \A p \in Tasks : WF_vars(Start(p)) /\ (p # Hang => WF_vars(Resume(p)))

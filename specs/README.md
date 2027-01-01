@@ -22,9 +22,10 @@ error.
 
 A green run does **not** show:
 
-- **That the Python code does what the model says.** TLC never sees the code. Only [command-concurrency](command-concurrency/README.md)
-  compares the two step by step, in `tests/test_ext_commands_limits_model.py`. For the other parts, tests reproduce the bugs on the
-  real library.
+- **That the Python code does what the model says.** TLC never sees the code. Two models are compared with it step by
+  step: [command-concurrency](command-concurrency/README.md) in `tests/test_ext_commands_limits_model.py`, and
+  [command-update](command-update/README.md) in `tests/test_ext_commands_update_model.py`. For the other parts, tests reproduce the
+  bugs on the real library.
 - **Anything beyond the bounds.** Most READMEs say why their bounds should be large enough.
 - **That Discord behaves as assumed.** Each README lists its assumptions. [`discord-behaviour.md`](discord-behaviour.md) has what
   was measured, and [`tests/live`](../tests/live/README.md#assumptions) checks assumptions against the real Discord.
@@ -34,7 +35,7 @@ A green run does **not** show:
 folder's README names. The line numbers in the README are those of that commit. The full set stands for the library as it is
 here.
 
-CI doesn't run TLC. It runs the tests, which include the comparisons of command-concurrency and of the fakes with their models.
+CI doesn't run TLC. It runs the tests, which include the comparisons of command-concurrency, command-update and the fakes with their models.
 
 ## Models of the library
 
@@ -45,15 +46,17 @@ with liveness properties follows.
 | Model | System | Files | Main properties | Largest configs without an error |
 |---|---|---|---|---|
 | [audio-player](audio-player/README.md) | Playing audio in a call: the player thread, `play`, `stop`, `pause`, `resume`, a new `source`, and the `ffmpeg` process with its helper threads | `player.py`, `voice_client.py` | Never: two players send at once (`OneSender`), old audio comes after new (`NoStaleFrame`), nothing can stop a player (`NoOrphan`).<br>In the end: a stopped player ends (`StopEnds`), every call returns (`CallsReturn`), no process is left (`NothingLeft`). | `LargeMixed`: 16,221,789, safety.<br>`AudioPlayer`: 332,334.<br>`FFmpegLarge`: 253,040 |
-| [command-concurrency](command-concurrency/README.md) | Limits on commands: how many uses run at once, and how often one may be used | `ext/commands/cooldowns.py`, `ext/commands/core.py`, `ext/commands/hybrid.py`, `app_commands/checks.py` | Never: too many uses run (`LimitRespected`, `CooldownRespected`), or one is refused without a reason (`RefusedOnlyWhenFull`, `RefusedForAReason`).<br>In the end: every use ends (`EveryInvocationEnds`) or is decided (`EveryMessageDecided`). | `CooldownDynamic`: 417,768.<br>`FourTasks`: 208,692 |
+| [command-concurrency](command-concurrency/README.md) | Limits on commands: how many uses run at once, and how often one may be used | `ext/commands/cooldowns.py`, `ext/commands/core.py`, `ext/commands/hybrid.py`, `app_commands/checks.py` | Never: too many uses run (`LimitRespected`, `CooldownRespected`), or one is refused without a reason (`RefusedOnlyWhenFull`, `RefusedForAReason`).<br>In the end: every use ends (`EveryInvocationEnds`) or is decided (`EveryMessageDecided`). | `CooldownDynamic`: 417,768.<br>`FourTasks`: 113,760 |
+| [command-update](command-update/README.md) | Changing a command while the bot runs, with `Command.update`: what stays, and what the bot tells Discord | `ext/commands/core.py`, `ext/commands/hybrid.py`, `ext/commands/cog.py` | Never: something that was set before is lost (`NothingLost`), text and slash commands have different subcommands (`TextAndSlashAgree`), Discord gets an old description (`DiscordGetsIt`), a refused update changes something (`RefusedChangesNothing`). | `Settings`: 36,016, safety |
 | [dave-session](dave-session/README.md) | End-to-end encryption of calls (DAVE): new keys when people join and leave, moves, downgrades | `gateway.py`, `voice_state.py`, `voice_client.py` | Never: audio leaves unencrypted in an encrypted call (`NoPlaintext`), or the player has no key (`PlayerKeepsPlaying`).<br>In the end: the bot gets the keys of the call (`Converges`), also after a refused message (`Recovers`). | `DaveSessionFour`: 10,824,837, safety.<br>`DaveSessionDeep`: 1,762,882 |
 | [event-waiters](event-waiters/README.md) | Who gets an event: tasks in `wait_for`, whose `check` can do anything, handlers and listeners | `client.py`, `gateway.py`, `ext/commands/bot.py` | Never: one check keeps an event from others (`EveryWaiterAsked`, `EveryEventHandled`), a wait gets an event from before it (`OnlyNewEvents`), a waiting task is forgotten (`StaysListed`).<br>In the end: a wait that got its event ends (`Served`), and one that is over is forgotten (`EndedNotKept`). | `ThreeWaiters`: 5,005,888, safety.<br>`Reopened`: 1,976,089 |
 | [extension-lifecycle](extension-lifecycle/README.md) | Loading, unloading and reloading a bot's plugins (*extensions*) and their classes (*cogs*) | `ext/commands/bot.py`, `ext/commands/cog.py`, `ext/commands/hybrid.py`, `app_commands/tree.py` | Never: an extension is half there (`AllOrNothing`), a failed reload changes something (`LastSuccessWins`), others lose commands (`OthersUntouched`).<br>In the end: every operation ends (`EveryoneFinishes`), also a cancelled one (`CancelEnds`). | `ExtThreeTasks`: 191,694.<br>`CogMoreFaults`: 177,156.<br>`ExtHangSetup`: 124,844, with hooks that never return |
-| [gateway-client](gateway-client/README.md) | The main connection to Discord of a bot without shards: log in, resume, reconnect, close, start again | `client.py`, `gateway.py`, `http.py` | Never: the connection loop crashes (`NoCrash`), a connection is left open (`NoOrphans`), or attempts follow without a pause (`FailuresArePaced`).<br>In the end: the bot gets online (`Connects`), `close()` ends everything (`CloseCompletes`), threads end (`ThreadsEnd`). | `Reopen`: 904,770 |
+| [gateway-client](gateway-client/README.md) | The main connection to Discord of a bot without shards: log in, resume, reconnect, close, start again | `client.py`, `gateway.py`, `http.py`, `ext/commands/bot.py` | Never: the connection loop crashes (`NoCrash`), a connection is left open (`NoOrphans`), or attempts follow without a pause (`FailuresArePaced`).<br>In the end: the bot gets online (`Connects`), `close()` ends everything (`CloseCompletes`), threads end (`ThreadsEnd`). | `LoginsSafety`: 2,894,634, safety.<br>`Reopen`: 904,770 |
+| [gateway-limiter](gateway-limiter/README.md) | The limit on what a bot sends over its main connection | `gateway.py` | Never: more messages in any 60 seconds than the limit (`LimitHolds`), or than Discord allows with the heartbeats (`DiscordAccepts`), or a wait of more than 60 seconds (`WaitIsBounded`).<br>In the end: every message goes out (`EverybodyGoes`). | `Larger`: 13,680, safety.<br>`GatewayLimiter`: 3,808 |
 | [http-ratelimit](http-ratelimit/README.md) | Keeping HTTP requests within Discord's rate limits | `http.py`, `utils.py` | Never: a refusal that the bot could foresee (`NoForeseeable429`), a free request while others wait (`NoIdleTokens`), a slow cancellation (`CancelIsPrompt`).<br>In the end: every request ends (`EveryRequestEnds`). | `BothKinds`: 38,206,431, safety.<br>`FixedLive`: 3,359,895 |
 | [interaction-response](interaction-response/README.md) | Answering a slash command or a click: one first response, then follow-ups, and the error handlers | `interactions.py`, `webhook/async_.py`, `app_commands/tree.py`, `ext/commands/context.py`, `ext/commands/core.py`, `ext/commands/hybrid.py` | Never: "done" without an accepted response (`DoneMeansAccepted`), a lost message (`SendNotLost`), a private one made public (`FallbackKeepsPrivate`), an error handled twice (`HandlersRunOnce`).<br>In the end: calls and commands end (`EveryCallReturns`, `CommandEnds`), the user gets an answer (`UserGetsAnswer`). | `DuplicateUserCode`: 2,064,234, safety.<br>`Privacy`: 509,931 |
 | [ready-chunking](ready-chunking/README.md) | When a bot counts as ready, which servers it announces, and loading their members. A second module, `VoiceSessions`: which voice calls a new login ends or brings back | `state.py`, `client.py`, `shard.py` | Never: `on_ready` too early (`ReadyIsNotEarly`), a wrong list of servers (`CacheMatchesDiscord`), a wait that nothing can end (`NoOrphan`), a voice client that the library forgets (`NoVoiceOrphan`).<br>In the end: the bot becomes ready (`ClientBecomesReady`), servers are announced (`GuildsAreAnnounced`), members arrive (`MembersArrive`). | `Larger`: 3,697,741, liveness as invariants.<br>`Liveness`: 10,626, as temporal formulas.<br>`VoiceSessions`: 132,991, voice calls |
-| [shard-supervisor](shard-supervisor/README.md) | A large bot with several main connections (*shards*): launch, reconnect and close them | `shard.py`, `client.py` | Never: two connections for one shard (`OneSocketPerShard`), a shard comes back though the user disconnected it (`DisconnectSticks`), one waits for another's pause (`NobodyWaitsForAnothersBackoff`).<br>In the end: shards come back (`ShardsComeBack`), `close()` ends (`CloseFinishes`), users' calls return (`UserCallsEnd`). | `ReopenSafety`: 1,379,428, safety.<br>`Reopen`: 108,120, of liveness only `ShardsComeBack`.<br>`NoReconnect`: 6,747 |
+| [shard-supervisor](shard-supervisor/README.md) | A large bot with several main connections (*shards*): launch, reconnect and close them | `shard.py`, `client.py` | Never: two connections for one shard (`OneSocketPerShard`), a shard comes back though the user disconnected it (`DisconnectSticks`), one waits for another's pause (`NobodyWaitsForAnothersBackoff`).<br>In the end: shards come back (`ShardsComeBack`), `close()` ends (`CloseFinishes`), users' calls return (`UserCallsEnd`). | `Presence`: 2,885,840, safety.<br>`Reopen`: 108,120, of liveness only `ShardsComeBack`.<br>`NoReconnect`: 6,747 |
 | [socket-reader](socket-reader/README.md) | The thread that reads voice packets and hands them to listeners, and the bot's question for its own address | `voice_state.py`, `gateway.py` | Never: the thread uses a full core (`NoSpin`), a listener misses a packet (`EveryListenerGetsIt`), an old answer counts (`OwnAnswer`).<br>In the end: the thread ends (`ReaderEnds`), the address is found (`DiscoveryFinishes`). | `Safety`: 14,095,389, safety.<br>`SocketReader`: 740,169 |
 | [tasks-loop](tasks-loop/README.md) | Background loops (`@tasks.loop`): start, stop, cancel, restart, a new interval | `ext/tasks/__init__.py` | Never: two tasks for one loop (`OneTask`), a run after `stop()` or `cancel()` (`StopIsFinal`, `NoBodyAfterCancel`), a lost error (`ErrorsReported`).<br>In the end: a loop goes on (`KeepsRunning`), or ends when told to (`StopEnds`, `CancelEnds`). | `Deeper`: 515,508, safety.<br>`DeeperLive`: 318,618 |
 | [view-store](view-store/README.md) | Which buttons or form answer a click or a submission, and when they time out | `ui/view.py`, `ui/modal.py`, `interactions.py`, `webhook/async_.py`, `state.py`, `abc.py`, `channel.py`, `client.py`, `message.py` | Never: a click gets lost (`ClickReachesView`), a form gets another user's text (`OnlyOwnUser`), something is left of an ended view (`NothingLeft`).<br>In the end: a view times out (`TimesOut`), `wait()` returns (`WaitReturns`), a submission is handled (`SubmissionHandled`). | `MoreModals`: 6,793,961, safety.<br>`MoreViews`: 5,365,178, safety.<br>`ModalStore`: 1,015,272.<br>`ViewLife`: 53,466 |
@@ -123,15 +126,16 @@ It ends with `No error has been found` and 5,970 distinct states. Useful options
 If a property fails, TLC prints the steps that lead there. It stops at the first failure, so the number of states then varies from
 run to run.
 
-**All configs of a model.** Six folders have a script that runs them one after another and compares each with the expected result:
-command-concurrency, event-waiters, gateway-client, interaction-response, ready-chunking and view-store.
+**All configs of a model.** Seven folders have a script that runs them one after another and compares each with the expected result:
+command-concurrency, command-update, event-waiters, gateway-client, interaction-response, ready-chunking and view-store.
 
 ```sh
 cd specs/gateway-client
 python run_all.py "java -XX:+UseParallelGC -cp $JAR tlc2.TLC -workers auto -noGenerateSpecTE"
 ```
 
-Names of configs after the command limit it to these. They are separated by spaces, and in command-concurrency and ready-chunking by commas.
+Names of configs after the command limit it to these. They are separated by spaces, and in command-concurrency,
+command-update and ready-chunking by commas.
 
 In the other folders, use a loop in bash and compare with the table in the README:
 
@@ -171,14 +175,14 @@ table of the code that each step stands for, under "What is modeled".
 | `channel.py` | view-store |
 | `client.py` | event-waiters, gateway-client, ready-chunking, shard-supervisor, view-store, voice-client-api |
 | `errors.py` | webhook-ratelimit |
-| `ext/commands/bot.py` | event-waiters, extension-lifecycle |
-| `ext/commands/cog.py` | extension-lifecycle |
+| `ext/commands/bot.py` | event-waiters, extension-lifecycle, gateway-client |
+| `ext/commands/cog.py` | command-update, extension-lifecycle |
 | `ext/commands/context.py` | interaction-response |
 | `ext/commands/cooldowns.py` | command-concurrency |
-| `ext/commands/core.py` | command-concurrency, interaction-response |
-| `ext/commands/hybrid.py` | command-concurrency, extension-lifecycle, interaction-response |
+| `ext/commands/core.py` | command-concurrency, command-update, interaction-response |
+| `ext/commands/hybrid.py` | command-concurrency, command-update, extension-lifecycle, interaction-response |
 | `ext/tasks/__init__.py` | tasks-loop |
-| `gateway.py` | dave-session, event-waiters, gateway-client, socket-reader |
+| `gateway.py` | dave-session, event-waiters, gateway-client, gateway-limiter, socket-reader |
 | `http.py` | gateway-client, http-ratelimit |
 | `interactions.py` | interaction-response, view-store |
 | `message.py` | view-store |
@@ -224,7 +228,7 @@ Gaps in one area:
 | Webhooks | A request to the same webhook from an aiohttp trace callback in async code, which hangs. Several processes that use one webhook. |
 | Interactions | Errors in autocomplete, attachments, and the error handlers of groups and cogs, which run like the command's own. |
 | Views | `Client.remove_dynamic_items`, and what a button's callback does. |
-| Commands | `Command.update` with a new limiter while the command runs, and callbacks that invoke their own command with `wait=True`. |
+| Commands | What happens to the uses that are running if `Command.update` gives the command a new limiter. `Command.update` on a copy of a command, as each instance of a cog has. Callbacks that invoke their own command with `wait=True`. |
 | Extensions | Hooks that load other extensions, and the inside of command groups: nesting, aliases, names used twice. |
 | Background loops | Time zones, daylight saving time, and calls from other threads. |
 

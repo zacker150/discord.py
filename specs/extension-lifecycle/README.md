@@ -35,8 +35,9 @@ returning.
 
 - `CogRegistration.tla`: `add_cog` and `remove_cog` for single cogs. It has every part of a cog: text command, hybrid
   command, slash commands (global, for one guild, and the group of a `GroupCog`), listener and bot-wide check. The main
-  program may own a slash command with a clashing name, and may call `Command.update` on the hybrid command. That gives the
-  command a new slash half, but the bot keeps the one that was registered. The model leaves out extensions and modules.
+  program may own a slash command with a clashing name, and may turn the slash half of the hybrid command off with
+  `update(with_app_command=False)`. Then the command has none, but the bot keeps the one that was registered. Any other
+  `Command.update` changes that one in place. The model leaves out extensions and modules.
 - `ExtensionLifecycle.tla`: load, unload, reload and `close`, with `bot.extensions`, `sys.modules` and one submodule per
   extension. A cog is only "registered" or "not registered". Each extension has a command group at module level. A
   decorator adds one subcommand to it, and `setup` adds another one. Extension `A` has two cogs. `B` replaces one of them with
@@ -97,14 +98,16 @@ Four mechanisms fix all of the bugs. The models check the library with all of th
 
 | Mechanism | What it does | Fixes |
 |---|---|---|
-| One undo for a cog | `Cog._inject` and `Cog._eject` share one function that removes what the cog added, by object and not by name. The slash half of a hybrid command is found by the command it was made for, so it is also removed after `Command.update`. A hybrid command that fails to register removes its own text half. Wrong arguments are refused before anything changes | `GroupLeak`, `GroupNotRemoved`, `InjectNoUndo`, `RemoveByName`, `StickyGuild`, `SwallowedCancel`, `GuildArguments` |
+| One undo for a cog | `Cog._inject` and `Cog._eject` share one function that removes what the cog added, by object and not by name. The slash half of a hybrid command is found by the command it was made for, so it is also removed after `update(with_app_command=False)`, when the command doesn't have it any more. A hybrid command that fails to register removes its own text half. Wrong arguments are refused before anything changes | `GroupLeak`, `GroupNotRemoved`, `InjectNoUndo`, `RemoveByName`, `StickyGuild`, `SwallowedCancel`, `GuildArguments` |
 | Clean-up runs to the end | Each step runs even if the one before it failed or was cancelled. Then the cancellation is raised, or else the first error. A second cancellation also ends the hooks that are left. If the old `setup` fails in a roll-back, its error is raised | `CancelLoad`, `CancelUnload`, `RollbackRemnants` |
 | Names have an owner | A name that is being worked on is refused to others. A module belongs to the nearest extension that contains it. A cog is removed only if it still has the name | `Overlap`, `AddCogRace`, `StaleSnapshot`, `NestedStrip` |
 | The old version stays usable | A failed load or reload restores `sys.modules`, and a roll-back does so before the old `setup` runs. After `setup`, the roll-back puts back the subcommands that `setup` didn't add | `RollbackNewCode`, `SubmodulesKept`, `GroupEmptied` |
 
-`Command.update` makes a new slash half for a hybrid command, and the bot keeps the old one. `CogUpdate.cfg` shows why a
-removal doesn't look for the present slash half: the registered one would then stay after `remove_cog`. Every slash half links
-to its hybrid command instead. A slash command that somebody else registered under the same name has no such link, so it stays.
+`Command.update` changes the slash half of a hybrid command in place. Only `with_app_command=False` takes it away from the
+command, and then the bot still has it. If it is turned on again, the command gets a new one, which the bot doesn't have.
+`CogUpdate.cfg` shows why a removal doesn't look for the present slash half: the registered one would then stay after
+`remove_cog`. Every slash half links to its hybrid command instead. A slash command that somebody else registered under the
+same name has no such link, so it stays.
 
 Overlapping operations are refused, not queued. `ExtHangWait.cfg` and `CogHangWait.cfg` show why: with a queue, one hook
 that never returns also blocks `close`, or anyone else who uses the name.
@@ -216,47 +219,47 @@ These stay with all fixes. "As before" means as in the original library.
 
 ## Configs
 
-"Error" is the expected result where a property is named. Times are TLC's own on a busy PC, with 4 workers.
+"Error" is the expected result where a property is named. Times are TLC's own with 4 workers, while six configs ran at once.
 
 | Config | Expected | Distinct states | Time |
 |---|---|---|---|
-| `CogHang` | no error | 135,797 | 47 s |
-| `CogMoreFaults` | no error | 177,156 | 2 min |
-| `CogRegistration` | no error | 135,797 | 1 min |
-| `ExtHangSetup` | no error | 124,844 | 2 min |
-| `ExtHang` | no error | 124,844 | 2 min |
-| `ExtThreeTasks` | no error | 191,694 | 3 min |
-| `ExtWait` | no error | 63,854 | 1 min |
-| `ExtensionLifecycle` | no error | 190,810 | 3 min |
-| `CogAddCogRace` | `AllOrNothing` | 40,515 | 17 s |
-| `CogAsWritten` | `AllOrNothing` | 5,585 | 3 s |
-| `CogGroupLeak` | `AllOrNothing` | 5,595 | 7 s |
-| `CogGroupNotRemoved` | `AllOrNothing` | 18,657 | 11 s |
-| `CogHangWait` | `EveryoneFinishes` | 8,711 | 5 s |
-| `CogHooksPaired` | `HooksPaired` | 12,023 | 10 s |
-| `CogInjectNoUndo` | `AllOrNothing` | 12,005 | 7 s |
-| `CogRemoveByName` | `OthersUntouched` | 8,831 | 9 s |
-| `CogStickyGuild` | `AllOrNothing` | 18,648 | 8 s |
-| `CogSuccessLasts` | `SuccessLasts` | 40,535 | 21 s |
-| `CogSwallowedCancel` | `CancelIsRaised` | 18,316 | 11 s |
-| `CogUpdate` | `AllOrNothing` | 42,872 | 20 s |
-| `ExtAsWritten` | `AllOrNothing` | 413 | 6 s |
-| `ExtCancelIsRaised` | `CancelIsRaised` | 2,940 | 10 s |
-| `ExtCancelLoad` | `AllOrNothing` | 1,380 | 7 s |
-| `ExtCancelUnload` | `AllOrNothing` | 1,481 | 10 s |
-| `ExtGroupEmptied` | `GroupsIntact` | 12,712 | 12 s |
-| `ExtGroupKept` | `LastSuccessWins` | 6,821 | 13 s |
-| `ExtHangFinish` | `SecondCancelEnds` | 124,844 | 1 min |
-| `ExtHangOneCancel` | `CancelEnds` | 66,194 | 46 s |
-| `ExtHangRollback` | `CancelEnds` | 72,000 | 52 s |
-| `ExtHangWait` | `EveryoneFinishes` | 63,854 | 23 s |
-| `ExtLastSuccessWins` | `LastSuccessWins` | 14,495 | 15 s |
-| `ExtNestedStrip` | `AllOrNothing` | 3,224 | 14 s |
-| `ExtOverlap` | `OwnCode` | 1,376 | 7 s |
-| `ExtRollbackNewCode` | `OwnCode` | 3,336 | 9 s |
-| `ExtRollbackRemnants` | `AllOrNothing` | 6,895 | 12 s |
-| `ExtStaleSnapshot` | `AllOrNothing` | 22,195 | 18 s |
-| `ExtSubmodulesKept` | `AllOrNothing` | 413 | 6 s |
+| `CogHang` | no error | 135,797 | 15 s |
+| `CogMoreFaults` | no error | 177,156 | 26 s |
+| `CogRegistration` | no error | 135,797 | 19 s |
+| `ExtHangSetup` | no error | 124,844 | 33 s |
+| `ExtHang` | no error | 124,844 | 26 s |
+| `ExtThreeTasks` | no error | 191,694 | 43 s |
+| `ExtWait` | no error | 63,854 | 12 s |
+| `ExtensionLifecycle` | no error | 190,810 | 33 s |
+| `CogAddCogRace` | `AllOrNothing` | 40,521 | 8 s |
+| `CogAsWritten` | `AllOrNothing` | 5,589 | 3 s |
+| `CogGroupLeak` | `AllOrNothing` | 5,599 | 4 s |
+| `CogGroupNotRemoved` | `AllOrNothing` | 18,540 | 7 s |
+| `CogHangWait` | `EveryoneFinishes` | 17,758 | 5 s |
+| `CogHooksPaired` | `HooksPaired` | 11,981 | 5 s |
+| `CogInjectNoUndo` | `AllOrNothing` | 12,022 | 5 s |
+| `CogRemoveByName` | `OthersUntouched` | 8,831 | 4 s |
+| `CogStickyGuild` | `AllOrNothing` | 18,627 | 7 s |
+| `CogSuccessLasts` | `SuccessLasts` | 40,521 | 9 s |
+| `CogSwallowedCancel` | `CancelIsRaised` | 18,336 | 6 s |
+| `CogUpdate` | `AllOrNothing` | 42,808 | 9 s |
+| `ExtAsWritten` | `AllOrNothing` | 413 | 3 s |
+| `ExtCancelIsRaised` | `CancelIsRaised` | 2,937 | 4 s |
+| `ExtCancelLoad` | `AllOrNothing` | 1,380 | 3 s |
+| `ExtCancelUnload` | `AllOrNothing` | 1,481 | 4 s |
+| `ExtGroupEmptied` | `GroupsIntact` | 12,878 | 5 s |
+| `ExtGroupKept` | `LastSuccessWins` | 7,231 | 5 s |
+| `ExtHangFinish` | `SecondCancelEnds` | 22,871 | 5 s |
+| `ExtHangOneCancel` | `CancelEnds` | 13,878 | 6 s |
+| `ExtHangRollback` | `CancelEnds` | 16,139 | 7 s |
+| `ExtHangWait` | `EveryoneFinishes` | 36,553 | 6 s |
+| `ExtLastSuccessWins` | `LastSuccessWins` | 14,792 | 6 s |
+| `ExtNestedStrip` | `AllOrNothing` | 3,233 | 4 s |
+| `ExtOverlap` | `OwnCode` | 1,376 | 4 s |
+| `ExtRollbackNewCode` | `OwnCode` | 3,411 | 4 s |
+| `ExtRollbackRemnants` | `AllOrNothing` | 6,861 | 4 s |
+| `ExtStaleSnapshot` | `AllOrNothing` | 22,294 | 7 s |
+| `ExtSubmodulesKept` | `AllOrNothing` | 413 | 3 s |
 
 The numbers of the runs without an error are exact. TLC stops at the first error, so for all others the number varies a
 little from run to run, and a lot for those that stop at `EveryoneFinishes`, `CancelEnds` or `SecondCancelEnds`.
@@ -264,7 +267,8 @@ little from run to run, and a lot for those that stop at `EveryoneFinishes`, `Ca
 `ExtHang` and `ExtHangSetup` show the fixes: a second cancellation always ends an operation, and one is enough if only
 `setup` and `cog_load` hang. `ExtHangOneCancel`, `ExtHangRollback` and `ExtHangFinish` show the limit and two designs that
 were rejected. `ExtGroupKept` shows a third one: there a reload whose new version fails loses the extension, although no hook
-fails in the roll-back. `CogUpdate` shows a fourth one: there the slash half of an updated command outlives its cog.
+fails in the roll-back. `CogUpdate` shows a fourth one: there the slash half of a hybrid command outlives its cog, if it was
+turned off before.
 
 Each task does one operation. No bug in the table needs more than two that overlap. More were compared: three tasks on one
 extension (`ExtThreeTasks`), and in the cog model three tasks with two faults and two cancellations (`CogMoreFaults`).
@@ -308,7 +312,8 @@ The tests cover these parts, which TLC doesn't:
 - `GuildArguments`.
 - The parts of a command group: nesting, aliases, slash halves, names that are used twice, and subcommands that belong to
   another extension, except when that extension is unloaded meanwhile (see "Known limits").
-- Other effects of `Command.update`: new names and aliases, and guild commands.
+- Other effects of `Command.update`: new names and aliases, and guild commands. They have a model of their own,
+  [command-update](../command-update/README.md).
 
 Nothing checks these:
 

@@ -627,7 +627,7 @@ async def test_many_calls_come_back_despite_the_send_limit(world, cls, shards, m
         await world.back(voice, guild)
     assert sorted(op[0] for op in world.ops[joins:]) == guilds and all(op[1] for op in world.ops)
     limiter = client._get_websocket(GUILD)._rate_limiter
-    limiter.max = limiter.remaining = 110  # So that the end of the test takes no time
+    limiter.max = 110  # So that the end of the test takes no time
 
 
 async def held_up(world, client, guild_id=GUILD):
@@ -635,7 +635,7 @@ async def held_up(world, client, guild_id=GUILD):
     world.creates = False
     await world.new_session(guild_id)
     limiter = client._get_websocket(guild_id)._rate_limiter
-    limiter.remaining, limiter.window = 0, time.time()
+    limiter.sent.extend([time.monotonic()] * limiter.max)
     world.creates = True
     await world.create(guild_id)
     await until(lambda: client.get_guild(guild_id).channels, 'the guild')
@@ -658,7 +658,7 @@ async def test_a_call_waits_for_the_send_limit_of_its_shard(world):
     await world.new_session(OTHER)
     await world.back(other, OTHER)
     assert GUILD not in [op[0] for op in world.ops[joins:]]
-    limiter.remaining = limiter.max
+    limiter.sent.clear()
     clock.skip(1)
     await world.back(voice)
 
@@ -674,7 +674,7 @@ async def test_a_call_that_waits_for_the_send_limit_can_end_at_once(world, endin
     await ended(asyncio.create_task(getattr(voice if ending == 'disconnect' else client, ending)()), f'{ending}()')
     assert limiter.is_ratelimited() and voice not in client.voice_clients and voice._runner_ended()
     assert [op[1] for op in world.ops] == [A]
-    limiter.remaining = limiter.max
+    limiter.sent.clear()
 
 
 @pytest.mark.asyncio
@@ -690,13 +690,14 @@ async def test_a_first_join_that_waits_for_the_send_limit_times_out(world):
     with pytest.raises(asyncio.TimeoutError):
         await ended(joining, 'connect()')
     assert limiter.is_ratelimited() and client.voice_clients == []
-    limiter.remaining = limiter.max
+    limiter.sent.clear()
 
 
 async def left(world, client):
     """The voice connection fails. The leave is the last that the client may send in this minute. Returns the limiter."""
     limiter = client._get_websocket(GUILD)._rate_limiter
-    limiter.remaining, limiter.window = 1, time.time()
+    limiter.sent.clear()
+    limiter.sent.extend([time.monotonic()] * (limiter.max - 1))
     before = len(world.ops)
     world.links[-1].end(4006)
     await until(lambda: len(world.ops) > before, 'the leave')
@@ -716,7 +717,7 @@ async def test_a_reconnecting_call_waits_for_the_send_limit_outside_of_its_timeo
         clock.skip(5)
         await asyncio.sleep(0.03)
     assert client.voice_clients == [voice] and len(world.ops) == 2
-    limiter.remaining = limiter.max
+    limiter.sent.clear()
     await world.back(voice)
     assert [op[1] for op in world.ops] == [A, None, A]  # After a timeout, it would leave once more.
 
@@ -731,7 +732,7 @@ async def test_a_reconnecting_call_that_waits_for_the_send_limit_stays_deafened(
     limiter = await left(world, client)
     await world.connection().seen()
     assert voice.guild.me.voice is None
-    limiter.remaining = limiter.max
+    limiter.sent.clear()
     await world.back(voice)
     assert world.ops[-1] == (GUILD, A, mute, deaf)
 
@@ -797,10 +798,11 @@ async def test_a_reconnecting_call_that_waits_for_the_send_limit_can_end(world, 
     """It stops at once, and joins no more. It asks to leave first, and that has to wait for the limit as well."""
     client = world.client()
     voice = await world.joined(client, cls=VoiceClient, timeout=5)
-    await left(world, client)
+    limiter = await left(world, client)
     call = asyncio.create_task(getattr(voice if ending == 'disconnect' else client, ending)())
     await settle()
     assert voice._runner_ended() and not call.done() and len(world.ops) == 2
+    limiter.sent.clear()  # A minute passes. skip() only moves the clock of the event loop
     clock.skip(60)
     await until(lambda: len(world.ops) == 3, 'the second leave')
     await settle()
