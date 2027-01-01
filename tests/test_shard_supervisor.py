@@ -1770,6 +1770,85 @@ async def test_change_presence_that_fails_at_a_shard_updates_the_guilds_of_those
     await closed(client, task)
 
 
+# LatePresence: change_presence() for all shards writes an older presence over a newer one
+
+
+async def presence_of(world, shard):
+    """The last one that Discord got from this shard."""
+    await world.server.flush()
+    connection = live(world, shard)[0]
+    await until(lambda: connection.conn.data(PRESENCE), 'a presence')
+    return connection.conn.data(PRESENCE)[-1]['status']
+
+
+@pytest.mark.asyncio
+async def test_change_presence_of_one_shard_while_another_waits(world):
+    client, task = await started(world, 2, intents=discord.Intents(guilds=True))
+    guilds = [await guild_of(world, client, shard) for shard in range(2)]
+    async with client.get_shard(1)._parent.ws._rate_limiter.lock:  # as when the shard is rate limited
+        call = asyncio.create_task(client.change_presence(status=discord.Status.idle))
+        await settle()
+        assert [guild.me.status for guild in guilds] == [discord.Status.idle, discord.Status.online]
+        await client.change_presence(status=discord.Status.dnd, shard_id=0)
+    await ended(call, 'change_presence()')
+    assert [await presence_of(world, shard) for shard in range(2)] == ['dnd', 'idle']
+    assert [guild.me.status for guild in guilds] == [discord.Status.dnd, discord.Status.idle]
+    await closed(client, task)
+
+
+@pytest.mark.asyncio
+async def test_change_presence_from_before_clear_leaves_the_new_cache(world):
+    client, task = await started(world, 2, intents=discord.Intents(guilds=True))
+    await guild_of(world, client, 0)
+    async with client.get_shard(1)._parent.ws._rate_limiter.lock:  # as when the shard is rate limited
+        call = asyncio.create_task(client.change_presence(status=discord.Status.idle))
+        await settle()
+        await closed(client, task)
+        client.clear()
+        task = await world.connected(client)
+        guild = client.guilds[0]
+        before = guild.me.status
+    with pytest.raises(aiohttp.ClientConnectionResetError):
+        await ended(call, 'change_presence()')
+    assert client.guilds[0] is guild and guild.me.status == before != discord.Status.idle
+    await closed(client, task)
+
+
+class CountedGuilds(dict):
+    looks = 0
+
+    def values(self):
+        for guild in super().values():
+            self.looks += 1
+            yield guild
+
+
+@pytest.mark.asyncio
+async def test_change_presence_looks_at_each_guild_once(world):
+    """A big bot has hundreds of shards and hundreds of thousands of guilds."""
+    client, task = await started(world, 3, intents=discord.Intents(guilds=True))
+    guilds = [await guild_of(world, client, shard) for shard in range(3)]
+    client._connection._guilds = counted = CountedGuilds(client._connection._guilds)
+    await client.change_presence(status=discord.Status.idle)
+    assert counted.looks == 3
+    assert [guild.me.status for guild in guilds] == [discord.Status.idle] * 3
+    await closed(client, task)
+
+
+@pytest.mark.asyncio
+async def test_change_presence_reaches_a_guild_that_arrives_while_a_shard_waits(world):
+    client, task = await started(world, 2, intents=discord.Intents(guilds=True))
+    old = await guild_of(world, client, 0)
+    async with client.get_shard(1)._parent.ws._rate_limiter.lock:  # as when the shard is rate limited
+        call = asyncio.create_task(client.change_presence(status=discord.Status.idle))
+        await settle()
+        assert old.me.status is discord.Status.idle
+        new = await guild_of(world, client, 1)
+    await ended(call, 'change_presence()')
+    assert new.me.status is discord.Status.idle
+    await closed(client, task)
+
+
 # OldDiscoveryCounts: an old connect() gives the reopened client another number of shards
 
 
