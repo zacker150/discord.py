@@ -36,7 +36,7 @@ from real_client import (
 pytest.importorskip('nacl')
 pytest.importorskip('davey')
 
-from fakes.voice import BOT, CONNECT, READY, SERVER, STATE, Placement, VoiceServer  # noqa: E402 # It needs nacl
+from fakes.voice import BOT, READY, SERVER, STATE, Placement, VoiceServer  # noqa: E402 # It needs nacl
 
 GUILD, OTHER = 1 << 22, 2 << 22  # With two shards, the first is on shard 1 and the second on shard 0
 A, B = 10, 11  # Channels. Those of OTHER have 100 added
@@ -587,7 +587,7 @@ async def test_a_player_goes_on_if_the_call_is_back_within_its_timeout(world, so
     await world.new_session()
     if soon:
         await asyncio.sleep(0.05)
-        assert voice.is_playing()
+        assert voice.is_playing() and voice.timeout == LIMIT
     else:
         await until(lambda: results, 'the player to give up')
     await world.create(GUILD)
@@ -639,11 +639,6 @@ async def test_many_calls_come_back_despite_the_send_limit(world, cls, shards, m
         await until(lambda: back() == len(world.ops) - joins, 'the calls to come back')
         if back() == len(guilds):
             break
-        # Somebody joins each call. Without a message in 30 seconds, it would reconnect
-        for voice in world.voices.values():
-            if voice.place.link is not None:
-                voice.place.link.push([voice.rules.send(CONNECT, {'user_ids': ['30']})])
-                await voice.place.link.seen()
         # The time of the limit passes, and with it the timeout. skip() only moves the clock of the event loop
         limiter.sent.clear()
         clock.skip(11)

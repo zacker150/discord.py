@@ -742,6 +742,23 @@ def test_settle_while_a_task_polls():
     asyncio.run(main())
 
 
+def test_skip_while_another_task_settles():
+    async def main():
+        loop: Any = asyncio.get_running_loop()
+        loop._clock_resolution = 1 / 64
+        settling = asyncio.create_task(settle())
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)  # It waits for an idle loop now, with a finer resolution
+        assert loop._clock_resolution < 1 / 64
+        before = loop.time()
+        skip(365 * 24 * 3600)
+        assert loop.time() - before >= 365 * 24 * 3600
+        await asyncio.wait_for(settling, 10)
+        assert loop._clock_resolution == 1 / 64
+
+    asyncio.run(main())
+
+
 @pytest.mark.parametrize('keep', [False, True])
 def test_generator_failures(keep):
     async def stream(label):

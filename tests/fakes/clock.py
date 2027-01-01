@@ -427,7 +427,8 @@ def skip(seconds):
         loop._now = _advance(loop.time(), seconds)
     else:
         target = _advance(loop.time(), seconds)
-        if target + loop._clock_resolution == target:
+        # settle() changes the resolution while it waits
+        if target + getattr(loop, '_fake_resolution', loop._clock_resolution) == target:
             raise ValueError('skip would make the clock resolution unrepresentable')
         # Keep a single offset on this loop, even after many skips.
         if not hasattr(loop, '_fake_offset'):
@@ -451,8 +452,8 @@ async def settle():
         return
     # A single observer avoids keeping other settle() callers runnable.
     if not hasattr(loop, '_fake_settled'):
+        loop._fake_resolution = loop._clock_resolution
         done = loop._fake_settled = loop.create_future()
-        resolution = loop._clock_resolution
 
         def check():
             if loop._ready or _due(loop):
@@ -461,8 +462,8 @@ async def settle():
                 loop._clock_resolution = math.ulp(loop.time())
                 loop.call_soon(check)
             else:
-                loop._clock_resolution = resolution
-                del loop._fake_settled
+                loop._clock_resolution = loop._fake_resolution
+                del loop._fake_settled, loop._fake_resolution
                 done.set_result(None)
 
         loop.call_soon(check)
