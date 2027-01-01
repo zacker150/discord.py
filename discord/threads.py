@@ -34,7 +34,7 @@ from .enums import ChannelType, try_enum
 from .errors import ClientException
 from .flags import ChannelFlags
 from .permissions import Permissions
-from .utils import MISSING, parse_time, _get_as_snowflake, _unique
+from .utils import MISSING, parse_time, _edit_turn, _get_as_snowflake, _unique
 
 __all__ = (
     'Thread',
@@ -660,10 +660,18 @@ class Thread(Messageable, Hashable):
             payload['flags'] = flags.value
         if applied_tags is not MISSING:
             payload['applied_tags'] = [str(tag.id) for tag in applied_tags]
+            async with _edit_turn(self.id):
+                data = await self._state.http.edit_channel(self.id, **payload, reason=reason)
+        else:
+            data = await self._state.http.edit_channel(self.id, **payload, reason=reason)
 
-        data = await self._state.http.edit_channel(self.id, **payload, reason=reason)
         # The data payload will always be a Thread payload
         return Thread(data=data, state=self._state, guild=self.guild)  # type: ignore
+
+    async def _fetch_applied_tags(self) -> List[str]:
+        # The cached tags don't have the last edit until its event arrives
+        data = await self._state.http.get_channel(self.id)
+        return [str(tag) for tag in data.get('applied_tags', [])]
 
     async def add_tags(self, *tags: Snowflake, reason: Optional[str] = None) -> None:
         r"""|coro|
@@ -698,10 +706,11 @@ class Thread(Messageable, Hashable):
             Adding tags failed.
         """
 
-        applied_tags = [str(tag) for tag in self._applied_tags]
-        applied_tags.extend(str(tag.id) for tag in tags)
+        async with _edit_turn(self.id):
+            applied_tags = await self._fetch_applied_tags()
+            applied_tags.extend(str(tag.id) for tag in tags)
 
-        await self._state.http.edit_channel(self.id, applied_tags=_unique(applied_tags), reason=reason)
+            await self._state.http.edit_channel(self.id, applied_tags=_unique(applied_tags), reason=reason)
 
     async def remove_tags(self, *tags: Snowflake, reason: Optional[str] = None) -> None:
         r"""|coro|
@@ -731,13 +740,12 @@ class Thread(Messageable, Hashable):
             Removing tags failed.
         """
 
-        # Once again, taking advantage of the fact that dicts are ordered since 3.7
-        applied_tags: Dict[str, Literal[None]] = {str(tag): None for tag in self._applied_tags}
+        removed = {str(tag.id) for tag in tags}
 
-        for tag in tags:
-            applied_tags.pop(str(tag.id), None)
+        async with _edit_turn(self.id):
+            applied_tags = [tag for tag in await self._fetch_applied_tags() if tag not in removed]
 
-        await self._state.http.edit_channel(self.id, applied_tags=list(applied_tags.keys()), reason=reason)
+            await self._state.http.edit_channel(self.id, applied_tags=applied_tags, reason=reason)
 
     async def join(self) -> None:
         """|coro|

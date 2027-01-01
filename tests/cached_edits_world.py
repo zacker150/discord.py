@@ -105,17 +105,30 @@ class Discord:
     def get_message(self, channel_id, message_id):
         return self._request('get message', lambda: self.message)
 
+    def get_channel(self, channel_id):
+        return self._request('get channel', lambda: self.post if channel_id == POST else self.forum)
+
+    def edit_channel(self, channel_id, reason=None, **fields):
+        return self._request('edit channel', lambda: self._edit_channel(channel_id, fields))
+
+    def _edit_channel(self, channel_id, fields):
+        for tag in fields.get('available_tags', []):
+            tag.setdefault('id', str(next(self.new_ids)))
+            tag.update({key: str(tag[key]) for key in ('id', 'emoji_id') if tag[key] is not None})
+        return self.change('post' if channel_id == POST else 'forum', **fields)
+
 
 class World:
     """A client with one guild that has a text channel with one message, and a forum with one post. All are cached."""
 
-    def __init__(self, steps=False, message={}, **options):
+    def __init__(self, steps=False, message={}, post={}, **options):
         self.client = discord.Client(**{'intents': discord.Intents.all(), **options})
         self.state = self.client._connection
         self.dispatched = []
         self.state.dispatch = lambda *args: self.dispatched.append(args)
         self.discord = Discord(self.client, steps)
         self.discord.message.update(message)
+        self.discord.post.update(post)
         self.state.http = self.discord
         self.state.user = discord.ClientUser(state=self.state, data=payloads.user(BOT, bot=True))
         text = payloads.channel(TEXT)

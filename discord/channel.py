@@ -2803,7 +2803,12 @@ class ForumChannel(discord.abc.GuildChannel, Hashable):
 
                 options['default_sort_order'] = sort_order.value
 
-        payload = await self._edit(options, reason=reason)
+        if 'available_tags' in options:
+            async with utils._edit_turn(self.id):
+                payload = await self._edit(options, reason=reason)
+        else:
+            payload = await self._edit(options, reason=reason)
+
         if payload is not None:
             # the payload will always be the proper channel payload
             return self.__class__(state=self._state, guild=self.guild, data=payload)  # type: ignore
@@ -2846,12 +2851,15 @@ class ForumChannel(discord.abc.GuildChannel, Hashable):
             The newly created tag.
         """
 
-        prior = list(self._available_tags.values())
         result = ForumTag(name=name, emoji=emoji, moderated=moderated)
-        prior.append(result)
-        payload = await self._state.http.edit_channel(
-            self.id, reason=reason, available_tags=[tag.to_dict() for tag in prior]
-        )
+        async with utils._edit_turn(self.id):
+            # The cached tags don't have the last edit until its event arrives
+            data = await self._state.http.get_channel(self.id)
+            tags = [ForumTag.from_data(state=self._state, data=tag) for tag in data.get('available_tags', [])]
+            tags.append(result)
+            payload = await self._state.http.edit_channel(
+                self.id, reason=reason, available_tags=[tag.to_dict() for tag in tags]
+            )
         try:
             result.id = int(payload['available_tags'][-1]['id'])  # type: ignore
         except (KeyError, IndexError, ValueError):

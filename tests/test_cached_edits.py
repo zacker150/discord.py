@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 
+import discord
 import pytest
 
 from cached_edits_world import World
+from fakes.clock import settle
 
 
 @pytest.mark.asyncio
@@ -170,3 +173,165 @@ async def test_fetched_message_has_a_thread_that_is_not_cached():
     message = await w.message.fetch()
     assert message.thread is not None and message.thread.name == 'other'
     assert w.guild.get_thread(71) is None
+
+
+def tags(*ids):
+    return [discord.Object(id) for id in ids]
+
+
+@pytest.mark.asyncio
+async def test_tags_of_a_post_add_up_before_the_events_arrive():
+    w = World()
+    await w.post.add_tags(*tags(1, 2))
+    await w.post.add_tags(*tags(2, 3))
+    await w.post.remove_tags(*tags(1, 6))
+    assert w.discord.post['applied_tags'] == ['2', '3']
+    w.discord.deliver()
+    assert [tag.id for tag in w.post.applied_tags] == [2, 3]
+
+
+@pytest.mark.asyncio
+async def test_add_does_not_bring_back_a_tag_that_somebody_else_removed():
+    w = World(post={'applied_tags': ['4', '5']})
+    w.discord.change('post', applied_tags=['5'])  # The update hasn't arrived
+    await w.post.add_tags(*tags(1))
+    assert w.discord.post['applied_tags'] == ['5', '1']
+
+
+@pytest.mark.asyncio
+async def test_tags_keep_what_somebody_else_has_done():
+    w = World()
+    w.discord.change('post', applied_tags=['4', '5'])
+    await w.post.add_tags(*tags(1))
+    w.discord.change('post', applied_tags=['5', '1'])
+    await w.post.remove_tags(*tags(5))
+    assert w.discord.post['applied_tags'] == ['1']
+
+
+async def finish(w):
+    """Handles and answers all requests, one after another."""
+    done = 0
+    while done < len(w.discord.requests):
+        for request in w.discord.requests[done:]:
+            await request.handle()
+            await request.reply()
+            done += 1
+        await settle()
+
+
+@pytest.mark.asyncio
+async def test_edits_of_the_same_tags_take_turns():
+    w = World(steps=True, post={'applied_tags': ['6']})
+    calls = [w.post.add_tags(*tags(1)), w.post.add_tags(*tags(2)), w.post.remove_tags(*tags(6))]
+    calls = [asyncio.ensure_future(call) for call in calls]
+    await settle()
+    assert [request.name for request in w.discord.requests] == ['get channel']
+    await finish(w)
+    await asyncio.gather(*calls)
+    assert w.discord.post['applied_tags'] == ['1', '2']
+
+
+@pytest.mark.asyncio
+async def test_edits_of_different_things_do_not_wait_for_each_other():
+    w = World(steps=True)
+    add, request = await w.start(w.post.add_tags(*tags(1)))
+    create, other = await w.start(w.forum.create_tag(name='new'))
+    assert other is not request
+    for call in (add, create):
+        call.cancel()
+    await asyncio.gather(add, create, return_exceptions=True)
+
+
+def test_call_that_hangs_in_a_closed_loop_does_not_block_the_next_loop():
+    async def hang():
+        w = World(steps=True)
+        task, _ = await w.start(w.post.add_tags(*tags(1)))
+        return task
+
+    async def again():
+        w = World()
+        await asyncio.wait_for(w.post.add_tags(*tags(2)), 10)
+        assert w.discord.post['applied_tags'] == ['2']
+
+    first, second = asyncio.new_event_loop(), asyncio.new_event_loop()
+    task = first.run_until_complete(hang())
+    try:
+        second.run_until_complete(again())
+    finally:
+        second.close()
+        task.cancel()
+        first.run_until_complete(asyncio.gather(task, return_exceptions=True))
+        first.close()
+
+
+@pytest.mark.asyncio
+async def test_replaced_tags_are_not_undone_by_an_add_at_the_same_time():
+    w = World(steps=True, post={'applied_tags': ['6']})
+    add, request = await w.start(w.post.add_tags(*tags(1)))
+    replace = asyncio.ensure_future(w.post.edit(applied_tags=tags(2)))
+    rename, other = await w.start(w.post.edit(name='new'))
+    assert other is not request  # An edit without tags doesn't wait
+    await finish(w)
+    await asyncio.gather(add, replace, rename)
+    assert w.discord.post['applied_tags'] == ['2']
+    assert w.discord.post['name'] == 'new'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('at', ['read', 'edit'])
+@pytest.mark.parametrize('cancel', [True, False])
+async def test_next_edit_of_tags_runs_after_a_failed_one(at, cancel):
+    w = World(steps=True)
+    first, request = await w.start(w.post.add_tags(*tags(1)))
+    if at == 'edit':
+        await request.handle()
+        await request.reply()
+        request = w.discord.requests[-1]
+    second = asyncio.ensure_future(w.post.add_tags(*tags(2)))
+    if cancel:
+        first.cancel()
+        await settle()
+    else:
+        await request.refuse()
+    w.discord.requests = w.discord.requests[-1:]
+    await finish(w)
+    await second
+    assert w.discord.post['applied_tags'] == ['2']
+    with pytest.raises(asyncio.CancelledError if cancel else discord.HTTPException):
+        await first
+
+
+@pytest.mark.asyncio
+async def test_new_tags_of_a_forum_add_up_before_the_events_arrive():
+    w = World()
+    w.discord.forum['available_tags'][0].update(moderated=True, emoji_name='\N{FIRE}')
+    w.discord.forum['available_tags'][1].update(emoji_id='77')
+    before = copy.deepcopy(w.discord.forum['available_tags'])
+    first = await w.forum.create_tag(name='first')
+    second = await w.forum.create_tag(name='second')
+    after = w.discord.forum['available_tags']
+    assert after[:6] == before
+    assert [(tag['name'], tag['id']) for tag in after[6:]] == [('first', str(first.id)), ('second', str(second.id))]
+
+
+@pytest.mark.asyncio
+async def test_edits_of_the_tags_of_a_forum_take_turns():
+    w = World(steps=True)
+    calls = [w.forum.create_tag(name='first'), w.forum.create_tag(name='second')]
+    calls += [w.forum.edit(available_tags=[discord.ForumTag(name='only')]), w.forum.create_tag(name='last')]
+    calls = [asyncio.ensure_future(call) for call in calls]
+    await settle()
+    assert [request.name for request in w.discord.requests] == ['get channel']
+    await finish(w)
+    made = await asyncio.gather(*calls)
+    after = w.discord.forum['available_tags']
+    assert [tag['name'] for tag in after] == ['only', 'last']
+    assert str(made[-1].id) == after[-1]['id']
+
+
+@pytest.mark.asyncio
+async def test_turns_leave_nothing_behind():
+    w = World()
+    await asyncio.gather(*(w.post.add_tags(*tags(i)) for i in range(1, 5)))
+    assert len(w.discord.post['applied_tags']) == 4
+    assert not discord.utils._edit_locks
