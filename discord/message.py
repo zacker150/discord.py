@@ -93,6 +93,7 @@ if TYPE_CHECKING:
     )
     from .types.user import User as UserPayload
     from .types.embed import Embed as EmbedPayload
+    from .types.poll import Poll as PollPayload
     from .types.gateway import MessageReactionRemoveEvent, MessageUpdateEvent
     from .abc import Snowflake
     from .abc import GuildChannel, MessageableChannel
@@ -2471,6 +2472,12 @@ class Message(PartialMessage, Hashable):
 
     def _handle_content(self, value: str) -> None:
         self.content = value
+
+    def _handle_poll(self, value: PollPayload) -> None:
+        if self.poll is None:
+            self.poll = Poll._from_data(data=value, message=self, state=self._state)
+        else:
+            self.poll._update_from_data(value)
 
     def _handle_attachments(self, value: List[AttachmentPayload]) -> None:
         self.attachments = [Attachment(data=a, state=self._state) for a in value]

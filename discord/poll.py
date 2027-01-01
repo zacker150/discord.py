@@ -27,6 +27,7 @@ from __future__ import annotations
 
 from typing import Optional, List, TYPE_CHECKING, Union, AsyncIterator, Dict
 
+import copy
 import datetime
 
 from .enums import PollLayoutType, try_enum, MessageType
@@ -426,16 +427,35 @@ class Poll:
     def _update_results(self, data: PollResultPayload) -> None:
         self._finalized = data['is_finalized']
 
-        for count in data['answer_counts']:
-            answer = self.get_answer(int(count['id']))
-            if not answer:
-                continue
+        # Discord doesn't list answers without votes
+        counts = {int(count['id']): count for count in data['answer_counts']}
+        for answer in self.answers:
+            answer._update_with_results(counts.get(answer.id) or {'id': answer.id, 'count': 0, 'me_voted': False})
 
-            answer._update_with_results(count)
+    def _update_from_data(self, data: PollPayload) -> None:
+        # Only the results and the expiry of a sent poll can change
+        results = data.get('results')
+        if self._finalized and not (results and results['is_finalized']):
+            return  # This is from before the end of the poll
+
+        self._expiry = utils.parse_time(data['expiry'])
+        if results:
+            self._update_results(results)
+
+    def _snapshot(self, message: Message) -> Self:
+        # A copy that doesn't change with this poll, for a copy of its message
+        new = copy.copy(self)
+        new._message = message
+        new._answers = {}
+        for answer in self.answers:
+            new._answers[answer.id] = answer = copy.copy(answer)
+            answer._message = message
+            answer._poll = new
+        return new
 
     def _handle_vote(self, answer_id: int, added: bool, self_voted: bool = False):
         answer = self.get_answer(answer_id)
-        if not answer:
+        if not answer or self._finalized:  # The final count has all votes
             return
 
         answer._handle_vote_event(added, self_voted)
@@ -665,7 +685,8 @@ class Poll:
         if not self._message or not self._state:  # Make type checker happy
             raise ClientException('This poll has no attached message.')
 
-        message = await self._message.end_poll()
-        self._update(message)
+        data = await self._state.http.end_poll(self._message.channel.id, self._message.id)
+        if 'poll' in data:
+            self._update_from_data(data['poll'])
 
         return self

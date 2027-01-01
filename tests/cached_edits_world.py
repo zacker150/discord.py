@@ -27,6 +27,19 @@ def attachment(id, name):
     return dict(id=str(id), filename=name, size=1, url=url, proxy_url=url)
 
 
+def poll(counts, final=False):
+    """`counts` maps the IDs of answers to votes. Discord leaves out answers without votes."""
+    counts = [dict(id=int(id), count=count, me_voted=False) for id, count in counts.items() if count]
+    return dict(
+        question=dict(text='?'),
+        answers=[dict(answer_id=i, poll_media=dict(text=f'answer {i}')) for i in (1, 2, 3)],
+        expiry=SOON,
+        allow_multiselect=True,
+        layout_type=1,
+        results=dict(is_finalized=final, answer_counts=counts),
+    )
+
+
 class Request:
     def __init__(self, name):
         self.name = name
@@ -104,6 +117,24 @@ class Discord:
 
     def get_message(self, channel_id, message_id):
         return self._request('get message', lambda: self.message)
+
+    def vote(self, answer_id, user_id=2, added=True):
+        where = dict(channel_id=str(TEXT), message_id=str(MESSAGE), guild_id=str(GUILD))
+        name = 'message_poll_vote_add' if added else 'message_poll_vote_remove'
+        self.emit(name, dict(where, user_id=str(user_id), answer_id=answer_id))
+
+    def poll_result(self, total, answer_id, votes):
+        """The message that tells the result. It is the only one that names the winner."""
+        fields = dict(poll_question_text='?', total_votes=total, victor_answer_id=answer_id, victor_answer_votes=votes)
+        fields = [dict(name=name, value=str(value), inline=False) for name, value in fields.items()]
+        where = dict(channel_id=str(TEXT), message_id=str(MESSAGE), guild_id=str(GUILD))
+        embeds = [dict(type='poll_result', fields=fields)]
+        fields = dict(channel_id=str(TEXT), guild_id=str(GUILD), embeds=embeds, message_reference=where)
+        self.emit('message_create', payloads.message(MESSAGE + 1, type=46, **fields))
+
+    def end_poll(self, channel_id, message_id):
+        """The reply comes from before the exact count, unless the test changes the poll before `reply`."""
+        return self._request('end poll', lambda: self.message)
 
     def get_channel(self, channel_id):
         return self._request('get channel', lambda: self.post if channel_id == POST else self.forum)
