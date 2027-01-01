@@ -492,6 +492,8 @@ async def test_new_event_starts_with_nobody(told, count):
     w.discord.interest(555)
     w.discord.deliver()
     assert w.event.user_count == count
+    with pytest.raises(AttributeError):  # A bot that counts too would count everybody twice
+        w.event.user_count += 1
 
 
 @pytest.mark.asyncio
