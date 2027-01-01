@@ -344,3 +344,23 @@ async def test_translator_is_ignored_while_the_client_closes(when):
     # For the next opening
     await tree.set_translator(new)
     assert tree.translator is new and new.calls == ['load']
+
+
+# CancelledClose
+
+
+@fake_clock
+async def test_translator_is_unloaded_if_the_closing_is_cancelled():
+    tree, translator = make_tree(), Translator()
+    await opened(tree.client)
+    await tree.set_translator(translator)
+    voice = discord.VoiceProtocol(tree.client, None)
+    voice.disconnect = lambda *, force: asyncio.Event().wait()
+    tree.client._connection._voice_clients[1] = voice
+
+    task = await start(tree.client.close())
+    # asyncio.run() cancels every task that is left
+    tree.client._closing_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert tree.translator is None and translator.calls == ['load', 'unload']

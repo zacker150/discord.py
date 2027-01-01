@@ -226,6 +226,8 @@ Translators of slash commands:
   client used the unloaded one, and unloaded it a second time.
 - Behavior change: :meth:`app_commands.CommandTree.set_translator` ignores a translator while
   the client closes. It was loaded, and never unloaded if the closing had got past that.
+- Behavior change: unload the translator if the closing is cancelled while it disconnects from
+  voice, for example because the program ends. The program then waits for ``unload``.
 
 Images and videos:
 
