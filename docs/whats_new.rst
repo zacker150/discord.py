@@ -232,6 +232,8 @@ Translators of slash commands:
   translator is replaced meanwhile, and raises :exc:`app_commands.TranslationError` if it is
   removed, or if the closing of the client has just removed it. It uploaded what the unloaded
   translator returned, usually without translations.
+- Allow adding commands to a group and removing them while
+  :meth:`app_commands.CommandTree.sync` translates it. ``sync`` ended in a :exc:`RuntimeError`.
 - Use a translator that is empty, such as a subclass of :class:`dict`. It was treated as none.
 
 Images and videos:

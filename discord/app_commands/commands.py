@@ -1748,7 +1748,7 @@ class Group:
 
         base['name_localizations'] = name_localizations
         base['description_localizations'] = description_localizations
-        base['options'] = [await child.get_translated_payload(tree, translator) for child in self._children.values()]
+        base['options'] = [await child.get_translated_payload(tree, translator) for child in list(self._children.values())]
         return base
 
     def to_dict(self, tree: CommandTree[ClientT]) -> Dict[str, Any]:
