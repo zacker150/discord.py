@@ -281,6 +281,12 @@ The help command:
   with that name. Its own command was replaced without a word. Remove it first.
 - |commands| List the right help command in :meth:`Cog.get_commands <.ext.commands.Cog.get_commands>`
   if a new one enters the cog before the old one leaves it.
+- |commands| Don't use up :func:`app_commands.checks.cooldown` when a slash command answers
+  with :meth:`Context.send_help <.ext.commands.Context.send_help>`. Each listed hybrid
+  command counted one use, and the help command failed during a cooldown.
+- |commands| Behavior change: that help lists a hybrid command during its slash cooldown, as
+  it does with text commands. It leaves out a command if another check of
+  ``app_commands`` refuses the user, where it failed before.
 
 Slash command parameters:
 

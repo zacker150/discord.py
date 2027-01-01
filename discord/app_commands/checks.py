@@ -24,11 +24,15 @@ DEALINGS IN THE SOFTWARE.
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
+
 from typing import (
     Any,
     Coroutine,
     Dict,
     Hashable,
+    Iterator,
     Union,
     Callable,
     TypeVar,
@@ -72,6 +76,22 @@ __all__ = (
     'cooldown',
     'dynamic_cooldown',
 )
+
+
+# Whether checks only run to see what somebody may use, e.g. for a help command. Nobody uses a command then
+_looking: contextvars.ContextVar[bool] = contextvars.ContextVar('discord_app_commands_looking', default=False)
+
+
+@contextlib.contextmanager
+def _ignore_cooldowns() -> Iterator[None]:
+    """Cooldowns let everybody through inside of this, and count nothing. This is only for the current task."""
+    token = _looking.set(True)
+    try:
+        yield
+    finally:
+        # Not possible when Python closes a task that never ended, since that happens in another context
+        with contextlib.suppress(ValueError):
+            _looking.reset(token)
 
 
 class Cooldown:
@@ -412,6 +432,9 @@ def _create_cooldown_decorator(
         return bucket
 
     async def predicate(interaction: Interaction) -> bool:
+        if _looking.get():
+            return True
+
         bucket = await get_bucket(interaction)
         if bucket is None:
             return True

@@ -31,8 +31,15 @@ CONSTANTS
     Apis,        \* "ext" = ext.commands, "app" = app_commands
     Fixed
 
+(* TRUE in configs with Asks <- Yes: a message can also ask for help, with *)
+(* a slash command.  The help command then runs the checks of this command *)
+(* to see whether it may list it.                                          *)
+Asks == FALSE
+Yes == TRUE
+
 BugNames == {"LastGoesBack", "FactoryRace", "StaleBucket", "ExpiryBoundary",
-             "QueryClock", "SharedLimiter", "UpdateDropsLimiter", "KeptAlive"}
+             "QueryClock", "SharedLimiter", "UpdateDropsLimiter", "KeptAlive",
+             "HelpSpends"}
 ASSUME Fixed \subseteq BugNames
 
 Msgs == 1..N
@@ -44,15 +51,17 @@ VARIABLES
     pc,          \* "unsent", "sent", "key", "factory", "done"
     stamp, use,  \* of messages that are not decided: time sent, <<instance, key>>
     per,         \* what the factory returns for the message
+    asks,        \* whether the message asks for help
     bucket,      \* the cache: <<instance, key>> -> [win, tok, last, per] or None
     dropped,     \* instances whose command lost its cooldown
     open,        \* history: the windows [start, per, n] that each use can be in
     tooMany,     \* history: a use was accepted that should have been refused
     wrong,       \* history: a refusal without a reason happened
-    misasked     \* history: the factory was asked, or not, by mistake
+    misasked,    \* history: the factory was asked, or not, by mistake
+    unlisted     \* history: help did not list the command
 
-vars == <<api, rate, skew, now, pc, stamp, use, per, bucket, dropped, open, tooMany, wrong, misasked>>
-history == <<open, tooMany, wrong, misasked>>
+vars == <<api, rate, skew, now, pc, stamp, use, per, asks, bucket, dropped, open, tooMany, wrong, misasked, unlisted>>
+history == <<open, tooMany, wrong, misasked, unlisted>>
 
 Uses == Instances \X Keys
 AnyUse == CHOOSE u \in Uses : TRUE
@@ -72,17 +81,19 @@ Init ==
     /\ stamp = [m \in Msgs |-> 0]
     /\ use = [m \in Msgs |-> AnyUse]
     /\ per = [m \in Msgs |-> 0]
+    /\ asks = [m \in Msgs |-> FALSE]
     /\ bucket = [u \in Uses |-> None]
     /\ dropped = {}
     /\ open = [u \in Uses |-> {Closed}]
     /\ tooMany = FALSE
     /\ wrong = FALSE
     /\ misasked = FALSE
+    /\ unlisted = FALSE
 
 Same == UNCHANGED <<api, rate, skew, dropped>>
 
 Tick == /\ now < LastTime /\ now' = now + 1 /\ Same
-        /\ UNCHANGED <<pc, stamp, use, per, bucket, history>>
+        /\ UNCHANGED <<pc, stamp, use, per, asks, bucket, history>>
 
 Send(m) ==
     /\ pc[m] = "unsent" /\ \A l \in 1..(m-1) : pc[l] # "unsent"
@@ -90,6 +101,7 @@ Send(m) ==
     /\ stamp' = [stamp EXCEPT ![m] = now]
     /\ \E u \in Uses, p \in Pers : /\ use' = [use EXCEPT ![m] = u]
                                    /\ per' = [per EXCEPT ![m] = p]
+    /\ \E h \in {FALSE, Asks} : asks' = [asks EXCEPT ![m] = h]
     /\ Same /\ UNCHANGED <<now, bucket, history>>
 
 (* The message is decided.  It forgets its data, so equal states look equal. *)
@@ -98,6 +110,7 @@ Done(m) ==
     /\ stamp' = [stamp EXCEPT ![m] = 0]
     /\ use' = [use EXCEPT ![m] = AnyUse]
     /\ per' = [per EXCEPT ![m] = 0]
+    /\ asks' = [asks EXCEPT ![m] = FALSE]
     /\ Same /\ UNCHANGED now
 
 (***************************************************************************)
@@ -138,10 +151,15 @@ IfAccepted(w, m) ==
 IfRefused(w, m, retryAfter) ==
     IF Covers(w, stamp[m]) /\ w.n >= rate /\ retryAfter = End(w) - stamp[m] THEN {w} ELSE {}
 
+(* Who asks for help uses nothing.  Help lists a command whose cooldown    *)
+(* runs, as it does with text commands.                                    *)
 Judge(m, ok, retryAfter) ==
     LET u == use[m]
         after == UNION {IF ok THEN IfAccepted(w, m) ELSE IfRefused(w, m, retryAfter) : w \in open[u]}
-    IN  /\ open' = IF after # {} THEN [open EXCEPT ![u] = after]
+    IN  IF asks[m] THEN unlisted' = (unlisted \/ ~ok) /\ UNCHANGED <<open, tooMany, wrong>>
+        ELSE
+        /\ UNCHANGED unlisted
+        /\ open' = IF after # {} THEN [open EXCEPT ![u] = after]
                    ELSE IF ok THEN [open EXCEPT ![u] = {[w EXCEPT !.n = @ + 1] : w \in @}]
                    ELSE open
         /\ tooMany' = (tooMany \/ (ok /\ after = {}))
@@ -150,7 +168,7 @@ Judge(m, ok, retryAfter) ==
 (* The factory should be asked if no window covers the message, and not    *)
 (* while one runs.  Without a factory nobody can tell.                     *)
 Factory(m, asked) ==
-    misasked' = (misasked \/ (/\ Cardinality(Pers) > 1
+    misasked' = (misasked \/ (/\ ~asks[m] /\ Cardinality(Pers) > 1
                               /\ IF asked THEN \A w \in open[use[m]] : ~Forgettable(w, stamp[m])
                                  ELSE \A w \in open[use[m]] : ~Covers(w, stamp[m])))
 
@@ -220,14 +238,21 @@ Unlimited(m) == Exempt(m, bucket) /\ UNCHANGED misasked
 Update(i) ==
     /\ api = "ext" /\ "UpdateDropsLimiter" \notin Fixed
     /\ dropped' = dropped \cup {i}
-    /\ UNCHANGED <<api, rate, skew, now, pc, stamp, use, per, bucket, history>>
+    /\ UNCHANGED <<api, rate, skew, now, pc, stamp, use, per, asks, bucket, history>>
+
+(* HelpCommand.filter_commands calls Command.can_run.  Cooldowns of        *)
+(* ext.commands are not part of that.  Those of app_commands are checks.   *)
+(* As written they run like for a use.  Fixed (HelpSpends): they let       *)
+(* everybody through, and look at nothing.                                 *)
+List(m) == Done(m) /\ UNCHANGED <<bucket, history>>
 
 (* ext.commands: Command._prepare_cooldowns has no await, and neither has  *)
 (* the factory.  Checks, waiting for max_concurrency and converters run    *)
 (* before it and take any time.                                            *)
 ExtUse(m) ==
     /\ api = "ext" /\ pc[m] = "sent"
-    /\ IF use[m][1] \in dropped THEN Unlimited(m) ELSE
+    /\ IF asks[m] THEN List(m) ELSE
+       IF use[m][1] \in dropped THEN Unlimited(m) ELSE
        LET b == Get(bucket, stamp[m], use[m])
            s == Slot(use[m])
        IN  /\ Factory(m, b[s] = None)
@@ -238,9 +263,10 @@ ExtUse(m) ==
 (* app_commands: purge, then `await maybe_coroutine(key, ...)`. *)
 AppStart(m) ==
     /\ api = "app" /\ pc[m] = "sent"
-    /\ bucket' = Purge(bucket, stamp[m], use[m][1])
-    /\ pc' = [pc EXCEPT ![m] = "key"]
-    /\ Same /\ UNCHANGED <<now, stamp, use, per, history>>
+    /\ IF asks[m] /\ "HelpSpends" \in Fixed THEN List(m) ELSE
+       /\ bucket' = Purge(bucket, stamp[m], use[m][1])
+       /\ pc' = [pc EXCEPT ![m] = "key"]
+       /\ Same /\ UNCHANGED <<now, stamp, use, per, asks, history>>
 
 (* May the entry in the cache be used after an await?  As written: if      *)
 (* there is one.  Fixed (StaleBucket): if it is not expired.               *)
@@ -254,7 +280,7 @@ AppKeyKnown(m) ==
     /\ Factory(m, ~Usable(m))
     /\ IF Usable(m) THEN Use(m, bucket)
        ELSE /\ pc' = [pc EXCEPT ![m] = "factory"]
-            /\ Same /\ UNCHANGED <<now, stamp, use, per, bucket, open, tooMany, wrong>>
+            /\ Same /\ UNCHANGED <<now, stamp, use, per, asks, bucket, open, tooMany, wrong, unlisted>>
 
 (* The factory returned a new Cooldown or None.  As written a new one      *)
 (* replaces an entry that another interaction made meanwhile.  Fixed       *)
@@ -274,7 +300,7 @@ AppFactoryDone(m) ==
 Query ==
     /\ api = "ext" /\ "QueryClock" \notin Fixed
     /\ \E u \in Uses : bucket' = Get(bucket, now + skew, u)
-    /\ Same /\ UNCHANGED <<now, pc, stamp, use, per, history>>
+    /\ Same /\ UNCHANGED <<now, pc, stamp, use, per, asks, history>>
 
 (* reset_cooldown: get_bucket cleans up here too, with the time of the     *)
 (* message if QueryClock is fixed, which is now or earlier.  Then          *)
@@ -285,7 +311,7 @@ Reset(u) ==
     /\ api = "ext"
     /\ \E c \in ResetTimes : bucket' = [Get(bucket, c, u) EXCEPT ![Slot(u)] = None]
     /\ open' = [open EXCEPT ![u] = {Closed}]
-    /\ Same /\ UNCHANGED <<now, pc, stamp, use, per, tooMany, wrong, misasked>>
+    /\ Same /\ UNCHANGED <<now, pc, stamp, use, per, asks, tooMany, wrong, misasked, unlisted>>
 
 (* A check, converter or cooldown coroutine raises, or the task is         *)
 (* cancelled: the message is never decided and uses no token.              *)
@@ -323,6 +349,10 @@ RefusedForAReason == ~wrong
 (* The factory is asked for the length of each new window, and only then.  *)
 FactoryDecides == ~misasked
 
+(* Help lists the command to everybody who asks, also during a cooldown.   *)
+(* As written the error of the check ends the whole help command instead.  *)
+HelpListsIt == ~unlisted
+
 (* get_cooldown_retry_after for a message that user u sent at time c, and  *)
 (* is_on_cooldown, which is whether that is more than 0.                   *)
 Answer(u, c) ==
@@ -337,7 +367,7 @@ QueriesAnswered ==
 (* This one is about memory, not about decisions: each use removes the     *)
 (* buckets of its command that are over, and that nobody used for `per`.   *)
 CacheIsCleaned ==
-    [][\A m \in Msgs : ExtUse(m) \/ AppStart(m) =>
+    [][\A m \in Msgs : ~asks[m] /\ (ExtUse(m) \/ AppStart(m)) =>
         \A u \in Uses : u[1] = Cache(use[m][1]) /\ use[m][1] \notin dropped =>
             bucket'[u] = None \/ ~Dead(bucket'[u], stamp[m])]_vars
 
