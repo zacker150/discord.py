@@ -807,11 +807,15 @@ class Command(_BaseCommand, Generic[CogT, P, T]):
         else:
             return self.copy()
 
+    def _get_cog(self, ctx: Context[Any]) -> CogT:
+        """The cog whose check, hooks and error handler apply to this use."""
+        return self.cog
+
     async def dispatch_error(self, ctx: Context[BotT], error: CommandError, /) -> None:
         ctx.command_failed = True
         if ctx.interaction is not None:
             ctx.interaction.command_failed = True
-        cog = self.cog
+        cog = self._get_cog(ctx)
         try:
             try:
                 coro = self.on_error
@@ -1051,7 +1055,7 @@ class Command(_BaseCommand, Generic[CogT, P, T]):
     async def call_before_hooks(self, ctx: Context[BotT], /) -> None:
         # now that we're done preparing we can call the pre-command hooks
         # first, call the command local hook:
-        cog = self.cog
+        cog = self._get_cog(ctx)
         if self._before_invoke is not None:
             # should be cog if @commands.before_invoke is used
             instance = getattr(self._before_invoke, '__self__', cog)
@@ -1074,7 +1078,7 @@ class Command(_BaseCommand, Generic[CogT, P, T]):
             await hook(ctx)
 
     async def call_after_hooks(self, ctx: Context[BotT], /) -> None:
-        cog = self.cog
+        cog = self._get_cog(ctx)
         if self._after_invoke is not None:
             instance = getattr(self._after_invoke, '__self__', cog)
             if instance:
@@ -1471,7 +1475,7 @@ class Command(_BaseCommand, Generic[CogT, P, T]):
             if not await ctx.bot.can_run(ctx):
                 raise CheckFailure(f'The global check functions for command {self.qualified_name} failed.')
 
-            cog = self.cog
+            cog = self._get_cog(ctx)
             if cog is not None:
                 local_check = Cog._get_overridden_method(cog.cog_check)
                 if local_check is not None:

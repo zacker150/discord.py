@@ -538,3 +538,82 @@ async def test_handler_finds_no_cog_in_the_arguments_after_a_failed_conversion()
     ctx = await bot.context(ONE, '!help me')
     await bot.invoke(ctx)
     assert handled == [([ctx], 'no such topic')]
+
+
+# CogHooks
+
+
+@pytest.mark.parametrize('place', ['check', 'before_invoke'])
+@pytest.mark.parametrize('change', ['enters', 'leaves', 'moves', 'is unloaded', 'replaced', 'comes back'])
+@pytest.mark.asyncio
+async def test_a_use_stays_in_the_cog_where_it_began(change, place):
+    # With verify_checks the list of commands runs the checks of the help command once more
+    bot, gate, cog, other = await logged_in(commands.DefaultHelpCommand(verify_checks=False)), Gate(), Cog(), Cog()
+    help_command: Any = bot.help_command
+
+    async def wait(ctx):
+        return await gate(ctx)
+
+    getattr(bot, place)(wait)
+    await bot.add_cog(cog)
+    if change != 'enters':
+        help_command.cog = cog
+
+    def meanwhile():
+        if change == 'is unloaded':
+            return bot.remove_cog('Cog')
+        if change == 'replaced':
+            bot.help_command = None
+            return
+        help_command.cog = {'enters': cog, 'leaves': None, 'moves': other, 'comes back': None}[change]
+        if change == 'comes back':
+            help_command.cog = cog
+
+    await while_one_waits(bot, gate, meanwhile)
+    assert cog.ran == ([] if change == 'enters' else [('check', ONE), ('before', ONE), ('after', ONE)])
+    assert other.ran == []
+    assert bot.channels == [ONE]
+
+
+@pytest.mark.parametrize('fails', [False, True])
+@pytest.mark.asyncio
+async def test_a_use_goes_on_in_its_cog_after_it_was_reinvoked(fails):
+    class Help(commands.DefaultHelpCommand):
+        async def send_bot_help(self, mapping, /):
+            ran.append(self)
+            if fails and len(ran) == 1:
+                raise commands.CommandError('fails')
+
+    bot, cog, ran = await logged_in(Help()), Cog(), []
+    await bot.add_cog(cog)
+    bot.help_command.cog = cog
+
+    @bot.before_invoke
+    async def answer_twice(ctx):
+        bot.help_command.cog = None
+        try:
+            await ctx.reinvoke()
+        except commands.CommandError:
+            assert fails
+
+    await bot.use(ONE)
+    assert len(ran) == 2 and ran[0] is not ran[1]
+    assert cog.ran == [('check', ONE), ('before', ONE), ('after', ONE)]
+
+
+@pytest.mark.asyncio
+async def test_cog_error_handler_stays_too():
+    class Fails(commands.DefaultHelpCommand):
+        async def send_bot_help(self, mapping, /):
+            await gate(self.context)
+            raise commands.CommandError('fails')
+
+    class Catches(commands.Cog):
+        async def cog_command_error(self, ctx, error):
+            caught.append((ctx.channel.id, str(error)))
+
+    bot, gate, caught = await logged_in(Fails()), Gate(), []
+    await bot.add_cog(cog := Catches())
+    bot.help_command.cog = cog
+    await while_one_waits(bot, gate, lambda: bot.remove_cog('Catches'))
+    assert caught == [(ONE, 'fails')]
