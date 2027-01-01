@@ -757,7 +757,12 @@ class AutoShardedClient(Client):
             guilds = None
 
         for shard in shards:
-            await shard.ws.change_presence(activity=activity, status=status_value)
+            ws = shard.ws
+            latest = await ws.change_presence(activity=activity, status=status_value)
+            if not latest or ws is not shard.ws or shard is not self.__shards.get(shard.id):
+                # The guilds show a later presence, or belong to a later connection
+                continue
+
             # Right away. While the next shard waits for its send limit, this one can get another presence or a new session,
             # and the client can be closed and reopened.
             if guilds is None:
