@@ -416,7 +416,7 @@ class Interactions:
         node = components(
             deepcopy(message['components']),
             v2=bool(message['flags'] & V2),
-            filenames={a['filename'] for a in message['attachments']},
+            filenames=None,
         )[custom_id]
         check(not node.get('disabled'), 'Disabled component')
         data: dict = dict(component_type=node['type'], custom_id=custom_id, id=node['id'])
@@ -715,7 +715,6 @@ class Interactions:
             loading=loading,
             allow_null=self.accept_null_content,
             allow_stickers=not response,
-            v2_files=not response,
         )
 
     def _commands(self, method, guild, ident, body, query, at):

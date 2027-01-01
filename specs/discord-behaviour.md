@@ -9,8 +9,8 @@ Discord, for authors of the test fakes in `tests/fakes`, and for the design of t
   the same day, [the order of messages](#the-order-of-messages), [`compress: true`](#close-codes-and-payloads), what happens to
   [a client that goes quiet](#close-codes-and-payloads), [SPEAKING](#7-the-last-speaking-decides-which-audio-is-heard) and
   [a new session while the old one is in a call](#when-the-gateway-session-ends) on 2026-12-31, and
-  [embed images and pictures in components](#rest) on 2027-01-01 (UTC). The scripts don't cover the last five. API v10 and gateway
-  v10 unless the text says otherwise. Limits can differ between bots and change at any time.
+  [embed images, pictures and files in components](#rest) on 2027-01-01 (UTC). The scripts don't cover the last six. API v10 and
+  gateway v10 unless the text says otherwise. Limits can differ between bots and change at any time.
 - **Library** and **fakes** mean `discord/` and `tests/fakes` next to this file. [The fakes](#the-fakes) lists where the fakes do
   something else.
 - **Documentation** as of 2026-12-30, from [docs.discord.com](https://docs.discord.com/developers/intro).
@@ -430,6 +430,13 @@ without DAVE.
 | `placeholder`, `placeholder_version` and `width` that a bot sets for an embed image | Nothing says that they are ignored ([Embed Image Structure](https://docs.discord.com/developers/resources/message#embed-object-embed-image-structure)) | Ignored without an error. The embed has the real values of the image. | 2 of 2 |
 | Embed with an image that Discord hasn't loaded yet | `width`, `height` and `placeholder` are optional | In the response and in MESSAGE_CREATE, both sizes are 0 and the placeholder and its version are missing. A GET one second later has all four. The next embed with the same URL has them at once. | 2 of 2 |
 | Picture in a component with a link to Discord's CDN, as when a received view is sent back | All fields but `url` are "provided by the API as part of the response" ([Unfurled Media Item](https://docs.discord.com/developers/components/reference#unfurled-media-item)). There is no `loading_state`. | In the response, `loading_state` is 1 (loading), and size and placeholder are missing. A GET one second later has `loading_state` 2 (loaded), the size, and the placeholder with version 1. | 3 edits with 2 pictures each. `loading_state` and the GET: one of them |
+| Files in Components V2 messages of webhooks | "Providing `content`, `embeds`, `files[n]` or `poll` will fail with a 400" ([Execute Webhook](https://docs.discord.com/developers/resources/webhook#execute-webhook)). The files of an ordinary message must be reset with null before it is turned into V2 ([Edit Webhook Message](https://docs.discord.com/developers/resources/webhook#edit-webhook-message)). | Accepted in a new message, and when turning an ordinary one into V2: with its file left out, set to null, shown by a component, or replaced by an upload | New message 4 of 4, each way of turning 2 of 2 |
+| `attachments` of a Components V2 message | "any attached files that are not referenced in embeds or components" ([Message Object](https://docs.discord.com/developers/resources/message#message-object)) | Empty in the response to the message, to an edit and to a GET, also if no component shows the file (2 messages) | all messages of 4 runs |
+| Names of files | `name` of a [file component](https://docs.discord.com/developers/components/reference#file) is "the name of the file" | `name` is the original name or the `title`. The link has a cleaned one: `my file (1).txt` becomes `my_file_1.txt`, `naïve.txt` `naive.txt`, `q?x#y&z.txt` `qxyz.txt`, `a+b%20c.txt` `ab20c.txt` and `x日本語.txt` `x.txt`. `attachment://` works with both the cleaned and the original name. | 2 of 2 or more each |
+| A file name of which nothing is left, like `日本語.txt` | - | The file gets a random name, and `attachment://日本語.txt` another one, so a new message gives 400. An ASCII name with a `title` works. So does an ordinary message that is then turned into V2 with the stored name. | 400: 4 of 4, the others 2 of 2 |
+| Several files with the same name | - | `attachment://` means the last one. Both components show it. | 4 of 4 |
+| Edit that removes a file, but doesn't send the components that show it | - | Accepted. The component stays, with `attachment://a.txt` as its link, `name` and `size` null and no attachment ID. Sending it back gives 400, unless a file with that name is uploaded. | 4 of 4, sending back 2 of 2 |
+| Edit of a Components V2 message with a new upload | The `attachments` list "must contain all attachments" ([Edit Message](https://docs.discord.com/developers/resources/message#edit-message)) | If the list has the ID of an old file and the components show both, 400: the old one "was not found". Without components and `attachments`, a component shows the new file if it has the same name. | 2 of 2 |
 
 - **`owner`** is there in the application object for both bots. The docs call it optional, so this is no contradiction.
 - **Undocumented fields are common.** `fields.py` finds 29 in the application, 13 in a server, 23 in GUILD_CREATE and 10 in READY. No
@@ -441,6 +448,8 @@ without DAVE.
 - `wait` accepts `True`, `true`, `1`, `False` and `0`, and refuses `TRUE`, `yes` and an empty value.
 - Webhooks: 401 with 50027 for a wrong token, 404 with 10015 for a deleted webhook, 404 with 10008 for an unknown message or without
   `thread_id` for one in a thread.
+- A file component only accepts `attachment://` and the name of a file of this message. An edit with the link that a received one has
+  gives 400, and so does a removed file. Thumbnails and galleries accept the received link.
 - 50006 for an empty message, 50035 for 2001 characters, 10063 for an unknown command, 400 for a nonce of 26 characters.
 - Commands: creating one with a known name gives 200 and keeps the ID. Replacing all of them keeps the ID for the same name and
   type, and gives a new one for another type.
@@ -486,6 +495,7 @@ The defaults of the fakes in `tests/fakes` follow these measurements where they 
 | Gateway | A request for an empty list of IDs brings an empty `not_found`. | No `not_found` |
 | HTTP | All limits in [1](#1-many-limits-count-by-steps-not-by-windows) | Those for sending, editing and getting messages, reactions, webhooks with a token, server commands and GET gateway/bot. A test adds others with `Limits.bind`. |
 | HTTP | The limits in [3](#3-one-route-can-have-several-limits) that no header names | Only if a test adds them with `shared=` |
+| HTTP | File names are [cleaned](#rest), and a component has the original name. | Names stay as they are. |
 | HTTP | Embed images and pictures in components have their size and placeholder once Discord has loaded them. | Never |
 | Voice | A wrong token closes with 4006. | 4004 |
 | Voice | Nothing happens after an unknown opcode. | 4001 |

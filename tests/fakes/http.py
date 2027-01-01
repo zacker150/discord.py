@@ -642,7 +642,6 @@ class Rest:
                 limit=self.file_size,
                 mask=4 | SILENT | V2 if hook and creating else None,
                 allow_stickers=not hook,
-                v2_files=not hook,
                 incoming=bool(hook),
                 interactive=interactive,
                 commit=commit,
