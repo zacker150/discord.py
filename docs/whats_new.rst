@@ -316,6 +316,10 @@ Changing commands:
   :class:`HybridCommand <.ext.commands.HybridCommand>` is updated, as for hybrid groups. The
   command got a new one, and the bot kept sending the old one to Discord, with the old
   description. A new name waits until the command is removed and added again.
+- |commands| Run the :meth:`after_invoke <.ext.commands.Command.after_invoke>` hooks of a hybrid
+  command also when it is used as a slash command and its callback raises an error or is
+  cancelled, as documented and as for text commands. They run before the error handler, and
+  ``max_concurrency`` has the slot back before both. Before, the error handler ran with the slot.
 - |commands| Run the checks of a command in the order of their decorators also in a cog.
   Each new instance of the cog reversed them, and a check that was added to the command of
   one instance was added to all.

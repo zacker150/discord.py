@@ -56,10 +56,8 @@ async def test_hooks_run_when_a_command_updates_itself(kind, where):
             await discord.settled()
             uses.append(steps.copy())
         assert work.help == 'new'
-    assert uses[0][:2] == ['before hook', 'callback']
-    # A slash use that fails runs no after hook, whether there was an update or not
-    assert ('after hook' in uses[0]) == (kind == 'text' or where != 'error handler')
-    assert uses[1] == uses[2] == uses[0]
+    expected = ['before hook', 'callback', 'after hook', *(['error handler'] if where == 'error handler' else [])]
+    assert uses == [expected] * 3
 
 
 @text_and_slash
