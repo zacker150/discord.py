@@ -396,6 +396,8 @@ Cache of servers:
   :class:`Guild` no longer add its emojis and stickers to :attr:`Client.emojis` and
   :attr:`Client.stickers`. A reply that was older than a deletion brought the emoji back for
   good. Without a gateway connection both are empty.
+- Keep the :class:`Guild` object if the bot is removed from a guild and joins it again while
+  that guild is unavailable. Messages in the cache had the old one.
 
 Extensions and cogs:
 
