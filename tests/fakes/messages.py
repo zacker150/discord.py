@@ -232,7 +232,7 @@ def embeds(items):
         for key in ('image', 'thumbnail'):
             if key in item:
                 check(isinstance(item[key]['url'], str), 'Invalid embed URL')
-                for ignored in ('height', 'width', 'proxy_url'):
+                for ignored in ('height', 'width', 'proxy_url', 'placeholder', 'placeholder_version'):
                     item[key].pop(ignored, None)
     check(total <= 6000, 'Embeds too large')
 
