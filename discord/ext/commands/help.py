@@ -265,6 +265,9 @@ class _HelpUse:
 
 class _HelpCommandImpl(Command):
     def __init__(self, inject: HelpCommand, *args: Any, **kwargs: Unpack[_CommandKwargs]) -> None:
+        if not isinstance(inject, HelpCommand):
+            # Command.update gives the callback
+            inject = self._original
         super().__init__(inject.command_callback, *args, **kwargs)
         self._original: HelpCommand = inject
         self.params: Dict[str, Parameter] = get_signature_parameters(inject.command_callback, globals(), skip_parameters=1)
@@ -365,11 +368,6 @@ class _HelpCommandImpl(Command):
         cog.walk_commands = cog.walk_commands.__wrapped__
         self.cog = None
 
-    def update(self, **kwargs: Any) -> None:
-        cog = self.cog
-        self.__init__(self._original, **dict(self.__original_kwargs__, **kwargs))  # type: ignore
-        self.cog = cog
-
 
 class HelpCommand:
     r"""The base implementation for help command formatting.
@@ -442,6 +440,7 @@ class HelpCommand:
         attrs.setdefault('help', 'Shows this message')
         self.context: Context[_Bot] = MISSING
         self._command_impl = _HelpCommandImpl(self, **self.command_attrs)
+        self._checks_of_attrs = list(attrs.get('checks', ()))
 
     def copy(self) -> Self:
         # Not the same objects again, since copies can be in use at the same time and change them, e.g. a Paginator.
@@ -454,7 +453,11 @@ class HelpCommand:
         return obj
 
     def _add_to_bot(self, bot: BotBase) -> None:
-        self._command_impl.update(**self.command_attrs)
+        # Somebody can have changed command_attrs, and used add_check and remove_check, which command_attrs doesn't know about
+        old, new, now = self._checks_of_attrs, list(self.command_attrs.get('checks', ())), self._command_impl.checks
+        checks = [check for check in new if check in now or check not in old] + [check for check in now if check not in old]
+        self._command_impl.update(**{**self.command_attrs, 'checks': checks})  # type: ignore # a dict has no types for each key
+        self._checks_of_attrs = new
         bot.add_command(self._command_impl)
 
     def _remove_from_bot(self, bot: BotBase) -> None:

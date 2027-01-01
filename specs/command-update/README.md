@@ -94,7 +94,6 @@ These are not fixed. The model has a fix for the first one, and with it no prope
 |---|---|---|
 | `GroupCogKeeps` | A GroupCog knows its slash commands from its creation. A hybrid command or group never gets its new name there, not even when the cog is added again | `GroupCogKeeps` |
 | - | Turning the slash command off or on has no effect for the bot until the command is added again, and none at all in a GroupCog | left out of `Switch.cfg` |
-| - | The built-in help command has an `update` of its own, `_HelpCommandImpl.update` in `help.py`. There, a second one still undoes the first one, and `enabled` and `extras` are reset | not in the model |
 
 ## Does the library do what the model does?
 
