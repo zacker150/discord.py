@@ -51,6 +51,7 @@ import warnings
 from . import utils, abc
 from .role import Role
 from .member import Member, VoiceState
+from .presences import ClientStatus
 from .emoji import Emoji
 from .errors import InvalidData
 from .permissions import PermissionOverwrite
@@ -425,6 +426,7 @@ class Guild(Hashable):
         '_widget_channel_id',
         '_afk_channel_id',
         '_members',
+        '_unconfirmed',
         '_channels',
         '_icon',
         '_banner',
@@ -462,6 +464,8 @@ class Guild(Hashable):
     def __init__(self, *, data: GuildPayload, state: ConnectionState) -> None:
         self._channels: Dict[int, GuildChannel] = {}
         self._members: Dict[int, Member] = {}
+        # Cached members who may have left while the guild was unavailable. Discord hasn't said, and may never do.
+        self._unconfirmed: Set[int] = set()
         self._voice_states: Dict[int, VoiceState] = {}
         self._threads: Dict[int, Thread] = {}
         self._stage_instances: Dict[int, StageInstance] = {}
@@ -481,7 +485,9 @@ class Guild(Hashable):
         return self._voice_states.get(user_id)
 
     def _add_member(self, member: Member, /) -> None:
-        self._members[member.id] = member
+        if self._members.get(member.id) is not member:
+            self._members[member.id] = member
+            self._unconfirmed.discard(member.id)
 
     def _store_thread(self, payload: ThreadPayload, /) -> Thread:
         thread = Thread(guild=self, state=self._state, data=payload)
@@ -490,6 +496,18 @@ class Guild(Hashable):
 
     def _remove_member(self, member: Snowflake, /) -> None:
         self._members.pop(member.id, None)
+        self._unconfirmed.discard(member.id)
+
+    def _confirm_members(self, members: List[Member], *, complete: bool) -> None:
+        # They are in an answer that Discord made after the guild was available again
+        for member in members:
+            if member.id in self._unconfirmed:
+                self._unconfirmed.remove(member.id)
+                self._members[member.id]._update_from_member(member)
+        if complete:
+            for user_id in self._unconfirmed:
+                del self._members[user_id]
+            self._unconfirmed = set()
 
     def _add_thread(self, thread: Thread, /) -> None:
         self._threads[thread.id] = thread
@@ -582,9 +600,33 @@ class Guild(Hashable):
                 setattr(self, f'_{key}', {})
         if 'guild_scheduled_events' in data:
             self._scheduled_events = {}
-        self._from_data(data)
 
-    def _from_data(self, guild: GuildPayload) -> None:
+        known = self._members
+        if 'members' in data:
+            self._members = {}
+            self._unconfirmed = set()
+        self._from_data(data, known)
+        if 'members' not in data:
+            return
+
+        if self._member_count is None or len(data['members']) < self._member_count:
+            # Only some of the members are in it, so the others may still be there. Nothing is known about their presence.
+            for user_id, member in known.items():
+                if user_id not in self._members and self._keeps_member(user_id):
+                    member.activities = ()
+                    if member.client_status._status != 'offline':  # Most are, and a new object for each takes long
+                        member.client_status = ClientStatus()
+                    self._members[user_id] = member
+                    self._unconfirmed.add(user_id)
+            self._unconfirmed.discard(self._state.self_id)  # type: ignore # It isn't None here
+
+    def _keeps_member(self, user_id: int) -> bool:
+        # With only the voice flag, a member leaves the cache together with the voice channel
+        return (
+            not self._state.member_cache_flags._voice_only or user_id in self._voice_states or user_id == self._state.self_id
+        )
+
+    def _from_data(self, guild: GuildPayload, known: Collection[int] = ()) -> None:
         try:
             self._member_count = guild['member_count']  # pyright: ignore[reportTypedDictNotRequiredAccess]
         except KeyError:
@@ -661,7 +703,12 @@ class Guild(Hashable):
         self_id = self._state.self_id
         for mdata in guild.get('members', []):
             member = Member(data=mdata, guild=self, state=self._state)  # type: ignore # Members will have the 'user' key in this scenario
-            if cache_joined or member.id == self_id or (cache_voice and member.id in self._voice_states):
+            if (
+                cache_joined
+                or member.id == self_id
+                or (cache_voice and member.id in self._voice_states)
+                or (member.id in known and self._keeps_member(member.id))
+            ):
                 self._add_member(member)
 
         empty_tuple = ()
@@ -1229,9 +1276,12 @@ class Guild(Hashable):
 
         If this value returns ``False``, then you should request for
         offline members.
+
+        It is also ``False`` after the guild was unavailable, until all members were requested
+        again. Some of those in the cache may have left meanwhile.
         """
         count = self._member_count
-        if count is None:
+        if count is None or self._unconfirmed:
             return False
         return count == len(self._members)
 

@@ -8,6 +8,8 @@ described [below](#fixes), TLC finds no error within the limits listed under [Re
 
 The library here has all of these fixes. `tests/test_gateway_limiter.py` compares it with the rules of the model.
 
+A second module, [`BackgroundSends`](#messages-in-the-background), is about messages that let all others go first.
+
 ## How it works
 
 - Discord [documents](https://docs.discord.com/developers/events/gateway#rate-limiting) a limit of 120 messages per connection every
@@ -90,6 +92,54 @@ The limit is 2 messages in 4 ticks with 3 senders, a heartbeat every 3 ticks, an
 Each run takes about 10 seconds. "(all)" means that TLC visited every state that the model can reach. A run that
 breaks a property stops there, so its number of states varies a little between runs. `Coverage.cfg` takes every
 action. Without the fixes there is no limit to what goes out at the very end of a window, so that config has a bound.
+
+## Messages in the background
+
+After an outage of many servers the library asks for the members of each. These requests aren't urgent, so each first awaits
+`GatewayRatelimiter.wait_for_room()`, and then `block()` like every other message. Only one of them is on its way at a time
+(`_send_chunk_request` in `discord/state.py`). The rule:
+
+- At most half of the 110 messages of 60 seconds are from the background.
+- It waits until there is a free place among the 110: one that nobody has taken for a second.
+- After 60 seconds it stops waiting for a place, and takes its turn. So it gets on even if the bot itself always sends as much as
+  it may.
+
+`BackgroundSends.tla` adds such a sender to the model. The other senders can send whenever they want, forever. The lock serves
+in turn, like `asyncio.Lock`, and no time passes while a task can run. A tick stands for the second. The constant `Rule` chooses
+the rule or a wrong one. With `Steady`, the others send exactly one message in each tick.
+
+| Property | In plain words |
+| --- | --- |
+| `BackgroundGoes` (liveness) | A message in the background goes out in the end, no matter how much the others send. |
+| `RoomIsBounded` | It waits for room for 60 seconds at most. Then it takes its turn. |
+| `HalfHolds` | At most half of the messages in any 60 seconds are from the background. |
+| `OvertakenOnce` | While another message waits for its turn, at most one from the background goes first. |
+| `SteadyNeverWaits` | A bot that sends regularly, and less than the limit, never waits, also not behind a message in the background. |
+| `OthersGo` (liveness) | All other messages go out, too. |
+
+The limit is 4 messages in 4 ticks with 2 other senders, or 5 with a steady one.
+
+| Config | Rule | Result | Distinct states |
+| --- | --- | --- | --- |
+| `Background.cfg` | the one above | no error, also in `LimitHolds`, `DiscordAccepts` and `WaitIsBounded` | 111,099 (all) |
+| `BackgroundSteady.cfg` | the same, with a steady sender | no error | 213 (all) |
+| `BackgroundCountsAll.cfg` | room only while all messages together are less than half | `BackgroundGoes` fails: a bot that sends half of the limit keeps the background out forever | 57,239 |
+| `BackgroundNoEnd.cfg` | waits for a free place without an end | `BackgroundGoes` fails: so does a bot that is always at the limit | 110,881 |
+| `BackgroundNoEndRoom.cfg` | the same, with one other sender | `RoomIsBounded` fails | 9,768 |
+| `BackgroundNoHalf.cfg` | takes every free place | `HalfHolds` fails | 2,276 |
+| `BackgroundNoSecond.cfg` | a place is free at the very end of its 60 seconds | `SteadyNeverWaits` fails: the background takes the place that the steady sender needs in the same moment | 93 |
+| `BackgroundCountsEarly.cfg` | counts a message before it waits for its turn | `HalfHolds` fails: it goes out later than it was counted | 112,659 |
+
+Run them like the others, with `BackgroundSends.tla` as the module. `Background.cfg` takes half a minute.
+
+What the model leaves out:
+
+- how long a bot waits that starts to send right after the background has used its half
+- a background message that is cancelled, and a connection that is lost. Each connection has a limiter of its own, which starts
+  empty.
+- several connections. Each has its own queue.
+
+These, and `wait_for_room()` itself, have tests in the section "Ghosts" of `tests/test_guild_cache.py`.
 
 ## Assumptions that TLC doesn't check
 

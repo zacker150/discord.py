@@ -5,13 +5,16 @@ Each section has the name of a bug in the model, and its tests fail without the 
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
+import time
 
 import pytest
 
 import discord
-from fakes import payloads as p
-from fakes.clock import fake_clock
+import state_world as gateway_world
+from fakes import clock, payloads as p
+from fakes.clock import fake_clock, settle
 from fakes.gateway import validate_event
 
 GUILD = 10
@@ -81,6 +84,16 @@ def member(id, name=None, **changes):
     return p.member(id, user=p.user(id, username=name or f'user {id}', bot=id == BOT), **changes)
 
 
+def presence(id, user=None, **changes):
+    data = dict(user={'id': str(id), **(user or {})}, guild_id=str(GUILD), status='online', activities=[])
+    return {**data, 'client_status': {'desktop': 'online'}, **changes}
+
+
+def big_guild(ids, id=1):
+    """For the fake gateway, whose GUILD_CREATE has only the bot, because the others are offline."""
+    return p.guild(id, member_count=len(ids), large=True, members=[gateway_world.member(i) for i in sorted(ids)])
+
+
 class World:
     """A client whose gateway events the test makes up. Nothing runs between them, so the tests need no event loop time."""
 
@@ -88,6 +101,17 @@ class World:
         self.client, self.state = client, client._connection
         self.events = []
         self.state.dispatch = client.dispatch = lambda name, *args: self.events.append((name, *args))
+        self.nonces = []  # Of the requests for members
+        self.state._get_websocket = lambda *args, **kwargs: self
+
+    async def wait_for_room(self):
+        pass
+
+    def count_background(self):
+        pass
+
+    async def request_chunks(self, *args, nonce, **kwargs):
+        self.nonces.append(nonce)
 
     def send(self, name, /, **data):
         if name not in ('READY', 'GUILD_DELETE'):
@@ -104,6 +128,22 @@ class World:
 
     def outage(self):
         self.send('GUILD_DELETE', id=str(GUILD), unavailable=True)
+
+    async def request(self, query=False, **options):
+        """Somebody asks for all members, or for some."""
+        task = asyncio.create_task(self.guild.query_members('u', **options) if query else self.guild.chunk(**options))
+        await settle()
+        return task
+
+    def answer(self, members, nonce=None, chunk=0, of=1):
+        members = [member(m) if isinstance(m, int) else m for m in members]
+        data = dict(guild_id=str(GUILD), members=members, chunk_index=chunk, chunk_count=of, nonce=nonce or self.nonces[-1])
+        self.send('GUILD_MEMBERS_CHUNK', **data)
+
+    async def chunk(self, members, **options):
+        task = await self.request(**options)
+        self.answer(members)
+        return await task
 
     def message(self, channel=TEXT, author=BOT, **data):
         self.send('MESSAGE_CREATE', **p.message(1000, channel_id=str(channel), guild_id=str(GUILD), author=p.user(author), **data))
@@ -240,3 +280,499 @@ async def test_join_keeps_a_guild_that_is_cached():
         w.send('GUILD_CREATE', **data)
         assert w.guild is guild is message.guild and not guild.unavailable
         assert w.client.get_emoji(EMOJI) is None
+
+
+# Ghosts: members who left during an outage stay for good
+
+
+NO_PRESENCES = discord.Intents.all()
+NO_PRESENCES.presences = False
+VOICE = discord.MemberCacheFlags.none()
+VOICE.voice = True
+
+
+def ids(w):
+    return {m.id for m in w.guild.members}
+
+
+@fake_clock
+async def test_complete_snapshot_drops_who_left():
+    async with world() as w:
+        w.create([BOT, 2, 3])
+        w.outage()
+        w.create([BOT, 3])
+        assert ids(w) == {BOT, 3} and w.guild.chunked
+
+
+@fake_clock
+async def test_incomplete_snapshot_keeps_who_may_be_there():
+    async with world() as w:
+        w.create([BOT, 2, 3], presences=[presence(2)])
+        kept, me = w.guild.get_member(2), w.guild.me
+        assert kept.status is discord.Status.online
+        w.outage()
+        w.create([BOT], count=3)
+        assert ids(w) == {BOT, 2, 3} and w.guild.get_member(2) is kept and w.guild.me == me
+        assert not w.guild.chunked  # As many as Discord counts, but they may be others
+        assert kept.status is discord.Status.offline  # Who is online is in the snapshot
+
+
+@fake_clock
+async def test_own_member_always_stays():
+    async with world() as w:
+        w.create([BOT, 2])
+        me = w.guild.me
+        w.outage()
+        w.create([2], count=2)
+        assert w.guild.me is me and w.guild.chunked
+
+
+@pytest.mark.parametrize('cache', [True, False])
+@fake_clock
+async def test_answer_tells_who_is_there(cache):
+    """`cache` is whether the library caches members by itself."""
+    flags = discord.MemberCacheFlags.all() if cache else discord.MemberCacheFlags.none()
+    async with world(member_cache_flags=flags) as w:
+        w.create([BOT, 2, 3, 4])
+        if not cache:
+            await w.chunk([BOT, 2, 3, 4], cache=True)
+        w.outage()
+        w.create([BOT], count=4)
+        kept = w.guild.get_member(2)
+        members = await w.chunk([BOT, member(2, nick='new', roles=['77']), 4, 5], cache=cache)
+        assert {m.id for m in members} == {BOT, 2, 4, 5}
+        assert ids(w) == ({BOT, 2, 4, 5} if cache else {BOT, 2, 4})
+        assert w.guild.get_member(2) is kept and kept.nick == 'new' and list(kept._roles) == [77]
+        assert w.guild.chunked == cache
+
+
+@fake_clock
+async def test_half_an_answer_drops_nobody():
+    async with world() as w:
+        w.create([BOT, 2, 3, 4])
+        w.outage()
+        w.create([BOT], count=3)
+        task = await w.request()
+        w.answer([BOT, 2], of=2)
+        assert ids(w) == {BOT, 2, 3, 4} and not w.guild.chunked
+        w.answer([4], chunk=1, of=2)
+        assert {m.id for m in await task} == ids(w) == {BOT, 2, 4} and w.guild.chunked
+
+
+@fake_clock
+async def test_query_drops_nobody():
+    async with world() as w:
+        w.create([BOT, 2, 3])
+        w.outage()
+        w.create([BOT], count=3)
+        await w.chunk([2], query=True)
+        assert ids(w) == {BOT, 2, 3} and not w.guild.chunked
+
+
+@fake_clock
+async def test_events_tell_who_is_there():
+    async with world() as w:
+        w.create([BOT, 2, 3, 4])
+        w.outage()
+        w.create([BOT], count=3)
+        w.events.clear()
+        # 2 has left and comes back, 3 is there and leaves, and 4 left and came back during the outage
+        w.send('GUILD_MEMBER_ADD', guild_id=str(GUILD), **member(2, nick='back'))
+        w.send('GUILD_MEMBER_REMOVE', guild_id=str(GUILD), user=p.user(3))
+        update = member(4, joined_at=START, avatar=None, banner=None)
+        w.send('GUILD_MEMBER_UPDATE', guild_id=str(GUILD), **update)
+        assert ids(w) == {BOT, 2, 4} and w.guild.member_count == 3 and w.guild.chunked
+        assert w.guild.get_member(2).nick == 'back' and w.guild.get_member(4).joined_at.isoformat() == START
+        assert w.names() == ['member_join', 'member_remove', 'raw_member_remove', 'member_update']
+
+
+@fake_clock
+async def test_only_members_in_voice_are_cached():
+    async with world(member_cache_flags=VOICE, intents=NO_PRESENCES) as w:
+        voice = [p.voice_state(2, channel_id=str(STAGE)), p.voice_state(3, channel_id=str(STAGE))]
+        w.create([BOT, 2, 3], count=9, channels=[stage_channel()], voice_states=voice)
+        w.outage()
+        w.create([BOT, 3], count=9, channels=[stage_channel()], voice_states=voice[1:])
+        assert ids(w) == {BOT, 3}
+
+
+@pytest.mark.parametrize('change', ['nobody', 'left', 'one for another'])
+@fake_clock
+async def test_library_loads_the_members_again(change):
+    """With the fake gateway: the client asks for all members after the outage, and ends with the right ones."""
+    before = set(range(1, 301))
+    after = before - ({2, 3} if change == 'left' else {2} if change == 'one for another' else set())
+    after |= {301} if change == 'one for another' else set()
+    online = gateway_world.World(1, manual=False)
+    online.gateway.guilds['1'] = big_guild(before)
+    async with online as w:
+        await w.until(w.client.is_ready)
+        guild = w.client.get_guild(1)
+        assert {m.id for m in guild.members} == before and guild.chunked
+        await w.down(1)
+        w.events.clear()
+        w.gateway.available(big_guild(after))
+        await w.flush()
+        assert not guild.chunked and w.count('guild_available', 1) == 1
+        await asyncio.sleep(60)  # Discord takes one request for all members in 30 seconds
+        assert {m.id for m in guild.members} == after and guild.chunked and guild.member_count == len(after)
+        assert w.count('guild_available', 1) == 1
+
+
+# The library loads the members after an outage in the background, and leaves room for everything else that the bot sends.
+
+
+FEW = {1, 2, 3, gateway_world.BOT}
+
+
+@contextlib.asynccontextmanager
+async def loaded(*guilds, **options):
+    """The guilds have all their members, and Discord takes requests for them again."""
+    first, later = guilds[:100], guilds[100:]  # The login needs no more than a minute
+    w = gateway_world.World(*first, manual=False, intents=NO_PRESENCES, **options)  # So GUILD_CREATE has only the bot
+    w.gateway.guilds.update({str(i): big_guild(FEW, i) for i in first})
+    async with w:
+        await w.until(w.client.is_ready)
+        await asyncio.sleep(120)
+        await back(w, *later)
+        await asyncio.sleep(120)
+        assert len(w.client.guilds) == len(guilds) and all(g.chunked for g in w.client.guilds)
+        w.asked = lambda *shard: [int(r['guild_id']) for r in w.requests(*shard)[len(before[shard or (0,)]) :]]
+        before = {(shard,): w.requests(shard) for shard in range(w.shards or 1)}
+        yield w
+
+
+async def outage(w, *guilds):
+    for id in guilds:
+        w.gateway.delete(id, outage=True)
+    await w.flush()
+
+
+async def back(w, *guilds):
+    for id in guilds:
+        w.gateway.available(big_guild(FEW, id))
+    await w.flush()
+
+
+def use_up_reloads(w, shard=0):
+    """No more reloads in the next 60 seconds. The bot itself can send."""
+    limiter = w.ws(shard)._rate_limiter
+    limiter.background.extend([time.monotonic()] * (limiter.max // 2))
+
+
+def chunked(w):
+    return [g.id for g in w.client.guilds if g.chunked]
+
+
+@fake_clock
+async def test_mass_outage_leaves_room_for_other_sends(caplog):
+    guilds = range(1, 151)  # More than the 110 sends that the library allows itself in a minute
+    async with loaded(*guilds) as w:
+        await outage(w, *guilds)
+        w.events.clear()
+        caplog.clear()
+        await back(w, *guilds)
+        assert sorted(w.events) == [('guild_available', i) for i in guilds]
+        loop = asyncio.get_running_loop()
+        for _ in range(240):
+            start = loop.time()
+            await w.ws().voice_state(999, None)  # A guild without the bot, so nothing happens
+            assert loop.time() == start
+            await asyncio.sleep(2)
+        assert chunked(w) == [*guilds] and sorted(w.asked()) == [*guilds]
+        assert not caplog.records and w.state._chunk_requests == {}
+
+
+class NoLoop(dict):
+    """After a big outage, thousands of requests wait. The library gets so many events that it mustn't look at each of them."""
+
+    def __iter__(self):
+        raise AssertionError('An event looks at the requests of all guilds')
+
+    keys = values = items = __iter__
+
+
+@fake_clock
+async def test_events_do_not_look_at_the_whole_queue():
+    async with world() as w:
+        w.create([BOT, 2, 3])
+        w.outage()
+        w.create([BOT], count=4)
+        tasks = [await w.request(), await w.request(query=True)]
+        w.state._chunk_requests = NoLoop(w.state._chunk_requests)
+        here = dict(guild_id=str(GUILD))
+        w.send('PRESENCE_UPDATE', **presence(2, p.user(2, username='new')))
+        w.send('GUILD_MEMBER_UPDATE', **{**member(2), 'avatar': None, 'banner': None, **here})
+        w.send('GUILD_MEMBER_ADD', **member(5), **here)
+        w.send('GUILD_MEMBER_REMOVE', user=p.user(5), **here)
+        w.send('GUILD_UPDATE', **p.guild(GUILD, member_count=4))
+        w.send('GUILD_CREATE', **p.guild(11, unavailable=False, members=[member(BOT)], member_count=1))
+        w.send('GUILD_DELETE', id='11', unavailable=True)
+        w.send('GUILD_CREATE', **p.guild(11, unavailable=False, members=[member(BOT)], member_count=1))
+        w.send('GUILD_DELETE', id='11')
+        w.answer([2], nonce=w.nonces[1])
+        w.answer([BOT, 2, 3, 4], nonce=w.nonces[0])
+        assert len(w.state._chunk_requests) == 0
+        w.state._chunk_requests = {}
+        assert [len(await task) for task in tasks] == [4, 1] and w.guild.chunked
+
+
+@fake_clock
+async def test_second_outage_before_the_answers():
+    guilds = range(1, 81)
+    async with loaded(*guilds) as w:
+        for manual in True, False:
+            w.wire().conn.manual_members = manual
+            await outage(w, *guilds)
+            await back(w, *guilds)
+        for _ in range(120):
+            await asyncio.sleep(2)
+            # Only the reloads have sent anything
+            assert sum(at > time.monotonic() - 60 for at in w.ws()._rate_limiter.sent) <= 55
+        assert chunked(w) == [*guilds] and w.asked().count(1) == 2
+
+
+@fake_clock
+async def test_chunk_that_an_outage_interrupts_goes_first():
+    async with loaded(1, 2) as w:
+        w.wire().conn.manual_members = True
+        task = w.chunk(2)
+        await settle()
+        w.wire().conn.manual_members = False
+        await outage(w, 1, 2)
+        use_up_reloads(w)
+        await asyncio.sleep(30)  # Discord takes one request for all members in 30 seconds
+        await back(w, 1, 2)
+        assert {m.id for m in await asyncio.wait_for(task, 1)} == FEW and w.asked() == [2, 2] and chunked(w) == [2]
+
+
+@fake_clock
+async def test_members_are_loaded_although_the_send_for_a_caller_fails():
+    async with loaded(1) as w:
+        w.wire().conn.manual_members = True
+        task = w.chunk(1)
+        await settle()
+        await outage(w, 1)
+        await back(w, 1)
+        w.behave(broken=True)
+        await asyncio.sleep(31)  # Discord takes one request for all members in 30 seconds
+        with pytest.raises(ConnectionResetError):
+            await task
+        await w.reconnect()
+        await asyncio.sleep(60)
+        assert chunked(w) == [1] and len(w.requests()) == 1
+
+
+@fake_clock
+async def test_joined_guild_loads_before_its_event_also_after_an_outage():
+    async with gateway_world.World() as w:
+        await w.log_in()
+        await w.join(7, gateway_world.BIG)
+        await w.down(7)
+        await w.up(7, members=gateway_world.BIG)
+        assert w.count('guild_join', 7) == w.count('guild_available', 7) == 0
+        await asyncio.sleep(60)
+        assert w.count('guild_join', 7) == 1
+
+
+@pytest.mark.parametrize('end', ['close', 'session', 'removed', 'outage', 'resumed', 'chunk', 'error', 'unsent', 'broken'])
+@fake_clock
+async def test_reloads_end(end):
+    """Three guilds wait for their turn when something happens."""
+    async with loaded(1, 2, 3) as w:
+        await outage(w, 1, 2, 3)
+        use_up_reloads(w)
+        await back(w, 1, 2, 3)
+        await asyncio.sleep(5)
+        assert w.asked() == chunked(w) == []
+        if end == 'close':
+            tasks = [request.sending for request in w.state._chunk_requests.values()]
+            await w.client.close()
+            await settle()
+            assert len(tasks) == 3 and all(task.done() for task in tasks) and w.state._chunk_requests == {}
+            await asyncio.sleep(600)
+            assert w.asked() == []
+            return
+        if end == 'session':
+            await w.new_session()
+            await asyncio.sleep(600)
+            assert sorted(int(r['guild_id']) for r in w.requests()) == [1, 2, 3]
+        elif end == 'removed':
+            await w.gone(1)
+            await asyncio.sleep(600)
+            assert w.asked() == chunked(w) == [2, 3]
+        elif end == 'outage':
+            await w.down(1)
+            await asyncio.sleep(600)
+            assert w.asked() == chunked(w) == [2, 3]
+            await back(w, 1)
+            await asyncio.sleep(60)
+            assert w.asked() == [2, 3, 1]
+        elif end == 'resumed':
+            await w.reconnect()
+            await asyncio.sleep(600)
+            assert [int(r['guild_id']) for r in w.requests()] == [1, 2, 3]
+        elif end == 'broken':
+            w.behave(broken=True)  # No send works until there is a new connection
+            await asyncio.sleep(600)
+            await w.reconnect()
+            await asyncio.sleep(600)
+            assert sorted(int(r['guild_id']) for r in w.requests()) == [1, 2, 3]
+        elif end == 'unsent':
+            w.ws().wait_for_room = None
+            await asyncio.sleep(600)
+            assert w.asked() == [1]
+            await w.reconnect()
+            await asyncio.sleep(600)
+            assert sorted(int(r['guild_id']) for r in w.requests()) == [2, 3]
+        elif end == 'chunk':
+            # Somebody waits for it, so it doesn't have to wait for room
+            assert {m.id for m in await asyncio.wait_for(w.chunk(3), 1)} == FEW and w.asked() == chunked(w) == [3]
+            await asyncio.sleep(600)
+            assert w.asked() == [3, 1, 2]
+        else:
+            request = w.state._chunk_requests[1]
+            request.start_over = lambda ws: 1 / 0
+            await asyncio.sleep(600)
+            assert w.asked() == chunked(w) == [2, 3]
+            del request.start_over
+            await w.chunk(1)
+            assert w.asked() == [2, 3, 1]
+        assert chunked(w) == [g.id for g in w.client.guilds] and w.state._chunk_requests == {}
+
+
+@pytest.mark.parametrize('per_minute, minutes', [(55, 1), (60, 1), (100, 4), (120, 31)])
+@fake_clock
+async def test_reloads_beside_a_bot_that_sends_all_the_time(per_minute, minutes):
+    """All servers are loaded in the end, and the bot itself hardly waits longer than without the reloads."""
+    guilds = range(1, 31)
+    longest = []
+    for reloads in False, True:
+        async with loaded(*guilds) as w:
+            loop = asyncio.get_running_loop()
+            waits = []
+
+            async def steady():
+                while True:
+                    start = loop.time()
+                    await w.ws().voice_state(999, None)  # A guild without the bot, so nothing happens
+                    waits.append(loop.time() - start)
+                    await asyncio.sleep(60 / per_minute)
+
+            task = asyncio.create_task(steady())
+            await asyncio.sleep(120)
+            if reloads:
+                await outage(w, *guilds)
+                await back(w, *guilds)
+            await asyncio.sleep(60 * minutes + 1)
+            assert chunked(w) == [*guilds] and len(w.asked()) == (30 if reloads else 0)
+            task.cancel()
+            longest.append(max(waits))
+    assert longest[1] <= longest[0] + 0.01 and (per_minute > 110 or longest == [0, 0])
+
+
+@fake_clock
+async def test_reload_counts_when_it_goes_out():
+    guilds = range(1, 57)
+    async with loaded(*guilds) as w:
+        await outage(w, *guilds)
+        w.use_up_rate_limit()
+        await back(w, *guilds)
+        await asyncio.sleep(30)
+        w.use_up_rate_limit()
+        await asyncio.sleep(55)
+        assert w.asked() == []  # After 60 seconds the first one waits for its turn, which comes after 90
+        await asyncio.sleep(60)
+        assert len(w.asked()) == 55
+        await asyncio.sleep(10)
+        assert len(w.asked()) == 56
+
+
+@fake_clock
+async def test_request_of_the_login_goes_first_also_after_an_outage(caplog):
+    w = gateway_world.World(1, manual=False, intents=NO_PRESENCES)
+    w.gateway.guilds['1'] = {**big_guild(FEW), 'member_count': 400_000}  # The library waits 40 seconds for the answer
+    w.behavior.manual_members = True
+    async with w:
+        await w.until(w.requests)
+        await asyncio.sleep(5)  # By then it expects no more servers
+        use_up_reloads(w)
+        await outage(w, 1)
+        w.wire().conn.manual_members = False
+        w.gateway.available({**big_guild(FEW), 'member_count': 400_000})
+        await w.flush()
+        await asyncio.sleep(30)  # Discord takes one request for all members in 30 seconds
+        assert len(w.requests()) == 2 and w.client.is_ready() and not caplog.records
+
+
+@pytest.mark.parametrize('shards', [None, 1])
+@fake_clock
+async def test_request_that_the_login_gave_up_is_in_the_background_after_an_outage(shards):
+    w = gateway_world.World(1, manual=False, intents=NO_PRESENCES, shards=shards)
+    w.gateway.guilds['1'] = big_guild(FEW)
+    w.behavior.manual_members = True
+    async with w:
+        await w.until(w.client.is_ready)  # After 5 seconds without an answer
+        assert len(w.requests()) == 1
+        use_up_reloads(w)
+        await outage(w, 1)
+        await back(w, 1)
+        await asyncio.sleep(40)
+        assert len(w.requests()) == 1
+        await asyncio.sleep(30)
+        assert len(w.requests()) == 2
+
+
+@fake_clock
+async def test_request_that_the_library_gave_up_is_in_the_background_after_an_outage():
+    async with gateway_world.World(manual=False, intents=NO_PRESENCES) as w:
+        await w.until(w.client.is_ready)
+        w.use_up_rate_limit()
+        w.gateway.join(big_guild(FEW, 7))
+        await w.flush()
+        await asyncio.sleep(30)
+        assert w.count('guild_join', 7) == 1 and w.requests() == []
+        await outage(w, 7)
+        use_up_reloads(w)
+        await back(w, 7)
+        await asyncio.sleep(40)
+        assert w.requests() == [] and not w.ws().is_ratelimited()
+        await asyncio.sleep(30)
+        assert len(w.requests()) == 1
+
+
+@fake_clock
+async def test_shards_do_not_wait_for_each_other():
+    async with loaded(1, gateway_world.OTHER_SHARD, shards=2) as w:
+        await outage(w, 1, gateway_world.OTHER_SHARD)
+        use_up_reloads(w)
+        await back(w, 1, gateway_world.OTHER_SHARD)
+        await asyncio.sleep(5)
+        assert w.asked(0) == [] and w.asked(1) == chunked(w) == [gateway_world.OTHER_SHARD]
+        await asyncio.sleep(60)
+        assert w.asked(0) == [1]
+
+
+def test_reloads_after_a_restart_in_another_event_loop():
+    client = discord.Client(intents=NO_PRESENCES)
+
+    async def start():
+        await client._async_setup_hook()
+        client._connection.shard_count = 1
+        w = World(client)
+        w.room = asyncio.Event()
+        w.wait_for_room = w.room.wait
+        w.ready([GUILD, 11])
+        await asyncio.sleep(10)
+        for count in 1, 3:
+            for id in GUILD, 11:
+                w.send('GUILD_CREATE', **p.guild(id, unavailable=False, member_count=count, members=[member(BOT)]))
+        await settle()
+        assert w.nonces == []
+        w.room.set()
+        await settle()
+        assert len(w.nonces) == 2
+        w.state.stop()
+
+    clock.run(start())
+    clock.run(start())

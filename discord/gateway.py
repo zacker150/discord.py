@@ -104,6 +104,7 @@ class GatewayRatelimiter:
         # When the last messages went out, oldest first. Not the start of a window and a number: a full window can end right
         # before the next one begins, and then twice as many go out at once.
         self.sent: Deque[float] = deque(maxlen=count)
+        self.background: Deque[float] = deque(maxlen=(count + 1) // 2)  # The same for those that waited for room
         self.lock: asyncio.Lock = asyncio.Lock()
         self.shard_id: Optional[int] = None
 
@@ -111,10 +112,13 @@ class GatewayRatelimiter:
         return self.get_delay() > 0
 
     def get_delay(self) -> float:
-        if len(self.sent) < self.max:
+        return self._get_delay(self.sent, self.max, self.per)
+
+    def _get_delay(self, sent: Deque[float], count: int, per: float) -> float:
+        if len(sent) < count:
             return 0.0
         # The wall clock can be set, which would make this wait for hours
-        return max(0.0, self.sent[0] + self.per - time.monotonic())
+        return max(0.0, sent[0] + per - time.monotonic())
 
     async def block(self) -> None:
         async with self.lock:
@@ -126,6 +130,25 @@ class GatewayRatelimiter:
                 await asyncio.sleep(delay)
                 delay = self.get_delay()
             self.sent.append(time.monotonic())
+
+    async def wait_for_room(self) -> None:
+        """Lets other messages go first. Something that sends a lot and isn't urgent calls this before each message.
+
+        Such messages are at most half of what may go out in 60 seconds, and only what the others leave free. But they wait
+        for 60 seconds at most, because a client that always sends as much as it may never leaves anything free.
+        """
+        end = time.monotonic() + self.per
+        while delay := self._get_delay(self.background, (self.max + 1) // 2, self.per):
+            await asyncio.sleep(delay)
+
+        # A place counts as free once nobody has taken it for a second. A client that sends all the time does so right after
+        # the 60 seconds.
+        while (delay := self._get_delay(self.sent, self.max, self.per + 1.0)) and (left := end - time.monotonic()) > 0:
+            await asyncio.sleep(min(delay, left))
+
+    def count_background(self) -> None:
+        """Call this when a message that has waited for room goes out. It may have waited for its turn after that."""
+        self.background.append(time.monotonic())
 
 
 class GatewayBackoff(ExponentialBackoff[Literal[False]]):
@@ -756,6 +779,12 @@ class DiscordWebSocket:
         if callback is not None:
             before_write.set(None)  # Tasks that start from here on, like those of an event, have a copy
             callback()
+
+    async def wait_for_room(self) -> None:
+        await self._rate_limiter.wait_for_room()
+
+    def count_background(self) -> None:
+        self._rate_limiter.count_background()
 
     async def debug_send(self, data: str, /) -> None:
         await self._wait_to_send()

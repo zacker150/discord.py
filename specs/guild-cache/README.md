@@ -34,7 +34,9 @@ model), and `Guild.chunked` is `False`.
 | `GuildCache.tla` | One server with a channel, a thread, a stage, a scheduled event, an emoji, a user in voice and a cached message. Outages, new sessions with and without shards, removal and return of the bot, and replies to `fetch_guild`. | `Guild._from_snapshot`, `Guild._from_data`, `parse_guild_*`, `parse_channel_*`, `parse_thread_*`, `parse_stage_instance_*`, `_update_message_references` |
 | `MemberCache.tla` | Three members: who is there, their roles, names and presence. Another server that shares their users. Incomplete snapshots, requests for all members and late answers, `member_cache_flags`, `chunk_guilds_at_startup` on and off. | `Guild._from_data`, `Guild._confirm_members`, `_guild_needs_chunking`, `parse_guild_member_*`, `parse_presence_update`, `parse_voice_state_update`, `parse_guild_members_chunk` |
 
-How requests for members get lost and are sent again is in [`../ready-chunking`](../ready-chunking).
+How requests for members get lost and are sent again is in [`../ready-chunking`](../ready-chunking). Here a request goes out in
+the end, which is an assumption: `WF_vars(AnswerMade)`. For the requests after an outage, which let everything else go first,
+`BackgroundGoes` in [`../gateway-limiter`](../gateway-limiter/README.md#messages-in-the-background) checks it.
 
 A handler runs without an `await`, and the events of a server come in order. So a change and its handler are one step.
 Only HTTP replies and answers about members are made at one time and arrive at another.
@@ -71,8 +73,10 @@ Each has a section with its name in `tests/test_guild_cache.py`, whose tests fai
 - **With only the voice flag, members who aren't in voice leave the cache** with the snapshot, as they do when they leave voice.
 - **The library asks for all members after an outage** if the snapshot didn't have them, also if their number is the same.
   `MutantChunkedByCount` shows why the number isn't enough.
-- **These requests let everything else go first.** Each shard sends one at a time, and only while at most half of the sends of
-  a minute are used. `on_guild_available` doesn't wait for them. A server that arrives for the first time is loaded as before.
+- **These requests let everything else go first.** Each shard sends one at a time. They use at most half of the sends of a
+  minute, and only what the bot itself leaves free. One that has waited for a minute takes its turn anyway
+  ([`../gateway-limiter`](../gateway-limiter/README.md#messages-in-the-background)). `on_guild_available` doesn't wait for them.
+  A server that arrives for the first time is loaded as before.
 - **Whether a server has to be loaded depends on its snapshot**: on whether that had as many members as `member_count`. After a
   new session there are events between the snapshot and the decision (`Look` in the model).
 - **An answer never undoes a name that an event brought first** (`MutantAnswerUndoesName`), also if that event was about
