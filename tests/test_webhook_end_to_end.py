@@ -339,7 +339,11 @@ async def test_webhook_goes_through_the_proxy_of_its_client(monkeypatch, made):
         address = URL(discord.http.Route.BASE)
         monkeypatch.setattr(discord.http.Route, 'BASE', str(address.with_port(9)))
         auth = aiohttp.BasicAuth('bot', 'secret')
-        client = discord.Client(intents=discord.Intents.none(), proxy=str(address.origin()), proxy_auth=auth)
+        # Without TLS, aiohttp 3.11.0 sends the login of the proxy only with the first request of a connection
+        connector = aiohttp.TCPConnector(force_close=True)
+        client = discord.Client(
+            intents=discord.Intents.none(), proxy=str(address.origin()), proxy_auth=auth, connector=connector
+        )
         async with client, aiohttp.ClientSession() as session:
             api.bots['token'] = '1'
             await client.login('token')
