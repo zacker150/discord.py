@@ -9,7 +9,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from functools import wraps
 from typing import Optional
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 from fakes import payloads
 
@@ -119,7 +119,10 @@ def text_input(c):
 
 
 def components(items, *, modal=False, v2=False, legacy_modal=False, filenames=()):
-    """C1-C9. Validate on a private copy and assign IDs after collecting all explicit ones."""
+    """C1-C9. Validate on a private copy and assign IDs after collecting all explicit ones.
+
+    Without filenames, the components come from a stored message, where files have links.
+    """
     nodes = []
     names = {}
     total = 0
@@ -160,8 +163,9 @@ def components(items, *, modal=False, v2=False, legacy_modal=False, filenames=()
                 if item.get('description') is not None:
                     string(item['description'], 1024)
         elif kind == 13:
-            check(c['file']['url'].startswith('attachment://'), 'Expected file attachment')
-            check(c['file']['url'][len('attachment://') :] in filenames, 'Missing file attachment')
+            if filenames is not None:
+                check(c['file']['url'].startswith('attachment://'), 'Expected file attachment')
+                check(c['file']['url'][len('attachment://') :] in filenames, 'Missing file attachment')
         elif kind == 14:
             integer(c.get('spacing', 1), 1, 2)
         elif kind == 17:
@@ -211,6 +215,31 @@ def components(items, *, modal=False, v2=False, legacy_modal=False, filenames=()
             node['id'] = next_id
             next_id += 1
     return names
+
+
+def file_components(items):
+    for c in items:
+        if c['type'] == 13:
+            yield c
+        elif c['type'] == 17:
+            yield from file_components(c['components'])
+        elif c['type'] == 24:
+            for group in c['items']:
+                yield from file_components(group['components'])
+
+
+def link_files(items, uploads):
+    """Discord looks up the files by name in every edit, and returns their links, which it refuses in a request."""
+    named = {a['filename']: a for a in uploads}  # the last one counts
+    for c in file_components(items):
+        name = unquote(c['file']['url'].rpartition('/')[2])
+        if name in named:
+            a = named[name]
+            media = dict(url=a['url'], proxy_url=a['proxy_url'], attachment_id=a['id'])
+            c.update(file=media, name=name, size=a['size'])
+        else:
+            # An edit without components has removed the file
+            c.update(file=dict(url='attachment://' + name), name=None, size=None)
 
 
 def embeds(items):
@@ -415,10 +444,11 @@ class Source:
     context: dict
     mentions: tuple
     embeds: list
+    uploads: list
 
 
 class MessageStore:
-    """Store serialized messages, with source defaults and suppressed embeds kept separately."""
+    """Store serialized messages, with source defaults, suppressed embeds and the uploads of V2 messages kept separately."""
 
     def __init__(self, *, append_files=False, ids=None):
         self.append_files = append_files
@@ -464,7 +494,6 @@ class MessageStore:
         loading=False,
         allow_null=True,
         allow_stickers=True,
-        v2_files=True,
         incoming=False,
         interactive=True,
         commit=True,
@@ -481,6 +510,7 @@ class MessageStore:
             if 'attachments' in data and data['attachments'] is None:
                 data['attachments'] = []
             check(channel == previous['channel_id'], 'Unknown message', 10008, 404)
+        append = incoming or self.append_files
         flags = data.get('flags', 0)
         check(type(flags) is int, 'Invalid flags')
         if mask is None:
@@ -492,6 +522,9 @@ class MessageStore:
             defaults, context = source.mentions, source.context
             msg = deepcopy(previous)
             msg['embeds'] = deepcopy(source.embeds)
+            if previous['flags'] & V2:
+                # Uploads replace the old files, which Discord doesn't find then, even if the edit lists their IDs
+                msg['attachments'] = [] if files and not append else deepcopy(source.uploads)
             if 'flags' in data:
                 msg['flags'] = (msg['flags'] & ~4) | (flags & (4 | V2))
             msg['flags'] &= ~LOADING
@@ -545,7 +578,7 @@ class MessageStore:
         embeds(msg['embeds'])
         if files or 'attachments' in data:
             msg['attachments'] = attachments(
-                data, msg['attachments'], files, new_id, at, msg['flags'] & VOICE, limit, incoming or self.append_files
+                data, msg['attachments'], files, new_id, at, msg['flags'] & VOICE, limit, append
             )
         other = ('content', 'embeds', 'poll', 'sticker_items')
         if msg['flags'] & VOICE:
@@ -557,12 +590,13 @@ class MessageStore:
                 for key in ('content', 'embeds', 'poll'):
                     check(data.get(key) is None, 'Unexpected V2 field')
             check(
-                not any(msg.get(k) for k in other)
-                and 'shared_client_theme' not in data
-                and (v2_files or not msg['attachments']),
+                not any(msg.get(k) for k in other) and 'shared_client_theme' not in data,
                 'V2 message cannot contain other content',
             )
-        controls = components(msg['components'], v2=v2, filenames={a['filename'] for a in msg['attachments']})
+        uploads = msg['attachments']
+        names = {a['filename'] for a in uploads} if 'components' in data else None
+        controls = components(msg['components'], v2=v2, filenames=names)
+        link_files(msg['components'], uploads)
         check(interactive or not controls, 'Interactive components require an application')
         check(
             loading or any(msg.get(k) for k in (*other, 'components', 'attachments')), 'Cannot send an empty message', 50006
@@ -570,6 +604,8 @@ class MessageStore:
         reply_author = None
         if msg['type'] == 19:
             reply_author = self.messages.get(msg['message_reference']['message_id'], {}).get('author')
+        if v2:
+            msg['attachments'] = []  # only the components show the files
         refresh = not previous or 'content' in data or v2 and 'components' in data
         mentions(msg, data.get('allowed_mentions'), defaults, refresh, reply_author)
         rich = msg['embeds']
@@ -578,7 +614,7 @@ class MessageStore:
         payloads.validate('message', msg)
         if not commit:
             return msg
-        self.sources[msg['id']] = Source(deepcopy(context or {}), defaults, rich)
+        self.sources[msg['id']] = Source(deepcopy(context or {}), defaults, rich, uploads)
         self.messages[msg['id']] = msg
         if not msg['flags'] & EPHEMERAL:
             self.emit('MESSAGE_UPDATE' if previous else 'MESSAGE_CREATE', deepcopy(msg))
