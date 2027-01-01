@@ -519,6 +519,10 @@ Waiting for events:
   raised :exc:`asyncio.CancelledError`, or returned something without a truth value,
   such as a NumPy array, the other waiting tasks and the event handlers missed the
   event, and the bot could stop.
+- Let a ``check`` dispatch the event that it is checking. Other waiting tasks could be
+  forgotten, and the event handlers missed the event.
+- Behavior change: if a ``check`` calls :meth:`Client.wait_for`, the new call waits for
+  the next event. It returned the event that was being checked, from before the call.
 
 Connecting, reconnecting and closing:
 

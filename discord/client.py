@@ -559,22 +559,25 @@ class Client:
         listeners = self._listeners.get(event)
         if listeners:
             result = args[0] if len(args) == 1 else args or None
-            removed = []
-            for i, (future, condition) in enumerate(listeners):
+            # A check can call wait_for(), which is for the next event, and dispatch this event again
+            for future, condition in tuple(listeners):
+                if future.done():
+                    continue
+
                 try:
-                    if not future.cancelled() and condition(*args) and not future.done():
-                        future.set_result(result)
+                    if not condition(*args):
+                        continue
                 except (Exception, asyncio.CancelledError) as exc:
                     utils._fail_wait(future, exc)
+                else:
+                    if not future.done():  # The check can have ended the wait
+                        future.set_result(result)
 
-                if future.done():
-                    removed.append(i)
-
-            if len(removed) == len(listeners):
-                self._listeners.pop(event)
+            waiting = [entry for entry in self._listeners.get(event, ()) if not entry[0].done()]
+            if waiting:
+                self._listeners[event] = waiting
             else:
-                for idx in reversed(removed):
-                    del listeners[idx]
+                self._listeners.pop(event, None)
 
         try:
             coro = getattr(self, method)
@@ -2100,6 +2103,8 @@ class Client:
         parameters.
 
         This function returns the **first event that meets the requirements**.
+        If it is called inside of a ``check``, the event that is being checked
+        doesn't count, only those after it.
 
         Examples
         ---------
