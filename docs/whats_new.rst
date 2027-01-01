@@ -174,6 +174,19 @@ Slash command parameters:
 - Allow one ``rename(...)`` decorator to be used on several commands. It mixed up their
   names, or did nothing from the second one on.
 
+Avatars and other images:
+
+- Behavior change: links of animated avatars, icons and banners are an animated ``webp``
+  instead of a ``gif``, also in :meth:`Asset.read`, :meth:`Asset.save` and
+  :meth:`Asset.to_file`. Code that expects ``.gif``, for example in a file name, has to use
+  ``.with_format('gif')``.
+- Behavior change: :meth:`Asset.with_format` and :meth:`Asset.replace` give an animated
+  ``webp`` if the asset is animated. It was a still image before. ``png`` and ``jpg`` are
+  still images, except that an avatar decoration is animated as ``png``.
+- Keep the size in :meth:`Asset.replace` if only the format is changed. The image was 128
+  pixels wide at most.
+- Add :attr:`Asset.format` and :attr:`Asset.size`.
+
 Extensions and cogs:
 
 - |commands| Remove only the slash commands that belong to a cog or a hybrid command. If its
