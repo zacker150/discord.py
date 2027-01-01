@@ -663,7 +663,10 @@ class Client:
 
     async def _async_setup_hook(self) -> None:
         # Called whenever the client needs to initialise asyncio objects with a running loop
-        loop = asyncio.get_running_loop()
+        self._set_loop(asyncio.get_running_loop())
+        self._closing.set_up = True
+
+    def _set_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         if self._ready is MISSING or self._connection.loop is not loop:
             # Otherwise the client was reopened, and somebody may be waiting for this already
             self._ready = asyncio.Event()
@@ -676,7 +679,6 @@ class Client:
         self.loop = loop
         self.http.loop = loop
         self._connection.loop = loop
-        self._closing.set_up = True
 
     async def setup_hook(self) -> None:
         """|coro|
@@ -930,6 +932,18 @@ class Client:
         # There was none, or clear() has opened the client again meanwhile
         return opening is self._closing
 
+    def _start_closing(self) -> None:
+        self._closing.start()
+
+        # The cleanups can wait for events and dispatch them, which needs the loop that they run in. An earlier closing that
+        # was cancelled can have taken it away, or the client is from another asyncio.run().
+        old, loop = self._connection.loop, asyncio.get_running_loop()
+        if self._ready is not MISSING and (old is loop or not old.is_running()):
+            was_ready = self._ready.is_set()
+            self._set_loop(loop)
+            if was_ready:  # until the client is closed
+                self._ready.set()
+
     async def close(self) -> None:
         """|coro|
 
@@ -958,7 +972,7 @@ class Client:
 
                         self.loop = MISSING
 
-        self._closing.start()
+        self._start_closing()
         self._closing_task = asyncio.create_task(_close())
         await asyncio.shield(self._closing_task)
 

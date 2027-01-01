@@ -860,6 +860,107 @@ def test_closing_that_never_ran_can_be_repeated_in_a_second_event_loop(cls):
     assert len(unloads) == 1
 
 
+class Leaves(discord.VoiceProtocol):
+    """Its disconnect() is a cleanup of close(), and can do what a bot's own cleanup can."""
+
+    def __init__(self, client, number, work):
+        super().__init__(client, number)
+        self.work = work
+
+    async def disconnect(self, *, force):
+        try:
+            await self.work()
+        finally:
+            self.client._connection._remove_voice_client(self.channel)
+
+
+async def events_arrive(client, seen):
+    """Waits for an event, and dispatches one that has a handler."""
+
+    async def on_cleanup():
+        seen.append((asyncio.get_running_loop(), 'handler'))
+
+    client.event(on_cleanup)
+    waiting = asyncio.ensure_future(client.wait_for('cleanup', timeout=LIMIT))
+    await asyncio.sleep(0)
+    client.dispatch('cleanup')
+    await waiting
+    await asyncio.sleep(0)
+    seen.append((asyncio.get_running_loop(), 'waiter'))
+
+
+@pytest.mark.parametrize('cls', [Client, ShardedClient])
+@pytest.mark.asyncio
+async def test_cleanup_of_a_repeated_closing_gets_events(cls):
+    client, gate, seen = cls(intents=discord.Intents.none()), asyncio.Event(), []
+    await client._async_setup_hook()
+    client._connection._add_voice_client(1, Leaves(client, 1, gate.wait))
+    client._connection._add_voice_client(2, Leaves(client, 2, lambda: events_arrive(client, seen)))
+    closing = asyncio.create_task(client.close())
+    await settle()
+    client._closing_task.cancel()
+    await asyncio.gather(closing, return_exceptions=True)
+    assert seen == []  # The first closing took the loop away, and has left this cleanup to the next one
+
+    await close(client)
+    loop = asyncio.get_running_loop()
+    assert seen == [(loop, 'handler'), (loop, 'waiter')]
+
+
+@pytest.mark.parametrize('first', ['never ran', 'not called'])
+@pytest.mark.parametrize('cls', [Client, ShardedClient])
+def test_cleanup_of_a_closing_in_a_second_event_loop_gets_events(cls, first):
+    client, seen, loops = cls(intents=discord.Intents.none()), [], []
+
+    async def leave():
+        await client._async_setup_hook()
+        ready = asyncio.create_task(client.wait_until_ready())
+        await settle()
+        client._ready.set()
+        await ready
+        if first == 'never ran':
+            asyncio.create_task(client.close())  # asyncio.run() cancels it in its first turn
+
+    async def clean_up():
+        await asyncio.wait_for(client.wait_until_ready(), LIMIT)  # A client stays ready until it is closed
+        await events_arrive(client, seen)
+
+    async def come_back():
+        loops.append(asyncio.get_running_loop())
+        await client.close()
+        client.clear()
+        # What login() does. Then the client is as new, also if it was never in this loop before
+        await client._async_setup_hook()
+        assert not client.is_ready()
+        ready = asyncio.create_task(client.wait_until_ready())
+        await settle()
+        assert not ready.done()
+        client._ready.set()
+        await ready
+        await client.close()
+
+    asyncio.run(leave())
+    client._connection._add_voice_client(1, Leaves(client, 1, clean_up))
+    asyncio.run(come_back())
+    assert seen == [(loops[0], 'handler'), (loops[0], 'waiter')]
+
+
+@pytest.mark.parametrize('cls', [Client, ShardedClient])
+@pytest.mark.asyncio
+async def test_closing_leaves_a_client_to_the_event_loop_that_still_runs_it(cls):
+    client, loop = cls(intents=discord.Intents.none()), asyncio.new_event_loop()
+    thread = threading.Thread(target=loop.run_forever)
+    thread.start()
+    try:
+        asyncio.run_coroutine_threadsafe(client._async_setup_hook(), loop).result(LIMIT)
+        await client.close()
+        assert client._connection.loop is loop
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(LIMIT)
+        loop.close()
+
+
 # NoSocketYet: connect() dies of an AttributeError if the very first connection ends before HELLO
 
 

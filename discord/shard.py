@@ -679,7 +679,7 @@ class AutoShardedClient(Client):
                         if self.__queue is not MISSING:
                             self.__queue.put_nowait(EventItem(EventType.clean_close, None, None))
 
-        self._closing.start()
+        self._start_closing()
         self._closing_task = asyncio.create_task(_close())
         if self.__locking is not None:
             self.__locking.cancel()

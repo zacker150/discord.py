@@ -716,6 +716,9 @@ Connecting, reconnecting and closing:
 - Close the client only once if such a cleanup calls :meth:`Client.close` while
   :func:`asyncio.eager_task_factory` is in use. :meth:`Client.is_closed` is ``True`` in it
   there, too.
+- Let the cleanups of :meth:`Client.close` wait for events and dispatch them if the closing
+  follows a cancelled one or runs in another event loop than the client did. These calls
+  raised an :exc:`AttributeError` or a :exc:`RuntimeError`.
 - Finish closing the client if a cleanup raises, for example
   :meth:`Translator.unload() <.app_commands.Translator.unload>`. :meth:`Client.close`
   still raises the error.
