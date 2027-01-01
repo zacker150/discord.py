@@ -972,6 +972,10 @@ Shards:
 - Keep the newest presence in :attr:`Guild.me` if calls of :meth:`Client.change_presence`
   overlap and the earlier one returns last. It also replaced the presence of a later
   connection.
+- Show the presence of the bot in :attr:`Guild.me` of a guild that arrives later than the
+  presence: after the login, when the bot joins it, or when its outage ends. It had no
+  activity and the status ``offline`` until the next :meth:`Client.change_presence`, also if
+  the client had got an ``activity`` or a ``status`` for the login.
 - Behavior change: send at most 5 changes of the presence in 20 seconds for each shard.
   Discord ignored more of them without an error, and :attr:`Guild.me` showed a presence that
   nobody saw. Now :meth:`Client.change_presence` waits, which can take about 20 seconds, or

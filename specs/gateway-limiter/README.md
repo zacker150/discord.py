@@ -119,18 +119,23 @@ and `guild.me` showed a presence that nobody saw. `PresenceRatelimiter` in `disc
 - A change counts even if its send fails, because Discord can have it.
 - With shards, a call goes from one to the next. Calls have numbers, so that one that comes late to a shard doesn't replace the presence of a later call.
   It waits for the send of the later one, and returns or raises its error.
+- Discord [doesn't tell a bot its own presence](../discord-behaviour.md#presence). So the limiter remembers the one that `guild.me` shows: that of the
+  login, and then that of each change whose call is over, unless a later one was. `guild.me` gets it when a server arrives (`GUILD_CREATE`), which is
+  after the login, when the bot joins it or when its outage ends, and when an answer about members replaces `guild.me`. Servers that are there
+  already get it from `change_presence()`. Each shard has its own.
 
 | Bug | What happens | Trigger | Property | Severity |
 | --- | --- | --- | --- | --- |
 | `Unlimited` | Others see an old presence until the next change, and `guild.me` shows the new one. | More than 5 changes in 20 seconds, for example a counter that changes every 3 seconds. | `DoneMeansSeen`, `CacheIsRight` | medium |
 | `ByArrival` | One shard has the presence of an earlier call, and the others that of the last one. | `AutoShardedClient.change_presence()` is called again while the first call waits at a shard. | `NeverOlder` | low |
+| `ArrivesEmpty` | `guild.me` shows `offline` and no activity until the next change. | The bot has a presence when a server arrives: from the login, or from a change before that, for example in `on_connect` or before the bot joins the server. | `CacheIsRight` | medium |
 
 | Property | In plain words |
 | --- | --- |
 | `DoneMeansSeen` | Once a call has returned, others see its presence or that of a later call, as soon as it has arrived. |
 | `NothingLost` | Discord ignores nothing of what reaches it. |
 | `NeverOlder` | Nobody sees the presence of an earlier call after that of a later one. |
-| `CacheIsRight` | `guild.me` shows what others see, once nothing is on its way. |
+| `CacheIsRight` | `guild.me` shows what others see, once the server has arrived and nothing is on its way. |
 | `NobodyWaitsForClosed` | Nobody waits for a client that is closed. |
 | `EverybodyReturns` (liveness) | Every call ends. |
 | `ClosingEnds` (liveness) | `close()` ends, although a cleanup waits for a call and the connection is lost. |
@@ -138,35 +143,42 @@ and `guild.me` showed a presence that nobody saw. `PresenceRatelimiter` in `disc
 In the model 2 changes are allowed in 3 ticks, the library waits one tick longer, and a message takes up to one tick. Calls come in any order and
 at any time, also during the closing and after it. A closed shard can connect again with the same limiter, as `ShardInfo.connect()` does it. For a client
 closed is final: `clear()` and `start()` make a new limiter. The model lets such a shard also resume its session, which is more than what can happen.
+A server arrives at any time after the login, and again after an outage. A new session begins without it.
 The closing of a client has two steps. First nobody opens another connection, which is also so after Ctrl+C. Then the cleanups run, and only after them
 the limiter and the socket are closed. Which calls a cleanup waits for isn't known, so in the model the second step waits for all of them.
 
 | Config | What is different | Result | Distinct states | Time |
 | --- | --- | --- | --- | --- |
-| `Presences.cfg` | all fixed, 3 calls that can be cancelled, the connection can be closed, and it is lost or opened again once | no error | 603,726 (all) | 105 s |
-| `PresencesLarger.cfg` | 5 calls, the connection is lost once but not closed, safety only | no error | 14,902,988 (all) | 2 min 19 s |
-| `PresencesCoverage.cfg` | only `OutlivesClient` and `CallAfterClose` fixed, checks only `TypeOK`, every action is taken | no error | 3,678,862 (all) | 63 s |
-| `PresencesUnlimited.cfg` | as it was | `DoneMeansSeen` fails | 2,149 | 3 s |
-| `PresencesUnlimitedCache.cfg` | as it was | `CacheIsRight` fails | 2,516 | 3 s |
-| `PresencesByArrival.cfg` | calls have no numbers | `NeverOlder` fails | 202 | 3 s |
-| `PresencesForgetsOnResume.cfg` | wrong fix where a resumed session starts a new count | `NothingLost` fails | 9,741 | 3 s |
-| `PresencesCountedEarly.cfg` | wrong fix that counts a change before `GatewayRatelimiter` lets it go | `NothingLost` fails | 32,813 | 4 s |
-| `PresencesReturnsEarly.cfg` | wrong fix where a call returns as soon as a later one waits | `DoneMeansSeen` fails | 10 | 2 s |
-| `PresencesForgetsFailure.cfg` | wrong fix where a call that comes late returns at once, although the later one can fail | `DoneMeansSeen` fails | 740 | 3 s |
-| `PresencesOutlivesClient.cfg` | wrong fix that goes on waiting after the client is closed | `NobodyWaitsForClosed` fails | 61 | 3 s |
-| `PresencesCallAfterClose.cfg` | wrong fix where a call waits that comes between the closing of the limiter and that of the socket | `NobodyWaitsForClosed` fails | 95 | 3 s |
-| `PresencesLostInClosing.cfg` | wrong fix where a call waits for the next connection if this one is lost while the client closes | `ClosingEnds` fails | 15,989 | 4 s |
-| `PresencesClosingWhileLost.cfg` | wrong fix where a call goes on waiting if the client closes while it has no connection | `ClosingEnds` fails | 16,028 | 4 s |
-| `PresencesNoExtra.cfg` | wrong fix without the half second | `NothingLost` fails | 1,812 | 3 s |
-| `PresencesStuck.cfg` | `GatewayRatelimiter` never lets anybody through | `EverybodyReturns` fails | 309 | 4 s |
+| `Presences.cfg` | all fixed, 3 calls that can be cancelled, the connection can be closed, and it is lost or opened again once | no error | 1,207,452 (all) | 3 min 23 s |
+| `PresencesLarger.cfg` | 5 calls, the connection is lost once but not closed, safety only | no error | 29,805,976 (all) | 13 min 53 s |
+| `PresencesCoverage.cfg` | only `OutlivesClient` and `CallAfterClose` fixed, checks only `TypeOK`, every action is taken | no error | 8,903,836 (all) | 6 min 14 s |
+| `PresencesUnlimited.cfg` | as it was | `DoneMeansSeen` fails | 4,235 | 3 s |
+| `PresencesUnlimitedCache.cfg` | as it was | `CacheIsRight` fails | 4,836 | 4 s |
+| `PresencesByArrival.cfg` | calls have no numbers | `NeverOlder` fails | 434 | 3 s |
+| `PresencesArrivesEmpty.cfg` | as it was | `CacheIsRight` fails | 15 | 3 s |
+| `PresencesArrivesWithLogin.cfg` | wrong fix where a server that arrives gets the presence of the login, also after a change | `CacheIsRight` fails | 223 | 5 s |
+| `PresencesForgetsOnResume.cfg` | wrong fix where a resumed session starts a new count | `NothingLost` fails | 16,854 | 5 s |
+| `PresencesCountedEarly.cfg` | wrong fix that counts a change before `GatewayRatelimiter` lets it go | `NothingLost` fails | 60,877 | 4 s |
+| `PresencesReturnsEarly.cfg` | wrong fix where a call returns as soon as a later one waits | `DoneMeansSeen` fails | 15 | 2 s |
+| `PresencesForgetsFailure.cfg` | wrong fix where a call that comes late returns at once, although the later one can fail | `DoneMeansSeen` fails | 273 | 4 s |
+| `PresencesOutlivesClient.cfg` | wrong fix that goes on waiting after the client is closed | `NobodyWaitsForClosed` fails | 90 | 3 s |
+| `PresencesCallAfterClose.cfg` | wrong fix where a call waits that comes between the closing of the limiter and that of the socket | `NobodyWaitsForClosed` fails | 151 | 5 s |
+| `PresencesLostInClosing.cfg` | wrong fix where a call waits for the next connection if this one is lost while the client closes | `ClosingEnds` fails | 31,978 | 9 s |
+| `PresencesClosingWhileLost.cfg` | wrong fix where a call goes on waiting if the client closes while it has no connection | `ClosingEnds` fails | 32,056 | 11 s |
+| `PresencesNoExtra.cfg` | wrong fix without the half second | `NothingLost` fails | 3,498 | 3 s |
+| `PresencesStuck.cfg` | `GatewayRatelimiter` never lets anybody through | `EverybodyReturns` fails | 618 | 5 s |
+
+The PC was busy with other work, so the times are longer than they need to be.
 
 `tests/test_presence_limit.py` checks `DoneMeansSeen`, `NeverOlder` and `CacheIsRight` on the real library with random calls, cancellations, pauses, lost connections and new sessions.
+`tests/test_presence_guilds.py` checks `CacheIsRight` while servers arrive, leave and have outages between random calls, lost connections and new sessions.
 `tests/test_presence_cleanup.py` checks `ClosingEnds` with Ctrl+C, lost connections, `close()` and calls in random orders.
 
 **Known limits.**
 
 - On a slow network the first changes can arrive more than half a second later than the library sent them. Then the sixth can still be lost.
-- Nobody tells the library whether Discord got a presence if its call is cancelled during the send. `guild.me` keeps the old one then.
+- Nobody tells the library whether Discord got a presence if its call is cancelled during the send. `guild.me` keeps the old one then,
+  also that of a server that arrives later.
 - The same holds if the connection is lost during the send. Discord may have that presence or not.
 - A call that is made while there is no connection raises an error at once, also if earlier calls still wait. Once there is a new socket, it waits
   until that is logged in, or raises the same error if the client closes.

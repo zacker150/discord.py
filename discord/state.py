@@ -182,10 +182,14 @@ class ChunkRequest:
             if guild is None:
                 return
 
+            state = guild._state
+            me = guild.get_member(state.self_id)
             for member in members:
                 existing = guild.get_member(member.id)
                 if existing is None or existing.joined_at is None:
                     guild._add_member(member)
+            if guild.get_member(state.self_id) is not me:
+                state._show_presence(guild)
 
     async def wait(self) -> List[Member]:
         future = self.get_future()
@@ -1549,13 +1553,23 @@ class ConnectionState(Generic[ClientT]):
     def _get_create_guild(self, data: gw.GuildCreateEvent) -> Guild:
         guild = self._get_guild(int(data['id']))
         if guild is None:
-            return self._add_guild_from_data(data)
-
-        # It was unavailable. Without that field the bot has just joined, but may not have heard that it was removed before.
-        self._remove_expressions(guild)
-        guild._from_snapshot(data)
-        self._add_expressions(guild)
+            guild = self._add_guild_from_data(data)
+        else:
+            # It was unavailable. Without that field the bot has just joined, but may not have heard that it was removed before.
+            self._remove_expressions(guild)
+            guild._from_snapshot(data)
+            self._add_expressions(guild)
+        self._show_presence(guild)
         return guild
+
+    def _show_presence(self, guild: Guild) -> None:
+        """For a new guild.me. Later changes come from change_presence(), and Discord tells the bot nothing about its own."""
+        me = guild.get_member(self.self_id)  # type: ignore # It isn't None here
+        ws = self._get_websocket(guild.id)
+        if me is not None and ws is not None:  # Tests give events to a client that has no connection
+            presence = ws._presence_limiter.presence
+            me.activities = presence.activities
+            me.client_status._status = presence.status
 
     def is_guild_evicted(self, guild: Guild) -> bool:
         return guild.id not in self._guilds

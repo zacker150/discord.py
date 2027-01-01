@@ -762,14 +762,7 @@ class AutoShardedClient(Client):
         """
 
         if status is None:
-            status_value = 'online'
-            status_enum = Status.online
-        elif status is Status.offline:
-            status_value = 'invisible'
-            status_enum = Status.offline
-        else:
-            status_enum = status
-            status_value = str(status)
+            status = Status.online
 
         if shard_id is None:
             # A copy, because shards can be launched meanwhile. Those don't get this presence
@@ -786,7 +779,7 @@ class AutoShardedClient(Client):
 
         number = next(presence_numbers)
         for shard in shards:
-            latest = await shard.ws.change_presence(activity=activity, status=status_value, number=number)
+            latest = await shard.ws.change_presence(activity=activity, status=str(status), number=number)
             if not latest:
                 # The guilds show a later presence, or belong to a later connection
                 continue
@@ -808,7 +801,7 @@ class AutoShardedClient(Client):
                 if me is not None:
                     # Member.activities is typehinted as Tuple[ActivityType, ...], we may be setting it as Tuple[BaseActivity, ...]
                     me.activities = activities  # type: ignore
-                    me.status = status_enum
+                    me.status = status
 
     def is_ws_ratelimited(self) -> bool:
         """:class:`bool`: Whether the websocket is currently rate limited.

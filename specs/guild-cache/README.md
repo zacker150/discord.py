@@ -70,6 +70,8 @@ Each has a section with its name in `tests/test_guild_cache.py`, whose tests fai
   login.
 - **Who isn't in the snapshot is shown as offline.** With the presences intent, members who are online are in it. Above
   75,000 members they aren't, and nobody knows.
+- **The bot itself is shown with the presence that it has sent**, because Discord doesn't tell it. So it is always online in this model. How
+  the library knows that presence is in [`../gateway-limiter`](../gateway-limiter/README.md#changes-of-the-presence).
 - **With only the voice flag, members who aren't in voice leave the cache** with the snapshot, as they do when they leave voice.
 - **The library asks for all members after an outage** if the snapshot didn't have them, also if their number is the same.
   `MutantChunkedByCount` shows why the number isn't enough.
