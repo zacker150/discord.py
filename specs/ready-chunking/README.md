@@ -229,8 +229,13 @@ make them impossible. The two `CoverageAsWritten...` configs show them.
 ## Voice calls and new sessions
 
 `VoiceSessions.tla` extends `ReadyChunking.tla`. Every step of that model now also says what it does to the voice call of
-each guild. This covers one bug: READY emptied `_voice_clients`, the list by which the library knows its voice clients. A
-call that ran at that moment was orphaned.
+each guild. This covers two bugs:
+
+- READY emptied `_voice_clients`, the list by which the library knows its voice clients. A call that ran at that moment was
+  orphaned.
+- `close()` disconnects the voice clients that are in the list when it begins (`sweep` in the model), and then waits for other
+  things. A call that began during that stayed, and `clear()` orphaned it. `RefusesJoins` is the fix: `connect()` raises once
+  `close()` was called. On a client that is closed already no call could begin, and `connect()` raised an aiohttp error.
 
 When a session ends, Discord takes the bot out of voice. The new session has no event that says so. This was measured with
 the real Discord. `KeepsVoice` and `ByShard` are the fix:
@@ -252,12 +257,15 @@ the real Discord. `KeepsVoice` and `ByShard` are the fix:
 | Config | Limits | Result | Distinct | Time |
 | --- | --- | --- | --- | --- |
 | `VoiceSessions` | 1 guild, 3 READYs, 2 calls, 1 change, 1 fault, close | no error | 132,991 | 52 s |
+| `VoiceReopened` | the same, and then `clear()` and a new login | no error | 182,329 | 1 min 28 s |
 | `VoiceSessionsShards` | 2 shards with 1 guild each, 3 READYs, 2 calls, close | no error | 1,758,765 | 24 min, on a busy computer |
 | `VoiceForgotten` | without the fix | `NoVoiceOrphan` fails | | |
 | `VoiceForgottenClosed` | without the fix | `ClosedMeansNoVoice` fails | | |
 | `VoiceForgottenShards` | without the fix, 2 shards | `NoDeadCall` fails | | |
 | `VoiceEveryShard` | each READY marks the calls of all shards | `OthersKeepTheirCall` fails | | |
 | `VoiceNeverBack` | each READY marks the calls of all shards | `CallsComeBack` fails | | |
+| `VoiceLateJoin` | a call can begin while the client closes | `ClosedMeansNoVoice` fails | | |
+| `VoiceLateJoinReopened` | the same, and then `clear()` and a new login | `NoVoiceOrphan` fails | | |
 
 No config breaks `EndsForAReason`. It does fail if `reconnect=False` is taken out of its reasons.
 

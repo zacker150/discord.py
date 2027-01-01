@@ -2129,7 +2129,7 @@ class Connectable(Protocol):
         asyncio.TimeoutError
             Could not connect to the voice channel in time.
         ~discord.ClientException
-            You are already connected to a voice channel.
+            You are already connected to a voice channel, or the client is closing or closed.
         ~discord.opus.OpusNotLoaded
             The opus library has not been loaded.
 
@@ -2141,11 +2141,15 @@ class Connectable(Protocol):
 
         key_id, _ = self._get_voice_client_key()
         state = self._state
+        client = state._get_client()
+
+        if client.is_closed():
+            # close() may be past the point where it disconnects the voice clients, so nothing would end this one
+            raise ClientException('Cannot connect to voice because the client is closing or closed.')
 
         if state._get_voice_client(key_id):
             raise ClientException('Already connected to a voice channel.')
 
-        client = state._get_client()
         voice: T = cls(client, self)
 
         if not isinstance(voice, VoiceProtocol):
