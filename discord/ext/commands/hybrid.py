@@ -387,7 +387,7 @@ def _with_new_names(group: app_commands.Group, fallback: Optional[str]) -> Dict[
         if command and name != fallback:
             # Command.update can have given it a new name, which only waits in this group
             child = shallow_copy(child)
-            child.name, child._locale_name = command.name, command._locale_name
+            child.name, child._locale_name = _get_slash_name(command)
             if isinstance(child, app_commands.Group):
                 child._children = _with_new_names(child, command.fallback)
         children[child.name] = child

@@ -1604,3 +1604,45 @@ async def test_updates_of_a_cog_class_are_in_its_instances():
     assert set(old.tag.all_commands) == {'add', 'plus', 'sub'}
     for group in (old.tag, Tags.tag):  # in the class until it is added again
         assert {child.name for child in group.app_command.walk_commands()} == {'get', 'add', 'sub', 'show', 'leaf'}
+
+
+@pytest.mark.parametrize('ending', [None, '-DE'], ids=['str', 'locale_str'])
+@pytest.mark.asyncio
+async def test_new_names_in_a_cog_class_are_translated(ending):
+    """A subcommand that wasn't renamed is translated, too."""
+
+    class Tags(commands.Cog):
+        @commands.hybrid_group(fallback='get')
+        async def tag(self, ctx):
+            ...
+
+        @tag.command()
+        async def add(self, ctx):
+            ...
+
+        @tag.group(fallback='show')
+        async def sub(self, ctx):
+            ...
+
+        @sub.command()
+        async def leaf(self, ctx):
+            ...
+
+        @sub.command()
+        async def other(self, ctx):
+            ...
+
+    def new(name):
+        return name if ending is None else app_commands.locale_str(name, ending=ending)
+
+    Tags.tag.update(name=new('label'))
+    Tags.add.update(name=new('create'))
+    Tags.sub.update(name=new('under'), fallback=new('print'))
+    Tags.leaf.update(name=new('deep'))
+    renamed = ['label', 'label create', 'label under', 'label under print', 'label under deep']
+    expected = {path: path.split()[-1] + (ending or '-de') for path in renamed}
+    for _ in range(2):
+        bot = commands.Bot('!', intents=discord.Intents.none(), help_command=None)
+        await bot.add_cog(Tags())
+        names = german_names(await translated(bot, 'label'))
+        assert names == {**expected, 'label get': 'get-de', 'label under other': 'other-de'}
