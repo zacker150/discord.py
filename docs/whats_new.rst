@@ -174,6 +174,16 @@ Slash command parameters:
 - Allow one ``rename(...)`` decorator to be used on several commands. It mixed up their
   names, or did nothing from the second one on.
 
+Images and videos:
+
+- Add :attr:`Attachment.placeholder`, :attr:`Attachment.placeholder_version` and
+  :attr:`UnfurledMediaItem.placeholder_version`. A placeholder is a tiny blurred preview
+  to show while the image or video loads. Document both attributes for the image,
+  thumbnail and video of an :class:`Embed`, where they could be read already.
+- Keep everything that Discord sent about the picture of a :class:`ui.Thumbnail` in
+  :meth:`ui.LayoutView.from_message`, like in a :class:`ui.MediaGallery`. Everything but
+  the URL was lost, and downloading it with ``read`` raised an error.
+
 Extensions and cogs:
 
 - |commands| Remove only the slash commands that belong to a cog or a hybrid command. If its

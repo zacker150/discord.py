@@ -205,10 +205,9 @@ class Attachment(Hashable):
         The normalised version of the attachment's filename.
 
         .. versionadded:: 2.5
-
     placeholder: Optional[:class:`str`]
-        A `thumbhash <https://evanw.github.io/thumbhash/>` of the
-        attachment. Only applicable to images and videos.
+        A `thumbhash <https://evanw.github.io/thumbhash/>`_ of the attachment,
+        encoded in base64. Only applicable to images and videos.
 
         .. versionadded:: 2.8
     placeholder_version: Optional[:class:`int`]

@@ -146,7 +146,7 @@ class UnfurledMediaItem(TypedDict):
     height: NotRequired[Optional[int]]
     width: NotRequired[Optional[int]]
     content_type: NotRequired[str]
-    placeholder: str
+    placeholder: NotRequired[str]
     placeholder_version: NotRequired[int]
     loading_state: MediaItemLoadingState
     attachment_id: NotRequired[int]

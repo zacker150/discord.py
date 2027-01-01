@@ -992,8 +992,8 @@ class UnfurledMediaItem(AssetMixin):
     content_type: Optional[:class:`str`]
         The media item's `media type <https://en.wikipedia.org/wiki/Media_type>`_
     placeholder: Optional[:class:`str`]
-        A `thumbhash <https://evanw.github.io/thumbhash/>` of the
-        attachment. Only applicable to images and videos.
+        A `thumbhash <https://evanw.github.io/thumbhash/>`_ of the media item,
+        encoded in base64. Only applicable to images and videos.
     placeholder_version: Optional[:class:`int`]
         The version of the placeholder. Only applicable to images and videos.
 
