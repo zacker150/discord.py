@@ -10,7 +10,6 @@ import asyncio
 import copy
 import io
 import itertools
-import time
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import Any, List, Optional
@@ -423,19 +422,6 @@ async def test_time_limit_is_only_for_a_message_that_may_be_there():
     d.rest.plans.append(Fault('drop', after=True))
     await d.edit(message)
     assert d.files() == ['b.txt', 'new.txt'] and len(d.rest.requests) == 3
-
-
-@pytest.mark.parametrize('ahead, is_late', [(200, False), (600, True), (-600, False)])
-@clock.fake_clock(patch_time=False)
-async def test_computer_sleeps(monkeypatch, ahead, is_late):
-    """On Linux and macOS the clock of the event loop stands still meanwhile, and the time of day doesn't. That one can also be
-    set back."""
-    loop = asyncio.get_running_loop()
-    d = Discord()
-    monkeypatch.setattr(time, 'time', lambda: 1e9 + loop.time() + (ahead if d.rest.messages else 0))
-    d.rest.plans.append(Fault('drop', after=True))
-    assert await outcome(d.send()) == ('ServerDisconnectedError' if is_late else 'ok')
-    assert len(d.rest.messages) == 1 and len(d.rest.requests) == (1 if is_late else 2)
 
 
 @clock.fake_clock

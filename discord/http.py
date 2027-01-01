@@ -30,7 +30,6 @@ import itertools
 import logging
 import math
 import sys
-import time
 import weakref
 from typing import (
     Any,
@@ -731,7 +730,7 @@ def _opening_of(session: aiohttp.ClientSession) -> Optional[_Opening]:
 class _RatelimitToken:
     """What one request holds while it uses a :class:`Ratelimit`."""
 
-    __slots__ = ('_ratelimit', '_opening', '_place', '_is_held', 'sent', 'sent_at', 'is_unused', 'doubt', '_doubt_since')
+    __slots__ = ('_ratelimit', '_opening', '_place', '_is_held', 'sent', 'is_unused', 'doubt', 'doubt_since')
 
     _numbers: ClassVar[Iterator[int]] = itertools.count()
 
@@ -742,21 +741,15 @@ class _RatelimitToken:
         self._place: Tuple[int, int] = (0, next(self._numbers))
         self._is_held: bool = False
         self.sent: float = 0.0
-        self.sent_at: float = 0.0  # the same as the time of day
         self.is_unused: bool = False
         # The first error that leaves open whether Discord handled the request, and when that one was sent. Whoever can't
         # wait for another try gets this error, since RateLimited would mean that nothing was sent.
         self.doubt: Optional[Exception] = None
-        self._doubt_since: Tuple[float, float] = (0.0, 0.0)
+        self.doubt_since: float = 0.0
 
     def doubts(self, error: Exception) -> None:
         if self.doubt is None:
-            self.doubt, self._doubt_since = error, (self.sent, self.sent_at)
-
-    def seconds_in_doubt(self) -> float:
-        # On Linux and macOS the clock of the event loop stands still while the computer sleeps. The time of day can be set back.
-        sent, sent_at = self._doubt_since
-        return max(self.ratelimit._loop.time() - sent, time.time() - sent_at)
+            self.doubt, self.doubt_since = error, self.sent
 
     @property
     def ratelimit(self) -> Ratelimit:
@@ -1007,7 +1000,7 @@ class HTTPClient:
 
                 if has_key and token.doubt is not None:
                     # Discord forgets the key after a while, and would post the message again. This try has to end before that.
-                    seconds_left = NONCE_SECONDS - token.seconds_in_doubt()
+                    seconds_left = token.doubt_since + NONCE_SECONDS - loop.time()
                     if seconds_left <= 0:
                         raise token.doubt
                     usual = self.__session.timeout
@@ -1029,7 +1022,7 @@ class HTTPClient:
                         form_data.add_field(**params)
                     kwargs['data'] = form_data
 
-                token.sent, token.sent_at, token.is_unused = loop.time(), time.time(), False
+                token.sent, token.is_unused = loop.time(), False
                 try:
                     async with self.__session.request(method, url, **kwargs) as response:
                         _log.debug('%s %s with %s has returned %s', method, url, kwargs.get('data'), response.status)
