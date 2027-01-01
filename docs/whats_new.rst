@@ -536,6 +536,9 @@ Connecting, reconnecting and closing:
   reopened client.
 - Keep the token of a reopened client if a :meth:`Client.login` from before
   :meth:`Client.clear` fails. All requests of the client failed after that.
+- |commands| Behavior change: end a :meth:`Bot.close() <.ext.commands.Bot.close>` from
+  before :meth:`Client.clear` once the client is reopened. If a cog took long to unload,
+  it removed cogs of the reopened bot and closed it.
 - Behavior change: send at most 110 messages to the gateway in any 60 seconds. Up to 220
   could go out at once, and Discord documents a limit of 120. A client that sends a lot can
   wait longer now.

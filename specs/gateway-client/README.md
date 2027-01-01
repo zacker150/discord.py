@@ -8,7 +8,7 @@ described [below](#fixes), TLC finds no error within the limits listed under [Re
 
 Three more, in what an old login or close does to a client that was reopened, came up [later](#found-later).
 
-The library here has all of these fixes except the one for `OldCloseGoesOn`.
+The library here has all of these fixes.
 
 ## How it works
 
