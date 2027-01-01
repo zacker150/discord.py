@@ -569,6 +569,8 @@ class Cog(metaclass=CogMeta):
         Note that the ``__init__`` special method does not allow asynchronous code to run
         inside it, thus this is helpful for setting up code that needs to be asynchronous.
 
+        The commands, listeners and checks of the cog are added to the bot after this is done.
+
         .. versionadded:: 2.0
         """
         pass
@@ -723,9 +725,7 @@ class Cog(metaclass=CogMeta):
         loaded = False
 
         try:
-            if self.__cog_app_commands_group__:
-                bot.tree.add_command(self.__cog_app_commands_group__, override=override, guild=guild, guilds=guilds)
-
+            # Nobody may use or sync a command before this is over, so everything is added after it, without waiting
             await maybe_coroutine(self.cog_load)
             loaded = True
 
@@ -745,7 +745,9 @@ class Cog(metaclass=CogMeta):
                 bot.add_listener(getattr(self, method_name), name)
 
             # Only do this if these are "top level" commands
-            if not self.__cog_app_commands_group__:
+            if self.__cog_app_commands_group__:
+                bot.tree.add_command(self.__cog_app_commands_group__, override=override, guild=guild, guilds=guilds)
+            else:
                 for command in self.__cog_app_commands__:
                     # This is already atomic
                     bot.tree.add_command(command, override=override, guild=guild, guilds=guilds)
