@@ -22,13 +22,13 @@ error.
 
 A green run does **not** show:
 
-- **That the Python code does what the model says.** TLC never sees the code. Four models are compared with it step by step:
+- **That the Python code does what the model says.** TLC never sees the code. Five models are compared with it step by step:
   [command-concurrency](command-concurrency/README.md) in `tests/test_ext_commands_limits_model.py`,
   [command-update](command-update/README.md) in `tests/test_ext_commands_update_model.py`,
-  [event-waiters](event-waiters/README.md) in `tests/test_event_waiters_model.py`, and [help-command](help-command/README.md) in
-  `tests/test_ext_commands_help_model.py`. Random behaviors of a fifth one, [command-translator](command-translator/README.md),
-  are replayed in `tests/test_app_commands_translator_model.py`. For the other parts, tests reproduce the bugs on the real
-  library.
+  [event-waiters](event-waiters/README.md) in `tests/test_event_waiters_model.py`, [guild-cache](guild-cache/README.md) in
+  `tests/test_guild_cache_model.py`, and [help-command](help-command/README.md) in `tests/test_ext_commands_help_model.py`. Random
+  behaviors of a sixth one, [command-translator](command-translator/README.md), are replayed in
+  `tests/test_app_commands_translator_model.py`. For the other parts, tests reproduce the bugs on the real library.
 - **Anything beyond the bounds.** Most READMEs say why their bounds should be large enough.
 - **That Discord behaves as assumed.** Each README lists its assumptions. [`discord-behaviour.md`](discord-behaviour.md) has what
   was measured, and [`tests/live`](../tests/live/README.md#assumptions) checks assumptions against the real Discord.
