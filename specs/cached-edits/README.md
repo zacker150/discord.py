@@ -107,7 +107,7 @@ an `asyncio.Lock` belongs to one loop. Both still read the list first.
 | --- | --- | --- |
 | The events of one message or thread keep the order of the changes, if the requests didn't overlap | `AssumptionEventOrder`: the cache can stay wrong. No rule without versions could help | Yes. One after another, the last event was right in 24 of 24 tries with pins and 16 of 16 with edits. With `pin()` and `unpin()` at once it was wrong in 2 of 24, and with an edit of the text too in 3 of 16 |
 | No event gets lost while the bot is connected | `AssumptionNoLoss` | No. After a lost connection Discord repeats the missed events |
-| A read right after the reply to an edit has that edit | `AssumptionFreshReads`: the next `add` can undo it | Yes, 24 of 24 for tags and 24 of 24 for messages |
+| A read right after the reply to an edit has that edit | `AssumptionFreshReads`: the next `add` can undo it | Yes, 24 of 24 for tags, 24 of 24 for messages, and 10 of 10 for a server, with its AFK timeout. Not tried with the features of a server: the test server isn't a Community, and Discord refuses `INVITES_DISABLED` there (403, code 50001) |
 | The final result of a poll comes as an update of its message | `FinalIgnoredForGood`: the count stays approximate | Yes, 8 of 8, 140 to 1346 ms after the reply to the end of the poll |
 | No event tells the number of interested users, and a new scheduled event has none | `LimitInterestedAnyOrder` | Yes. The number is only in the reply to a GET that asks for it, and the creator isn't counted |
 
