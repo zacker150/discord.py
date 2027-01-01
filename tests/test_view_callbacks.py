@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import gc
+import sys
 import weakref
 
 import discord
@@ -208,6 +209,32 @@ async def test_removed_dynamic_items_stay_removed(d):
     await d.click(message.id, 'counter:1')
     assert Counter.clicks == []
     assert d.anything_stored() == {}
+
+
+class Later(Counter, template=r'later:(?P<n>[0-9]+)'):
+    pass
+
+
+@pytest.mark.parametrize('action', ['add_dynamic_items', 'remove_dynamic_items'])
+@pytest.mark.parametrize('eager', [False, True])
+@on_fake_clock
+async def test_a_dynamic_item_that_adds_or_removes_others(d, monkeypatch, eager, action):
+    """With asyncio.eager_task_factory the callback runs while the store still looks for more items that match."""
+    if eager:
+        if sys.version_info < (3, 12):
+            pytest.skip('asyncio.eager_task_factory is new in Python 3.12')
+        asyncio.get_running_loop().set_task_factory(asyncio.eager_task_factory)
+
+    async def callback(item, interaction):
+        Counter.clicks.append(item.custom_id)
+        getattr(d.client, action)(Later)
+
+    monkeypatch.setattr(Counter, 'callback', callback)
+    d.client.add_dynamic_items(Counter, *([Later] if action == 'remove_dynamic_items' else []))
+    message_id = d.message_from_before_a_restart('counter:1')
+    for _ in range(2):
+        await d.click(message_id, 'counter:1')
+    assert Counter.clicks == ['counter:1'] * 2
 
 
 @on_fake_clock

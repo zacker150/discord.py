@@ -57,7 +57,11 @@ if TYPE_CHECKING:
 
     from .bot import BotBase
     from .context import Context
+    from .cooldowns import CooldownMapping, MaxConcurrency
     from .core import Command
+
+    # Of app_commands.checks by check, and of the text and hybrid commands by callback
+    _Limits = Tuple[Dict[Any, Any], Dict[Any, List[Tuple[CooldownMapping[Any], Optional[MaxConcurrency]]]]]
 
 
 __all__ = (
@@ -412,6 +416,31 @@ class Cog(metaclass=CogMeta):
 
         return self
 
+    def _commands_by_callback(self) -> Dict[Any, List[Command[Any, ..., Any]]]:
+        # Command.update can change their names, and __init__ can change their places. Several can have the same callback
+        commands: Dict[Any, List[Command[Any, ..., Any]]] = {}
+        for command in self.__cog_commands__:
+            commands.setdefault(command.callback, []).append(command)
+        return commands
+
+    def _get_limits(self) -> _Limits:
+        commands = {
+            callback: [(command._buckets, command._max_concurrency) for command in same]
+            for callback, same in self._commands_by_callback().items()
+        }
+        return self.__discord_app_commands_cooldowns__, commands
+
+    def _set_limits(self, limits: _Limits) -> None:
+        # For a new cog that replaces an old one of its class. Uses of the old one can still run, and have to count
+        cooldowns, commands = limits
+        self.__discord_app_commands_cooldowns__.update(cooldowns)
+        for callback, same in self._commands_by_callback().items():
+            before = commands.get(callback, [])
+            # If __init__ left out one of several with this callback, then nothing tells which one
+            if len(before) == len(same):
+                for command, (buckets, max_concurrency) in zip(same, before):
+                    command._buckets, command._max_concurrency = buckets, max_concurrency
+
     def get_commands(self) -> List[Command[Self, ..., Any]]:
         r"""Returns the commands that are defined inside this cog.
 
@@ -569,6 +598,8 @@ class Cog(metaclass=CogMeta):
         Note that the ``__init__`` special method does not allow asynchronous code to run
         inside it, thus this is helpful for setting up code that needs to be asynchronous.
 
+        The commands, listeners and checks of the cog are added to the bot after this is done.
+
         .. versionadded:: 2.0
         """
         pass
@@ -583,6 +614,9 @@ class Cog(metaclass=CogMeta):
 
         Exceptions raised in this method are ignored during extension unloading.
 
+        Uses of commands that had begun can go on after this, and can still run
+        :meth:`bot_check_once` and :meth:`bot_check`.
+
         .. versionchanged:: 2.0
 
             This method can now be a :term:`coroutine`.
@@ -596,6 +630,9 @@ class Cog(metaclass=CogMeta):
 
         This function **can** be a coroutine and must take a sole parameter,
         ``ctx``, to represent the :class:`.Context`.
+
+        If the cog is removed while a use of a command is going through these checks,
+        then this one can still run for it, also after :meth:`cog_unload`.
         """
         return True
 
@@ -606,6 +643,9 @@ class Cog(metaclass=CogMeta):
 
         This function **can** be a coroutine and must take a sole parameter,
         ``ctx``, to represent the :class:`.Context`.
+
+        If the cog is removed while a use of a command is going through these checks,
+        then this one can still run for it, also after :meth:`cog_unload`.
         """
         return True
 
@@ -714,9 +754,7 @@ class Cog(metaclass=CogMeta):
         loaded = False
 
         try:
-            if self.__cog_app_commands_group__:
-                bot.tree.add_command(self.__cog_app_commands_group__, override=override, guild=guild, guilds=guilds)
-
+            # Nobody may use or sync a command before this is over, so everything is added after it, without waiting
             await maybe_coroutine(self.cog_load)
             loaded = True
 
@@ -736,7 +774,9 @@ class Cog(metaclass=CogMeta):
                 bot.add_listener(getattr(self, method_name), name)
 
             # Only do this if these are "top level" commands
-            if not self.__cog_app_commands_group__:
+            if self.__cog_app_commands_group__:
+                bot.tree.add_command(self.__cog_app_commands_group__, override=override, guild=guild, guilds=guilds)
+            else:
                 for command in self.__cog_app_commands__:
                     # This is already atomic
                     bot.tree.add_command(command, override=override, guild=guild, guilds=guilds)

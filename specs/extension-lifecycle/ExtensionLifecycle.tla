@@ -27,6 +27,10 @@ CONSTANTS
   Groups,      \* with GroupEmptied fixed, the command groups of an extension that is unloaded:
                \*   "put back": they are emptied, and a roll-back puts back what its setup didn't add
                \*   "keep":     they keep their subcommands
+  Others,      \* what the main program does meanwhile:
+               \*   "command": it gives a subcommand of an extension other aliases, and then removes it
+               \*   "rename": it gives the one that setup added another name
+               \*   "uses": people use the command of cog c1, which allows one use at a time
   Hang,        \* a task whose hooks may never return, or 0
   HangIn       \* which hooks of it
 
@@ -60,19 +64,27 @@ vars == <<s, faults, cancels>>
 (* A run is <<extension, task, slot>>. A module object has the name of the  *)
 (* run that executed it. Slot 1 is a load, slot 2 the setup of a roll-back. *)
 (*   subs  what is in the command group of each module object. A decorator  *)
-(*         adds "own" while the module runs, and setup adds "added"         *)
+(*         adds "own" and its alias "alias" while the module runs, and      *)
+(*         setup adds "added". "names": the group knows under which names   *)
+(*         it has "own" (GroupMixin._added_names). "renamed": "added" has   *)
+(*         another name now, but the group still has it under the old one   *)
+(*   lim   the limiter of the command of cog c1, as <<identity, module      *)
+(*         object of the cog>>. Only with "uses"                            *)
+(*   held  the limiters whose slot a use has                                *)
 (*   t     what each task is doing; at says which hook it is suspended in   *)
 (* History, only read by the properties:                                    *)
 (*   want       what the last successful operation promised per extension   *)
 (*   gone       cogs that close or override=True took away on purpose       *)
 (*   cancelled  how often each task was cancelled. The code reads this too, *)
 (*              from Task.cancelling()                                      *)
+(*   removed    modules whose subcommand "own" the main program removed      *)
 (*   otherCode  a module or a setup used a submodule of another version     *)
 
 Task0(o) == [op |-> o[1], e |-> "-", next |-> o[2], at |-> "start", stage |-> "-", j |-> 0, run |-> None,
-             lib |-> None, old |-> None, oldSub |-> None, todo |-> {}, snap |-> None, sweep |-> "ok", saved |-> {},
+             lib |-> None, old |-> None, oldSub |-> None, todo |-> {}, snap |-> None, kept |-> None, sweep |-> "ok", saved |-> {},
              err |-> "ok", queue |-> {}, result |-> "-"]
-Full(lib) == {<<lib, "own">>, <<lib, "added">>}
+Own(lib)  == {<<lib, "own">>, <<lib, "alias">>}
+Full(lib) == Own(lib) \cup {<<lib, "added">>}
 Init ==
   /\ \E loaded \in InitLoaded, ops \in [Tasks -> Ops] :
        LET lib == [e \in Exts |-> IF e \in loaded THEN <<e, 0, 1>> ELSE None] IN
@@ -81,7 +93,8 @@ Init ==
                                      THEN << <<CHOOSE e \in loaded : c \in Range(CogsOf(e)), 0, 1>>, c >> ELSE None],
             lis |-> {<<e, 0, 1>> : e \in loaded},
             t |-> [p \in Tasks |-> Task0(ops[p])],
-            want |-> lib, gone |-> {}, subs |-> UNION {Full(<<e, 0, 1>>) : e \in loaded},
+            want |-> lib, gone |-> {}, subs |-> UNION {Full(<<e, 0, 1>>) \cup {<< <<e, 0, 1>>, "names">>} : e \in loaded}, removed |-> {},
+            lim |-> <<lib["A"], lib["A"]>>, held |-> {},
             cancelled |-> [p \in Tasks |-> 0], otherCode |-> FALSE, imports |-> 0]
   /\ faults = MaxFaults /\ cancels = MaxCancels
 
@@ -106,7 +119,8 @@ End(S, p, out) ==
 SweepDone(S, p) ==
   LET e == S.t[p].e
       libs == {S.t[p].lib} \cup {S.ext[x] : x \in {y \in Exts : Under(S, e, y)}}
-      mine == {x \in S.subs : x[1] \in libs}
+      kept == IF F("RenamedKept") THEN {} ELSE {x \in S.subs : x[2] = "added" /\ <<x[1], "renamed">> \in S.subs}
+      mine == {x \in S.subs : x[1] \in libs} \ kept
       T == [S EXCEPT !.lis = {r \in S.lis : ~Under(S, e, r[1])},
                      !.subs = IF F("GroupEmptied") /\ Groups = "keep" THEN @ ELSE @ \ mine,
                      !.t[p].saved = IF F("GroupEmptied") /\ Groups = "put back" /\ S.t[p].stage = "swap" THEN mine ELSE @]
@@ -121,6 +135,7 @@ SweepNext(S, p) ==
      ELSE Await([S EXCEPT !.cogs[c] = None, !.t[p].todo = left \ {c}], p, "cog_unload")
 SweepStart(S, p, stage) ==
   SweepNext([S EXCEPT !.t[p].stage = stage, !.t[p].sweep = "ok", !.t[p].snap = S.cogs,
+                      !.t[p].kept = IF stage = "swap" /\ "uses" \in Others /\ S.cogs["c1"] # None THEN S.lim[1] ELSE @,
                       !.t[p].todo = {c \in Cogs : S.cogs[c] # None /\ Under(S, S.t[p].e, Owner(S.cogs[c]))}], p)
 
 (* ---- setup: a listener, a subcommand for the group of the module, the    *)
@@ -151,7 +166,7 @@ LoadStart(S, p) ==
       sub == IF S.sub[e] = None THEN lib ELSE S.sub[e]     \* the module imports its submodule
   IN IF S.ext[e] # None THEN LoadEnds(S, p, "err")         \* ExtensionAlreadyLoaded
      ELSE IF S.imports = 1
-     THEN SetupStart([S EXCEPT !.mods[e] = lib, !.sub[e] = sub, !.subs = @ \cup {<<lib, "own">>}, !.imports = 0],
+     THEN SetupStart([S EXCEPT !.mods[e] = lib, !.sub[e] = sub, !.subs = @ \cup Own(lib) \cup {<<lib, "names">>}, !.imports = 0],
                      p, "load", lib, lib)
      ELSE \* the module raises, or it has no setup
           LoadEnds([S EXCEPT !.mods[e] = None, !.sub[e] = IF F("SubmodulesKept") THEN @ ELSE sub, !.imports = 0], p, "err")
@@ -166,7 +181,8 @@ SetupEnds(S, p, out) ==
           ELSE SweepStart([S EXCEPT !.t[p].err = out, !.mods[e] = None], p, "undo")
      ELSE \* the roll-back of reload_extension
           IF out = "ok" THEN End([S EXCEPT !.ext[e] = r.lib, !.mods[e] = r.lib, !.sub[e] = r.oldSub,
-                                           !.subs = @ \cup r.saved], p, r.err)
+                                           !.subs = @ \cup (IF F("RollbackNames") THEN r.saved
+                                                             ELSE r.saved \ {<<r.lib, "names">>})], p, r.err)
           ELSE LET T == [S EXCEPT !.t[p].err = Worst(@, out), !.want[e] = None]
                IN IF F("RollbackRemnants") THEN SweepStart(T, p, "wipe") ELSE End(T, p, T.t[p].err)
 
@@ -243,10 +259,14 @@ Start(p) ==
 StopWaiting(p) ==                                          \* only with Design = "wait"
   In(p, "wait") /\ s.t[p].next \notin Busy(s) /\ Calm(LAMBDA S : Run(S, p, S.t[p].next))
 
+(* A cog makes its own limiters, or with RollbackLimits fixed, one that a   *)
+(* roll-back adds goes on with those of the old cog.                        *)
+Limiter(r) == IF r.stage = "back" /\ r.kept # None /\ F("RollbackLimits") THEN r.kept ELSE r.run
 Register(S, p) ==                                          \* the end of add_cog, after cog_load
   LET c == S.t[p].snap IN
   IF S.cogs[c] # None THEN SetupEnds(S, p, "err")          \* its commands are registered already
-  ELSE AddNext([S EXCEPT !.cogs[c] = <<S.t[p].run, c>>], p)
+  ELSE AddNext([S EXCEPT !.cogs[c] = <<S.t[p].run, c>>,
+                         !.lim = IF c = "c1" /\ "uses" \in Others THEN <<Limiter(S.t[p]), S.t[p].lib>> ELSE @], p)
 CogLoadReturns(p)   == In(p, "cog_load") /\ Calm(LAMBDA S : Register(S, p))
 CogLoadRaises(p)    == In(p, "cog_load") /\ Raise(LAMBDA S : SetupEnds(S, p, "err"))
 CogLoadCancelled(p) == In(p, "cog_load") /\ Cancel(p, LAMBDA S : SetupEnds(S, p, "cancel"))
@@ -273,11 +293,36 @@ Interrupted(p) ==                                          \* cancelled by _Clea
 CloseCogReturns(p)   == In(p, "close_cog") /\ Calm(LAMBDA S : CloseNext(S, p))
 CloseCogCancelled(p) == In(p, "close_cog") /\ Cancel(p, LAMBDA S : End(S, p, "cancel"))
 
+(* command.update(aliases=[...]) and then group.remove_command(name). That  *)
+(* removes the names that the group knows, or else those that the command   *)
+(* has now.                                                                 *)
+EditCommand ==
+  /\ "command" \in Others
+  /\ \E lib \in {s.ext[e] : e \in Exts} \ {None} :
+       /\ <<lib, "own">> \in s.subs
+       /\ s' = [s EXCEPT !.removed = @ \cup {lib},
+                         !.subs = @ \ ({<<lib, "own">>, <<lib, "names">>}
+                                       \cup (IF <<lib, "names">> \in @ THEN {<<lib, "alias">>} ELSE {}))]
+  /\ UNCHANGED <<faults, cancels>>
+
+RenameCommand ==                                           \* command.update(name=...)
+  /\ "rename" \in Others
+  /\ \E lib \in {s.ext[e] : e \in Exts} \ {None} :
+       <<lib, "added">> \in s.subs /\ s' = [s EXCEPT !.subs = @ \cup {<<lib, "renamed">>}]
+  /\ UNCHANGED <<faults, cancels>>
+
+UseCommand ==                                              \* a use of the command begins or ends
+  /\ "uses" \in Others
+  /\ \/ /\ s.cogs["c1"] # None /\ \A h \in s.held : h[1] # s.lim[1]
+        /\ s' = [s EXCEPT !.held = @ \cup {s.lim}]
+     \/ \E h \in s.held : s' = [s EXCEPT !.held = @ \ {h}]
+  /\ UNCHANGED <<faults, cancels>>
+
 Resume(p) ==
   \/ CogLoadReturns(p) \/ CogLoadRaises(p) \/ CogLoadCancelled(p) \/ ReplaceReturns(p) \/ ReplaceCancelled(p)
   \/ SetupReturns(p) \/ SetupRaises(p) \/ SetupCancelled(p) \/ CogUnloadReturns(p) \/ CogUnloadCancelled(p)
   \/ TeardownReturns(p) \/ TeardownCancelled(p) \/ CloseCogReturns(p) \/ CloseCogCancelled(p)
-Next == \E p \in Tasks : Start(p) \/ StopWaiting(p) \/ Resume(p) \/ Interrupted(p)
+Next == EditCommand \/ RenameCommand \/ UseCommand \/ \E p \in Tasks : Start(p) \/ StopWaiting(p) \/ Resume(p) \/ Interrupted(p)
 (* A started task runs. Every hook ends, except those in HangIn of the task *)
 (* Hang. Nobody has to cancel anything.                                     *)
 MustEnd(p) == p # Hang \/ s.t[p].at \notin HangIn
@@ -303,8 +348,15 @@ AllOrNothing == \A e \in Exts : Idle(e) =>
 LastSuccessWins == \A e \in Exts : Idle(e) => s.ext[e] = s.want[e]
 (* A module and its setup always use the submodule of their own version.    *)
 OwnCode == ~s.otherCode
-(* The command groups of a loaded extension have their subcommands.         *)
-GroupsIntact == \A e \in Exts : Idle(e) /\ s.ext[e] # None => Full(s.ext[e]) \subseteq s.subs
+(* The command groups of a loaded extension have their subcommands, except  *)
+(* those that the main program removed.                                     *)
+GroupsIntact == \A e \in Exts : Idle(e) /\ s.ext[e] # None =>
+  Full(s.ext[e]) \ (IF s.ext[e] \in s.removed THEN Own(s.ext[e]) ELSE {}) \subseteq s.subs
+(* A subcommand that was removed has no alias left.                         *)
+RemovedForGood == \A lib \in s.removed : Own(lib) \cap s.subs = {}
+(* One version of a command never has more uses at a time than it allows. A *)
+(* successful reload makes a new version, whose uses are counted anew.      *)
+LimitRespected == \A a, b \in s.held : a[2] = b[2] => a = b
 (* A task that was cancelled ends as cancelled.                             *)
 CancelIsRaised == \A p \in Tasks : s.t[p].at = "done" /\ s.cancelled[p] > 0 => s.t[p].result = "cancel"
 (* Nobody waits forever, not even if a hook of another task never returns.  *)

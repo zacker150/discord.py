@@ -909,10 +909,11 @@ class ConnectionState(Generic[ClientT]):
         raw = RawMessageDeleteEvent(data)
         found = self._get_message(raw.message_id)
         raw.cached_message = found
+        messages = self._messages  # A check of wait_for() can call clear(), which makes a new one
         self.dispatch('raw_message_delete', raw)
-        if self._messages is not None and found is not None:
+        if messages is not None and found is not None:
             self.dispatch('message_delete', found)
-            self._messages.remove(found)
+            messages.remove(found)
 
     def parse_message_delete_bulk(self, data: gw.MessageDeleteBulkEvent) -> None:
         raw = RawBulkMessageDeleteEvent(data)
@@ -921,12 +922,14 @@ class ConnectionState(Generic[ClientT]):
         else:
             found_messages = []
         raw.cached_messages = found_messages
+        # Those who get the event can change the list, and a check of wait_for() can call clear()
+        messages, deleted = self._messages, tuple(found_messages)
         self.dispatch('raw_bulk_message_delete', raw)
-        if found_messages:
+        if deleted and found_messages:
             self.dispatch('bulk_message_delete', found_messages)
-            for msg in found_messages:
-                # self._messages won't be None here
-                self._messages.remove(msg)  # type: ignore
+        for msg in deleted:
+            # messages won't be None here
+            messages.remove(msg)  # type: ignore
 
     def parse_message_update(self, data: gw.MessageUpdateEvent) -> None:
         channel, _ = self._get_guild_channel(data)

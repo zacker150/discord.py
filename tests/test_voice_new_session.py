@@ -1351,3 +1351,56 @@ async def test_reopening_forgets_a_call_that_could_not_end(world):
     await ended(asyncio.create_task(client.close()), 'close()')
     client.clear()
     assert client.voice_clients == []
+
+
+# A call that starts while the client closes
+
+
+class Unloaded(discord.app_commands.Translator):
+    """Its unload() is the part of close() that comes after the voice clients."""
+
+    def __init__(self, gate):
+        self.gate = gate
+
+    async def unload(self):
+        await self.gate()
+
+    async def translate(self, string, locale, context):
+        return None
+
+
+@pytest.mark.parametrize('when', ['closing', 'closed'])
+@CLIENTS
+@pytest.mark.asyncio
+async def test_no_call_starts_once_the_client_closes(world, cls, shards, when):
+    """close() would not end it, and clear() forgets it. Its thread stayed, and it left voice in the next opening."""
+    client, gate, made = world.client(cls, shards=shards), Gate(), []
+
+    class Recorded(VoiceClient):
+        def __init__(self, *args):
+            super().__init__(*args)
+            made.append(self)
+
+    await world.started(client)
+    channel = client.get_channel(A)
+    await discord.app_commands.CommandTree(client).set_translator(Unloaded(gate))
+    closing = asyncio.create_task(client.close())
+    await gate.reached()
+    if when == 'closed':
+        gate.open()
+        await ended(closing, 'close()')
+    assert client.is_closed() and closing.done() == (when == 'closed')
+
+    with pytest.raises(ClientException, match='closing or closed'):
+        await ended(asyncio.create_task(channel.connect(cls=Recorded, timeout=LIMIT)), 'connect()')
+    assert made == [] and client.voice_clients == []  # Making one starts its thread
+    gate.open()
+    await ended(closing, 'close()')
+    await ended(world.starting, 'start()')
+    assert world.ops == []
+
+    client.clear()
+    world.hold(6)  # Discord allows one login in 5 seconds
+    voice = await world.joined(client, cls=VoiceClient)
+    await world.back(voice)
+    assert world.ops == [(GUILD, A, False, False)]

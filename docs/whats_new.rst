@@ -96,6 +96,9 @@ Views and modals:
 - Forget all messages of a view when it ends, not only the last one.
 - Keep dynamic items when a view with them ends, if another view has them or they were
   added with :meth:`Client.add_dynamic_items`. They stopped working.
+- Keep the bot running with :func:`asyncio.eager_task_factory` if the callback of a
+  :class:`ui.DynamicItem` adds or removes dynamic items. A click on it ended
+  :meth:`Client.start` with a :exc:`RuntimeError`.
 - Behavior change: setting :attr:`~ui.View.timeout` on a view that was sent counts from
   that moment, and 0 means no timeout. A new timeout could come too late, or never.
   In a thread other than the one of the view's event loop, it still counts when the old
@@ -277,6 +280,8 @@ Translators of slash commands:
   client used the unloaded one, and unloaded it a second time.
 - Behavior change: :meth:`app_commands.CommandTree.set_translator` ignores a translator while
   the client closes. It was loaded, and never unloaded if the closing had got past that.
+- Ignore a translator that ``unload`` sets while the client closes, also with
+  :func:`asyncio.eager_task_factory`. It stayed installed after :meth:`Client.close`.
 - Behavior change: unload the translator if the closing is cancelled while it disconnects from
   voice, for example because the program ends. The program then waits for ``unload``.
 - Behavior change: :meth:`app_commands.CommandTree.sync` starts the translations again if the
@@ -385,6 +390,13 @@ Extensions and cogs:
   start again either. Some of its cogs stayed.
 - |commands| Bring back the subcommands of the old command groups when a reload fails. Those
   that decorators had added were missing.
+- |commands| Remove an updated subcommand with all names after a failed reload. An alias
+  from before the update stayed in the group, and still ran the command.
+- |commands| Keep the cooldowns and ``max_concurrency`` limits of the cogs in an extension
+  when its reload fails. They started again, so too many uses could run at once.
+- |commands| Keep an extension whose reload fails if one of its subcommands was renamed
+  while the bot ran. If ``setup`` adds the subcommand to its group, and it has an alias,
+  then the extension was unloaded.
 - |commands| Forget the submodules of an extension that can't be imported. The next load used
   them again, even if the files had been corrected.
 - |commands| Remove the slash command group of a :class:`.ext.commands.GroupCog` if its
@@ -402,6 +414,23 @@ Extensions and cogs:
   up after an error. The cancellation was lost.
 - |commands| Raise the :exc:`TypeError` for ``guild`` together with ``guilds`` before
   ``add_cog`` and ``remove_cog`` change anything.
+- |commands| Behavior change: run every :meth:`Bot.check <.ext.commands.Bot.check>` and
+  ``bot_check`` that the bot had when the first one of them began. If a check was removed
+  meanwhile, for example with its cog, then the next one was skipped, which could be one
+  for permissions. The removed check still runs for the uses whose checks had begun. The
+  same is true for :meth:`Bot.check_once <.ext.commands.Bot.check_once>` and
+  ``bot_check_once``, which run before the others and are a list of their own.
+- |commands| Behavior change: the same for the checks of a single command, if one is
+  removed with :meth:`Command.remove_check <.ext.commands.Command.remove_check>` while
+  they run. This includes slash commands, context menus and the checks of an
+  :func:`autocomplete <app_commands.autocomplete>` function.
+- |commands| Behavior change: add the slash commands of a
+  :class:`.ext.commands.GroupCog` after :meth:`Cog.cog_load <.ext.commands.Cog.cog_load>`,
+  like everything else of a cog. They could be used before the cog was ready, and without
+  its ``cog_before_invoke``. So ``cog_load`` doesn't find them in :attr:`Bot.tree
+  <.ext.commands.Bot.tree>`, and a :meth:`CommandTree.sync() <app_commands.CommandTree.sync>`
+  in it removes them from Discord until the next one. Sync after ``add_cog`` instead. A
+  name that is taken raises after ``cog_load``.
 
 The fork requires Python 3.10 or newer and validates CI on Python 3.14.
 Install the ``voice`` extra for DAVE support. Free-threaded Python is not yet
@@ -546,6 +575,11 @@ Voice:
 - Keep working after being moved to a channel that isn't cached. The client
   couldn't disconnect there, and stayed registered.
 - :meth:`Client.close` no longer waits for voice events that nobody reads.
+- Behavior change: ``channel.connect()`` raises :exc:`ClientException` while the client
+  closes. Such a call could stay in voice after :meth:`Client.close`. After
+  :meth:`Client.clear`, nothing ended it, and its leave could end a call of the reopened
+  client. On a closed client it raises :exc:`ClientException`, too, instead of an error of
+  aiohttp.
 - Stop reconnecting to voice when Discord refuses it with close code 4014, 4021
   or 4022, unless the client was moved.
 - Voice heartbeats no longer acknowledge messages of an earlier voice session.
@@ -586,6 +620,9 @@ Task loops:
   cancelled right then.
 - |tasks| Start each run of a loop fresh. After a cancel, or an error in ``after_loop``,
   the next run could end at once or ignore its count.
+- |tasks| With :func:`asyncio.eager_task_factory`, let ``before_loop`` stop, cancel and
+  restart its loop before its first ``await``. These calls were ignored, and
+  :meth:`Loop.start <.ext.tasks.Loop.start>` ran the loop twice instead of raising.
 
 Subclass :class:`VoiceClient` to override ``on_dave_transition_prepared``,
 ``on_dave_transition_executed`` and ``on_dave_epoch_prepared``. The
@@ -668,6 +705,18 @@ Waiting for events:
   connection and from each other, and forget a call when its future is done. An error in
   ``result`` ended the connection. Behavior change: if a ``predicate`` calls
   ``DiscordWebSocket.wait_for()``, the new call waits for the next event.
+- Stay connected if the ``check`` of a wait for a deleted message calls
+  :meth:`Client.clear`. :meth:`Client.start` ended with a :exc:`ValueError`.
+- Take exactly the deleted messages out of the cache if a ``check`` changes
+  :attr:`RawBulkMessageDeleteEvent.cached_messages`. Messages stayed in the cache, or
+  :meth:`Client.start` ended with a :exc:`ValueError`.
+- Behavior change: :meth:`Client.wait_for` raises :exc:`ClientException` once the client is
+  closed, until :meth:`Client.clear` is called. :class:`Client` raised an
+  :exc:`AttributeError`, and :class:`AutoShardedClient` waited although no events come.
+- Let :meth:`Client.wait_for` and :meth:`Client.wait_until_ready` begin between
+  :meth:`Client.clear` and :meth:`Client.start` in another event loop, for example in a
+  second :func:`asyncio.run`. They raised a :exc:`RuntimeError` or waited forever. They
+  still do if the earlier event loop was left without closing it.
 
 Connecting, reconnecting and closing:
 
@@ -690,6 +739,17 @@ Connecting, reconnecting and closing:
 - Finish closing the client if a task that waits for :meth:`Client.close` is cancelled,
   for example by :func:`asyncio.wait_for`. A cleanup that runs while the client closes
   can call :meth:`Client.close`, which returns at once there.
+- Close the client in a :meth:`Client.close` that follows a cancelled one or waits for it. It
+  only raised :exc:`asyncio.CancelledError` again. If everything was cancelled right after
+  the first call, for example at the end of :func:`asyncio.run`, the client stayed
+  connected.
+- Close the client only once if such a cleanup calls :meth:`Client.close` while
+  :func:`asyncio.eager_task_factory` is in use. :meth:`Client.is_closed` is ``True`` in it
+  there, too.
+- Let the cleanups of :meth:`Client.close` wait for events and dispatch them if the closing
+  follows a cancelled one, or if the event loop of the client is closed, for example in a
+  second :func:`asyncio.run`. These calls raised an :exc:`AttributeError` or a
+  :exc:`RuntimeError`.
 - Finish closing the client if a cleanup raises, for example
   :meth:`Translator.unload() <.app_commands.Translator.unload>`. :meth:`Client.close`
   still raises the error.

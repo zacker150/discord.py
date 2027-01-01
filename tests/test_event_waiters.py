@@ -6,6 +6,7 @@ specs/event-waiters has a model of this. The section titles below are the names 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import gc
 import inspect
@@ -19,8 +20,10 @@ import pytest
 from discord.ext import commands
 
 from fake_views import CHANNEL, on_fake_clock
-from fakes import clock
-from fakes.clock import settle
+from fakes import clock, payloads
+from fakes.clock import settle, until
+from fakes.gateway import Gateway, Server
+from state_world import World
 
 
 class Bot(commands.Bot):
@@ -429,6 +432,452 @@ def test_wait_of_another_open_loop():
     asyncio.run(second())
     assert loop.run_until_complete(ends(task)) == 1
     loop.close()
+
+
+# ClearInCheck: a check calls clear() while the library handles the deletion of a cached message
+
+
+DELETIONS = {
+    'raw_message_delete': ('MESSAGE_DELETE', {'id': '42'}),
+    'message_delete': ('MESSAGE_DELETE', {'id': '42'}),
+    'raw_bulk_message_delete': ('MESSAGE_DELETE_BULK', {'ids': ['41', '42']}),
+    'bulk_message_delete': ('MESSAGE_DELETE_BULK', {'ids': ['41', '42']}),
+}
+
+
+@contextlib.asynccontextmanager
+async def cached_messages(shards=None):
+    """A connected client whose cache has the messages 41, 42 and 43."""
+    async with World(1, shards=shards, chunk_guilds_at_startup=False) as world:
+        await world.up(1, channels=[payloads.channel(10)])
+        for number in (41, 42, 43):
+            await world.emit('MESSAGE_CREATE', payloads.message(number, channel_id='10'))
+        yield world
+
+
+@pytest.mark.parametrize('event', DELETIONS)
+@pytest.mark.parametrize('shards', [None, 1])
+def test_clear_in_a_check_of_a_deletion(shards, event):
+    async def main():
+        async with cached_messages(shards) as world:
+
+            def check(_):
+                world.client.clear()
+                return True
+
+            waiting = asyncio.create_task(world.client.wait_for(event, check=check))
+            # The library dispatches the raw event first. The other one still follows
+            also = asyncio.create_task(world.client.wait_for(event.replace('raw_', '')))
+            await settle()
+            name, data = DELETIONS[event]
+            await world.emit(name, {'channel_id': '10', **data})
+            await ends(waiting)
+            await ends(also)
+            assert not world.task.done(), 'the connection has ended'
+            assert not world.client.cached_messages
+
+            # The next message arrives, and is cached and deleted as always
+            await world.emit('MESSAGE_CREATE', payloads.message(44, channel_id='10'))
+            assert [message.id for message in world.client.cached_messages] == [44]
+            await world.emit('MESSAGE_DELETE', {'channel_id': '10', 'id': '44'})
+            assert not world.client.cached_messages
+
+    clock.run(main())
+
+
+@pytest.mark.parametrize('change', ['clear', 'append'])
+@pytest.mark.parametrize('event', ['raw_bulk_message_delete', 'bulk_message_delete'])
+def test_check_that_changes_the_deleted_messages(event, change):
+    """Exactly the messages that Discord deleted leave the cache. Both events have the list that the check changed."""
+
+    async def main():
+        async with cached_messages() as world:
+            kept = world.client.cached_messages[-1]
+
+            def check(deleted):
+                messages = deleted if isinstance(deleted, list) else deleted.cached_messages
+                messages.clear() if change == 'clear' else messages.append(kept)
+                return True
+
+            waiting = asyncio.create_task(world.client.wait_for(event, check=check))
+            both = [asyncio.create_task(world.client.wait_for(name)) for name in ('raw_bulk_message_delete', 'bulk_message_delete')]
+            await settle()
+            await world.emit('MESSAGE_DELETE_BULK', {'channel_id': '10', 'ids': ['41', '42']})
+            await ends(waiting)
+            raw = await ends(both[0])
+            if raw.cached_messages or event == 'bulk_message_delete':
+                assert await ends(both[1]) is raw.cached_messages
+            else:
+                assert not both[1].done(), 'on_bulk_message_delete would get an empty list'
+                both[1].cancel()
+            assert not world.task.done(), 'the connection has ended'
+            assert list(world.client.cached_messages) == [kept]
+
+    clock.run(main())
+
+
+def test_check_that_adds_to_a_deletion_of_unknown_messages():
+    """on_bulk_message_delete is only for deletions of messages in the cache."""
+
+    async def main():
+        async with cached_messages() as world:
+            kept = list(world.client.cached_messages)
+
+            def check(raw):
+                raw.cached_messages.append(kept[0])
+                return True
+
+            raw = asyncio.create_task(world.client.wait_for('raw_bulk_message_delete', check=check))
+            bulk = asyncio.create_task(world.client.wait_for('bulk_message_delete'))
+            await settle()
+            await world.emit('MESSAGE_DELETE_BULK', {'channel_id': '10', 'ids': ['7', '8']})
+            await ends(raw)
+            assert not bulk.done() and list(world.client.cached_messages) == kept
+            bulk.cancel()
+
+    clock.run(main())
+
+
+# ClosedWait: wait_for() on a closed client. Client raised an AttributeError, and AutoShardedClient waited
+
+
+CLIENTS = pytest.mark.parametrize('options', [{}, {'shard_count': 1}], ids=['client', 'sharded'])
+
+
+def new_client(options):
+    return (discord.AutoShardedClient if options else discord.Client)(intents=discord.Intents.none(), **options)
+
+
+@CLIENTS
+def test_wait_on_a_closed_client(options):
+    async def main():
+        client = new_client(options)
+        async with client:
+            before = asyncio.create_task(client.wait_for('ping'))
+            await settle()
+        with pytest.raises(discord.ClientException, match='closed'):
+            client.wait_for('ping')
+        assert list(client._listeners) == ['ping'] and len(client._listeners['ping']) == 1
+
+        client.clear()
+        after = asyncio.create_task(client.wait_for('ping'))
+        await settle()
+        client.dispatch('ping', 1)
+        assert [await ends(task) for task in (before, after)] == [1, 1]
+
+    clock.run(main())
+
+
+@pytest.mark.parametrize('ending', [OSError, asyncio.CancelledError])
+@CLIENTS
+def test_wait_after_a_close_that_did_not_succeed(options, ending):
+    async def cut_short():
+        if ending is asyncio.CancelledError:
+            asyncio.current_task().cancel()
+            await asyncio.sleep(0)
+        raise OSError
+
+    async def main():
+        client = new_client(options)
+        await client._async_setup_hook()
+        client._connection.close = cut_short
+        with pytest.raises(ending):
+            await client.close()
+        with pytest.raises(discord.ClientException, match='closed'):
+            client.wait_for('ping')
+
+        client.clear()
+        waiting = asyncio.create_task(client.wait_for('ping'))
+        await settle()
+        client.dispatch('ping', 1)
+        assert await ends(waiting) == 1
+
+    clock.run(main())
+
+
+@CLIENTS
+def test_wait_while_the_client_closes(options):
+    """What the client cleans up can still wait for events."""
+
+    class Translator(discord.app_commands.Translator):
+        async def unload(self):
+            waiting = asyncio.create_task(client.wait_for('ping'))
+            await settle()
+            client.dispatch('ping', 1)
+            heard.append(await waiting)
+
+    async def main():
+        await discord.app_commands.CommandTree(client).set_translator(Translator())
+        async with client:
+            pass
+
+    client, heard = new_client(options), []
+    clock.run(main())
+    assert heard == [1]
+
+
+# OldLoop: a wait begins after clear() in another event loop than the last opening, and before login()
+
+
+READY = pytest.mark.parametrize('first', ['nobody waited', 'somebody waited'])
+
+
+@contextlib.asynccontextmanager
+async def served(client):
+    """Discord, in memory, for the event loop of this opening."""
+    server = Server(Gateway(asyncio.get_running_loop().time, []))
+    with server.serving(client, memory=True):
+        yield server.gateway.token
+    await server.cleanup()
+
+
+async def first_opening(client, waits):
+    async with served(client) as token:
+        start = asyncio.create_task(client.start(token))
+        await asyncio.sleep(0)
+        if waits:
+            # login() has made the asyncio.Event. A task that has to wait for it ties it to this event loop
+            waiting = asyncio.create_task(client.wait_until_ready())
+            await asyncio.sleep(0)
+            assert not client.is_ready()
+        await until(client.is_ready)
+        if waits:
+            await waiting
+        await client.close()
+        await start
+
+
+@READY
+@CLIENTS
+@pytest.mark.parametrize('when', ['after clear()', 'before clear()', 'clear() in the first loop'])
+def test_wait_until_ready_before_start_in_another_loop(options, first, when):
+    """It raised a RuntimeError if a task had waited in the first loop, and waited forever otherwise."""
+    client = new_client({**options, 'guild_ready_timeout': 0})
+
+    async def second():
+        async with served(client) as token:
+            if when == 'after clear()':
+                client.clear()
+            waiting = [asyncio.create_task(client.wait_until_ready()) for _ in range(2)]
+            await settle()
+            if when == 'before clear()':
+                client.clear()
+            start = asyncio.create_task(client.start(token))
+            await until(client.is_ready)
+            assert [await ends(task) for task in waiting] == [None, None]
+            await client.close()
+            await start
+
+    clock.run(first_opening(client, first == 'somebody waited'))
+    if when == 'clear() in the first loop':
+        client.clear()
+    clock.run(second())
+
+
+@CLIENTS
+def test_wait_for_before_start_in_another_loop(options):
+    client = new_client({**options, 'guild_ready_timeout': 0})
+    heard = []
+
+    @client.event
+    async def on_ping(number):
+        heard.append(number)
+
+    async def second():
+        async with served(client) as token:
+            client.clear()
+            waiting = [asyncio.create_task(client.wait_for(event)) for event in ('ready', 'ping', 'pong')]
+            await settle()
+            client.dispatch('ping', 1)
+            assert await ends(waiting[1]) == 1
+            start = asyncio.create_task(client.start(token))
+            await until(client.is_ready)
+            client.dispatch('pong', 2)
+            assert [await ends(task) for task in waiting] == [None, 1, 2]
+            await client.close()
+            await start
+        assert not client._listeners
+
+    clock.run(first_opening(client, False))
+    clock.run(second())
+    assert heard == [1]
+
+
+@CLIENTS
+def test_event_before_start_in_another_loop(options):
+    """The handler ran in the last event loop, or dispatch() raised because that one was closed."""
+    client = new_client(options)
+    heard = []
+
+    @client.event
+    async def on_ping(number):
+        heard.append((number, asyncio.get_running_loop()))
+
+    async def first():
+        async with client:
+            pass
+
+    async def second():
+        client.clear()
+        client.dispatch('ping', 1)
+        await settle()
+        assert heard == [(1, asyncio.get_running_loop())]
+
+    clock.run(first())
+    clock.run(second())
+
+
+def test_an_open_client_keeps_its_loop():
+    """Its event loop can pause while another one runs. It goes on with the client afterwards."""
+    client, heard = new_client({}), []
+
+    @client.event
+    async def on_ping(number):
+        heard.append(number)
+
+    async def elsewhere():
+        client.dispatch('ping', 1)
+
+    loop = asyncio.new_event_loop()
+    loop.run_until_complete(client._async_setup_hook())
+    waiting = loop.create_task(client.wait_until_ready())
+    loop.run_until_complete(settle())
+    asyncio.run(elsewhere())
+    assert client.loop is loop and heard == []
+    loop.run_until_complete(settle())
+    assert heard == [1]
+    client._ready.set()
+    loop.run_until_complete(waiting)
+    loop.close()
+
+
+@pytest.mark.parametrize('closing', [False, True])
+def test_a_client_that_was_not_closed_stays_ready(closing):
+    """Its event loop is gone, but the client isn't between two openings."""
+    client, loop = new_client({}), asyncio.new_event_loop()
+
+    async def elsewhere():
+        await asyncio.wait_for(client.wait_until_ready(), 1)
+
+    loop.run_until_complete(client._async_setup_hook())
+    client._ready.set()
+    if closing:
+        client._closing_task = loop.create_future()
+    loop.close()
+    asyncio.run(elsewhere())
+    assert client.is_ready() and client.loop is loop
+
+
+@CLIENTS
+@pytest.mark.parametrize('call', ['nothing', 'wait_until_ready', 'dispatch'])
+def test_a_client_whose_close_never_ran_stays_ready(options, call):
+    """Also in another event loop, until close() is repeated. What is called there before that makes no difference."""
+    client, seen = new_client(options), []
+
+    @client.event
+    async def on_ping():
+        pass
+
+    class Voice(discord.VoiceProtocol):
+        async def disconnect(self, *, force):
+            seen.append(client.is_ready())
+            await asyncio.wait_for(client.wait_until_ready(), 1)
+            client._connection._remove_voice_client(1)
+
+    async def first():
+        await client._async_setup_hook()
+        client._ready.set()
+        asyncio.create_task(client.close())  # asyncio.run() cancels it before its first step
+
+    async def second():
+        if call == 'wait_until_ready':
+            await asyncio.wait_for(client.wait_until_ready(), 1)
+        elif call == 'dispatch':
+            client.dispatch('ping')
+        seen.append(client.is_ready())
+        await client.close()
+        seen.append(client.is_ready())
+
+    asyncio.run(first())
+    client._connection._add_voice_client(1, Voice(client, 1))
+    asyncio.run(second())
+    assert seen == [True, True, False]
+
+
+@pytest.mark.filterwarnings('ignore:coroutine .* was never awaited')  # dispatch() made it for the handler
+def test_a_client_that_never_started_has_no_loop():
+    client = new_client({})
+
+    @client.event
+    async def on_ping():
+        pass
+
+    async def main():
+        with pytest.raises(AttributeError, match='non-async'):
+            client.wait_for('ping')
+        with pytest.raises(AttributeError, match='non-async'):
+            client.dispatch('ping')
+        with pytest.raises(RuntimeError, match='not been properly initialised'):
+            await client.wait_until_ready()
+
+    asyncio.run(main())
+
+
+@pytest.mark.parametrize('call', ['wait_until_ready', 'wait_for', 'dispatch'])
+def test_a_loop_that_pauses_keeps_its_client(call):
+    """Another event loop runs meanwhile. Then the client starts again in its own, where a task waits for that."""
+    client, heard = new_client({}), []
+
+    @client.event
+    async def on_ping(number):
+        heard.append((number, asyncio.get_running_loop()))
+
+    async def opening():
+        async with client:
+            pass
+        client.clear()
+
+    async def elsewhere():
+        if call == 'dispatch':
+            client.dispatch('ping', 1)
+        else:
+            with pytest.raises(RuntimeError, match='different'):
+                await asyncio.wait_for(client.wait_for('ping') if call == 'wait_for' else client.wait_until_ready(), 1)
+
+    loop = asyncio.new_event_loop()
+    loop.run_until_complete(opening())
+    waiting = loop.create_task(client.wait_until_ready())
+    loop.run_until_complete(settle())
+    asyncio.run(elsewhere())
+    assert client.loop is loop
+    loop.run_until_complete(client._async_setup_hook())
+    client._ready.set()
+    loop.run_until_complete(asyncio.wait_for(waiting, 1))
+    assert heard == ([(1, loop)] if call == 'dispatch' else [])
+    loop.close()
+
+
+def test_a_loop_that_runs_keeps_its_client():
+    """Code in the event loop of another thread doesn't take a cleared client away from its own loop."""
+    client = new_client({})
+
+    async def main():
+        async with client:
+            pass
+        client.clear()
+        waiting = asyncio.create_task(client.wait_until_ready())
+        await settle()
+        ready, loop = client._ready, client.loop
+
+        async def elsewhere():
+            with pytest.raises(RuntimeError, match='different'):
+                await asyncio.wait_for(client.wait_until_ready(), 1)
+
+        await asyncio.to_thread(asyncio.run, elsewhere())
+        assert client._ready is ready and client.loop is loop
+        waiting.cancel()
+
+    asyncio.run(main())
 
 
 # ListenerSkipped: with asyncio.eager_task_factory a listener runs inside of dispatch(), and can change the listeners

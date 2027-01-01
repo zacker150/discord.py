@@ -9,18 +9,22 @@
 
    Real time is replaced by order. A sleep ends "some time later" (Fire).
 
+   Eager: asyncio.eager_task_factory is used. A new task then runs inside
+   create_task() until it suspends for the first time, before start() has
+   stored it in _task.
    Fixed: names of the bugs that are treated as fixed. See README.md.
    Break: deliberate mistakes that are NOT in the code. They only show that
           a property which no real bug violates is able to fail. *)
 EXTENDS Naturals, Sequences, FiniteSets
 
-CONSTANTS Fixed, Break, Counts, MaxCalls, MaxFaults
+CONSTANTS Eager, Fixed, Break, Counts, MaxCalls, MaxFaults
 
 VARIABLE s
 (* The Loop object:
      pc      where the task is; "idle" = there is no unfinished task
      cpu     inside user code: "fresh" (on the CPU, may still await), "wait"
              (suspended), "last" (on the CPU, will not await again)
+     known   _task is the unfinished task
      fired   the clock has reached the end of the current sleep, the task did not
              resume yet (its timer may even be late)
      creq    task.cancel() was called, CancelledError was not thrown yet
@@ -61,7 +65,7 @@ Idle(t)   == t.pc = "idle"
 
 Init ==
   \E m \in {"rel", "exp"}, c \in Counts :
-    s = [pc |-> "idle", cpu |-> "fresh", fired |-> FALSE, creq |-> FALSE,
+    s = [pc |-> "idle", cpu |-> "fresh", known |-> TRUE, fired |-> FALSE, creq |-> FALSE,
          armed |-> TRUE, mode |-> m, count |-> c,
          stopF |-> FALSE, cancF |-> FALSE, failF |-> FALSE,
          lastFail |-> FALSE, cur |-> 0, lastSet |-> FALSE,
@@ -75,8 +79,9 @@ Init ==
 (* Pieces of Loop._loop. Each maps a state to the state at the next await. *)
 
 User(t, p)  == [t EXCEPT !.pc = p, !.cpu = "fresh"]
+(* The task suspends. If this is the first time, create_task() returns. *)
 Sleep(t, p) == [t EXCEPT !.pc = p, !.fired = FALSE, !.armed = TRUE,
-                         !.hNew = t.nextNew]
+                         !.hNew = t.nextNew, !.known = TRUE]
 
 (* The task is done. asyncio schedules its done callbacks.
    how = "clean":  the `finally` block ran to its end and reset the flags
@@ -87,7 +92,7 @@ End(t, how) ==
       u == [Flag(v, "unreported", t.err) EXCEPT !.err = FALSE]
       resets(b) == how = "clean" \/ (how = "raised" /\ Fix(b))
   IN [u EXCEPT !.pc = "idle", !.cpu = "fresh", !.creq = FALSE,
-               !.fired = FALSE, !.live = @ - 1,
+               !.known = TRUE, !.fired = FALSE, !.live = @ - 1,
                !.ready = @ \o t.cbs, !.cbs = <<>>,
                !.cancF = IF resets("StaleCancelled") THEN FALSE ELSE @,
                !.cur   = IF resets("StaleCount") THEN 0 ELSE @,
@@ -175,7 +180,7 @@ DeliverCancel ==
 
 UserAwait ==    \* user code awaits something that really suspends
   /\ s.pc \in UserPcs /\ s.cpu = "fresh"
-  /\ s' = [s EXCEPT !.cpu = "wait"]
+  /\ s' = [s EXCEPT !.cpu = "wait", !.known = TRUE]
 
 UserResume ==   \* a slow body runs past the next iteration
   /\ s.pc \in UserPcs /\ s.cpu = "wait" /\ ~s.creq
@@ -227,18 +232,23 @@ Wake ==         \* the task resumes after a sleep
 (* Public methods *)
 
 NewRun(t) ==    \* the successful part of start()
-  LET u == [t EXCEPT !.failF = FALSE, !.pc = "new", !.cpu = "fresh",
+  LET u == [t EXCEPT !.failF = FALSE, !.cpu = "fresh",
+              !.pc = IF Eager THEN "before" ELSE "new",
+              !.known = ~Eager \/ Fix("EagerStart"),
               !.creq = FALSE, !.fired = FALSE, !.live = @ + 1, !.owed = FALSE,
               !.good = 0, !.stopped = FALSE, !.dlv = FALSE, !.entered = FALSE,
               !.after = FALSE,
               !.stopF = IF Fix("StaleStop") THEN FALSE ELSE @]
   IN u
 
+(* What the methods take for an unfinished task. *)
+Running == ~Idle(s) /\ s.known
+
 May  == s.calls < MaxCalls
 Call == [s EXCEPT !.calls = @ + 1]
 
 Start ==        \* start(); with an unfinished task it raises and changes nothing
-  /\ May /\ Idle(s)
+  /\ May /\ ~Running
   /\ s' = NewRun([Call EXCEPT !.want = "run",
                     !.ready = IF Fix("DoubleRestart") THEN <<>> ELSE @])
 
@@ -250,12 +260,12 @@ Stop ==
   /\ May /\ (~Idle(s) \/ s.ready # <<>>)
   /\ LET t == Forget([Call EXCEPT !.owed = FALSE,
                         !.want = IF @ = "cancel" THEN @ ELSE "stop"])
-     IN s' = IF Idle(s) THEN t ELSE [t EXCEPT !.stopF = TRUE, !.stopped = TRUE]
+     IN s' = IF ~Running THEN t ELSE [t EXCEPT !.stopF = TRUE, !.stopped = TRUE]
 
 Cancel ==
   /\ May /\ (~Idle(s) \/ s.ready # <<>>)
   /\ LET t == Forget([Call EXCEPT !.owed = FALSE, !.want = "cancel"])
-     IN s' = IF Idle(s) \/ s.cancF THEN t ELSE [t EXCEPT !.creq = TRUE]
+     IN s' = IF ~Running \/ s.cancF THEN t ELSE [t EXCEPT !.creq = TRUE]
 
 (* restart(). Without an unfinished task it changes nothing. The hooks of a run
    that is being cancelled cannot restart it either: after_loop may call
@@ -269,7 +279,8 @@ Restart ==
               ELSE [Call EXCEPT !.owed = TRUE, !.want = "run", !.args = n]
          u == [t EXCEPT !.cbs = IF Fix("DoubleRestart") THEN <<n>>
                                 ELSE Append(@, n)]
-     IN s' = IF ~s.cancF THEN [u EXCEPT !.creq = TRUE]
+     IN s' = IF ~Running THEN t
+             ELSE IF ~s.cancF THEN [u EXCEPT !.creq = TRUE]
              ELSE IF Fix("RestartLost") /\ ~void THEN u ELSE t
 
 RestartCallback ==   \* restart_when_over, called by asyncio

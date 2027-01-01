@@ -2,13 +2,30 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+
 import pytest
 
 import discord
 from discord import app_commands
 from discord.ext import commands
 
-from extension_files import GUILD, bot, cancel, ext, gates, make_bot, names, outcome, registered, slash_command  # noqa: F401
+from extension_files import (  # noqa: F401
+    GUILD,
+    bot,
+    cancel,
+    ext,
+    finish,
+    gates,
+    make_bot,
+    names,
+    outcome,
+    registered,
+    slash_command,
+)
+from fakes.clock import settle, wall
+from limits_application import BOT, Application, World
 
 pytestmark = pytest.mark.asyncio
 
@@ -712,3 +729,328 @@ async def test_add_cog_and_remove_cog_with_the_same_guild_arguments(bot):
             await bot.add_cog(cls(), **kwargs)
             await bot.remove_cog(cls.__cog_name__, **kwargs)
             assert registered(bot) == {} and not bot.tree.get_commands(guild=other)
+
+
+# ---- uses of commands while a cog is added or removed
+
+
+@contextlib.asynccontextmanager
+async def connected():
+    """A bot that gets messages and interactions."""
+    world = World()
+    app = Application(commands.Bot(**BOT), 900, world)
+    with wall(world.local):
+        async with app.connected(memory=True):
+            yield app
+
+
+def checking_cog(name, log, gates, once):
+    """A cog with a check for all commands of the bot. The check waits if the test holds it."""
+
+    class Checks(commands.Cog, name=name):
+        pass
+
+    async def check(self, ctx):
+        log.append(name)
+        if name in gates.hold:
+            await gates.wait(name)
+        return True
+
+    setattr(Checks, 'bot_check_once' if once else 'bot_check', check)
+    return Checks()
+
+
+@pytest.mark.parametrize('once', [False, True], ids=['bot_check', 'bot_check_once'])
+@pytest.mark.parametrize('kind', ['text', 'slash'])
+@pytest.mark.parametrize('gone', ['first', 'second', 'replaced'])
+async def test_removing_a_check_skips_no_check_of_a_running_use(gates, gone, kind, once):
+    """The first check began when all three were there, so this use needs them all. Later uses need those that are left."""
+    async with connected() as app:
+        bot, log = app.bot, []
+        gates.hold = {'first'}
+        for name in ('first', 'second', 'third'):
+            await bot.add_cog(checking_cog(name, log, gates, once))
+
+        @bot.hybrid_command()
+        async def echo(ctx):
+            log.append('echo')
+
+        app.register()
+        app.invoke(kind, 'echo', 1)
+        await gates.until('first')
+        if gone == 'replaced':
+            await bot.add_cog(checking_cog('second', log, gates, once), override=True)
+        else:
+            await bot.remove_cog(gone)
+        gates.release('first')
+        await settle()
+        assert log == ['first', 'second', 'third', 'echo']
+
+        log.clear()
+        app.invoke(kind, 'echo', 1)
+        await settle()
+        left = [name for name in ('first', 'second', 'third') if name != gone]
+        assert log == (['first', 'third', 'second'] if gone == 'replaced' else left) + ['echo']
+
+
+@pytest.mark.parametrize('kind', ['text', 'slash'])
+async def test_each_list_of_checks_counts_from_its_first_check(gates, kind):
+    """Checks that run once are a list of their own. A cog that goes while they run takes its check in the other list along."""
+    async with connected() as app:
+        bot, log = app.bot, []
+        gates.hold = {'once', 'second'}
+        for name, once in (('once', True), ('first', False), ('second', False), ('third', False)):
+            await bot.add_cog(checking_cog(name, log, gates, once))
+
+        @bot.hybrid_command()
+        async def echo(ctx):
+            log.append('echo')
+
+        app.register()
+        app.invoke(kind, 'echo', 1)
+        await gates.until('once')
+        await bot.remove_cog('first')
+        gates.release('once')
+        await gates.until('second')
+        await bot.remove_cog('third')
+        gates.release('second')
+        await settle()
+        assert log == ['once', 'second', 'third', 'echo']
+
+
+async def test_removing_a_check_of_the_bot_skips_no_check(gates):
+    """A check can also remove itself."""
+    async with connected() as app:
+        bot, log = app.bot, []
+
+        @bot.check
+        def once(ctx):
+            log.append('once')
+            bot.remove_check(once)
+            return True
+
+        @bot.check
+        def refuses(ctx):
+            log.append('refuses')
+            return False
+
+        @bot.command()
+        async def echo(ctx):
+            log.append('echo')
+
+        @bot.event
+        async def on_command_error(ctx, error):
+            log.append(type(error).__name__)
+
+        app.invoke('text', 'echo', 1)
+        await settle()
+        assert log == ['once', 'refuses', 'CheckFailure']
+
+
+class Catalog(commands.GroupCog, group_name='catalog'):
+    """Each of its hooks and commands writes down what it does."""
+
+    def __init__(self, gates, log):
+        self.gates, self.log = gates, log
+        self.ready = False
+
+    async def cog_load(self):
+        await self.gates.wait('load')
+        self.ready = True
+        if 'load' in self.gates.fail:
+            raise RuntimeError
+
+    async def interaction_check(self, interaction):
+        self.log.append(('check', self.ready))
+        return True
+
+    async def cog_before_invoke(self, ctx):
+        self.log.append(('before', self.ready))
+
+    async def cog_after_invoke(self, ctx):
+        self.log.append(('after', self.ready))
+
+    @commands.hybrid_command()
+    async def both(self, ctx):
+        self.log.append(('both', self.ready))
+
+    @app_commands.command()
+    async def slash(self, interaction):
+        self.log.append(('slash', self.ready))
+
+
+USES = {
+    'catalog both': [('check', True), ('before', True), ('both', True), ('after', True)],
+    'catalog slash': [('check', True), ('slash', True)],
+}
+
+
+@pytest.mark.parametrize('name', list(USES))
+@pytest.mark.parametrize('override', [False, True])
+async def test_slash_commands_of_a_group_cog_wait_for_cog_load(gates, caplog, override, name):
+    """Discord still offers the commands of the time before, so users can choose them while the cog loads."""
+    async with connected() as app:
+        bot, log = app.bot, []
+        gates.release('load')
+        await bot.add_cog(Catalog(gates, log))
+        app.register()
+        if not override:
+            await bot.remove_cog('Catalog')
+        gates.close('load')
+        adding = await gates.start(bot.add_cog(Catalog(gates, log), override=override))
+        assert registered(bot) == {}  # so a sync doesn't tell Discord about commands that nobody can use yet
+        app.slash(name, 1)
+        await settle()
+        assert log == []
+        assert "Application command 'catalog' not found" in caplog.text
+        gates.release('load')
+        await finish(adding)
+        app.slash(name, 1)
+        await settle()
+        assert log == USES[name]
+
+
+@pytest.mark.parametrize('how', ['taken', 'overridden', 'failed override'])
+async def test_group_cog_whose_slash_command_is_taken(bot, gates, how):
+    """This is found after cog_load, as for other cogs. So cog_unload undoes it, and a failed cog_load replaces nothing."""
+    other = slash_command('group')
+    bot.tree.add_command(other)
+    if how == 'failed override':
+        gates.fail.add('load')
+    result = await outcome(bot.add_cog(Group(gates), override=how != 'taken'))
+    assert result == {'taken': 'CommandAlreadyRegistered', 'overridden': 'ok', 'failed override': 'RuntimeError'}[how]
+    assert gates.log == (['unload'] if how == 'taken' else [])
+    assert (bot.tree.get_command('group') is other) == (how != 'overridden')
+    if how != 'overridden':
+        assert registered(bot) == {'global slash commands': ['group']}
+
+
+# Steps of the code below, and who waits there
+class Steps:
+    def __init__(self):
+        self.waiting = {}
+
+    async def wait(self, who):
+        self.waiting[who] = future = asyncio.get_running_loop().create_future()
+        await future
+
+
+def make_versions(bot, steps, log):
+    """Two kinds of cogs with a check for all commands. Each cog has a number, and waits where the user's code can wait."""
+
+    class Base:
+        def __init__(self, version):
+            self.version = version
+            self.ready = False
+
+        async def cog_load(self):
+            await steps.wait(self.__cog_name__)
+            self.ready = True
+
+        async def note(self, what):
+            log.append((self.__cog_name__, self.version, what, self.ready))
+
+        async def bot_check(self, ctx):
+            await self.note('check')
+            await steps.wait('use')
+            return True
+
+    class Plain(Base, commands.Cog): ...
+
+    class Grouped(Base, commands.GroupCog, group_name='grouped'):
+        async def cog_before_invoke(self, ctx):
+            await self.note('before')
+
+        async def cog_after_invoke(self, ctx):
+            await self.note('after')
+
+        @commands.hybrid_command()
+        async def own(self, ctx):
+            await self.note('callback')
+            await steps.wait('use')
+
+    return {'Plain': Plain, 'Grouped': Grouped}
+
+
+def orders(counts):
+    """Every order of the steps of some tasks, if each has this many."""
+    if not any(counts.values()):
+        yield []
+    for who, count in counts.items():
+        if count:
+            for rest in orders({**counts, who: count - 1}):
+                yield [who, *rest]
+
+
+@pytest.mark.parametrize('name', ['main', 'grouped own'])
+@pytest.mark.parametrize('plain', ['remove', 'replace'])
+@pytest.mark.parametrize('grouped', ['remove', 'replace'])
+async def test_use_of_a_command_in_every_order_with_changes_of_cogs(name, plain, grouped):
+    """Whatever happens to the cogs later, a use runs what the bot had when it began, and no cog before its cog_load ended.
+
+    The model in specs/extension-lifecycle has the same steps, and more of them.
+    """
+    async with connected() as app:
+        bot, steps, log = app.bot, Steps(), []
+        kinds = make_versions(bot, steps, log)
+
+        @bot.hybrid_command()
+        async def main(ctx):
+            log.append('main')
+            await steps.wait('use')
+
+        async def go_on(who):
+            future = steps.waiting.pop(who, None)
+            if future is not None:
+                future.set_result(None)
+            await settle()
+            return future is not None
+
+        async def add(kind, version):
+            task = asyncio.create_task(bot.add_cog(kinds[kind](version), override=True))
+            await settle()
+            return task
+
+        changes = {'Plain': plain, 'Grouped': grouped}
+        # A use has the steps "begin", two checks and the callback. A change begins, and one that adds a cog also waits for cog_load
+        counts = {'use': 4, **{kind: {'remove': 1, 'replace': 2}[change] for kind, change in changes.items()}}
+        first = True
+        for order in orders(counts):
+            for kind in kinds:
+                task = await add(kind, 1)
+                await go_on(kind)
+                await task
+            if first:
+                app.register()
+                first = False
+            log.clear()
+            begun, expected, tasks = set(), None, []
+            for who in order:
+                if who in begun:
+                    await go_on(who)
+                elif who == 'use':
+                    there = [(kind, bot.get_cog(kind).version) for kind in checks_in_order(bot)]
+                    expected = [(*cog, 'check', True) for cog in there]
+                    if name == 'main':
+                        expected += ['main']
+                    elif bot.get_cog('Grouped') is None:
+                        expected = []
+                    else:
+                        cog = ('Grouped', bot.get_cog('Grouped').version)
+                        expected += [(*cog, what, True) for what in ('before', 'callback', 'after')]
+                    app.slash(name, 1)
+                    await settle()
+                elif changes[who] == 'remove':
+                    await bot.remove_cog(who)
+                else:
+                    tasks.append(await add(who, 2))
+                begun.add(who)
+            assert not steps.waiting, order
+            await asyncio.gather(*tasks)
+            assert log == expected, order
+            for kind in kinds:
+                await bot.remove_cog(kind)
+
+
+def checks_in_order(bot):
+    return [check.__self__.__cog_name__ for check in bot._checks]

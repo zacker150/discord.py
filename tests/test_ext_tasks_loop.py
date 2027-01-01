@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import datetime
 import gc
+import sys
 import threading
 import weakref
 
@@ -998,3 +999,151 @@ def test_after_loop_runs_when_before_loop_cancels_the_loop():
         assert await after_calls(seconds=5) == [True], 'after_loop runs for time=, but not for seconds='
 
     run(scenario)
+
+
+# EagerStart: with asyncio.eager_task_factory, before_loop runs inside of start(), and the loop didn't know its task yet
+
+
+def run_eager(scenario):
+    async def main(loop):
+        loop.set_task_factory(asyncio.eager_task_factory)
+        await scenario(loop)
+
+    if sys.version_info < (3, 12):
+        pytest.skip('asyncio.eager_task_factory is new in Python 3.12')
+    run(main)
+
+
+@pytest.mark.parametrize('waits', [False, True])
+@pytest.mark.parametrize('schedule', [{'seconds': 5}, {'time': at(9)}], ids=['seconds', 'time'])
+@pytest.mark.parametrize('method', ['stop', 'cancel'])
+def test_stop_and_cancel_in_an_eager_before_loop(method, schedule, waits):
+    async def scenario(loop):
+        ran = []
+
+        @tasks.loop(**schedule)
+        async def job():
+            ran.append('body')
+
+        @job.before_loop
+        async def before():
+            getattr(job, method)()
+            if waits:
+                await asyncio.sleep(0)
+
+        @job.after_loop
+        async def after():
+            ran.append('after')
+
+        job.start()
+        await asyncio.sleep(3 * HOUR)
+        assert not job.is_running()
+        # As without eager tasks: a cancellation that arrives in before_loop ends the run there
+        assert ran == ([] if method == 'cancel' and waits else ['after'])
+        assert job.get_task().cancelled() == (method == 'cancel')
+
+    run(scenario)
+    run_eager(scenario)
+
+
+def test_stop_in_the_before_loop_of_a_second_eager_run():
+    """The loop still has the task of its first run then, which is over."""
+
+    async def scenario(loop):
+        ran = []
+
+        @tasks.loop(seconds=5, count=1)
+        async def job():
+            ran.append('body')
+
+        @job.before_loop
+        async def before():
+            if ran:
+                job.stop()
+
+        job.start()
+        await asyncio.sleep(60)
+        first = job.get_task()
+        assert first.done() and ran == ['body']
+        job.start()
+        await asyncio.sleep(60)
+        assert job.get_task() is not first and not job.is_running()
+        assert ran == ['body']
+
+    run(scenario)
+    run_eager(scenario)
+
+
+def test_start_in_an_eager_before_loop():
+    async def scenario(loop):
+        runs = []
+
+        @tasks.loop(seconds=5)
+        async def job():
+            pass
+
+        @job.before_loop
+        async def before():
+            runs.append(asyncio.current_task())
+            if len(runs) == 1:
+                with pytest.raises(RuntimeError, match='already launched'):
+                    job.start()
+
+        task = job.start()
+        await settle()
+        assert runs == [task] and job.is_running()
+        job.cancel()
+        await settle()
+        assert task.cancelled() and not job.is_running()
+
+    run(scenario)
+    run_eager(scenario)
+
+
+def test_restart_in_an_eager_before_loop():
+    async def scenario(loop):
+        ran = []
+
+        @tasks.loop(seconds=5, count=1)
+        async def job(number):
+            ran.append(number)
+
+        @job.before_loop
+        async def before():
+            if not ran:
+                ran.append('before')
+                job.restart(2)
+
+        job.start(1)
+        await asyncio.sleep(20)
+        assert ran == ['before', 2]
+
+    run(scenario)
+    run_eager(scenario)
+
+
+def test_eager_before_loop_that_fails():
+    async def scenario(loop):
+        seen = []
+
+        @tasks.loop(seconds=5)
+        async def job():
+            seen.append('body')
+
+        @job.before_loop
+        async def before():
+            if 'error' not in seen:
+                raise ValueError('no')
+
+        @job.error
+        async def on_error(error):
+            seen.append('error')
+            job.restart()
+
+        first = job.start()
+        await settle()
+        assert seen == ['error', 'body'] and str(first.exception()) == 'no'
+        job.cancel()
+
+    run(scenario)
+    run_eager(scenario)

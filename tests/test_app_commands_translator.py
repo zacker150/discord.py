@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 from types import SimpleNamespace
 
 import discord
@@ -365,6 +366,71 @@ async def test_translator_is_unloaded_if_the_closing_is_cancelled():
     with pytest.raises(asyncio.CancelledError):
         await task
     assert tree.translator is None and translator.calls == ['load', 'unload']
+
+
+# EagerClose
+
+
+async def close_eagerly(client):
+    """Each task begins as soon as it is made, until it waits for something."""
+    loop = asyncio.get_running_loop()
+    loop.set_task_factory(asyncio.eager_task_factory)
+    try:
+        await asyncio.wait_for(client.close(), 60)
+    finally:
+        loop.set_task_factory(None)
+
+
+EAGER = pytest.mark.skipif(sys.version_info < (3, 12), reason='asyncio has no eager tasks')
+CLIENTS = pytest.mark.parametrize('cls', [discord.Client, discord.AutoShardedClient])
+
+
+@EAGER
+@CLIENTS
+@fake_clock
+async def test_translator_is_ignored_while_the_client_closes_eagerly(cls):
+    tree, new, closed = app_commands.CommandTree(cls(intents=discord.Intents.none())), Translator(), []
+
+    async def replace():
+        closed.append(tree.client.is_closed())
+        await tree.set_translator(new)
+
+    old = Translator(unload=replace)
+    await opened(tree.client)
+    await tree.set_translator(old)
+    await close_eagerly(tree.client)
+    assert closed == [True]
+    assert tree.translator is None
+    assert old.calls == ['load', 'unload'] and new.calls == []
+
+
+@EAGER
+@CLIENTS
+@pytest.mark.parametrize('hook', ['voice', 'translator'])
+@fake_clock
+async def test_cleanup_of_an_eager_close_can_call_close(cls, hook):
+    """The client began to close again each time. With a voice client, that went on until Python ran out of stack."""
+    client, calls = cls(intents=discord.Intents.none()), []
+    tree, close_http = app_commands.CommandTree(client), client.http.close
+
+    async def close():
+        calls.append('cleanup')
+        await client.close()
+
+    async def counted():
+        calls.append('http')
+        await close_http()
+
+    client.http.close = counted
+    await opened(client)
+    if hook == 'voice':
+        voice = discord.VoiceProtocol(client, None)
+        voice.disconnect = lambda *, force: close()
+        client._connection._voice_clients[1] = voice
+    else:
+        await tree.set_translator(Translator(unload=close))
+    await close_eagerly(client)
+    assert calls == ['cleanup', 'http']
 
 
 # SyncMixes
