@@ -6,7 +6,7 @@ model checker, tries every order in which Discord, the library's tasks and the b
 The model finds 16 bugs in the library at commit `6a4a72e4`. Each was reproduced with the real library. With the fixes
 described [below](#fixes), TLC finds no error within the limits listed under [Results](#results).
 
-Four more came up later: `QueuesKept`, `CloseWaits`, `ReaderGone` and `StoppedShard`. The library here has all of these fixes.
+Five more came up later: `QueuesKept`, `CloseWaits`, `ReaderGone`, `StoppedShard` and `HeldQuery`. The library here has all of these fixes.
 
 ## How it works
 
@@ -31,6 +31,7 @@ One module, `ReadyChunking.tla`, covers `ConnectionState` (`Sharded = FALSE`) an
 | `ReadyEvent`, `GuildCreate`, `GuildDown`, `GuildGone`, `LastChunk`, `Resumed` | the `parse_*` functions in `state.py` |
 | `Refuse`, `ConnectionDies` | what Discord and the network do: RATE_LIMITED, and a connection that swallows requests |
 | `SendWritten`, `OwnedSendFails`, `SendAgainNow`, `...SendReturns`, `...SendRaises` | `chunker`, `request_chunks` |
+| `LateSend` | the message of a query that has ended, when the send limit lets it go. Only without the fix `HeldQuery` |
 | `UserCall`, `UserStops`, `UserFinishes` | `Guild.chunk()`, `Guild.query_members()`, their cancellation and timeouts |
 | `Ev...` | `_chunk_and_dispatch` |
 | `Rt...` | `_delay_ready` (unsharded), `_delay_shard_ready` |
@@ -59,7 +60,8 @@ constant `Fixed` names the bugs that are treated as fixed: `{}` is the library a
 | `NoRequestFromOldSession` | A new session doesn't keep member requests of the old one. |
 | `NoRequestForRemovedGuild` | No member request stays open for a guild that the bot left. |
 | `NoRequestWithoutSend` | No open request has a send that was given up. |
-| `NoQueryLeft` | `query_members()` leaves nothing in `_chunk_requests`. |
+| `NoQueryLeft` | `query_members()` leaves nothing in `_member_queries`. |
+| `NoLateSend` | A query that has ended isn't sent any more. |
 | `NoOrphan` | Nobody waits for a future that nothing can resolve. |
 | `NoOldQueue` | A closed client keeps no queue of guilds for the ready task, and neither does a reopened one before its READY. |
 | `CacheIsHonored` | `chunk(cache=True)` caches the members, also if it joins a request without caching. |
@@ -106,8 +108,9 @@ fixes all other bugs and fails with the property given here (for a liveness prop
 | `CloseWaits` | `close()` never returns, and neither does `start()` or a second `close()`. | `Client.close`, `AutoShardedClient.close` | `Translator.unload` waits for `chunk()`, and the answer doesn't come: the connection is lost after `close()` was called, or the guild is unavailable. Only the last step of `close()` ended the request. | `CloseReturns` | low: few translators do this |
 | `ReaderGone` | `Bot.close()` never returns, so the process stays until it is killed. | `Client.connect`, `AutoShardedClient.connect` | A cog waits for `chunk()` in `cog_unload` after Ctrl+C or a fatal close code. Nobody reads the connection any more. With shards, after Ctrl+C only if the shard loses its connection meanwhile. | `CloseReturns` | high for bots with such a cog |
 | `StoppedShard` | `chunk()` waits until the bot connects the shard again or closes, and so does every later `chunk()` for that guild. | `Shard.disconnect` | The bot calls `ShardInfo.disconnect()` while a request of that shard is open. | `CallsEnd` | low: few bots disconnect a shard |
+| `HeldQuery` | The query is sent up to a minute after its guild was removed, and only then its caller gets the `TimeoutError`. After `close()` the caller gets a `ConnectionResetError` instead, also that late. | `ConnectionState.query_members` | The send limit holds a `query_members()` while its request ends. | `NoLateSend` | low: the bot must have sent 110 messages within a minute |
 
-The last four were found later, so their places are those in the library here. The config of `QueuesKept` leaves out everything
+The last five were found later, so their places are those in the library here. The config of `QueuesKept` leaves out everything
 but `close()`. `ReaderGoneShards` is `ReaderGone` with two shards.
 
 `ClosingReopened.cfg` shows the second half of `Closing`: `clear()` and a new login.
@@ -135,6 +138,7 @@ This is what each name in `Fixed` stands for.
 | `CloseWaits` | End all requests when `close()` starts, before any cleanup. Until the sockets are closed, a new one ends at once. After that its send raises, as before. |
 | `ReaderGone` | The same when `connect()` ends, before it closes the client itself. With shards only for those that nobody reads, and for the others when they lose their connection. |
 | `StoppedShard` | End the shard's requests when the bot disconnects it. Later ones raise, as on any closed connection. Once the shard has a new session, they work again. |
+| `HeldQuery` | The send of a query belongs to its request too, so the end of the request cancels it. The 30 s still start when it is sent. |
 | `QueryLeak` | `finally: self._chunk_requests.pop(...)`. |
 | `CacheIgnored` | Turn on caching for the shared request, and cache what already arrived. Until then, keep that up to date when a member joins, leaves or changes, also if another copy of it is cached. A chunk never replaces a member that the request already has, and never brings back one who left since the request was sent. |
 
@@ -151,7 +155,9 @@ GUILD_CREATE of the new session. Dropping it would be wrong: the bot would never
 These tests in `tests/` run the real library:
 
 - `test_state_ready.py` tests the ready tasks, guild events and `close()`.
-- `test_state_chunking.py` tests member requests.
+- `test_state_chunking.py` tests member requests. `test_close_ends_in_every_order` closes a bot after every order of up to
+  three of: a request, a query, a full send limit, a lost connection, Ctrl+C and a disconnected shard. It checks
+  `CloseReturns` and `CallsEnd`.
 - `test_state_members.py` tests what `chunk()` and the cache have for a member, for every order of up to 5 different events.
 - `test_state_end_to_end.py` logs clients in to a fake Discord on 127.0.0.1.
 
@@ -238,6 +244,7 @@ ran with 4 workers. The times of the configs that close the client are from a bu
 | `CleanupsReopened` | `chunk()` in `cog_unload`, 2 READYs, 1 fault, close and reopen, `connect()` ends | 122,030 | 21,597 | 12 s |
 | `CleanupsLive` | temporal formulas: `chunk()` in `cog_unload`, 1 READY, 1 change, 1 fault, close, `connect()` ends | 112,132 | 19,150 | 57 s |
 | `Stops` | sharded: 1 caller, 1 query, 2 READYs, 1 guild task, 1 fault, close, the bot disconnects the shard | 23,792,501 | 2,497,098 | 7 min 28 s |
+| `QueriesClosed` | 1 query, 2 READYs, 1 change, 1 fault, close and reopen, `connect()` ends | 437,459 | 70,064 | 40 s |
 
 `OldPython` with all fixes is the same search as `Reopened`, because the model has no ignored cancellations once
 `SwallowedCancel` is fixed. In the library, an old ready task still ignores its cancellation there, takes one guild from its

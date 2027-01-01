@@ -779,6 +779,12 @@ Starting up and loading members:
   did every later call for that :class:`Guild`. Later calls now raise
   :exc:`ConnectionResetError` at once, as always without a connection.
 - Raise :exc:`asyncio.TimeoutError` from :meth:`Guild.query_members` at once in that case.
+- Don't send the request of a :meth:`Guild.query_members` that has ended while the rate limit
+  held it, for example because the client was removed from the guild. Such a call waited for
+  up to a minute, and could raise :exc:`ConnectionResetError` after :meth:`Client.close`. It
+  now raises :exc:`asyncio.TimeoutError` at once, as documented.
+- Return members from :meth:`Guild.query_members` who left and joined again while the rate
+  limit held the request. They were missing.
 - Free the memory of :meth:`Guild.query_members` calls that failed.
 - Free the memory of guilds that were still loading when the client was closed.
 - Cache the members if ``Guild.chunk(cache=True)`` is called while a call without

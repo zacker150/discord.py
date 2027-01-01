@@ -37,7 +37,8 @@ Interchangeable == Permutations(Callers)
 
 AllBugs == {"TaskRef", "GatherCancel", "LateGuild", "SendKillsReady", "SendKillsEvent", "WrongEvent", "Phantom",
             "ShardClear", "OwnedSend", "LostWakeup", "NoAnswer", "Evicted", "QueryLeak", "Closing", "CacheIgnored",
-            "SwallowedCancel", "QueuesKept", "CloseWaits", "ReaderGone", "StoppedShard"}
+            "SwallowedCancel", "QueuesKept", "CloseWaits", "ReaderGone", "StoppedShard",
+            "HeldQuery"}
 ASSUME Fixed \subseteq AllBugs
 ASSUME Sharded \/ Cardinality(Shards) = 1
 
@@ -108,6 +109,9 @@ vars == <<srv, cache, req, nready, latest, queue, curq, rt, rtasks, agg, rtask, 
 (*         "ok", "err"   that future's result                              *)
 (*         "orphan"  the request ended before the future was registered,   *)
 (*                   so nobody will ever resolve it                        *)
+(*         "held"    only without the fix "HeldQuery": the request of a    *)
+(*                   query has ended, but the send limit still holds its   *)
+(*                   message                                               *)
 (***************************************************************************)
 Entry(g, kind) == [g |-> g, kind |-> kind, old |-> "no", fut |-> "idle"]
 NoEntry == [g |-> "none", kind |-> "none", old |-> "no", fut |-> "idle"]
@@ -159,7 +163,11 @@ EndSeq(q, K, res) == [i \in DOMAIN q |-> EndE(q[i], K, res)]
 EndRt(r, K, res) == [n \in Idx |-> [r[n] EXCEPT !.item = EndE(@, K, res), !.states = EndSeq(@, K, res)]]
 EndEv(v, K, res) == [i \in Evs |-> [v[i] EXCEPT !.e = EndE(@, K, res)]]
 EndUser(u, K, res) ==
-    [c \in Users |-> IF (IF c \in Queriers THEN c ELSE u[c].g) \in K THEN [u[c] EXCEPT !.fut = EndFut(@, res)] ELSE u[c]]
+    [c \in Users |->
+        IF (IF c \in Queriers THEN c ELSE u[c].g) \notin K THEN u[c]
+        ELSE IF c \in Queriers /\ req[c] = "unsent" /\ u[c].st = "send" /\ Is("LostWakeup") /\ ~Is("HeldQuery")
+        THEN [u[c] EXCEPT !.fut = "held"]
+        ELSE [u[c] EXCEPT !.fut = EndFut(@, res)]]
 
 \* The cached objects of the guilds G are replaced or removed.
 FreezeE(e, G) == IF e.g \in G /\ e.old = "no" THEN [e EXCEPT !.old = cache[e.g]] ELSE e
@@ -469,7 +477,7 @@ SendAgainNow(g) ==
                    closed, reopened, changes, lacks, conn, faults, uncached, owed, shown, bad, ending, over>>
 
 \* The awaited send returned, so the task goes on to `request.wait()` or `request.get_future()`.
-SendReturned(k, fut) == ~Live(fut) \/ req[k] # "unsent"
+SendReturned(k, fut) == fut # "held" /\ (~Live(fut) \/ req[k] # "unsent")
 Registered(fut) == IF fut = "unreg" THEN "pend" ELSE fut
 \* The awaited send raised. With "OwnedSend" only OwnedSendFails does that.
 SendRaises(k) == k \in Queriers \/ ~Is("OwnedSend")
@@ -503,6 +511,13 @@ UserSendReturns(c) ==
     /\ SetUser(c, "wait", Registered(user[c].fut))
     /\ UNCHANGED <<req, uncached, bad>> /\ UserRest
 
+\* The turn of a message whose request has ended: it goes out, or raises because the connection is closed.
+LateSend(c) ==
+    /\ user[c].st = "send" /\ user[c].fut = "held"
+    /\ SetUser(c, "wait", "ok")
+    /\ bad' = bad \cup {"send of a request that has ended"}
+    /\ UNCHANGED <<req, uncached>> /\ UserRest
+
 \* The send raises, or (from outside) the caller is cancelled or its own timeout fires.
 UserStops(c) ==
     /\ user[c].st \in {"send", "wait"}
@@ -510,7 +525,7 @@ UserStops(c) ==
               ELSE IF user[c].st = "send" THEN Drop(req, Abandon(user[c].g, user[c].fut)) ELSE req
     /\ UserOver(c)
     /\ UNCHANGED <<uncached, bad>> /\ UserRest
-UserSendRaises(c) == user[c].st = "send" /\ SendRaises(Key(c)) /\ UserStops(c)
+UserSendRaises(c) == user[c].st = "send" /\ user[c].fut # "held" /\ SendRaises(Key(c)) /\ UserStops(c)
 
 \* The future resolved. query_members also gives up after 30 seconds.
 UserFinishes(c) ==
@@ -765,7 +780,7 @@ UserCode ==
 Library ==
     \/ \E k \in Keys : SendWritten(k)
     \/ \E g \in Guilds : OwnedSendFails(g) \/ SendAgainNow(g)
-    \/ \E c \in Users : UserSendReturns(c) \/ UserSendRaises(c) \/ UserFinishes(c)
+    \/ \E c \in Users : UserSendReturns(c) \/ UserSendRaises(c) \/ UserFinishes(c) \/ LateSend(c)
     \/ \E i \in Evs : EvStart(i) \/ EvSendReturns(i) \/ EvSendRaises(i) \/ EvFinishes(i) \/ EvTimeout(i)
     \/ \E n \in Idx : \/ RtStart(n) \/ RtSendReturns(n) \/ RtSendRaises(n) \/ RtGetTimeout(n)
                       \/ RtNext(n) \/ RtFinish(n) \/ RtCancelled(n)
@@ -817,6 +832,8 @@ CacheMatchesDiscord == \A g \in Guilds : ~closed => (cache[g] = "absent" <=> srv
 NoRequestFromOldSession == "request outlives its session" \notin bad
 NoRequestForRemovedGuild == \A k \in Keys : req[k] # "none" => cache[GuildOf(k)] # "absent"
 NoRequestWithoutSend == \A g \in Guilds : req[g] # "dropped"
+\* Nothing is sent for a guild that the bot has left, or after the end of the client.
+NoLateSend == "send of a request that has ended" \notin bad
 NoQueryLeft == \A c \in Queriers : user[c].st = "done" => req[c] = "none"
 \* Nobody waits for a future that nothing will ever resolve.
 NoOrphan == /\ \A c \in Users : ~(user[c].st = "wait" /\ user[c].fut = "orphan")

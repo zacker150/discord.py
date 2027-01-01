@@ -855,17 +855,26 @@ class ConnectionState(Generic[ClientT]):
             raise asyncio.TimeoutError(f'The members of guild ID {guild_id} can no longer arrive')
         self._member_queries[request.nonce] = request
 
-        try:
-            # start the query operation
+        # A task of its own, because the rate limit can hold it for a minute. If the request ends meanwhile, it isn't sent.
+        async def send() -> None:
+            before_write.set(request.left.clear)  # The answer is newer than that, so it has those who have joined again
             await ws.request_chunks(
                 guild_id, query=query, limit=limit, user_ids=user_ids, presences=presences, nonce=request.nonce
             )
-            members = await utils._wait_for(request.wait(), 30.0)
+
+        request.sending = sending = asyncio.create_task(send())
+        future = request.get_future()
+        try:
+            await asyncio.wait([sending, future], return_when=asyncio.FIRST_COMPLETED)
+            if not future.done():
+                sending.result()  # Raises if the connection is closed
+            members = await utils._wait_for(future, 30.0)
         except asyncio.TimeoutError:
             _log.warning('Timed out waiting for chunks with query %r and limit %d for guild_id %d', query, limit, guild_id)
             raise
         finally:
             self._member_queries.pop(request.nonce, None)
+            sending.cancel()  # If it has just failed, asyncio doesn't log that as an error nobody saw
 
         if not request.complete:
             # An incomplete result would look as if the other members didn't exist

@@ -23,6 +23,11 @@ from aiohttp import web
 from multidict import CIMultiDict, CIMultiDictProxy
 from yarl import URL
 
+if sys.version_info >= (3, 11):
+    import asyncio as async_timeout
+else:
+    import async_timeout
+
 from fakes import payloads
 from fakes.messages import ARRIVALS
 
@@ -1124,11 +1129,6 @@ class Wire:
         if self.check:
             self.check(exc)
 
-    async def take(self):
-        item = await self.messages.get()
-        self.reading = False  # Before Python 3.12 wait_for() passes the item on later. Until then it isn't handled.
-        return item
-
     async def receive(self, timeout=None):
         if self.messages.empty():
             if self.closed:
@@ -1136,7 +1136,9 @@ class Wire:
             self.reading = True
             self.changed.set()
             try:
-                item = await (self.take() if timeout is None else asyncio.wait_for(self.take(), timeout))
+                # As in aiohttp. Before Python 3.12 wait_for() passes the item on later, and can swallow a cancellation.
+                async with async_timeout.timeout(timeout):
+                    item = await self.messages.get()
             finally:
                 self.reading = False
         else:
