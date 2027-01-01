@@ -532,7 +532,7 @@ All PUT, PATCH and DELETE routes of `discord/http.py` were checked. Two are not 
 
 | Request | Why |
 |---|---|
-| `PATCH /guilds/{id}/scheduled-events/{id}` with a `status` | An event can be started, ended or cancelled once. Discord would refuse the second time. |
+| `PATCH /guilds/{id}/scheduled-events/{id}` with the `status` completed or canceled | Discord refuses to end an event a second time (403, code 180000). The same is assumed for cancelling it. Starting one twice works. |
 | `PATCH /guilds/{id}` with an `owner_id` | The bot isn't the owner any more after the first time. |
 
 These are repeated, and the second time has an effect that can be seen:
@@ -541,6 +541,8 @@ These are repeated, and the second time has an effect that can be seen:
   could mean something else, such as a channel that is gone. The same happens after a 5xx, and if aiohttp repeats the
   request by itself, which it does once for GET, PUT and DELETE. The client can't see that one.
 - New tags of a forum, new prompts of the onboarding and new files of a message get other IDs. They are there once.
+- Pins, reactions, a new name of a thread and joining a thread leave no second trace, such as another system message. This was
+  measured by sending each of them twice, see [discord-behaviour.md](../discord-behaviour.md#rest).
 - A change that somebody else makes between the two tries is overwritten.
 
 #### The model

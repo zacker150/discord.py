@@ -227,7 +227,9 @@ async def test_methods(method, tries):
 
 SECOND_TIME = {
     'rename an event': (lambda http: http.edit_scheduled_event(1, 2, name='x'), 5),
-    'start an event': (lambda http: http.edit_scheduled_event(1, 2, name='x', status=2), 1),
+    'start an event': (lambda http: http.edit_scheduled_event(1, 2, name='x', status=2), 5),
+    'end an event': (lambda http: http.edit_scheduled_event(1, 2, name='x', status=3), 1),
+    'cancel an event': (lambda http: http.edit_scheduled_event(1, 2, name='x', status=4), 1),
     'rename a server': (lambda http: http.edit_guild(1, name='x'), 5),
     'give a server away': (lambda http: http.edit_guild(1, name='x', owner_id=3), 1),
 }
@@ -236,7 +238,7 @@ SECOND_TIME = {
 @pytest.mark.parametrize('make, tries', SECOND_TIME.values(), ids=SECOND_TIME)
 @clock.fake_clock
 async def test_edits_that_discord_refuses_the_second_time(make, tries):
-    """An event can't be started twice, and only its owner can give a server away. A second try would say that it failed."""
+    """An event can't be ended twice, and only its owner can give a server away. A second try would say that it failed."""
     assert await tries_after_a_loss(make) == tries
 
 
