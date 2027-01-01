@@ -111,8 +111,8 @@ async def call(kind, faults):
         result, made = await outcome(d.thread()), len(d.threads.made)
     requests = d.rest.requests
     assert all((r.body, r.files) == (requests[0].body, requests[0].files) for r in requests)  # the nonce, and the whole file
-    # aiohttp can read a file in another thread, which takes a moment
-    return result, made, len(requests), pytest.approx(asyncio.get_running_loop().time() - began, abs=0.01)
+    # Some versions of aiohttp read a file in another thread. The fake clock goes on meanwhile. All pauses are whole seconds.
+    return result, made, len(requests), pytest.approx(asyncio.get_running_loop().time() - began, abs=0.5)
 
 
 def expected(kind, faults):
@@ -423,6 +423,16 @@ async def test_time_limit_is_only_for_a_message_that_may_be_there():
     d.rest.plans.append(Fault('drop', after=True))
     await d.edit(message)
     assert d.files() == ['b.txt', 'new.txt'] and len(d.rest.requests) == 3
+
+
+@clock.fake_clock
+async def test_next_try_gets_no_reply():
+    """Only a message has a time limit, so only there a timeout is the end of that, and the bot gets the first error."""
+    d = Discord()
+    message = await d.send()
+    for make, error in ((lambda: d.send(nonce=8), 'ServerDisconnectedError'), (lambda: d.edit(message), 'TimeoutError')):
+        d.rest.plans.extend([Fault('drop'), Fault(asyncio.TimeoutError())])
+        assert await outcome(make()) == error
 
 
 @clock.fake_clock
