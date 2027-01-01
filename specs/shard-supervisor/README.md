@@ -6,7 +6,9 @@ checker, tries every order in which the tasks, the user, Discord and the network
 The library at commit `6a4a72e4` has 27 bugs. The model finds 26 of them, and all 27 were reproduced with the real library.
 With the fixes described [below](#fixes), TLC finds no error within the limits listed under [Results](#results).
 
-The library here has all of these fixes.
+Two more came up [later](#found-later).
+
+The library here has all of these fixes except those for `OldDiscoveryCounts` and `LatePresence`.
 
 The fixes build on those of the [gateway client model](#the-gateway-fixes).
 
@@ -25,10 +27,12 @@ The fixes build on those of the [gateway client model](#the-gateway-fixes).
 | Part of the model | Code in `discord/shard.py` |
 | --- | --- |
 | `LaunchOk`, `LaunchFails`, `LaunchRetries` | `launch_shards`, `launch_shard` |
+| `Discovered`, `DiscoveryFails` | `launch_shards`, if no `shard_count` was given: Discord says how many shards to use |
 | `SupTakesEvent`, `SupLocks`, `SupStopsWaiting`, `SupClosed`, `SupWaited`, `CancelConnect` | the loop in `connect` |
 | `AttemptOk`, `AttemptErrors`, `AttemptDropped`, `AttemptAfterClose`, `AttemptBackoffEnds` | `Shard.reidentify`, `Shard.reconnect`, `Shard._handle_disconnect` |
 | `SocketFails`, `SocketGone`, `WorkerLoops`, `LogsIn`, `BackoffEnds` | `Shard.worker` |
 | `UserCalls`, `UserLocks`, `UserShuts`, `UserDisconnected`, `UserCancelled` | `ShardInfo.disconnect`, `reconnect`, `connect` |
+| `ChangeStarts`, `ChangeSent`, `ChangeStops` | `AutoShardedClient.change_presence` |
 | `UserCloses`, `ExitCloses`, `CloseShards`, `CloseRaises`, `CloseWaitsForItself`, `CloseHttp`, `CloseEnds`, `CancelClose` | `close`, and `Client.__aexit__` |
 | `Reopens` | `Client.clear` at any moment after `close()` was called, then `start` |
 | `HeartbeatTimeout` | `KeepAliveHandler.run`, which closes a socket that nobody reads, unless the heartbeat [was stopped](#assumptions-that-tlc-doesnt-check) |
@@ -36,6 +40,9 @@ The fixes build on those of the [gateway client model](#the-gateway-fixes).
 Everything here runs on one event loop thread. So an action runs from one `await` that really suspends to the next. The
 constant `Fixed` names the bugs that are treated as fixed: `{}` is the library at commit `6a4a72e4`, and all of them is the
 library with the fixes. One WebSocket connection is a single step here: the gateway client model covers its inside.
+
+Two constants switch on parts that most configs leave out. `Auto` lets the client ask Discord for the number of shards, and
+`Changers` are tasks that each call `change_presence()` once, for one shard or for all.
 
 ## Properties
 
@@ -57,6 +64,8 @@ library with the fixes. One WebSocket connection is a single step here: the gate
 | `NobodyWaitsForAnothersBackoff` | The supervisor never sleeps for one shard while another needs it, nor after `close()` is done. |
 | `OldConnectIsQuiet` | A `connect()` from before `clear()` doesn't touch the reopened client. |
 | `OldShardIsQuiet` | Nor does a `ShardInfo` from before `clear()`. |
+| `CountIsLaunched` | `shard_count` is the number of shards that the client launches. The client uses it to find the shard of a guild. |
+| `PresenceIsCurrent` | When no `change_presence()` is under way, `guild.me` shows the presence that Discord has. |
 | `OpenClientWorks` | A client that nobody closed keeps its HTTP session. |
 | `NothingLeftOpen` | When the client is closed and all calls have ended, the library has closed every socket. |
 | `BoundsAreEnough`, `TypeOK` | Checks on the model itself: it never runs out of ids, and its variables make sense. |
@@ -136,6 +145,15 @@ Resume](https://docs.discord.com/developers/events/gateway#preparing-to-resume))
 Reopening after `close()` has finished works only with the gateway fixes. So `OldOpeningSurvives` and `OldShardSurvives` can't be
 reached at that commit: another bug hides them.
 
+### Found later
+
+They have configs and tests like the others.
+
+| Bug | What happens | Where | Trigger | Property | Severity |
+| --- | --- | --- | --- | --- | --- |
+| `OldDiscoveryCounts` | `shard_count` isn't the number of shards that run. The client then takes the wrong shard for a guild, or finds none, for example to join a voice channel or to load members. | `launch_shards` | No `shard_count` is given. The client is closed, cleared and started again while it asks Discord for the number. Discord's recommendation changes in between. | `CountIsLaunched` | low |
+| `LatePresence` | `guild.me` shows an older presence than the one that Discord has. | `change_presence` | `change_presence()` for all shards waits at one of them, for up to a minute, because of the limit on sending. Meanwhile a shard that it has already done gets another presence or a new session, or the client is reopened. | `PresenceIsCurrent` | low |
+
 ## Fixes
 
 The model's `Is(...)` branches describe exactly these.
@@ -169,6 +187,8 @@ The model's `Is(...)` branches describe exactly these.
 | `ReturnsWhileClosing` | `connect()` waits for the closing before it returns, unless the closing itself called it. |
 | `ClearDuringClose` | `clear()` raises `ClientException` while the closing runs, and changes nothing. The gateway fixes already do that. |
 | `PresenceDuringLaunch` | Iterate over a copy. Change `guild.me` only in the guilds of the shards that got the presence. |
+| `OldDiscoveryCounts` | Store the number only if this opening of the client hasn't been closed. |
+| `LatePresence` | Change `guild.me` after each shard instead of once after the last. |
 | `CloseWaitsForItself` | `close()` returns at once if the closing task itself calls it. |
 | `LockWaitIgnoresClose` | `close()` cancels the supervisor's wait for the lock. |
 | `PauseCutShort` | The fix for `StaleEvent` covers it: only the newest event counts. |
@@ -287,6 +307,9 @@ python repro/stress.py 60      (random failures and user calls on the library he
 | `ReopenSafety.cfg` | the same with 1 user call, safety only | no error | 1,379,428 (all) | 1 min 3 s |
 | `TwoUsersSafety.cfg` | all fixed, 1 shard, 2 user calls, safety only | no error | 23,978 (all) | 5 s |
 | `TwoShardsSafety.cfg` | all fixed, 2 shards, 1 user call, safety only | no error | 527,408 (all) | 24 s |
+| `Discovery.cfg` | all fixed, Discord says 1 or 2 shards, close, clear and start again, as long as the number can change; safety only | no error | 43,230 (all) | 19 s |
+| `Presence.cfg` | all fixed, 2 shards, 2 calls of `change_presence()`, safety only | no error | 2,885,840 (all) | 8 min 46 s |
+| `PresenceReopen.cfg` | all fixed, 1 shard, 2 calls of `change_presence()`, close, clear and start again, safety only | no error | 2,476,680 (all) | 8 min 31 s |
 | `UserCallsHang.cfg` | all fixed, 1 shard, 1 user call that may stop forever; only liveness | no error | 5,970 (all) | 9 s |
 | `Coverage.cfg` | nothing fixed, 1 shard, 1 user call, checks only `TypeOK` | no error | 1,451,365 (all) | 46 s |
 | `AsWritten.cfg` | nothing fixed, 2 shards, 1 user call | `FailuresArePaced` fails | 22 | 5 s |
@@ -319,6 +342,9 @@ python repro/stress.py 60      (random failures and user calls on the library he
 | `SocketOpenedDuringClose.cfg` | all but this one | `NothingLeftOpen` fails | 280 | 5 s |
 | `StaleEvent.cfg` | all but this one | `DisconnectSticks` fails | 11,785 | 6 s |
 | `SwallowedCancel.cfg` | all but this one | `CancelEndsConnect` fails | 968 | 5 s |
+| `OldDiscoveryCounts.cfg` | all but this one | `CountIsLaunched` fails | 2,582 | 7 s |
+| `LatePresence.cfg` | all but this one, 2 calls | `PresenceIsCurrent` fails | 17,703 | 14 s |
+| `LatePresenceReopen.cfg` | all but this one, 1 call, close, clear and start again | `PresenceIsCurrent` fails | 33,844 | 15 s |
 | `BreaksBoundsAreEnough.cfg` | nothing fixed | `BoundsAreEnough` fails | 255,268 | 15 s |
 | `BreaksCloseCalledOnce.cfg` | nothing fixed | `CloseCalledOnce` fails | 464 | 5 s |
 | `BreaksFatalErrorsEndConnect.cfg` | all but `QueueStarvation` | `FatalErrorsEndConnect` fails | 49,367 | 20 s |
@@ -327,13 +353,14 @@ python repro/stress.py 60      (random failures and user calls on the library he
 | `BreaksUserCallsEnd.cfg` | all fixed, but a lock need not ever be handed out | `UserCallsEnd` fails | 5,970 | 7 s |
 
 "(all)" means that TLC visited every state the model can reach. For `Coverage.cfg`, that is every state in which no shard has
-run out of ids. A run that breaks an invariant stops there, so its number of states varies a little. The runs without an
+run out of ids. For `Discovery.cfg`, it is every state in which `shard_count` isn't known or a `connect()` still asks for it. TLC
+checks the next state after these too, but doesn't count it or go on from it. A run that breaks an invariant stops there, so its number of states varies a little. The runs without an
 error had four workers and the others two, on a busy PC. In `Reopen.cfg` and `ReopenCloses.cfg`, nearly all the time goes into
 liveness.
 
 **Every action is taken.** `Coverage.cfg` takes all but six. `SupLocks`, `SupStopsWaiting`, `UserLocks` and `SupWaited`
 only exist as fixes and are taken in `ShardSupervisor.cfg`. `Reopens` is taken in `Reopen.cfg`, and `CloseWaitsForItself`
-in the config of that name. With everything fixed, `AttemptBackoffEnds`, `SocketGone`, `CloseRaises`,
+in the config of that name. The steps of `Auto` and `Changers` are taken in `Discovery.cfg` and `Presence.cfg`. With everything fixed, `AttemptBackoffEnds`, `SocketGone`, `CloseRaises`,
 `CloseWaitsForItself` and `UserShuts` can't happen: they are parts of bugs.
 
 **Every property can fail.** Each one is broken by a bug's config or by a `Breaks...` config, except `TypeOK`. That one
@@ -348,6 +375,9 @@ caught that way. Then the action is never taken, which the run with `-coverage 1
 - *Openings.* Two. With two, liveness is checked without user calls and only for `ShardsComeBack` and `CloseEndsConnect`.
 - *Sockets and workers.* With everything fixed, four socket ids and two worker slots per shard are always enough:
   `BoundsAreEnough` holds. Without the fixes sockets leak without end (`OrphanConnection`), so no number is enough there.
+- *Number of shards.* `Discovery.cfg` stops once the number can't change any more. Two shards, close, clear and start again were
+  not searched completely beyond that.
+- *Presence.* With two shards, `change_presence()` is checked in one opening. With a second opening, only one shard was tried.
 - *Launch retries.* Two nested calls stand for the recursion limit in `LaunchRecursion`.
 
 **The real library.** `tests/test_shard_supervisor.py` runs real sharded clients against a fake Discord on 127.0.0.1
@@ -430,6 +460,7 @@ These happen with the fixes. Unless it says otherwise, they happen without them,
 
 ## Left out
 
+- The [limit on sending](../gateway-limiter/README.md), which has a model of its own. Here a send takes any time.
 - What happens inside one connection (the gateway client model), and READY and member chunking (`state.py`).
 - Real time. A pause is a state that ends some time later, so TLC can't tell 5 s from 1024 s.
 - Python before 3.12, where `wait_for` runs `from_client` in a task of its own. Only the tests cover that.
