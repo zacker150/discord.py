@@ -25,7 +25,7 @@ DEALINGS IN THE SOFTWARE.
 from __future__ import annotations
 
 from typing import Any, Optional, TYPE_CHECKING, List
-from .utils import parse_time, _bytes_to_base64_data, MISSING, deprecated
+from .utils import parse_time, MISSING
 from .guild import Guild
 
 # fmt: off
@@ -163,55 +163,6 @@ class Template:
             f'<Template code={self.code!r} uses={self.uses} name={self.name!r}'
             f' creator={self.creator!r} source_guild={self.source_guild!r} is_dirty={self.is_dirty}>'
         )
-
-    @deprecated()
-    async def create_guild(self, name: str, icon: bytes = MISSING) -> Guild:
-        """|coro|
-
-        Creates a :class:`.Guild` using the template through the legacy API.
-
-        Discord ended guild creation for ordinary bot applications on July 15, 2025.
-        See `Discord's guild creation notice <https://docs.discord.com/developers/change-log#deprecating-guild-creation-by-apps>`_.
-        The current bot API reference documents template management but omits
-        the endpoint for creating a guild from a template.
-
-        .. versionchanged:: 2.0
-            The ``region`` parameter has been removed.
-
-        .. versionchanged:: 2.0
-            This function will now raise :exc:`ValueError` instead of
-            ``InvalidArgument``.
-
-        .. deprecated:: 2.6
-            This function is deprecated and will be removed in a future version.
-
-        Parameters
-        ----------
-        name: :class:`str`
-            The name of the guild.
-        icon: :class:`bytes`
-            The :term:`py:bytes-like object` representing the icon. See :meth:`.ClientUser.edit`
-            for more details on what is expected.
-
-        Raises
-        ------
-        HTTPException
-            Guild creation failed.
-        ValueError
-            Invalid icon image format given. Must be PNG or JPG.
-
-        Returns
-        -------
-        :class:`.Guild`
-            The guild created. This is not the same guild that is
-            added to cache.
-        """
-        base64_icon = None
-        if icon is not MISSING:
-            base64_icon = _bytes_to_base64_data(icon)
-
-        data = await self._state.http.create_from_template(self.code, name, base64_icon)
-        return Guild(data=data, state=self._state)
 
     async def sync(self) -> Template:
         """|coro|

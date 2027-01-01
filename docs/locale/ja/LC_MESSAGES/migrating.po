@@ -1648,12 +1648,12 @@ msgid ":meth:`Guild.create_custom_emoji`"
 msgstr ":meth:`Guild.create_custom_emoji`"
 
 #: ../../migrating.rst:925
-msgid ":meth:`Client.create_guild`"
-msgstr ":meth:`Client.create_guild`"
+msgid "``Client.create_guild``"
+msgstr "``Client.create_guild``"
 
 #: ../../migrating.rst:926
-msgid ":meth:`Template.create_guild`"
-msgstr ":meth:`Template.create_guild`"
+msgid "``Template.create_guild``"
+msgstr "``Template.create_guild``"
 
 #: ../../migrating.rst:927
 msgid ":meth:`StageChannel.create_instance`"
@@ -2001,8 +2001,8 @@ msgid "Parameters in :meth:`Reaction.users`"
 msgstr ":meth:`Reaction.users` の引数"
 
 #: ../../migrating.rst:1068
-msgid "Parameters in :meth:`Client.create_guild`"
-msgstr ":meth:`Client.create_guild` の引数"
+msgid "Parameters in ``Client.create_guild``"
+msgstr "``Client.create_guild`` の引数"
 
 #: ../../migrating.rst:1069
 msgid "``permissions``, ``guild``, ``redirect_uri``, and ``scopes`` parameters in :func:`utils.oauth_url`"
@@ -2031,8 +2031,8 @@ msgid "``check`` in :meth:`TextChannel.purge`"
 msgstr ":meth:`TextChannel.purge` の ``check``"
 
 #: ../../migrating.rst:1078
-msgid "``icon`` and ``code`` in :meth:`Client.create_guild`"
-msgstr ":meth:`Client.create_guild` の ``icon`` と ``code``"
+msgid "``icon`` and ``code`` in ``Client.create_guild``"
+msgstr "``Client.create_guild`` の ``icon`` と ``code``"
 
 #: ../../migrating.rst:1079
 msgid "``roles`` in :meth:`Emoji.edit`"
@@ -2087,8 +2087,8 @@ msgid "``position`` in :meth:`Role.edit`"
 msgstr ":meth:`Role.edit` の ``position``"
 
 #: ../../migrating.rst:1092
-msgid "``icon`` in :meth:`Template.create_guild`"
-msgstr ":meth:`Template.create_guild` の ``icon``"
+msgid "``icon`` in ``Template.create_guild``"
+msgstr "``Template.create_guild`` の ``icon``"
 
 #: ../../migrating.rst:1093
 msgid "``name`` in :meth:`Template.edit`"
@@ -2345,12 +2345,12 @@ msgid "This has been marked deprecated by Discord and it was usually more or les
 msgstr "これはDiscordより非推奨とされていて、また追加されたペースが速いため多くの場合で反映するのが遅れていました。"
 
 #: ../../migrating.rst:1204
-msgid "``region`` parameter from :meth:`Client.create_guild`"
-msgstr ":meth:`Client.create_guild` の ``region`` パラメータ"
+msgid "``region`` parameter from ``Client.create_guild``"
+msgstr "``Client.create_guild`` の ``region`` パラメータ"
 
 #: ../../migrating.rst:1205
-msgid "``region`` parameter from :meth:`Template.create_guild`"
-msgstr ":meth:`Template.create_guild` の ``region`` パラメータ"
+msgid "``region`` parameter from ``Template.create_guild``"
+msgstr "``Template.create_guild`` の ``region`` パラメータ"
 
 #: ../../migrating.rst:1206
 msgid "``region`` parameter from :meth:`Guild.edit`"
