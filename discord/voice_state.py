@@ -1238,6 +1238,10 @@ class VoiceConnectionState:
             await asyncio.sleep(retry)
             await self._wait_for_gateway()
             await self.disconnect(cleanup=False)
+            if not self._gateway_is_away():
+                # The leave may have been the last that we may send for now. But if the gateway is gone, the leave may be lost. The
+                # join fails as well then, and we try both again. A join alone would bring no voice server.
+                await self._wait_for_gateway()
             try:
                 await self._connect(
                     reconnect=True,

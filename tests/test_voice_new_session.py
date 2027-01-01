@@ -685,6 +685,86 @@ async def test_a_first_join_that_waits_for_the_send_limit_times_out(world):
     limiter.remaining = limiter.max
 
 
+async def left(world, client):
+    """The voice connection of a call fails. Its leave is the last that the client may send in this minute. Returns the limiter."""
+    limiter = client._get_websocket(GUILD)._rate_limiter
+    limiter.remaining, limiter.window = 1, time.time()
+    world.links[-1].end(4006)
+    await until(lambda: len(world.ops) == 2, 'the leave')
+    await settle()
+    assert limiter.is_ratelimited() and [op[1] for op in world.ops] == [A, None]
+    assert len(world.errors) == 1 and 'Disconnected from voice... Reconnecting.' in world.errors[0]
+    world.errors.clear()
+    return limiter
+
+
+@pytest.mark.asyncio
+async def test_a_reconnecting_call_waits_for_the_send_limit_outside_of_its_timeout(world):
+    client = world.client()
+    voice = await world.joined(client, cls=VoiceClient, timeout=5)
+    limiter = await left(world, client)
+    for _ in range(3):
+        clock.skip(5)
+        await asyncio.sleep(0.03)
+    assert client.voice_clients == [voice] and len(world.ops) == 2
+    limiter.remaining = limiter.max
+    await world.back(voice)
+    assert [op[1] for op in world.ops] == [A, None, A]  # After a timeout, it would leave once more.
+
+
+@pytest.mark.asyncio
+async def test_a_new_session_while_a_reconnecting_call_waits_for_the_send_limit(world):
+    client = world.client()
+    voice = await world.joined(client, cls=VoiceClient, timeout=5)
+    await left(world, client)
+    await world.new_session()  # Its connection has a limit of its own.
+    await world.back(voice)
+    assert [op[1] for op in world.ops] == [A, None, A]
+
+
+@pytest.mark.asyncio
+async def test_a_reconnecting_call_whose_leave_could_not_be_sent_leaves_again(world):
+    """The gateway connection breaks, too, and the session goes on. Joining the same channel again would bring no voice server."""
+    client = world.client()
+    voice = await world.joined(client, cls=VoiceClient, timeout=5)
+    ws = client.ws
+
+    async def broken(*args):
+        world.plan.refuse = 503
+        await world.connection(GUILD).abort()
+        while ws.open:
+            await asyncio.sleep(0)
+        raise ConnectionResetError('Cannot write to closing transport')
+
+    ws.voice_state = broken
+    world.delay = 0.05
+    world.links[-1].end(4006)
+    await until(lambda: world.plan.refuse, 'the leave')
+    await asyncio.sleep(0.2)
+    world.plan.refuse = None
+    await world.back(voice)
+    assert client.ws is not ws and [op[1] for op in world.ops] == [A, None, A]
+    world.errors.clear()
+
+
+@pytest.mark.parametrize('ending', ['disconnect', 'close'])
+@pytest.mark.asyncio
+async def test_a_reconnecting_call_that_waits_for_the_send_limit_can_end(world, ending):
+    """It stops at once, and joins no more. It asks to leave first, and that has to wait for the limit as well."""
+    client = world.client()
+    voice = await world.joined(client, cls=VoiceClient, timeout=5)
+    await left(world, client)
+    call = asyncio.create_task(getattr(voice if ending == 'disconnect' else client, ending)())
+    await settle()
+    assert voice._runner_ended() and not call.done() and len(world.ops) == 2
+    clock.skip(60)
+    await until(lambda: len(world.ops) == 3, 'the second leave')
+    await settle()
+    clock.skip(5)  # Discord doesn't answer that one.
+    await ended(call, f'{ending}()')
+    assert client.voice_clients == [] and [op[1] for op in world.ops] == [A, None, None]
+
+
 # The call ends
 
 
