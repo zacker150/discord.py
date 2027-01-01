@@ -27,6 +27,7 @@ CONSTANTS
     Users,
     Waiting,    \* The users for whom the app calls `await modal.wait()` after send_modal. Subset of Users.
     MaxSends,   \* How many times the app calls send_modal.
+    OneAtATime, \* A user opens a form only when they have no other one on the way or on screen.
     Fixed,      \* Names of the bugs treated as fixed.
     Mutant      \* A mistake made on purpose, to see a property fail. "" is none.
 CONSTANTS
@@ -45,7 +46,8 @@ VARIABLES
     kept,       \* The modals that `_modals` keeps alive in the fix. Today, `table` does that.
     finished,   \* finished[f]: what `is_finished()` returns.
     future,     \* future[f]: `__stopped` exists. Today it is needed to finish.
-    request,    \* request[f][u]: f's last send_modal to u: "none", "sent", "applied", "done", "failed".
+    request,    \* request[f][u]: f's last send_modal to u: "none", "sent", "applied", "done", "failed" (Discord
+                \* refused it), or "lost" (it raised, and Discord may have opened the form).
     open,       \* open[u]: the form on u's screen. Discord shows one at a time.
     inbox,      \* inbox[u]: a submission by u that the bot hasn't handled.
     running,    \* running[f]: `on_submit` is running.
@@ -110,12 +112,13 @@ Add(f) ==
 
 \* InteractionResponse.send_modal, up to the request. It answers a click or command of the user, who
 \* can't click anything while a form is on screen. The gateway delivers a user's actions in order.
+\* Without OneAtATime, two commands of the user run at the same time, and both answer with a form.
 \* One modal object may be sent to several users.
 Send(f, u) ==
     /\ n < MaxSends /\ n' = n + 1
     /\ ~ended[f] \/ f \in Imported
-    /\ open[u] = None /\ inbox[u] = None
-    /\ \A g \in Modals : ~InFlight(g, u)
+    /\ OneAtATime => open[u] = None /\ inbox[u] = None /\ \A g \in Modals : ~InFlight(g, u)
+    /\ ~InFlight(f, u)
     /\ request' = [request EXCEPT ![f][u] = "sent"]
     /\ UNCHANGED <<table, storedAt, kept, finished, future, open, inbox, running, waiter, ended, ghosts>>
 
@@ -136,10 +139,19 @@ Answer(f, u) ==
     /\ waiter' = [waiter EXCEPT ![f][u] = IF @ = "returned" THEN "no" ELSE @]
     /\ UNCHANGED <<future, open, inbox, running, handled, added, everyone, n>>
 
-\* The request raises. The bot can't know whether the form opened.
-Raise(f, u) ==
-    /\ InFlight(f, u) /\ request' = [request EXCEPT ![f][u] = "failed"]
+\* The request raises, because Discord refused the form.
+Refuse(f, u) ==
+    /\ request[f][u] = "sent" /\ request' = [request EXCEPT ![f][u] = "failed"]
     /\ UNCHANGED <<table, storedAt, kept, finished, future, open, inbox, running, waiter, ended, ghosts, n>>
+
+\* The request raises, and the bot can't know whether the form opened: the connection broke, Discord answered
+\* with a server error, or the task was cancelled. The fix stores the modal as after an answer.
+Lose(f, u) ==
+    /\ InFlight(f, u) /\ request' = [request EXCEPT ![f][u] = "lost"]
+    /\ IF Fix("LostFormReply") /\ (~finished[f] \/ Reusable(f))
+       THEN Store(f, u)
+       ELSE UNCHANGED <<table, storedAt, kept, finished, ended>>
+    /\ UNCHANGED <<future, open, inbox, running, waiter, ghosts, n>>
 
 \* `await modal.wait()`, after the answer.
 Wait(f, u) ==
@@ -204,7 +216,8 @@ End(f) ==
     /\ UNCHANGED <<future, request, open, inbox, running, handled, added, n>>
 
 Next ==
-    \/ \E f \in Modals, u \in Users : Send(f, u) \/ Apply(f, u) \/ Answer(f, u) \/ Raise(f, u) \/ Wait(f, u)
+    \/ \E f \in Modals, u \in Users : 
+        Send(f, u) \/ Apply(f, u) \/ Answer(f, u) \/ Refuse(f, u) \/ Lose(f, u) \/ Wait(f, u)
     \/ \E f \in Modals : Add(f) \/ FinishSubmit(f) \/ End(f)
     \/ \E u \in Users : Close(u) \/ Submit(u) \/ Dispatch(u)
 
@@ -238,6 +251,10 @@ Forms(u) == {open[u], inbox[u]} \ {None}
 \* going again once it was sent again, to whomever, also for users who had it open before.
 SubmissionReachesModal == \A u \in Users : \A f \in Forms(u) \ {Old} :
     ~ended[f] /\ request[f][u] = "done" => Lookup(u) = f
+
+\* The same after a send_modal that raised, if the form may have opened all the same.
+LostFormReachesModal == \A u \in Users : \A f \in Forms(u) \ {Old} :
+    ~ended[f] /\ request[f][u] = "lost" => Lookup(u) = f
 
 \* The submission of an old form reaches the modal that was added for everyone.
 OldFormReachesEveryone == \A u \in Users : Old \in Forms(u) /\ everyone # None => Lookup(u) = everyone

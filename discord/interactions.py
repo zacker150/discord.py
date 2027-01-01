@@ -1318,7 +1318,8 @@ class InteractionResponse(Generic[ClientT]):
         Raises
         -------
         HTTPException
-            Sending the modal failed.
+            Sending the modal failed. The user may have the modal open all the same, so it
+            listens for a submission, unless it is certain that Discord refused it.
         InteractionResponded
             This interaction has already been responded to before.
 
@@ -1331,9 +1332,17 @@ class InteractionResponse(Generic[ClientT]):
             raise InteractionResponded(self._parent)
 
         params = interaction_response_params(InteractionResponseType.modal.value, modal.to_dict())
-        response = await self._respond(InteractionResponseType.modal, params)
-        if modal._reusable or not modal.is_finished():
-            self._parent._state.store_modal(modal, self._parent.user.id)
+        refused = False
+        try:
+            response = await self._respond(InteractionResponseType.modal, params)
+        except HTTPException as e:
+            refused = e.status < 500 and not e._unclear
+            raise
+        finally:
+            # Without a clear answer, the user may have the modal open. An older one with the same custom_id must not
+            # get its submission. The user can't have that open, since they did something else after it.
+            if not refused and (modal._reusable or not modal.is_finished()):
+                self._parent._state.store_modal(modal, self._parent.user.id)
 
         return InteractionCallbackResponse(
             data=response,

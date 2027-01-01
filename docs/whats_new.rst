@@ -117,6 +117,11 @@ Views and modals:
 - Behavior change: :meth:`Webhook.send` waits until Discord has saved the message if its
   view has buttons or menus, and raises :exc:`HTTPException` if Discord couldn't save it.
   Without ``wait=True`` it still returns ``None``.
+- Give a submission to the right modal if :meth:`InteractionResponse.send_modal` raised
+  although the user got the modal, for example because the connection broke. If the user
+  had closed an older modal with the same ``custom_id`` before, that one got the text.
+- Behavior change: after such an error, the modal listens for its submission and its
+  ``timeout`` runs, unless it is certain that Discord refused it.
 - Forget all messages of a view when it ends, not only the last one.
 - Keep dynamic items when a view with them ends, if another view has them or they were
   added with :meth:`Client.add_dynamic_items`. They stopped working.
