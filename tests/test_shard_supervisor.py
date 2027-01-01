@@ -122,7 +122,8 @@ class World:
         logger, handler = logging.getLogger('discord'), _Errors(self.errors)
         logger.addHandler(handler)
         try:
-            async with Server(self.gateway) as self.server, http.server(http.Rest(gateways=[self.gateway])):
+            self.rest = http.Rest(gateways=[self.gateway])
+            async with Server(self.gateway) as self.server, http.server(self.rest):
                 try:
                     yield self
                 finally:
@@ -1767,6 +1768,60 @@ async def test_change_presence_that_fails_at_a_shard_updates_the_guilds_of_those
     await until(lambda: live(world, 0)[0].conn.data(PRESENCE), 'the presence of shard 0')
     assert live(world, 2)[0].conn.data(PRESENCE) == []
     await closed(client, task)
+
+
+# OldDiscoveryCounts: an old connect() gives the reopened client another number of shards
+
+
+async def asking(world, client):
+    """The client has asked how many shards to use. It gets the answer once the gate opens."""
+    ask, gate = client.http.get_bot_gateway, world.gate()
+
+    async def ask_slowly():
+        client.http.get_bot_gateway = ask
+        reply = await ask()
+        await gate.wait()
+        return reply
+
+    client.http.get_bot_gateway = ask_slowly
+    task = world.start(client)
+    await gate.reached()
+    return task, gate
+
+
+@pytest.mark.asyncio
+async def test_number_of_shards_after_close_is_ignored(world):
+    client = world.client(Bot)
+    old, gate = await asking(world, client)
+    await ended(asyncio.create_task(client.close()), 'close()')
+    gate.set()
+    await ended(old, 'start() to end')
+    assert client.shard_count is None
+    client.clear()
+
+    world.rest.shards = 2
+    new = await world.connected(client)
+    assert sorted(client.shards) == [0, 1]
+    await closed(client, new)
+
+
+@pytest.mark.asyncio
+async def test_number_of_shards_from_before_clear_is_ignored(world):
+    client = world.client(Bot, intents=discord.Intents(guilds=True))
+    old, gate = await asking(world, client)
+    await ended(asyncio.create_task(client.close()), 'close()')
+    client.clear()
+
+    world.rest.shards = 2
+    new = await world.connected(client)
+    gate.set()
+    await ended(old, 'the old start() to end')
+    assert (client.shard_count, client._connection.shard_count) == (2, 2)
+    assert sorted(client.shards) == list(client._connection.shard_ids) == [0, 1]
+    await client.change_presence(shard_id=1, status=discord.Status.idle)
+    guild = await guild_of(world, client, 1)
+    assert client._get_websocket(guild.id) is client._get_websocket(shard_id=1)
+    await closed(client, new)
 
 
 # What has to stay as it is

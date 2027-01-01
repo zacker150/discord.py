@@ -568,7 +568,11 @@ class AutoShardedClient(Client):
 
         if self.shard_count is None:
             self.shard_count: int
-            self.shard_count, gateway_url, _session_start_limit = await self.http.get_bot_gateway()
+            shard_count, gateway_url, _session_start_limit = await self.http.get_bot_gateway()
+            if closing.started:
+                # clear() can have reopened the client since, and that may have another number of shards
+                return
+            self.shard_count = shard_count
             gateway = yarl.URL(gateway_url)
         else:
             gateway = DiscordWebSocket.DEFAULT_GATEWAY
