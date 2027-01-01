@@ -14,6 +14,13 @@ in specific versions.
 Fork
 ----
 
+Removed:
+
+- Breaking change: ``Client.create_guild`` and ``Template.create_guild`` are gone. Discord
+  `ended the creation of guilds by bots <https://docs.discord.com/developers/change-log#deprecating-guild-creation-by-apps>`_
+  on July 15, 2025. To get a new guild, a user has to create it and
+  invite the bot.
+
 Messages:
 
 - Behavior change: :class:`AllowedMentions` sends each user or role ID once,
@@ -2101,7 +2108,7 @@ New Features
 - Add support for guild templates (:issue:`2652`)
     - This adds :class:`Template` to read a template's information.
     - :meth:`Client.fetch_template` can be used to fetch a template's information from the API.
-    - :meth:`Client.create_guild` can now take an optional template to base the creation from.
+    - ``Client.create_guild`` can now take an optional template to base the creation from.
     - Note that fetching a guild's template is currently restricted for bot accounts.
 
 - Add support for guild integrations (:issue:`2051`, :issue:`1083`)
