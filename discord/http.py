@@ -2541,8 +2541,8 @@ class HTTPClient:
             ),
             json=payload,
             reason=reason,
-            # An event can't be started, ended or cancelled twice
-            is_repeatable='status' not in payload,
+            # Discord refuses to end an event twice, and a cancelled one is over too. Starting it twice is fine
+            is_repeatable=payload.get('status') not in (3, 4),
         )
 
     def delete_scheduled_event(
