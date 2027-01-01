@@ -34,9 +34,17 @@ CONSTANTS
   Hang,        \* a task whose hooks may never return, or 0
   HangIn       \* which hooks of it
 
-(* The extensions whose setup sets bot.help_command. Two configs have some, with Helps <- HelpOfAB *)
-Helps    == {}
-HelpOfAB == {"A", "B"}
+(* The extensions whose setup sets bot.help_command, and those whose setup  *)
+(* sets it to None. Those in Borrows take a class of extension A for it if  *)
+(* A is there, and else one of the library. Some configs have some of       *)
+(* these, as in Helps <- OnlyA                                              *)
+Helps   == {}
+Clears  == {}
+Borrows == {}
+OnlyA  == {"A"}
+OnlyB  == {"B"}
+AandB  == {"A", "B"}
+Main   == <<"main program", 0, 1>>    \* it has set the help command that the bot starts with
 
 F(bug) == bug \in Fixed
 None   == <<>>
@@ -52,6 +60,7 @@ Worst(a, b) == IF "cancel" \in {a, b} THEN "cancel" ELSE IF "err" \in {a, b} THE
 (* Operation sets for the configurations, since a .cfg can't spell tuples   *)
 OpsOn(e) == {<<"load", e>>, <<"unload", e>>, <<"reload", e>>}
 AllOps   == OpsOn("A") \cup OpsOn("B") \cup OpsOn("N") \cup {<<"close", "-">>}
+Loads    == {<<"load", e>> : e \in {"A", "B", "N"}}
 OpsOnA   == OpsOn("A") \cup {<<"close", "-">>}
 SetupHooks   == {"setup", "cog_load", "replace"}           \* replace: cog_unload of a cog that is replaced
 CleanUpHooks == {"cog_unload", "teardown", "close_cog"}
@@ -75,7 +84,11 @@ vars == <<s, faults, cancels>>
 (*   lim   the limiter of the command of cog c1, as <<identity, module      *)
 (*         object of the cog>>. Only with "uses"                            *)
 (*   held  the limiters whose slot a use has                                *)
-(*   help  the run of setup that has set bot.help_command, or None          *)
+(*   help  the run of setup that has set bot.help_command, Main or None     *)
+(*   record  those that have set it, in this order (_help_record), each as  *)
+(*         [r: the run, own: the extensions it goes with, away: those of    *)
+(*         them whose version is unloaded by a reload that can still fail]. *)
+(*         "turn" is the place of a module object: where its setup set one  *)
 (*   t     what each task is doing; at says which hook it is suspended in   *)
 (* History, only read by the properties:                                    *)
 (*   want       what the last successful operation promised per extension   *)
@@ -84,23 +97,37 @@ vars == <<s, faults, cancels>>
 (*              from Task.cancelling()                                      *)
 (*   removed    modules whose subcommand "own" the main program removed      *)
 (*   otherCode  a module or a setup used a submodule of another version     *)
-(*   replaced   the runs whose help command another one has replaced        *)
+(*   sets       all runs that have set the help command, in this order. One *)
+(*              that is gone stays here while a reload can bring it back    *)
+(*   borrowed   <<run, module object of A>> for each that took a class of A *)
 
 Task0(o) == [op |-> o[1], e |-> "-", next |-> o[2], at |-> "start", stage |-> "-", j |-> 0, run |-> None,
-             lib |-> None, old |-> None, oldSub |-> None, todo |-> {}, snap |-> None, kept |-> None, sweep |-> "ok", saved |-> {},
+             lib |-> None, old |-> None, oldSub |-> None, todo |-> {}, snap |-> None, kept |-> None, before |-> None, sweep |-> "ok", saved |-> {}, was |-> None,
              err |-> "ok", queue |-> {}, result |-> "-"]
+Last(q)   == q[Len(q)]
+FirstSets(loaded) ==
+  LET Of(e) == IF e \in loaded \cap (Helps \cup Clears) THEN << <<e, 0, 1>> >> ELSE <<>> IN <<Main>> \o Of("A") \o Of("B")
+Turn(lib) == [r |-> <<"turn", lib>>, own |-> {}, away |-> {}]
+Entry(run, lib) == [r |-> run, own |-> ({run[1]} \cap Exts) \cup (IF lib = None THEN {} ELSE {"A"}), away |-> {}]
+FirstRecord(loaded) ==
+  LET lib(e) == IF e \in Borrows /\ "A" \in loaded THEN <<"A", 0, 1>> ELSE None
+      Of(e) == IF e \in loaded \cap (Helps \cup Clears) THEN <<Turn(<<e, 0, 1>>), Entry(<<e, 0, 1>>, lib(e))>> ELSE <<>>
+  IN <<Entry(Main, None)>> \o Of("A") \o Of("B")
 Own(lib)  == {<<lib, "own">>, <<lib, "alias">>}
 Full(lib) == Own(lib) \cup {<<lib, "added">>}
 Init ==
   /\ \E loaded \in InitLoaded, ops \in [Tasks -> Ops] :
-       LET lib == [e \in Exts |-> IF e \in loaded THEN <<e, 0, 1>> ELSE None] IN
+       LET lib == [e \in Exts |-> IF e \in loaded THEN <<e, 0, 1>> ELSE None]
+           OwnerOf(c) == IF c = "c2" /\ "B" \in loaded THEN "B" ELSE CHOOSE e \in loaded : c \in Range(CogsOf(e))
+       IN
        s = [ext |-> lib, mods |-> lib, sub |-> lib,
             cogs |-> [c \in Cogs |-> IF \E e \in loaded : c \in Range(CogsOf(e))
-                                     THEN << <<CHOOSE e \in loaded : c \in Range(CogsOf(e)), 0, 1>>, c >> ELSE None],
+                                     THEN << <<OwnerOf(c), 0, 1>>, c >> ELSE None],
             lis |-> {<<e, 0, 1>> : e \in loaded},
-            help |-> IF loaded \cap Helps = {} THEN None ELSE <<CHOOSE e \in loaded \cap Helps : TRUE, 0, 1>>, replaced |-> {},
+            help |-> Last(FirstSets(loaded)), record |-> FirstRecord(loaded), sets |-> FirstSets(loaded),
+            borrowed |-> IF "A" \in loaded THEN {<< <<e, 0, 1>>, <<"A", 0, 1>> >> : e \in loaded \cap Borrows} ELSE {},
             t |-> [p \in Tasks |-> Task0(ops[p])],
-            want |-> lib, gone |-> {}, subs |-> UNION {Full(<<e, 0, 1>>) \cup {<< <<e, 0, 1>>, "names">>} : e \in loaded}, removed |-> {},
+            want |-> lib, gone |-> IF {"A", "B"} \subseteq loaded THEN {<< <<"A", 0, 1>>, "c2">>} ELSE {}, subs |-> UNION {Full(<<e, 0, 1>>) \cup {<< <<e, 0, 1>>, "names">>} : e \in loaded}, removed |-> {},
             lim |-> <<lib["A"], lib["A"]>>, held |-> {},
             cancelled |-> [p \in Tasks |-> 0], otherCode |-> FALSE, imports |-> 0]
   /\ faults = MaxFaults /\ cancels = MaxCancels
@@ -117,10 +144,71 @@ Await(S, p, hook) == [S EXCEPT !.t[p].at = hook]
 
 RECURSIVE CloseNext(_, _), SetupEnds(_, _, _), LoadEnds(_, _, _), RollBack(_, _, _)
 
+(* The module object of A, from when its setup begins to when its parts are *)
+(* removed. A roll-back brings the old one back.                            *)
+LibOfA(S) == IF \A r \in S.lis : r[1] # "A" THEN None
+             ELSE IF S.ext["A"] # None THEN S.ext["A"]
+             ELSE S.t[CHOOSE p \in Tasks : S.t[p].e = "A"].lib
+ThereIs(S, r) == r = Main \/ (r \in S.lis /\ \A x \in S.borrowed : x[1] = r => x[2] = LibOfA(S))
+Needed(S, r)  == r = Main \/ r \in S.lis \/ \E q \in Tasks : S.t[q].was = r
+
 (* ---- the end of an operation                                             *)
+Forget(S, e) ==                                            \* _forget_help_entries
+  IF e \notin Exts THEN S
+  ELSE [S EXCEPT !.record = SelectSeq(@, LAMBDA h :
+         /\ e \notin h.away /\ (S.ext[e] = None => e \notin h.own)
+         /\ ~(h.r[1] = "turn" /\ h.r[2][1] = e /\ h.r[2] # S.ext[e]))]
 End(S, p, out) ==
-  IF S.t[p].op = "close" /\ out # "cancel" THEN CloseNext([S EXCEPT !.t[p].e = "-"], p)
-  ELSE [S EXCEPT !.t[p].at = "done", !.t[p].e = "-", !.t[p].result = out]
+  IF S.t[p].op = "close" /\ out # "cancel" THEN CloseNext([Forget(S, S.t[p].e) EXCEPT !.t[p].e = "-"], p)
+  ELSE LET T == [Forget(S, S.t[p].e) EXCEPT
+                   !.t[p].at = "done", !.t[p].e = "-", !.t[p].before = None, !.t[p].was = None, !.t[p].result = out]
+       IN [T EXCEPT !.sets = SelectSeq(@, LAMBDA r : Needed(T, r)), !.borrowed = {x \in @ : Needed(T, x[1])}]
+
+(* ---- the help command                                                    *)
+Top(record)  ==                                            \* _use_last_help_entry
+  Last(SelectSeq(record, LAMBDA h : h.r[1] # "turn" /\ h.away = {})).r
+Value(r)     == IF r # None /\ r[1] \in Clears THEN None ELSE r           \* what bot.help_command is
+MoveAfter(q, place, new) ==                                \* new is in q already
+  LET rest == SelectSeq(q, LAMBDA x : x # new) IN
+  IF \A k \in 1..Len(rest) : rest[k] # place THEN q
+  ELSE LET k == CHOOSE j \in 1..Len(rest) : rest[j] = place IN SubSeq(rest, 1, k) \o <<new>> \o SubSeq(rest, k + 1, Len(rest))
+SetHelp(S, p, run) ==                                      \* setup begins, and sets bot.help_command if it does that
+  LET T == [S EXCEPT !.t[p].before = IF F("HelpSnapshot") THEN None ELSE S.help]
+      e == run[1]
+      lib == IF e \in Borrows THEN LibOfA(S) ELSE None
+      back == run[3] = 2                                   \* then it replaces what it had set before
+      record == SelectSeq(S.record, LAMBDA h : ~(back /\ h.r[1] = e /\ e \in h.away))
+  IN IF Helps \cup Clears = {} THEN S
+     ELSE IF e \notin Helps \cup Clears THEN T
+     ELSE [T EXCEPT !.help = run, !.sets = Append(@, run),
+                    !.record = record \o (IF back THEN <<>> ELSE <<Turn(run)>>) \o <<Entry(run, lib)>>,
+                    !.borrowed = IF lib = None THEN @ ELSE @ \cup {<<run, lib>>}]
+RemoveHelp(S, p) ==                                        \* _remove_help_entries
+  LET r == S.t[p]
+      Mine(h) == h # None /\ Under(S, r.e, h[1])
+      swap == r.stage = "swap"
+      Away(h) == IF r.e \in h.own THEN [h EXCEPT !.own = @ \ {r.e}, !.away = @ \cup {r.e}] ELSE h
+      \* Without HelpHeld, a roll-back holds its entries, and nobody else can remove them
+      Stays(h) == r.e \notin h.own \/ (~F("HelpHeld") /\ h.away # {})
+      record == IF swap THEN [k \in 1..Len(S.record) |-> Away(S.record[k])] ELSE SelectSeq(S.record, Stays)
+      old == {x \in S.lis : x[1] = r.e /\ r.e \in Helps \cup Clears}
+  IN IF ~F("HelpStays") THEN S
+     ELSE [S EXCEPT !.record = record,
+                    !.help = IF F("HelpSnapshot") THEN Top(record) ELSE IF Mine(@) THEN None ELSE @,
+                    !.t = [q \in Tasks |->
+                             IF q = p THEN [S.t[q] EXCEPT !.was = IF swap /\ old # {} THEN CHOOSE x \in old : TRUE ELSE @]
+                             ELSE [S.t[q] EXCEPT !.before = IF Mine(@) THEN None ELSE @]]]
+GiveBack(S, p) ==                                          \* without the record: what the bot had before this setup
+  IF F("HelpSnapshot") \/ ~F("HelpLost") \/ S.t[p].stage \notin {"undo", "wipe"} \/ Value(S.help) # None THEN S
+  ELSE [S EXCEPT !.help = S.t[p].before]
+RolledBack(S, p) ==                                        \* _put_back_help_entries
+  LET r == S.t[p]
+      Back(h) == IF r.e \in h.away THEN [h EXCEPT !.own = @ \cup {r.e}, !.away = @ \ {r.e}] ELSE h
+      all == [k \in 1..Len(S.record) |-> Back(S.record[k])]
+      new == {all[k] : k \in {j \in 1..Len(all) : all[j].r = r.run}}   \* it can be gone with A already
+      record == IF new = {} THEN all ELSE MoveAfter(all, Turn(r.lib), CHOOSE h \in new : TRUE)
+  IN IF Helps \cup Clears = {} THEN S
+     ELSE [S EXCEPT !.record = record, !.sets = MoveAfter(@, r.was, r.run), !.help = IF F("HelpSnapshot") THEN Top(record) ELSE @]
 
 (* ---- _remove_module_references: remove the cogs one by one, then the rest*)
 SweepDone(S, p) ==
@@ -128,8 +216,8 @@ SweepDone(S, p) ==
       libs == {S.t[p].lib} \cup {S.ext[x] : x \in {y \in Exts : Under(S, e, y)}}
       kept == IF F("RenamedKept") THEN {} ELSE {x \in S.subs : x[2] = "added" /\ <<x[1], "renamed">> \in S.subs}
       mine == {x \in S.subs : x[1] \in libs} \ kept
-      T == [S EXCEPT !.lis = {r \in S.lis : ~Under(S, e, r[1])},
-                     !.help = IF F("HelpStays") /\ @ # None /\ Under(S, e, @[1]) THEN None ELSE @,
+      T == [RemoveHelp(S, p) EXCEPT
+                     !.lis = {r \in S.lis : ~Under(S, e, r[1])},
                      !.subs = IF F("GroupEmptied") /\ Groups = "keep" THEN @ ELSE @ \ mine,
                      !.t[p].saved = IF F("GroupEmptied") /\ Groups = "put back" /\ S.t[p].stage = "swap" THEN mine ELSE @]
   IN IF S.t[p].stage = "undo" /\ S.t[p].sweep = "cancel" /\ ~F("CancelLoad")
@@ -161,9 +249,8 @@ AddNext(S, p) ==
 SetupStart(S, p, stage, run, lib) ==
   LET e == S.t[p].e
       sub == IF S.sub[e] = None THEN <<e, p, "again">> ELSE S.sub[e]    \* setup imports the submodule
-      T == [S EXCEPT !.sub[e] = sub, !.otherCode = @ \/ sub # lib, !.lis = @ \cup {run},
-                     !.help = IF e \in Helps THEN run ELSE @,
-                     !.replaced = IF e \in Helps /\ S.help # None THEN @ \cup {S.help} ELSE @,
+      T == [SetHelp(S, p, run) EXCEPT
+                     !.sub[e] = sub, !.otherCode = @ \/ sub # lib, !.lis = @ \cup {run},
                      !.t[p].stage = stage, !.t[p].run = run, !.t[p].lib = lib, !.t[p].j = 0]
   IN IF <<lib, "added">> \in S.subs
      THEN [SetupEnds(T, p, "err") EXCEPT !.want[e] = S.want[e]]   \* CommandRegistrationError. No hook failed,
@@ -190,7 +277,7 @@ SetupEnds(S, p, out) ==
           ELSE IF S.mods[e] = None THEN LoadEnds(S, p, "err")                   \* del sys.modules[key]: KeyError
           ELSE SweepStart([S EXCEPT !.t[p].err = out, !.mods[e] = None], p, "undo")
      ELSE \* the roll-back of reload_extension
-          IF out = "ok" THEN End([S EXCEPT !.ext[e] = r.lib, !.mods[e] = r.lib, !.sub[e] = r.oldSub,
+          IF out = "ok" THEN End([RolledBack(S, p) EXCEPT !.ext[e] = r.lib, !.mods[e] = r.lib, !.sub[e] = r.oldSub,
                                            !.subs = @ \cup (IF F("RollbackNames") THEN r.saved
                                                              ELSE r.saved \ {<<r.lib, "names">>})], p, r.err)
           ELSE LET T == [S EXCEPT !.t[p].err = Worst(@, out), !.want[e] = None]
@@ -214,7 +301,8 @@ TeardownEnds(S, p, out) ==
   LET r == S.t[p]
       gone == {e \in Exts : Under(S, r.e, e)}
       err == Worst(Worst(r.err, r.sweep), out)
-      T == [S EXCEPT !.ext[r.e] = None, !.t[p].err = err,
+      T == [GiveBack(S, p) EXCEPT
+                     !.ext[r.e] = None, !.t[p].err = err,
                      !.mods = [e \in Exts |-> IF e \in gone THEN None ELSE S.mods[e]],
                      !.sub = [e \in Exts |-> IF e \in gone THEN None ELSE S.sub[e]]]
   IN CASE r.stage = "unload" -> End([T EXCEPT !.want[r.e] = None], p, err)
@@ -367,10 +455,10 @@ RemovedForGood == \A lib \in s.removed : Own(lib) \cap s.subs = {}
 (* One version of a command never has more uses at a time than it allows. A *)
 (* successful reload makes a new version, whose uses are counted anew.      *)
 LimitRespected == \A a, b \in s.held : a[2] = b[2] => a = b
-(* The help command of an extension goes with it, and not before.           *)
-HelpGoesToo == \A e \in Helps : Idle(e) =>
-  /\ s.ext[e] = None => s.help = None \/ s.help[1] # e
-  /\ \A r \in s.lis : r[1] = e => s.help = r \/ r \in s.replaced
+(* The bot has the help command that was set last, without those that had   *)
+(* to go with their extension. Also while operations are in progress.       *)
+LastHelp == Value(s.help) = Value(Last(SelectSeq(s.sets, LAMBDA r : ThereIs(s, r))))
+LastHelpAtRest == Active(s) = {} => LastHelp
 (* A task that was cancelled ends as cancelled.                             *)
 CancelIsRaised == \A p \in Tasks : s.t[p].at = "done" /\ s.cancelled[p] > 0 => s.t[p].result = "cancel"
 (* Nobody waits forever, not even if a hook of another task never returns.  *)
