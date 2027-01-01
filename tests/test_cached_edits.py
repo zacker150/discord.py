@@ -459,6 +459,7 @@ async def test_number_of_interested_users_follows_the_events():
     assert w.event.user_count == 5
     rich = [(name, event, user.id) for name, event, user in w.dispatched]
     assert rich == [('scheduled_event_user_add', w.event, 2)]
+    assert w.event._users == {2: w.client.get_user(2)}
     w.discord.interest(2, added=False)
     w.discord.deliver()
     assert w.event.user_count == 4
@@ -483,10 +484,28 @@ async def test_edit_of_an_event_keeps_the_number_of_interested_users():
 
 
 @pytest.mark.asyncio
-async def test_new_event_starts_with_nobody():
+@pytest.mark.parametrize('told, count', [({}, 1), ({'user_count': 2}, 3)])
+async def test_new_event_starts_with_nobody(told, count):
+    """Discord doesn't send the number. If it did, that one would count."""
+    w = World()
+    w.discord.emit('guild_scheduled_event_create', scheduled_event(**told))
+    w.discord.interest(555)
+    w.discord.deliver()
+    assert w.event.user_count == count
+
+
+@pytest.mark.asyncio
+async def test_number_of_interested_users_is_never_negative():
+    """Discord can send the events of requests that overlap in the wrong order."""
     w = World()
     w.discord.emit('guild_scheduled_event_create', scheduled_event())
+    w.discord.interest(555, added=False)
     w.discord.interest(555)
+    w.discord.deliver(2)
+    assert w.event.user_count == 0
+    w.discord.deliver()
+    assert w.event.user_count == 0
+    w.discord.interest(556)
     w.discord.deliver()
     assert w.event.user_count == 1
 
@@ -494,8 +513,9 @@ async def test_new_event_starts_with_nobody():
 @pytest.mark.asyncio
 async def test_number_of_interested_users_is_zero_until_discord_tells_it():
     w = World(events=[scheduled_event()])
-    w.discord.interest(2)
     w.discord.interest(555, added=False)
+    w.discord.interest(2)
+    w.discord.interest(556)
     w.discord.deliver()
     assert w.event.user_count == 0
     edited = await w.event.edit(name='new')

@@ -94,8 +94,6 @@ class ScheduledEvent(Hashable):
         The privacy level of the scheduled event.
     status: :class:`EventStatus`
         The status of the scheduled event.
-    user_count: :class:`int`
-        The number of users subscribed to the scheduled event.
     creator: Optional[:class:`User`]
         The user that created the scheduled event.
     creator_id: Optional[:class:`int`]
@@ -120,8 +118,7 @@ class ScheduledEvent(Hashable):
         'privacy_level',
         'status',
         '_cover_image',
-        'user_count',
-        '_user_count_known',
+        '_user_count',
         'creator',
         'channel_id',
         'creator_id',
@@ -131,9 +128,7 @@ class ScheduledEvent(Hashable):
     def __init__(self, *, state: ConnectionState, data: GuildScheduledEventPayload) -> None:
         self._state = state
         self._users: Dict[int, User] = {}
-        self.user_count: int = 0
-        # Whether Discord has told the number. Otherwise it is 0, and changes of it mean nothing.
-        self._user_count_known: bool = False
+        self._user_count: Optional[int] = None  # Changes of an unknown number mean nothing
         self._update(data)
 
     def _update(self, data: GuildScheduledEventPayload) -> None:
@@ -148,8 +143,7 @@ class ScheduledEvent(Hashable):
         self.status: EventStatus = try_enum(EventStatus, data['status'])
         self._cover_image: Optional[str] = data.get('image', None)
         if 'user_count' in data:
-            self.user_count = data['user_count']
-            self._user_count_known = True
+            self._user_count = data['user_count']
         self.creator_id: Optional[int] = _get_as_snowflake(data, 'creator_id')
 
         creator = data.get('creator')
@@ -192,11 +186,23 @@ class ScheduledEvent(Hashable):
         """:class:`str`: The url for the scheduled event."""
         return f'https://discord.com/events/{self.guild_id}/{self.id}'
 
+    @property
+    def user_count(self) -> int:
+        """:class:`int`: The number of users subscribed to the scheduled event.
+
+        Discord only tells this number when the scheduled event is fetched with
+        ``with_counts``, for example with :meth:`Guild.fetch_scheduled_event`. The library
+        also knows it for a scheduled event that was created while the bot was connected.
+        In the cache it then follows the users who join and leave. Otherwise, this is 0.
+        """
+        # If Discord swaps the events of a user who joins and leaves, the count is -1 in between
+        return max(self._user_count or 0, 0)
+
     def _edited(self, data: GuildScheduledEventPayload) -> ScheduledEvent:
         s = ScheduledEvent(state=self._state, data=data)
         s._users = self._users
-        if not s._user_count_known:
-            s.user_count = self.user_count
+        if s._user_count is None:
+            s._user_count = self._user_count
         return s
 
     async def __modify_status(self, status: EventStatus, reason: Optional[str], /) -> ScheduledEvent:
@@ -700,12 +706,12 @@ class ScheduledEvent(Hashable):
                 break
 
     def _add_user(self, user: Optional[User]) -> None:
-        if self._user_count_known:
-            self.user_count += 1
+        if self._user_count is not None:
+            self._user_count += 1
         if user is not None:
             self._users[user.id] = user
 
     def _pop_user(self, user_id: int) -> None:
-        if self._user_count_known:
-            self.user_count -= 1
+        if self._user_count is not None:
+            self._user_count -= 1
         self._users.pop(user_id, None)

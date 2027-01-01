@@ -1816,7 +1816,8 @@ class ConnectionState(Generic[ClientT]):
         guild = self._get_guild(int(data['guild_id']))
         if guild is not None:
             scheduled_event = ScheduledEvent(state=self, data=data)
-            scheduled_event._user_count_known = True  # Nobody has joined a new one, unless the data says so
+            if scheduled_event._user_count is None:
+                scheduled_event._user_count = 0  # Nobody has joined a new one yet
             guild._scheduled_events[scheduled_event.id] = scheduled_event
             self.dispatch('scheduled_event_create', scheduled_event)
         else:
