@@ -8,7 +8,7 @@ With the fixes described [below](#fixes), TLC finds no error within the limits l
 
 Two more came up [later](#found-later).
 
-The library here has all of these fixes except the one for `LatePresence`.
+The library here has all of these fixes.
 
 The fixes build on those of the [gateway client model](#the-gateway-fixes).
 
@@ -270,8 +270,9 @@ This is where each bug of that model stands for sharded clients:
 - While the client closes, its shards are read until `close()` gets to them, as in `Client`. Before, each one stopped after the
   next message, and the events after that were lost.
 - `connect()` and `start()` return only once the client is closed. `clear()` can follow at once.
-- `change_presence()` changes `guild.me` in the guilds of the shards that got the presence, and in no others. Before, it also
-  did so in the guilds of a shard that was launched meanwhile, and in none if one of the shards was down.
+- `change_presence()` changes `guild.me` in the guilds of the shards that got the presence, and in no others, as soon as
+  each shard has sent it. Before, it did so after the last shard, also in the guilds of a shard that was launched meanwhile, and in
+  none if one of the shards was down.
 
 ### What stays the same
 
