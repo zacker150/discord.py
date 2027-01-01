@@ -184,7 +184,8 @@ until the guild has come.
 - `disconnect()` sends nothing and waits for no answer if the client hasn't joined in the new session yet.
 - A client that joins in a new session, or again after a lost connection, waits while the library may send nothing more on
   this gateway connection (110 requests per minute). Before, the join waited behind the limit and could time out there. Each
-  new attempt then sent a leave and a join more.
+  new attempt then sent a leave and a join more. Requests to leave still wait behind the limit, and so do `disconnect()` and
+  `Client.close()` while a client reconnects. In a new session they send nothing, and return at once.
 - With `reconnect=True`, a client that was moved goes on trying if its connection fails. Before, it disconnected.
 
 In a join, a move and a `disconnect()`, a subclass of `VoiceClient` sees its methods called with the same arguments and
@@ -236,6 +237,10 @@ in the same order as before (`test_a_subclass_sees_every_call`). Other `VoicePro
   `NoFalseTimeout` leaves out exactly this case.
 - **A call that ends just after a new session can leave the bot shown in voice.** Discord may have the bot in voice in the
   old session for a while, and ignores a leave by the new one. The bot is shown until Discord ends the old session.
+- **The wait for the send limit takes no place in line.** A client looks every 0.5 s whether it may send, and everything
+  that already waits goes first. At startup, the library asks for the members of each guild, if it's to cache them. A call
+  then comes back after about as many minutes as the shard has guilds, divided by 110. In a test, 55 requests were waiting,
+  with a limit of 11 per second, and the call came back right after the last one (12 of 12).
 - **Leaving can undo a `move_to()`.** Take a client whose websocket has closed. It leaves and joins again while the answer to a
   `move_to()` is on its way, so it joins the old channel. `WhereWanted` leaves out this case.
 - **Connecting again at once can fail.** If `disconnect()` comes while Discord hasn't answered a reconnect, or `connect()`
@@ -369,7 +374,7 @@ itself, so a timeout of 30 s takes no time.
 - 449 tests pass on Python 3.14, and one is skipped, because it's about `asyncio.wait_for` before 3.12. On 3.10, all 450
   pass.
 - With one piece of the fixes removed, some test fails, for each of 114 pieces in `discord/`. Two of them, which put
-  `asyncio.wait_for` back, are only noticed before Python 3.12. The same goes for 61 pieces of the fixes for `kept` and
+  `asyncio.wait_for` back, are only noticed before Python 3.12. The same goes for 63 pieces of the fixes for `kept` and
   `persist`, together with `tests/test_voice_new_session.py`.
 
 ## What the model covers
@@ -426,14 +431,15 @@ multiply the states. Not tried: other orders at those sizes, four calls with two
 
 - The library notices that the gateway is gone before anything times out. If it takes longer, a `connect()` ends with
   `TimeoutError`, and every other client tries again.
-- If a new session joins the channel in which Discord still has the bot, Discord names a voice server, as for any join. A
-  leave by the new session does nothing. Both were [measured](../discord-behaviour.md#when-the-gateway-session-ends) for the
-  same channel. For another one, the model assumes the same.
+- If a new session joins while Discord still has the bot in voice in the old one, Discord names a voice server, as for any
+  join. The end of the old session then brings nothing. A leave by the new session does nothing, either. All three were
+  [measured](../discord-behaviour.md#when-the-gateway-session-ends), the first two for the same channel and for another one.
 - The state events of an old session have its ID, also when somebody moves the bot in that session after the new one began.
   The ID was measured for moves, leaves and kicks, but not in that moment.
 - What the library sends gets to Discord before a timeout, unless the gateway is away. On the real Discord, the library
-  sends at most 110 requests per minute on one connection. A join in a new session waits until it may send, so its timeout
-  doesn't run meanwhile. `test_many_calls_come_back_despite_the_send_limit` tests that.
+  sends at most 110 requests per minute on one connection. A join in a new session or after a lost voice connection waits
+  until it may send, so its timeout doesn't run meanwhile. `test_many_calls_come_back_despite_the_send_limit` and
+  `test_a_reconnecting_call_waits_for_the_send_limit_outside_of_its_timeout` test that. In the model, `hold` is that wait.
 
 ## Looked like bugs, but aren't
 

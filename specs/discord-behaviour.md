@@ -197,7 +197,7 @@ order". It doesn't say how far back a session goes or how long it lives.
 - **If the connection breaks right after the RESUME was sent, the same RESUME is refused** (2 of 2, connection cut after 0 and 30 ms).
   The missed events are lost, and the bot needs a new session.
 - **A session lives for about 2 minutes** after its connection closed: resumed after 20 to 114 s (8 of 8), refused after 120 s and later
-  (9 of 9).
+  (9 of 9). A call that a newer session has taken over [goes on after that](#when-the-gateway-session-ends).
 - **A session can be resumed while its old connection is still open** (2 of 2). The new one gets all events. The old one stays open,
   still gets heartbeat ACKs, and got an opcode 9. It was still open after 20 s.
 
@@ -384,8 +384,13 @@ a bot that leaves and comes back while somebody else stays in the channel gets t
 - **Closed with 4000:** nobody hears anything within 5 s (6 of 6, of which 3 with the library, which sends 4000). The bot is still in
   the channel: when the session was resumed after that and closed with 1000, others heard that it left (2 of 2).
 - **The bot logs in again while Discord still has it in a channel:** its old connection was closed with 4000, and it couldn't
-  resume. The new session joins that channel. Discord sends the state event and then a voice server, as for any join (4 of 4).
-  Without a new session, asking for the same channel brings [no server event](#order-of-the-events).
+  resume. The new session joins that channel. Discord sends the state event and then a voice server, as for any join (9 of 9, of
+  which 3 without a voice client). It does the same if the new session joins another channel (once). The state event had the ID of
+  the new session whenever that was looked at (5 of 5, the other channel included). Without a new session, asking for the same
+  channel brings [no server event](#order-of-the-events).
+- **The end of the old session doesn't touch a call that the new one has taken over.** Three calls were watched until 182, 182 and
+  184 s after the old connection closed, and a session lives for about 2 minutes. The bot had joined the same channel in two of them
+  and another one in the third. No voice event came, and the voice connection stayed open in all 680 looks at each.
 - **A request to leave from that new session** brings nothing (once, with a join right after it). GUILD_CREATE said that the bot was
   in the channel. Without a join, it was still there 34 s and 38 s after the close (2 of 2).
 
@@ -393,7 +398,7 @@ a bot that leaves and comes back while somebody else stays in the channel gets t
 client leaves the call before that. But nobody hears that a bot left if it joined with only `Guild.change_voice_state`: others still
 see it in the channel for at least 5 s after `close()`. A bot that comes back after a lost session only needs to join again.
 
-**Not measured:** the new session joins another channel, or mutes the bot.
+**Not measured:** the new session mutes the bot without joining, or somebody moves the bot in the old session after the new login.
 
 ### The voice websocket
 
