@@ -24,6 +24,7 @@ DEALINGS IN THE SOFTWARE.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import contextvars
 
@@ -78,14 +79,15 @@ __all__ = (
 )
 
 
-# Whether checks only run to see what somebody may use, e.g. for a help command. Nobody uses a command then
-_looking: contextvars.ContextVar[bool] = contextvars.ContextVar('discord_app_commands_looking', default=False)
+# The task whose checks only run to see what somebody may use, e.g. for a help command. Nobody uses a command then.
+# Tasks that a check starts get a copy of this variable, and can go on and use commands after that.
+_looking: contextvars.ContextVar[Any] = contextvars.ContextVar('discord_app_commands_looking', default=None)
 
 
 @contextlib.contextmanager
 def _ignore_cooldowns() -> Iterator[None]:
     """Cooldowns let everybody through inside of this, and count nothing. This is only for the current task."""
-    token = _looking.set(True)
+    token = _looking.set(asyncio.current_task())
     try:
         yield
     finally:
@@ -432,7 +434,8 @@ def _create_cooldown_decorator(
         return bucket
 
     async def predicate(interaction: Interaction) -> bool:
-        if _looking.get():
+        task = _looking.get()
+        if task is not None and task is asyncio.current_task():
             return True
 
         bucket = await get_bucket(interaction)

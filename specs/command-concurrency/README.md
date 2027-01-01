@@ -116,7 +116,7 @@ Commit `6a4a72e4` has these bugs. Places and line numbers are those of that comm
 | `OwnRelease` | User code that gives the slot back itself, in an override of `prepare`, the callback or an error handler, gives back that of somebody else, because the library releases again. So does an error handler that releases after a refusal or a failed check, when there is no slot to give back. | `ext/commands/core.py:209`, `ext/commands/hybrid.py:531` | A limit of at least 2, or somebody who gets the slot in between. | `LimitRespected` | `OwnRelease.cfg` |
 | `AfterHookSkipped` | If the callback of a slash invocation fails or is cancelled, the `after_invoke` hooks never run, and the error handler runs while the slot is still held. So what the hook cleans up, such as a database connection, stays open. The docs of `Bot.after_invoke` say that it is always called, whether the callback raises or not. | `ext/commands/hybrid.py:534` | A hybrid command used as a slash command. Text invocations run the hooks. | `HandlerComesLast` | `AfterHookSkipped.cfg` |
 | `CancelledWaiterLeaks` | Cancelled waiters leave things behind: an entry that nobody uses stays in the mapping until the key is used again, and their futures stay in the queue until the next release. | `ext/commands/cooldowns.py:267`, `cooldowns.py:222` | `wait=True`. For the entry: a waiter is cancelled after it was woken and before it runs, and all others in the queue are cancelled too. For the futures: any waiter is cancelled. | `NoIdleEntry`, `NoDeadFutures` | `CancelledWaiterLeaks.cfg`, `CancelledFuturesStay.cfg` |
-| `HelpSpends` | Asking for help uses up the cooldown of every listed command, so the user's first real use is refused. If a cooldown runs already, the help command fails. | `app_commands/checks.py:403`, `ext/commands/help.py:682` | A slash command answers with `Context.send_help`, and a hybrid command has an `app_commands.checks` cooldown. | `RefusedForAReason`, `HelpListsIt` | `HelpSpends.cfg`, `HelpFails.cfg` |
+| `HelpSpends` | Asking for help uses up the cooldown of every listed command. The user's first real use is refused if the listed command and the one that answers with help are in the same cog, or both in none. While a cooldown runs, a second help fails, whatever cogs they are in. | `app_commands/checks.py:403`, `ext/commands/help.py:682` | A slash command answers with `Context.send_help`, and a hybrid command has an `app_commands.checks` cooldown. | `RefusedForAReason`, `HelpListsIt` | `HelpSpends.cfg`, `HelpFails.cfg` |
 
 ### Is `SharedLimiter` deliberate?
 
@@ -200,8 +200,9 @@ This is what each name in `Fixed` stands for.
 - `StaleBucket` and `FactoryRace`: after `key` and again after the factory, use an entry only if it exists and is not
   expired. If the factory returned `None`, there is no cooldown, whatever the cache has.
 - `HelpSpends`: while `HelpCommand.filter_commands` runs the checks, a context variable tells the cooldown checks to let
-  everybody through. So they ask no `key` or factory function either. Other tasks don't see the variable. A check of
-  `app_commands` that refuses the user for another reason leaves the command out of the list.
+  everybody through. So they ask no `key` or factory function either. The variable has the task that help runs in, since
+  tasks that a check starts get a copy of it. A check of `app_commands` that refuses the user for another reason leaves the
+  command out of the list.
 
 Five simpler fixes are wrong:
 
@@ -240,14 +241,15 @@ commands share on purpose.
 - A message sent exactly at the end of a cooldown is accepted, once per `rate`.
 - If the callback of a slash invocation fails, its `after_invoke` hooks run, and its error handler runs after them and
   without the slot. So the next use can begin while the error handler still runs, as for text.
-
 - Help that a slash command sends lists a command although its `app_commands.checks` cooldown runs.
 
 ### Known limits
 
 - `Command.can_run` of a hybrid command uses up the cooldown of its slash command if code calls it with the `Context` of a
   slash command. Only `HelpCommand.filter_commands` leaves it alone.
-
+- If a check starts tasks while help asks it, cooldowns count in these tasks, as in `6a4a72e4`. This is also true if it waits
+  for them, for example with `asyncio.gather(ping.can_run(ctx), ...)`, and for `asyncio.wait_for` before Python 3.12. Such a
+  task can go on after help, and use commands.
 - In a command that is limited itself, `release(ctx)` gives back the slot of that command, or does nothing if it is given
   back already. To free a slot of the same limiter that another message acquired, call it with that message.
 - An override of `prepare` that acquires a slot itself and also calls `super().prepare` in a task that outlives the

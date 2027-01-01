@@ -1131,6 +1131,82 @@ async def test_cooldowns_count_again_after_help_in_the_same_task():
         assert bot.happened == [['both', 'manual', 'ping'], True, app_commands.CommandOnCooldown]
 
 
+@pytest.mark.parametrize('how', ['create_task', 'dispatch'])
+@pytest.mark.asyncio
+async def test_cooldowns_count_in_tasks_that_a_check_starts(how):
+    """Such a task has a copy of the context variables, and can use commands long after help is over."""
+    go, started = asyncio.Event(), []
+
+    async with with_slash_commands() as bot:
+        add_ping(bot, app_commands.checks.cooldown(1, 60))
+
+        @bot.listen()
+        async def on_seen(ctx):
+            await go.wait()
+            bot.happened.append(await bot.get_command('ping').can_run(ctx))
+            with pytest.raises(app_commands.CommandOnCooldown):
+                await bot.get_command('ping').can_run(ctx)
+            bot.happened.append('refused')
+
+        async def check(interaction):
+            if how == 'dispatch':
+                bot.dispatch('seen', interaction._baton)
+            else:
+                started.append(asyncio.create_task(on_seen(interaction._baton)))
+            return True
+
+        @bot.hybrid_command()
+        @app_commands.check(check)
+        async def slow(ctx): ...
+
+        await slash(bot, 'manual')
+        listed = ['manual', 'ping', 'slow']
+        assert bot.happened == [listed]
+        go.set()
+        await settle()
+        assert bot.happened == [listed, True, 'refused']
+
+
+@pytest.mark.asyncio
+async def test_cooldowns_count_in_tasks_that_a_check_waits_for():
+    """They are tasks of their own, like those that go on. What the check does itself counts nothing."""
+    async with with_slash_commands() as bot:
+        add_ping(bot, app_commands.checks.cooldown(1, 60))
+
+        @bot.hybrid_command()
+        @app_commands.check(lambda interaction: looks(interaction._baton))
+        async def slow(ctx): ...
+
+        async def looks(ctx):
+            ping = bot.get_command('ping')
+            # Waiting for a thread is still the same task
+            await asyncio.to_thread(str)
+            bot.happened.append([await ping.can_run(ctx), await ping.can_run(ctx)])
+            first, second = await asyncio.gather(ping.can_run(ctx), ping.can_run(ctx), return_exceptions=True)
+            bot.happened.append([first, type(second)])
+            bot.happened.append(await ping.can_run(ctx))
+            return True
+
+        await slash(bot, 'manual')
+        listed = ['manual', 'ping', 'slow']
+        assert bot.happened == [[True, True], [True, app_commands.CommandOnCooldown], True, listed]
+
+
+@pytest.mark.asyncio
+async def test_help_fails_if_a_check_is_broken():
+    """Only a refusal leaves a command out of the list. Nobody would notice the error otherwise."""
+    async with with_slash_commands() as bot:
+
+        @app_commands.check
+        def broken(interaction):
+            raise LookupError
+
+        add_ping(bot, broken)
+        await slash(bot, 'manual')
+        [error] = bot.happened
+        assert isinstance(error, commands.CommandInvokeError) and isinstance(error.original, LookupError)
+
+
 @pytest.mark.asyncio
 async def test_help_lists_text_commands_during_their_cooldown():
     async with with_slash_commands() as bot:
