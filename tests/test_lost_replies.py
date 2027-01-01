@@ -111,7 +111,8 @@ async def call(kind, faults):
         result, made = await outcome(d.thread()), len(d.threads.made)
     requests = d.rest.requests
     assert all((r.body, r.files) == (requests[0].body, requests[0].files) for r in requests)  # the nonce, and the whole file
-    return result, made, len(requests), pytest.approx(asyncio.get_running_loop().time() - began)
+    # aiohttp can read a file in another thread, which takes a moment
+    return result, made, len(requests), pytest.approx(asyncio.get_running_loop().time() - began, abs=0.01)
 
 
 def expected(kind, faults):
