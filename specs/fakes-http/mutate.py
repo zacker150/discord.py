@@ -25,7 +25,7 @@ CASES = [
     ('R3', 'measured_messages', 'reset_after=reset_after', 'reset_after=retry'),
     ('R3', 'measured_retries', "max(Decimal('0.3'), self._ms(left))", 'self._ms(left)'),
     ('R3', 'measured_shared', 'reset - now, self.charge_shared', 'reset - now, False'),
-    ('F3', 'channel_file_replacement', 'incoming or self.append_files', 'True'),
+    ('F3', 'channel_file_replacement', 'for i in pending]  # Discord', 'for i in (*existing, *pending)]  # Discord'),
     ('M3', 'message_boundaries', 'NONCE_SECONDS = 300', 'NONCE_SECONDS = 180'),
     ('R2', 'policies', 'if self.aligned else now', 'if False else now'),
     ('R3', 'policies', "data['code'] = self.code", "data['code'] = 0"),

@@ -43,13 +43,21 @@ async def followup(d):
     return await interaction.followup.send('files', file=upload('a.txt'), ephemeral=True, wait=True)
 
 
+async def in_thread(d):
+    """Discord finds it only with the ID of its thread."""
+    d.rest.webhook(1, 'hook', channel=CHANNEL)
+    d.rest.threads['777'] = dict(parent_id=str(CHANNEL), name='thread', archived=False)
+    hook = discord.Webhook.partial(1, 'hook', session=FakeSession(d.rest))
+    return await hook.send('files', file=upload('a.txt'), wait=True, thread=discord.Object(777))
+
+
 async def webhook(d):
     d.rest.webhook(1, 'hook', channel=CHANNEL)
     hook = discord.Webhook.partial(1, 'hook', session=FakeSession(d.rest))
     return await hook.send('files', file=upload('a.txt'), wait=True)
 
 
-KINDS = [channel, original, callback, followup, webhook]
+KINDS = [channel, original, callback, followup, webhook, in_thread]
 
 
 def at_discord(d, message):
@@ -113,12 +121,23 @@ async def test_failed_read_changes_nothing(d):
     assert at_discord(d, message) == ['a.txt']
 
 
-def test_edits_of_a_sync_webhook_in_a_row_add_up():
+@on_fake_clock
+async def test_original_response_is_fetched_once(d):
+    interaction = await d.command()
+    await interaction.response.send_message('files')
+    message = await interaction.original_response()
+    assert await interaction.original_response() is message
+
+
+@pytest.mark.parametrize('where', [{}, {'thread': discord.Object(777)}], ids=['channel', 'thread'])
+def test_edits_of_a_sync_webhook_in_a_row_add_up(where):
     pytest.importorskip('requests')
     rest = Rest()
     rest.webhook(1, 'hook')
+    rest.threads['777'] = dict(parent_id='2', name='thread', archived=False)
     with FakeSyncSession(rest) as session:
-        message = discord.SyncWebhook.partial(1, 'hook', session=session).send('files', file=upload('a.txt'), wait=True)
+        hook = discord.SyncWebhook.partial(1, 'hook', session=session)
+        message = hook.send('files', file=upload('a.txt'), wait=True, **where)
         message.add_files(upload('b.txt'))
         edited = message.add_files(upload('c.txt'))
         assert names(edited.attachments) == ['a.txt', 'b.txt', 'c.txt']
