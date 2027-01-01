@@ -54,7 +54,7 @@ has the name of the bug. The section for `kept` and `persist` is "A new gateway 
 | `seqack` | The heartbeats of a new voice session acknowledge a message of the old one. | 767-768 | the bot moves or reconnects after it got a numbered message | not modeled | none | low | yes |
 | `kept` | The library forgets its voice clients when the gateway starts a new session. The bot stays out of voice, and nothing ends the old client. | `state.py:360`, 787 | Discord ends the gateway session of a bot in voice | `Vanishes` | `No_kept` | high | yes |
 | `persist` | A client that was moved gives up when its next connection fails, though `reconnect=True`. A client that wasn't moved goes on trying. | 686-696 | the voice server or the gateway can't be reached just after a move | `EndsForAReason` | `No_persist` | medium | yes |
-| `cleared` | The client no longer hears about its own call. `move_to()` times out although the bot was moved, a kick goes unnoticed, and a lost voice connection never comes back. If the bot is removed from the guild before its guild has arrived again, the client waits forever. | `parse_guild_delete` and `parse_voice_state_update` in `state.py` | `Client.clear()` on a client that is still connected, while the bot is in voice | `Settles`, `RestsWell` | `No_cleared`, `No_cleared_Removed` | medium: it breaks the call, but few programs do this | no |
+| `cleared` | The client no longer hears about its own call. `move_to()` times out although the bot was moved, a kick goes unnoticed, and a lost voice connection never comes back. If the bot is removed from the guild before its guild has arrived again, the client waits forever. | `parse_guild_delete` and `parse_voice_state_update` in `state.py` | `Client.clear()` on a client that is still connected, while the bot is in voice | `Settles`, `RestsWell` | `No_cleared`, `No_cleared_Removed` | medium: it breaks the call, but few programs do this | yes |
 | `overlap` | The voice websocket, the UDP socket and two threads of a client outlast `Client.close()`, by up to a minute. A new login in the same program can run into them. | 870-880 | `Client.close()` while a `disconnect()` still waits until it may send the leave, or while a client that was kicked waits for the voice server to close | `ClosedLeavesNothing` | `No_overlap` | low | no |
 | `deadline` | `move_to()` waits for up to a minute longer than its timeout. The request then still goes out. | 1010 | `move_to()` with a timeout while the library may send nothing more this minute | `TimelyMove` | `No_deadline` | medium | no |
 | `unsent` | The client asks to leave although it never asked to join. `connect()` and `disconnect()` return up to a minute late for that, or after the whole timeout, because nothing confirms such a leave. | 928, 1132 | `connect()` times out or is cancelled while its join waits for the send limit, or `disconnect()` comes right after `connect()` has begun | `NoPointlessLeave` | `No_unsent` | medium | no |
@@ -134,6 +134,8 @@ The last six bugs are assumptions that the eight rules and the first version of 
 has the guild of each call, that a request goes out at once, that the last `move_to()` is the only one that can still wait,
 and that a websocket opens or fails soon.
 
+- `cleared`: the library looks for the voice client by the ID in the event, not in the cached guild. A GUILD_DELETE for a
+  guild that isn't cached ends its call too, unless it's only an outage.
 
 `seqack` needs no rule: a new session starts without a sequence number, and only a resumed one keeps it. The library
 never resumes a voice session by itself.
@@ -199,6 +201,9 @@ until the guild has come.
   new attempt then sent a leave and a join more. Requests to leave still wait behind the limit, and so do `disconnect()` and
   `Client.close()` while a client reconnects. In a new session they send nothing, and return at once.
 - With `reconnect=True`, a client that was moved goes on trying if its connection fails. Before, it disconnected.
+- A call goes on normally after `Client.clear()` on a connected client. `VoiceClient.guild` is the old object until the next
+  new session. In it, only the bot's own voice state is kept up to date, so that the bot is muted as before when it joins
+  again.
 
 In a join, a move and a `disconnect()`, a subclass of `VoiceClient` sees its methods called with the same arguments and
 in the same order as before (`test_a_subclass_sees_every_call`). Other `VoiceProtocol`s only get the changed `cleanup()`.
