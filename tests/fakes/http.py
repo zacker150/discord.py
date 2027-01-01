@@ -810,6 +810,9 @@ class FakeSession:
             wait=self._during,
         )
 
+    def get(self, url, **kwargs):
+        return self.request('GET', url, **kwargs)
+
     async def close(self):
         self.closed = True
         pending = self._pending.copy()

@@ -137,7 +137,7 @@ class Thumbnail(Item[V]):
     @classmethod
     def from_component(cls, component: ThumbnailComponent) -> Self:
         return cls(
-            media=component.media.url,
+            media=component.media,
             description=component.description,
             spoiler=component.spoiler,
             id=component.id,
