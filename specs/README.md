@@ -49,6 +49,7 @@ with liveness properties follows.
 |---|---|---|---|---|
 | [audio-player](audio-player/README.md) | Playing audio in a call: the player thread, `play`, `stop`, `pause`, `resume`, a new `source`, and the `ffmpeg` process with its helper threads | `player.py`, `voice_client.py` | Never: two players send at once (`OneSender`), old audio comes after new (`NoStaleFrame`), nothing can stop a player (`NoOrphan`).<br>In the end: a stopped player ends (`StopEnds`), every call returns (`CallsReturn`), no process is left (`NothingLeft`). | `LargeMixed`: 16,221,789, safety.<br>`AudioPlayer`: 332,334.<br>`FFmpegLarge`: 253,040 |
 | [command-concurrency](command-concurrency/README.md) | Limits on commands: how many uses run at once, and how often one may be used | `ext/commands/cooldowns.py`, `ext/commands/core.py`, `ext/commands/hybrid.py`, `app_commands/checks.py` | Never: too many uses run (`LimitRespected`, `CooldownRespected`), or one is refused without a reason (`RefusedOnlyWhenFull`, `RefusedForAReason`).<br>In the end: every use ends (`EveryInvocationEnds`) or is decided (`EveryMessageDecided`). | `CooldownDynamic`: 417,768.<br>`FourTasks`: 113,760 |
+| [command-translator](command-translator/README.md) | Replacing the translator of a bot's slash commands, which is the bot's own code, while commands are uploaded or the client closes | `app_commands/tree.py`, `app_commands/commands.py`, `state.py`, `client.py` | Never: an unloaded translator is in use (`InstalledIsLoaded`), one is unloaded twice (`UnloadedOnce`) or never (`NothingLost`, `CloseLeavesNothing`), an older call wins (`NewestDecides`), an upload mixes two (`SyncIsWhole`).<br>In the end: `close()`, `set_translator()` and `sync()` return (`CloseReturns`, `CallsReturn`, `SyncReturns`). | `TwoSyncs`: 5,639,759, safety.<br>`MoreTranslators`: 492,858.<br>`Sync`: 190,180, with `sync()` |
 | [command-update](command-update/README.md) | Changing a command while the bot runs, with `Command.update`: what stays, and what the bot tells Discord | `ext/commands/core.py`, `ext/commands/hybrid.py`, `ext/commands/cog.py` | Never: something that was set before is lost (`NothingLost`), text and slash commands have different subcommands (`TextAndSlashAgree`), Discord gets an old description (`DiscordGetsIt`), a refused update changes something (`RefusedChangesNothing`). | `Settings`: 36,016, safety |
 | [dave-session](dave-session/README.md) | End-to-end encryption of calls (DAVE): new keys when people join and leave, moves, downgrades | `gateway.py`, `voice_state.py`, `voice_client.py` | Never: audio leaves unencrypted in an encrypted call (`NoPlaintext`), or the player has no key (`PlayerKeepsPlaying`).<br>In the end: the bot gets the keys of the call (`Converges`), also after a refused message (`Recovers`). | `DaveSessionFour`: 10,824,837, safety.<br>`DaveSessionDeep`: 1,762,882 |
 | [event-waiters](event-waiters/README.md) | Who gets an event: tasks in `wait_for`, whose `check` can do anything, handlers and listeners | `client.py`, `gateway.py`, `ext/commands/bot.py` | Never: one check keeps an event from others (`EveryWaiterAsked`, `EveryEventHandled`), a wait gets an event from before it (`OnlyNewEvents`), a waiting task is forgotten (`StaysListed`).<br>In the end: a wait that got its event ends (`Served`), and one that is over is forgotten (`EndedNotKept`). | `ThreeWaiters`: 5,005,888, safety.<br>`Reopened`: 1,976,089 |
@@ -128,8 +129,8 @@ It ends with `No error has been found` and 5,970 distinct states. Useful options
 If a property fails, TLC prints the steps that lead there. It stops at the first failure, so the number of states then varies from
 run to run.
 
-**All configs of a model.** Seven folders have a script that runs them one after another and compares each with the expected result:
-command-concurrency, command-update, event-waiters, gateway-client, interaction-response, ready-chunking and view-store.
+**All configs of a model.** Eight folders have a script that runs them one after another and compares each with the expected result:
+command-concurrency, command-translator, command-update, event-waiters, gateway-client, interaction-response, ready-chunking and view-store.
 
 ```sh
 cd specs/gateway-client
@@ -173,9 +174,10 @@ table of the code that each step stands for, under "What is modeled".
 |---|---|
 | `abc.py` | view-store, voice-client-api |
 | `app_commands/checks.py` | command-concurrency |
-| `app_commands/tree.py` | extension-lifecycle, interaction-response |
+| `app_commands/commands.py` | command-translator |
+| `app_commands/tree.py` | command-translator, extension-lifecycle, interaction-response |
 | `channel.py` | view-store |
-| `client.py` | event-waiters, gateway-client, ready-chunking, shard-supervisor, view-store, voice-client-api |
+| `client.py` | command-translator, event-waiters, gateway-client, ready-chunking, shard-supervisor, view-store, voice-client-api |
 | `errors.py` | webhook-ratelimit |
 | `ext/commands/bot.py` | event-waiters, extension-lifecycle, gateway-client |
 | `ext/commands/cog.py` | command-update, extension-lifecycle |
@@ -190,7 +192,7 @@ table of the code that each step stands for, under "What is modeled".
 | `message.py` | view-store |
 | `player.py` | audio-player |
 | `shard.py` | ready-chunking, shard-supervisor |
-| `state.py` | ready-chunking, view-store, voice-client-api |
+| `state.py` | command-translator, ready-chunking, view-store, voice-client-api |
 | `ui/modal.py` | view-store |
 | `ui/view.py` | view-store |
 | `utils.py` | http-ratelimit, webhook-ratelimit |
@@ -234,5 +236,5 @@ Gaps in one area:
 | Extensions | Hooks that load other extensions, and the inside of command groups: nesting, aliases, names used twice. |
 | Background loops | Time zones, daylight saving time, and calls from other threads. |
 
-No model covers the rest of the library, such as the arguments and converters of commands, the help command, syncing slash commands with
-Discord, permissions, and the cache of messages, users and roles.
+No model covers the rest of the library, such as the arguments and converters of commands, the help command, what an upload of slash
+commands contains, permissions, and the cache of messages, users and roles.
