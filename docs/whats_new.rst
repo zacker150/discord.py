@@ -808,6 +808,12 @@ Connecting, reconnecting and closing:
   wait until the clock had caught up.
 - Let a client start again after :meth:`Client.close` and :meth:`Client.clear`. It
   raised "Session is closed". If you gave the client a connector, set a new one first.
+- Stop when :meth:`Client.start` is cancelled in the moment in which the client has connected
+  or has failed to, for example by Ctrl+C in :meth:`Client.run`. Before Python 3.12, the
+  client went on. :meth:`ShardInfo.connect`, :meth:`Client.wait_for` and
+  :meth:`Guild.query_members` lost a cancellation in the same way.
+- Don't log "Task exception was never retrieved" if the client is closed while it connects.
+  This also only happened before Python 3.12.
 
 User updates:
 

@@ -719,14 +719,17 @@ class DiscordWebSocket:
             else:
                 await ws.resume()
         except BaseException:
-            # Say goodbye, but don't wait for the answer: this may be a cancellation
-            closing = asyncio.create_task(ws.close())
-            try:
-                await asyncio.sleep(0)
-            finally:
-                closing.cancel()
+            await ws.abandon()
             raise
         return ws
+
+    async def abandon(self) -> None:
+        # Say goodbye, but don't wait for the answer: this may be a cancellation
+        closing = asyncio.create_task(self.close())
+        try:
+            await asyncio.sleep(0)
+        finally:
+            closing.cancel()
 
     def wait_for(
         self,

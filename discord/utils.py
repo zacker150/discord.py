@@ -782,6 +782,41 @@ async def sane_wait_for(futures: Iterable[Awaitable[T]], *, timeout: Optional[fl
     return done
 
 
+if sys.version_info >= (3, 12):
+
+    def _wait_for(
+        awaitable: Awaitable[T], timeout: Optional[float], discard: Optional[Callable[[T], Awaitable[None]]] = None
+    ) -> Coroutine[Any, Any, T]:
+        return asyncio.wait_for(awaitable, timeout)
+
+else:
+
+    async def _wait_for(
+        awaitable: Awaitable[T], timeout: Optional[float], discard: Optional[Callable[[T], Awaitable[None]]] = None
+    ) -> T:
+        """asyncio.wait_for without its two faults, which it has because it runs a coroutine in another task.
+
+        It loses a cancellation that comes in the moment after that task has ended. Here nobody gets the result then, so it goes
+        to discard(). And if the task raises an error once it is cancelled, asyncio logs that nobody has asked for it.
+        """
+        if timeout is None or timeout <= 0:
+            return await asyncio.wait_for(awaitable, timeout)
+
+        future = asyncio.ensure_future(awaitable)
+        future.add_done_callback(lambda _: future.cancelled() or future.exception())
+        try:
+            await asyncio.wait([future], timeout=timeout)
+        except asyncio.CancelledError:
+            if not future.done():
+                future.cancel()
+                await asyncio.wait([future])
+            if not future.cancelled() and future.exception() is None and discard is not None:
+                await discard(future.result())
+            raise
+        # Returns the result at once, or cancels the awaitable and raises TimeoutError
+        return await asyncio.wait_for(future, 0)
+
+
 def _fail_wait(future: asyncio.Future[Any], error: BaseException) -> None:
     """Give an error in a function of somebody who waits for an event to them, and only to them."""
     if isinstance(error, asyncio.CancelledError):

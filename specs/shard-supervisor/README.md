@@ -530,7 +530,8 @@ These happen with the fixes. Unless it says otherwise, they happen without them,
 - The [limit on sending](../gateway-limiter/README.md), which has a model of its own. Here a send takes any time.
 - What happens inside one connection (the gateway client model), and READY and member chunking (`state.py`).
 - Real time, except in [`LoginSpacing`](#logins-close-together). A pause is a state that ends some time later, so TLC can't tell 5 s from 1024 s.
-- Python before 3.12, where `wait_for` runs `from_client` in a task of its own. Only the tests cover that.
+- Python before 3.12, where `wait_for` runs `from_client` in a task of its own. Only the tests cover that, such as
+  `tests/test_cancelled_waits.py`.
 - A close code 4007 or 4009 before HELLO, which ends the session. Only a test covers it. The model has
   INVALID_SESSION after the connection is set up.
 - The exact priority of `EventType.close`: the model treats it like `terminate`.

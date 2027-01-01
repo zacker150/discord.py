@@ -807,7 +807,7 @@ class ConnectionState(Generic[ClientT]):
             await ws.request_chunks(
                 guild_id, query=query, limit=limit, user_ids=user_ids, presences=presences, nonce=request.nonce
             )
-            members = await asyncio.wait_for(request.wait(), timeout=30.0)
+            members = await utils._wait_for(request.wait(), 30.0)
         except asyncio.TimeoutError:
             _log.warning('Timed out waiting for chunks with query %r and limit %d for guild_id %d', query, limit, guild_id)
             raise
