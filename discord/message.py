@@ -2438,13 +2438,14 @@ class Message(PartialMessage, Hashable):
 
     def _expect_pinned(self, value: bool) -> Callable[[], None]:
         # Call this before a request that changes pinned, and the result of it after the reply. Updates and replies come
-        # in any order, and have no version. If the value was known before, or an update has told it since, then the
-        # message is as new as the reply already, or an update with the value is still to come.
+        # in any order, and have no version. If an update has told the value since, or it was known before and there are
+        # updates, then the message is as new as the reply already, or an update with the value is still to come.
         known = self.pinned is value
-        updates = self._pinned_updates[value]
+        before = self._pinned_updates
 
         def done() -> None:
-            if not known and self._pinned_updates[value] == updates:
+            now = self._pinned_updates
+            if now[value] == before[value] and not (known and now != before):
                 self.pinned = value
 
         return done

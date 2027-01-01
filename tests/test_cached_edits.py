@@ -84,6 +84,42 @@ async def test_pin_of_pinned_message_keeps_newer_unpin():
 
 
 @pytest.mark.asyncio
+async def test_update_counts_even_if_it_repeats_what_a_reply_said():
+    """Two pins, and then somebody else unpins it. The reply to the first pin comes last."""
+    w = World(steps=True)
+    first, one = await w.start(w.message.pin())
+    second, two = await w.start(w.message.pin())
+    await one.handle()
+    await two.handle()  # Nothing changes
+    await two.reply()
+    await second
+    w.discord.deliver()  # The update of the first pin
+    w.discord.change('message', pinned=False)
+    w.discord.deliver()
+    await one.reply()
+    await first
+    assert w.message.pinned is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('pin', [True, False])
+async def test_last_reply_wins_without_updates(pin):
+    """Two calls at once on a message that isn't cached. The second one asks for what the message shows already."""
+    w = World(steps=True, message={'pinned': not pin})
+    message = copy.copy(w.message)  # Like one that was fetched
+    calls = [message.pin, message.unpin] if pin else [message.unpin, message.pin]
+    first, one = await w.start(calls[0]())
+    second, two = await w.start(calls[1]())
+    for request in (one, two):
+        await request.handle()
+    for request in (one, two):
+        await request.reply()
+    await first
+    await second
+    assert message.pinned is w.discord.message['pinned'] is not pin
+
+
+@pytest.mark.asyncio
 async def test_pin_shows_in_copy_of_a_message():
     """`before` in on_message_edit is a copy. It gets no updates, so the reply is the only news."""
     w = World(steps=True)
