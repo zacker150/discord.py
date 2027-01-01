@@ -249,6 +249,18 @@ def _not_overridden(f: FuncT) -> FuncT:
     return f
 
 
+class _HelpUse:
+    """What belongs to one use of a help command. Uses can overlap, and share the command."""
+
+    __slots__ = ('command', 'ctx', 'help_command')
+
+    def __init__(self, command: _HelpCommandImpl, ctx: Context[Any]) -> None:
+        self.command: _HelpCommandImpl = command
+        self.ctx: Context[Any] = ctx
+        self.help_command: HelpCommand = command._original.copy()
+        self.help_command.context = ctx
+
+
 class _HelpCommandImpl(Command):
     def __init__(self, inject: HelpCommand, *args: Any, **kwargs: Unpack[_CommandKwargs]) -> None:
         super().__init__(inject.command_callback, *args, **kwargs)
@@ -256,11 +268,26 @@ class _HelpCommandImpl(Command):
         self._injected: HelpCommand = inject
         self.params: Dict[str, Parameter] = get_signature_parameters(inject.command_callback, globals(), skip_parameters=1)
 
+        @functools.wraps(inject.command_callback)
+        async def callback(ctx: Context[Any], /, *args: Any, **kwargs: Any) -> Any:
+            return await self._get_use(ctx).help_command.command_callback(ctx, *args, **kwargs)
+
+        # Not with the setter, which would read the parameters again
+        self._callback = callback
+
+    def _start_use(self, ctx: Context[Any]) -> _HelpUse:
+        ctx._help_use = use = _HelpUse(self, ctx)
+        return use
+
+    def _get_use(self, ctx: Context[Any]) -> _HelpUse:
+        use = ctx._help_use
+        # It is for another context if this one was copied
+        if use is None or use.command is not self or use.ctx is not ctx:
+            use = self._start_use(ctx)
+        return use
+
     async def prepare(self, ctx: Context[Any]) -> None:
-        self._injected = injected = self._original.copy()
-        injected.context = ctx
-        self.callback = injected.command_callback
-        self.params = get_signature_parameters(injected.command_callback, globals(), skip_parameters=1)
+        self._injected = injected = self._start_use(ctx).help_command
 
         on_error = injected.on_help_command_error
         if not hasattr(on_error, '__help_command_not_overridden__'):
@@ -270,6 +297,15 @@ class _HelpCommandImpl(Command):
                 self.on_error = on_error
 
         await super().prepare(ctx)
+
+    async def reinvoke(self, ctx: Context[BotT], /, *, call_hooks: bool = False) -> None:
+        # The use that this is called from goes on afterwards
+        previous = ctx._help_use
+        self._start_use(ctx)
+        try:
+            await super().reinvoke(ctx, call_hooks=call_hooks)
+        finally:
+            ctx._help_use = previous
 
     async def _parse_arguments(self, ctx: Context[BotT]) -> None:
         # Make the parser think we don't have a cog so it doesn't

@@ -55,6 +55,7 @@ if TYPE_CHECKING:
 
     from .cog import Cog
     from .core import Command
+    from .help import _HelpUse
     from .parameters import Parameter
 
     from types import TracebackType
@@ -226,6 +227,7 @@ class Context(discord.abc.Messageable, Generic[BotT]):
         self.current_argument: Optional[str] = current_argument
         self.interaction: Optional[Interaction[BotT]] = interaction
         self._state: ConnectionState = self.message._state
+        self._help_use: Optional[_HelpUse] = None
 
     @classmethod
     async def from_interaction(cls, interaction: Interaction[BotT], /) -> Self:

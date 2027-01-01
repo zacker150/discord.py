@@ -1,0 +1,316 @@
+"""The help command when several people use it at once, and when the bot changes it meanwhile.
+
+Each section has the name of a bug in specs/help-command. Its tests fail without the fix.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from typing import Any, List, Optional, Tuple
+
+import discord
+from discord.ext import commands
+import pytest
+
+from fakes import payloads
+
+GUILD, ONE, TWO = 10, 20, 21  # two channels, each with a user of its own
+
+
+class Bot(commands.Bot):
+    """A bot that is logged in, as far as commands can tell. `sent` has what it wrote, and where."""
+
+    def __init__(self, help_command: Optional[commands.HelpCommand] = None) -> None:
+        intents = discord.Intents(guilds=True, guild_messages=True, message_content=True)
+        super().__init__(command_prefix='!', intents=intents, help_command=help_command or commands.DefaultHelpCommand())
+        self.sent: List[Tuple[int, str]] = []
+        self.errors: List[Tuple[int, Exception]] = []
+
+    async def log_in(self) -> None:
+        await self._async_setup_hook()
+        state: Any = self._connection
+        state.user = discord.ClientUser(state=state, data=payloads.user(1, bot=True))  # type: ignore
+        state.parse_guild_create(payloads.guild(GUILD, channels=[payloads.channel(ONE), payloads.channel(TWO)]))
+
+        async def send_message(channel_id, *, params, **kwargs):
+            self.sent.append((int(channel_id), params.payload['content']))
+            return payloads.message(500, channel_id=str(channel_id), guild_id=str(GUILD))
+
+        state.http.send_message = send_message
+
+    async def context(self, channel: int, text: str = '!help') -> commands.Context:
+        author = payloads.user(channel + 1000)
+        data = payloads.message(100, channel_id=str(channel), guild_id=str(GUILD), content=text, author=author)
+        message = self._connection.create_message(channel=self.get_channel(channel), data=data)  # type: ignore
+        return await self.get_context(message)
+
+    async def use(self, channel: int, text: str = '!help') -> None:
+        await self.invoke(await self.context(channel, text))
+
+    async def on_command_error(self, context, exception, /) -> None:
+        self.errors.append((context.channel.id, exception))
+        await super().on_command_error(context, exception)
+
+    @property
+    def channels(self) -> List[int]:
+        return [channel for channel, _ in self.sent]
+
+
+async def logged_in(help_command: Optional[commands.HelpCommand] = None) -> Bot:
+    bot = Bot(help_command)
+    await bot.log_in()
+    return bot
+
+
+class Gate:
+    """A check, hook or anything else that lets everybody through, except for the first one in channel ONE, who waits."""
+
+    def __init__(self) -> None:
+        self.reached, self.opened = asyncio.Event(), asyncio.Event()
+
+    async def __call__(self, ctx: Any) -> bool:
+        if ctx.channel.id == ONE and not self.reached.is_set():
+            self.reached.set()
+            await self.opened.wait()
+        return True
+
+
+async def while_one_waits(bot: Bot, gate: Gate, meanwhile: Any, text: str = '!help') -> None:
+    """ONE asks for help and gets to the gate. `meanwhile` happens, and then ONE goes on."""
+    task = asyncio.create_task(bot.use(ONE, text))
+    await asyncio.wait_for(gate.reached.wait(), 5)
+    result = meanwhile()
+    if result is not None:
+        await result
+    gate.opened.set()
+    await task
+
+
+async def nothing(ctx: commands.Context) -> None: ...
+
+
+def refuse_one(ctx: commands.Context) -> bool:
+    return ctx.channel.id != ONE
+
+
+class Cog(commands.Cog):
+    def __init__(self) -> None:
+        self.ran: List[Tuple[str, int]] = []
+
+    async def cog_check(self, ctx) -> bool:  # type: ignore
+        self.ran.append(('check', ctx.channel.id))
+        return True
+
+    async def cog_before_invoke(self, ctx) -> None:
+        self.ran.append(('before', ctx.channel.id))
+
+    async def cog_after_invoke(self, ctx) -> None:
+        self.ran.append(('after', ctx.channel.id))
+
+
+# OwnCopy
+
+
+@pytest.mark.parametrize('help_command', [commands.DefaultHelpCommand, commands.MinimalHelpCommand])
+@pytest.mark.parametrize('place', ['check_once', 'check', 'before_invoke', 'help check'])
+@pytest.mark.asyncio
+async def test_each_user_gets_an_answer(help_command, place):
+    bot, gate = await logged_in(help_command()), Gate()
+    if place == 'help check':
+        bot.help_command.add_check(gate)
+    else:
+
+        async def wait(ctx):
+            return await gate(ctx)
+
+        getattr(bot, place)(wait)
+
+    await while_one_waits(bot, gate, lambda: bot.use(TWO))
+    assert bot.channels == [TWO, ONE]
+
+
+@pytest.mark.asyncio
+async def test_overrides_see_their_own_use():
+    seen = []
+
+    class Help(commands.HelpCommand):
+        async def prepare_help_command(self, ctx, command=None, /):
+            self.asked = ctx.channel.id, command
+            await gate(ctx)
+
+        def get_destination(self):
+            return self.context.author
+
+        async def command_callback(self, ctx, /, *, command=None):
+            seen.append((ctx.channel.id, self.context is ctx))
+            await super().command_callback(ctx, command=command)
+
+        async def send_command_help(self, command, /):
+            seen.append((self.asked, self.context.channel.id, self.get_destination().id, command.name))
+
+    bot, gate = await logged_in(Help()), Gate()
+    for name in ('one', 'two'):
+        bot.add_command(commands.Command(nothing, name=name))
+    await while_one_waits(bot, gate, lambda: bot.use(TWO, '!help two'), '!help one')
+    assert seen == [
+        (ONE, True),
+        (TWO, True),
+        ((TWO, 'two'), TWO, TWO + 1000, 'two'),
+        ((ONE, 'one'), ONE, ONE + 1000, 'one'),
+    ]
+
+
+@pytest.mark.parametrize('other', ['send_help', 'replace', 'remove'])
+@pytest.mark.asyncio
+async def test_an_answer_survives_what_others_do(other):
+    bot, gate = await logged_in(), Gate()
+    bot.check(gate)
+
+    async def send_help():
+        await (await bot.context(TWO, '!other')).send_help()
+
+    def assign():
+        bot.help_command = commands.MinimalHelpCommand() if other == 'replace' else None
+
+    await while_one_waits(bot, gate, send_help if other == 'send_help' else assign)
+    assert bot.channels == ([TWO, ONE] if other == 'send_help' else [ONE])
+
+
+@pytest.mark.parametrize('used', [False, True])
+@pytest.mark.asyncio
+async def test_reinvoke_answers_who_was_refused(used):
+    bot = await logged_in()
+    bot.check_once(refuse_one)
+
+    @bot.listen('on_command_error')
+    async def again(ctx, error):
+        await ctx.reinvoke()
+        done.set()
+
+    done = asyncio.Event()
+    if used:
+        await bot.use(TWO)
+    await bot.use(ONE)
+    await asyncio.wait_for(done.wait(), 5)
+    assert bot.channels == [TWO] * used + [ONE]
+
+
+@pytest.mark.asyncio
+async def test_each_reinvoke_has_a_copy_of_its_own():
+    """A use asks for itself once more, and then another one does when it has ended."""
+
+    class Help(commands.DefaultHelpCommand):
+        async def send_bot_help(self, mapping, /):
+            ran.append(self)
+            if len(ran) == 1:
+                use = self.context._help_use
+                await self.context.reinvoke()
+                assert self.context._help_use is use
+
+    bot, ran = await logged_in(Help()), []
+    ctx = await bot.context(ONE)
+    await bot.invoke(ctx)
+    await ctx.reinvoke()
+    assert len({id(copy) for copy in ran}) == len(ran) == 3
+    assert not bot.errors
+
+
+@pytest.mark.asyncio
+async def test_help_inside_a_command():
+    """A command that calls help waits for it, and another user asks for help meanwhile."""
+    bot, gate = await logged_in(), Gate()
+
+    @bot.command()
+    async def outer(ctx):
+        await ctx.invoke(bot.get_command('help'))
+        await ctx.send('end')
+
+    outer.add_check(gate)
+    await bot.use(TWO)
+    await while_one_waits(bot, gate, lambda: bot.use(TWO), '!outer')
+    assert bot.channels == [TWO, TWO, ONE, ONE]
+
+
+@pytest.mark.asyncio
+async def test_copied_context_gets_its_own_answer():
+    """Bots copy a Context to run a command somewhere else."""
+    bot = await logged_in()
+    ctx = await bot.context(ONE)
+    await bot.invoke(ctx)
+    other = await bot.context(TWO)
+    other._help_use = ctx._help_use
+    await bot.get_command('help').callback(other)  # type: ignore
+    assert bot.channels == [ONE, TWO]
+
+
+@pytest.mark.asyncio
+async def test_a_context_can_be_used_again():
+    class Help(commands.DefaultHelpCommand):
+        async def send_bot_help(self, mapping, /):
+            ran.append(self)
+
+    class Other(Help): ...
+
+    bot, ran = await logged_in(Help()), []
+    ctx = await bot.context(ONE)
+    await bot.invoke(ctx)
+    await bot.invoke(ctx)
+    bot.help_command = Other()
+    await bot.get_command('help').callback(ctx)  # type: ignore
+    assert [type(copy) for copy in ran] == [Help, Help, Other]
+    assert ran[0] is not ran[1] and all(copy.context is ctx for copy in ran)
+
+
+@pytest.mark.asyncio
+async def test_uses_share_the_limits():
+    attrs: Any = {
+        'max_concurrency': commands.MaxConcurrency(1, per=commands.BucketType.default, wait=False),
+        'cooldown': commands.CooldownMapping.from_cooldown(2, 60, commands.BucketType.default),
+    }
+    bot, gate = await logged_in(commands.DefaultHelpCommand(command_attrs=attrs)), Gate()
+
+    @bot.before_invoke
+    async def wait(ctx):
+        await gate(ctx)
+
+    await while_one_waits(bot, gate, lambda: bot.use(TWO))
+    await bot.use(TWO)
+    await bot.use(TWO)
+    await asyncio.sleep(0)
+    assert bot.channels == [ONE, TWO]
+    assert [type(error) for _, error in bot.errors] == [commands.MaxConcurrencyReached, commands.CommandOnCooldown]
+
+
+@pytest.mark.parametrize('end', ['error', 'cancel'])
+@pytest.mark.parametrize('place', ['check', 'before_invoke', 'send'])
+@pytest.mark.asyncio
+async def test_a_use_that_fails_leaves_the_other_alone(end, place):
+    attrs: Any = {'max_concurrency': commands.MaxConcurrency(2, per=commands.BucketType.default, wait=False)}
+    bot, gate = await logged_in(commands.DefaultHelpCommand(command_attrs=attrs)), Gate()
+
+    async def wait(ctx):
+        await gate(ctx)
+        if ctx.channel.id == ONE:
+            raise commands.CommandError('fails')
+        return True
+
+    if place == 'send':
+        send, one = bot.http.send_message, await bot.context(ONE)
+
+        async def send_message(channel_id, **kwargs):
+            if channel_id == ONE:
+                await wait(one)
+            return await send(channel_id, **kwargs)
+
+        bot.http.send_message = send_message  # type: ignore
+    else:
+        getattr(bot, place)(wait)
+    task = asyncio.create_task(bot.use(ONE))
+    await asyncio.wait_for(gate.reached.wait(), 5)
+    await bot.use(TWO)
+    task.cancel() if end == 'cancel' else gate.opened.set()
+    await asyncio.wait([task])
+    await bot.use(TWO)
+    assert bot.channels == [TWO, TWO]
+    assert bot.get_command('help')._max_concurrency._mapping == {}  # type: ignore
