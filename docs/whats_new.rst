@@ -272,6 +272,11 @@ Translators of slash commands:
   :meth:`app_commands.CommandTree.sync` translates it. ``sync`` ended in a :exc:`RuntimeError`.
 - Use a translator that is empty, such as a subclass of :class:`dict`. It was treated as none.
 
+Cached messages, threads and events:
+
+- Don't undo a newer change of :attr:`Message.pinned` when the reply to
+  :meth:`Message.pin` or :meth:`Message.unpin` comes late. It stayed wrong.
+
 Images and videos:
 
 - Add :attr:`Attachment.placeholder`, :attr:`Attachment.placeholder_version` and

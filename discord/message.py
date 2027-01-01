@@ -1229,9 +1229,9 @@ class PartialMessage(Hashable):
         # Just do nothing with the data.
         pass
 
-    # Also needed for duck typing purposes
-    # n.b. not exposed
-    pinned: Any = property(None, lambda x, y: None)
+    def _expect_pinned(self, value: bool) -> Callable[[], None]:
+        # A partial message doesn't remember whether it is pinned
+        return lambda: None
 
     def __repr__(self) -> str:
         return f'<PartialMessage id={self.id} channel={self.channel!r}>'
@@ -1484,9 +1484,9 @@ class PartialMessage(Hashable):
             having more than 250 pinned messages.
         """
 
+        done = self._expect_pinned(True)
         await self._state.http.pin_message(self.channel.id, self.id, reason=reason)
-        # pinned exists on PartialMessage for duck typing purposes
-        self.pinned = True
+        done()
 
     async def unpin(self, *, reason: Optional[str] = None) -> None:
         """|coro|
@@ -1513,9 +1513,9 @@ class PartialMessage(Hashable):
             Unpinning the message failed.
         """
 
+        done = self._expect_pinned(False)
         await self._state.http.unpin_message(self.channel.id, self.id, reason=reason)
-        # pinned exists on PartialMessage for duck typing purposes
-        self.pinned = False
+        done()
 
     async def add_reaction(self, emoji: Union[EmojiInputType, Reaction], /) -> None:
         """|coro|
@@ -2192,6 +2192,7 @@ class Message(PartialMessage, Hashable):
         'purchase_notification',
         'message_snapshots',
         '_pinned_at',
+        '_pinned_updates',
     )
 
     if TYPE_CHECKING:
@@ -2222,6 +2223,8 @@ class Message(PartialMessage, Hashable):
         self._edited_timestamp: Optional[datetime.datetime] = utils.parse_time(data.get('edited_timestamp'))
         self.type: MessageType = try_enum(MessageType, data['type'])
         self.pinned: bool = data.get('pinned', False)
+        # How many updates from the gateway said that it isn't pinned, and how many that it is
+        self._pinned_updates: Tuple[int, int] = (0, 0)
         self.flags: MessageFlags = MessageFlags._from_value(data.get('flags', 0))
         self.mention_everyone: bool = data.get('mention_everyone', False)
         self.tts: bool = data.get('tts', False)
@@ -2430,6 +2433,22 @@ class Message(PartialMessage, Hashable):
 
     def _handle_pinned(self, value: bool) -> None:
         self.pinned = value
+        unpinned, pinned = self._pinned_updates
+        self._pinned_updates = (unpinned, pinned + 1) if value else (unpinned + 1, pinned)
+
+    def _expect_pinned(self, value: bool) -> Callable[[], None]:
+        # Call this before a request that changes pinned, and the result of it after the reply. Updates and replies come
+        # in any order, and have no version. If an update has told the value since, or it was known before and there are
+        # updates, then the message is as new as the reply already, or an update with the value is still to come.
+        known = self.pinned is value
+        before = self._pinned_updates
+
+        def done() -> None:
+            now = self._pinned_updates
+            if now[value] == before[value] and not (known and now != before):
+                self.pinned = value
+
+        return done
 
     def _handle_flags(self, value: int) -> None:
         self.flags = MessageFlags._from_value(value)

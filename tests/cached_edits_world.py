@@ -1,0 +1,144 @@
+"""A client without a connection, and the few parts of Discord that change what it has in its cache.
+
+`Discord` has the state at Discord. Each request of the library has two steps, `handle` (Discord does it, and sends the
+event) and `reply`. Events wait in `events` until `deliver`. With `steps=True` the test takes each step itself.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import collections
+import copy
+
+import discord
+from fakes import payloads
+from fakes.clock import settle
+
+BOT, GUILD, TEXT, FORUM, POST, MESSAGE, EVENT = 99, 1, 20, 22, 70, 100, 40
+SOON = '2030-01-01T00:00:00+00:00'
+
+
+def forum_tag(id, name=None):
+    return dict(id=str(id), name=name or f't{id}', moderated=False, emoji_id=None, emoji_name=None)
+
+
+def attachment(id, name):
+    url = f'https://cdn.invalid/{name}'
+    return dict(id=str(id), filename=name, size=1, url=url, proxy_url=url)
+
+
+class Request:
+    def __init__(self, name):
+        self.name = name
+        self.handled = asyncio.get_running_loop().create_future()
+        self.replied = asyncio.get_running_loop().create_future()
+
+    async def handle(self):
+        self.handled.set_result(None)
+        await settle()
+
+    async def refuse(self):
+        self.handled.set_exception(discord.DiscordServerError(_Response(), 'refused'))
+        await settle()
+
+    async def reply(self):
+        self.replied.set_result(None)
+        await settle()
+
+
+class _Response:
+    status, reason = 500, 'Internal Server Error'
+
+
+class Discord:
+    """It stands in for the HTTPClient of the library."""
+
+    def __init__(self, client, steps=False):
+        self.steps = steps
+        self.state = client._connection
+        self.requests = []
+        self.events = collections.deque()
+        base = dict(guild_id=str(GUILD))
+        self.message = payloads.message(MESSAGE, channel_id=str(TEXT), author=payloads.user(BOT, bot=True), **base)
+        self.post = payloads.thread(POST, parent_id=str(FORUM), applied_tags=[], flags=0, **base)
+        self.forum = payloads.channel(FORUM, type=15, available_tags=[forum_tag(i) for i in range(1, 7)], **base)
+        self.new_ids = iter(range(1000, 2000))
+
+    def emit(self, name, data):
+        self.events.append((name, copy.deepcopy(data)))
+
+    def deliver(self, count=None):
+        """The next events arrive, or all of them."""
+        for _ in range(len(self.events) if count is None else count):
+            name, data = self.events.popleft()
+            getattr(self.state, 'parse_' + name)(data)
+
+    async def _request(self, name, work):
+        request = Request(name)
+        self.requests.append(request)
+        if self.steps:
+            await request.handled
+        result = copy.deepcopy(work())
+        if self.steps:
+            await request.replied
+        return result
+
+    def change(self, kind, **fields):
+        """Something about the message, post or forum changes. The event has all of it."""
+        data = getattr(self, kind)
+        data.update(copy.deepcopy(fields))
+        self.emit({'message': 'message_update', 'post': 'thread_update', 'forum': 'channel_update'}[kind], data)
+        return data
+
+    # What the library calls
+
+    def pin_message(self, channel_id, message_id, reason=None):
+        return self._request('pin', lambda: self._pinned(True))
+
+    def unpin_message(self, channel_id, message_id, reason=None):
+        return self._request('unpin', lambda: self._pinned(False))
+
+    def _pinned(self, value):
+        if self.message['pinned'] is not value:
+            self.change('message', pinned=value)
+
+    def get_message(self, channel_id, message_id):
+        return self._request('get message', lambda: self.message)
+
+
+class World:
+    """A client with one guild that has a text channel with one message, and a forum with one post. All are cached."""
+
+    def __init__(self, steps=False, message={}, **options):
+        self.client = discord.Client(**{'intents': discord.Intents.all(), **options})
+        self.state = self.client._connection
+        self.dispatched = []
+        self.state.dispatch = lambda *args: self.dispatched.append(args)
+        self.discord = Discord(self.client, steps)
+        self.discord.message.update(message)
+        self.state.http = self.discord
+        self.state.user = discord.ClientUser(state=self.state, data=payloads.user(BOT, bot=True))
+        text = payloads.channel(TEXT)
+        forum = {k: v for k, v in self.discord.forum.items() if k != 'guild_id'}
+        post = {k: v for k, v in self.discord.post.items() if k != 'guild_id'}
+        self.state.parse_guild_create(
+            payloads.guild(GUILD, channels=[text, forum], threads=[post], members=[payloads.member(BOT), payloads.member(2)])
+        )
+        self.state.parse_message_create(copy.deepcopy(self.discord.message))
+        self.guild = self.client.get_guild(GUILD)
+        self.message = self.state._get_message(MESSAGE)
+        self.dispatched.clear()
+
+    @property
+    def post(self):
+        return self.guild.get_thread(POST)
+
+    @property
+    def forum(self):
+        return self.guild.get_channel(FORUM)
+
+    async def start(self, call):
+        """A call of the app, in a task of its own. Returns the task and the request that it sent."""
+        task = asyncio.ensure_future(call)
+        await settle()
+        return task, self.discord.requests[-1]
