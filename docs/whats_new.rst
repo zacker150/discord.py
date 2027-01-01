@@ -535,6 +535,11 @@ Connecting, reconnecting and closing:
   reopened client.
 - Keep the token of a reopened client if a :meth:`Client.login` from before
   :meth:`Client.clear` fails. All requests of the client failed after that.
+- Behavior change: send at most 110 messages to the gateway in any 60 seconds. Up to 220
+  could go out at once, and Discord documents a limit of 120. A client that sends a lot can
+  wait longer now.
+- Keep sending to the gateway when the clock of the computer is set back. The client could
+  wait until the clock had caught up.
 - Let a client start again after :meth:`Client.close` and :meth:`Client.clear`. It
   raised "Session is closed". If you gave the client a connector, set a new one first.
 

@@ -62,8 +62,9 @@ ASSUMPTIONS: Dict[str, Assumption] = {
     ),
     'send-limit': Assumption(
         'Discord closes a connection that sends more than 120 messages in 60 s.',
-        'gateway-client',
-        why_not='Checking it means breaking the limit on purpose.',
+        'gateway-client, gateway-limiter',
+        why_not='Checking it means breaking the limit on purpose. Tried once with 219 voice state updates: the connection was '
+        "still open 5 s later. Whether these count isn't known.",
     ),
     'identify-spacing': Assumption(
         'A bot may IDENTIFY once in 5 s (`max_concurrency` is 1), so the shards of one bot start one after the other.',
