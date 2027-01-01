@@ -201,6 +201,41 @@ Slash command parameters:
 - Allow one ``rename(...)`` decorator to be used on several commands. It mixed up their
   names, or did nothing from the second one on.
 
+Translators of slash commands:
+
+- Behavior change: :meth:`app_commands.CommandTree.set_translator` loads the new translator
+  before it unloads the old one. The order was the opposite, which matters to translators
+  that share something, such as a global variable that ``unload`` clears. If ``load`` fails
+  or is cancelled, the old translator stays in use. It was unloaded, but still used, and
+  unloaded again later.
+- Behavior change: if ``unload`` of the old translator raises, the new one is in use. The
+  old one stayed, and was unloaded again later.
+- Allow calling :meth:`app_commands.CommandTree.set_translator` in ``unload``. It ended in a
+  :exc:`RecursionError`.
+- Use the translator of the newest call if several calls of
+  :meth:`app_commands.CommandTree.set_translator` overlap. It was the one that took longest
+  to load, also after the translator had been removed.
+- Behavior change: :meth:`app_commands.CommandTree.set_translator` raises
+  :exc:`ClientException` if another call is still loading or unloading the same translator.
+  It was loaded twice, or unloaded while it was in use.
+- Behavior change: :meth:`Client.close` removes the translator after it has unloaded it, also
+  one that is still being loaded. Set it again if you open the client again with
+  :meth:`Client.clear`, for example in :meth:`Client.setup_hook`. Otherwise
+  :meth:`app_commands.CommandTree.sync` uploads the commands without translations, and
+  :meth:`Interaction.translate` returns ``None``, as it also does after ``close``. The reopened
+  client used the unloaded one, and unloaded it a second time.
+- Behavior change: :meth:`app_commands.CommandTree.set_translator` ignores a translator while
+  the client closes. It was loaded, and never unloaded if the closing had got past that.
+- Behavior change: unload the translator if the closing is cancelled while it disconnects from
+  voice, for example because the program ends. The program then waits for ``unload``.
+- Behavior change: :meth:`app_commands.CommandTree.sync` starts the translations again if the
+  translator is replaced meanwhile, and raises :exc:`app_commands.TranslationError` if it is
+  removed, or if the closing of the client has just removed it. It uploaded what the unloaded
+  translator returned, usually without translations.
+- Allow adding commands to a group and removing them while
+  :meth:`app_commands.CommandTree.sync` translates it. ``sync`` ended in a :exc:`RuntimeError`.
+- Use a translator that is empty, such as a subclass of :class:`dict`. It was treated as none.
+
 Images and videos:
 
 - Add :attr:`Attachment.placeholder`, :attr:`Attachment.placeholder_version` and
