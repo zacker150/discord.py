@@ -447,9 +447,13 @@ SocketFails(o, w, type, left) ==
                   THEN IF ShardSees(o) THEN quiet
                        ELSE /\ work' = [work EXCEPT ![o][w] = Pausing(id, next)]
                             /\ UNCHANGED <<task, queue>>
-                  ELSE end(Event(next, o, id, CASE stop -> "unwanted"
-                                                [] ~stop /\ rushed -> "rushed"
-                                                [] OTHER -> ""))
+                  ELSE \/ end(Event(next, o, id, CASE stop -> "unwanted"
+                                                   [] ~stop /\ rushed -> "rushed"
+                                                   [] OTHER -> ""))
+                       \* It had logged in, but didn't hold for long enough.
+                       \/ /\ ~stop /\ current /\ ~rushed /\ Is("NoBackoff") /\ ~ShardSees(o)
+                          /\ work' = [work EXCEPT ![o][w] = Pausing(id, next)]
+                          /\ UNCHANGED <<task, queue>>
         /\ UNCHANGED <<cur, sup, ws, want, user, lock, closing, closer, cancelled>>
 
 \* Somebody else closed or cut the socket this worker reads.

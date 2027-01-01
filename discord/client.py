@@ -64,6 +64,7 @@ from .errors import *
 from .enums import Status
 from .flags import ApplicationFlags, Intents
 from .gateway import *
+from .gateway import GatewayBackoff
 from .activity import ActivityTypes, BaseActivity, create_activity
 from .voice_client import VoiceClient
 from .http import HTTPClient
@@ -71,7 +72,6 @@ from .state import ConnectionState
 from . import utils
 from .utils import MISSING, time_snowflake, deprecated, _iscoroutinefunction
 from .object import Object
-from .backoff import ExponentialBackoff
 from .webhook import Webhook
 from .appinfo import AppInfo
 from .ui.view import BaseView
@@ -757,7 +757,7 @@ class Client:
             The websocket connection has been terminated.
         """
 
-        backoff = ExponentialBackoff()
+        backoff = GatewayBackoff()
         ws_params = {
             'initial': True,
             'shard_id': self.shard_id,
@@ -804,9 +804,11 @@ class Client:
                 logged_in = ws is not None and ws._logged_in
                 refused = ws_params.get('resume', False) and not e.resume
                 next_attempt(logged_in, e.resume)
+                retry = backoff.lost(ws)
                 if not logged_in:
                     # Discord is back if it refuses to resume, so this doesn't add to the pauses of an outage
                     retry = random.uniform(1.0, 5.0) if refused else backoff.delay()
+                if retry is not None:
                     _log.info('Attempting a reconnect in %.2fs', retry)
                     await closing.wait(retry)
                 continue
@@ -835,9 +837,14 @@ class Client:
                         return
                     raise
 
+                retry = backoff.lost(ws)
+
                 # If we get connection reset by peer then try to RESUME
                 if logged_in and isinstance(exc, OSError) and exc.errno in (54, 10054):
                     next_attempt(logged_in, True)
+                    if retry is not None:
+                        _log.info('Attempting a reconnect in %.2fs', retry)
+                        await closing.wait(retry)
                     continue
 
                 # We should only get this when an unhandled close code happens,
@@ -851,7 +858,8 @@ class Client:
                             raise PrivilegedIntentsRequired(exc.shard_id) from None
                         raise
 
-                retry = backoff.delay()
+                if retry is None:
+                    retry = backoff.delay()
                 _log.exception('Attempting a reconnect in %.2fs', retry)
                 await closing.wait(retry)
                 # Always try to RESUME the connection

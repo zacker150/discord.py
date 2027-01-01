@@ -38,6 +38,10 @@ __all__ = (
 # fmt: on
 
 
+# Discord lets a bot log in 1000 times in 24 hours, so once in this many seconds
+LOGIN_INTERVAL = 24 * 60 * 60 / 1000
+
+
 class ExponentialBackoff(Generic[T]):
     """An implementation of the exponential backoff algorithm
 
@@ -103,3 +107,11 @@ class ExponentialBackoff(Generic[T]):
 
         self._exp = min(self._exp + 1, self._max)
         return self._randfunc(0, self._base * 2**self._exp)
+
+    def _has_worked(self, uptime: float) -> bool:
+        # A connection that is accepted and dropped at once hasn't. This one lasted as long as the longest pause that
+        # can have come before it. After a long outage, that would ask for too much.
+        return uptime >= min(self._base * 2**self._exp, LOGIN_INTERVAL)
+
+    def _reset(self) -> None:
+        self._exp = 0
