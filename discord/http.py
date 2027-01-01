@@ -140,10 +140,26 @@ async def json_or_text(response: aiohttp.ClientResponse) -> Union[Dict[str, Any]
     return text
 
 
+# How long a message that lost its reply can be sent again with the same nonce. Discord remembers a nonce for "the past few
+# minutes". That was measured: it did after 300 seconds, and no longer after 420. A minute is for the way to Discord.
+NONCE_SECONDS: float = 240.0
+
+
+def _is_connection_lost(error: BaseException) -> bool:
+    """Whether the connection ended after the request was sent, or while it was. The server may have handled the request."""
+    if isinstance(error, (aiohttp.ServerDisconnectedError, aiohttp.ClientPayloadError)):
+        return True
+    # What the operating system says differs by platform, and so does where aiohttp puts it
+    lost = (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)
+    return isinstance(error, lost) or isinstance(error.__cause__, lost)
+
+
 class MultipartParameters(NamedTuple):
     payload: Optional[Dict[str, Any]]
     multipart: Optional[List[Dict[str, Any]]]
     files: Optional[Sequence[File]]
+    # Whether Discord recognises the message if it is sent again
+    has_key: bool = False
 
     def __enter__(self) -> Self:
         return self
@@ -311,7 +327,7 @@ def handle_message_parameters(
                 }
             )
 
-    return MultipartParameters(payload=payload, multipart=multipart, files=files)
+    return MultipartParameters(payload=payload, multipart=multipart, files=files, has_key=nonce not in (None, ''))
 
 
 INTERNAL_API_VERSION: int = 10
@@ -713,7 +729,7 @@ def _opening_of(session: aiohttp.ClientSession) -> Optional[_Opening]:
 class _RatelimitToken:
     """What one request holds while it uses a :class:`Ratelimit`."""
 
-    __slots__ = ('_ratelimit', '_opening', '_place', '_is_held', 'sent', 'is_unused')
+    __slots__ = ('_ratelimit', '_opening', '_place', '_is_held', 'sent', 'is_unused', 'doubt', 'doubt_since')
 
     _numbers: ClassVar[Iterator[int]] = itertools.count()
 
@@ -725,6 +741,14 @@ class _RatelimitToken:
         self._is_held: bool = False
         self.sent: float = 0.0
         self.is_unused: bool = False
+        # The first error that leaves open whether Discord handled the request, and when that one was sent. Whoever can't
+        # wait for another try gets this error, since RateLimited would mean that nothing was sent.
+        self.doubt: Optional[Exception] = None
+        self.doubt_since: float = 0.0
+
+    def doubts(self, error: Exception) -> None:
+        if self.doubt is None:
+            self.doubt, self.doubt_since = error, self.sent
 
     @property
     def ratelimit(self) -> Ratelimit:
@@ -737,7 +761,7 @@ class _RatelimitToken:
         while self.ratelimit.available <= 0:
             delay = self.ratelimit.time_left()
             if self.ratelimit.is_too_long(delay):
-                raise RateLimited(delay)
+                raise self.doubt or RateLimited(delay)
 
             future = self.ratelimit._loop.create_future()
             heapq.heappush(self.ratelimit._pending_requests, (self._place, future))
@@ -795,6 +819,7 @@ class _RatelimitToken:
 
     async def __aexit__(self, type: Optional[Type[BE]], value: Optional[BE], traceback: Optional[TracebackType]) -> None:
         self.release()
+        self.doubt = None  # its traceback refers to this token
         if type is None or issubclass(type, HTTPException):
             # The reply can arrive just when the client is closed. Then the caller must not go on: many methods make
             # another request next, and that would belong to the next opening.
@@ -904,12 +929,20 @@ class HTTPClient:
         *,
         files: Optional[Sequence[File]] = None,
         form: Optional[Iterable[Dict[str, Any]]] = None,
+        is_repeatable: Optional[bool] = None,
         **kwargs: Any,
     ) -> Any:
+        """``is_repeatable``: handling the request twice has the same result as handling it once. Then it is sent again if the
+        connection is lost before the reply arrives. By default, that is so for everything but a POST. A POST needs a key by
+        which Discord recognises it.
+        """
         opening = self._opening
         opening.check()
 
         method = route.method
+        if is_repeatable is None:
+            is_repeatable = method != 'POST'
+        has_key = is_repeatable and method == 'POST'
         url = route.url
         route_key = route.key
 
@@ -954,6 +987,7 @@ class HTTPClient:
         loop = asyncio.get_running_loop()
         response: Optional[aiohttp.ClientResponse] = None
         data: Optional[Union[Dict[str, Any], str]] = None
+        is_given_up = False  # the next try would have to wait for too long
         async with _RatelimitToken(ratelimit, opening) as token:
             for tries in range(5):
                 # The global rate limit can be extended while we wait for it
@@ -962,6 +996,10 @@ class HTTPClient:
 
                 # It can have been closed since the last wait ended
                 opening.check()
+
+                if has_key and token.doubt is not None and loop.time() - token.doubt_since > NONCE_SECONDS:
+                    # Discord may have forgotten the key by now, and would post the message again
+                    raise token.doubt
 
                 if files:
                     for f in files:
@@ -1079,7 +1117,8 @@ class HTTPClient:
                                     url,
                                     delay,
                                 )
-                                raise RateLimited(delay)
+                                is_given_up = True
+                                raise token.doubt or RateLimited(delay)
 
                             fmt = 'We are being rate limited. %s %s responded with 429. Retrying in %.2f seconds.'
                             _log.warning(fmt, method, url, delay)
@@ -1117,7 +1156,10 @@ class HTTPClient:
                         if response.status in {500, 502, 504, 524}:
                             delay = max(1 + tries * 2, reset_after)
                             if token.ratelimit.is_too_long(delay):
-                                raise RateLimited(delay)
+                                is_given_up = True
+                                raise token.doubt or RateLimited(delay)
+                            if has_key:
+                                token.doubts(DiscordServerError(response, data))
                             await opening.sleep(delay)
                             continue
 
@@ -1131,15 +1173,17 @@ class HTTPClient:
                         else:
                             raise HTTPException(response, data)
 
-                # This is handling exceptions from the request
-                except OSError as e:
-                    # Connection reset by peer. The number differs by platform. Only repeat what is safe to
-                    # repeat: the server may have handled the request before the connection was reset.
-                    reset = isinstance(e, ConnectionResetError) or isinstance(e.__cause__, ConnectionResetError)
-                    if tries < 4 and (e.errno in (54, 10054) or (reset and method in ('GET', 'DELETE'))):
-                        await opening.sleep(1 + tries * 2)
-                        continue
-                    raise
+                # The reply is lost. Discord may have handled the request, so only repeat it if that does no harm. These two
+                # numbers are the exception: a connection reset on macOS, and on Windows with a SelectorEventLoop.
+                except (OSError, aiohttp.ServerDisconnectedError, aiohttp.ClientPayloadError) as e:
+                    is_repeated = getattr(e, 'errno', None) in (54, 10054) or (is_repeatable and _is_connection_lost(e))
+                    if tries == 4 or not is_repeated or opening.is_closed or is_given_up:
+                        raise
+                    token.doubts(e)
+                    # Discord counts the next try too, so that one needs a token of its own
+                    token.release()
+                    await opening.sleep(1 + tries * 2)
+                    await token.acquire()
 
             if response is not None:
                 # We've run out of retries, raise.
@@ -1256,9 +1300,9 @@ class HTTPClient:
     ) -> Response[message.Message]:
         r = Route('POST', '/channels/{channel_id}/messages', channel_id=channel_id)
         if params.files:
-            return self.request(r, files=params.files, form=params.multipart)
+            return self.request(r, files=params.files, form=params.multipart, is_repeatable=params.has_key)
         else:
-            return self.request(r, json=params.payload)
+            return self.request(r, json=params.payload, is_repeatable=params.has_key)
 
     def send_typing(self, channel_id: Snowflake) -> Response[None]:
         return self.request(Route('POST', '/channels/{channel_id}/typing', channel_id=channel_id))
@@ -1884,7 +1928,10 @@ class HTTPClient:
 
         payload = {k: v for k, v in fields.items() if k in valid_keys}
 
-        return self.request(Route('PATCH', '/guilds/{guild_id}', guild_id=guild_id), json=payload, reason=reason)
+        # Only the owner can give the guild away, so Discord would refuse to do it again
+        is_repeatable = 'owner_id' not in payload
+        r = Route('PATCH', '/guilds/{guild_id}', guild_id=guild_id)
+        return self.request(r, json=payload, reason=reason, is_repeatable=is_repeatable)
 
     def edit_guild_mfa_level(
         self, guild_id: Snowflake, *, mfa_level: int, reason: Optional[str] = None
@@ -2494,6 +2541,8 @@ class HTTPClient:
             ),
             json=payload,
             reason=reason,
+            # An event can't be started, ended or cancelled twice
+            is_repeatable='status' not in payload,
         )
 
     def delete_scheduled_event(

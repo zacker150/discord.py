@@ -162,8 +162,15 @@ Views and modals:
 
 HTTP requests:
 
-- Retry fetches and deletions on every platform if the connection was reset. Discord may
-  have handled other requests, so they aren't repeated in any new case.
+- Send a message again if the connection is lost before Discord's reply arrives, for example
+  with :meth:`abc.Messageable.send` or :meth:`Message.reply`. These raised an error although
+  the message could be there. Discord recognises the message by its ``nonce``, so it is there
+  once. To repeat such a call yourself, pass the same ``nonce`` again.
+- Behavior change: send fetches, edits and deletions again on every platform if the
+  connection is lost, up to 5 times in all. A deletion can then raise :exc:`NotFound`,
+  because the first try has deleted it already. Requests that create something else, for
+  example a thread or a channel, aren't repeated in any new case, since a second try could
+  create another one.
 - Raise :exc:`HTTPException` for a 429 without a usable ``retry_after``, instead of
   waiting forever or raising a :exc:`KeyError`. Ignore times in the rate limit headers
   that are not finite numbers.

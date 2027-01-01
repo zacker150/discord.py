@@ -1583,6 +1583,12 @@ class Messageable:
         nonce: :class:`int`
             The nonce to use for sending this message. If the message was successfully sent,
             then the message will have a nonce with this value.
+
+            This is also how Discord recognises a message that is sent again. If you sent one
+            with the same nonce to this channel in the past few minutes, Discord returns that
+            message and doesn't post another one. So if this fails and you can't tell whether
+            the message was sent, for example because the connection was lost, pass the same
+            nonce when you call it again. By default, each call has a random nonce.
         delete_after: :class:`float`
             If provided, the number of seconds to wait in the background
             before deleting the message we just sent. If the deletion fails,
