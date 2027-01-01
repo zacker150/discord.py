@@ -22,9 +22,10 @@ error.
 
 A green run does **not** show:
 
-- **That the Python code does what the model says.** TLC never sees the code. Two models are compared with it step by
-  step: [command-concurrency](command-concurrency/README.md) in `tests/test_ext_commands_limits_model.py`, and
-  [command-update](command-update/README.md) in `tests/test_ext_commands_update_model.py`. For the other parts, tests reproduce the
+- **That the Python code does what the model says.** TLC never sees the code. Three models are compared with it step by
+  step: [command-concurrency](command-concurrency/README.md) in `tests/test_ext_commands_limits_model.py`,
+  [command-update](command-update/README.md) in `tests/test_ext_commands_update_model.py`, and
+  [help-command](help-command/README.md) in `tests/test_ext_commands_help_model.py`. For the other parts, tests reproduce the
   bugs on the real library.
 - **Anything beyond the bounds.** Most READMEs say why their bounds should be large enough.
 - **That Discord behaves as assumed.** Each README lists its assumptions. [`discord-behaviour.md`](discord-behaviour.md) has what
@@ -35,7 +36,8 @@ A green run does **not** show:
 folder's README names. The line numbers in the README are those of that commit. The full set stands for the library as it is
 here.
 
-CI doesn't run TLC. It runs the tests, which include the comparisons of command-concurrency, command-update and the fakes with their models.
+CI doesn't run TLC. It runs the tests, which include the comparisons of command-concurrency, command-update, help-command and the fakes with
+their models.
 
 ## Models of the library
 
@@ -51,6 +53,7 @@ with liveness properties follows.
 | [dave-session](dave-session/README.md) | End-to-end encryption of calls (DAVE): new keys when people join and leave, moves, downgrades | `gateway.py`, `voice_state.py`, `voice_client.py` | Never: audio leaves unencrypted in an encrypted call (`NoPlaintext`), or the player has no key (`PlayerKeepsPlaying`).<br>In the end: the bot gets the keys of the call (`Converges`), also after a refused message (`Recovers`). | `DaveSessionFour`: 10,824,837, safety.<br>`DaveSessionDeep`: 1,762,882 |
 | [extension-lifecycle](extension-lifecycle/README.md) | Loading, unloading and reloading a bot's plugins (*extensions*) and their classes (*cogs*) | `ext/commands/bot.py`, `ext/commands/cog.py`, `ext/commands/hybrid.py`, `app_commands/tree.py` | Never: an extension is half there (`AllOrNothing`), a failed reload changes something (`LastSuccessWins`), others lose commands (`OthersUntouched`).<br>In the end: every operation ends (`EveryoneFinishes`), also a cancelled one (`CancelEnds`). | `ExtThreeTasks`: 191,694.<br>`CogMoreFaults`: 177,156.<br>`ExtHangSetup`: 124,844, with hooks that never return |
 | [gateway-client](gateway-client/README.md) | The main connection to Discord of a bot without shards: log in, resume, reconnect, close, start again | `client.py`, `gateway.py`, `http.py` | Never: the connection loop crashes (`NoCrash`), a connection is left open (`NoOrphans`), or attempts follow without a pause (`FailuresArePaced`).<br>In the end: the bot gets online (`Connects`), `close()` ends everything (`CloseCompletes`), threads end (`ThreadsEnd`). | `Reopen`: 904,770 |
+| [help-command](help-command/README.md) | Several people who use `!help` at once, while the bot moves, replaces or removes the help command | `ext/commands/help.py`, `ext/commands/context.py`, `ext/commands/core.py`, `ext/commands/bot.py` | Never: an answer goes to another user (`AnswersItsOwnUser`), an error gets to another use (`ErrorsReachOwnHandler`), a check is skipped (`CogCheckRuns`, `OwnChecksRun`).<br>In the end: every use ends (`UsesEnd`). | `Moves`: 425,552.<br>`Registration`: 6,192, safety |
 | [http-ratelimit](http-ratelimit/README.md) | Keeping HTTP requests within Discord's rate limits | `http.py`, `utils.py` | Never: a refusal that the bot could foresee (`NoForeseeable429`), a free request while others wait (`NoIdleTokens`), a slow cancellation (`CancelIsPrompt`).<br>In the end: every request ends (`EveryRequestEnds`). | `BothKinds`: 38,206,431, safety.<br>`FixedLive`: 3,359,895 |
 | [interaction-response](interaction-response/README.md) | Answering a slash command or a click: one first response, then follow-ups, and the error handlers | `interactions.py`, `webhook/async_.py`, `app_commands/tree.py`, `ext/commands/context.py`, `ext/commands/core.py`, `ext/commands/hybrid.py` | Never: "done" without an accepted response (`DoneMeansAccepted`), a lost message (`SendNotLost`), a private one made public (`FallbackKeepsPrivate`), an error handled twice (`HandlersRunOnce`).<br>In the end: calls and commands end (`EveryCallReturns`, `CommandEnds`), the user gets an answer (`UserGetsAnswer`). | `DuplicateUserCode`: 2,064,234, safety.<br>`Privacy`: 509,931 |
 | [ready-chunking](ready-chunking/README.md) | When a bot counts as ready, which servers it announces, and loading their members. A second module, `VoiceSessions`: which voice calls a new login ends or brings back | `state.py`, `client.py`, `shard.py` | Never: `on_ready` too early (`ReadyIsNotEarly`), a wrong list of servers (`CacheMatchesDiscord`), a wait that nothing can end (`NoOrphan`), a voice client that the library forgets (`NoVoiceOrphan`).<br>In the end: the bot becomes ready (`ClientBecomesReady`), servers are announced (`GuildsAreAnnounced`), members arrive (`MembersArrive`). | `Larger`: 3,697,741, liveness as invariants.<br>`Liveness`: 10,626, as temporal formulas.<br>`VoiceSessions`: 132,991, voice calls |
@@ -124,8 +127,8 @@ It ends with `No error has been found` and 5,970 distinct states. Useful options
 If a property fails, TLC prints the steps that lead there. It stops at the first failure, so the number of states then varies from
 run to run.
 
-**All configs of a model.** Six folders have a script that runs them one after another and compares each with the expected result:
-command-concurrency, command-update, gateway-client, interaction-response, ready-chunking and view-store.
+**All configs of a model.** Seven folders have a script that runs them one after another and compares each with the expected result:
+command-concurrency, command-update, gateway-client, help-command, interaction-response, ready-chunking and view-store.
 
 ```sh
 cd specs/gateway-client
@@ -133,7 +136,7 @@ python run_all.py "java -XX:+UseParallelGC -cp $JAR tlc2.TLC -workers auto -noGe
 ```
 
 Names of configs after the command limit it to these. They are separated by spaces, and in command-concurrency,
-command-update and ready-chunking by commas.
+command-update, help-command and ready-chunking by commas.
 
 In the other folders, use a loop in bash and compare with the table in the README:
 
@@ -173,11 +176,12 @@ table of the code that each step stands for, under "What is modeled".
 | `channel.py` | view-store |
 | `client.py` | gateway-client, ready-chunking, shard-supervisor, view-store, voice-client-api |
 | `errors.py` | webhook-ratelimit |
-| `ext/commands/bot.py` | extension-lifecycle |
+| `ext/commands/bot.py` | extension-lifecycle, help-command |
 | `ext/commands/cog.py` | command-update, extension-lifecycle |
-| `ext/commands/context.py` | interaction-response |
+| `ext/commands/context.py` | help-command, interaction-response |
 | `ext/commands/cooldowns.py` | command-concurrency |
-| `ext/commands/core.py` | command-concurrency, command-update, interaction-response |
+| `ext/commands/core.py` | command-concurrency, command-update, help-command, interaction-response |
+| `ext/commands/help.py` | help-command |
 | `ext/commands/hybrid.py` | command-concurrency, command-update, extension-lifecycle, interaction-response |
 | `ext/tasks/__init__.py` | tasks-loop |
 | `gateway.py` | dave-session, gateway-client, socket-reader |
@@ -230,5 +234,5 @@ Gaps in one area:
 | Extensions | Hooks that load other extensions, and the inside of command groups: nesting, aliases, names used twice. |
 | Background loops | Time zones, daylight saving time, and calls from other threads. |
 
-No model covers the rest of the library, such as the arguments and converters of commands, the help command, syncing slash commands with
+No model covers the rest of the library, such as the arguments and converters of commands, syncing slash commands with
 Discord, permissions, and the cache of messages, users and roles.
