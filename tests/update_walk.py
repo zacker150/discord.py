@@ -30,7 +30,7 @@ _module.loader.exec_module(graph)
 
 APPLICATION, GUILD = 900, 10
 NONE = 'none'
-NO_HALF = {'name': NONE, 'desc': NONE, 'guild': NONE, 'kids': [], 'own': NONE}
+NO_HALF = {'name': NONE, 'desc': NONE, 'guild': NONE, 'kids': [], 'own': NONE, 'bound': False}
 # Not compared: these only say how the fixed library remembers things. If they were wrong, then a later state would be.
 HIDDEN = {'waitName', 'waitGuild', 'wasAdded'}
 
@@ -82,7 +82,8 @@ class Bot(commands.Bot):
 class Real:
     """The library in an initial state of the model, and the calls that lead to the next states."""
 
-    def __init__(self, start: Dict[str, Any]) -> None:
+    def __init__(self, start: Dict[str, Any], replaced: bool = False) -> None:
+        self.replaced = replaced  # Then the hybrid group of the cog is made again in a class below that with the command
         self.kind, self.place, self.setting = start['kind'], start['place'], start['setting']
         self.other: Any = None
         self.bot = Bot('!', intents=discord.Intents.none(), help_command=None)
@@ -103,6 +104,8 @@ class Real:
             make_group = commands.hybrid_group if hybrid else commands.group
             self.group = make_group(name='place')(self._callback())
             self.bot.add_command(self.group)
+        elif self.place == 'cogsub':
+            self.group = self._group_in_cog()
         self.home = self.group or self.bot
         if start['other'] != NONE:
             kwargs = {'with_app_command': False} if self.group and hybrid else {}
@@ -126,6 +129,12 @@ class Real:
 
         return callback
 
+    def _group_in_cog(self):
+        async def callback(self, ctx): ...
+
+        callback.__qualname__ = 'Place.callback'
+        return commands.hybrid_group(name='more')(callback)
+
     def _make(self):
         made = self.made
         real = self
@@ -138,9 +147,10 @@ class Real:
             assert value == 'hello'
             await real._arrive('callback')
 
-        if self.place == 'groupcog':
+        if self.place in ('groupcog', 'cogsub'):
 
             async def callback(self, ctx, value: str):
+                assert self is real.cog
                 await run(value)
 
             callback.__qualname__ = 'Place.callback'  # the library looks here for whether it has a self
@@ -169,9 +179,26 @@ class Real:
         # A check of the bot, so that it does not get mixed up with those of the command
         self.bot.add_check(wait)
         command = makers[self.kind](**kwargs)(callback)
-        if self.place == 'groupcog':
-            self.cog = type('Place', (commands.GroupCog,), {'command': command}, name='place')()
-            return self.cog.get_commands()[0]
+        if self.place in ('groupcog', 'cogsub'):
+
+            async def cog_check(cog, ctx):
+                assert cog is self.cog
+                self.asked += 1
+                return True
+
+            attributes = {'command': command, 'cog_check': cog_check}
+            if self.group:
+                self.group.add_command(command)
+                attributes = {'more': self.group, **attributes}
+            cls = type('Place', (commands.GroupCog,), attributes, name='place')
+            if self.group and self.replaced:
+                cls = type('Place', (cls,), {'more': self._group_in_cog()}, name='place')
+            self.cog = cls()
+            (command,) = self.cog.get_commands()
+            if self.group:
+                self.home = self.group = command
+                (command,) = self.group.commands
+            return command
         return command
 
     def _hooks(self, name: str):
@@ -289,7 +316,7 @@ class Real:
             await self.use  # raises if it has failed in a way that no error handler gets to see
 
     async def Start(self, via: str) -> None:
-        self.via, self.opened, self.closed = via, False, False
+        self.via, self.opened, self.closed, self.asked = via, False, False, 0
         invoke = self._text() if via == 'text' else self._slash()
 
         async def use():
@@ -302,9 +329,13 @@ class Real:
         self.use = asyncio.create_task(use())
         await self._go_on()
 
+    def _names(self) -> Dict[str, Any]:
+        """What each name leads to. A group in a cog always has its commands, but the bot only has the group with the cog."""
+        return {} if self.place == 'cogsub' and self.bot.get_command('more') is None else self.home.all_commands
+
     def _key(self) -> str:
         """The name that the command was added by. The home has it before the aliases."""
-        return next((name for name, command in self.home.all_commands.items() if command is self.command), NONE)
+        return next((name for name, command in self._names().items() if command is self.command), NONE)
 
     async def _text(self) -> None:
         path = f'place {self._key()}' if self.group else self._key()
@@ -317,6 +348,8 @@ class Real:
         status, _, body = self.api.handle('PUT', f'/applications/{APPLICATION}/commands', {}, payload, lambda: 1_700_000_000)
         assert status == 200, body  # Discord accepts the commands
         path = [self._sent()[0]['name']]
+        if self.place == 'cogsub':
+            path.insert(0, 'more')
         if self.group or self.cog:
             path.insert(0, 'place')
         if self.kind == 'hybridgroup':
@@ -331,6 +364,7 @@ class Real:
 
     async def Open(self) -> None:
         await self._go_on()
+        assert self.asked == (self.cog is not None)  # the check of the cog
 
     async def Close(self) -> None:
         await self._go_on()
@@ -358,7 +392,12 @@ class Real:
         kids = sorted(child.name for child in children)
         (own,) = [child.name for child in children if getattr(child, 'wrapped', None) is self.command] or [NONE]
         guild = 'one' if half._guild_ids else 'all'
-        state = {'name': half.name, 'desc': half.description, 'guild': guild, 'kids': kids, 'own': own}
+        bound = False
+        if self.kind == 'hybrid':
+            assert half.binding in (None, self.cog)
+            bound = half.binding is not None
+            assert half._cooldowns is (self.cog.__discord_app_commands_cooldowns__ if bound else None)
+        state = {'name': half.name, 'desc': half.description, 'guild': guild, 'kids': kids, 'own': own, 'bound': bound}
         # What sync() sends says the same
         sent = half.to_dict(self.bot.tree)
         names = sorted(option['name'] for option in sent['options'] if option['type'] in (1, 2))
@@ -370,7 +409,9 @@ class Real:
         tree = self.bot.tree
         found = []
         for name in ('a', 'b', 'y', 'z'):
-            if self.group:
+            if self.place == 'cogsub':  # by way of the slash group of the cog, which is what the tree gets
+                places = [self.cog.app_command.get_command('more').get_command(name)]
+            elif self.group:
                 places = [self.group.app_command.get_command(name)] if self.kind.startswith('hybrid') else []
             elif self.cog:
                 places = [self.cog.app_command.get_command(name)]
@@ -395,7 +436,7 @@ class Real:
         assert not self.cog or in_tree == (self._key() != NONE)  # the slash group of a GroupCog comes and goes with it
         text = {}
         for name in ('a', 'b', 'y', 'z'):
-            owner = self.home.all_commands.get(name)
+            owner = self._names().get(name)
             text[name] = 'free' if owner is None else 'c' if owner is command else 'other'
             assert owner in (None, command, self.other)
         return {
@@ -408,6 +449,7 @@ class Real:
                 'setting': self._setting_now(),
                 'subs': sorted(getattr(command, 'all_commands', ())),
                 'parent': command.parent is not None,
+                'cog': command.cog is not None,
                 'half': self._half(command.app_command) if hybrid else NO_HALF,
             },
             'text': text,
@@ -482,7 +524,7 @@ def compare(expected: Dict[str, Any], real: Real, history: List[Any]) -> None:
         raise Mismatch('\n'.join([say(history), f'from {start}', *lines]))
 
 
-async def walk(graph: Graph) -> int:
+async def walk(graph: Graph, replaced: bool = False) -> int:
     """Take a real command along every step of the graph. Returns how many different steps there were."""
     real: Optional[Real] = None
     history: List[Any] = []
@@ -493,7 +535,7 @@ async def walk(graph: Graph) -> int:
         if label is None:
             if real:
                 await real.close()
-            real, history = Real(expected), []
+            real, history = Real(expected, replaced), []
         else:
             assert real
             history.append(graph.labels[label])

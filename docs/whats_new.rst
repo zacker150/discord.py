@@ -577,6 +577,19 @@ Changing commands:
 - |commands| Give a slash use of a hybrid command its arguments, and run the checks of the slash
   command, also after :meth:`Command.update <.ext.commands.Command.update>` has taken the slash
   command away. Discord still has it until the next sync.
+- |commands| Give the slash command of a subcommand its cog if it is in a hybrid group of a
+  :class:`.ext.commands.GroupCog`, and :meth:`Command.update <.ext.commands.Command.update>`
+  turns ``with_app_command`` off before the cog is added. Each slash use failed, and so did its
+  autocomplete. The checks and error handlers of the cog weren't called.
+- |commands| Keep the slash commands of inherited subcommands if a cog class replaces a hybrid group
+  of its base class. Discord didn't get what :meth:`Command.update <.ext.commands.Command.update>`
+  changed on them. If the group inside of it was replaced too, then Discord didn't get its
+  subcommands.
+- |commands| Use the new function for the slash command if a cog class replaces only a subcommand, or
+  only a group in a hybrid group. Its text command did, but its slash command ran the old one.
+- |commands| Behavior change: raise :exc:`ValueError` if a class of a :class:`.ext.commands.GroupCog`
+  replaces a hybrid group that has another group inside, as its base class does. Discord refuses
+  groups that are nested so deep, and with them all commands of the bot.
 - |commands| Keep what earlier calls of :meth:`Command.update <.ext.commands.Command.update>` have
   changed. Each call went back to the arguments that the command was created with, except for its
   own. Copies of the command, and so new instances of a cog, now have the changes too.

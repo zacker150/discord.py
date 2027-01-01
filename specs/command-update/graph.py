@@ -34,6 +34,7 @@ LIBRARY = [
     'SlashArguments',
     'Forgets',
     'HybridHalf',
+    'Unbound',
 ]
 VARIABLES = ['kind', 'place', 'setting', 'other', 'made', 'c', 'text', 'first', 'sent', 'same', 'run']
 # What the others cover is left out: settings do not depend on the place, and Names has the descriptions.
@@ -43,6 +44,7 @@ SMALLER: Dict[str, Dict[str, str]] = {
     'SlashGroups': {'Changes': '{"fallback", "guild"}'},
     'Settings': {'Places': '{"bot"}'},
     'Switch': {},
+    'Cogs': {},
 }
 TOKEN = re.compile(r'\s*(<<|>>|:>|@@|\|->|\w+|"[^"]*"|[{}()\[\],])')
 
