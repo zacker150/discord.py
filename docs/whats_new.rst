@@ -287,6 +287,12 @@ Cached messages, threads and events:
   second call on the same object removed the files that the first one had added.
 - Behavior change: the methods for tags and files fetch the current ones first, which is one
   more request. Calls for the same thread, forum or message wait for each other.
+- Update the :class:`Poll` of a cached message with its final result. The counts stayed
+  approximate, and :meth:`Poll.is_finalized` stayed ``False``.
+- Count votes of users who aren't cached in :attr:`PollAnswer.vote_count` and
+  :attr:`Poll.total_votes`. As before, :func:`on_poll_vote_add` isn't called for them.
+- Keep the final result of a poll when the reply to :meth:`Poll.end` comes late. It put the
+  earlier counts back. The :class:`PollAnswer` objects also stay the same now.
 
 Images and videos:
 

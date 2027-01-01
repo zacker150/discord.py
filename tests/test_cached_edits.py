@@ -8,7 +8,7 @@ import copy
 import discord
 import pytest
 
-from cached_edits_world import World
+from cached_edits_world import World, poll
 from fakes.clock import settle
 
 
@@ -335,3 +335,115 @@ async def test_turns_leave_nothing_behind():
     await asyncio.gather(*(w.post.add_tags(*tags(i)) for i in range(1, 5)))
     assert len(w.discord.post['applied_tags']) == 4
     assert not discord.utils._edit_locks
+
+
+def votes(poll):
+    return [answer.vote_count for answer in poll.answers]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('result_first', [True, False])
+async def test_cached_poll_gets_its_final_result(result_first):
+    w = World(message={'poll': poll({1: 1, 2: 3})})
+    held = w.message.poll
+    answers = held.answers
+    steps = [
+        lambda: w.discord.change('message', poll=poll({1: 5, 3: 4}, final=True)),  # Nobody voted for 2 in the end
+        lambda: w.discord.poll_result(9, 1, 5),
+    ]
+    for step in reversed(steps) if result_first else steps:
+        step()
+    w.discord.deliver()
+    assert w.message.poll is held and held.answers == answers
+    assert held.is_finalized()
+    assert votes(held) == [5, 0, 4]
+    assert held.total_votes == 9
+    assert held.victor_answer is answers[0] and answers[0].victor
+    assert all(answer.poll is held for answer in answers)
+    assert held.message is w.message
+
+
+@pytest.mark.asyncio
+async def test_message_before_the_edit_has_the_old_poll():
+    w = World(message={'poll': poll({1: 1})})
+    w.discord.change('message', poll=poll({1: 2}, final=True))
+    w.discord.deliver()
+    ((before, after),) = [args[1:] for args in w.dispatched if args[0] == 'message_edit']
+    (raw,) = [args[1] for args in w.dispatched if args[0] == 'raw_message_edit']
+    assert raw.cached_message is before
+    assert votes(before.poll) == [1, 0, 0] and not before.poll.is_finalized()
+    assert before.poll.message is before and before.poll.answers[0].poll is before.poll
+    assert votes(after.poll) == votes(w.message.poll) == [2, 0, 0] and after.poll.is_finalized()
+
+
+@pytest.mark.asyncio
+async def test_finished_poll_does_not_change():
+    w = World(message={'poll': poll({1: 2}, final=True)})
+    w.discord.vote(1)  # Votes that came before the end, and arrive late
+    w.discord.vote(2, added=False)
+    w.discord.change('message', poll=dict(poll({1: 1}), expiry='2031-01-01T00:00:00+00:00'))
+    without = dict(poll({}), expiry='2031-01-01T00:00:00+00:00')
+    del without['results']
+    w.discord.change('message', poll=without)
+    expiry = w.message.poll.expires_at
+    w.discord.deliver()
+    assert w.message.poll.is_finalized() and votes(w.message.poll) == [2, 0, 0]
+    assert w.message.poll.expires_at == expiry
+    assert [args[0] for args in w.dispatched].count('poll_vote_add') == 1
+
+
+@pytest.mark.asyncio
+async def test_update_without_counts_keeps_them():
+    w = World(message={'poll': poll({1: 2})})
+    without = poll({})
+    del without['results']
+    w.discord.change('message', poll=without, pinned=True)
+    del w.discord.message['poll']
+    w.discord.change('message', pinned=False)
+    w.discord.deliver()
+    assert votes(w.message.poll) == [2, 0, 0]
+
+
+@pytest.mark.asyncio
+async def test_poll_that_an_edit_adds_to_a_cached_message():
+    """A deferred reply to an interaction can become a poll."""
+    w = World()
+    w.discord.change('message', poll=poll({2: 1}))
+    w.discord.deliver()
+    assert votes(w.message.poll) == [0, 1, 0]
+    assert w.message.poll.message is w.message
+
+
+@pytest.mark.asyncio
+async def test_votes_of_users_who_are_not_cached_count():
+    w = World(message={'poll': poll({})})
+    for user_id in (2, 555, 556):
+        w.discord.vote(1, user_id)
+    w.discord.vote(1, 556, added=False)
+    w.discord.deliver()
+    assert votes(w.message.poll) == [2, 0, 0]
+    rich = [args[1].id for args in w.dispatched if args[0] in ('poll_vote_add', 'poll_vote_remove')]
+    assert rich == [2]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('result', ['before the reply', 'after the reply', 'in the reply'])
+async def test_result_of_a_poll_that_the_bot_ends(result):
+    w = World(steps=True, message={'poll': poll({1: 1})})
+    held = w.message.poll
+    task, request = await w.start(held.end())
+    now = '2029-01-01T00:00:00+00:00'  # The poll ends earlier than planned
+    w.discord.message['poll'] = dict(poll({1: 4} if result == 'in the reply' else {1: 3}, result == 'in the reply'), expiry=now)
+    await request.handle()
+    w.discord.change('message', poll=dict(poll({1: 4}, final=True), expiry=now))
+    w.discord.poll_result(4, 1, 4)
+    if result == 'before the reply':
+        w.discord.deliver()
+    await request.reply()
+    assert await task is held
+    assert votes(held) == ([3, 0, 0] if result == 'after the reply' else [4, 0, 0])
+    assert held.expires_at == discord.utils.parse_time(now)
+    w.discord.deliver()
+    assert w.message.poll is held and held.message is w.message
+    assert held.is_finalized() and votes(held) == [4, 0, 0]
+    assert held.victor_answer is not None and held.victor_answer.victor and held.victor_answer.poll is held

@@ -937,6 +937,8 @@ class ConnectionState(Generic[ClientT]):
         cached_message = self._get_message(updated_message.id)
         if cached_message is not None:
             older_message = copy.copy(cached_message)
+            if older_message.poll is not None:
+                older_message.poll = older_message.poll._snapshot(older_message)
             raw.cached_message = older_message
             self.dispatch('raw_message_edit', raw)
             cached_message._update(data)
@@ -2028,9 +2030,9 @@ class ConnectionState(Generic[ClientT]):
         else:
             user = self.get_user(raw.user_id)
 
-        if message and user:
+        if message:
             poll = self._update_poll_counts(message, raw.answer_id, True, raw.user_id == self.self_id)
-            if poll:
+            if poll and user:
                 self.dispatch('poll_vote_add', user, poll.get_answer(raw.answer_id))
 
     def parse_message_poll_vote_remove(self, data: gw.PollVoteActionEvent) -> None:
@@ -2046,9 +2048,9 @@ class ConnectionState(Generic[ClientT]):
         else:
             user = self.get_user(raw.user_id)
 
-        if message and user:
+        if message:
             poll = self._update_poll_counts(message, raw.answer_id, False, raw.user_id == self.self_id)
-            if poll:
+            if poll and user:
                 self.dispatch('poll_vote_remove', user, poll.get_answer(raw.answer_id))
 
     def parse_subscription_create(self, data: gw.SubscriptionCreateEvent) -> None:
