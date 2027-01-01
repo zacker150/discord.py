@@ -494,6 +494,9 @@ class ConnectionState(Generic[ClientT]):
         if self._ready_task is not None:
             self._ready_task.cancel()
             self._ready_task = None
+        if hasattr(self, '_ready_state'):
+            # It still has the guilds that the task didn't get to
+            del self._ready_state
         self.clear_chunk_requests(None)
 
     def call_handlers(self, key: str, *args: Any, **kwargs: Any) -> None:
@@ -2269,6 +2272,7 @@ class AutoShardedConnectionState(ConnectionState[ClientT]):
         for task in self._ready_tasks.values():
             task.cancel()
         self._ready_tasks = {}
+        self._ready_states = {}
 
     def parse_resumed(self, data: gw.ResumedEvent) -> None:
         self._resend_lost_chunk_requests()

@@ -6,6 +6,8 @@ model checker, tries every order in which Discord, the library's tasks and the b
 The model finds 16 bugs in the library at commit `6a4a72e4`. Each was reproduced with the real library. With the fixes
 described [below](#fixes), TLC finds no error within the limits listed under [Results](#results).
 
+One more came up later, `QueuesKept`. The library here has all of these fixes.
+
 ## How it works
 
 - After login, Discord sends **READY** with a list of guilds, all marked unavailable. One **GUILD_CREATE** per guild follows.
@@ -51,6 +53,7 @@ constant `Fixed` names the bugs that are treated as fixed: `{}` is the library a
 | `NoRequestWithoutSend` | No open request has a send that was given up. |
 | `NoQueryLeft` | `query_members()` leaves nothing in `_chunk_requests`. |
 | `NoOrphan` | Nobody waits for a future that nothing can resolve. |
+| `NoOldQueue` | A closed client keeps no queue of guilds for the ready task, and neither does a reopened one before its READY. |
 | `CacheIsHonored` | `chunk(cache=True)` caches the members, also if it joins a request without caching. |
 | `ClientBecomesReady` (liveness) | Once every shard had a READY, `wait_until_ready()` ends, unless the client is closed. |
 | `SessionBecomesReady` (liveness) | Every READY leads to `on_ready` or `on_shard_ready`, unless a newer READY replaces it. |
@@ -90,6 +93,9 @@ fixes all other bugs and fails with the property given here (for a liveness prop
 | `Closing` | The client becomes ready after `close()`, also after `clear()` and a new login that had no READY. `AutoShardedClient.is_ready()` stays true after `close()`. `chunk()` waits forever, and guild events come after the end. `on_ready` can come while `close()` runs. | `client.py:804-815`, `shard.py:551-560` | `close()` while the ready task, a guild task or a caller waits. | `NotReadyWhenClosed` | medium |
 | `QueryLeak` | The request stays in `_chunk_requests` until the next READY. | `state.py:593-604` | `query_members()` times out, fails or is cancelled. | `NoQueryLeft` | low |
 | `CacheIgnored` | The members aren't cached. | `state.py:1277-1282` | `chunk(cache=True)` joins a request of `chunk(cache=False)`, with the joined-member cache off. | `CacheIsHonored` | low |
+| `QueuesKept` | The memory of guilds isn't freed after `close()` and `clear()`, until the next READY of the client or of that shard. | `ConnectionState.stop` | `close()` while guilds wait for the ready task. Loading the members of many large guilds takes minutes, because of the limit on sending. | `NoOldQueue` | low |
+
+`QueuesKept` was found later, so its place is the one in the library here. Its config leaves out everything but `close()`.
 
 `ClosingReopened.cfg` shows the second half of `Closing`: `clear()` and a new login.
 
@@ -112,6 +118,7 @@ This is what each name in `Fixed` stands for.
 | `TaskRef` | A ready task clears `_ready_task` only if that is itself. |
 | `Phantom` | On READY, remove the shard's guilds before adding the listed ones. |
 | `Closing` | Dispatch no guild event, `on_ready` or `on_shard_ready` once `close()` was called. After the sockets are closed: cancel and forget the ready tasks, end all requests, clear `_ready`. `clear()` ends requests too. |
+| `QueuesKept` | Forget the queues together with the ready tasks. |
 | `QueryLeak` | `finally: self._chunk_requests.pop(...)`. |
 | `CacheIgnored` | Turn on caching for the shared request, and cache what already arrived. Until then, keep that up to date when a member joins, leaves or changes, also if another copy of it is cached. A chunk never replaces a member that the request already has, and never brings back one who left since the request was sent. |
 
@@ -287,7 +294,7 @@ python run_all.py "java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC -workers 4
   `test_state_members.py` tests the members.
 - The length of timers. A timeout can fire at any time, so the model allows more orders than the real clock does. So TLC
   doesn't check that a guild is asked at most once in 30 s, or that the wait after a RATE_LIMITED is kept.
-- The send limit itself and the order of sends. A send takes any time, then succeeds or raises.
+- The send limit itself ([a model of its own](../gateway-limiter/README.md)) and the order of sends. A send takes any time, then succeeds or raises.
 - A request sent on the new connection before its RESUMED. The fix for `NoAnswer` doesn't send it again.
 - The socket, the reconnect loop and the shard supervisor. Other models cover them.
 - Two calls of `clear()`, and `clear()` while `close()` still runs.

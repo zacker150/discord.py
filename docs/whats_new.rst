@@ -318,6 +318,51 @@ The fork requires Python 3.10 or newer and validates CI on Python 3.14.
 Install the ``voice`` extra for DAVE support. Free-threaded Python is not yet
 validated for DAVE and emits a warning at import.
 
+Changing commands:
+
+- |commands| Keep the checks, hooks and parent of a command in
+  :meth:`Command.update <.ext.commands.Command.update>`.
+- |commands| Keep the subcommands when a :class:`Group <.ext.commands.Group>` is updated.
+  Making it case insensitive raises
+  :exc:`CommandRegistrationError <.ext.commands.CommandRegistrationError>` if two names
+  become the same.
+- |commands| Keep the slash subcommands when a
+  :class:`HybridGroup <.ext.commands.HybridGroup>` is updated, and update the slash group
+  that is in the command tree. If the group gets a new name, both its text and its slash
+  command keep the old one until the group is removed and added again. The same goes for
+  the guilds of the slash command if it gets new ``guild_ids``.
+- |commands| Change nothing if :meth:`Command.update <.ext.commands.Command.update>`
+  raises an error.
+- |commands| Remove all names of a command in ``remove_command``. If it had got other aliases
+  after it was added, the old ones stayed and still ran it. After
+  :meth:`Command.update <.ext.commands.Command.update>`, both the old and the new name of the
+  command remove all of them.
+- |commands| Give a slash use of a hybrid command its arguments, and run the checks of the slash
+  command, also after :meth:`Command.update <.ext.commands.Command.update>` has taken the slash
+  command away. Discord still has it until the next sync.
+- |commands| Keep what earlier calls of :meth:`Command.update <.ext.commands.Command.update>` have
+  changed. Each call went back to the arguments that the command was created with, except for its
+  own. Copies of the command, and so new instances of a cog, now have the changes too.
+- |commands| Keep :attr:`Command.enabled <.ext.commands.Command.enabled>` and
+  :attr:`Command.extras <.ext.commands.Command.extras>` in
+  :meth:`Command.update <.ext.commands.Command.update>` if they were changed on the command. A
+  command that had been turned off with ``command.enabled = False`` was on again.
+- |commands| Update the slash command that is in the command tree when a
+  :class:`HybridCommand <.ext.commands.HybridCommand>` is updated, as for hybrid groups. The
+  command got a new one, and the bot kept sending the old one to Discord, with the old
+  description. A new name waits until the command is removed and added again.
+- |commands| Run the :meth:`after_invoke <.ext.commands.Command.after_invoke>` hooks of a hybrid
+  command also when it is used as a slash command and its callback raises an error or is
+  cancelled, as documented and as for text commands. They run before the error handler, and
+  ``max_concurrency`` has the slot back before both. Before, the error handler ran with the slot.
+- |commands| Refuse the slash command of a :class:`HybridGroup <.ext.commands.HybridGroup>` that
+  is turned off with ``enabled=False``, as its text command does. The fallback still ran.
+- |commands| Run the checks of a command in the order of their decorators also in a cog.
+  Each new instance of the cog reversed them, and a check that was added to the command of
+  one instance was added to all.
+
+Voice:
+
 - A1: Add voice opcode constants and a binary websocket hook, including frames
   received before the DAVE session exists.
 - A2: Handle JSON transitions and epochs without requiring an existing session;
@@ -498,8 +543,36 @@ Starting up and loading members:
 - Don't call :func:`on_ready` early and twice on Python 3.11 and older if the client
   gets a new session while guilds or members arrive.
 - Free the memory of :meth:`Guild.query_members` calls that failed.
+- Free the memory of guilds that were still loading when the client was closed.
 - Cache the members if ``Guild.chunk(cache=True)`` is called while a call without
   ``cache`` runs.
+
+Waiting for events:
+
+- Keep an error in the ``check`` of one :meth:`Client.wait_for` away from everybody
+  else. If the check cancelled its own task and then returned true or raised an error,
+  raised :exc:`asyncio.CancelledError`, or returned something without a truth value,
+  such as a NumPy array, the other waiting tasks and the event handlers missed the
+  event, and the bot could stop.
+- Let a ``check`` dispatch the event that it is checking. Other waiting tasks could be
+  forgotten, and the event handlers missed the event.
+- Behavior change: if a ``check`` calls :meth:`Client.wait_for`, the new call waits for
+  the next event. It returned the event that was being checked, from before the call.
+- Forget a :meth:`Client.wait_for` when it is over. After a timeout or a cancellation,
+  the client kept it, with its ``check`` and everything that the ``check`` refers to,
+  until the same event came again.
+- Dispatch events to everybody if an earlier event loop of the client was closed while
+  a task still waited for the event. The first such event raised :exc:`RuntimeError`,
+  and later ones could raise :exc:`asyncio.InvalidStateError`, so the other waiting
+  tasks and the event handlers missed them.
+- |commands| Call every listener with :func:`asyncio.eager_task_factory`, also if one
+  removes itself. The listener after it missed the event. As without eager tasks, an
+  event is for those who were listeners when it was dispatched: a listener that another
+  one adds meanwhile no longer gets it, and one that another one removes still does.
+- Keep errors in the functions of ``DiscordWebSocket.wait_for()`` away from the
+  connection and from each other, and forget a call when its future is done. An error in
+  ``result`` ended the connection. Behavior change: if a ``predicate`` calls
+  ``DiscordWebSocket.wait_for()``, the new call waits for the next event.
 
 Connecting, reconnecting and closing:
 
@@ -564,6 +637,20 @@ Connecting, reconnecting and closing:
   :exc:`ClientException`.
 - Don't call :func:`on_disconnect` of a reopened client because of a
   :meth:`Client.start` from before :meth:`Client.clear`.
+- Behavior change: end a :meth:`Client.login` from before :meth:`Client.clear` at its next
+  reply from Discord, with a :exc:`ClientException`. It ran :meth:`Client.setup_hook` a
+  second time, and could replace :attr:`Client.user` and :attr:`Client.application` of the
+  reopened client.
+- Keep the token of a reopened client if a :meth:`Client.login` from before
+  :meth:`Client.clear` fails. All requests of the client failed after that.
+- |commands| Behavior change: end a :meth:`Bot.close() <.ext.commands.Bot.close>` from
+  before :meth:`Client.clear` once the client is reopened. If a cog took long to unload,
+  it removed cogs of the reopened bot and closed it.
+- Behavior change: send at most 110 messages to the gateway in any 60 seconds. Up to 220
+  could go out at once, and Discord documents a limit of 120. A client that sends a lot can
+  wait longer now.
+- Keep sending to the gateway when the clock of the computer is set back. The client could
+  wait until the clock had caught up.
 - Let a client start again after :meth:`Client.close` and :meth:`Client.clear`. It
   raised "Session is closed". If you gave the client a connector, set a new one first.
 
@@ -629,6 +716,12 @@ Shards:
 - Don't raise :exc:`RuntimeError` from :meth:`AutoShardedClient.change_presence` if a
   shard is launched meanwhile. :attr:`Guild.me` shows the new presence only in the
   guilds of the shards that got it.
+- Behavior change: show a new presence in :attr:`Guild.me` as soon as the shard of the guild
+  has sent it. :meth:`AutoShardedClient.change_presence` waited for all shards first, and
+  could then replace a newer presence.
+- Keep the number of shards of a reopened :class:`AutoShardedClient` if a
+  :meth:`Client.start` from before :meth:`Client.clear` gets another one from Discord.
+  The client could use the wrong shard for a guild, or none.
 
 .. _vp2p7p1:
 

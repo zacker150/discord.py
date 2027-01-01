@@ -373,24 +373,34 @@ class BotBase(GroupMixin[None]):
         # super() will resolve to Client
         super().dispatch(event_name, *args, **kwargs)  # type: ignore
         ev = 'on_' + event_name
-        for event in self.extra_events.get(ev, []):
-            self._schedule_event(event, ev, *args, **kwargs)  # type: ignore
+        if ev in self.extra_events:
+            # With asyncio.eager_task_factory a listener starts here, and can remove itself
+            for event in tuple(self.extra_events[ev]):
+                self._schedule_event(event, ev, *args, **kwargs)  # type: ignore
 
     @discord.utils.copy_doc(discord.Client.close)
     async def close(self) -> None:
+        # A second call doesn't wait for what this one unloads. So the bot can be closed, cleared and started again until
+        # this goes on, and then the rest isn't ours any more.
+        closing = self._closing  # type: ignore
         for extension in tuple(self.__extensions):
+            if closing is not self._closing:  # type: ignore
+                return
             try:
                 await self.unload_extension(extension)
             except Exception:
                 pass
 
         for cog in tuple(self.__cogs):
+            if closing is not self._closing:  # type: ignore
+                return
             try:
                 await self.remove_cog(cog)
             except Exception:
                 pass
 
-        await super().close()  # type: ignore
+        if closing is self._closing:  # type: ignore
+            await super().close()  # type: ignore
 
     # GroupMixin overrides
 

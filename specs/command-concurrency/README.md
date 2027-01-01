@@ -28,7 +28,8 @@ cancelled.
 3. With the slot held: cooldown, converters and `before_invoke` hooks. If one fails, `prepare` releases the slot.
 4. If a subclass overrides `prepare`, the rest of its code runs. It can fail, or invoke another command. It can also give
    the slot back itself, like the callback and an error handler.
-5. The callback runs. Then the slot is released, then the `after_invoke` hooks run.
+5. The callback runs. Then the slot is released, then the `after_invoke` hooks run, also if the callback fails. The error
+   handler comes last.
 
 `Command.update` can run at any time.
 
@@ -56,6 +57,7 @@ These are about what users see. They look at who runs, waits, is accepted and is
 | `RefusedOnlyWhenFull` | Nobody is refused with `wait=True`, or while fewer than `number` invocations of the command with that key run. |
 | `WaitsOnlyWhenFull` | Nobody waits with `wait=False`, or while fewer than `number` invocations of the command with that key run or were just woken. |
 | `StagesInOrder` | An invocation goes through its steps in order. A waiter ends only if it is cancelled, and nobody but the user cancels it. |
+| `HandlerComesLast` | No error handler runs while its invocation still holds the slot. That the `after_invoke` hooks run before it is in the steps of the model, and the comparison with the library checks it. |
 | `EveryInvocationEnds` | Liveness: every invocation ends, so nobody waits forever. |
 | `CooldownRespected` | While a cooldown window runs, at most `rate` uses are accepted. |
 | `RefusedForAReason` | A message is refused only if `rate` uses were accepted in the window that covers it, and `retry_after` is the time to the end of that window. |
@@ -110,6 +112,7 @@ Commit `6a4a72e4` has these bugs. Places and line numbers are those of that comm
 | `StaleBucket` | A use gets the length of an old, expired cooldown instead of its own. If the old one was shorter, the next use is accepted too early. | `app_commands/checks.py:389` | `app_commands.checks.dynamic_cooldown` with a `key` coroutine that really waits, and lengths that differ. | `CooldownRespected` | `StaleBucket.cfg` |
 | `KeptAlive` | A refused use keeps an expired cooldown alive, because the end of a bucket is measured from its last use. The next use then gets the old length, and the factory is not asked. If the old one was shorter, the use after that is accepted too early. If it was longer, it is refused too late. | `ext/commands/cooldowns.py:124`, `app_commands/checks.py:384` | A cooldown factory with lengths that differ, and a use shortly before the end of the window. | `CooldownRespected`, `RefusedForAReason`, `FactoryDecides` | `KeptAlive.cfg` |
 | `OwnRelease` | User code that gives the slot back itself, in an override of `prepare`, the callback or an error handler, gives back that of somebody else, because the library releases again. So does an error handler that releases after a refusal or a failed check, when there is no slot to give back. | `ext/commands/core.py:209`, `ext/commands/hybrid.py:531` | A limit of at least 2, or somebody who gets the slot in between. | `LimitRespected` | `OwnRelease.cfg` |
+| `AfterHookSkipped` | If the callback of a slash invocation fails or is cancelled, the `after_invoke` hooks never run, and the error handler runs while the slot is still held. So what the hook cleans up, such as a database connection, stays open. The docs of `Bot.after_invoke` say that it is always called, whether the callback raises or not. | `ext/commands/hybrid.py:534` | A hybrid command used as a slash command. Text invocations run the hooks. | `HandlerComesLast` | `AfterHookSkipped.cfg` |
 | `CancelledWaiterLeaks` | Cancelled waiters leave things behind: an entry that nobody uses stays in the mapping until the key is used again, and their futures stay in the queue until the next release. | `ext/commands/cooldowns.py:267`, `cooldowns.py:222` | `wait=True`. For the entry: a waiter is cancelled after it was woken and before it runs, and all others in the queue are cancelled too. For the futures: any waiter is cancelled. | `NoIdleEntry`, `NoDeadFutures` | `CancelledWaiterLeaks.cfg`, `CancelledFuturesStay.cfg` |
 
 ### Is `SharedLimiter` deliberate?
@@ -144,8 +147,7 @@ This is what each name in `Fixed` stands for.
   `Context`. The first slot of the command's own limiter that is acquired for the invocation is its own, no matter if
   `Command.prepare` or an override acquired it, and in which task. Slots that a check acquires are not. When the
   invocation ends, it gives its slot back if nobody did before. If `prepare` fails, also in the code of an override, that
-  is before the error handler runs. After an error of a callback, a slash command still has its slot in the error handler,
-  as on `6a4a72e4`. A slot that comes after the end of the invocation, because a task that an override started was still
+  is before the error handler runs. A slot that comes after the end of the invocation, because a task that an override started was still
   waiting for it or was still busy with the checks, is given back at once. After the end the invocation keeps no
   `Context`.
   A call of `Command.prepare` that is not the one of the running invocation, for example in a hook, a check or for
@@ -166,6 +168,9 @@ This is what each name in `Fixed` stands for.
   hand. The latest goes first.
   Python can collect a task that waits for something nobody refers to. Its cleanup then runs while another invocation is
   the current one, and leaves the context variable alone.
+- `AfterHookSkipped`: `_invoke_with_namespace` does what `hooked_wrapped_callback` does for text. When the callback ends,
+  in whatever way, it gives the slot back and runs the hooks, and only then the error handler. An error of a hook replaces
+  the one of the callback, and the error handler gets it if it is a `CommandError`.
 - `UpdateDropsLimiter`: `update` keeps the limiter and the cooldown, unless it gets a new one as an argument. A hybrid
   command also keeps the checks of its app command, for example `app_commands.checks.cooldown` above
   `@bot.hybrid_command`, and a hybrid group those of its fallback.
@@ -227,6 +232,8 @@ commands share on purpose.
 - Cog instances do not share limits and cooldowns. Two bots in one process each have their own. If a cog is removed and a
   new instance of the same class is added, its cooldowns start from zero.
 - A message sent exactly at the end of a cooldown is accepted, once per `rate`.
+- If the callback of a slash invocation fails, its `after_invoke` hooks run, and its error handler runs after them and
+  without the slot. So the next use can begin while the error handler still runs, as for text.
 
 ### Known limits
 
@@ -311,32 +318,33 @@ Times are TLC's own, with 4 workers on a busy PC.
 
 | Config | Bounds | Expected result | Distinct states | Time |
 | --- | --- | --- | --- | --- |
-| `CommandConcurrency.cfg` | 3 tasks, 1 instance, 2 keys, `number` 1 and 2, both `wait` values | no error | 82,670 | 1 min 37 s |
-| `FourTasks.cfg` | 4 tasks, 1 instance, 1 key, otherwise the same | no error | 208,692 | 8 min 10 s |
-| `TwoInstances.cfg` | 3 tasks, 2 instances, 1 key, otherwise the same | no error | 82,670 | 1 min 6 s |
+| `CommandConcurrency.cfg` | 3 tasks, 1 instance, 2 keys, `number` 1 and 2, both `wait` values | no error | 43,068 | 24 s |
+| `FourTasks.cfg` | 4 tasks, 1 instance, 1 key, otherwise the same | no error | 113,760 | 1 min 6 s |
+| `TwoInstances.cfg` | 3 tasks, 2 instances, 1 key, otherwise the same | no error | 43,068 | 24 s |
 | `CommandCooldown.cfg` | 3 messages, 2 instances, 1 key, `rate` 1 and 2, clocks equal or 3 ticks apart, both APIs | no error | 357,352 | 9 min 16 s |
 | `CooldownRateTwo.cfg` | 4 messages, 1 instance, `rate` 2, otherwise the same | no error | 131,458 | 3 min 22 s |
 | `CooldownDynamic.cfg` | 3 messages, 1 instance, `rate` 1, the factory returns `None`, 1 or 3 ticks | no error | 417,768 | 8 min 23 s |
 | `CooldownKeys.cfg` | 3 messages, 1 instance, 2 keys, `rate` 1, local clock 3 ticks ahead, both APIs | no error | 92,330 | 3 min 6 s |
-| `UpdateEnds.cfg` | 2 tasks, 2 keys, `wait=True`, text only, only `UpdateDropsLimiter` not fixed | no error | 778 | 9 s |
-| `AsWritten.cfg` | 3 tasks, 1 instance, 2 keys, nothing fixed | fails (first found: `SlotsAccounted`) | 180 | 3 s |
-| `DeletedWhileWoken.cfg` | 3 tasks, 2 keys | fails `LimitRespected` | 7,592 | 9 s |
-| `ExtraRelease.cfg` | 3 tasks, 2 keys | fails `LimitRespected` | 4,056 | 14 s |
-| `KeyRecomputed.cfg` | 3 tasks, 2 keys | fails `RefusedOnlyWhenFull` | 2,694 | 4 s |
-| `KeyRecomputedLimit.cfg` | 3 tasks, 2 keys | fails `LimitRespected` | 7,617 | 10 s |
-| `KeyRecomputedHangs.cfg` | 2 tasks, 2 keys, `wait=True` | fails `EveryInvocationEnds` | 6,195 | 10 s |
-| `OverrideLeaks.cfg` | 3 tasks, 2 keys | fails `RefusedOnlyWhenFull` | 2,688 | 9 s |
-| `UpdateDropsLimiter.cfg` | 3 tasks, 2 keys | fails `LimitRespected` | 1,583 | 3 s |
-| `UpdateHangs.cfg` | 2 tasks, 2 keys, `wait=True`, slash only | fails `EveryInvocationEnds` | 8,052 | 16 s |
-| `WaiterStarves.cfg` | 3 tasks, 1 key, `wait=True` | fails `EveryInvocationEnds` | 471 | 4 s |
-| `OwnRelease.cfg` | 3 tasks, 2 keys | fails `LimitRespected` | 4,597 | 6 s |
-| `CancelledWaiterLeaks.cfg` | 3 tasks, 2 keys | fails `NoIdleEntry` | 2,487 | 12 s |
-| `CancelledFuturesStay.cfg` | 3 tasks, 2 keys | fails `NoDeadFutures` | 2,380 | 11 s |
-| `SharedLimiter.cfg` | 3 tasks, 2 instances, 1 key | fails `RefusedOnlyWhenFull` | 425 | 3 s |
-| `PendingCancelReleases.cfg` | 3 tasks, 2 keys, everything fixed, but one fix is wrong | fails `LimitRespected` | 7,425 | 7 s |
-| `SharedRecord.cfg` | the same, another fix is wrong | fails `SlotsAccounted` | 1,254 | 14 s |
-| `ClaimAfterChecks.cfg` | the same, another fix is wrong | fails `SlotsAccounted` | 2,218 | 3 s |
-| `KeyStack.cfg` | the same, another fix is wrong, one `Context` | fails `LimitRespected` | 4,311 | 15 s |
+| `UpdateEnds.cfg` | 2 tasks, 2 keys, `wait=True`, text only, only `UpdateDropsLimiter` not fixed | no error | 778 | 3 s |
+| `AsWritten.cfg` | 3 tasks, 1 instance, 2 keys, nothing fixed | fails (first found: `SlotsAccounted`) | 204 | 3 s |
+| `DeletedWhileWoken.cfg` | 3 tasks, 2 keys | fails `LimitRespected` | 5,955 | 4 s |
+| `ExtraRelease.cfg` | 3 tasks, 2 keys | fails `LimitRespected` | 3,648 | 3 s |
+| `KeyRecomputed.cfg` | 3 tasks, 2 keys | fails `RefusedOnlyWhenFull` | 1,284 | 3 s |
+| `KeyRecomputedLimit.cfg` | 3 tasks, 2 keys | fails `LimitRespected` | 7,459 | 4 s |
+| `KeyRecomputedHangs.cfg` | 2 tasks, 2 keys, `wait=True` | fails `EveryInvocationEnds` | 6,195 | 4 s |
+| `OverrideLeaks.cfg` | 3 tasks, 2 keys | fails `RefusedOnlyWhenFull` | 2,740 | 3 s |
+| `UpdateDropsLimiter.cfg` | 3 tasks, 2 keys | fails `LimitRespected` | 1,728 | 2 s |
+| `UpdateHangs.cfg` | 2 tasks, 2 keys, `wait=True`, slash only | fails `EveryInvocationEnds` | 5,640 | 3 s |
+| `WaiterStarves.cfg` | 3 tasks, 1 key, `wait=True` | fails `EveryInvocationEnds` | 471 | 3 s |
+| `OwnRelease.cfg` | 3 tasks, 2 keys | fails `LimitRespected` | 4,244 | 4 s |
+| `AfterHookSkipped.cfg` | 3 tasks, 2 keys | fails `HandlerComesLast` | 570 | 2 s |
+| `CancelledWaiterLeaks.cfg` | 3 tasks, 2 keys | fails `NoIdleEntry` | 2,395 | 3 s |
+| `CancelledFuturesStay.cfg` | 3 tasks, 2 keys | fails `NoDeadFutures` | 2,536 | 3 s |
+| `SharedLimiter.cfg` | 3 tasks, 2 instances, 1 key | fails `RefusedOnlyWhenFull` | 514 | 2 s |
+| `PendingCancelReleases.cfg` | 3 tasks, 2 keys, everything fixed, but one fix is wrong | fails `LimitRespected` | 7,036 | 3 s |
+| `SharedRecord.cfg` | the same, another fix is wrong | fails `SlotsAccounted` | 1,160 | 2 s |
+| `ClaimAfterChecks.cfg` | the same, another fix is wrong | fails `SlotsAccounted` | 2,100 | 3 s |
+| `KeyStack.cfg` | the same, another fix is wrong, one `Context` | fails `LimitRespected` | 3,772 | 3 s |
 | `CooldownAsWritten.cfg` | 3 messages, 2 instances, nothing fixed | fails (first found: `RefusedForAReason`) | 1,054 | 9 s |
 | `LastGoesBack.cfg` | 3 messages, 2 instances | fails `CooldownRespected` | 16,519 | 6 s |
 | `FactoryRace.cfg` | 3 messages, 2 instances | fails `CooldownRespected` | 22,974 | 7 s |
@@ -374,8 +382,9 @@ python walk.py full "java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC"    # th
 
 ### Is the model empty or too small?
 
-- `-coverage 1` shows that every action is taken, in both models, except three. `Update` does nothing once
-  `UpdateDropsLimiter` is fixed, nor does `Query` with `QueryClock`, and `NestedInvoke` only does something if it can take
+- `-coverage 1` shows that every action is taken, in both models, except four. `Update` does nothing once
+  `UpdateDropsLimiter` is fixed, nor does `Query` with `QueryClock`, nor `SlashBodyFails` with `OverrideLeaks` and
+  `AfterHookSkipped`, and `NestedInvoke` only does something if it can take
   the slot of the outer invocation. So they are only enabled in the configs that show those mistakes.
 - `mutations.py` has 82 wrong versions of the models, with some for each action that belongs to the library. Each is
   checked with the one property that has to notice it. Five are noticed only by a property about what the library stores:
@@ -472,8 +481,10 @@ The library has fewer or more steps than the models in these places. The compari
   follows, and that limiter has to be empty afterwards. So it is one fixed order of events and not all of them.
 - **Text or slash.** The model picks the route when an invocation fails, the user when it begins. The walk knows the
   route, and takes the steps of both.
-- **Two steps at once.** A slash invocation that is cancelled, or fails with something that is not a `CommandError`, has no
-  error handler to wait for. That is the failure and `ErrorHandled` in one. A fixed `app_commands.checks.cooldown` has no
+- **Failed callbacks.** In the model the error handler of a slash command can come after every `after_invoke` hook. The
+  walk knows whether the callback or the hook failed, and so whether the error handler has to come.
+- **Two steps at once.** A slash invocation that is cancelled before its callback, or fails there with something that is not
+  a `CommandError`, has no error handler to wait for. That is the failure and `ErrorHandled` in one. A fixed `app_commands.checks.cooldown` has no
   coroutine for the factory, so `AppKeyKnown` and `AppFactoryDone` are one. If an override of `prepare` calls `acquire`
   itself, all that it does with the slot belongs to `body`, so the acquisition and `PrepDone` are one. Nothing else can
   run between two such steps, and the model allows them in a row.
@@ -498,6 +509,10 @@ every graph, and nothing else.
 | `CooldownRateTwo.cfg` | 131,458 | 797,208 | 131,458 | 765,908 | all | 10 | 11,043,778 | 65 min |
 | `CooldownDynamic.cfg` | 417,768 | 2,433,956 | 417,768 | 2,302,396 | all | 6 | 22,875,282 | 42 min |
 | `CooldownKeys.cfg` | 92,330 | 566,617 | 92,330 | 468,811 | all | 5 | 7,197,834 | 45 min |
+
+The rows of `CommandConcurrency.cfg`, `FourTasks.cfg` and `TwoInstances.cfg` are from before the fix for
+`AfterHookSkipped`, which changed these graphs: now the error handler of a slash command never has the slot. With that fix
+the library has made every step of the small graphs of `tests/`, but the complete walk was not repeated.
 
 States and steps are "different" if more than the numbers of semaphores differs. A step counts once for each action, task
 and result. A move is one thing that the walk makes happen: many are needed again to get somewhere. Times are the sum of
@@ -526,7 +541,7 @@ many hours, so `FourTasks.cfg` is walked until each step is taken.
 `walk.py undo` takes one fix out of a copy of the library and walks the small graphs. `walk.py random-undo` does the same
 with the random tests below.
 
-Each of the 12 fixes is noticed by both. The first mismatch in the walk that finds one soonest:
+Each of the 13 fixes is noticed by both. The first mismatch in the walk that finds one soonest:
 
 | Fix taken out | Walks that notice, of 23 | First at | What differs | Random runs that fail, of 36 |
 | --- | --- | --- | --- | --- |
@@ -542,13 +557,14 @@ Each of the 12 fixes is noticed by both. The first mismatch in the walk that fin
 | `StaleBucket` | 4 | run 187, the key is known after the cooldown ended | the old bucket is used, instead of asking the factory | 8 |
 | `FactoryRace` | 4 | run 53, the second factory is done | its cooldown replaces the first one | 8 |
 | `CancelledWaiterLeaks` | 6 | step 58, a cancelled waiter runs | its future is still in the queue | 6 |
+| `AfterHookSkipped` | 12 | step 236, the callback of a slash command is cancelled | the invocation is over, without its after hook | 8 |
 
 A step is one move of a concurrency walk. A cooldown walk consists of runs from the beginning, because time does not go
 back. `undo.py` also has parts of the fixes, for example `QueryClock` for each of the three methods, and other mistakes.
 Each is noticed by the walk or by the random runs, most by both:
 
 - The small walks miss one: that a cooldown whose window ends exactly now still refuses. 2 of the random runs notice it.
-- The random runs miss four: a waiter that is cancelled after it was woken and leaves its entry behind, `app_commands`
+- The random runs miss five: a slash command that fails and gives its slot back but runs no `after_invoke` hooks, a waiter that is cancelled after it was woken and leaves its entry behind, `app_commands`
   checks that never remove old buckets, a `release` with a copy of the message that finds nothing, and one that raises an
   error if the key cannot be computed. They never release with a copy, and they accept every error of the library's own
   types.
@@ -642,7 +658,9 @@ each millisecond has serial numbers of its own.
 ## Left out
 
 - The case that `SentBefore` stands for is allowed, not solved. See "Known limits".
-- `after_invoke` hooks and error handlers do nothing in the model except take time, and give the slot back.
+- `after_invoke` hooks and error handlers do nothing in the model except take time, and give the slot back. Whether the
+  callback failed is not in the state either, so the model would not notice a hook that is skipped only then if the slot is
+  given back. The walk does.
 - Nested invocations as invocations of their own. The model has one per task, and `NestedInvoke` is only what a nested one
   can do to the outer one. If the outer one owns its slot, that slot is also given back too early, by the outer
   one. The model does not have that, and neither a nested one that starts after the callback ended.

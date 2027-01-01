@@ -94,46 +94,38 @@ class EventListener(NamedTuple):
     predicate: Callable[[Dict[str, Any]], bool]
     event: str
     result: Optional[Callable[[Dict[str, Any]], Any]]
-    future: asyncio.Future[Any]
 
 
 class GatewayRatelimiter:
     def __init__(self, count: int = 110, per: float = 60.0) -> None:
         # The default is 110 to give room for at least 10 heartbeats per minute
         self.max: int = count
-        self.remaining: int = count
-        self.window: float = 0.0
         self.per: float = per
+        # When the last messages went out, oldest first. Not the start of a window and a number: a full window can end right
+        # before the next one begins, and then twice as many go out at once.
+        self.sent: Deque[float] = deque(maxlen=count)
         self.lock: asyncio.Lock = asyncio.Lock()
         self.shard_id: Optional[int] = None
 
     def is_ratelimited(self) -> bool:
-        current = time.time()
-        if current > self.window + self.per:
-            return False
-        return self.remaining == 0
+        return self.get_delay() > 0
 
     def get_delay(self) -> float:
-        current = time.time()
-
-        if current > self.window + self.per:
-            self.remaining = self.max
-
-        if self.remaining == self.max:
-            self.window = current
-
-        if self.remaining == 0:
-            return self.per - (current - self.window)
-
-        self.remaining -= 1
-        return 0.0
+        if len(self.sent) < self.max:
+            return 0.0
+        # The wall clock can be set, which would make this wait for hours
+        return max(0.0, self.sent[0] + self.per - time.monotonic())
 
     async def block(self) -> None:
         async with self.lock:
-            delta = self.get_delay()
-            if delta:
-                _log.warning('WebSocket in shard ID %s is ratelimited, waiting %.2f seconds', self.shard_id, delta)
-                await asyncio.sleep(delta)
+            delay = self.get_delay()
+            if delay:
+                _log.warning('WebSocket in shard ID %s is ratelimited, waiting %.2f seconds', self.shard_id, delay)
+            while delay:
+                # This can end a little too early
+                await asyncio.sleep(delay)
+                delay = self.get_delay()
+            self.sent.append(time.monotonic())
 
 
 class GatewayBackoff(ExponentialBackoff[Literal[False]]):
@@ -385,7 +377,7 @@ class DiscordWebSocket:
         # an empty dispatcher to prevent crashes
         self._dispatch: Callable[..., Any] = lambda *args: None
         # generic event listeners
-        self._dispatch_listeners: List[EventListener] = []
+        self._dispatch_listeners: Dict[asyncio.Future[Any], EventListener] = {}
         # the keep alive
         self._keep_alive: Optional[KeepAliveHandler] = None
         self.thread_id: int = threading.get_ident()
@@ -533,8 +525,8 @@ class DiscordWebSocket:
         """
 
         future = self.loop.create_future()
-        entry = EventListener(event=event, predicate=predicate, result=result, future=future)
-        self._dispatch_listeners.append(entry)
+        self._dispatch_listeners[future] = EventListener(event=event, predicate=predicate, result=result)
+        future.add_done_callback(self._dispatch_listeners.pop)
         return future
 
     async def identify(self) -> None:
@@ -679,30 +671,20 @@ class DiscordWebSocket:
         else:
             func(data)
 
-        # remove the dispatched listeners
-        removed = []
-        for index, entry in enumerate(self._dispatch_listeners):
-            if entry.event != event:
-                continue
+        if self._dispatch_listeners:
+            for future, entry in tuple(self._dispatch_listeners.items()):
+                if entry.event != event or future.done():
+                    continue
 
-            future = entry.future
-            if future.cancelled():
-                removed.append(index)
-                continue
-
-            try:
-                valid = entry.predicate(data)
-            except Exception as exc:
-                future.set_exception(exc)
-                removed.append(index)
-            else:
-                if valid:
-                    ret = data if entry.result is None else entry.result(data)
-                    future.set_result(ret)
-                    removed.append(index)
-
-        for index in reversed(removed):
-            del self._dispatch_listeners[index]
+                try:
+                    if not entry.predicate(data):
+                        continue
+                    result = data if entry.result is None else entry.result(data)
+                except (Exception, asyncio.CancelledError) as exc:
+                    utils._fail_wait(future, exc)
+                else:
+                    if not future.done():  # The functions can have ended the wait
+                        future.set_result(result)
 
     @property
     def latency(self) -> float:

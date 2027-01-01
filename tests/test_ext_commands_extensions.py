@@ -1020,7 +1020,7 @@ async def test_roll_back_restores_groups_that_setup_updates(bot, ext, gates):
 @pytest.mark.parametrize('first', [1, 2], ids=['always', 'in the roll-back'])
 @pytest.mark.parametrize('update', ["nested.update(help='new')", "nested.update(name='other')", 'one.update()'])
 async def test_roll_back_restores_nested_groups_that_setup_updates(bot, ext, gates, update, first):
-    """An update makes a new slash half, but the group around it keeps the old one. A first load does the same."""
+    """An update leaves the slash halves that the group around it has in place. A first load does the same."""
     source = f"""
 @commands.hybrid_group()
 async def mixed(ctx): pass
