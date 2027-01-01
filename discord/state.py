@@ -69,6 +69,7 @@ from .presences import RawPresenceUpdateEvent
 from .member import Member
 from .role import Role
 from .enums import ChannelType, try_enum, Status
+from .errors import ClientException
 from . import utils
 from .flags import ApplicationFlags, Intents, MemberCacheFlags
 from .gateway import before_write
@@ -313,6 +314,7 @@ class ConnectionState(Generic[ClientT]):
         self._intents: Intents = intents
         self._command_tree: Optional[CommandTree] = None
         self._translator: Optional[Translator] = None
+        self._busy_translators: Set[int] = set()  # the IDs of those whose load or unload runs
         self._translator_calls: int = 0
         self._translator_decided: int = 0  # the number of the call that the translator comes from
 
@@ -352,7 +354,11 @@ class ConnectionState(Generic[ClientT]):
         # Purposefully don't call `clear` because users rely on cache being available post-close
 
     async def set_translator(self, translator: Optional[Translator]) -> None:
-        # Calls don't wait for each other, because load and unload can call this, too
+        if translator is not None and id(translator) in self._busy_translators:
+            # Waiting for it could take forever, because load and unload can call this, too
+            raise ClientException('This translator is still being loaded or unloaded by another call')
+
+        # Calls don't wait for each other
         self._translator_calls += 1
         number = self._translator_calls
 
@@ -360,8 +366,12 @@ class ConnectionState(Generic[ClientT]):
             if translator is self._translator:
                 # It has to be unloaded before it can be loaded again, and nobody may use it meanwhile
                 self._translator = None
-                await translator.unload()
-            await translator.load()
+                await self._unload_translator(translator)
+            self._busy_translators.add(id(translator))
+            try:
+                await translator.load()
+            finally:
+                self._busy_translators.remove(id(translator))
 
         if number < self._translator_decided:
             # A newer call was faster
@@ -370,7 +380,14 @@ class ConnectionState(Generic[ClientT]):
             self._translator_decided = number
             unused, self._translator = self._translator, translator
         if unused is not None:
-            await unused.unload()
+            await self._unload_translator(unused)
+
+    async def _unload_translator(self, translator: Translator) -> None:
+        self._busy_translators.add(id(translator))
+        try:
+            await translator.unload()
+        finally:
+            self._busy_translators.remove(id(translator))
 
     def clear(self, *, views: bool = True) -> None:
         self.user: Optional[ClientUser] = None

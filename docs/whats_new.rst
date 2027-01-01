@@ -215,6 +215,9 @@ Translators of slash commands:
 - Use the translator of the newest call if several calls of
   :meth:`app_commands.CommandTree.set_translator` overlap. It was the one that took longest
   to load, also after the translator had been removed.
+- Behavior change: :meth:`app_commands.CommandTree.set_translator` raises
+  :exc:`ClientException` if another call is still loading or unloading the same translator.
+  It was loaded twice, or unloaded while it was in use.
 
 Images and videos:
 

@@ -1089,6 +1089,8 @@ class CommandTree(Generic[ClientT]):
         -------
         TypeError
             The translator was not ``None`` or a :class:`Translator` instance.
+        ClientException
+            The translator is still being loaded or unloaded by another call.
         """
 
         if translator is not None and not isinstance(translator, Translator):
