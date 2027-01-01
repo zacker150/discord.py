@@ -344,8 +344,7 @@ class AppInfo:
         icon: Optional[:class:`bytes`]
             The new application’s icon as a :term:`py:bytes-like object`. Can be ``None`` to remove the icon.
         cover_image: Optional[:class:`bytes`]
-            The new application’s cover image as a :term:`py:bytes-like object` on a store embed.
-            The cover image is only available if the application is a game sold on Discord.
+            The new cover image of the application's default rich presence as a :term:`py:bytes-like object`.
             Can be ``None`` to remove the image.
         interactions_endpoint_url: Optional[:class:`str`]
             The new interactions endpoint url of the application to receive interactions over this endpoint rather than

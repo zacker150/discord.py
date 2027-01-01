@@ -64,10 +64,12 @@ def test_links(kind):
         assert asset.replace(size=64, format='webp').url == f'{link}.webp?size=64'
 
 
+@pytest.mark.parametrize('images', [{}, {'icon': ICON}, {'cover_image': COVER}], ids=['neither', 'only-icon', 'only-cover'])
 @pytest.mark.parametrize('kind', KINDS)
-def test_no_images(kind):
-    application = objects()[kind]
-    assert application.icon is None and cover_of(application) is None
+def test_missing_images(kind, images):
+    application = objects(**images)[kind]
+    assert (application.icon is not None) == ('icon' in images)
+    assert (cover_of(application) is not None) == ('cover_image' in images)
 
 
 @pytest.mark.parametrize('kind', KINDS)
