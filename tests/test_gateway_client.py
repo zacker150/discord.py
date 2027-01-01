@@ -157,8 +157,8 @@ class World:
         logger, handler = logging.getLogger('discord'), Errors(self.errors)
         logger.addHandler(handler)
         try:
-            with http.Rest(gateways=[self.gateway]) as rest, self._serving:
-                async with http.server(rest), self.server:
+            with http.Rest(gateways=[self.gateway]) as self.rest, self._serving:
+                async with http.server(self.rest), self.server:
                     try:
                         yield self
                     finally:
@@ -1405,6 +1405,94 @@ async def test_connect_from_before_clear_ends(world):
         await ended(old, 'the old start() to end')
         assert world.history == [DEFAULT, DEFAULT]
         assert len(world.live) == 1
+
+
+# OldLoginGoesOn: an old login() writes what it gets into the reopened client, and runs setup_hook there
+
+
+class CountsSetups(Client):
+    """Remembers which tasks ran setup_hook, and can hold the reply to its first application_info()."""
+
+    def __init__(self, **options):
+        super().__init__(**options)
+        self.setups = []
+        self.hold = None
+
+    async def setup_hook(self):
+        self.setups.append(asyncio.current_task())
+
+    async def application_info(self):
+        application = await super().application_info()
+        if self.hold is not None:
+            gate, self.hold = self.hold, None
+            await gate()
+        return application
+
+
+USER, APPLICATION = '/users/@me', '/oauth2/applications/@me'
+
+
+@contextlib.asynccontextmanager
+async def reopened_while_repeating(world, client, path, failures=1):
+    """Discord answers the old login with 500, so that repeats this request after a pause. Meanwhile, the client is reopened.
+
+    Gives the old start() and the new one. That may have to wait until the old one has its reply.
+    """
+    world.rest.plans.extend(http.Fault(500, only=('GET', path)) for _ in range(failures))
+    async with client:
+        old = world.start(client)
+        await until(lambda: len(world.rest.plans) < failures, 'the error 500')
+        await close(client)
+    client.clear()
+    async with client:
+        new = world.start(client)
+        yield old, new
+        await closed(client, new)
+
+
+@pytest.mark.parametrize('path', [USER, APPLICATION])
+@pytest.mark.asyncio
+async def test_login_that_repeats_a_request_stops_after_clear(world, path):
+    client = world.client(CountsSetups)
+    async with reopened_while_repeating(world, client, path) as (old, new):
+        clock.skip(1)
+        with pytest.raises(discord.ClientException, match='closed and cleared'):
+            await ended(old, 'the old start() to end')
+        await world.ready(client, new)
+        assert client.setups == [new]
+        assert len(world.live) == 1
+
+
+@pytest.mark.parametrize('reply', ['user', 'application'])
+@pytest.mark.asyncio
+async def test_login_from_before_clear_changes_nothing(world, reply):
+    client, gate = world.client(CountsSetups), world.gate()
+    if reply == 'application':
+        client.hold = gate
+    else:
+        static_login = client.http.static_login
+
+        async def log_in_slowly(token):
+            client.http.static_login = static_login
+            user = await static_login(token)
+            await gate()
+            return user
+
+        client.http.static_login = log_in_slowly
+    async with client:
+        old = world.start(client)
+        await gate.reached()
+        await close(client)
+    client.clear()
+    async with client:
+        new, _ = await world.connected(client)
+        before = client.user, client.application, client.http.token
+        gate.open()
+        with pytest.raises(discord.ClientException, match='closed and cleared'):
+            await ended(old, 'the old start() to end')
+        assert all(a is b for a, b in zip(before, (client.user, client.application, client.http.token)))
+        assert client.setups == [new]
+        await closed(client, new)
 
 
 # OldLoopDisturbsNew: the old connect() dispatches `disconnect` to the reopened client, or closes it

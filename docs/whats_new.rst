@@ -529,6 +529,10 @@ Connecting, reconnecting and closing:
   :exc:`ClientException`.
 - Don't call :func:`on_disconnect` of a reopened client because of a
   :meth:`Client.start` from before :meth:`Client.clear`.
+- Behavior change: end a :meth:`Client.login` from before :meth:`Client.clear` at its next
+  reply from Discord, with a :exc:`ClientException`. It ran :meth:`Client.setup_hook` a
+  second time, and could replace :attr:`Client.user` and :attr:`Client.application` of the
+  reopened client.
 - Let a client start again after :meth:`Client.close` and :meth:`Client.clear`. It
   raised "Session is closed". If you gave the client a connector, set a new one first.
 
