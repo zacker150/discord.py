@@ -159,7 +159,7 @@ class SKU:
         -----------
         limit: Optional[:class:`int`]
             The number of subscriptions to retrieve. If ``None``, it retrieves every subscription for this SKU.
-            Note, however, that this would make it a slow operation. Defaults to ``100``.
+            Note, however, that this would make it a slow operation. Defaults to ``50``.
         before: Optional[Union[:class:`~discord.abc.Snowflake`, :class:`datetime.datetime`]]
             Retrieve subscriptions before this date or entitlement.
             If a datetime is provided, it is recommended to use a UTC aware datetime.

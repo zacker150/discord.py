@@ -282,14 +282,8 @@ class PollAnswer:
         if not self._message or not self._state:  # Make type checker happy
             raise ClientException('You cannot fetch users to a poll not sent with a message')
 
-        if limit is None:
-            if not self._message.poll:
-                limit = 100
-            else:
-                limit = self.vote_count or 100
-
-        while limit > 0:
-            retrieve = min(limit, 100)
+        while limit is None or limit > 0:
+            retrieve = 100 if limit is None else min(limit, 100)
 
             message = self._message
             guild = self._message.guild
@@ -305,7 +299,12 @@ class PollAnswer:
                 # No more voters to fetch, terminate loop
                 break
 
-            limit -= len(users)
+            # Terminate loop on next iteration; there's no data left after this
+            if len(users) < 100:
+                limit = 0
+            elif limit is not None:
+                limit -= len(users)
+
             after = Object(id=int(users[-1]['id']))
 
             if not guild or isinstance(guild, Object):

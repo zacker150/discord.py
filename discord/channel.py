@@ -1000,6 +1000,8 @@ class TextChannel(discord.abc.Messageable, discord.abc.GuildChannel, Hashable):
             that this would make it a slow operation.
         before: Optional[Union[:class:`abc.Snowflake`, :class:`datetime.datetime`]]
             Retrieve archived channels before the given date or ID.
+            If a datetime is provided, it is recommended to use a UTC aware datetime.
+            If the datetime is naive, it is assumed to be local time.
         private: :class:`bool`
             Whether to retrieve private archived threads.
         joined: :class:`bool`
@@ -1026,16 +1028,13 @@ class TextChannel(discord.abc.Messageable, discord.abc.GuildChannel, Hashable):
 
         before_timestamp = None
 
-        if isinstance(before, datetime.datetime):
-            if joined:
+        if before is not None:
+            if not joined:
+                before_timestamp = utils._before_timestamp(before)
+            elif isinstance(before, datetime.datetime):
                 before_timestamp = str(utils.time_snowflake(before, high=False))
             else:
-                before_timestamp = before.isoformat()
-        elif before is not None:
-            if joined:
                 before_timestamp = str(before.id)
-            else:
-                before_timestamp = utils.snowflake_time(before.id).isoformat()
 
         update_before = lambda data: data['thread_metadata']['archive_timestamp']
         endpoint = self.guild._state.http.get_public_archived_threads
@@ -3138,6 +3137,8 @@ class ForumChannel(discord.abc.GuildChannel, Hashable):
             that this would make it a slow operation.
         before: Optional[Union[:class:`abc.Snowflake`, :class:`datetime.datetime`]]
             Retrieve archived channels before the given date or ID.
+            If a datetime is provided, it is recommended to use a UTC aware datetime.
+            If the datetime is naive, it is assumed to be local time.
 
         Raises
         ------
@@ -3153,10 +3154,8 @@ class ForumChannel(discord.abc.GuildChannel, Hashable):
         """
         before_timestamp = None
 
-        if isinstance(before, datetime.datetime):
-            before_timestamp = before.isoformat()
-        elif before is not None:
-            before_timestamp = utils.snowflake_time(before.id).isoformat()
+        if before is not None:
+            before_timestamp = utils._before_timestamp(before)
 
         update_before = lambda data: data['thread_metadata']['archive_timestamp']
 

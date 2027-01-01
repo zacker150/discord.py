@@ -30,7 +30,7 @@ from typing import TYPE_CHECKING, AsyncIterator, Dict, Optional, Union, overload
 from .asset import Asset
 from .enums import EventStatus, EntityType, PrivacyLevel, try_enum
 from .mixins import Hashable
-from .object import Object, OLDEST_OBJECT
+from .object import Object
 from .utils import parse_time, _get_as_snowflake, _bytes_to_base64_data, MISSING
 
 if TYPE_CHECKING:
@@ -583,23 +583,47 @@ class ScheduledEvent(Hashable):
         after: Optional[Snowflake] = None,
         oldest_first: bool = MISSING,
     ) -> AsyncIterator[User]:
-        """|coro|
-
-        Retrieves all :class:`User` that are subscribed to this event.
+        """Returns an :term:`asynchronous iterator` of the users that are subscribed to this event.
 
         This requires :attr:`Intents.members` to get information about members
         other than yourself.
 
+        Examples
+        ---------
+
+        Usage ::
+
+            async for user in event.users():
+                print(user.name)
+
+        All parameters are optional.
+
+        Parameters
+        -----------
+        limit: Optional[:class:`int`]
+            The number of users to retrieve. If ``None``, which is the default, it
+            retrieves every user that is subscribed to the event.
+        before: Optional[:class:`.abc.Snowflake`]
+            Retrieve users before this user.
+        after: Optional[:class:`.abc.Snowflake`]
+            Retrieve users after this user.
+        oldest_first: :class:`bool`
+            If set to ``True``, return users in order of ascending ID, otherwise in
+            order of descending ID. Defaults to ``False`` if ``before`` is specified
+            without ``after``, otherwise ``True``.
+
         Raises
         -------
         HTTPException
-            Retrieving the members failed.
+            Retrieving the users failed.
 
-        Returns
+        Yields
         --------
-        List[:class:`User`]
-            All subscribed users of this event.
+        :class:`User`
+            A user that is subscribed to the event.
         """
+
+        # This endpoint returns each page in ascending order.
 
         async def _before_strategy(retrieve: int, before: Optional[Snowflake], limit: Optional[int]):
             before_id = before.id if before else None
@@ -611,7 +635,7 @@ class ScheduledEvent(Hashable):
                 if limit is not None:
                     limit -= len(users)
 
-                before = Object(id=users[-1]['user']['id'])
+                before = Object(id=int(users[0]['user']['id']))
 
             return users, before, limit
 
@@ -625,28 +649,24 @@ class ScheduledEvent(Hashable):
                 if limit is not None:
                     limit -= len(users)
 
-                after = Object(id=users[0]['user']['id'])
+                after = Object(id=int(users[-1]['user']['id']))
 
             return users, after, limit
 
-        if limit is None:
-            limit = self.user_count or None
-
         if oldest_first is MISSING:
-            reverse = after is not None
-        else:
-            reverse = oldest_first
+            oldest_first = after is not None or before is None
 
         predicate = None
 
-        if reverse:
+        if oldest_first:
             strategy, state = _after_strategy, after
             if before:
-                predicate = lambda u: u['user']['id'] < before.id
+                predicate = lambda u: int(u['user']['id']) < before.id
         else:
-            strategy, state = _before_strategy, before
-            if after and after != OLDEST_OBJECT:
-                predicate = lambda u: u['user']['id'] > after.id
+            # Without a bound, Discord returns the users with the lowest IDs
+            strategy, state = _before_strategy, before or Object(id=2**63 - 1)
+            if after:
+                predicate = lambda u: int(u['user']['id']) > after.id
 
         while True:
             retrieve = 100 if limit is None else min(limit, 100)
@@ -655,7 +675,7 @@ class ScheduledEvent(Hashable):
 
             data, state, limit = await strategy(retrieve, state, limit)
 
-            if reverse:
+            if not oldest_first:
                 data = reversed(data)
             if predicate:
                 data = filter(predicate, data)

@@ -119,6 +119,31 @@ HTTP requests:
 - Count the requests of all routes that share a bucket together. Requests that wait for
   either route move to the shared limit.
 
+Lists that Discord sends in pages:
+
+- Return the pins in the right order from :meth:`abc.Messageable.pins` with
+  ``oldest_first=True`` if there are more than 50. Only each page was in order. The first
+  message now comes once all pages are there, as Discord lists the newest pins first.
+- Return all users from :meth:`PollAnswer.voters`, :meth:`Reaction.users` and
+  :meth:`ScheduledEvent.users` without a ``limit``. They stopped at the number that the
+  library knew, which can be too low.
+- Return each user once from :meth:`ScheduledEvent.users` if there are more than 100. Some
+  came twice and others never. ``before`` together with ``after`` raised a :exc:`TypeError`.
+- Behavior change: :meth:`ScheduledEvent.users` returns users in order of ascending ID with
+  ``after`` or ``oldest_first=True``, and of descending ID with only ``before`` or with
+  ``oldest_first=False``. Up to 100 users came the other way round.
+- Behavior change: :meth:`Guild.fetch_members` returns at most ``limit`` members. With 1000,
+  the default, or more, it returned all of them. Pass ``limit=None`` for that.
+- Behavior change: :meth:`Guild.audit_logs` with ``after`` starts with the oldest entry unless
+  ``oldest_first=False`` is given, as documented. With a ``limit``, these are other entries
+  than before.
+- Return deleted entitlements from :meth:`Client.entitlements` with ``exclude_deleted=False``.
+  It only worked together with ``before``.
+- Behavior change: a naive datetime for ``before`` is local time in
+  :meth:`abc.Messageable.pins`, :meth:`TextChannel.archived_threads` and
+  :meth:`ForumChannel.archived_threads`, as elsewhere. Discord took it for UTC. Code that
+  passes a naive UTC time has to make it aware.
+
 Limits and cooldowns of commands:
 
 - |commands| Give each instance of a cog its own cooldowns and
