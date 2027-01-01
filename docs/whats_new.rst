@@ -189,6 +189,22 @@ Images and videos:
 - Allow copying the components of a forwarded message that have pictures or files. It
   raised a :exc:`TypeError`.
 
+Avatars and other images:
+
+- Behavior change: links of animated avatars, icons and banners are an animated ``webp``
+  instead of a ``gif``, also in :meth:`Asset.read`, :meth:`Asset.save` and
+  :meth:`Asset.to_file`. Code that expects ``.gif``, for example in a file name, has to use
+  ``.with_format('gif')``.
+- Behavior change: :meth:`Asset.with_format` and :meth:`Asset.replace` give an animated
+  ``webp`` if the asset is animated. It was a still image before. ``png`` and ``jpg`` are
+  still images, except that an avatar decoration is animated as ``png``.
+- Keep the size and the rest of the query in :meth:`Asset.replace` if only the format is
+  changed. The image was 128 pixels wide at most.
+- Don't encode the query a second time in :meth:`Asset.with_format` and
+  :meth:`Asset.replace`. ``%2B`` became ``%252B``. Only assets that you make yourself can
+  have such a link. Their ``%2F`` and ``#fragment`` are kept now, too.
+- Add :attr:`Asset.format` and :attr:`Asset.size`.
+
 Extensions and cogs:
 
 - |commands| Remove only the slash commands that belong to a cog or a hybrid command. If its
@@ -316,6 +332,11 @@ validated for DAVE and emits a warning at import.
 - Stop reconnecting to voice when Discord refuses it with close code 4014, 4021
   or 4022, unless the client was moved.
 - Voice heartbeats no longer acknowledge messages of an earlier voice session.
+
+Application images:
+
+- Fix the links of :attr:`MessageApplication.icon`, :attr:`MessageApplication.cover`,
+  :attr:`AppInfo.cover_image` and :attr:`PartialAppInfo.cover_image`. They led to a 404.
 
 Task loops:
 

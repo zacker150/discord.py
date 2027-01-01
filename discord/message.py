@@ -1012,16 +1012,14 @@ class MessageApplication:
     def icon(self) -> Optional[Asset]:
         """Optional[:class:`Asset`]: The application's icon, if any."""
         if self._icon:
-            return Asset._from_app_icon(state=self._state, object_id=self.id, icon_hash=self._icon, asset_type='icon')
+            return Asset._from_icon(self._state, self.id, self._icon, path='app')
         return None
 
     @property
     def cover(self) -> Optional[Asset]:
         """Optional[:class:`Asset`]: The application's cover image, if any."""
         if self._cover_image:
-            return Asset._from_app_icon(
-                state=self._state, object_id=self.id, icon_hash=self._cover_image, asset_type='cover_image'
-            )
+            return Asset._from_icon(self._state, self.id, self._cover_image, path='app')
         return None
 
 
