@@ -414,6 +414,8 @@ Cache of servers:
   their author had the old :class:`Guild`.
 - Behavior change: :class:`AutoShardedClient` forgets the cached messages of guilds that the
   bot is no longer in when a shard has a new session, as :class:`Client` already did.
+- Look up :attr:`StageInstance.scheduled_event` each time. It kept an event that had been
+  deleted, and stayed ``None`` if the event came later.
 
 Extensions and cogs:
 
