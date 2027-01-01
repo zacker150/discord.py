@@ -6,6 +6,7 @@ specs/event-waiters has a model of this. The section titles below are the names 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import gc
 import inspect
@@ -19,8 +20,9 @@ import pytest
 from discord.ext import commands
 
 from fake_views import CHANNEL, on_fake_clock
-from fakes import clock
+from fakes import clock, payloads
 from fakes.clock import settle
+from state_world import World
 
 
 class Bot(commands.Bot):
@@ -429,6 +431,110 @@ def test_wait_of_another_open_loop():
     asyncio.run(second())
     assert loop.run_until_complete(ends(task)) == 1
     loop.close()
+
+
+# ClearInCheck: a check calls clear() while the library handles the deletion of a cached message
+
+
+DELETIONS = {
+    'raw_message_delete': ('MESSAGE_DELETE', {'id': '42'}),
+    'message_delete': ('MESSAGE_DELETE', {'id': '42'}),
+    'raw_bulk_message_delete': ('MESSAGE_DELETE_BULK', {'ids': ['41', '42']}),
+    'bulk_message_delete': ('MESSAGE_DELETE_BULK', {'ids': ['41', '42']}),
+}
+
+
+@contextlib.asynccontextmanager
+async def cached_messages(shards=None):
+    """A connected client whose cache has the messages 41, 42 and 43."""
+    async with World(1, shards=shards, chunk_guilds_at_startup=False) as world:
+        await world.up(1, channels=[payloads.channel(10)])
+        for number in (41, 42, 43):
+            await world.emit('MESSAGE_CREATE', payloads.message(number, channel_id='10'))
+        yield world
+
+
+@pytest.mark.parametrize('event', DELETIONS)
+@pytest.mark.parametrize('shards', [None, 1])
+def test_clear_in_a_check_of_a_deletion(shards, event):
+    async def main():
+        async with cached_messages(shards) as world:
+
+            def check(_):
+                world.client.clear()
+                return True
+
+            waiting = asyncio.create_task(world.client.wait_for(event, check=check))
+            # The library dispatches the raw event first. The other one still follows
+            also = asyncio.create_task(world.client.wait_for(event.replace('raw_', '')))
+            await settle()
+            name, data = DELETIONS[event]
+            await world.emit(name, {'channel_id': '10', **data})
+            await ends(waiting)
+            await ends(also)
+            assert not world.task.done(), 'the connection has ended'
+            assert not world.client.cached_messages
+
+            # The next message arrives, and is cached and deleted as always
+            await world.emit('MESSAGE_CREATE', payloads.message(44, channel_id='10'))
+            assert [message.id for message in world.client.cached_messages] == [44]
+            await world.emit('MESSAGE_DELETE', {'channel_id': '10', 'id': '44'})
+            assert not world.client.cached_messages
+
+    clock.run(main())
+
+
+@pytest.mark.parametrize('change', ['clear', 'append'])
+@pytest.mark.parametrize('event', ['raw_bulk_message_delete', 'bulk_message_delete'])
+def test_check_that_changes_the_deleted_messages(event, change):
+    """Exactly the messages that Discord deleted leave the cache. Both events have the list that the check changed."""
+
+    async def main():
+        async with cached_messages() as world:
+            kept = world.client.cached_messages[-1]
+
+            def check(deleted):
+                messages = deleted if isinstance(deleted, list) else deleted.cached_messages
+                messages.clear() if change == 'clear' else messages.append(kept)
+                return True
+
+            waiting = asyncio.create_task(world.client.wait_for(event, check=check))
+            both = [asyncio.create_task(world.client.wait_for(name)) for name in ('raw_bulk_message_delete', 'bulk_message_delete')]
+            await settle()
+            await world.emit('MESSAGE_DELETE_BULK', {'channel_id': '10', 'ids': ['41', '42']})
+            await ends(waiting)
+            raw = await ends(both[0])
+            if raw.cached_messages or event == 'bulk_message_delete':
+                assert await ends(both[1]) is raw.cached_messages
+            else:
+                assert not both[1].done(), 'on_bulk_message_delete would get an empty list'
+                both[1].cancel()
+            assert not world.task.done(), 'the connection has ended'
+            assert list(world.client.cached_messages) == [kept]
+
+    clock.run(main())
+
+
+def test_check_that_adds_to_a_deletion_of_unknown_messages():
+    """on_bulk_message_delete is only for deletions of messages in the cache."""
+
+    async def main():
+        async with cached_messages() as world:
+            kept = list(world.client.cached_messages)
+
+            def check(raw):
+                raw.cached_messages.append(kept[0])
+                return True
+
+            raw = asyncio.create_task(world.client.wait_for('raw_bulk_message_delete', check=check))
+            bulk = asyncio.create_task(world.client.wait_for('bulk_message_delete'))
+            await settle()
+            await world.emit('MESSAGE_DELETE_BULK', {'channel_id': '10', 'ids': ['7', '8']})
+            await ends(raw)
+            assert not bulk.done() and list(world.client.cached_messages) == kept
+            bulk.cancel()
+
+    clock.run(main())
 
 
 # ListenerSkipped: with asyncio.eager_task_factory a listener runs inside of dispatch(), and can change the listeners
