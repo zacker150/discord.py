@@ -1324,3 +1324,21 @@ async def test_messages_do_not_wait_longer_than_they_are_cached():
         assert dropped() is None
         w.create(channels=[text()])
         assert kept.channel is w.guild.get_channel(TEXT) and kept.author is w.guild.me
+
+
+# StageLink: StageInstance.scheduled_event remembers what it was when it was first read
+
+
+@fake_clock
+async def test_event_of_a_stage_is_current():
+    async with world() as w:
+        w.create(channels=[stage_channel()], stage_instances=[stage(EVENT)])
+        instance = w.guild.stage_instances[0]
+        assert instance.scheduled_event is None
+        w.send('GUILD_SCHEDULED_EVENT_CREATE', **event())
+        assert instance.scheduled_event is w.guild.get_scheduled_event(EVENT) is not None
+        w.send('STAGE_INSTANCE_UPDATE', **stage())
+        assert instance.scheduled_event is None
+        w.send('STAGE_INSTANCE_UPDATE', **stage(EVENT))
+        w.send('GUILD_SCHEDULED_EVENT_DELETE', **event())
+        assert instance.scheduled_event is None

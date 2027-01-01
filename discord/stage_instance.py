@@ -93,7 +93,6 @@ class StageInstance(Hashable):
         'discoverable_disabled',
         'scheduled_event_id',
         '_cs_channel',
-        '_cs_scheduled_event',
     )
 
     def __init__(self, *, state: ConnectionState, guild: Guild, data: StageInstancePayload) -> None:
@@ -118,7 +117,7 @@ class StageInstance(Hashable):
         # the returned channel will always be a StageChannel or None
         return self._state.get_channel(self.channel_id)  # type: ignore
 
-    @cached_slot_property('_cs_scheduled_event')
+    @property
     def scheduled_event(self) -> Optional[ScheduledEvent]:
         """Optional[:class:`ScheduledEvent`]: The scheduled event that belongs to the stage instance."""
         # Guild.get_scheduled_event() expects an int, we are passing Optional[int]
