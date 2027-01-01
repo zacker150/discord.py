@@ -276,6 +276,9 @@ Cached messages, threads and events:
 
 - Don't undo a newer change of :attr:`Message.pinned` when the reply to
   :meth:`Message.pin` or :meth:`Message.unpin` comes late. It stayed wrong.
+- Don't put a cached :class:`Thread` back to an older state when a message that started it
+  is fetched, for example with :meth:`abc.Messageable.history`. Its name, tags, or whether
+  it is archived stayed wrong until the next change.
 
 Images and videos:
 
