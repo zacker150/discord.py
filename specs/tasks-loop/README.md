@@ -1,9 +1,10 @@
 # discord.ext.tasks.Loop
 
 `@tasks.loop(...)` turns a coroutine (the *body*) into a background job that runs again and again. A `Loop` object owns at
-most one asyncio task and steers it with a handful of flags. This folder holds a TLA+ model of that object and the 15 bugs
+most one asyncio task and steers it with a handful of flags. This folder holds a TLA+ model of that object and the 16 bugs
 that it has in `discord/ext/tasks/__init__.py` at c9cd76e6, called the original library here.
-A pull request of its own fixes each bug, except where one covers two. The library has all of these fixes.
+A pull request of its own fixes each bug, except where one covers two. The library has the fix of each bug that has a section
+in `tests/test_ext_tasks_loop.py`.
 
 | File | Content |
 |---|---|
@@ -24,6 +25,8 @@ A pull request of its own fixes each bug, except where one covers two. The libra
 - The gap between the end of a task and the moment asyncio calls its done callbacks. `restart()` relies on such a callback.
 - The gap between the end of a sleep and the moment the loop wakes up. A late timer counts as part of it.
 - A body that is slower than the interval, so that the loop has to catch up.
+- With `Eager = TRUE`, `asyncio.eager_task_factory` (Python 3.12 and newer), an option of asyncio that a bot can turn on. A new task
+  then runs at once, inside of `start()`, until it waits for the first time. So `before_loop` runs before `start()` has returned.
 - Loops with `seconds=` and with `time=`, switching between them, and `count` of None, 1 and 2 (3 in `Deeper.cfg`).
 
 Everything runs on one event-loop thread. Code between two awaits is therefore one step. Time is only an order: a sleep ends
@@ -79,6 +82,7 @@ Lines are those of the original library. Each bug has a config of the same name.
 | AfterErrorHidden | No error handler call, no log, `failed()` is False | `after_loop` raises | 281 | medium | report it like an error in the body | ErrorsReported |
 | CancelInError | `after_loop` is told that nothing was cancelled. If it calls `restart()`, the cancel is lost | `cancel()` while the error handler waits | 278 | medium | set the flag there too | AfterLoopSeesCancel |
 | YieldOutsideTry | `after_loop` is skipped, though it runs for a `time=` loop | `before_loop` cancels its own `seconds=` loop, or a cancel arrives right after it | 216 | low | move that `sleep(0)` into the `try` (it was there in 1.x) | AfterLoopRuns |
+| EagerStart | `stop()` and `cancel()` do nothing and the body runs. `start()` launches a second task, which nothing can end any more, instead of raising. `restart()` is lost. | `asyncio.eager_task_factory`, and `before_loop` calls one of these before its first `await` | 414 | medium, and only with eager tasks | remember the task in its first step, before `before_loop` | StopIsFinal, CancelEnds, OneTask |
 
 ChangeBurst is partly a matter of taste: catching up on missed iterations is intended after a slow body (commit f1ac2580). It
 counts as a bug here because the new interval never had those iterations, and the loop was not behind.
@@ -158,6 +162,11 @@ are from a busy machine.
 | CheckCancelledFlag | without the StaleCancelled fix | CancelledFlagIsTrue violated | 6,703 | 3s |
 | CheckIdleFlags | without the StaleCancelled fix | IdleFlagsClear violated | 3,662 | 2s |
 | CheckSelfRestart | mistake: hooks can undo a cancel | NoRunAfterCancel violated | 7,337 | 3s |
+| EagerStart | eager tasks; every other bug fixed | StopIsFinal violated | 4,349 | 18s |
+| EagerStartTwice | the same | OneTask violated | 42 | 12s |
+| EagerCancel | the same | CancelEnds violated | 247,411 | 163s |
+| Eager | eager tasks; every bug fixed; 4 calls, 2 faults | no error | 102,110 | 720s |
+| EagerDeeper | eager tasks; every bug fixed; 5 calls, 3 faults, safety | no error | 502,543 | 34s |
 | Deeper | every bug fixed; 5 calls, 3 faults, safety | no error | 515,508 | 23s |
 | DeeperLive | every bug fixed; 5 calls, 3 faults, liveness | no error | 318,618 | 251s |
 
@@ -165,7 +174,7 @@ A `Check` config shows that a property is able to fail. Its "mistake" is a delib
 
 `MaxCalls` and `MaxFaults` bound how often methods are called and user code fails. Every bug shows up with at most 4 calls and
 2 faults. `Deeper` and `DeeperLive` allow one more of each. One object and one task are enough, because loops share no state.
-In `TasksLoop.cfg` with `-coverage 1` every action is taken.
+In `TasksLoop.cfg` with `-coverage 1` every action is taken. In `Eager.cfg` all but `Begin`, which an eager task doesn't need.
 
 ## Commands
 
