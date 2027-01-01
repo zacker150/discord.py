@@ -77,6 +77,10 @@ class ClientException(DiscordException):
     pass
 
 
+class _VoiceNotConnected(ClientException):
+    """Lets the audio player tell a lost connection from an error of an overridden ``send_audio_packet``."""
+
+
 class FFmpegProcessError(ClientException):
     """Exception that's raised when an FFmpeg process fails.
 

@@ -316,7 +316,11 @@ validated for DAVE and emits a warning at import.
 - Join an encrypted call when the voice server sent its external sender before the
   call was encrypted, or a new one while the client was in the group.
 - Never send a frame without DAVE when the client is moved or disconnected while
-  playing. Frames sent while not connected are dropped.
+  playing. Playback drops frames while not connected.
+- Behavior change: :meth:`VoiceClient.send_audio_packet` raises :exc:`ClientException` while
+  not connected, as documented. It dropped Opus audio silently, and with PCM audio that could
+  be an :exc:`AttributeError`. Audio from :meth:`VoiceClient.play` still waits for the
+  connection to come back.
 - Forget announced transitions when a new DAVE group is created. An old downgrade
   executed after that turned off encryption for a call that needs it.
 - Stop accepting unencrypted audio when a call is encrypted again after a

@@ -485,11 +485,13 @@ async def test_player_never_sends_plaintext_when_the_bot_disconnects(cached):
 
 
 @pytest.mark.asyncio
-async def test_sending_while_not_connected_does_not_blame_the_group(caplog):
+async def test_losing_the_connection_while_sending_does_not_blame_the_group(caplog, monkeypatch):
     async with Call() as call:
         await call.join()
         await call.bot.disconnect(force=True)
         timestamp = call.bot.timestamp
+        real, answers = call.bot.is_connected, [True]  # It was still connected when send_audio_packet() looked
+        monkeypatch.setattr(call.bot, 'is_connected', lambda: answers.pop() if answers else real())
         with caplog.at_level('DEBUG', logger='discord.voice_client'):
             call.bot.send_audio_packet(b'\xfcopus', encode=False)
         assert 'not connected' in caplog.text
