@@ -812,3 +812,73 @@ async def test_second_update_keeps_the_first_one():
     await bot.use(ONE)
     await asyncio.sleep(0)
     assert bot.channels == [] and [type(error) for _, error in bot.errors] == [commands.DisabledCommand]
+
+
+# SendCancel
+
+
+@pytest.mark.parametrize('entity', [(), ('other',), ('Cog',), ('group',)])
+@pytest.mark.asyncio
+async def test_cancelled_send_help_does_not_go_on(entity):
+    bot = await logged_in()
+    await bot.add_cog(Cog())
+    bot.add_command(commands.Command(nothing, name='other'))
+    bot.add_command(commands.Group(nothing, name='group'))
+
+    async def hang(*args, **kwargs):
+        sending.set()
+        await asyncio.Event().wait()
+
+    async def command():
+        await ctx.send_help(*entity)
+        went_on.append(True)
+
+    sending, went_on = asyncio.Event(), []
+    bot.http.send_message = hang  # type: ignore
+    ctx = await bot.context(ONE, '!other')
+    task = asyncio.create_task(command())
+    await asyncio.wait_for(sending.wait(), 5)
+    task.cancel()
+    await asyncio.wait([task])
+    assert task.cancelled() and not went_on
+
+
+@pytest.mark.parametrize('error', [commands.CommandError('fails'), ValueError('fails')])
+@pytest.mark.parametrize('entity', [(), ('help',), ('Cog',)])
+@pytest.mark.asyncio
+async def test_error_of_send_help_gets_to_the_handler(entity, error):
+    class Help(commands.DefaultHelpCommand):
+        async def send_bot_help(self, *args):
+            raise error
+
+        send_cog_help = send_command_help = send_bot_help
+
+        async def on_help_command_error(self, ctx, error, /):
+            handled.append((self.context is ctx, error))
+
+    bot, handled = await logged_in(Help()), []
+    await bot.add_cog(Cog())
+    assert await (await bot.context(ONE, '!other')).send_help(*entity) is None
+    ((own, found),) = handled
+    assert own
+    if isinstance(error, commands.CommandError):
+        assert found is error
+    else:
+        assert type(found) is commands.CommandInvokeError and found.original is error is found.__cause__
+
+
+@pytest.mark.asyncio
+async def test_send_help_returns_what_it_did():
+    class Help(commands.DefaultHelpCommand):
+        async def send_bot_help(self, mapping, /):
+            return 'bot'
+
+        async def send_command_help(self, command, /):
+            return command.name
+
+    bot = await logged_in(Help())
+    ctx = await bot.context(ONE, '!other')
+    assert await ctx.send_help() == 'bot'
+    assert await ctx.send_help('help') == 'help'
+    assert await ctx.send_help('unknown') is None
+    assert await ctx.send_help(object()) is None

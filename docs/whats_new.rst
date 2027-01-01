@@ -214,6 +214,9 @@ The help command:
   people use the help command at once. One could run twice and another one never.
 - |commands| Keep checks from :meth:`HelpCommand.add_check <.ext.commands.HelpCommand.add_check>`
   when the help command is given to a bot or updated. They were lost.
+- |commands| Behavior change: :meth:`Context.send_help <.ext.commands.Context.send_help>`
+  raises :exc:`asyncio.CancelledError` if its task is cancelled. It returned ``None``, so
+  the command went on, and time limits had no effect.
 
 Slash command parameters:
 
