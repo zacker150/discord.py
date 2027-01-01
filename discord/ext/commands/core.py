@@ -1520,10 +1520,13 @@ class GroupMixin(Generic[CogT]):
         return set(self.all_commands.values())
 
     def recursively_remove_all_commands(self) -> None:
-        for command in self.all_commands.copy().values():
+        for name, command in self.all_commands.copy().items():
             if isinstance(command, GroupMixin):
                 command.recursively_remove_all_commands()
-            self.remove_command(command.name)
+            # Not command.name, which Command.update can have changed since the command was added. Its aliases are gone then,
+            # but a hybrid group would still remove slash commands with their names
+            if self.all_commands.get(name) is command:
+                self.remove_command(name)
 
     def add_command(self, command: Command[CogT, ..., Any], /) -> None:
         """Adds a :class:`.Command` into the internal list of commands.

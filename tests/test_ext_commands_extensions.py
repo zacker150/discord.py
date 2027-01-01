@@ -1039,6 +1039,76 @@ async def setup(bot): bot.add_command(outer)
         assert [sorted(group.app_command._children) for group in (outer, inner)] == slash
 
 
+@pytest.mark.parametrize('kind', ['', 'hybrid_'])
+@pytest.mark.parametrize('how', ['decorator', 'setup'])
+@pytest.mark.parametrize('changes', [{'name': 'new'}, {'name': 'new', 'aliases': ['x']}, {'aliases': ['x']}], ids=str)
+async def test_failed_reload_after_an_update_of_subcommands(bot, ext, kind, how, changes):
+    """An unload empties a group also if a command in it was renamed. Otherwise setup can't fill it again."""
+    source = f"""
+@commands.{kind}group()
+async def outer(ctx): pass
+@outer.group()
+async def inner(ctx): pass
+{'@outer.command' if how == 'decorator' else f'@commands.{kind}command'}(aliases=['a'])
+async def item(ctx): pass
+{'@inner.command' if how == 'decorator' else f'@commands.{kind}command'}(aliases=['b'])
+async def child(ctx): pass
+async def setup(bot):
+    if {how == 'setup'}:
+        outer.add_command(item)
+        inner.add_command(child)
+    bot.add_command(outer)
+"""
+    ext('ext_a.py', source)
+    await bot.load_extension('ext_a')
+    outer = bot.get_command('outer')
+    inner = outer.get_command('inner')
+    item, child = outer.get_command('item'), inner.get_command('child')
+    item.update(**changes)
+    child.update(**changes)
+    ext('ext_a.py', 'raise RuntimeError')
+    for _ in range(2):
+        assert await outcome(bot.reload_extension('ext_a')) == 'ExtensionFailed'
+        assert (bot.get_command('outer'), list(bot.extensions)) == (outer, ['ext_a'])
+        assert {outer.get_command(name) for name in outer.all_commands} == {inner, item}
+        assert set(inner.all_commands.values()) == {child}
+    await bot.unload_extension('ext_a')
+    assert (outer.all_commands, inner.all_commands, registered(bot, 'ext_a')) == ({}, {}, {})
+
+
+@pytest.mark.parametrize('end', ['unload', 'failed reload'])
+async def test_emptying_a_hybrid_group_keeps_a_slash_command_with_the_name_of_an_alias(bot, ext, end):
+    """The fallback exists only as a slash command, so nobody else has to remove or add it."""
+    ext(
+        'ext_a.py',
+        """
+        calls = []
+        class Outer(commands.HybridGroup):
+            def remove_command(self, name):
+                calls.append(name)
+                return super().remove_command(name)
+        async def outer(ctx): pass
+        outer = Outer(outer, fallback='show')
+        @outer.command(aliases=['show'])
+        async def item(ctx): pass
+        async def setup(bot): bot.add_command(outer)
+        """,
+    )
+    await bot.load_extension('ext_a')
+    outer = bot.get_command('outer')
+    slash, calls = outer.app_command, sys.modules['ext_a'].calls
+    assert {command.name for command in slash.commands} == {'item', 'show'}
+    if end == 'unload':
+        await bot.unload_extension('ext_a')
+        assert [command.name for command in slash.commands] == ['show'] and outer.all_commands == {}
+    else:
+        ext('ext_a.py', 'raise RuntimeError')
+        assert await outcome(bot.reload_extension('ext_a')) == 'ExtensionFailed'
+        assert {command.name for command in outer.app_command.commands} == {'item', 'show'}
+        assert sorted(outer.all_commands) == ['item', 'show']
+    assert calls == ['item']
+
+
 async def test_roll_back_restores_groups_that_setup_updates(bot, ext, gates):
     """Command.update can give a group new dictionaries for its subcommands."""
     source = GROUPS.replace(

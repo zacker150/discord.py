@@ -29,6 +29,7 @@ CONSTANTS
                \*   "keep":     they keep their subcommands
   Others,      \* what the main program does meanwhile:
                \*   "command": it gives a subcommand of an extension other aliases, and then removes it
+               \*   "rename": it gives the one that setup added another name
   Hang,        \* a task whose hooks may never return, or 0
   HangIn       \* which hooks of it
 
@@ -64,7 +65,8 @@ vars == <<s, faults, cancels>>
 (*   subs  what is in the command group of each module object. A decorator  *)
 (*         adds "own" and its alias "alias" while the module runs, and      *)
 (*         setup adds "added". "names": the group knows under which names   *)
-(*         it has "own" (GroupMixin._added_names)                           *)
+(*         it has "own" (GroupMixin._added_names). "renamed": "added" has   *)
+(*         another name now, but the group still has it under the old one   *)
 (*   t     what each task is doing; at says which hook it is suspended in   *)
 (* History, only read by the properties:                                    *)
 (*   want       what the last successful operation promised per extension   *)
@@ -112,7 +114,8 @@ End(S, p, out) ==
 SweepDone(S, p) ==
   LET e == S.t[p].e
       libs == {S.t[p].lib} \cup {S.ext[x] : x \in {y \in Exts : Under(S, e, y)}}
-      mine == {x \in S.subs : x[1] \in libs}
+      kept == IF F("RenamedKept") THEN {} ELSE {x \in S.subs : x[2] = "added" /\ <<x[1], "renamed">> \in S.subs}
+      mine == {x \in S.subs : x[1] \in libs} \ kept
       T == [S EXCEPT !.lis = {r \in S.lis : ~Under(S, e, r[1])},
                      !.subs = IF F("GroupEmptied") /\ Groups = "keep" THEN @ ELSE @ \ mine,
                      !.t[p].saved = IF F("GroupEmptied") /\ Groups = "put back" /\ S.t[p].stage = "swap" THEN mine ELSE @]
@@ -292,11 +295,17 @@ EditCommand ==
                                        \cup (IF <<lib, "names">> \in @ THEN {<<lib, "alias">>} ELSE {}))]
   /\ UNCHANGED <<faults, cancels>>
 
+RenameCommand ==                                           \* command.update(name=...)
+  /\ "rename" \in Others
+  /\ \E lib \in {s.ext[e] : e \in Exts} \ {None} :
+       <<lib, "added">> \in s.subs /\ s' = [s EXCEPT !.subs = @ \cup {<<lib, "renamed">>}]
+  /\ UNCHANGED <<faults, cancels>>
+
 Resume(p) ==
   \/ CogLoadReturns(p) \/ CogLoadRaises(p) \/ CogLoadCancelled(p) \/ ReplaceReturns(p) \/ ReplaceCancelled(p)
   \/ SetupReturns(p) \/ SetupRaises(p) \/ SetupCancelled(p) \/ CogUnloadReturns(p) \/ CogUnloadCancelled(p)
   \/ TeardownReturns(p) \/ TeardownCancelled(p) \/ CloseCogReturns(p) \/ CloseCogCancelled(p)
-Next == EditCommand \/ \E p \in Tasks : Start(p) \/ StopWaiting(p) \/ Resume(p) \/ Interrupted(p)
+Next == EditCommand \/ RenameCommand \/ \E p \in Tasks : Start(p) \/ StopWaiting(p) \/ Resume(p) \/ Interrupted(p)
 (* A started task runs. Every hook ends, except those in HangIn of the task *)
 (* Hang. Nobody has to cancel anything.                                     *)
 MustEnd(p) == p # Hang \/ s.t[p].at \notin HangIn

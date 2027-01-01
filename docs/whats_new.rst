@@ -372,6 +372,9 @@ Extensions and cogs:
   that decorators had added were missing.
 - |commands| Remove an updated subcommand with all names after a failed reload. An alias
   from before the update stayed in the group, and still ran the command.
+- |commands| Keep an extension whose reload fails if one of its subcommands was renamed
+  while the bot ran. If ``setup`` adds the subcommand to its group, and it has an alias,
+  then the extension was unloaded.
 - |commands| Forget the submodules of an extension that can't be imported. The next load used
   them again, even if the files had been corrected.
 - |commands| Remove the slash command group of a :class:`.ext.commands.GroupCog` if its
