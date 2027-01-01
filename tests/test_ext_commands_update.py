@@ -24,17 +24,20 @@ DEALINGS IN THE SOFTWARE.
 
 from __future__ import annotations
 
-from unittest.mock import Mock
-
 import discord
 from discord.ext import commands
 from discord.ext.commands.view import StringView
 import pytest
 
+from fakes import payloads
+from fakes.messages import MessageStore
+
 
 def make_context(text: str = '') -> commands.Context:
     bot = commands.Bot('!', intents=discord.Intents.none())
-    return commands.Context(message=Mock(), bot=bot, view=StringView(text), prefix='!', invoked_with='test')
+    data = MessageStore().write({'content': f'!test {text}'}, 1_700_000_000, '30', author=payloads.user(1))
+    message = discord.Message(state=bot._connection, channel=bot.get_partial_messageable(30), data=data)
+    return commands.Context(message=message, bot=bot, view=StringView(text), prefix='!', invoked_with='test')
 
 
 def refuse(ctx: commands.Context) -> bool:
