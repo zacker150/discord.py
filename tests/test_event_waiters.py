@@ -179,3 +179,62 @@ async def test_result(bot, args, result):
     await settle()
     bot.dispatch('pong', *args)
     assert await waiting == result
+
+
+# NestedEvent: a check dispatches the event that it is checking. Waiters were removed by indexes that were out of date
+
+
+@with_bot
+async def test_event_inside_of_a_check(bot):
+    def check(number):
+        if number == 1:
+            bot.dispatch('ping', 2)
+        return number == 4
+
+    second, first = bot.wait(lambda number: number == 2), bot.wait(lambda number: number == 1)
+    nesting, also_first = bot.wait(check), bot.wait(lambda number: number == 1)
+    await settle()
+    bot.dispatch('ping', 1)
+    assert [await ends(task) for task in (second, first, also_first)] == [2, 1, 1]
+    bot.dispatch('ping', 3)
+    bot.dispatch('ping', 4)
+    assert await ends(nesting) == 4
+    assert bot.handled == [2, 1, 3, 4]
+
+
+@with_bot
+async def test_every_wait_ends_inside_of_a_check(bot):
+    def check(number):
+        if number == 1:
+            bot.dispatch('ping', 2)
+            late.append(bot.wait())
+        return True
+
+    late = []
+    nesting, other = bot.wait(check), bot.wait()
+    await settle()
+    bot.dispatch('ping', 1)
+    assert [await ends(nesting), await ends(other)] == [2, 2]
+    bot.dispatch('ping', 3)
+    assert await ends(late[0]) == 3
+    assert bot.handled == [2, 1, 3]
+
+
+# JoinsEvent: a check calls wait_for(). The new wait got the event from before it
+
+
+@with_bot
+async def test_wait_that_starts_inside_of_a_check(bot):
+    def check(number):
+        if not late:
+            late.append(bot.wait())
+        return False
+
+    late = []
+    waiting = bot.wait(check)
+    await settle()
+    bot.dispatch('ping', 1)
+    await settle()
+    bot.dispatch('ping', 2)
+    assert await ends(late[0]) == 2
+    assert not waiting.done()
