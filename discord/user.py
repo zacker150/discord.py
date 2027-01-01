@@ -81,6 +81,7 @@ class BaseUser(_UserTag):
         '_avatar_decoration_data',
         '_primary_guild',
         '_collectibles',
+        '_heard',
     )
 
     if TYPE_CHECKING:
@@ -98,9 +99,11 @@ class BaseUser(_UserTag):
         _avatar_decoration_data: Optional[AvatarDecorationData]
         _primary_guild: Optional[PrimaryGuildPayload]
         _collectibles: Optional[UserCollectiblesPayload]
+        _heard: int
 
     def __init__(self, *, state: ConnectionState, data: Union[UserPayload, PartialUserPayload]) -> None:
         self._state = state
+        self._heard = 0  # The last request for members that was sent before an event had this user
         self._update(data)
 
     def __repr__(self) -> str:
@@ -156,6 +159,7 @@ class BaseUser(_UserTag):
         self._avatar_decoration_data = user._avatar_decoration_data
         self._primary_guild = user._primary_guild
         self._collectibles = user._collectibles
+        self._heard = user._heard
 
         return self
 

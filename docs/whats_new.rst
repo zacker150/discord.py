@@ -415,6 +415,9 @@ Cache of servers:
 - Ignore an answer to :meth:`Guild.chunk` that Discord made before the guild was unavailable
   and that arrives afterwards. It brought back members who had left. The library asks again.
   Such an answer to :meth:`Guild.query_members` is still returned, but no longer cached.
+- Use the current name and avatar of a user who joins a guild, or who changed them while the
+  guild was unavailable. If a message or another guild in the cache had the old ones, then
+  they stayed until the next change.
 
 Extensions and cogs:
 
