@@ -25,6 +25,7 @@ DEALINGS IN THE SOFTWARE.
 from __future__ import annotations
 
 from collections.abc import Coroutine
+from types import SimpleNamespace
 from typing import Any, Type
 from unittest.mock import AsyncMock
 
@@ -446,3 +447,47 @@ class TestGroupCog:
         await cog.my_sub_group.my_sub_group_command._invoke_error_handlers(mock_interaction, error)  # type: ignore
         mock_on_sub_group_error_handler.assert_awaited_once_with(cog.my_sub_group, mock_interaction, error)
         on_error.assert_awaited_once_with(cog, mock_interaction, error)
+
+
+@pytest.mark.asyncio
+async def test_checks_of_a_cog_run_in_the_order_of_their_decorators():
+    ran = []
+
+    def check(name: str) -> Any:
+        async def predicate(ctx: Any) -> bool:
+            ran.append(name)
+            return True
+
+        return commands.check(predicate)
+
+    class Ordered(commands.Cog):
+        @commands.command()
+        @check('upper')
+        @check('lower')
+        async def command(self, ctx): ...
+
+        @commands.group()
+        @check('upper')
+        @check('lower')
+        async def group(self, ctx): ...
+
+        @group.command()
+        @check('upper')
+        @check('lower')
+        async def subcommand(self, ctx): ...
+
+    bot = commands.Bot('!', intents=discord.Intents.none())
+    ctx: Any = SimpleNamespace(bot=bot, command=None)
+
+    async def orders(cog: commands.Cog) -> Any:
+        found = {}
+        for command in cog.walk_commands():
+            ran.clear()
+            assert await command.can_run(ctx)
+            found[command.qualified_name] = ran.copy()
+        return found
+
+    expected = dict.fromkeys(['command', 'group', 'group subcommand'], ['upper', 'lower'])
+    assert await orders(first := Ordered()) == expected
+    assert await orders(Ordered()) == expected
+    assert await orders(first) == expected  # the second instance changes nothing for it

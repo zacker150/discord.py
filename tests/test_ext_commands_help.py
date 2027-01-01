@@ -659,3 +659,51 @@ async def test_help_inside_help_has_a_copy_of_its_own():
     await bot.use(ONE)
     assert len(ran) == 2 and ran[0] is not ran[1]
     assert len(handled) == 1 and handled[0] is ran[0]
+
+
+# CheckOrder
+
+
+@pytest.mark.parametrize('uses', [0, 1])
+@pytest.mark.asyncio
+async def test_both_checks_run_while_another_user_asks(uses):
+    gate, ran = Gate(), []
+
+    async def first(ctx):
+        ran.append(('first', ctx.channel.id))
+        return await gate(ctx) if ctx.bot.ready else True
+
+    async def second(ctx):
+        ran.append(('second', ctx.channel.id))
+        return True
+
+    class Help(commands.DefaultHelpCommand):
+        @commands.check(first)
+        @commands.check(second)
+        async def command_callback(self, ctx, /, *, command=None):
+            await super().command_callback(ctx, command=command)
+
+    bot: Any = await logged_in(Help(verify_checks=False))
+    bot.ready = False
+    for _ in range(uses):
+        await bot.use(TWO)
+    bot.ready = True
+    ran.clear()
+    await while_one_waits(bot, gate, lambda: bot.use(TWO))
+    assert ran == [('first', ONE), ('first', TWO), ('second', TWO), ('second', ONE)]
+
+
+@pytest.mark.asyncio
+async def test_commands_with_one_callback_keep_the_order_of_checks():
+    async def callback(ctx): ...
+
+    def first(ctx): ...
+
+    def second(ctx): ...
+
+    for check in (second, first):  # decorators apply from the bottom up
+        commands.check(check)(callback)
+    one, two = commands.Command(callback), commands.Command(callback)
+    assert one.checks == two.checks == [first, second]
+    two.add_check(first)
+    assert one.checks == [first, second]
