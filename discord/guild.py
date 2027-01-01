@@ -513,7 +513,7 @@ class Guild(Hashable):
                 # Discord may have made the answer before an event that came first. Members share their user, so it can be one
                 # about another guild.
                 if cached._user._heard < request:
-                    cached._update_inner_user(payload['user'])
+                    cached._update_inner_user({**payload['user'], **cached._user._get_heard(request)})  # type: ignore # It has the same keys
         if complete:
             for user_id in self._unconfirmed:
                 del self._members[user_id]

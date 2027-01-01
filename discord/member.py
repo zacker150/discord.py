@@ -34,7 +34,7 @@ import discord.abc
 from . import utils
 from .asset import Asset
 from .utils import MISSING
-from .user import BaseUser, ClientUser, User, _UserTag
+from .user import PROFILE, BaseUser, ClientUser, User, _UserTag
 from .permissions import Permissions
 from .enums import Status
 from .errors import ClientException
@@ -458,7 +458,9 @@ class Member(discord.abc.Messageable, _UserTag):
         self.client_status = raw.client_status
 
         if len(user) > 1:
-            return self._update_inner_user(user)
+            # Discord may send only what changed
+            known = {field: getattr(self._user, name) for field, name in PROFILE.items()}
+            return self._update_inner_user({**known, **user})  # type: ignore # It has the same keys
 
     def _update_inner_user(self, user: UserPayload) -> Optional[Tuple[User, User]]:
         u = self._user
