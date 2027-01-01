@@ -1011,6 +1011,8 @@ class VoiceConnectionState:
                 # Nothing of ours is on its way, so these servers came without a new channel.
                 self._events.note_server_changes()
 
+        loop = asyncio.get_running_loop()
+        deadline = None if timeout is None else loop.time() + timeout
         self._requested_channel_id = channel.id
         self._move = move = Object(channel.id)
         try:
@@ -1021,11 +1023,14 @@ class VoiceConnectionState:
                 # Discord answers as it does when somebody else moves us, so that's how we follow. Until then we stay
                 # connected.
                 try:
-                    await self.voice_client.channel.guild.change_voice_state(channel=channel)
+                    # If we send too much, the request waits for up to a minute before it goes out.
+                    async with time_limit(timeout):
+                        await self.voice_client.channel.guild.change_voice_state(channel=channel)
                 except BaseException:
                     self._requested_channel_id = 0
                     raise
-            await self._wait_until(lambda: self._closed or self._connected_to(channel), timeout=timeout)
+            left = None if deadline is None else deadline - loop.time()
+            await self._wait_until(lambda: self._closed or self._connected_to(channel), timeout=left)
         finally:
             if self._move is move:
                 self._move = None

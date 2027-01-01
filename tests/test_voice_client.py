@@ -2337,6 +2337,48 @@ async def test_a_kick_ends_the_player():
         assert ended == ['player']
 
 
+# --- deadline -------------------------------------------------------------------
+
+
+async def listen(discord, seconds):
+    """Time passes in a call that works. After 30 seconds of silence, the client would reconnect."""
+    for _ in range(seconds // 10):
+        await send_numbered(discord)
+        await asyncio.sleep(10)
+
+
+@pytest.mark.parametrize('waits', [3, 60])
+@fake_clock
+async def test_a_move_keeps_its_timeout_while_it_waits_for_the_send_limit(waits):
+    async with Discord() as discord:
+        loop = asyncio.get_running_loop()
+        vc = await discord.a.connect(timeout=5)
+        discord.use_up_rate_limit(waits)
+        discord.full = True  # So that Discord doesn't answer, if it gets the request at all.
+        started, sent = loop.time(), len(discord.ops)
+        assert isinstance(await outcome(vc.move_to(discord.b, timeout=5)), asyncio.TimeoutError)
+        assert loop.time() - started == pytest.approx(5)
+        discord.full = False
+        await listen(discord, 120)
+        # Nobody waits for that move any more, so a request that hasn't gone out never does.
+        assert discord.ops[sent:] == ([B] if waits < 5 else []) and discord.served(vc) and vc.channel.id == A
+        await works(discord, vc, A)
+
+
+@pytest.mark.parametrize('timeout', [None, 90])
+@fake_clock
+async def test_a_move_with_enough_time_waits_for_the_send_limit(timeout):
+    async with Discord() as discord:
+        vc = await discord.a.connect(timeout=5)
+        discord.use_up_rate_limit()
+        moving = asyncio.ensure_future(outcome(vc.move_to(discord.b, timeout=timeout)))
+        await listen(discord, 50)
+        assert not moving.done() and discord.ops == [A]
+        await listen(discord, 20)
+        assert moving.done() and await moving is None
+        await works(discord, vc, B)
+
+
 # --- Other orders and errors ----------------------------------------------------
 
 

@@ -829,6 +829,9 @@ Voice:
 - End the sockets and threads of a voice client in :meth:`Client.close` even if the client is
   already disconnecting, and still waits until it may send or for the voice server to close.
   They could stay for another minute.
+- Behavior change: :meth:`VoiceClient.move_to` raises :exc:`asyncio.TimeoutError` in time while
+  the client has to wait until it may send, and then doesn't send its request. It took up to
+  a minute longer, and the client was moved after that.
 
 Scheduled events:
 
