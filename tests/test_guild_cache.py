@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import random
 import time
 
 import pytest
@@ -919,3 +920,220 @@ async def test_answer_is_newer_than_an_event_from_before_the_send():
         w.answer([BOT, member(2, 'new'), 3])
         await task
         assert w.guild.chunked and w.client.get_user(2).name == 'new'
+
+
+# PartialUser: a presence update with only some fields of the user raises KeyError
+
+
+FIELDS = {
+    'username': ('name', 'new'),
+    'discriminator': ('discriminator', '1234'),
+    'global_name': ('global_name', 'New'),
+    'avatar': ('_avatar', 'a' * 32),
+    'public_flags': ('_public_flags', 64),
+    'avatar_decoration_data': ('_avatar_decoration_data', {'asset': 'b' * 32, 'sku_id': '5'}),
+    'primary_guild': ('_primary_guild', {'identity_guild_id': '5', 'identity_enabled': True, 'tag': 'T', 'badge': 'c'}),
+}
+
+
+@pytest.mark.parametrize('field', FIELDS)
+@fake_clock
+async def test_presence_with_one_field_of_the_user(field):
+    attribute, new = FIELDS[field]
+    async with world() as w:
+        old = {
+            **{key: value for key, (_, value) in FIELDS.items()},
+            'username': 'old',
+            'discriminator': '1',
+            'global_name': None,
+            'avatar': None,
+            'public_flags': 1,
+        }
+        w.create([BOT, p.member(2, user=p.user(2, **{**old, **({field: None} if field in ('avatar_decoration_data', 'primary_guild') else {})}))])
+        user = w.client.get_user(2)
+        before = {name: getattr(user, name) for name, _ in FIELDS.values()}
+        w.events.clear()
+        w.send('PRESENCE_UPDATE', **presence(2, {field: new}))
+        assert {name: getattr(user, name) for name, _ in FIELDS.values()} == {**before, attribute: new}
+        assert w.names() == ['user_update', 'presence_update']
+        assert getattr(w.events[0][1], attribute) == before[attribute] and w.events[0][2] is user
+        assert w.guild.get_member(2).status is discord.Status.online
+
+
+@fake_clock
+async def test_presence_can_take_the_avatar_away():
+    async with world() as w:
+        w.create([BOT, p.member(2, user=p.user(2, avatar='a' * 32))])
+        w.send('PRESENCE_UPDATE', **presence(2, {'avatar': None}))
+        assert w.guild.get_member(2).avatar is None and w.guild.get_member(2).name == 'user'
+
+
+@fake_clock
+async def test_answer_does_not_undo_what_two_presences_have_said():
+    async with world() as w:
+        w.create([BOT, 2, 3])
+        w.outage()
+        w.create([BOT], count=3)
+        task = await w.request()
+        w.send('PRESENCE_UPDATE', **presence(2, {'username': 'newest'}))
+        w.send('PRESENCE_UPDATE', **presence(2, {'avatar': 'a' * 32}))
+        w.answer([BOT, member(2, 'older'), 3])
+        await task
+        user = w.client.get_user(2)
+        assert user.name == 'newest' and user._avatar == 'a' * 32
+
+
+class Discord:
+    """Three guilds with the same members. An answer has what was true at some time since the request was sent."""
+
+    guilds, users = (10, 11, 12), (2, 3, 4)
+
+    def __init__(self, w, rng):
+        self.w, self.rng, self.count = w, rng, 0
+        self.now = {user: self.profile() for user in self.users}
+        self.sent = {}  # By guild: the nonce of the last request, and who was what since
+        self.heard = []  # Which fields of which user an event had
+        self.old = []  # Answers to requests that were sent again
+        self.broken = False
+        w.state._get_websocket = self.get_websocket
+        self.connect()
+
+    def get_websocket(self, *args, **kwargs):
+        return self.connection
+
+    def connect(self):
+        self.connection = contextlib.nullcontext()  # Any new object
+        self.connection.wait_for_room, self.connection.count_background = self.w.wait_for_room, self.w.count_background
+        self.connection.request_chunks, self.broken = self.request_chunks, False
+
+    async def request_chunks(self, guild_id, *args, nonce, **kwargs):
+        await asyncio.sleep(self.rng.choice([0, 0, 20]))  # For the rate limit
+        if self.broken:
+            raise ConnectionResetError
+        if guild_id in self.sent:
+            self.old.append((guild_id, self.sent[guild_id]))
+        self.sent[guild_id] = nonce, len(self.heard), [dict(self.now)]
+
+    def profile(self):
+        n = self.count
+        guild = {'identity_guild_id': str(n), 'identity_enabled': True, 'tag': 'T', 'badge': 'c'}
+        decoration = {'asset': 'b' * 32, 'sku_id': str(n)}
+        values = str(n), f'{n:04}', f'G{n}', f'{n:032}', n, decoration, guild
+        return dict(zip(FIELDS, values))
+
+    def user(self, id, data=None):
+        return p.user(id, **(data or self.now[id]))
+
+    def change(self, user):
+        self.count += 1
+        fields = self.rng.sample([*FIELDS], self.rng.randint(1, len(FIELDS)))
+        new = self.profile()
+        self.now[user] = {**self.now[user], **{field: new[field] for field in fields}}
+        for _, _, history in self.sent.values():
+            history.append(dict(self.now))
+        return fields
+
+    def create(self, guild, *users):
+        known = self.w.client.get_guild(guild)
+        members = [member(BOT), *({**member(user), 'user': self.user(user)} for user in users)]
+        self.w.send('GUILD_CREATE', **p.guild(guild, unavailable=False, members=members, member_count=4))
+        if known is not None:
+            self.heard += [(user, {*FIELDS}) for user in users]
+
+    def event(self):
+        rng, guild, user = self.rng, self.rng.choice(self.guilds), self.rng.choice(self.users)
+        fields = self.change(user)
+        cached = self.w.client.get_guild(guild)
+        if cached is None or rng.random() < 0.3:
+            return  # The bot doesn't hear of it
+        name = rng.choice(['fields', 'presence', 'GUILD_MEMBER_UPDATE', 'GUILD_MEMBER_ADD'])
+        if name == 'presence':
+            self.w.send('PRESENCE_UPDATE', **presence(user, guild_id=str(guild)))
+        elif name == 'fields':
+            if cached.get_member(user) is not None:
+                self.heard.append((user, {*fields}))
+            new = {field: self.now[user][field] for field in fields}
+            self.w.send('PRESENCE_UPDATE', **presence(user, new, guild_id=str(guild)))
+        else:
+            data = {**member(user), 'user': self.user(user), 'guild_id': str(guild)}
+            if name == 'GUILD_MEMBER_ADD':
+                self.w.send('GUILD_MEMBER_REMOVE', user=self.user(user), guild_id=str(guild))
+            else:
+                data.update(avatar=None, banner=None)
+            self.w.send(name, **data)
+            self.heard.append((user, {*FIELDS}))
+
+    def answer(self):
+        if self.old and self.rng.random() < 0.3:
+            guild, (nonce, since, history) = self.old.pop()
+        elif self.sent:
+            guild = self.rng.choice([*self.sent])
+            nonce, since, history = self.sent.pop(guild)
+        else:
+            return
+        cached, requests, state = self.w.client.get_guild(guild), self.w.state._chunk_requests, self.rng.choice(history)
+        counts = guild in requests and requests[guild].nonce == nonce
+        users = {user: self.w.client.get_user(user) for user in self.users}
+        expected = {user: users[user] and self.fields(users[user]) for user in self.users}
+        for user in cached._unconfirmed if counts else ():
+            heard = set().union(*(fields for id, fields in self.heard[since:] if id == user))
+            expected[user].update({field: state[user][field] for field in FIELDS if field not in heard})
+        members = [member(BOT), *({**member(user), 'user': self.user(user, state[user])} for user in self.users)]
+        data = dict(guild_id=str(guild), members=members, chunk_index=0, chunk_count=1, nonce=nonce)
+        self.w.send('GUILD_MEMBERS_CHUNK', **data)
+        for user, fields in expected.items():
+            assert fields is None or self.fields(users[user]) == fields
+        return counts and cached.chunked
+
+    @staticmethod
+    def fields(user):
+        return {field: getattr(user, attribute) for field, (attribute, _) in FIELDS.items()}
+
+
+@pytest.mark.parametrize('seed', range(20))
+@fake_clock
+async def test_answers_against_events_in_random_order(seed, caplog):
+    """An answer changes a user only in what no event has said since the request for it was sent."""
+    caplog.set_level('ERROR')
+    rng = random.Random(seed)
+    async with world(chunk_guilds_at_startup=True, intents=NO_PRESENCES) as w:
+        discord_side, tasks, answered = Discord(w, rng), [], 0
+        w.ready(Discord.guilds)
+        for guild in Discord.guilds:
+            discord_side.create(guild, *Discord.users)
+        await asyncio.sleep(10)
+        for _ in range(250):
+            guild = rng.choice(Discord.guilds)
+            what = rng.choice(['event'] * 6 + ['answer'] * 4 + ['outage'] * 3 + 'chunk cancel drop fail removed session clear'.split())
+            if what == 'event':
+                discord_side.event()
+            elif what == 'answer':
+                answered += bool(discord_side.answer())
+            elif what == 'outage':
+                if w.client.get_guild(guild) is not None:
+                    w.send('GUILD_DELETE', id=str(guild), unavailable=True)
+                discord_side.create(guild, *rng.sample(Discord.users, rng.randint(0, 2)))
+            elif what == 'chunk' and w.client.get_guild(guild) is not None:
+                tasks.append(asyncio.create_task(w.client.get_guild(guild).chunk()))
+            elif what == 'cancel' and tasks:
+                rng.choice(tasks).cancel()
+            elif what == 'fail':
+                discord_side.broken = True
+            elif what == 'drop':
+                discord_side.connect()
+                w.send('RESUMED')
+            elif what == 'removed' and w.client.get_guild(guild) is not None:
+                w.send('GUILD_DELETE', id=str(guild))
+            elif what in ('session', 'clear') and rng.random() < 0.3:
+                if what == 'clear':
+                    w.client.clear()
+                discord_side.connect()
+                w.ready(Discord.guilds)
+                for guild in Discord.guilds:
+                    discord_side.create(guild, *Discord.users)
+                await asyncio.sleep(10)
+            await asyncio.sleep(rng.choice([0, 0, 1, 31]))
+        assert answered > 5
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)

@@ -24,7 +24,7 @@ DEALINGS IN THE SOFTWARE.
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, TYPE_CHECKING, Union
+from typing import Any, Dict, List, Mapping, Optional, TYPE_CHECKING, Union
 
 import discord.abc
 from .asset import Asset
@@ -60,6 +60,18 @@ __all__ = (
 )
 
 
+# The fields of a user that events about members can change, and where BaseUser has them
+PROFILE = {
+    'username': 'name',
+    'discriminator': 'discriminator',
+    'avatar': '_avatar',
+    'global_name': 'global_name',
+    'public_flags': '_public_flags',
+    'avatar_decoration_data': '_avatar_decoration_data',
+    'primary_guild': '_primary_guild',
+}
+
+
 class _UserTag:
     __slots__ = ()
     id: int
@@ -82,6 +94,7 @@ class BaseUser(_UserTag):
         '_primary_guild',
         '_collectibles',
         '_heard',
+        '_heard_fields',
     )
 
     if TYPE_CHECKING:
@@ -100,10 +113,12 @@ class BaseUser(_UserTag):
         _primary_guild: Optional[PrimaryGuildPayload]
         _collectibles: Optional[UserCollectiblesPayload]
         _heard: int
+        _heard_fields: Optional[Dict[str, int]]
 
     def __init__(self, *, state: ConnectionState, data: Union[UserPayload, PartialUserPayload]) -> None:
         self._state = state
         self._heard = 0  # The last request for members that was sent before an event had this user
+        self._heard_fields = None  # The same for events that had only some fields
         self._update(data)
 
     def __repr__(self) -> str:
@@ -141,6 +156,24 @@ class BaseUser(_UserTag):
         self._primary_guild = data.get('primary_guild', None)
         self._collectibles = data.get('collectibles', None)
 
+    def _hear(self, request: int, user: Optional[Mapping[str, Any]] = None) -> None:
+        """After this request for members was sent, an event had the whole user, or only these fields.
+
+        The answers to it and to those before it can be older.
+        """
+        if user is None or PROFILE.keys() <= user.keys():
+            self._heard = request
+            self._heard_fields = None
+        else:
+            self._heard_fields = {**(self._heard_fields or {}), **dict.fromkeys(user, request)}
+
+    def _get_heard(self, request: int) -> Dict[str, Any]:
+        """What events with only some fields have said since this request was sent."""
+        fields = self._heard_fields
+        if fields is None:
+            return {}
+        return {field: getattr(self, name) for field, name in PROFILE.items() if fields.get(field, 0) >= request}
+
     @classmethod
     def _copy(cls, user: Self) -> Self:
         self = cls.__new__(cls)  # bypass __init__
@@ -160,6 +193,7 @@ class BaseUser(_UserTag):
         self._primary_guild = user._primary_guild
         self._collectibles = user._collectibles
         self._heard = user._heard
+        self._heard_fields = user._heard_fields
 
         return self
 

@@ -460,7 +460,7 @@ class ConnectionState(Generic[ClientT]):
 
     def _update_user(self, member: Member, user: UserPayload) -> Optional[Tuple[User, User]]:
         """For an event with the whole user. The answers to requests that were sent before it may be older."""
-        member._user._heard = self._last_request
+        member._user._hear(self._last_request)
         return member._update_inner_user(user)
 
     def clear_chunk_requests(self, shard_id: int | None) -> None:
@@ -1106,8 +1106,8 @@ class ConnectionState(Generic[ClientT]):
         else:
             old_member = Member._copy(member)
             user_update = member._presence_update(raw=raw, user=data['user'])
-            if len(data['user']) > 1:  # Most have only the ID
-                member._user._heard = self._last_request
+            if len(data['user']) > 1 and self._chunk_requests:  # Most have only the ID
+                member._user._hear(self._last_request, data['user'])
 
         if received is not None:
             received_update = received._presence_update(raw=raw, user=data['user'])

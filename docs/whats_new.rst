@@ -400,6 +400,8 @@ Cache of servers:
 - Use the current name and avatar of a user who joins a guild, or who changed them while the
   guild was unavailable. If a message or another guild in the cache had the old ones, then
   they stayed until the next change.
+- Call :func:`on_presence_update` and :func:`on_user_update` if Discord sends only those
+  details of the user that changed. It raised a :exc:`KeyError`.
 
 Extensions and cogs:
 
