@@ -309,14 +309,13 @@ def mentions(message, allowed, defaults, refresh, reply_author):
         message['mention_everyone'] = 'everyone' in parse and any(re.search(r'@(?:everyone|here)\b', text) for text in texts)
 
 
-def attachments(data, previous, files, new_id, at, voice, limit, append):
+def attachments(data, previous, files, new_id, at, voice, limit):
     existing = {a['id']: deepcopy(a) for a in previous}
     pending = dict(files or {})
     if 'attachments' in data:
         meta = data['attachments']
     else:
-        meta = [{'id': i} for i in existing] if append else []
-        meta.extend({'id': i} for i in pending)
+        meta = [{'id': i} for i in pending]  # Discord removes the files from before
     check(isinstance(meta, list), 'Invalid attachments')
     check(max(len(meta), len(pending)) <= 10, 'Too many attachments', 30015)
     result = []
@@ -452,8 +451,7 @@ class Source:
 class MessageStore:
     """Store serialized messages, with source defaults, suppressed embeds and the uploads of V2 messages kept separately."""
 
-    def __init__(self, *, append_files=False, ids=None):
-        self.append_files = append_files
+    def __init__(self, *, ids=None):
         self.ids = Ids() if ids is None else ids
         self.messages: dict[str, dict] = {}
         self.sources: dict[str, Source] = {}
@@ -512,7 +510,6 @@ class MessageStore:
             if 'attachments' in data and data['attachments'] is None:
                 data['attachments'] = []
             check(channel == previous['channel_id'], 'Unknown message', 10008, 404)
-        append = incoming or self.append_files
         flags = data.get('flags', 0)
         check(type(flags) is int, 'Invalid flags')
         if mask is None:
@@ -526,7 +523,7 @@ class MessageStore:
             msg['embeds'] = deepcopy(source.embeds)
             if previous['flags'] & V2:
                 # Uploads replace the old files, which Discord doesn't find then, even if the edit lists their IDs
-                msg['attachments'] = [] if files and not append else deepcopy(source.uploads)
+                msg['attachments'] = [] if files else deepcopy(source.uploads)
             if 'flags' in data:
                 msg['flags'] = (msg['flags'] & ~4) | (flags & (4 | V2))
             msg['flags'] &= ~LOADING
@@ -588,7 +585,7 @@ class MessageStore:
         embeds(msg['embeds'])
         if files or 'attachments' in data:
             msg['attachments'] = attachments(
-                data, msg['attachments'], files, new_id, at, msg['flags'] & VOICE, limit, append
+                data, msg['attachments'], files, new_id, at, msg['flags'] & VOICE, limit
             )
         other = ('content', 'embeds', 'poll', 'sticker_items')
         if msg['flags'] & VOICE:

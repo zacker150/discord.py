@@ -1131,38 +1131,37 @@ def test_message_store_boundary():
 
 
 def test_edit_fields_and_uploads():
-    for append in (True, False):
-        for channel in (True, False):
-            with Interactions(append_files=append) as api:
-                files = {'0': ('a', b'abc')}
-                data = dict(content='old', embeds=[dict(title='x')], components=[ROW], flags=4)
-                if channel:
-                    msg = send(api, 'POST', CHANNEL, data, files=files)
-                    path = CHANNEL + '/' + msg['id']
-                else:
-                    cb, _, path = paths(api.deliver(lambda: 0))
-                    send(api, 'POST', cb, dict(type=4, data=data), 204, files=files)
-                    msg = send(api, 'GET', path)
-                newer = send(api, 'PATCH', path, {}, files={'0': ('b', b'1234')})
-                assert [a['filename'] for a in newer['attachments']] == (['a', 'b'] if append else ['b'])
-                retained = newer['attachments'][-1]
-                send(api, 'PATCH', path, dict(attachments=[retained, retained]), 400, 50035)
-                assert send(api, 'GET', path) == newer
-                cleared = send(
-                    api,
-                    'PATCH',
-                    path,
-                    dict(content=None, flags=None, allowed_mentions=None, embeds=None, components=None, poll=None),
-                )
-                assert (
-                    cleared['flags'] == 0 and cleared['content'] == '' and cleared['embeds'] == cleared['components'] == []
-                )
-                assert cleared['attachments'] == newer['attachments']
-                assert send(api, 'PATCH', path, dict(content='new', attachments=None))['attachments'] == []
-                send(api, 'PATCH', path, dict(sticker_ids=['1']), 400, 50035)
-                # A message with a file can become a V2 message
-                body = dict(content=None, flags=32768, components=[dict(type=13, file=dict(url='attachment://a'))])
-                assert send(api, 'PATCH', path, body, files=files)['components'][0]['size'] == len(files['0'][1])
+    for channel in (True, False):
+        with Interactions() as api:
+            files = {'0': ('a', b'abc')}
+            data = dict(content='old', embeds=[dict(title='x')], components=[ROW], flags=4)
+            if channel:
+                msg = send(api, 'POST', CHANNEL, data, files=files)
+                path = CHANNEL + '/' + msg['id']
+            else:
+                cb, _, path = paths(api.deliver(lambda: 0))
+                send(api, 'POST', cb, dict(type=4, data=data), 204, files=files)
+                msg = send(api, 'GET', path)
+            newer = send(api, 'PATCH', path, {}, files={'0': ('b', b'1234')})
+            assert [a['filename'] for a in newer['attachments']] == ['b']
+            retained = newer['attachments'][-1]
+            send(api, 'PATCH', path, dict(attachments=[retained, retained]), 400, 50035)
+            assert send(api, 'GET', path) == newer
+            cleared = send(
+                api,
+                'PATCH',
+                path,
+                dict(content=None, flags=None, allowed_mentions=None, embeds=None, components=None, poll=None),
+            )
+            assert (
+                cleared['flags'] == 0 and cleared['content'] == '' and cleared['embeds'] == cleared['components'] == []
+            )
+            assert cleared['attachments'] == newer['attachments']
+            assert send(api, 'PATCH', path, dict(content='new', attachments=None))['attachments'] == []
+            send(api, 'PATCH', path, dict(sticker_ids=['1']), 400, 50035)
+            # A message with a file can become a V2 message
+            body = dict(content=None, flags=32768, components=[dict(type=13, file=dict(url='attachment://a'))])
+            assert send(api, 'PATCH', path, body, files=files)['components'][0]['size'] == len(files['0'][1])
 
 
 def test_mention_sources():

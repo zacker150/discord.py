@@ -282,8 +282,11 @@ Cached messages, threads and events:
 - Keep the tags of earlier calls in :meth:`Thread.add_tags`, :meth:`Thread.remove_tags`
   and :meth:`ForumChannel.create_tag`. Two calls in a row could undo each other, because
   Discord's update of the first one hadn't arrived yet.
-- Behavior change: these methods fetch the current tags first, which is one more request.
-  Calls for the same thread or forum wait for each other.
+- Keep the files of earlier calls in :meth:`Message.add_files` and
+  :meth:`Message.remove_attachments`, also for messages of webhooks and interactions. A
+  second call on the same object removed the files that the first one had added.
+- Behavior change: the methods for tags and files fetch the current ones first, which is one
+  more request. Calls for the same thread, forum or message wait for each other.
 
 Images and videos:
 

@@ -276,7 +276,6 @@ class Interactions:
         global_daily_limit=False,
         accept_null_contexts=True,
         ignore_guild_contexts=True,
-        append_files=True,
         allow_blank_optional=True,
         use_deleted_snapshot=False,
         locale=None,
@@ -309,7 +308,7 @@ class Interactions:
         self.pre_ack_code = pre_ack_code
         self.post_after_delete = post_after_delete
         self.channel_contexts = channel_contexts or {}
-        self.store = MessageStore(append_files=append_files, ids=ids)
+        self.store = MessageStore(ids=ids)
         self.ids = self.store.ids
         self.allow_blank_optional = allow_blank_optional
         self.use_deleted_snapshot = use_deleted_snapshot

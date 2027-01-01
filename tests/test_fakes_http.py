@@ -382,11 +382,14 @@ def test_attachments():
         attachment = sent['attachments'][0]
         assert attachment['size'] == 3 and attachment['filename'] == 'a.txt' and attachment['description'] == 'sample'
         path = HOOK + '/messages/' + sent['id']
-        appended = call(rest, path, 'PATCH', {}, files={'1': ('b.txt', b'b')})[2]['attachments']
-        assert appended[0] == attachment and [a['filename'] for a in appended] == ['a.txt', 'b.txt']
+        kept = {'attachments': [{'id': attachment['id']}, {'id': 1}]}
+        both = call(rest, path, 'PATCH', kept, files={'1': ('b.txt', b'b')})[2]['attachments']
+        assert both[0] == attachment and [a['filename'] for a in both] == ['a.txt', 'b.txt']
         edit = {'attachments': [{'id': attachment['id'], 'description': 'updated', 'is_spoiler': True}, {'id': 1}]}
         attachments = call(rest, path, 'PATCH', edit, files={'1': ('b.txt', b'1')})[2]['attachments']
         assert attachments[0]['flags'] == 8 and attachments[0]['description'] == 'updated' and attachments[1]['size'] == 1
+        replaced = call(rest, path, 'PATCH', {}, files={'1': ('c.txt', b'c')})[2]['attachments']
+        assert [a['filename'] for a in replaced] == ['c.txt']
         assert not call(rest, path, 'PATCH', {'attachments': []})[2]['attachments']
 
 

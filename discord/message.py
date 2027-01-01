@@ -50,6 +50,7 @@ from .asset import Asset
 from .reaction import Reaction
 from .emoji import Emoji
 from .partial_emoji import PartialEmoji
+from .errors import Forbidden
 from .enums import InteractionType, MessageReferenceType, MessageType, ChannelType, try_enum
 from .components import _component_factory
 from .embeds import Embed
@@ -3026,6 +3027,18 @@ class Message(PartialMessage, Hashable):
 
         return message
 
+    async def _fetch_current(self) -> Message:
+        return await self.fetch()
+
+    async def _fetch_attachments(self) -> List[Attachment]:
+        # This message doesn't have the last edit until its event arrives, and only a cached one gets events
+        try:
+            message = await self._fetch_current()
+        except Forbidden:
+            # Reading the message can take a permission that editing it doesn't
+            return self.attachments
+        return message.attachments
+
     async def add_files(self, *files: File) -> Message:
         r"""|coro|
 
@@ -3050,7 +3063,8 @@ class Message(PartialMessage, Hashable):
         :class:`Message`
             The newly edited message.
         """
-        return await self.edit(attachments=[*self.attachments, *files])
+        async with utils._edit_turn(self.id):
+            return await self.edit(attachments=[*await self._fetch_attachments(), *files])
 
     async def remove_attachments(self, *attachments: Attachment) -> Message:
         r"""|coro|
@@ -3076,7 +3090,8 @@ class Message(PartialMessage, Hashable):
         :class:`Message`
             The newly edited message.
         """
-        return await self.edit(attachments=[a for a in self.attachments if a not in attachments])
+        async with utils._edit_turn(self.id):
+            return await self.edit(attachments=[a for a in await self._fetch_attachments() if a not in attachments])
 
     def is_forwardable(self) -> bool:
         """:class:`bool`: Whether the message can be forwarded using :meth:`Message.forward`.

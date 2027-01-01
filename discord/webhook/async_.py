@@ -930,6 +930,9 @@ class WebhookMessage(Message):
             thread=self._state._thread,
         )
 
+    async def _fetch_current(self) -> Message:
+        return await self._state._webhook.fetch_message(self.id, thread=self._state._thread)
+
     async def add_files(self, *files: File) -> WebhookMessage:
         r"""|coro|
 
@@ -954,7 +957,8 @@ class WebhookMessage(Message):
         :class:`WebhookMessage`
             The newly edited message.
         """
-        return await self.edit(attachments=[*self.attachments, *files])
+        async with utils._edit_turn(self.id):
+            return await self.edit(attachments=[*await self._fetch_attachments(), *files])
 
     async def remove_attachments(self, *attachments: Attachment) -> WebhookMessage:
         r"""|coro|
@@ -980,7 +984,8 @@ class WebhookMessage(Message):
         :class:`WebhookMessage`
             The newly edited message.
         """
-        return await self.edit(attachments=[a for a in self.attachments if a not in attachments])
+        async with utils._edit_turn(self.id):
+            return await self.edit(attachments=[a for a in await self._fetch_attachments() if a not in attachments])
 
     async def delete(self, *, delay: Optional[float] = None) -> None:
         """|coro|
