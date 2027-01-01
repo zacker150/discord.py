@@ -60,6 +60,7 @@ Line numbers are those of commit `42bdac57`, which has the ten fixes above.
 | --- | --- | --- | --- | --- | --- |
 | `NoMessageId` | A view that a webhook sends is stored without the ID of its message, like a persistent view. A newer view with the same `custom_id` takes its clicks. It also takes those of a persistent view, which gets none any more when the newer one has ended. | `webhook/async_.py:1975` | Send two views with the same fixed `custom_id` through a webhook of the bot, without `wait=True` | `ClickReachesView`, `ViewFollowsMessage`, `PersistentViewKept` | `NoMessageId*` |
 | `LostFormReply` | A user closes a form and opens another one with the same `custom_id`. Discord opens it, but `send_modal` raises, because the answer got lost. The text of the new form goes to the old modal. | `interactions.py:1334` | A lost connection, a server error or a cancelled task at that moment | `LostFormReachesModal` | `LostFormReply` |
+| `ClosedLoop` | A view or modal that is registered again in a new event loop can't be waited for or stopped. Both raise `RuntimeError`, and the view stays in the store. If it times out, `on_timeout` doesn't run. | `ui/view.py:637`, `:719` | The program calls `Client.run` a second time with the same view, and a task called its `wait()` the first time | `WaitTellsTruth`, `OverMeansGone` | `ClosedLoop*` |
 
 `NoMessageId` also happens if Discord's answer to a response has the message but not the field `response_message_id`. Discord
 documents the field as optional and doesn't say when it is missing. Only a fake Discord has done that so far.
@@ -70,6 +71,7 @@ documents the field as optional and doesn't say when it is missing. Only a fake 
   of `Webhook.send` still gets `None` without `wait=True`.
 - `LostFormReply`: store the modal also if `send_modal` raises, unless Discord certainly refused it. If it didn't open
   either, that does no harm: the user did something else after the older form, so they can't have that open any more.
+- `ClosedLoop`: forget a future whose event loop is closed. Nobody can wait for it any more. The same goes for the timer.
 - `CancelledWait`: await `asyncio.shield(future)`.
 - `MadeOutsideLoop`: remember the result in a field. Only `wait()` makes a future. A modal made while no event loop runs
   can be used again: `send_modal` and `Client.add_view` start it again, with a new future. It then also answers other
@@ -202,6 +204,7 @@ because TLC stops at the first error.
 | `Deep` | `ViewStore` | no error | 4,484,716 | 3 min 21 s |
 | `MoreViews` | `ViewStore` | no error | 5,365,178 | 6 min 13 s |
 | `ViewLife` | `ViewLife` | no error | 53,466 | 23 s |
+| `NewEventLoop` | `ViewLife` | no error | 43,586 | 44 s |
 | `ModalStore` | `ModalStore` | no error | 1,820,328 | 38 min 17 s |
 | `MoreModals` | `ModalStore` | no error | 9,859,279 | 13 min 21 s |
 | `ImportedModal` | `ModalStore` | no error | 1,737,478 | 1 h 18 min |
@@ -225,6 +228,8 @@ because TLC stops at the first error.
 | `NoMessageIdUpdates` | `ViewStore` | `ViewFollowsMessage` violated | 462 | 4 s |
 | `NoMessageIdPersistent` | `ViewStore` | `PersistentViewKept` violated | 2,203 | 15 s |
 | `LostFormReply` | `ModalStore` | `LostFormReachesModal` violated | 187 | 12 s |
+| `ClosedLoop` | `ViewLife` | `WaitTellsTruth` violated | 223 | 5 s |
+| `ClosedLoopStop` | `ViewLife` | `OverMeansGone` violated | 1,787 | 4 s |
 | `CancelledWait` | `ViewLife` | `ClickHandled` violated | 2,252 | 2 s |
 | `CancelledWaitOthers` | `ViewLife` | `WaitTellsTruth` violated | 1,125 | 2 s |
 | `CancelledWaitTimeout` | `ViewLife` | `TimesOut` violated | 66,208 | 5 s |
@@ -253,9 +258,9 @@ because TLC stops at the first error.
 | `MutantOneEntry` | `ModalStore` | `SubmissionReachesModal` violated | 3,766 | 5 s |
 
 `Limit*` shows a known limit in the fixed design. `Mutant*` is the fixed design with a mistake made on purpose, for
-properties that no bug here violates. In the configs that pass, every action is taken, with one exception:
+properties that no bug here violates. In the configs that pass, every action is taken, with these exceptions:
 `OldMessages` never sends, because its only message exists from the start. `ModalStore` has no `wait()`; the other modal
-configs do.
+configs do. `ViewLife` has one event loop, and `NewEventLoop` has two.
 
 The bounds: every bug needs at most two views or modals, two messages, three requests and one failure. The configs `Deep`,
 `MoreViews`, `MoreModals` and `ImportedModal` go one step further and find nothing new.
@@ -317,6 +322,7 @@ These stay as they are. The last section of `tests/test_view_store.py` shows mos
   library tries again after a second, and up to four more times.
 - Updates of replies to commands carry the deprecated field `interaction`. The real Discord did that in the check for
   `CommandReplyUntracked`. Replies to clicks didn't carry it, so their views were always found.
+- An event loop ends before the next one starts, and it is closed then, as `asyncio.run` does.
 - Everything runs on one event-loop thread, except that another thread may set `timeout`, with or without a loop of its own.
 
 ## Left out
@@ -324,4 +330,5 @@ These stay as they are. The last section of `tests/test_view_store.py` shows mos
 - `Client.remove_dynamic_items`, classes that share a pattern, and custom `asyncio` task factories. A test in
   `tests/test_view_callbacks.py` adds and removes classes from a callback, with and without `asyncio.eager_task_factory`.
 - What a button's callback does, and whether an interaction was answered. See `specs/interaction-response`.
-- `Client.clear`, which makes a new store. Tests use a modal and a view again after it.
+- `Client.clear` in `ViewStore.tla` and `ModalStore.tla`. It makes a new store. Tests use a modal and a view again after
+  it. After it, a view of the old store gets no clicks until it is added again, and `wait()` goes on waiting.
