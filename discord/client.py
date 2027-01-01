@@ -836,12 +836,35 @@ class Client:
             The websocket connection has been terminated.
         """
 
+        closing = self._closing
+        try:
+            await self._run_gateway(reconnect=reconnect)
+        finally:
+            # Cancelled by run() on Ctrl+C, for example. The cleanups come after that
+            if not closing.started:
+                self._end_gateway()
+
+    def _end_gateway(self) -> None:
+        # Nobody opens another connection. The closing waits for the cleanups, and they can wait for a change of the presence
+        if self.ws is not None:
+            self.ws._presence_limiter.finish()
+
+    async def _close_after_loss(self) -> None:
+        # Bot.close() runs the cleanups of cogs before the client counts as closed
+        self._end_gateway()
+        await self.close()
+
+    async def _run_gateway(self, *, reconnect: bool) -> None:
         backoff = GatewayBackoff()
         ws_params = {
             'initial': True,
             'shard_id': self.shard_id,
         }
         closing = self._closing
+        if self.ws is not None and not closing.started:
+            # An earlier connect() ended without close(). Changes that still wait go on with our connections
+            ws_params['presences'] = self.ws._presence_limiter
+            self.ws._presence_limiter.resume()
 
         def next_attempt(logged_in: bool, resume: bool) -> None:
             if self.ws is None:
@@ -855,6 +878,7 @@ class Client:
                 resume=resume,
                 gateway=self.ws.gateway if logged_in else None,
                 resume_url=self.ws.gateway,
+                presences=self.ws._presence_limiter,
             )
 
         # Not is_closed(): clear() can run before we notice the closing, for example at the end of a pause
@@ -864,6 +888,9 @@ class Client:
                 coro = DiscordWebSocket.from_client(self, **ws_params)
                 ws = self.ws = await asyncio.wait_for(coro, timeout=60.0)
                 ws_params['initial'] = False
+                if closing.started:
+                    # close() didn't know this one if it is the first
+                    ws._presence_limiter.finish()
                 while True:
                     await ws.poll_event()
             except ReconnectWebSocket as e:
@@ -876,7 +903,7 @@ class Client:
                 if closing.started:
                     break
                 if e.lost is not None and not reconnect:
-                    await self.close()
+                    await self._close_after_loss()
                     if e.lost.code == 1000:
                         return
                     raise e.lost from None
@@ -910,7 +937,7 @@ class Client:
                     break
                 logged_in = ws is not None and ws._logged_in
                 if not reconnect:
-                    await self.close()
+                    await self._close_after_loss()
                     if isinstance(exc, ConnectionClosed) and exc.code == 1000:
                         # clean close, don't re-raise this
                         return
@@ -932,7 +959,7 @@ class Client:
                 # regardless and rely on is_closed instead
                 if isinstance(exc, ConnectionClosed):
                     if exc.code != 1000:
-                        await self.close()
+                        await self._close_after_loss()
                         if exc.code == 4014:
                             raise PrivilegedIntentsRequired(exc.shard_id) from None
                         raise
@@ -1001,8 +1028,11 @@ class Client:
             finally:
                 # Each of these can be cancelled, for example when asyncio.run() ends
                 try:
-                    if self.ws is not None and self.ws.open:
-                        await self.ws.close(code=1000)
+                    if self.ws is not None:
+                        # Also while there is no connection, because changes wait for the next one
+                        self.ws._presence_limiter.close()
+                        if self.ws.open:
+                            await self.ws.close(code=1000)
                 finally:
                     try:
                         await self.http.close()
@@ -1014,6 +1044,7 @@ class Client:
                         self.loop = MISSING
 
         self._start_closing()
+        self._end_gateway()
         self._closing_task = asyncio.create_task(_close())
         await asyncio.shield(self._closing_task)
 
@@ -1186,6 +1217,7 @@ class Client:
             self._connection._activity = value.to_dict()  # type: ignore
         else:
             raise TypeError('activity must derive from BaseActivity.')
+        self._connection._given_activity = value
 
     @property
     def status(self) -> Status:
@@ -1206,6 +1238,7 @@ class Client:
             self._connection._status = str(value)
         else:
             raise TypeError('status must derive from Status.')
+        self._connection._given_status = value
 
     @property
     def allowed_mentions(self) -> Optional[AllowedMentions]:
@@ -2358,6 +2391,12 @@ class Client:
             game = discord.Game("with the API")
             await client.change_presence(status=discord.Status.idle, activity=game)
 
+        Discord shows at most 5 changes in 20 seconds. Further ones wait until there is room,
+        which can take about 20 seconds. It takes longer if the bot has sent too many other
+        messages, or if the connection is lost: then the change is sent on the next one. If this
+        is called again meanwhile, only the last change is sent, and the earlier calls return
+        together with the last one.
+
         .. versionchanged:: 2.0
             Removed the ``afk`` keyword-only parameter.
 
@@ -2377,20 +2416,17 @@ class Client:
         ------
         TypeError
             If the ``activity`` parameter is not the proper type.
+        ConnectionResetError
+            The client isn't connected, or was closed before the change could be sent. Or it lost
+            its connection while it was closing or after :meth:`connect` has ended, and doesn't
+            connect again.
         """
 
         if status is None:
-            status_str = 'online'
             status = Status.online
-        elif status is Status.offline:
-            status_str = 'invisible'
-            status = Status.offline
-        else:
-            status_str = str(status)
 
-        ws = self.ws
-        latest = await ws.change_presence(activity=activity, status=status_str)
-        if not latest or ws is not self.ws:
+        latest = await self.ws.change_presence(activity=activity, status=str(status))
+        if not latest:
             # The guilds show a later presence, or belong to a later connection
             return
 

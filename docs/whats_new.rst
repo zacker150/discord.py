@@ -966,6 +966,24 @@ Shards:
 - Keep the newest presence in :attr:`Guild.me` if calls of :meth:`Client.change_presence`
   overlap and the earlier one returns last. It also replaced the presence of a later
   connection.
+- Show the presence of the bot in :attr:`Guild.me` of a guild that arrives later than the
+  presence: after the login, when the bot joins it, or when its outage ends. It had no
+  activity and the status ``offline`` until the next :meth:`Client.change_presence`, also if
+  the client had got an ``activity`` or a ``status`` for the login.
+- Behavior change: after a login without a presence the status of :attr:`Guild.me` is
+  ``online``, no longer ``offline``. With the presences intent Discord sends the presence of
+  the login. The library replaces it with the last one that the bot has sent.
+- Behavior change: send at most 5 changes of the presence in 20 seconds for each shard.
+  Discord ignored more of them without an error, and :attr:`Guild.me` showed a presence that
+  nobody saw. Now :meth:`Client.change_presence` waits, which can take about 20 seconds, or
+  longer if the limit on all messages is used up or the connection is lost. Only the last
+  one of the calls that wait is sent, and the others return together with it. If the client
+  or the shard is closed meanwhile, they raise :exc:`ConnectionResetError`. They also do if
+  the connection is lost while the client closes or after :meth:`Client.connect` has ended,
+  because it doesn't connect again.
+- Behavior change: if calls of :meth:`AutoShardedClient.change_presence` overlap, the last
+  call decides on every shard. An earlier one that took longer at the first shards could
+  replace its presence on the others.
 - Keep the number of shards of a reopened :class:`AutoShardedClient` if a
   :meth:`Client.start` from before :meth:`Client.clear` gets another one from Discord.
   The client could use the wrong shard for a guild, or none.
