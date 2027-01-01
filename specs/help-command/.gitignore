@@ -1,0 +1,5 @@
+states/
+configs/
+graphs/moves.graph
+*_TTrace_*
+__pycache__/
