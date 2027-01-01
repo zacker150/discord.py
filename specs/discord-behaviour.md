@@ -250,11 +250,16 @@ orders, because Discord promises none.
 
 | Where | `edited_timestamp` of one edit | Tries |
 |---|---|---|
-| MESSAGE_UPDATE | `2027-01-01T04:50:44.219214+00:00`, with microseconds | 42 of 42 |
-| GET of the message | `….219000+00:00`, cut off after the milliseconds | 42 of 42 |
-| Copy in a forwarded message (`message_snapshots`), in the reply and in MESSAGE_CREATE | `….219000+00:00` | 2 of 2 |
+| MESSAGE_UPDATE | `2027-01-01T04:50:44.219214+00:00`, with microseconds | 48 of 48 |
+| GET of the message | `….219000+00:00`, cut off after the milliseconds | 48 of 48 |
+| Copy in a forwarded message (`message_snapshots`), in the reply and in MESSAGE_CREATE | `….219000+00:00` | 6 of 6 |
 
-The `timestamp` of a message has only milliseconds in the copy too, and its ID has the same ones (4 of 4).
+The `timestamp` of a message has only milliseconds in the copy too, and its ID has the same ones (12 of 12).
+The same happens to the `timestamp` of an embed. A bot sent one with `.123456`. MESSAGE_CREATE had `.123456`, and the copy `.123000`
+(4 of 4).
+
+The components of a copy aren't the same as those of the message in MESSAGE_CREATE: a message with one button, 4 of 4. Which fields
+differ was not looked at.
 
 **What it means:** cut both times off after the milliseconds before comparing them. Rounding, or allowing a small difference, is
 wrong. **Fakes:** only MESSAGE_UPDATE has the microseconds. The reply to an edit was not measured and has milliseconds there.
