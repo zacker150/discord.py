@@ -5,7 +5,7 @@ its `load()`, installs it and calls `unload()` of the one before it. `CommandTre
 every string and uploads the commands to Discord. `Client.close` calls `unload()` of the installed one.
 
 `load()`, `unload()` and `translate()` are code of the bot. They can take any time, raise, be cancelled, and call the
-library again. This folder holds a TLA+ model of what can happen meanwhile, and the 9 bugs that it shows in the library at
+library again. This folder holds a TLA+ model of what can happen meanwhile, and the 10 bugs that it shows in the library at
 69436263, called the original library here. A pull request of its own fixes each bug.
 
 | File | Content |
@@ -23,8 +23,11 @@ library again. This folder holds a TLA+ model of what can happen meanwhile, and 
 - `set_translator` with each translator, with `None` and with the translator that is installed, several calls at once.
 - `load()` and `unload()` that take any time, raise or are cancelled. They can also call `set_translator` or `Client.close`
   and wait for it.
-- `Client.close` in its steps: voice, the translator, the sockets. A cancel can hit it in each step that the translator
-  depends on. `Client.clear` opens the client again.
+- `Client.close` in its steps: its task is made, then voice, the translator, the sockets. A cancel can hit it in each step that
+  the translator depends on, also before the task has run. After that, `close()` can be called again. `Client.clear` opens the
+  client again.
+- A `load()` or `unload()` that waits in `close()` for a closing that is cancelled, and a cancel during the `unload()` of the
+  closing (`Repeats`). To keep the other configs small, only `Waiting`, `WaitingMore` and the replayed behaviors have these two.
 - A `close()` with `asyncio.eager_task_factory` (`Eager`). Its task runs inside `create_task()` until it first waits for
   something, and nothing else runs meanwhile (`Alone`).
 - `CommandTree.sync`, one string after another, several at once, with the order in which the uploads reach Discord.
@@ -42,7 +45,8 @@ Everything runs on one event-loop thread. Code between two awaits is therefore o
 | NothingLost | A translator that is loaded and not installed doesn't stay so: its `unload()` begins in the same step. |
 | OneHook | Only one `load()` or `unload()` of a translator runs at a time. |
 | NewestDecides | The result is the same as if the calls had run one after another, in the order in which they began. |
-| CloseLeavesNothing | After `close()`, nothing is installed that a call from before its end has set. |
+| CloseLeavesNothing | After `close()`, nothing is installed that a call from before its end has set. That holds for a `close()` after one that was cancelled, too. |
+| WaitEndsClosed | A `close()` that waits for a closing that another call has begun ends when the client is closed, also if that closing is cancelled. |
 | SyncIsWhole | All translations of an upload come from one translator that stayed loaded meanwhile. |
 | SyncNeverBreaks | A sync doesn't end with an undocumented error. |
 | SyncKeepsTranslations | A sync that begins while the client closes, after the translator was removed, uploads nothing. |
@@ -67,6 +71,7 @@ Lines are those of the original library. All were reproduced with the real libra
 | SetWhileClosing | A translator is loaded and never unloaded | `set_translator()` while the client closes, after the translator's step | `tree.py` 1096 | low | don't load it | CloseLeavesNothing |
 | CancelledClose | The translator is never unloaded | the closing is cancelled while it disconnects from voice, for example at the end of `asyncio.run()` | `state.py` 337-345 | low | a `finally` | CloseLeavesNothing |
 | EagerClose | A translator that is set by `unload()` during `close()` stays installed and loaded. `is_closed()` is false there, and a cleanup that calls `close()` begins to close again | `asyncio.eager_task_factory`, and a cleanup that calls the library before it waits for anything | `client.py` 902 | low | the closing task stores itself as `_closing_task` before the first cleanup | CloseLeavesNothing |
+| ClosingNeverRan | Nothing is cleaned up: the translator stays loaded, and the connection and the HTTP session stay open. Every later `close()` only raises `CancelledError` | every task is cancelled in the moment after `close()` was called, for example at the end of `asyncio.run()` | `client.py` 877 | low | a `close()` that follows a cancelled one, or waits for it, closes the client | CloseLeavesNothing, WaitEndsClosed |
 | SyncMixes | Some commands are uploaded without translations, and `sync()` reports success | the translator is replaced while `sync()` translates | `tree.py` 1141-1145 | medium | translate again with the new one, or raise `TranslationError` if there is none, also if the sync begins while the client closes | SyncIsWhole, SyncKeepsTranslations |
 | GroupChanges | `sync()` raises `RuntimeError: dictionary changed size during iteration` | a command is added to a group or removed while `sync()` translates it | `commands.py` 1751 | low | go through a copy of the list | SyncNeverBreaks |
 
@@ -88,6 +93,11 @@ The documentation doesn't say these things. With every fix, the library does thi
   wait for itself forever (`MutantLock.cfg`), and `close()` with it (`MutantLockClose.cfg`). An overtaken call returns
   normally, as if its translator had been installed and replaced.
 - **`close()` doesn't wait for a `load()` that another call runs.** That translator is unloaded as soon as it is loaded.
+- **A `close()` after one that was cancelled does everything again.** What is done already does nothing the second time. That
+  also helps if the cancellation came later and cut a step short: the call raised `CancelledError` for good then, too.
+- **The call that has begun a cancelled closing raises `CancelledError`. Calls that wait for it begin another closing.** The
+  first of them does, and the others wait for that one. A call that is cancelled itself always raises. The same holds for the
+  end of `async with client`.
 - **`sync()` doesn't wait either.** If the translator is removed meanwhile, or the client closes, it raises `TranslationError`
   and uploads nothing.
 
@@ -103,7 +113,7 @@ it lets a certain `load()` raise, cancels the closing, or answers an upload. Aft
 
 The model and the library have to agree in every step. `UnloadStepEnds` is the only step that the test leaves out, because the
 library does it together with the one before it. The test doesn't show that the library can do nothing else: it covers
-only the behaviors in the file. 2,000 more, with more calls, were replayed once without a difference.
+only the behaviors in the file. 2,400 more were replayed once without a difference.
 
 ## Known limits
 
@@ -116,7 +126,12 @@ Each has a config that shows it.
   error, once. To prevent this, `unload()` would have to wait for `translate()`, which can call `set_translator()` or never end.
 - After `close()` there is no translator. `Interaction.translate` returns `None` then, and a client that is opened again
   needs `set_translator` before its next `sync()`, which otherwise uploads the commands without translations.
-- If the closing is cancelled, `unload()` still runs. If it never ends, or waits for a task that `asyncio.run()` has just
+- If the closing is cancelled before its task has run, nothing is cleaned up until somebody calls `close()` again. Python doesn't
+  run a cancelled task that hasn't begun, not even its `finally`. `clear()` only looks whether the closing task is done. Without
+  a second `close()`, it opens the client again with the old translator, which the next `close()` unloads.
+- If a cleanup raises after the closing was cancelled, the closing counts as failed, not as cancelled. Every later `close()` raises
+  that error and repeats nothing. Voice clients that the cancelled step left connected stay so.
+- If the closing is cancelled after that, `unload()` still runs. If it never ends, or waits for a task that `asyncio.run()` has just
   cancelled, the program doesn't exit. That is the assumption above that `unload()` ends.
 - If a reload of the installed translator fails, none is installed (`LimitFailedReload.cfg`).
 - A sync that begins while the installed translator is being reloaded uploads the commands without translations
@@ -133,42 +148,48 @@ TLC with 4 workers. State counts of failing runs vary a little, because TLC stop
 
 | Config | Setup | Result | Distinct states |
 |---|---|---|---|
-| CommandTranslator | every bug fixed; 2 translators, 3 calls, one `close()`, 1 fault | no error | 138,033 |
-| Reopen | the same with two `close()` and 2 calls | no error | 52,802 |
-| Sync | one sync, 2 calls, one `close()`, a group that changes once | no error | 190,180 |
-| TwoSyncs | the same with two syncs, only safety | no error | 5,639,759 |
-| MoreCalls | 4 calls, one `close()`, only safety | no error | 1,800,802 |
-| MoreTranslators | 3 translators | no error | 492,858 |
-| Eager | the main config with `asyncio.eager_task_factory` | no error | 138,033 |
-| MoreFaults | 3 faults | no error | 193,471 |
-| AsWritten | none of the fixes | InstalledIsLoaded violated | 17 |
-| UnloadedStays | every other bug fixed | InstalledIsLoaded violated | 202 |
-| UnloadedStaysTwice | every other bug fixed | UnloadedOnce violated | 91 |
-| LateLoadWins | every other bug fixed | NewestDecides violated | 254 |
-| LateLoadWinsClosed | every other bug fixed | CloseLeavesNothing violated | 21,517 |
-| OverlapLeaks | without the fixes of UnloadedStays and LateLoadWins | NothingLost violated | 2,702 |
-| SameTwice | every other bug fixed | InstalledIsLoaded violated | 153 |
-| SameTwiceHooks | every other bug fixed | OneHook violated | 24 |
-| LoadedTwice | without the fixes of UnloadedStays and SameTwice | LoadedOnce violated | 1,081 |
-| CloseKeepsIt | every other bug fixed | CloseLeavesNothing violated | 12,165 |
-| CloseKeepsItTwice | every other bug fixed | UnloadedOnce violated | 860 |
-| SetWhileClosing | every other bug fixed | CloseLeavesNothing violated | 49,902 |
-| CancelledClose | every other bug fixed | CloseLeavesNothing violated | 2,911 |
-| EagerClose | every other bug fixed, with `asyncio.eager_task_factory` | CloseLeavesNothing violated | 13,025 |
-| SyncMixes | every other bug fixed | SyncIsWhole violated | 3,048 |
-| SyncAfterClose | every other bug fixed | SyncKeepsTranslations violated | 974 |
-| GroupChanges | every other bug fixed | SyncNeverBreaks violated | 442 |
-| MutantLock | a lock around the whole call | CallsReturn violated | 12,314 |
-| MutantLockClose | the same | CloseReturns violated | 14,964 |
-| MutantSyncWaits | a sync that waits for the next translator | SyncReturns violated | 24,120 |
-| LimitNewestSync | every bug fixed | LimitNewestSync violated | 338 |
-| LimitAskedAfterUnload | every bug fixed | LimitAskedAfterUnload violated | 3,078 |
-| LimitFailedReload | every bug fixed | LimitFailedReload violated | 978 |
+| CommandTranslator | every bug fixed; 2 translators, 3 calls, one `close()`, 1 fault | no error | 457,407 |
+| Reopen | the same with two `close()` and 2 calls | no error | 446,488 |
+| Sync | one sync, 2 calls, one `close()`, a group that changes once | no error | 493,096 |
+| TwoSyncs | the same with two syncs, only safety | no error | 13,785,046 |
+| MoreCalls | 4 calls, one `close()`, only safety | no error | 7,069,420 |
+| MoreTranslators | 3 translators | no error | 1,599,731 |
+| Eager | the main config with `asyncio.eager_task_factory` | no error | 163,654 |
+| Waiting | the main config with `Repeats` | no error | 319,924 |
+| WaitingMore | the same with 2 faults and one more call for the step of a closing, only safety | no error | 8,116,496 |
+| MoreFaults | 3 faults | no error | 1,688,074 |
+| AsWritten | none of the fixes | InstalledIsLoaded violated | 12 |
+| UnloadedStays | every other bug fixed | InstalledIsLoaded violated | 151 |
+| UnloadedStaysTwice | every other bug fixed | UnloadedOnce violated | 123 |
+| LateLoadWins | every other bug fixed | NewestDecides violated | 371 |
+| LateLoadWinsClosed | every other bug fixed | CloseLeavesNothing violated | 46,983 |
+| OverlapLeaks | without the fixes of UnloadedStays and LateLoadWins | NothingLost violated | 996 |
+| SameTwice | every other bug fixed | InstalledIsLoaded violated | 168 |
+| SameTwiceHooks | every other bug fixed | OneHook violated | 16 |
+| LoadedTwice | without the fixes of UnloadedStays and SameTwice | LoadedOnce violated | 1,935 |
+| CloseKeepsIt | every other bug fixed | CloseLeavesNothing violated | 35,116 |
+| CloseKeepsItTwice | every other bug fixed | UnloadedOnce violated | 1,977 |
+| SetWhileClosing | every other bug fixed | CloseLeavesNothing violated | 152,533 |
+| CancelledClose | every other bug fixed | CloseLeavesNothing violated | 8,038 |
+| EagerClose | every other bug fixed, with `asyncio.eager_task_factory` | CloseLeavesNothing violated | 33,337 |
+| ClosingNeverRan | every other bug fixed | CloseLeavesNothing violated | 3,210 |
+| WaiterGivesUp | every bug fixed, but calls that wait get the cancellation of the closing | WaitEndsClosed violated | 4,192 |
+| SyncMixes | every other bug fixed | SyncIsWhole violated | 3,577 |
+| SyncAfterClose | every other bug fixed | SyncKeepsTranslations violated | 2,891 |
+| GroupChanges | every other bug fixed | SyncNeverBreaks violated | 446 |
+| MutantLock | a lock around the whole call | CallsReturn violated | 26,988 |
+| MutantLockClose | the same | CloseReturns violated | 42,882 |
+| MutantSyncWaits | a sync that waits for the next translator | SyncReturns violated | 42,108 |
+| LimitNewestSync | every bug fixed | LimitNewestSync violated | 263 |
+| LimitAskedAfterUnload | every bug fixed | LimitAskedAfterUnload violated | 3,467 |
+| LimitFailedReload | every bug fixed | LimitFailedReload violated | 803 |
 | LimitSyncDuringReload | every bug fixed | LimitSyncDuringReload violated | 121 |
 
 In the configs without an error every action is taken, except those that the config rules out: syncs in the ones without
 syncs, `GetLock` and `SyncWakes`, which belong to the mutants, `Reopen` in those with one `close()`, and `CloserWaits`, which
-only `EagerClose` takes: with its fix there is no such moment.
+only `EagerClose` takes: with its fix there is no such moment. `Eager` also rules out `CloserStarts` and
+`CloserNeverRuns`, because an eager closing has always begun, and `CloseAgain`, which then needs a second `close()`.
+The same with two `close()` takes it and finds no error either: 70,346 states.
 
 `Calls` in a config counts the `set_translator` calls plus one for the step of each `close()`. `MoreCalls` has one more than
 the main config and finds nothing else.

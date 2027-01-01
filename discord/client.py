@@ -219,6 +219,8 @@ class _Closing:
         self._waiters: List[asyncio.Future[None]] = []
 
     def start(self) -> None:
+        if self.started:  # By a close() that was cancelled
+            return
         self.started = True
         for waiter in self._waiters:
             waiter.set_result(None)
@@ -417,9 +419,7 @@ class Client:
         traceback: Optional[TracebackType],
     ) -> None:
         # This avoids double-calling a user-provided .close()
-        if self._closing_task:
-            await asyncio.shield(self._closing_task)
-        else:
+        if await self._must_close():
             await self.close()
 
     # internals
@@ -911,16 +911,32 @@ class Client:
             # Return once the client is closed, so that clear() can follow. Errors go to whoever called close().
             await asyncio.wait([self._closing_task])
 
+    async def _must_close(self) -> bool:
+        """Waits for the closing that has begun already, if there is one. Returns whether another one is needed."""
+        opening = self._closing
+        while (task := self._closing_task) is not None:
+            if task is asyncio.current_task():
+                # Called by a cleanup that the closing itself runs, so it can't wait for the end
+                return False
+            if not task.done():
+                # If this raises CancelledError, our caller was cancelled. The closing's own cancellation is a result.
+                await asyncio.shield(asyncio.gather(task, return_exceptions=True))
+            if not task.cancelled():
+                task.result()  # Raises what the closing raised
+                return False
+            # A task that is cancelled before its first step never runs, for example at the end of asyncio.run()
+            if task is self._closing_task:
+                return True
+        # There was none, or clear() has opened the client again meanwhile
+        return opening is self._closing
+
     async def close(self) -> None:
         """|coro|
 
         Closes the connection to Discord.
         """
-        if self._closing_task:
-            if self._closing_task is asyncio.current_task():
-                # Called by a cleanup that the closing itself runs, so it can't wait for the end
-                return
-            return await asyncio.shield(self._closing_task)
+        if not await self._must_close():
+            return
 
         async def _close():
             # With asyncio.eager_task_factory the cleanups run before create_task() returns

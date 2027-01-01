@@ -614,6 +614,252 @@ async def test_closing_goes_on_when_async_with_is_cancelled(world, cls):
     await until(lambda: connection.closed, 'the connection to close')
 
 
+# ClosingNeverRan: close() is cancelled before its task has run, and then every later close() only raises CancelledError
+
+
+async def cancelled_close(client):
+    """close(), and everything that it started is cancelled at once, as at the end of asyncio.run()."""
+    closing = asyncio.create_task(client.close())
+    await asyncio.sleep(0)
+    client._closing_task.cancel()
+    while not client._closing_task.cancelled():
+        await asyncio.sleep(0)
+    return closing
+
+
+def close_again(client, how):
+    return client.close() if how == 'close()' else client.__aexit__(None, None, None)
+
+
+@pytest.mark.parametrize('how', ['close()', 'async with'])
+@pytest.mark.parametrize('cls', [Client, ShardedClient])
+@pytest.mark.asyncio
+async def test_closing_that_never_ran_can_be_repeated(world, cls, how):
+    client, cleanups = world.client(cls, shard_count=1), []
+
+    async def clean_up():
+        cleanups.append(client.is_closed())
+
+    await clean_up_with(client, clean_up)
+    task, connection = await world.connected(client)
+    closing = await cancelled_close(client)
+    with pytest.raises(asyncio.CancelledError):
+        await closing
+    assert client.is_closed() and cleanups == [] and not connection.closed
+
+    await ended(asyncio.create_task(close_again(client, how)), 'the second close()')
+    await ended(task, 'start() to return')
+    await until(lambda: connection.closed, 'the connection to close')
+    assert cleanups == [True]
+    assert all(session.closed for session in world.http_sessions)
+    await close(client)
+    assert cleanups == [True]
+
+
+@pytest.mark.parametrize('how', ['close()', 'async with'])
+@pytest.mark.parametrize('cls', [Client, ShardedClient])
+@pytest.mark.asyncio
+async def test_close_in_the_same_turn_as_the_cancellation(world, cls, how):
+    client, cleanups = world.client(cls, shard_count=1), []
+
+    async def clean_up():
+        cleanups.append(client.is_closed())
+
+    await clean_up_with(client, clean_up)
+    task, connection = await world.connected(client)
+    closing = asyncio.create_task(client.close())
+    await asyncio.sleep(0)
+    client._closing_task.cancel()
+    await close_again(client, how)  # The cancelled task hasn't had its turn yet
+
+    assert cleanups == [True]
+    with pytest.raises(asyncio.CancelledError):
+        await closing
+    await ended(task, 'start() to return')
+    await until(lambda: connection.closed, 'the connection to close')
+
+
+@pytest.mark.parametrize('how', ['close()', 'async with'])
+@pytest.mark.parametrize('cls', [Client, ShardedClient])
+@pytest.mark.asyncio
+async def test_calls_that_wait_for_a_cancelled_closing_close_the_client(world, cls, how):
+    client, gate = world.client(cls, shard_count=1), world.gate()
+    await clean_up_with(client, gate)
+    task, connection = await world.connected(client)
+    closing = asyncio.create_task(client.close())
+    await gate.reached()
+    closings, http_close = [], client.http.close
+
+    async def counted():
+        closings.append(client._closing_task)
+        await http_close()
+
+    client.http.close = counted
+    first, waiting = client._closing_task, [asyncio.create_task(close_again(client, how)) for _ in range(3)]
+    await settle()
+    first.cancel()
+    for call in waiting:
+        await ended(call, 'a call that waited')
+    assert closings == [first, client._closing_task] and first is not client._closing_task
+    with pytest.raises(asyncio.CancelledError):
+        await closing
+    await ended(task, 'start() to return')
+    await until(lambda: connection.closed, 'the connection to close')
+
+
+@pytest.mark.parametrize('everything', [False, True], ids=['the call', 'the call and the closing'])
+@pytest.mark.parametrize('how', ['close()', 'async with'])
+@pytest.mark.parametrize('cls', [Client, ShardedClient])
+@pytest.mark.asyncio
+async def test_call_that_waits_for_the_closing_can_be_cancelled(world, cls, how, everything):
+    client, gate = world.client(cls, shard_count=1), world.gate()
+    await clean_up_with(client, gate)
+    task, _ = await world.connected(client)
+    closing = asyncio.create_task(client.close())
+    await gate.reached()
+    first, waiting = client._closing_task, asyncio.create_task(close_again(client, how))
+    await settle()
+    if everything:
+        first.cancel()
+    waiting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiting
+    await settle()
+    assert client._closing_task is first and first.cancelled() == everything
+    gate.open()
+    await asyncio.gather(closing, return_exceptions=True)
+    await close(client)
+    await ended(task, 'start() to return')
+
+
+@pytest.mark.parametrize('cls', [Client, ShardedClient])
+@pytest.mark.asyncio
+async def test_call_that_waited_does_not_close_the_next_opening(world, cls):
+    client, gate = world.client(cls, shard_count=1), world.gate()
+    await clean_up_with(client, gate)
+    task, _ = await world.connected(client)
+
+    async def close_and_clear():
+        try:
+            await client.close()
+        finally:
+            client.clear()
+
+    clearing = asyncio.create_task(close_and_clear())
+    await gate.reached()
+    waiting = asyncio.create_task(client.close())
+    await settle()
+    client._closing_task.cancel()
+    await ended(waiting, 'the call that waited')
+    await asyncio.gather(clearing, return_exceptions=True)
+    assert not client.is_closed()
+    await ended(task, 'start() to return')
+
+
+@pytest.mark.parametrize('error', [None, ValueError('unload')], ids=['returned', 'raised'])
+@pytest.mark.parametrize('cls', [Client, ShardedClient])
+@pytest.mark.asyncio
+async def test_closing_that_ended_by_itself_is_not_repeated(world, cls, error):
+    client, closes = world.client(cls, shard_count=1), []
+    http_close = client.http.close
+
+    async def counted():
+        closes.append(1)
+        await http_close()
+
+    async def clean_up():
+        if error:
+            raise error
+
+    client.http.close = counted
+    await clean_up_with(client, clean_up)
+    task, _ = await world.connected(client)
+    for _ in range(3):
+        (result,) = await asyncio.gather(client.close(), return_exceptions=True)
+        assert result is error
+    assert closes == [1]
+    await ended(task, 'start() to return')
+
+
+@pytest.mark.parametrize('cls', [Client, ShardedClient])
+@pytest.mark.asyncio
+async def test_closing_that_was_cut_short_can_be_repeated(world, cls):
+    client, gate = world.client(cls, shard_count=1), world.gate()
+    await clean_up_with(client, gate)
+    task, connection = await world.connected(client)
+    closing = asyncio.create_task(client.close())
+    await gate.reached()
+    client._closing_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await closing
+
+    await close(client)
+    await ended(task, 'start() to return')
+    await until(lambda: connection.closed, 'the connection to close')
+
+
+@pytest.mark.asyncio
+async def test_closing_that_was_cut_short_leaves_the_rest_to_the_next_one(world):
+    client, gate, disconnected = world.client(), world.gate(), []
+    task, _ = await world.connected(client)
+
+    class Voice(discord.VoiceProtocol):
+        async def disconnect(self, *, force):
+            await gate()
+            disconnected.append(self.channel)
+            self.client._connection._remove_voice_client(self.channel)
+
+    for guild_id in (1, 2):
+        client._connection._add_voice_client(guild_id, Voice(client, guild_id))
+    closing = asyncio.create_task(client.close())
+    await gate.reached()
+    client._closing_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await closing
+    assert disconnected == []
+
+    gate.open()
+    await close(client)
+    assert disconnected == [1, 2]
+    await ended(task, 'start() to return')
+
+
+@pytest.mark.asyncio
+async def test_closing_that_never_ran_is_repeated_during_a_pause(world):
+    world.delay = 1000.0
+    world.server.hosts[DEFAULT] = Plan(refuse=0)
+    client = world.client()
+    task = world.start(client)
+    await until(lambda: 'pause' in world.history, 'a pause')
+    await settle()
+
+    closing = await cancelled_close(client)
+    await client.close()  # connect() is still on its way out of the pause
+    await asyncio.gather(closing, return_exceptions=True)
+    await ended(task, 'start() to return')
+
+
+@pytest.mark.parametrize('cls', [Client, ShardedClient])
+def test_closing_that_never_ran_can_be_repeated_in_a_second_event_loop(cls):
+    client, translator = cls(intents=discord.Intents.none()), Cleanup(lambda: None)
+    unloads = []
+
+    async def unload():
+        unloads.append(asyncio.get_running_loop())
+
+    translator.unload = unload
+
+    async def leave():
+        await client._async_setup_hook()
+        await app_commands.CommandTree(client).set_translator(translator)
+        asyncio.create_task(client.close())  # asyncio.run() cancels it in its first turn
+
+    asyncio.run(leave())
+    assert client.is_closed() and unloads == []
+    asyncio.run(client.close())
+    assert len(unloads) == 1
+
+
 # NoSocketYet: connect() dies of an AttributeError if the very first connection ends before HELLO
 
 
