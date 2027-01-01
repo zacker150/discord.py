@@ -24,8 +24,11 @@ DEALINGS IN THE SOFTWARE.
 
 from __future__ import annotations
 
+import copy
 from typing import (
+    Any,
     ClassVar,
+    Dict,
     List,
     Literal,
     Optional,
@@ -1062,6 +1065,10 @@ class UnfurledMediaItem(AssetMixin):
     def __repr__(self) -> str:
         return f'<UnfurledMediaItem url={self.url}>'
 
+    def __deepcopy__(self, memo: Dict[int, Any]) -> Self:
+        # ui.Item.copy gets here. The copy shares the state, which can't be copied. Everything else is immutable.
+        return copy.copy(self)
+
     def to_dict(self):
         return {
             'url': self.url,
@@ -1090,7 +1097,6 @@ class MediaGalleryItem:
         '_media',
         'description',
         'spoiler',
-        '_state',
     )
 
     def __init__(
@@ -1110,7 +1116,6 @@ class MediaGalleryItem:
 
         self.description: Optional[str] = None if description is MISSING else description
         self.spoiler: bool = bool(spoiler)
-        self._state: Optional[ConnectionState] = None
 
     def __repr__(self) -> str:
         return f'<MediaGalleryItem media={self.media!r}>'
@@ -1134,13 +1139,11 @@ class MediaGalleryItem:
     @classmethod
     def _from_data(cls, data: MediaGalleryItemPayload, state: Optional[ConnectionState]) -> MediaGalleryItem:
         media = data['media']
-        self = cls(
+        return cls(
             media=UnfurledMediaItem._from_data(media, state),
             description=data.get('description'),
             spoiler=data.get('spoiler', False),
         )
-        self._state = state
-        return self
 
     @classmethod
     def _from_gallery(

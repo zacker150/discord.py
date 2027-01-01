@@ -1,9 +1,11 @@
-"""The small previews that Discord sends with images and videos, wherever a bot can receive one or send it back."""
+"""Images and videos that a bot receives: their small previews, sending them back, and downloading those in components."""
 
 from __future__ import annotations
 
+import copy
 import io
 import time
+from types import SimpleNamespace
 
 import discord
 import pytest
@@ -123,6 +125,69 @@ async def test_components_of_a_message(d):
     await message.edit(view=view)
     _, _, _, body, _, status = d.api.requests[-1]
     assert status == 200 and media_of(body['components']) == [{'url': 'attachment://a.png'}] * 3, 'only the URL can be set'
+
+
+def cards():
+    """A container with a picture in a thumbnail, in a gallery and as a file."""
+    text = dict(type=10, content='text')
+    section = dict(type=9, components=[text], accessory=dict(type=11, media=dict(url=URL)))
+    gallery = dict(type=12, items=[dict(media=dict(url=URL))])
+    return [dict(type=17, components=[section, gallery, dict(type=13, file=dict(url=URL))])]
+
+
+def pictures(container):
+    section, gallery, file = container.children
+    return [section.accessory.media, gallery.items[0].media, file.media]
+
+
+async def download(d, media):
+    """In each of the three ways."""
+    answer = SimpleNamespace(handle=lambda *args, **kwargs: (200, {}, b'picture'))
+    d.rest.mount(answer, ('GET', '/3/a.png'))
+    assert await media.read() == b'picture'
+    await media.save(saved := io.BytesIO())
+    assert saved.getvalue() == b'picture'
+    file = await media.to_file()
+    assert (file.filename, file.fp.read()) == ('a.png', b'picture')
+
+
+@pytest.mark.parametrize('kind', ['thumbnail', 'gallery', 'file'])
+@on_fake_clock
+async def test_download_from_components(d, kind):
+    index = ['thumbnail', 'gallery', 'file'].index(kind)
+    sent = await d.channel.send('text')
+    d.messages[str(sent.id)].update(content='', flags=1 << 15, components=cards())
+    message = await d.channel.fetch_message(sent.id)
+    await download(d, pictures(message.components[0])[index])
+    item = discord.ui.LayoutView.from_message(message).children[0]
+    await download(d, pictures(item)[index])
+    await download(d, pictures(item.copy())[index])
+
+
+@on_fake_clock
+async def test_download_after_an_update(d):
+    """The gateway brings the components to a message that the bot has cached."""
+    sent = await d.channel.send('text')
+    cached = discord.utils.get(d.client.cached_messages, id=sent.id)
+    d.messages[str(sent.id)].update(content='', flags=1 << 15, components=cards())
+    d.server.dispatch('MESSAGE_UPDATE', dict(d.messages[str(sent.id)], guild_id=str(GUILD)))
+    await d.seen()
+    for media in pictures(cached.components[0]):
+        await download(d, media)
+
+
+@on_fake_clock
+async def test_copies_of_received_components(d):
+    """They share the client, which can't be copied, and nothing else."""
+    data = payloads.message(4, flags=1 << 15, components=cards())
+    message = discord.Message(state=d.state, channel=d.channel, data=data)
+    item = discord.ui.LayoutView.from_message(message).children[0]
+    for original, copied in ((message.components[0], copy.deepcopy(message.components)[0]), (item, item.copy())):
+        for old, new in zip(pictures(original), pictures(copied)):
+            new.url = 'https://cdn.invalid/other.png'
+            assert old.url == URL
+    for child in (*item.children, item.children[0].accessory):
+        assert child.copy() is not child
 
 
 @pytest.mark.parametrize('part', ['image', 'thumbnail', 'video'])

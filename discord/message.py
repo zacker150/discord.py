@@ -2508,7 +2508,7 @@ class Message(PartialMessage, Hashable):
         self.components = []
 
         for component_data in data:
-            component = _component_factory(component_data)
+            component = _component_factory(component_data, self._state)
 
             if component is not None:
                 self.components.append(component)

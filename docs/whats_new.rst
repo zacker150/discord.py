@@ -182,7 +182,12 @@ Images and videos:
   thumbnail and video of an :class:`Embed`, where they could be read already.
 - Keep everything that Discord sent about the picture of a :class:`ui.Thumbnail` in
   :meth:`ui.LayoutView.from_message`, like in a :class:`ui.MediaGallery`. Everything but
-  the URL was lost, and downloading it with ``read`` raised an error.
+  the URL was lost.
+- Download the pictures and files in the components of a received message with ``read``,
+  ``save`` and ``to_file`` of :class:`UnfurledMediaItem`. They raised a
+  :exc:`DiscordException`, except in forwarded messages.
+- Allow copying the components of a forwarded message that have pictures or files. It
+  raised a :exc:`TypeError`.
 
 Extensions and cogs:
 
