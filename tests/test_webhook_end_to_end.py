@@ -20,6 +20,7 @@ import aiohttp
 import pytest
 import requests
 import urllib3
+from yarl import URL
 
 import discord
 from discord import utils
@@ -328,6 +329,36 @@ async def test_edit_is_repeated_after_a_lost_reply(kind, how):
         api.plans.append(Fault(how, after=True))
         assert await in_thread(sync_main if kind == 'sync' else lambda: asyncio.run(main())) is None
     assert api.texts == ['new'] and len(api.requests) == 3
+
+
+@pytest.mark.parametrize('made', ['partial', 'from_url', 'own session'])
+@pytest.mark.asyncio
+async def test_webhook_goes_through_the_proxy_of_its_client(monkeypatch, made):
+    """The fake server is the proxy. Nothing listens at the address of Discord, so a request around the proxy fails."""
+    async with running(api := WebhookAPI(limit=5)):
+        address = URL(discord.http.Route.BASE)
+        monkeypatch.setattr(discord.http.Route, 'BASE', str(address.with_port(9)))
+        auth = aiohttp.BasicAuth('bot', 'secret')
+        client = discord.Client(intents=discord.Intents.none(), proxy=str(address.origin()), proxy_auth=auth)
+        async with client, aiohttp.ClientSession() as session:
+            api.bots['token'] = '1'
+            await client.login('token')
+            api.requests.clear()
+            if made == 'from_url':
+                api.webhook(10**17, TOKEN)
+                url = f'https://discord.com/api/webhooks/{10**17}/{TOKEN}'
+                webhook = discord.Webhook.from_url(url, client=client)
+            elif made == 'partial':
+                webhook = discord.Webhook.partial(api.webhook_id, TOKEN, client=client)
+            else:
+                webhook = discord.Webhook.partial(api.webhook_id, TOKEN, client=client, session=session)
+                with pytest.raises(aiohttp.ClientConnectorError):
+                    await webhook.send('x')
+                assert not api.requests
+                return
+            await webhook.send('x')
+    (request,) = api.requests
+    assert api.texts == ['x'] and request.headers['Proxy-Authorization'] == auth.encode()
 
 
 # TLS without a certificate, so that no private key has to be here

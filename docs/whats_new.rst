@@ -54,6 +54,9 @@ Webhooks:
   resets, not the call that used the last one.
 - Send a ``User-Agent`` in the format that Discord asks for with webhook requests, unless
   the session has its own.
+- Send the requests of :meth:`Webhook.partial` and :meth:`Webhook.from_url` with a ``client``
+  through the proxy of that client. They went around it. A webhook with a ``session`` of
+  its own doesn't use the client's proxy.
 - Apply the rate limit of a webhook to all threads and event loops. Several event loops
   can use one :class:`Webhook`.
 - Raise :exc:`HTTPException` for a 429 without a usable ``retry_after``, for example from

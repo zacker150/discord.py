@@ -1299,7 +1299,8 @@ class Webhook(BaseWebhook):
         client: :class:`Client`
             The client to initialise this webhook with. This allows it to
             attach the client's internal state. If ``session`` is not given
-            while this is given then the client's internal session will be used.
+            while this is given then the client's internal session will be used,
+            with the ``proxy`` and ``proxy_auth`` of the client.
 
             .. versionadded:: 2.2
         bot_token: Optional[:class:`str`]
@@ -1325,16 +1326,17 @@ class Webhook(BaseWebhook):
             'token': token,
         }
 
-        state = None
+        state = proxy = proxy_auth = None
         if client is not MISSING:
             state = client._connection
             if session is MISSING:
                 session = cls._session_of(client)
+                proxy, proxy_auth = client.http.proxy, client.http.proxy_auth
 
         if session is MISSING:
             raise TypeError('session or client must be given')
 
-        return cls(data, session, token=bot_token, state=state)
+        return cls(data, session, token=bot_token, state=state, proxy=proxy, proxy_auth=proxy_auth)
 
     @classmethod
     def from_url(
@@ -1364,7 +1366,8 @@ class Webhook(BaseWebhook):
         client: :class:`Client`
             The client to initialise this webhook with. This allows it to
             attach the client's internal state. If ``session`` is not given
-            while this is given then the client's internal session will be used.
+            while this is given then the client's internal session will be used,
+            with the ``proxy`` and ``proxy_auth`` of the client.
 
             .. versionadded:: 2.2
         bot_token: Optional[:class:`str`]
@@ -1390,10 +1393,11 @@ class Webhook(BaseWebhook):
         if m is None:
             raise ValueError('Invalid webhook URL given.')
 
-        state = None
+        state = proxy = proxy_auth = None
         if client is not MISSING:
             if session is MISSING:
                 session = cls._session_of(client)
+                proxy, proxy_auth = client.http.proxy, client.http.proxy_auth
             if client._ready is MISSING:
                 raise ValueError('Client must be logged in to use from_url with a client.')
 
@@ -1402,9 +1406,9 @@ class Webhook(BaseWebhook):
         if session is MISSING:
             raise TypeError('session or client must be given')
 
-        data: Dict[str, Any] = m.groupdict()
+        data: Any = m.groupdict()
         data['type'] = 1
-        return cls(data, session, token=bot_token, state=state)  # type: ignore  # Casting dict[str, Any] to WebhookPayload
+        return cls(data, session, token=bot_token, state=state, proxy=proxy, proxy_auth=proxy_auth)
 
     @classmethod
     def _as_follower(cls, data, *, channel, user) -> Self:
