@@ -558,26 +558,17 @@ class Client:
 
         listeners = self._listeners.get(event)
         if listeners:
+            result = args[0] if len(args) == 1 else args or None
             removed = []
             for i, (future, condition) in enumerate(listeners):
-                if future.cancelled():
-                    removed.append(i)
-                    continue
-
                 try:
-                    result = condition(*args)
-                except Exception as exc:
-                    future.set_exception(exc)
+                    if not future.cancelled() and condition(*args) and not future.done():
+                        future.set_result(result)
+                except (Exception, asyncio.CancelledError) as exc:
+                    utils._fail_wait(future, exc)
+
+                if future.done():
                     removed.append(i)
-                else:
-                    if result:
-                        if len(args) == 0:
-                            future.set_result(None)
-                        elif len(args) == 1:
-                            future.set_result(args[0])
-                        else:
-                            future.set_result(args)
-                        removed.append(i)
 
             if len(removed) == len(listeners):
                 self._listeners.pop(event)
