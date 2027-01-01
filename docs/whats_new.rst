@@ -370,6 +370,11 @@ validated for DAVE and emits a warning at import.
   or 4022, unless the client was moved.
 - Voice heartbeats no longer acknowledge messages of an earlier voice session.
 
+Scheduled events:
+
+- Read :attr:`ScheduledEvent.privacy_level` from the privacy level that Discord sends. It was
+  made from the status, so it was right only while the event was active.
+
 Application images:
 
 - Fix the links of :attr:`MessageApplication.icon`, :attr:`MessageApplication.cover`,
