@@ -54,7 +54,7 @@ if TYPE_CHECKING:
     from discord.poll import Poll
 
     from .cog import Cog
-    from .core import Command
+    from .core import Command, Group
     from .help import _HelpUse
     from .parameters import Parameter
 
@@ -191,6 +191,10 @@ class Context(discord.abc.Messageable, Generic[BotT]):
         A boolean that indicates if the command failed to be parsed, checked,
         or invoked.
     """
+
+    # What was in each group when this use began. See Group._get_subcommand.
+    # A subclass may not call __init__, so the first group that is used makes it
+    _subcommands: Optional[Dict[Group[Any, ..., Any], Dict[str, Command[Any, ..., Any]]]] = None
 
     def __init__(
         self,
@@ -371,6 +375,12 @@ class Context(discord.abc.Messageable, Generic[BotT]):
             as it will work more naturally. After all, this will end up
             using the old arguments the user has used and will thus just
             fail again.
+
+        .. note::
+
+            This calls the version of the command and of its subcommands that this context began
+            with, also if they were removed or reloaded since. To use the new ones, get another
+            context with :meth:`Bot.get_context`.
 
         Parameters
         ------------

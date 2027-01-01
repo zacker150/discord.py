@@ -1,14 +1,16 @@
 # Command concurrency and cooldowns
 
-Two TLA+ models of how the library limits the use of a command:
+Two TLA+ models of how the library limits the use of a command, and one of a use of a subcommand:
 
 - `CommandConcurrency.tla`: `@commands.max_concurrency(number, per, wait=...)`. At most `number` invocations with the
   same key (the same guild, user, role, ...) run at once. With `wait=False` a further one is refused. With `wait=True` it
   waits.
 - `CommandCooldown.tla`: `@commands.cooldown`, `@commands.dynamic_cooldown` and their `app_commands.checks` versions. A
   key has `rate` uses, then has to wait until `per` seconds after the first of them.
+- `GroupUse.tla`: one use of `!root sub leaf`, whose commands are unloaded, reloaded or changed while it waits, for
+  example for its turn. See "A use of a subcommand". The rest of this page is about the other two.
 
-They are separate because they share no state. The cooldown code only runs while a slot is held, and it can fail there.
+The first two are separate because they share no state. The cooldown code only runs while a slot is held, and it can fail there.
 The first model has that failure.
 
 TLC, the model checker, tries every order in which the steps can happen and checks the properties below in every state.
@@ -670,6 +672,69 @@ each millisecond has serial numbers of its own.
 - Uses that are handled so late that somebody else's use after the end of the window has thrown their cooldown away. The
   model allows that, and `DelayedUse.cfg` shows it.
 - That user code which really waits for something, such as a network answer, behaves like the user code of the walk.
+
+## A use of a subcommand
+
+`!root sub leaf` runs up to three commands: `root` and `sub` are groups, `leaf` is a command in `sub`. A group runs its own
+callback before its subcommand, or only if there is no subcommand (`invoke_without_command`). Each of the three has its own
+checks, slot, converters, hooks and callback, and the use can wait in each of them.
+
+While it waits, other code can change the groups. Most of all, an unload or a reload of their extension takes all subcommands
+out of them. `bot.py` does that so that the old `setup` can add them again if a reload fails
+(`ExtGroupKept.cfg` of [extension-lifecycle](../extension-lifecycle/README.md)). A use that is under way still has the old
+group, and looked for its subcommand there.
+
+The rule is that **a use goes on with the version of the commands that it began with**. That was the case for a command
+without subcommands, and for a callback that runs already. It is the simplest rule that gives an answer to everybody who
+waits. The other ways are to end the use, which would lose messages whenever a bot is updated, or to wait for the new version,
+which never comes after an unload (`UseWaitsForReload.cfg`).
+
+`GroupUse.tla` has one use, every set of subcommands, and both kinds of each group. A subcommand can be replaced by another
+one with the same name. The model has no other uses, so waiting for a
+slot is one more wait like those in checks and converters.
+
+| Property | Meaning |
+| --- | --- |
+| `KeepsItsVersion` | A group finds the subcommand that it had when the bot found the root, and not another one with the same name. |
+| `FindsAddedOnes` | A group also finds a subcommand that was added while the use waited, for example by a `before_invoke` hook. |
+| `UseEnds` | Liveness: the use ends. |
+
+| Bug | What happens | Where (in `discord/`), at `42bdac57` | Trigger | Config |
+| --- | --- | --- | --- | --- |
+| `QueuedUse` | The group's own callback runs instead of the subcommand, or after it nothing. The use counts as completed. With `invoke_without_command`, `!tag delete x` answers like `!tag` with the argument `delete`. | `ext/commands/core.py:1838`, `1872` | The extension is unloaded or reloaded while a use waits before its subcommand is looked up: in a check, a converter or hook of the group, or for its turn with `wait=True`. For a nested group also while the callback of the outer one runs. | `UseQueued.cfg` |
+
+The model also has the bug `HidesCancel`, about a use whose task is cancelled. The library still has it.
+
+**Fix:** `Bot.get_context` notes in the `Context` what is in the group and the groups below it. `Group.invoke` and
+`Group.reinvoke` look there first, and then in the group as it is now. If a bot has a `get_context` of its own, `Bot.invoke` notes
+it before its first check. `Group.invoke` and `Group.reinvoke` do it if the group is called in another way. Three other ways
+don't work, and have a config:
+
+- Each group notes it when it begins itself (`KnowsLater`). Then an unload during the checks of the bot, or during the
+  callback of the outer group, still empties it.
+- Look only at the note (`OnlyKnown`). Then a subcommand that a hook adds for this use is not found.
+- Look into the group first, and then at the note (`GroupFirst`). Then a use runs another subcommand than the one that it began
+  with if that was replaced.
+
+So `remove_command` on a group doesn't stop a use that began before it. That is the same rule: nobody can tell the two apart,
+because an unload takes the subcommands out with it, too. `Context.reinvoke` stays with that version as well, however much later
+it is called. The command of the `Context` is the old one then, too.
+
+| Config | What it shows | Expected result | Distinct states |
+| --- | --- | --- | --- |
+| `GroupUse.cfg` | 3 changes of the commands, 1 cancellation, 1 failure, every bug fixed | no error | 38,770 |
+| `UseAsWritten.cfg` | nothing fixed | fails (first found: `KeepsItsVersion`) | 843 |
+| `UseQueued.cfg` | without the fix for `QueuedUse` | fails `KeepsItsVersion` | 781 |
+| `UseKnowsLater.cfg` | each group notes its subcommands when it begins | fails `KeepsItsVersion` | 783 |
+| `UseOnlyKnown.cfg` | the group as it is now is not looked at | fails `FindsAddedOnes` | 1,024 |
+| `UseGroupFirst.cfg` | a group looks at what it has now first, and then at the note | fails `KeepsItsVersion` | 2,108 |
+| `UseWaitsForReload.cfg` | a use waits while the extension is unloaded | fails `UseEnds` | 34,471 |
+
+`tests/test_ext_commands_group_use.py` uses the library: an extension with three levels is unloaded, reloaded, reloaded with
+an error, or loses its subcommands, while a use waits in each of five places. Or a subcommand is replaced by another one.
+
+Left out: `ctx.invoke`, which calls one callback and no subcommand, and the slash use of a hybrid group. Discord names
+the subcommand there, and the library holds it from the start.
 
 ## Assumptions that TLC does not check
 

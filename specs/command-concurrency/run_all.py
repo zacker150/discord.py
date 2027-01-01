@@ -14,7 +14,7 @@ import subprocess
 import sys
 import tempfile
 
-C, D = 'CommandConcurrency.tla', 'CommandCooldown.tla'
+C, D, G = 'CommandConcurrency.tla', 'CommandCooldown.tla', 'GroupUse.tla'
 # config: (module, property that must fail, or None if TLC must find no error)
 EXPECT = {
     'CommandConcurrency': (C, None),
@@ -61,6 +61,13 @@ EXPECT = {
     'RebuiltForgets': (D, 'CooldownRespected'),
     'RebuiltShares': (D, 'RefusedForAReason'),
     'DelayedUse': (D, 'CooldownRespected'),
+    'GroupUse': (G, None),
+    'UseAsWritten': (G, 'any'),
+    'UseQueued': (G, 'KeepsItsVersion'),
+    'UseKnowsLater': (G, 'KeepsItsVersion'),
+    'UseOnlyKnown': (G, 'FindsAddedOnes'),
+    'UseGroupFirst': (G, 'KeepsItsVersion'),
+    'UseWaitsForReload': (G, 'UseEnds'),
 }
 
 

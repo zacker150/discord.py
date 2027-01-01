@@ -185,7 +185,8 @@ A cancelled reload is not rolled back. `ExtHangRollback.cfg` shows why: whatever
 old one. Then a time limit for the reload has no effect, and `asyncio.run` never returns. The original documentation promises a
 roll-back "if an operation fails", which leaves this case open.
 
-An unload empties the command groups of the extension, with and without the fixes. The roll-back runs the old `setup` on the
+An unload empties the command groups of the extension, with and without the fixes. A use of a subcommand that is under way
+remembers what was in them (`GroupUse.tla` in [command-concurrency](../command-concurrency/README.md)). The roll-back runs the old `setup` on the
 same group objects. If `setup` itself calls `group.add_command`, the group has to be empty then, or the call raises
 `CommandRegistrationError` and the extension is lost. `ExtGroupKept.cfg` shows this for a design that doesn't empty groups.
 That includes subcommands that were renamed while the bot ran, which the group still has under the old name.
