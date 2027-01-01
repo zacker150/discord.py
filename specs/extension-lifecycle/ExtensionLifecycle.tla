@@ -27,6 +27,8 @@ CONSTANTS
   Groups,      \* with GroupEmptied fixed, the command groups of an extension that is unloaded:
                \*   "put back": they are emptied, and a roll-back puts back what its setup didn't add
                \*   "keep":     they keep their subcommands
+  Others,      \* what the main program does meanwhile:
+               \*   "command": it gives a subcommand of an extension other aliases, and then removes it
   Hang,        \* a task whose hooks may never return, or 0
   HangIn       \* which hooks of it
 
@@ -60,19 +62,23 @@ vars == <<s, faults, cancels>>
 (* A run is <<extension, task, slot>>. A module object has the name of the  *)
 (* run that executed it. Slot 1 is a load, slot 2 the setup of a roll-back. *)
 (*   subs  what is in the command group of each module object. A decorator  *)
-(*         adds "own" while the module runs, and setup adds "added"         *)
+(*         adds "own" and its alias "alias" while the module runs, and      *)
+(*         setup adds "added". "names": the group knows under which names   *)
+(*         it has "own" (GroupMixin._added_names)                           *)
 (*   t     what each task is doing; at says which hook it is suspended in   *)
 (* History, only read by the properties:                                    *)
 (*   want       what the last successful operation promised per extension   *)
 (*   gone       cogs that close or override=True took away on purpose       *)
 (*   cancelled  how often each task was cancelled. The code reads this too, *)
 (*              from Task.cancelling()                                      *)
+(*   removed    modules whose subcommand "own" the main program removed      *)
 (*   otherCode  a module or a setup used a submodule of another version     *)
 
 Task0(o) == [op |-> o[1], e |-> "-", next |-> o[2], at |-> "start", stage |-> "-", j |-> 0, run |-> None,
              lib |-> None, old |-> None, oldSub |-> None, todo |-> {}, snap |-> None, sweep |-> "ok", saved |-> {},
              err |-> "ok", queue |-> {}, result |-> "-"]
-Full(lib) == {<<lib, "own">>, <<lib, "added">>}
+Own(lib)  == {<<lib, "own">>, <<lib, "alias">>}
+Full(lib) == Own(lib) \cup {<<lib, "added">>}
 Init ==
   /\ \E loaded \in InitLoaded, ops \in [Tasks -> Ops] :
        LET lib == [e \in Exts |-> IF e \in loaded THEN <<e, 0, 1>> ELSE None] IN
@@ -81,7 +87,7 @@ Init ==
                                      THEN << <<CHOOSE e \in loaded : c \in Range(CogsOf(e)), 0, 1>>, c >> ELSE None],
             lis |-> {<<e, 0, 1>> : e \in loaded},
             t |-> [p \in Tasks |-> Task0(ops[p])],
-            want |-> lib, gone |-> {}, subs |-> UNION {Full(<<e, 0, 1>>) : e \in loaded},
+            want |-> lib, gone |-> {}, subs |-> UNION {Full(<<e, 0, 1>>) \cup {<< <<e, 0, 1>>, "names">>} : e \in loaded}, removed |-> {},
             cancelled |-> [p \in Tasks |-> 0], otherCode |-> FALSE, imports |-> 0]
   /\ faults = MaxFaults /\ cancels = MaxCancels
 
@@ -151,7 +157,7 @@ LoadStart(S, p) ==
       sub == IF S.sub[e] = None THEN lib ELSE S.sub[e]     \* the module imports its submodule
   IN IF S.ext[e] # None THEN LoadEnds(S, p, "err")         \* ExtensionAlreadyLoaded
      ELSE IF S.imports = 1
-     THEN SetupStart([S EXCEPT !.mods[e] = lib, !.sub[e] = sub, !.subs = @ \cup {<<lib, "own">>}, !.imports = 0],
+     THEN SetupStart([S EXCEPT !.mods[e] = lib, !.sub[e] = sub, !.subs = @ \cup Own(lib) \cup {<<lib, "names">>}, !.imports = 0],
                      p, "load", lib, lib)
      ELSE \* the module raises, or it has no setup
           LoadEnds([S EXCEPT !.mods[e] = None, !.sub[e] = IF F("SubmodulesKept") THEN @ ELSE sub, !.imports = 0], p, "err")
@@ -166,7 +172,8 @@ SetupEnds(S, p, out) ==
           ELSE SweepStart([S EXCEPT !.t[p].err = out, !.mods[e] = None], p, "undo")
      ELSE \* the roll-back of reload_extension
           IF out = "ok" THEN End([S EXCEPT !.ext[e] = r.lib, !.mods[e] = r.lib, !.sub[e] = r.oldSub,
-                                           !.subs = @ \cup r.saved], p, r.err)
+                                           !.subs = @ \cup (IF F("RollbackNames") THEN r.saved
+                                                             ELSE r.saved \ {<<r.lib, "names">>})], p, r.err)
           ELSE LET T == [S EXCEPT !.t[p].err = Worst(@, out), !.want[e] = None]
                IN IF F("RollbackRemnants") THEN SweepStart(T, p, "wipe") ELSE End(T, p, T.t[p].err)
 
@@ -273,11 +280,23 @@ Interrupted(p) ==                                          \* cancelled by _Clea
 CloseCogReturns(p)   == In(p, "close_cog") /\ Calm(LAMBDA S : CloseNext(S, p))
 CloseCogCancelled(p) == In(p, "close_cog") /\ Cancel(p, LAMBDA S : End(S, p, "cancel"))
 
+(* command.update(aliases=[...]) and then group.remove_command(name). That  *)
+(* removes the names that the group knows, or else those that the command   *)
+(* has now.                                                                 *)
+EditCommand ==
+  /\ "command" \in Others
+  /\ \E lib \in {s.ext[e] : e \in Exts} \ {None} :
+       /\ <<lib, "own">> \in s.subs
+       /\ s' = [s EXCEPT !.removed = @ \cup {lib},
+                         !.subs = @ \ ({<<lib, "own">>, <<lib, "names">>}
+                                       \cup (IF <<lib, "names">> \in @ THEN {<<lib, "alias">>} ELSE {}))]
+  /\ UNCHANGED <<faults, cancels>>
+
 Resume(p) ==
   \/ CogLoadReturns(p) \/ CogLoadRaises(p) \/ CogLoadCancelled(p) \/ ReplaceReturns(p) \/ ReplaceCancelled(p)
   \/ SetupReturns(p) \/ SetupRaises(p) \/ SetupCancelled(p) \/ CogUnloadReturns(p) \/ CogUnloadCancelled(p)
   \/ TeardownReturns(p) \/ TeardownCancelled(p) \/ CloseCogReturns(p) \/ CloseCogCancelled(p)
-Next == \E p \in Tasks : Start(p) \/ StopWaiting(p) \/ Resume(p) \/ Interrupted(p)
+Next == EditCommand \/ \E p \in Tasks : Start(p) \/ StopWaiting(p) \/ Resume(p) \/ Interrupted(p)
 (* A started task runs. Every hook ends, except those in HangIn of the task *)
 (* Hang. Nobody has to cancel anything.                                     *)
 MustEnd(p) == p # Hang \/ s.t[p].at \notin HangIn
@@ -303,8 +322,12 @@ AllOrNothing == \A e \in Exts : Idle(e) =>
 LastSuccessWins == \A e \in Exts : Idle(e) => s.ext[e] = s.want[e]
 (* A module and its setup always use the submodule of their own version.    *)
 OwnCode == ~s.otherCode
-(* The command groups of a loaded extension have their subcommands.         *)
-GroupsIntact == \A e \in Exts : Idle(e) /\ s.ext[e] # None => Full(s.ext[e]) \subseteq s.subs
+(* The command groups of a loaded extension have their subcommands, except  *)
+(* those that the main program removed.                                     *)
+GroupsIntact == \A e \in Exts : Idle(e) /\ s.ext[e] # None =>
+  Full(s.ext[e]) \ (IF s.ext[e] \in s.removed THEN Own(s.ext[e]) ELSE {}) \subseteq s.subs
+(* A subcommand that was removed has no alias left.                         *)
+RemovedForGood == \A lib \in s.removed : Own(lib) \cap s.subs = {}
 (* A task that was cancelled ends as cancelled.                             *)
 CancelIsRaised == \A p \in Tasks : s.t[p].at = "done" /\ s.cancelled[p] > 0 => s.t[p].result = "cancel"
 (* Nobody waits forever, not even if a hook of another task never returns.  *)

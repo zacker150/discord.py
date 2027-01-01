@@ -1429,7 +1429,11 @@ class BotBase(GroupMixin[None]):
                 for table, before in now + copies:
                     for key, command in before.items():
                         if key not in table and table.get(command.name, command) is command:
-                            table[key] = command
+                            if table is group.all_commands:
+                                # The group has to know all names, also for a removal after Command.update has changed them
+                                group._add_name(key, command)
+                            else:
+                                table[key] = command
 
         clean_up = _CleanUp()
         await clean_up.run(setup)

@@ -370,6 +370,8 @@ Extensions and cogs:
   start again either. Some of its cogs stayed.
 - |commands| Bring back the subcommands of the old command groups when a reload fails. Those
   that decorators had added were missing.
+- |commands| Remove an updated subcommand with all names after a failed reload. An alias
+  from before the update stayed in the group, and still ran the command.
 - |commands| Forget the submodules of an extension that can't be imported. The next load used
   them again, even if the files had been corrected.
 - |commands| Remove the slash command group of a :class:`.ext.commands.GroupCog` if its
