@@ -1217,6 +1217,7 @@ class Client:
             self._connection._activity = value.to_dict()  # type: ignore
         else:
             raise TypeError('activity must derive from BaseActivity.')
+        self._connection._given_activity = value
 
     @property
     def status(self) -> Status:
@@ -1237,6 +1238,7 @@ class Client:
             self._connection._status = str(value)
         else:
             raise TypeError('status must derive from Status.')
+        self._connection._given_status = value
 
     @property
     def allowed_mentions(self) -> Optional[AllowedMentions]:

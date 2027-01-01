@@ -52,13 +52,14 @@ from typing import (
     Set,
     TypeVar,
     Tuple,
+    Union,
 )
 
 import aiohttp
 import yarl
 
 from . import utils
-from .activity import BaseActivity, create_activity
+from .activity import BaseActivity
 from .backoff import LOGIN_INTERVAL, ExponentialBackoff
 from .enums import SpeakingState
 from .errors import ConnectionClosed
@@ -92,6 +93,7 @@ if TYPE_CHECKING:
     from typing_extensions import Self
 
     from .client import Client
+    from .enums import Status
     from .state import ConnectionState
     from .voice_state import VoiceConnectionState
 
@@ -177,8 +179,12 @@ class GatewayRatelimiter:
 class Presence(NamedTuple):
     """What guild.me shows."""
 
-    activities: Tuple[Any, ...] = ()
-    status: str = 'online'
+    activities: Tuple[Any, ...]
+    status: str
+
+    @classmethod
+    def given(cls, activity: Optional[BaseActivity], status: Union[Status, str, None]) -> Self:
+        return cls(() if activity is None else (activity,), str(status or 'online'))
 
 
 class PresenceChange:
@@ -220,8 +226,8 @@ class PresenceRatelimiter:
         # The last one that was written, and the number of the last one whose send is over
         self.last: Optional[PresenceChange] = None
         self.done: int = 0
-        # The one that guild.me shows: of that change, or of the login if this session had none. Discord sends neither
-        self.presence: Presence = Presence()
+        # The one that guild.me shows: of that change, or of the login if this session had none
+        self.presence: Presence = Presence.given(None, None)
         # The last connection that was logged in, which one that is, and whether it still is logged in
         self.ws: DiscordWebSocket = ws
         self.connection: int = 0
@@ -831,7 +837,6 @@ class DiscordWebSocket:
             payload['d']['shard'] = [self.shard_id, self.shard_count]
 
         state = self._connection
-        presence = Presence()
         if state._activity is not None or state._status is not None:
             payload['d']['presence'] = {
                 'status': state._status,
@@ -839,13 +844,11 @@ class DiscordWebSocket:
                 'since': 0,
                 'afk': False,
             }
-            # A copy, because create_activity() changes what it gets
-            activity = create_activity({**state._activity}, state) if state._activity else None
-            status = 'offline' if state._status == 'invisible' else state._status
-            presence = Presence((activity,) if activity is not None else (), status or 'online')
 
         if state._intents is not None:
             payload['d']['intents'] = state._intents.value
+
+        presence = Presence.given(state._given_activity, state._given_status)
 
         await self.call_hooks('before_identify', self.shard_id, initial=self._initial_identify)
         self._identified = True
@@ -1124,8 +1127,7 @@ class DiscordWebSocket:
         if self._over:
             await self.send(sent)  # Raises, unless the connection is only just closing
             return False
-        presence = Presence((activity,) if activity is not None else (), status or 'online')
-        return await self._presence_limiter.send(PresenceChange(number, sent, presence))
+        return await self._presence_limiter.send(PresenceChange(number, sent, Presence.given(activity, status)))
 
     async def request_chunks(
         self,

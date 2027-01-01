@@ -151,7 +151,7 @@ Cancelled(c) ==
     /\ UNCHANGED <<by, last, stale, log, wire, window, used, shown, kept, here, cached, unsure, losses, state, final>>
 
 \* GUILD_CREATE: after the login, if the bot joins the server, or after an outage of it. guild.me is a new object then.
-\* Discord says nothing about the presence of the bot itself. A wrong fix would only know that of the login.
+\* Of the bot itself Discord sent only the presence of the login, if any. A wrong fix would show that after a change, too.
 Comes ==
     /\ state = "up" /\ here' = TRUE
     /\ cached' = IF ~Is("ArrivesEmpty") THEN Unknown ELSE IF Is("ArrivesWithLogin") THEN kept ELSE None

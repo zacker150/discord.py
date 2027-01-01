@@ -127,8 +127,8 @@ NewName(u) ==
     /\ UNCHANGED <<in, role, online, voice, req, marks>>
 
 (* parse_presence_update, whose user may have only the ID and what changed. A new name of somebody who isn't cached is *)
-(* dropped. If the answer that brings them is already made, it has the old one: a limit of ../ready-chunking. Discord *)
-(* sends nothing about the bot itself, whose presence is in ../gateway-limiter/PresenceLimiter.tla. Here it is online. *)
+(* dropped. If the answer that brings them is already made, it has the old one: a limit of ../ready-chunking. None came *)
+(* about the bot itself. The library shows the presence that it has sent, see ../gateway-limiter. Here it is online.   *)
 Presence(u, renamed) ==
     /\ ~(renamed /\ u \notin has /\ req.made)
     /\ Presences /\ "online" \in Kinds /\ u \in in \ {Bot} /\ Change(IF renamed THEN "PresenceWithName" ELSE "Presence")
