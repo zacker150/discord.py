@@ -16,7 +16,7 @@ import socket
 import sys
 import threading
 import weakref
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 from urllib.parse import urlsplit
 
 import pytest
@@ -2267,6 +2267,74 @@ async def send_numbered(discord):
     """The voice server sends an event with a sequence number."""
     discord.link.push(discord.rules.emit([Frame(CONNECT, {'user_ids': ['10']})]))
     await settle()
+
+
+# --- overlap --------------------------------------------------------------------
+
+
+@pytest.mark.parametrize('was', ['connected', 'joining', 'reconnecting'])
+@fake_clock
+async def test_closing_ends_a_call_whose_leave_waits_for_the_send_limit(was):
+    """Otherwise its sockets and its threads would outlast Client.close() by up to a minute."""
+    async with Discord() as discord:
+        if was == 'joining':
+            discord.gates['handshake'].clear()
+            joining = asyncio.ensure_future(outcome(discord.a.connect(timeout=90)))
+            await soon(lambda: discord.links)
+            vc = discord.registered
+        else:
+            vc = await discord.a.connect(timeout=90)
+            if was == 'reconnecting':
+                discord.gates['handshake'].clear()
+                discord.link.end(4006)
+                await soon(lambda: len(discord.links) == 2, 5)
+        ended = []
+        vc.stop = lambda: ended.append('player')
+        discord.use_up_rate_limit()
+        sent = len(discord.ops)
+        leaving = asyncio.ensure_future(outcome(vc.disconnect()))
+        await settle()
+        assert not leaving.done() and readers()
+
+        await discord.client.close()
+        assert not leaving.done() and ended and not readers() and not voice_tasks()
+        assert vc._connection.socket.fileno() == -1 and all(link.ended.is_set() for link in discord.links)
+        assert discord.registered is None and len(discord.ops) == sent
+        assert await leaving is None
+        if was == 'joining':
+            assert isinstance(await joining, ClientException)
+
+
+@fake_clock
+async def test_closing_ends_a_kicked_call_whose_voice_server_closes_slowly():
+    async with Discord() as discord:
+        discord.closes_sockets = False
+        vc = await discord.a.connect(timeout=5)
+        ended = []
+        vc._player = Mock(stop=lambda: ended.append('player'))
+        discord.gates['close'].clear()
+        discord.kick()
+        await soon(lambda: vc._connection._closed)
+        await settle()
+        assert readers()
+
+        await discord.client.close()
+        assert ended and not readers() and vc._connection.socket.fileno() == -1
+        assert discord.registered is None
+        discord.gates['close'].set()
+        await settle()
+        assert not voice_tasks()
+
+
+@fake_clock
+async def test_a_kick_ends_the_player():
+    async with Discord() as discord:
+        vc = await discord.a.connect(timeout=5)
+        ended = []
+        vc._player = Mock(stop=lambda: ended.append('player'))
+        discord.kick()
+        await soon(lambda: discord.registered is None)
+        assert ended == ['player']
 
 
 # --- Other orders and errors ----------------------------------------------------
