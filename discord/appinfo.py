@@ -241,13 +241,10 @@ class AppInfo:
 
     @property
     def cover_image(self) -> Optional[Asset]:
-        """Optional[:class:`.Asset`]: Retrieves the cover image on a store embed, if any.
-
-        This is only available if the application is a game sold on Discord.
-        """
+        """Optional[:class:`.Asset`]: Retrieves the cover image of the application's default rich presence, if any."""
         if self._cover_image is None:
             return None
-        return Asset._from_cover_image(self._state, self.id, self._cover_image)
+        return Asset._from_icon(self._state, self.id, self._cover_image, path='app')
 
     @property
     def guild(self) -> Optional[Guild]:
@@ -347,8 +344,7 @@ class AppInfo:
         icon: Optional[:class:`bytes`]
             The new application’s icon as a :term:`py:bytes-like object`. Can be ``None`` to remove the icon.
         cover_image: Optional[:class:`bytes`]
-            The new application’s cover image as a :term:`py:bytes-like object` on a store embed.
-            The cover image is only available if the application is a game sold on Discord.
+            The new cover image of the application's default rich presence as a :term:`py:bytes-like object`.
             Can be ``None`` to remove the image.
         interactions_endpoint_url: Optional[:class:`str`]
             The new interactions endpoint url of the application to receive interactions over this endpoint rather than
@@ -586,15 +582,13 @@ class PartialAppInfo:
 
     @property
     def cover_image(self) -> Optional[Asset]:
-        """Optional[:class:`.Asset`]: Retrieves the cover image of the application's default rich presence.
-
-        This is only available if the application is a game sold on Discord.
+        """Optional[:class:`.Asset`]: Retrieves the cover image of the application's default rich presence, if any.
 
         .. versionadded:: 2.3
         """
         if self._cover_image is None:
             return None
-        return Asset._from_cover_image(self._state, self.id, self._cover_image)
+        return Asset._from_icon(self._state, self.id, self._cover_image, path='app')
 
     @property
     def flags(self) -> ApplicationFlags:

@@ -318,6 +318,11 @@ validated for DAVE and emits a warning at import.
   or 4022, unless the client was moved.
 - Voice heartbeats no longer acknowledge messages of an earlier voice session.
 
+Application images:
+
+- Fix the links of :attr:`MessageApplication.icon`, :attr:`MessageApplication.cover`,
+  :attr:`AppInfo.cover_image` and :attr:`PartialAppInfo.cover_image`. They led to a 404.
+
 Task loops:
 
 - |tasks| Don't run one more iteration when :meth:`Loop.stop <.ext.tasks.Loop.stop>` is
