@@ -125,6 +125,11 @@ Views and modals:
 - Allow :meth:`~ui.View.wait` and :meth:`~ui.View.stop` for a view or modal that an earlier
   event loop waited for, for example before the client was closed and started again with
   another :func:`asyncio.run`. Both raised :exc:`RuntimeError`, and the view stayed.
+- Behavior change: a :class:`ui.Modal` also ends if :meth:`~ui.Modal.on_submit` or
+  :meth:`~ui.Modal.on_error` fails or is cancelled after the interaction was responded to,
+  or may have been. :meth:`~ui.Modal.wait` went on forever. If nobody responded, Discord
+  lets the user submit the modal again, so it goes on as before. It also goes on if
+  :meth:`~ui.Modal.interaction_check` refused the submission.
 - Forget all messages of a view when it ends, not only the last one.
 - Keep dynamic items when a view with them ends, if another view has them or they were
   added with :meth:`Client.add_dynamic_items`. They stopped working.

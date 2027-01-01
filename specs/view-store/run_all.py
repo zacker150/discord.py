@@ -28,6 +28,8 @@ EXPECTED = {
     'ImportedModal': ('ModalStore', None),
     'ImportedModalWaits': ('ModalStore', None),
     'ImportedAndOwn': ('ModalStore', None),
+    'FailedForms': ('ModalStore', None),
+    'FailedFormsOfOneUser': ('ModalStore', None),
     'AsWritten': ('ViewStore', 'any'),
     'ViewLifeAsWritten': ('ViewLife', 'any'),
     'ModalStoreAsWritten': ('ModalStore', 'any'),
@@ -48,6 +50,7 @@ EXPECTED = {
     'LostFormReply': ('ModalStore', 'LostFormReachesModal'),
     'ClosedLoop': ('ViewLife', 'WaitTellsTruth'),
     'ClosedLoopStop': ('ViewLife', 'OverMeansGone'),
+    'FailedSubmit': ('ModalStore', 'AnsweredFormEnds'),
     'CancelledWait': ('ViewLife', 'ClickHandled'),
     'CancelledWaitOthers': ('ViewLife', 'WaitTellsTruth'),
     'CancelledWaitTimeout': ('ViewLife', 'TimesOut'),
@@ -74,6 +77,7 @@ EXPECTED = {
     'MutantDropTooEarly': ('ModalStore', 'SubmissionReachesModal'),
     'MutantKeepReplaced': ('ModalStore', 'KeptWhileReachable'),
     'MutantOneEntry': ('ModalStore', 'SubmissionReachesModal'),
+    'MutantEndUnanswered': ('ModalStore', 'UnansweredChangesNothing'),
 }
 
 
