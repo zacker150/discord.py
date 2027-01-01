@@ -298,6 +298,10 @@ Changing commands:
   the guilds of the slash command if it gets new ``guild_ids``.
 - |commands| Change nothing if :meth:`Command.update <.ext.commands.Command.update>`
   raises an error.
+- |commands| Remove all names of a command in ``remove_command``. If it had got other aliases
+  after it was added, the old ones stayed and still ran it. After
+  :meth:`Command.update <.ext.commands.Command.update>`, both the old and the new name of the
+  command remove all of them.
 - |commands| Run the checks of a command in the order of their decorators also in a cog.
   Each new instance of the cog reversed them, and a check that was added to the command of
   one instance was added to all.

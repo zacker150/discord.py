@@ -1495,6 +1495,8 @@ class GroupMixin(Generic[CogT]):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         case_insensitive = kwargs.get('case_insensitive', False)
         self.all_commands: Dict[str, Command[CogT, ..., Any]] = _CaseInsensitiveDict() if case_insensitive else {}
+        # Command.update can change the name and the aliases of a command, but not what it was added by
+        self._added_names: Dict[Command[CogT, ..., Any], List[str]] = {}
         self.case_insensitive: bool = case_insensitive
         super().__init__(*args, **kwargs)
 
@@ -1544,14 +1546,18 @@ class GroupMixin(Generic[CogT]):
         if command.name in self.all_commands:
             raise CommandRegistrationError(command.name)
 
-        self.all_commands[command.name] = command
+        self._add_name(command.name, command)
         for alias in command.aliases:
             if alias in self.all_commands:
                 self.remove_command(command.name)
                 raise CommandRegistrationError(alias, alias_conflict=True)
-            self.all_commands[alias] = command
+            self._add_name(alias, command)
 
         command._on_added()
+
+    def _add_name(self, name: str, command: Command[CogT, ..., Any]) -> None:
+        self.all_commands[name] = command
+        self._added_names.setdefault(command, []).append(name)
 
     def remove_command(self, name: str, /) -> Optional[Command[CogT, ..., Any]]:
         """Remove a :class:`.Command` from the internal list
@@ -1574,24 +1580,24 @@ class GroupMixin(Generic[CogT]):
             The command that was removed. If the name is not valid then
             ``None`` is returned instead.
         """
-        command = self.all_commands.pop(name, None)
+        command = self.all_commands.get(name)
 
         # does not exist
         if command is None:
             return None
 
-        if name in command.aliases:
-            # we're removing an alias so we don't want to remove the rest
-            return command
-
-        # we're not removing the alias so let's delete the rest of them.
-        for alias in command.aliases:
-            cmd = self.all_commands.pop(alias, None)
-            # in the case of a CommandRegistrationError, an alias might conflict
-            # with an already existing command. If this is the case, we want to
-            # make sure the pre-existing command is not removed.
-            if cmd is not None and cmd != command:
-                self.all_commands[alias] = cmd
+        # A bot can also have put the command into all_commands itself
+        names = self._added_names.get(command) or [command.name, *command.aliases]
+        # After an update, the name that it was added with and the one that it has now can both be its name
+        main = [key for key in (names[0], command.name) if self.all_commands.get(key) is command]
+        del self.all_commands[name]
+        if any(key not in self.all_commands for key in main):
+            # we're not removing an alias so let's delete the rest of them.
+            self._added_names.pop(command, None)
+            for key in names:
+                # An alias that was removed before can belong to another command now
+                if self.all_commands.get(key) is command:
+                    del self.all_commands[key]
         return command
 
     def walk_commands(self) -> Generator[Command[CogT, ..., Any], None, None]:
@@ -1783,7 +1789,8 @@ class Group(GroupMixin[CogT], Command[CogT, P, T]):
                     raise CommandRegistrationError(key, alias_conflict=key in command.aliases)
 
         super()._apply_update(kwargs)
-        self.all_commands.update(new)
+        for name, command in new.items():
+            self._add_name(name, command)
 
     def copy(self) -> Self:
         """Creates a copy of this :class:`Group`.

@@ -991,17 +991,22 @@ class HybridGroup(Group[CogT, P, T]):
         if command.name in self.all_commands:
             raise CommandRegistrationError(command.name)
 
-        self.all_commands[command.name] = command
+        self._add_name(command.name, command)
         for alias in command.aliases:
             if alias in self.all_commands:
                 self.remove_command(command.name)
                 raise CommandRegistrationError(alias, alias_conflict=True)
-            self.all_commands[alias] = command
+            self._add_name(alias, command)
 
     def remove_command(self, name: str, /) -> Optional[Command[CogT, ..., Any]]:
+        command = self.all_commands.get(name)
+        added = self._added_names.get(command) if command else None
         cmd = super().remove_command(name)
         if self.app_command:
             self.app_command.remove_command(name)
+            if added and command not in self._added_names:
+                # The slash half has the name that the command was added with
+                self.app_command.remove_command(added[0])
         return cmd
 
     def command(
