@@ -45,8 +45,8 @@ class Limit:
         slots = collections.Counter()  # also those of waiters that got one but have not run yet
         waiting = collections.defaultdict(list)
         for task, (pc, use) in enumerate(zip(state.pc, state.use)):
-            running[use] += pc in ('prep', 'body', 'errHold') and not state.freed[task]
-            slots[use] += pc in ('prep', 'body', 'errHold', 'woken') and not state.freed[task]
+            running[use] += pc in ('prep', 'body') and not state.freed[task]
+            slots[use] += pc in ('prep', 'body', 'woken') and not state.freed[task]
             if pc in ('waiting', 'cancelled'):
                 waiting[use].append(task)
         for use, name in zip(self.world.uses, state.mapping):

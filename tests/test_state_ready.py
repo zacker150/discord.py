@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import sys
 
 import pytest
 
+import discord
 from fakes.clock import fake_clock, settle, until
 from state_world import BIG, HUGE, OTHER_SHARD, World, guild
 
@@ -526,3 +528,27 @@ async def test_old_ready_task_stops(shards, phase, monkeypatch):
         assert w.count(*ready) == 0  # It comes 8 s after the last guild
         await asyncio.sleep(10)
         assert w.count(*ready) == 1
+
+
+@pytest.mark.parametrize('cleared', [False, True])
+@pytest.mark.parametrize('shards', [None, 1, 2])
+@fake_clock
+async def test_close_lets_go_of_guilds_that_the_ready_task_did_not_get_to(shards, cleared):
+    """The task waits for the members of the first guild, so the others are still in its queue."""
+    others = (OTHER_SHARD, OTHER_SHARD + 1) if shards == 2 else ()
+    async with World(1, 2, 3, *others, shards=shards) as w:
+        for shard in range(shards or 1):
+            w.use_up_rate_limit(shard)
+        await w.up(1, 2, 3, *others, members=BIG)
+        await asyncio.sleep(3)
+        assert len(w.client.guilds) == 3 + len(others)
+        await w.client.close()
+        await w.task
+        if cleared:
+            w.client.clear()
+        else:
+            w.state._guilds.clear()
+        w.events.clear()
+        await settle()
+        gc.collect()
+        assert [thing for thing in gc.get_objects() if type(thing) is discord.Guild and thing._state is w.state] == []

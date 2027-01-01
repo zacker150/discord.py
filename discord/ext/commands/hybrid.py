@@ -32,6 +32,7 @@ from typing import (
     Dict,
     Generic,
     List,
+    Mapping,
     Tuple,
     Type,
     TypeVar,
@@ -40,6 +41,7 @@ from typing import (
     overload,
 )
 
+from copy import copy as shallow_copy
 import discord
 import inspect
 from discord import app_commands
@@ -365,6 +367,33 @@ def replace_parameters(
     return list(params.values())
 
 
+def _copy_texts(source: Any, target: Any) -> None:
+    """Copies the name and description of an application command or group."""
+    target.name, target._locale_name = source.name, source._locale_name
+    target.description, target._locale_description = source.description, source._locale_description
+
+
+def _get_slash_name(command: Any) -> Tuple[str, app_commands.locale_str]:
+    """The name that a hybrid command gives to a new slash command. A plain one can be translated, too."""
+    return command.name, command._locale_name or app_commands.locale_str(command.name)
+
+
+def _with_new_names(group: app_commands.Group, fallback: Optional[str]) -> Dict[str, Any]:
+    """The children of the slash group of a hybrid group, for a copy of the hybrid group."""
+    children: Dict[str, Any] = {}
+    for name, child in group._children.items():
+        command = getattr(child, 'wrapped', None)
+        # The fallback wraps the group itself
+        if command and name != fallback:
+            # Command.update can have given it a new name, which only waits in this group
+            child = shallow_copy(child)
+            child.name, child._locale_name = _get_slash_name(command)
+            if isinstance(child, app_commands.Group):
+                child._children = _with_new_names(child, command.fallback)
+        children[child.name] = child
+    return children
+
+
 class HybridAppCommand(discord.app_commands.Command[CogT, P, T]):
     __commands_is_hybrid_app_command__: ClassVar[bool] = True
 
@@ -506,13 +535,20 @@ class HybridAppCommand(discord.app_commands.Command[CogT, P, T]):
         command = self.wrapped
         bot.dispatch('command', ctx)
         value = None
-        callback_completed = False
         async with _Invocation(command, ctx) as invocation:
             try:
                 await invocation.prepare()
-                # This lies and just always passes a Context instead of an Interaction.
-                value = await self._do_call(ctx, ctx.kwargs)  # type: ignore
-                callback_completed = True
+                try:
+                    # This lies and just always passes a Context instead of an Interaction.
+                    value = await self._do_call(ctx, ctx.kwargs)  # type: ignore
+                except:
+                    ctx.command_failed = True
+                    raise
+                finally:
+                    # The same order as in hooked_wrapped_callback. The error handler comes after this
+                    await invocation.end()
+                    interaction.command_failed = ctx.command_failed
+                    await command.call_after_hooks(ctx)
             except app_commands.CommandSignatureMismatch:
                 raise
             except (app_commands.TransformerError, app_commands.CommandInvokeError) as e:
@@ -531,9 +567,6 @@ class HybridAppCommand(discord.app_commands.Command[CogT, P, T]):
             finally:
                 interaction.command_failed = ctx.command_failed
 
-        if callback_completed:
-            await command.call_after_hooks(ctx)
-
         if not ctx.command_failed:
             bot.dispatch('command_completion', ctx)
 
@@ -541,14 +574,59 @@ class HybridAppCommand(discord.app_commands.Command[CogT, P, T]):
         return value
 
 
-def _keep_checks(old: Optional[HybridAppCommand[Any, Any, Any]], new: Optional[HybridAppCommand[Any, Any, Any]]) -> None:
-    """Command.update makes a new app command. Decorators above the command and add_check can have changed the old one."""
-    if old is not None and new is not None:
-        new.checks = old.checks
-        new._cooldowns = old._cooldowns
+def _get_running(
+    command: Union[HybridCommand[Any, ..., Any], HybridGroup[Any, ..., Any]], ctx: Context[Any]
+) -> Optional[HybridAppCommand[Any, ..., Any]]:
+    """The app command that somebody used to run this command. Command.update can have taken it away from the command."""
+    running = ctx.interaction and ctx.interaction.command
+    return running if isinstance(running, HybridAppCommand) and running.wrapped is command else None
 
 
-class HybridCommand(Command[CogT, P, T]):
+class _KeepsAppCommand:
+    """Command.update makes a new app command. HybridCommand and HybridGroup keep the one that others have, and change it."""
+
+    _was_added: bool = False
+    _new_name_waits: bool = False  # Then app_command still has the old name
+    _new_guild_ids: Any = MISSING  # What app_command gets when the group is added, unless MISSING
+
+    if TYPE_CHECKING:
+        name: str
+        app_command: Any
+        _locale_name: Optional[app_commands.locale_str]
+
+    def _keep_app_command(self, old: Any) -> None:
+        # The command tree, the parent and the cog have the old one. But they know it by its name and its guilds. New ones
+        # have to wait until the command is added again, like the name of the text command.
+        new, old_name = self.app_command, (old.name, old._locale_name)
+        _copy_texts(new, old)
+        if old.name != old_name[0]:
+            old.name, old._locale_name = old_name
+            self._new_name_waits = True
+        self.app_command = old
+
+    def _on_added(self) -> None:
+        self._was_added = True
+        self._use_new_place()
+
+    def _use_new_place(self) -> None:
+        old = self.app_command
+        # A GroupCog still has the group when the bot gets the text command
+        waits = self._new_name_waits or self._new_guild_ids is not MISSING
+        if not waits or (old.parent and old.parent.get_command(old.name) is old):
+            return
+        # The tree can still have the old one for some guild, so that has to keep its name
+        self.app_command = new = shallow_copy(old)
+        if self._new_name_waits:
+            new.name, new._locale_name = _get_slash_name(self)
+        if self._new_guild_ids is not MISSING:
+            new._guild_ids = self._new_guild_ids
+        for child in getattr(new, '_children', {}).values():
+            child.parent = new
+        self._new_name_waits = False
+        self._new_guild_ids = MISSING
+
+
+class HybridCommand(_KeepsAppCommand, Command[CogT, P, T]):
     r"""A class that is both an application command and a regular text command.
 
     This has the same parameters and attributes as a regular :class:`~discord.ext.commands.Command`.
@@ -591,6 +669,10 @@ class HybridCommand(Command[CogT, P, T]):
             HybridAppCommand(self) if self.with_app_command else None
         )
 
+    if TYPE_CHECKING:  # Command.update does it all, but takes more here
+
+        def update(self, **kwargs: Unpack[_HybridCommandDecoratorKwargs]) -> None: ...
+
     @property
     def __discord_app_commands_unwrap__(self) -> Optional[HybridAppCommand[CogT, Any, T]]:
         return self.app_command
@@ -609,22 +691,29 @@ class HybridCommand(Command[CogT, P, T]):
         if not self.enabled:
             raise DisabledCommand(f'{self.name} command is disabled')
 
-        if ctx.interaction is not None and self.app_command:
-            return await self.app_command._check_can_run(ctx.interaction)
+        app_command = _get_running(self, ctx) or self.app_command
+        if ctx.interaction is not None and app_command:
+            return await app_command._check_can_run(ctx.interaction)
         else:
             return await super().can_run(ctx)
 
     async def _parse_arguments(self, ctx: Context[BotT]) -> None:
         interaction = ctx.interaction
+        app_command = _get_running(self, ctx) or self.app_command
         if interaction is None:
             return await super()._parse_arguments(ctx)
-        elif self.app_command:
-            ctx.kwargs = await self.app_command._transform_arguments(interaction, interaction.namespace)
+        elif app_command:
+            ctx.kwargs = await app_command._transform_arguments(interaction, interaction.namespace)
 
-    def update(self, **kwargs: Unpack[_HybridCommandKwargs]) -> None:
-        app_command = self.app_command
-        super().update(**kwargs)
-        _keep_checks(app_command, self.app_command)
+    def _apply_update(self, kwargs: Mapping[str, Any]) -> None:
+        old = self.app_command
+        super()._apply_update(kwargs)
+        # Nothing can fail from here on
+        self._new_name_waits = False
+        if old is not None and self.app_command is not None:
+            self._keep_app_command(old)
+        if not self._was_added:
+            self._use_new_place()
 
     def _ensure_assignment_on_copy(self, other: Self) -> Self:
         copy = super()._ensure_assignment_on_copy(other)
@@ -633,6 +722,8 @@ class HybridCommand(Command[CogT, P, T]):
         else:
             copy.app_command = self.app_command.copy()
             copy.app_command.wrapped = copy
+            if self._new_name_waits:
+                copy.app_command.name, copy.app_command._locale_name = _get_slash_name(copy)
         return copy
 
     def autocomplete(
@@ -666,7 +757,7 @@ class HybridCommand(Command[CogT, P, T]):
         return self.app_command.autocomplete(name)
 
 
-class HybridGroup(Group[CogT, P, T]):
+class HybridGroup(_KeepsAppCommand, Group[CogT, P, T]):
     r"""A class that is both an application command group and a regular text group.
 
     This has the same parameters and attributes as a regular :class:`~discord.ext.commands.Group`.
@@ -774,11 +865,6 @@ class HybridGroup(Group[CogT, P, T]):
     def __discord_app_commands_unwrap__(self) -> Optional[app_commands.Group]:
         return self.app_command
 
-    def update(self, **kwargs: Unpack[_HybridGroupKwargs]) -> None:
-        fallback = self._fallback_command
-        super().update(**kwargs)
-        _keep_checks(fallback, self._fallback_command)
-
     @property
     def cog(self) -> CogT:
         return self._cog
@@ -791,7 +877,10 @@ class HybridGroup(Group[CogT, P, T]):
             fallback.binding = value
 
     async def can_run(self, ctx: Context[BotT], /) -> bool:
-        fallback = self._fallback_command
+        if not self.enabled:
+            raise DisabledCommand(f'{self.name} command is disabled')
+
+        fallback = _get_running(self, ctx) or self._fallback_command
         if ctx.interaction is not None and fallback:
             return await fallback._check_can_run(ctx.interaction)
         else:
@@ -799,7 +888,7 @@ class HybridGroup(Group[CogT, P, T]):
 
     async def _parse_arguments(self, ctx: Context[BotT]) -> None:
         interaction = ctx.interaction
-        fallback = self._fallback_command
+        fallback = _get_running(self, ctx) or self._fallback_command
         if interaction is not None and fallback:
             ctx.kwargs = await fallback._transform_arguments(interaction, interaction.namespace)
         else:
@@ -809,6 +898,60 @@ class HybridGroup(Group[CogT, P, T]):
         copy = super()._ensure_assignment_on_copy(other)
         copy.fallback = self.fallback
         return copy
+
+    if TYPE_CHECKING:  # Command.update does it all, but takes more here
+
+        def update(self, **kwargs: Unpack[_HybridGroupDecoratorKwargs]) -> None: ...
+
+    def _apply_update(self, kwargs: Mapping[str, Any]) -> None:
+        group, fallback_name = self.app_command, self.fallback
+        super()._apply_update(kwargs)
+        updated, fallback = self.app_command, self._fallback_command
+        self._new_name_waits = False
+        if not updated:
+            self._new_guild_ids = MISSING
+            return
+
+        children: Dict[str, Union[app_commands.Command[Any, ..., Any], app_commands.Group]] = {}
+        if fallback:
+            children[fallback.name] = fallback
+        if group:
+            old_fallback = group.get_command(fallback_name)  # type: ignore # None is not found
+            subcommands = [(name, child) for name, child in group._children.items() if child is not old_fallback]
+        else:
+            old_fallback = None
+            hybrids = [command for command in self.commands if isinstance(command, (HybridCommand, HybridGroup))]
+            subcommands = [(command.app_command.name, command.app_command) for command in hybrids if command.app_command]
+            for name, child in subcommands:
+                if isinstance(child, app_commands.Group) and (
+                    self.parent is not None or any(isinstance(c, app_commands.Group) for c in child.commands)
+                ):
+                    raise ValueError(f'{name!r} is too nested, groups can only be nested at most one level')
+        for name, child in subcommands:
+            if name in children:
+                raise CommandRegistrationError(name)
+            children[name] = child
+        if len(children) > 25:
+            raise ValueError('maximum number of child commands exceeded')
+
+        # Nothing can fail from here on
+        if fallback and old_fallback:
+            # It has what was set on it after it was made
+            _copy_texts(fallback, old_fallback)
+            children[fallback.name] = old_fallback
+        if group:
+            self._keep_app_command(group)
+            if 'guild_ids' in kwargs:
+                self._new_guild_ids = MISSING if updated._guild_ids == group._guild_ids else updated._guild_ids
+        else:
+            updated.parent = (isinstance(self.parent, HybridGroup) and self.parent.app_command) or None
+        # In place, since _use_new_place shares it
+        self.app_command._children.clear()
+        self.app_command._children.update(children)
+        for child in children.values():
+            child.parent = self.app_command
+        if not self._was_added:
+            self._use_new_place()
 
     def _update_copy(self, kwargs: Dict[str, Any]) -> Self:
         copy = super()._update_copy(kwargs)
@@ -820,7 +963,7 @@ class HybridGroup(Group[CogT, P, T]):
         if copy.app_command and self.app_command:
             # This is a very lazy copy because the CogMeta will properly copy it
             # with bindings and all later
-            copy.app_command._children = self.app_command._children.copy()
+            copy.app_command._children = _with_new_names(self.app_command, self.fallback)
 
         # Ensure the copy's fallback wraps the copy
         if copy._fallback_command and self._fallback_command:
@@ -889,6 +1032,7 @@ class HybridGroup(Group[CogT, P, T]):
         if isinstance(command, HybridGroup) and self.parent is not None:
             raise ValueError(f'{command.qualified_name!r} is too nested, groups can only be nested at most one level')
 
+        command._on_added()
         if command.app_command and self.app_command:
             self.app_command.add_command(command.app_command)
 
@@ -897,17 +1041,22 @@ class HybridGroup(Group[CogT, P, T]):
         if command.name in self.all_commands:
             raise CommandRegistrationError(command.name)
 
-        self.all_commands[command.name] = command
+        self._add_name(command.name, command)
         for alias in command.aliases:
             if alias in self.all_commands:
                 self.remove_command(command.name)
                 raise CommandRegistrationError(alias, alias_conflict=True)
-            self.all_commands[alias] = command
+            self._add_name(alias, command)
 
     def remove_command(self, name: str, /) -> Optional[Command[CogT, ..., Any]]:
+        command = self.all_commands.get(name)
+        added = self._added_names.get(command) if command else None
         cmd = super().remove_command(name)
         if self.app_command:
             self.app_command.remove_command(name)
+            if added and command not in self._added_names:
+                # The slash half has the name that the command was added with
+                self.app_command.remove_command(added[0])
         return cmd
 
     def command(

@@ -1,0 +1,571 @@
+"""Waiting for events, and who else gets them: Client.wait_for, Client.dispatch and the listeners of a Bot.
+
+specs/event-waiters has a model of this. The section titles below are the names of the bugs in its README.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import functools
+import gc
+import inspect
+import sys
+import threading
+import time
+import weakref
+
+import discord
+import pytest
+from discord.ext import commands
+
+from fake_views import CHANNEL, on_fake_clock
+from fakes import clock
+from fakes.clock import settle
+
+
+class Bot(commands.Bot):
+    def __init__(self):
+        super().__init__('!', intents=discord.Intents.none())
+        self.handled = []
+
+    async def on_ping(self, number):
+        self.handled.append(number)
+
+    def wait(self, check=None, **options):
+        """A task that waits for a ping."""
+        return asyncio.create_task(self.wait_for('ping', check=check, **options))
+
+
+def with_bot(function):
+    """Runs an async test on virtual time, with a Bot that isn't connected as its argument `bot`."""
+
+    async def main(**kwargs):
+        bot = Bot()
+        async with bot:
+            await asyncio.wait_for(function(bot, **kwargs), 1000)
+
+    @functools.wraps(function)
+    def test(**kwargs):
+        clock.run(main(**kwargs))
+
+    # pytest must not take `bot` for a fixture
+    signature = inspect.signature(function)
+    test.__signature__ = signature.replace(parameters=[p for n, p in signature.parameters.items() if n != 'bot'])
+    return test
+
+
+async def ends(task):
+    """How a wait that should be over has ended."""
+    await settle()
+    assert task.done(), 'still waiting'
+    return 'cancelled' if task.cancelled() else task.exception() or task.result()
+
+
+# OwnCancel: a check ends its own wait and then answers. Setting the result raised an error out of dispatch()
+
+
+@pytest.mark.parametrize('answer', ['yes', 'no', 'error', 'cancelled'])
+@with_bot
+async def test_check_that_cancels_its_own_wait(bot, answer, caplog):
+    def check(number):
+        own.cancel()
+        if answer == 'error':
+            raise ValueError
+        if answer == 'cancelled':
+            raise asyncio.CancelledError
+        return answer == 'yes'
+
+    first, own, last = bot.wait(), bot.wait(check), bot.wait()
+    await settle()
+    bot.dispatch('ping', 1)
+    assert [await ends(task) for task in (first, own, last)] == [1, 'cancelled', 1]
+    # Nobody else would see the error
+    logged = [type(record.exc_info[1]) for record in caplog.records if record.exc_info]
+    assert logged == ([ValueError] if answer == 'error' else [])
+
+    # The first wait has its result. Another event must not touch it
+    bot.dispatch('ping', 2)
+    await settle()
+    assert bot.handled == [1, 2]
+
+
+# BadAnswer, CancelledAnswer: a check fails in a way that dispatch() passed on to its caller
+
+
+class Array:
+    """Like one of numpy."""
+
+    def __bool__(self):
+        raise ValueError('ambiguous')
+
+
+def raise_cancelled(number):
+    raise asyncio.CancelledError
+
+
+@pytest.mark.parametrize(
+    'check, outcome',
+    [
+        (lambda number: 1 / 0, ZeroDivisionError),
+        (lambda number: Array(), ValueError),
+        (lambda number: next(iter(())), RuntimeError),  # StopIteration. Before Python 3.13 a future refuses it
+        (raise_cancelled, 'cancelled'),
+    ],
+    ids=['error', 'bool', 'StopIteration', 'CancelledError'],
+)
+@with_bot
+async def test_check_that_fails(bot, check, outcome):
+    first, failing, last = bot.wait(), bot.wait(check), bot.wait()
+    await settle()
+    bot.dispatch('ping', 1)
+    bot.dispatch('ping', 2)
+    end = await ends(failing)
+    assert end == outcome or isinstance(outcome, type) and type(end) is outcome
+    assert [await ends(first), await ends(last)] == [1, 1]
+    assert bot.handled == [1, 2]
+
+
+@pytest.mark.parametrize('error', [KeyboardInterrupt, SystemExit])
+@with_bot
+async def test_check_that_ends_the_program(bot, error):
+    def check(number):
+        raise error
+
+    bot.wait(check)
+    await settle()
+    with pytest.raises(error):
+        bot.dispatch('ping', 1)
+
+
+@on_fake_clock
+async def test_bot_stays_connected(d):
+    """The same with a message from Discord. The error ended Client.start(), and with it the bot."""
+    handled = []
+
+    @d.client.event
+    async def on_message(message):
+        handled.append(message.content)
+
+    def check(message):
+        own.cancel()
+        return True
+
+    own = asyncio.create_task(d.client.wait_for('message', check=check))
+    other = asyncio.create_task(d.client.wait_for('message'))
+    await settle()
+    for content in ('one', 'two'):
+        d.api.store.write({'content': content}, 0, str(CHANNEL), author=d.api.user)
+        await d.seen()
+    assert (await other).content == 'one'
+    assert handled == ['one', 'two']
+    assert not d.client.is_closed()
+
+
+@with_bot
+async def test_check_that_ends_other_waits(bot):
+    def check(number):
+        before.cancel()
+        after.cancel()
+        return True
+
+    asked = []
+    before, own, after = bot.wait(lambda number: False), bot.wait(check), bot.wait(asked.append)
+    last = bot.wait()
+    await settle()
+    bot.dispatch('ping', 1)
+    assert [await ends(task) for task in (before, own, after, last)] == ['cancelled', 1, 'cancelled', 1]
+    assert asked == []
+
+
+@pytest.mark.parametrize('args, result', [((), None), ((0,), 0), (((),), ()), ((None,), None), ((1, 2), (1, 2))])
+@with_bot
+async def test_result(bot, args, result):
+    waiting = asyncio.create_task(bot.wait_for('pong'))
+    await settle()
+    bot.dispatch('pong', *args)
+    assert await waiting == result
+
+
+# NestedEvent: a check dispatches the event that it is checking. Waiters were removed by indexes that were out of date
+
+
+@with_bot
+async def test_event_inside_of_a_check(bot):
+    def check(number):
+        if number == 1:
+            bot.dispatch('ping', 2)
+        return number == 4
+
+    second, first = bot.wait(lambda number: number == 2), bot.wait(lambda number: number == 1)
+    nesting, also_first = bot.wait(check), bot.wait(lambda number: number == 1)
+    await settle()
+    bot.dispatch('ping', 1)
+    assert [await ends(task) for task in (second, first, also_first)] == [2, 1, 1]
+    bot.dispatch('ping', 3)
+    bot.dispatch('ping', 4)
+    assert await ends(nesting) == 4
+    assert bot.handled == [2, 1, 3, 4]
+
+
+@with_bot
+async def test_every_wait_ends_inside_of_a_check(bot):
+    def check(number):
+        if number == 1:
+            bot.dispatch('ping', 2)
+            late.append(bot.wait())
+        return True
+
+    late = []
+    nesting, other = bot.wait(check), bot.wait()
+    await settle()
+    bot.dispatch('ping', 1)
+    assert [await ends(nesting), await ends(other)] == [2, 2]
+    bot.dispatch('ping', 3)
+    assert await ends(late[0]) == 3
+    assert bot.handled == [2, 1, 3]
+
+
+# JoinsEvent: a check calls wait_for(). The new wait got the event from before it
+
+
+@with_bot
+async def test_wait_that_starts_inside_of_a_check(bot):
+    def check(number):
+        if not late:
+            late.append(bot.wait())
+        return False
+
+    late = []
+    waiting = bot.wait(check)
+    await settle()
+    bot.dispatch('ping', 1)
+    await settle()
+    bot.dispatch('ping', 2)
+    assert await ends(late[0]) == 2
+    assert not waiting.done()
+
+
+# EndedKept, NeverStarted: a wait is over, but the client still has its check
+
+
+class Payload:
+    """Something that a check refers to."""
+
+    def check(self, number):
+        return True
+
+
+@pytest.mark.parametrize('end', ['event', 'timeout', 'cancel', 'cancel at once', 'never awaited', 'error'])
+@with_bot
+async def test_check_is_freed_after_the_wait(bot, end):
+    def fails(number, payload):
+        raise ValueError
+
+    payload = Payload()
+    freed = weakref.ref(payload)
+    check = functools.partial(fails, payload=payload) if end == 'error' else payload.check
+    coroutine = bot.wait_for('PING', check=check, timeout=5 if end == 'timeout' else None)
+    del payload, check
+    if end == 'never awaited':
+        with pytest.warns(RuntimeWarning, match='never awaited'):
+            del coroutine
+    else:
+        task = asyncio.create_task(coroutine)
+        del coroutine
+        if end != 'cancel at once':
+            await settle()
+            assert freed()
+        if end in ('event', 'error'):
+            bot.dispatch('ping', 1)
+        elif end == 'timeout':
+            await asyncio.sleep(6)
+        else:
+            task.cancel()
+        await asyncio.wait([task])
+        if end == 'cancel at once':
+            del task  # It has the coroutine, which was never started
+        elif end == 'timeout':
+            assert type(task.exception()) is asyncio.TimeoutError
+        elif end == 'error':
+            assert type(task.exception()) is ValueError
+            del task  # The traceback has the check
+    await settle()
+    gc.collect()
+    assert freed() is None
+    assert not bot._listeners  # An app can have any number of event names
+
+
+def test_coroutine_that_is_dropped_after_its_loop(monkeypatch):
+    """Nothing can run in a closed loop any more. That is no error."""
+    bot = Bot()
+
+    async def main():
+        await bot._async_setup_hook()
+        return bot.wait_for('ping')
+
+    loop = asyncio.new_event_loop()
+    coroutine = loop.run_until_complete(main())
+    loop.close()
+    errors = []
+    monkeypatch.setattr(sys, 'unraisablehook', lambda error: errors.append(repr(error.exc_value)))
+    with pytest.warns(RuntimeWarning, match='never awaited'):
+        del coroutine
+        gc.collect()
+    assert errors == []
+
+
+def test_coroutine_that_is_dropped_in_another_thread():
+    """The garbage collector runs in any thread. The event loop sleeps, and has to wake up for it."""
+    bot = Bot()
+
+    async def main():
+        await bot._async_setup_hook()
+        loop, over = asyncio.get_running_loop(), asyncio.Event()
+        coroutines = [bot.wait_for('ping')]
+        [future] = bot._listeners['ping']
+        ended = threading.Event()
+        future.add_done_callback(lambda _: ended.set())
+
+        def drop():
+            time.sleep(0.1)  # Until the loop sleeps
+            coroutines.clear()
+            gc.collect()
+            woken.append(ended.wait(5))
+            loop.call_soon_threadsafe(over.set)
+
+        thread = threading.Thread(target=drop)
+        thread.start()
+        await over.wait()
+        thread.join()
+
+    woken = []
+    with pytest.warns(RuntimeWarning, match='never awaited'):
+        asyncio.run(main())
+    assert woken == [True]
+    assert not bot._listeners
+
+
+@with_bot
+async def test_waits_that_end_leave_the_others(bot):
+    tasks = [bot.wait(timeout=5 if number % 3 == 0 else None) for number in range(30)]
+    await settle()
+    for task in tasks[1::3]:
+        task.cancel()
+    await asyncio.sleep(6)
+    bot.dispatch('ping', 1)
+    assert [await ends(task) for task in tasks[2::3]] == [1] * 10
+    assert all(task.cancelled() for task in tasks[1::3])
+    assert {type(task.exception()) for task in tasks[::3]} == {asyncio.TimeoutError}
+
+
+@with_bot
+async def test_wait_across_a_reopening(bot):
+    """close() and clear() leave a wait alone, as before."""
+    waiting = bot.wait()
+    await settle()
+    await bot.close()
+    bot.clear()
+    async with bot:
+        bot.dispatch('ping', 1)
+        assert await ends(waiting) == 1
+
+
+# ClosedLoop, ClosedKept: a wait belongs to an event loop that was closed. asyncio.run() cancels such tasks, loop.close() does not
+
+
+@pytest.mark.parametrize('answer', ['yes', 'error'])
+@pytest.mark.parametrize('closed', ['before', 'after'])
+def test_wait_of_a_closed_loop(closed, answer, caplog):
+    """The loop is closed before or after the client is set up in another one."""
+    bot, asked = Bot(), []
+
+    def check(number):
+        asked.append(number)
+        return 1 / 0 if answer == 'error' else True
+
+    async def first():
+        await bot._async_setup_hook()
+        task = bot.wait(check)
+        await asyncio.sleep(0)
+        return task
+
+    async def second():
+        await bot._async_setup_hook()
+        loop.close()
+        waiting = bot.wait()
+        bot.dispatch('ping', 1)
+        bot.dispatch('ping', 2)
+        assert await ends(waiting) == 1
+
+    loop = asyncio.new_event_loop()
+    old = loop.run_until_complete(first())
+    if closed == 'before':
+        loop.close()
+    asyncio.run(second())
+    assert bot.handled == [1, 2]
+    assert asked == ([] if closed == 'before' else [1])
+    assert not bot._listeners
+    assert not [record for record in caplog.records if record.exc_info]  # Nobody waits for the error either
+    assert not old.done()
+    old._log_destroy_pending = False  # type: ignore # asyncio would log it
+
+
+def test_wait_of_another_open_loop():
+    """It gets its event, as before."""
+    bot = Bot()
+
+    async def first():
+        await bot._async_setup_hook()
+        task = bot.wait()
+        await asyncio.sleep(0)
+        return task
+
+    async def second():
+        await bot._async_setup_hook()
+        bot.dispatch('ping', 1)
+
+    loop = asyncio.new_event_loop()
+    task = loop.run_until_complete(first())
+    asyncio.run(second())
+    assert loop.run_until_complete(ends(task)) == 1
+    loop.close()
+
+
+# ListenerSkipped: with asyncio.eager_task_factory a listener runs inside of dispatch(), and can change the listeners
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason='asyncio.eager_task_factory is new in Python 3.12')
+@with_bot
+async def test_listener_that_removes_itself(bot):
+    async def once(number):
+        heard.append('once')
+        bot.remove_listener(once, 'on_ping')
+
+    async def always(number):
+        heard.append('always')
+
+    heard = []
+    bot.add_listener(once, 'on_ping')
+    bot.add_listener(always, 'on_ping')
+    asyncio.get_running_loop().set_task_factory(asyncio.eager_task_factory)
+    bot.dispatch('ping', 1)
+    bot.dispatch('ping', 2)
+    assert heard == ['once', 'always', 'always']
+    assert bot.handled == [1, 2]
+
+
+@pytest.mark.parametrize('eager', [False, True])
+@with_bot
+async def test_listener_that_changes_the_others(bot, eager):
+    """An event is for those who were listeners when it came. With eager tasks this was different."""
+
+    async def first(number):
+        heard.append('first')
+        if number == 1:
+            bot.remove_listener(removed, 'on_ping')
+            bot.add_listener(added, 'on_ping')
+
+    async def removed(number):
+        heard.append('removed')
+
+    async def added(number):
+        heard.append('added')
+
+    heard = []
+    bot.add_listener(first, 'on_ping')
+    bot.add_listener(removed, 'on_ping')
+    if eager:
+        if sys.version_info < (3, 12):
+            pytest.skip('asyncio.eager_task_factory is new in Python 3.12')
+        asyncio.get_running_loop().set_task_factory(asyncio.eager_task_factory)
+    for number in (1, 2):
+        bot.dispatch('ping', number)
+        await settle()
+    assert heard == ['first', 'removed', 'first', 'added']
+
+
+# The same bugs in DiscordWebSocket.wait_for(), and BadResult: an error in the function that makes the result
+
+
+@pytest.mark.parametrize('bug', ['BadResult', 'OwnCancel', 'BadAnswer', 'CancelledAnswer', 'ends another', 'JoinsEvent'])
+@on_fake_clock
+async def test_socket(d, bug):
+    """Another wait of the socket gets its result, and the bot gets the messages after it."""
+
+    def wait(predicate=lambda data: True, result=lambda data: data['content']):
+        return d.client.ws.wait_for('MESSAGE_CREATE', predicate, result)
+
+    def predicate(data):
+        if bug == 'OwnCancel':
+            strange.cancel()
+        elif bug == 'BadAnswer':
+            return Array()
+        elif bug == 'CancelledAnswer':
+            raise_cancelled(data)
+        elif bug == 'ends another':
+            second.cancel()
+        elif bug == 'JoinsEvent' and not late:
+            late.append(wait())
+        return True
+
+    def result(data):
+        return 1 / 0 if bug == 'BadResult' else data['content']
+
+    handled, late = [], []
+
+    @d.client.event
+    async def on_message(message):
+        handled.append(message.content)
+
+    first, strange, second, last = wait(), wait(predicate, result), wait(), wait(lambda data: data['content'] == 'two')
+    for content in ('one', 'two'):
+        d.api.store.write({'content': content}, 0, str(CHANNEL), author=d.api.user)
+        await d.seen()
+    outcome = {'BadResult': ZeroDivisionError, 'BadAnswer': ValueError}.get(bug)
+    if outcome:
+        assert type(strange.exception()) is outcome
+    elif bug in ('OwnCancel', 'CancelledAnswer'):
+        assert strange.cancelled()
+    else:
+        assert strange.result() == 'one'
+    assert first.result() == 'one' and last.result() == 'two'
+    assert second.cancelled() if bug == 'ends another' else second.result() == 'one'
+    assert [future.result() for future in late] == (['two'] if bug == 'JoinsEvent' else [])
+    assert handled == ['one', 'two']
+
+
+@pytest.mark.parametrize('error', [KeyboardInterrupt, SystemExit])
+@on_fake_clock
+async def test_socket_function_that_ends_the_program(d, error):
+    def predicate(data):
+        raise error
+
+    future = d.client.ws.wait_for('NEVER', predicate)
+    with pytest.raises(error):
+        await d.client.ws.received_message('{"op": 0, "t": "NEVER", "d": {}}')
+    future.cancel()
+
+
+@on_fake_clock
+async def test_socket_asks_only_who_waits(d):
+    def predicate(data):
+        ended.cancel()
+        return True
+
+    asked = []
+    own = d.client.ws.wait_for('MESSAGE_CREATE', predicate)
+    ended = d.client.ws.wait_for('MESSAGE_CREATE', asked.append)
+    other = d.client.ws.wait_for('MESSAGE_DELETE', asked.append)
+    d.api.store.write({'content': 'one'}, 0, str(CHANNEL), author=d.api.user)
+    await d.seen()
+    assert own.result()['content'] == 'one'
+    assert asked == []
+    other.cancel()
+
+
+@on_fake_clock
+async def test_socket_forgets_waits(d):
+    future = d.client.ws.wait_for('NEVER', lambda data: True)
+    future.cancel()
+    await settle()
+    assert not d.client.ws._dispatch_listeners

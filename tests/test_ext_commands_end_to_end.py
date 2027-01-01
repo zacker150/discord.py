@@ -528,3 +528,63 @@ async def test_simultaneous_uses_share_a_dynamic_cooldown():
         await app.settled()
         ready.set()
         await app.replied('done 1', 'CommandOnCooldown 1', 'CommandOnCooldown 1')
+
+
+@text_and_slash
+@pytest.mark.parametrize(
+    'fails, error, steps',
+    [
+        ('nothing', None, ['before', 'callback', 'after']),
+        ('callback', ValueError, ['before', 'callback', 'after', 'error handler']),
+        ('callback', commands.BadArgument, ['before', 'callback', 'after', 'error handler']),
+        ('callback', asyncio.CancelledError, ['before', 'callback', 'after']),
+        ('after', commands.BadArgument, ['before', 'callback', 'after', 'error handler']),
+        ('before', commands.BadArgument, ['before', 'error handler']),
+    ],
+)
+@pytest.mark.asyncio
+async def test_hooks_of_a_command_that_fails(kind, fails, error, steps):
+    """Both kinds run the after hook whenever the callback has started, before the error handler and without the slot."""
+    bot = Bot()
+    seen, marked = [], []
+
+    def step(name, ctx):
+        seen.append((name, ctx.command_failed, bool(work._max_concurrency._mapping)))  # the last one is whether it has a slot
+        if name == fails:
+            raise error
+
+    @bot.hybrid_command()
+    @commands.max_concurrency(1, BucketType.default)
+    async def work(ctx):
+        await ctx.send('start')
+        step('callback', ctx)
+
+    @work.before_invoke
+    async def before(ctx):
+        step('before', ctx)
+
+    @work.after_invoke
+    async def after(ctx):
+        marked.append(ctx.interaction and ctx.interaction.command_failed)
+        step('after', ctx)
+
+    @work.error
+    async def on_error(ctx, error):
+        step('error handler', ctx)
+
+    async with discord_with(bot) as (discord,):
+        discord.invoke(kind, 'work', 1)
+        answers = ['start'] if 'callback' in steps else []
+        if steps[-1] == 'error handler':
+            wrapper = 'CommandInvokeError' if kind == 'text' else 'HybridCommandError'
+            answers.append(f'{wrapper if error is ValueError else error.__name__} 1')
+        await discord.replied(*answers)
+        await discord.settled()
+    states = {
+        'before': (False, True),
+        'callback': (False, True),
+        'after': (fails == 'callback', False),
+        'error handler': (True, False),
+    }
+    assert seen == [(name, *states[name]) for name in steps]
+    assert marked == [None if kind == 'text' else fails == 'callback'] * steps.count('after')

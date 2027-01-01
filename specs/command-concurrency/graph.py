@@ -213,7 +213,7 @@ LEADS_TO = {
     'BodyEnds': {'after'},
     'SlashBodyFails': {'errHold'},
     'ErrorHandled': {'idle'},
-    'AfterDone': {'idle'},
+    'AfterDone': FAILED,
 }
 NOBODY = {'Tick', 'Query', 'Reset'}
 
