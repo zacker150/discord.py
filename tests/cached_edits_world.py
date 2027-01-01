@@ -28,7 +28,7 @@ def attachment(id, name):
 
 
 def poll(counts, final=False):
-    """`counts` maps the IDs of answers to votes. Discord leaves out answers without votes."""
+    """`counts` maps the IDs of answers to votes. Discord may leave out answers without votes."""
     counts = [dict(id=int(id), count=count, me_voted=False) for id, count in counts.items() if count]
     return dict(
         question=dict(text='?'),

@@ -427,7 +427,7 @@ class Poll:
     def _update_results(self, data: PollResultPayload) -> None:
         self._finalized = data['is_finalized']
 
-        # Discord doesn't list answers without votes
+        # An answer that isn't listed has no votes
         counts = {int(count['id']): count for count in data['answer_counts']}
         for answer in self.answers:
             answer._update_with_results(counts.get(answer.id) or {'id': answer.id, 'count': 0, 'me_voted': False})
