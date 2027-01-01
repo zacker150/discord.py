@@ -393,6 +393,9 @@ class DiscordWebSocket:
         self._login_time: Optional[float] = None
         self._identified: bool = False
         self._rate_limiter: GatewayRatelimiter = GatewayRatelimiter()
+        # How many presences there were to send, and the number of the last one whose send is over
+        self._presences: int = 0
+        self._last_presence: int = 0
 
     @property
     def open(self) -> bool:
@@ -787,7 +790,8 @@ class DiscordWebSocket:
         activity: Optional[BaseActivity] = None,
         status: Optional[str] = None,
         since: float = 0.0,
-    ) -> None:
+    ) -> bool:
+        """Returns whether no later presence was sent meanwhile. A send can take long, and a later one can overtake it."""
         if activity is not None:
             if not isinstance(activity, BaseActivity):
                 raise TypeError('activity must derive from BaseActivity.')
@@ -810,7 +814,14 @@ class DiscordWebSocket:
 
         sent = utils._to_json(payload)
         _log.debug('Sending "%s" to change status', sent)
+        # Messages go out in the order of their calls
+        number = self._presences = self._presences + 1
         await self.send(sent)
+        if number < self._last_presence:
+            return False
+        # Not the last one that was written: its send can still fail
+        self._last_presence = number
+        return True
 
     async def request_chunks(
         self,

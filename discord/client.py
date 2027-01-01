@@ -2388,7 +2388,11 @@ class Client:
         else:
             status_str = str(status)
 
-        await self.ws.change_presence(activity=activity, status=status_str)
+        ws = self.ws
+        latest = await ws.change_presence(activity=activity, status=status_str)
+        if not latest or ws is not self.ws:
+            # The guilds show a later presence, or belong to a later connection
+            return
 
         for guild in self._connection.guilds:
             me = guild.me

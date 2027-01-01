@@ -6,7 +6,7 @@ checker, tries every order in which the tasks, the user, Discord and the network
 The library at commit `6a4a72e4` has 27 bugs. The model finds 26 of them, and all 27 were reproduced with the real library.
 With the fixes described [below](#fixes), TLC finds no error within the limits listed under [Results](#results).
 
-Two more came up [later](#found-later).
+Four more came up [later](#found-later).
 
 The library here has all of these fixes.
 
@@ -32,7 +32,7 @@ The fixes build on those of the [gateway client model](#the-gateway-fixes).
 | `AttemptOk`, `AttemptErrors`, `AttemptDropped`, `AttemptAfterClose`, `AttemptBackoffEnds` | `Shard.reidentify`, `Shard.reconnect`, `Shard._handle_disconnect` |
 | `SocketFails`, `SocketGone`, `WorkerLoops`, `LogsIn`, `BackoffEnds` | `Shard.worker` |
 | `UserCalls`, `UserLocks`, `UserShuts`, `UserDisconnected`, `UserCancelled` | `ShardInfo.disconnect`, `reconnect`, `connect` |
-| `ChangeStarts`, `ChangeSent`, `ChangeStops` | `AutoShardedClient.change_presence` |
+| `ChangeStarts`, `ChangeWrites`, `Arrives`, `ChangeReturns`, `ChangeStops` | `AutoShardedClient.change_presence` |
 | `UserCloses`, `ExitCloses`, `CloseShards`, `CloseRaises`, `CloseWaitsForItself`, `CloseHttp`, `CloseEnds`, `CancelClose` | `close`, and `Client.__aexit__` |
 | `Reopens` | `Client.clear` at any moment after `close()` was called, then `start` |
 | `HeartbeatTimeout` | `KeepAliveHandler.run`, which closes a socket that nobody reads, unless the heartbeat [was stopped](#assumptions-that-tlc-doesnt-check) |
@@ -153,6 +153,8 @@ They have configs and tests like the others.
 | --- | --- | --- | --- | --- | --- |
 | `OldDiscoveryCounts` | `shard_count` isn't the number of shards that run. The client then takes the wrong shard for a guild, or finds none, for example to join a voice channel or to load members. | `launch_shards` | No `shard_count` is given. The client is closed, cleared and started again while it asks Discord for the number. Discord's recommendation changes in between. | `CountIsLaunched` | low |
 | `LatePresence` | `guild.me` shows an older presence than the one that Discord has. | `change_presence` | `change_presence()` for all shards waits at one of them, for up to a minute, because of the limit on sending. Meanwhile a shard that it has already done gets another presence or a new session, or the client is reopened. | `PresenceIsCurrent` | low |
+| `OvertakenPresence` | `guild.me` shows an older presence than the one that Discord has, until the next change. `Client` has this, too. | `change_presence` | Two calls overlap, and the send of the first one returns last. aiohttp waits at the end of a send until its buffer is empty, but only once per 64 KiB. So the next send can return first. | `PresenceIsCurrent` | low |
+| `PresenceOfOldConnection` | The same in a new session or a reopened client. `Client` has this, too. | `change_presence` | The send is still waiting when its connection is closed. aiohttp can then return from it without an error. | `PresenceIsCurrent` | low |
 
 ## Fixes
 
@@ -189,6 +191,8 @@ The model's `Is(...)` branches describe exactly these.
 | `PresenceDuringLaunch` | Iterate over a copy. Change `guild.me` only in the guilds of the shards that got the presence. |
 | `OldDiscoveryCounts` | Store the number only if this opening of the client hasn't been closed. |
 | `LatePresence` | Change `guild.me` after each shard instead of once after the last. |
+| `OvertakenPresence` | Number the presences of a connection. A call changes `guild.me` only if no later one has returned from its send. One that is still being sent can be lost. |
+| `PresenceOfOldConnection` | ... and only if the shard, or the client, still has that connection. |
 | `CloseWaitsForItself` | `close()` returns at once if the closing task itself calls it. |
 | `LockWaitIgnoresClose` | `close()` cancels the supervisor's wait for the lock. |
 | `PauseCutShort` | The fix for `StaleEvent` covers it: only the newest event counts. |
@@ -309,8 +313,8 @@ python repro/stress.py 60      (random failures and user calls on the library he
 | `TwoUsersSafety.cfg` | all fixed, 1 shard, 2 user calls, safety only | no error | 23,978 (all) | 5 s |
 | `TwoShardsSafety.cfg` | all fixed, 2 shards, 1 user call, safety only | no error | 527,408 (all) | 24 s |
 | `Discovery.cfg` | all fixed, Discord says 1 or 2 shards, close, clear and start again, as long as the number can change; safety only | no error | 43,230 (all) | 19 s |
-| `Presence.cfg` | all fixed, 2 shards, 2 calls of `change_presence()`, safety only | no error | 2,885,840 (all) | 8 min 46 s |
-| `PresenceReopen.cfg` | all fixed, 1 shard, 2 calls of `change_presence()`, close, clear and start again, safety only | no error | 2,476,680 (all) | 8 min 31 s |
+| `Presence.cfg` | all fixed, 2 shards, 2 calls of `change_presence()`, safety only | no error | 45,493,808 (all) | 1 h 3 min |
+| `PresenceReopen.cfg` | all fixed, 1 shard, 2 calls of `change_presence()`, close, clear and start again, safety only | no error | 20,442,624 (all) | 42 min 50 s |
 | `UserCallsHang.cfg` | all fixed, 1 shard, 1 user call that may stop forever; only liveness | no error | 5,970 (all) | 9 s |
 | `Coverage.cfg` | nothing fixed, 1 shard, 1 user call, checks only `TypeOK` | no error | 1,451,365 (all) | 46 s |
 | `AsWritten.cfg` | nothing fixed, 2 shards, 1 user call | `FailuresArePaced` fails | 22 | 5 s |
@@ -344,8 +348,11 @@ python repro/stress.py 60      (random failures and user calls on the library he
 | `StaleEvent.cfg` | all but this one | `DisconnectSticks` fails | 11,785 | 6 s |
 | `SwallowedCancel.cfg` | all but this one | `CancelEndsConnect` fails | 968 | 5 s |
 | `OldDiscoveryCounts.cfg` | all but this one | `CountIsLaunched` fails | 2,582 | 7 s |
-| `LatePresence.cfg` | all but this one, 2 calls | `PresenceIsCurrent` fails | 17,703 | 14 s |
-| `LatePresenceReopen.cfg` | all but this one, 1 call, close, clear and start again | `PresenceIsCurrent` fails | 33,844 | 15 s |
+| `LatePresence.cfg` | all but this one, 2 calls | `PresenceIsCurrent` fails | 43,179 | 18 s |
+| `LatePresenceReopen.cfg` | all but this one, 1 call, close, clear and start again | `PresenceIsCurrent` fails | 23,768 | 6 s |
+| `OvertakenPresence.cfg` | all but this one, 2 calls | `PresenceIsCurrent` fails | 3,294 | 4 s |
+| `PresenceOfOldConnection.cfg` | all but this one, 2 calls | `PresenceIsCurrent` fails | 4,926 | 7 s |
+| `PresenceOfOldConnectionReopen.cfg` | all but `PresenceOfOldConnection`, 1 call, close, clear and start again | `PresenceIsCurrent` fails | 1,681 | 5 s |
 | `BreaksBoundsAreEnough.cfg` | nothing fixed | `BoundsAreEnough` fails | 255,268 | 15 s |
 | `BreaksCloseCalledOnce.cfg` | nothing fixed | `CloseCalledOnce` fails | 464 | 5 s |
 | `BreaksFatalErrorsEndConnect.cfg` | all but `QueueStarvation` | `FatalErrorsEndConnect` fails | 49,367 | 20 s |
@@ -452,6 +459,9 @@ Callers log in again and again and can be cancelled at any moment, so a run has 
 
 - aiohttp 3.14 behaves as read in its source: `close()` wakes a task that is inside `receive()`. Closing the session cuts
   every transport.
+- A presence that Discord has got lets its send return before the shard has another connection. Both happen within one round of the event loop, and a
+  new connection takes at least a few trips over the network.
+- A presence whose send returned without an error on the shard's present connection has reached Discord. See [Known limits](#known-limits).
 - A failed `from_client()` leaves no socket open. The gateway fixes see to that.
 - When `poll_event` raises, the socket is closed, unless a send failed. Both cases are modeled.
 - In the model, the heartbeat closes every socket that nobody reads (`HeartbeatTimeout`). After a cancelled `disconnect()` that is
@@ -510,6 +520,9 @@ These happen with the fixes. Unless it says otherwise, they happen without them,
   documented to reopen a client, not to close it.
 - **`change_presence()` without a `shard_id` stops at the first shard that is down**, and the shards after it aren't changed. It
   raises the error, and `guild.me` shows the new presence only for the shards before it.
+- **`guild.me` can be wrong if the connection ends, or the caller is cancelled, while a presence is being sent.** Nobody tells the library then whether Discord got it.
+  If aiohttp reports an error, or the call is cancelled, `guild.me` keeps the old presence. If aiohttp returns from the send without an error, it shows the new one.
+- **Discord drops changes of the presence beyond 5 in 20 seconds** and [says nothing](../discord-behaviour.md#presence). The model takes each one as arrived.
 
 ## Left out
 
