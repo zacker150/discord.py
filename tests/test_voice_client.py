@@ -2456,6 +2456,73 @@ async def test_a_move_behind_a_join_that_was_never_sent_needs_a_leave():
         await nothing_left(discord)
 
 
+# --- surviving ------------------------------------------------------------------
+
+
+@fake_clock
+async def test_every_order_of_moves_before_a_new_session():
+    """As `Wanted` in the model: the call goes to the channel of the latest move() that still waits, if there is one."""
+    C = 102
+    moves = list(itertools.product([B, C], ['waits', 'times out', 'is cancelled']))
+    for plan in itertools.chain.from_iterable(itertools.product(moves, repeat=count) for count in (1, 2, 3)):
+        async with Discord() as discord:
+            vc = await discord.a.connect(timeout=5)
+            channels = {B: discord.b, C: copy.copy(discord.b)}
+            channels[C].id = C
+            discord.full = True
+            calls = []
+            for channel_id, end in plan:
+                timeout = 1 if end == 'times out' else None
+                calls.append(asyncio.ensure_future(outcome(vc.move_to(channels[channel_id], timeout=timeout))))
+                await settle()
+            for call, (_, end) in zip(calls, plan):
+                if end == 'is cancelled':
+                    call.cancel()
+            await asyncio.sleep(2)
+            discord.full = False
+            await end_session(discord, 'refuses', True, 0)
+            discord.ready()
+            discord.create(channels=(A, B, C))
+            await soon(lambda: discord.served(vc), 10)
+            waiting = [(call, channel_id) for call, (channel_id, end) in zip(calls, plan) if end == 'waits']
+            assert vc.channel.id == (waiting[-1][1] if waiting else A), plan
+            for call, channel_id in waiting:
+                if channel_id == vc.channel.id:
+                    assert await call is None, plan
+            await vc.disconnect()
+            await asyncio.gather(*calls)
+
+
+@pytest.mark.parametrize('arrives', ['moves there', 'is there already'])
+@fake_clock
+async def test_a_move_that_is_done_outlasts_an_earlier_one_that_waits(arrives):
+    async with Discord() as discord:
+        vc = await discord.a.connect(timeout=5)
+        discord.full = True
+        other = copy.copy(discord.b)
+        other.id = 102
+        first = asyncio.ensure_future(outcome(vc.move_to(other, timeout=None)))
+        await quiet(discord)
+        discord.full = False
+        if arrives == 'moves there':
+            await vc.move_to(discord.b, timeout=5)
+        else:
+            discord.link.end(4006)  # It leaves and joins again, so the request of the first one is settled.
+            await soon(lambda: len(discord.links) == 2 and discord.served(vc), 10)
+            sent = len(discord.ops)
+            await vc.move_to(discord.a, timeout=5)
+            assert len(discord.ops) == sent
+        wanted = vc.channel.id
+        assert not first.done()
+        await end_session(discord, 'refuses', True, 0)
+        discord.ready()
+        discord.create(channels=(A, B, 102))
+        await soon(lambda: discord.served(vc), 10)
+        assert vc.channel.id == wanted == (B if arrives == 'moves there' else A)
+        await vc.disconnect()
+        assert isinstance(await first, ClientException)
+
+
 # --- Other orders and errors ----------------------------------------------------
 
 
@@ -3225,12 +3292,11 @@ async def test_only_a_move_that_still_waits_counts():
         discord.full = False
         await replace_session(discord)
         await soon(lambda: discord.served(vc), 10)
-        assert vc.channel.id == A and not first.done()
+        assert vc.channel.id == B and await first is None
         sent = len(discord.ops)
-        await vc.move_to(discord.a)  # It's there, and no move is on its way any more.
+        await vc.move_to(discord.b)  # It's there, and no move is on its way any more.
         assert len(discord.ops) == sent
-        await vc.disconnect()
-        assert isinstance(await first, ClientException)
+        await works(discord, vc, B)
 
 
 @fake_clock

@@ -53,7 +53,6 @@ from typing import TYPE_CHECKING, Optional, Dict, List, Callable, Coroutine, Any
 from .enums import Enum
 from .utils import MISSING, _get_as_snowflake
 from .errors import ClientException, ConnectionClosed
-from .object import Object
 from .backoff import ExponentialBackoff
 from .gateway import DiscordVoiceWebSocket, before_write
 
@@ -327,8 +326,6 @@ class VoiceConnectionState:
     _connecting: bool = False
     # When connecting times out, on the clock of the event loop. It is missing until connect() is called.
     _deadline: Optional[float] = MISSING
-    # Where the latest move_to() that is still waiting wants to go.
-    _move: Optional[Object] = None
 
     def __init__(
         self,
@@ -382,6 +379,8 @@ class VoiceConnectionState:
         self._events = VoiceEvents()
         # The channel move_to() last asked for since we last left, or 0 if Discord may not have got that request.
         self._requested_channel_id: Optional[int] = None
+        # The move_to() calls that are still waiting and the channels that they want, the latest last.
+        self._moves: Dict[object, int] = {}
         self._socket_reader = SocketReader(self)
         self._socket_reader.start()
 
@@ -816,8 +815,8 @@ class VoiceConnectionState:
 
         previous = [task for task in (self._connector, self._runner) if task is not None and not task.done()]
         ws = self._let_go(ConnectionFlowState.disconnected)
-        if self._move is not None:
-            self._update_voice_channel(self._move.id)
+        if self._moves:
+            self._update_voice_channel(list(self._moves.values())[-1])
         if self._deadline is MISSING:
             return  # Nobody has called connect() yet.
 
@@ -1009,6 +1008,7 @@ class VoiceConnectionState:
         # Otherwise, an earlier move of ours may still be on its way.
         if self.is_connected() and self._requested_channel_id in (None, self.voice_client.channel.id):
             if self._connected_to(channel):
+                self._moves.clear()  # This one is the latest now, and it's done.
                 return
             if channel.id != self.voice_client.channel.id:
                 # Nothing of ours is on its way, so these servers came without a new channel.
@@ -1017,7 +1017,8 @@ class VoiceConnectionState:
         loop = asyncio.get_running_loop()
         deadline = None if timeout is None else loop.time() + timeout
         self._requested_channel_id = channel.id
-        self._move = move = Object(channel.id)
+        move = object()
+        self._moves[move] = channel.id
         try:
             if self.state is ConnectionFlowState.disconnected:
                 # The next join takes us there. If we went ahead of it, it would change nothing and get no server.
@@ -1035,9 +1036,13 @@ class VoiceConnectionState:
                     raise
             left = None if deadline is None else deadline - loop.time()
             await self._wait_until(lambda: self._closed or self._connected_to(channel), timeout=left)
+            if move in self._moves:
+                # We are where this call wanted to go, so the earlier ones don't count any more.
+                moves = list(self._moves)
+                for earlier in moves[: moves.index(move)]:
+                    del self._moves[earlier]
         finally:
-            if self._move is move:
-                self._move = None
+            self._moves.pop(move, None)
         if self._closed:
             raise ClientException('Disconnected from voice while moving.')
 

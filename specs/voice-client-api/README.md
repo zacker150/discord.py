@@ -58,7 +58,7 @@ has the name of the bug. The section for `kept` and `persist` is "A new gateway 
 | `overlap` | The voice websocket, the UDP socket and two threads of a client outlast `Client.close()`, by up to a minute. A new login in the same program can run into them. | 870-880 | `Client.close()` while a `disconnect()` still waits until it may send the leave, or while a client that was kicked waits for the voice server to close | `ClosedLeavesNothing` | `No_overlap` | low | yes |
 | `deadline` | `move_to()` waits for up to a minute longer than its timeout. The request then still goes out. | 1010 | `move_to()` with a timeout while the library may send nothing more this minute | `TimelyMove` | `No_deadline` | medium | yes |
 | `unsent` | The client asks to leave although it never asked to join. `connect()` and `disconnect()` return up to a minute late for that, or after the whole timeout, because nothing confirms such a leave. | 928, 1132 | `connect()` times out or is cancelled while its join waits for the send limit, or `disconnect()` comes right after `connect()` has begun | `NoPointlessLeave` | `No_unsent` | medium | yes |
-| `surviving` | The bot comes back in the wrong channel, and a `move_to()` without a timeout waits there forever. | 1001, 1016 | two `move_to()` calls, of which the later one fails and the earlier one still waits, and then a new gateway session | `RestsWhereWanted` | `No_surviving` | low | no |
+| `surviving` | The bot comes back in the wrong channel, and a `move_to()` without a timeout waits there forever. | 1001, 1016 | two `move_to()` calls, of which the later one fails and the earlier one still waits, and then a new gateway session | `RestsWhereWanted` | `No_surviving` | low | yes |
 | `opening` | The client is out of voice for 5 minutes. Its timeout for connecting, 30 s by default, doesn't count. | 1316 | the bot is moved to a voice server that accepts the connection and then doesn't answer | `Settles` | `No_opening` | low: rare | no |
 
 `codes` and `seqack` were found by comparing the library with Discord's documentation, `codes` in its
@@ -141,6 +141,8 @@ and that a websocket opens or fails soon.
 - `deadline`: the timeout of `move_to()` also covers the send. A request that hasn't gone out by then never does.
 - `unsent`: the client notes that it has asked to join at the moment in which the request goes out (`before_write`), not
   when it gets in line. A leave, and the wait for its answer, need that.
+- `surviving`: every `move_to()` that waits is remembered, not only the latest. In a new session, the latest of those that are
+  left decides. One that gets to its channel settles all earlier ones.
 
 `seqack` needs no rule: a new session starts without a sequence number, and only a resumed one keeps it. The library
 never resumes a voice session by itself.
@@ -422,8 +424,8 @@ end.
 (`tests/fakes`): `Client`, `Guild` and everything in `voice_state.py` is the real code. Time passes by
 itself, so a timeout of 30 s takes no time.
 
-- 467 tests pass on Python 3.14, and one is skipped, because it's about `asyncio.wait_for` before 3.12. On 3.10, all
-  468 pass.
+- 470 tests pass on Python 3.14, and one is skipped, because it's about `asyncio.wait_for` before 3.12. On 3.10, all
+  471 pass.
 - With one piece of the fixes removed, some test fails, for each of 114 pieces in `discord/`. Two of them, which put
   `asyncio.wait_for` back, are only noticed before Python 3.12. The same goes for 63 pieces of the fixes for `kept` and
   `persist`, together with `tests/test_voice_new_session.py`.
