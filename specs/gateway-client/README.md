@@ -8,7 +8,7 @@ described [below](#fixes), TLC finds no error within the limits listed under [Re
 
 Three more, in what an old login or close does to a client that was reopened, came up [later](#found-later).
 
-The library here has all of these fixes except those for `OldLoginGoesOn`, `OldLoginTakesToken` and `OldCloseGoesOn`.
+The library here has all of these fixes except those for `OldLoginTakesToken` and `OldCloseGoesOn`.
 
 ## How it works
 
@@ -209,6 +209,8 @@ For a client that stays open, these are different:
 And for a client that is closed or reopened:
 
 - `start()` returns once the client is closed, not some moments earlier.
+- A `login()` from before `clear()` raises `ClientException` when its next reply from Discord comes, and not only after its
+  `setup_hook`.
 - `clear()` raises while the client is closing. That includes a `clear()` in `on_disconnect` when the client shuts down: the
   error goes to `on_error`, and the rest of the handler doesn't run.
 - A `wait_until_ready()` from before `close()` returns when the client is reopened in the same event loop and gets ready
