@@ -530,6 +530,10 @@ Waiting for events:
   a task still waited for the event. The first such event raised :exc:`RuntimeError`,
   and later ones could raise :exc:`asyncio.InvalidStateError`, so the other waiting
   tasks and the event handlers missed them.
+- |commands| Call every listener with :func:`asyncio.eager_task_factory`, also if one
+  removes itself. The listener after it missed the event. As without eager tasks, an
+  event is for those who were listeners when it was dispatched: a listener that another
+  one adds meanwhile no longer gets it, and one that another one removes still does.
 
 Connecting, reconnecting and closing:
 

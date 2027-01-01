@@ -429,3 +429,56 @@ def test_wait_of_another_open_loop():
     asyncio.run(second())
     assert loop.run_until_complete(ends(task)) == 1
     loop.close()
+
+
+# ListenerSkipped: with asyncio.eager_task_factory a listener runs inside of dispatch(), and can change the listeners
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason='asyncio.eager_task_factory is new in Python 3.12')
+@with_bot
+async def test_listener_that_removes_itself(bot):
+    async def once(number):
+        heard.append('once')
+        bot.remove_listener(once, 'on_ping')
+
+    async def always(number):
+        heard.append('always')
+
+    heard = []
+    bot.add_listener(once, 'on_ping')
+    bot.add_listener(always, 'on_ping')
+    asyncio.get_running_loop().set_task_factory(asyncio.eager_task_factory)
+    bot.dispatch('ping', 1)
+    bot.dispatch('ping', 2)
+    assert heard == ['once', 'always', 'always']
+    assert bot.handled == [1, 2]
+
+
+@pytest.mark.parametrize('eager', [False, True])
+@with_bot
+async def test_listener_that_changes_the_others(bot, eager):
+    """An event is for those who were listeners when it came. With eager tasks this was different."""
+
+    async def first(number):
+        heard.append('first')
+        if number == 1:
+            bot.remove_listener(removed, 'on_ping')
+            bot.add_listener(added, 'on_ping')
+
+    async def removed(number):
+        heard.append('removed')
+
+    async def added(number):
+        heard.append('added')
+
+    heard = []
+    bot.add_listener(first, 'on_ping')
+    bot.add_listener(removed, 'on_ping')
+    if eager:
+        if sys.version_info < (3, 12):
+            pytest.skip('asyncio.eager_task_factory is new in Python 3.12')
+        asyncio.get_running_loop().set_task_factory(asyncio.eager_task_factory)
+    for number in (1, 2):
+        bot.dispatch('ping', number)
+        await settle()
+    assert heard == ['first', 'removed', 'first', 'added']
