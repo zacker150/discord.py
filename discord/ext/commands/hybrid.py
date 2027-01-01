@@ -719,7 +719,7 @@ class HybridCommand(_KeepsAppCommand, Command[CogT, P, T]):
             copy.app_command = self.app_command.copy()
             copy.app_command.wrapped = copy
             if self._new_name_waits:
-                copy.app_command.name, copy.app_command._locale_name = copy.name, copy._locale_name
+                copy.app_command.name, copy.app_command._locale_name = _get_slash_name(copy)
         return copy
 
     def autocomplete(

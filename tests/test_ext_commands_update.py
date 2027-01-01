@@ -1790,3 +1790,27 @@ def test_copy_of_a_renamed_hybrid_command_has_the_new_name():
     assert (copy.name, copy.app_command.name, copy.app_command._locale_name.message) == ('new', 'new', 'new')
     assert (copy.app_command.description, copy.app_command.wrapped) == ('new', copy)
     assert in_tree('old') is command.app_command and command.app_command.name == 'old'
+
+
+@pytest.mark.parametrize('new', ['new', app_commands.locale_str('new', ending='-DE')], ids=['str', 'locale_str'])
+@pytest.mark.parametrize('place', ['bot', 'group', 'cog', 'nowhere'])
+def test_new_name_of_a_hybrid_command_is_translated(place, new):
+    """Also in a copy, which doesn't wait for the new name."""
+
+    def names(command):
+        tree = commands.Bot('!', intents=discord.Intents.none()).tree
+        return german_names(asyncio.run(command.app_command.get_translated_payload(tree, Ending())))
+
+    expected = {'new': 'new-de' if isinstance(new, str) else 'new-DE'}
+    home, command, in_tree = add_hybrid_to('bot' if place == 'nowhere' else place, name='old')
+    if place == 'nowhere':
+        command = command.copy()
+        command.update(name=new)
+    else:
+        command.update(name=new)
+        assert names(command) == {'old': 'old-de'}
+        assert names(command.copy()) == expected
+        home.remove_command('old')
+        home.add_command(command)
+        assert in_tree('new') is command.app_command
+    assert names(command) == names(command.copy()) == expected
