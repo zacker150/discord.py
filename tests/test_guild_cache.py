@@ -1,0 +1,181 @@
+"""What the library knows about a server after outages, new sessions and partial updates. See specs/guild-cache.
+
+Each section has the name of a bug in the model, and its tests fail without the fix.
+"""
+
+from __future__ import annotations
+
+import contextlib
+
+import pytest
+
+import discord
+from fakes import payloads as p
+from fakes.clock import fake_clock
+from fakes.gateway import validate_event
+
+GUILD = 10
+BOT = 1
+TEXT, STAGE, THREAD, EVENT, INSTANCE, SOUND, EMOJI, STICKER = 20, 30, 40, 50, 60, 70, 80, 90
+START = '2027-01-01T00:00:00+00:00'
+
+
+def text(id=TEXT, **changes):
+    return p.channel(id, **changes)
+
+
+def stage_channel(**changes):
+    return p.channel(STAGE, type=13, bitrate=64000, user_limit=0, **changes)
+
+
+def thread(**changes):
+    return p.thread(THREAD, parent_id=str(TEXT), **changes)
+
+
+def thread_member(user=BOT):
+    return dict(id=str(THREAD), user_id=str(user), join_timestamp=START, flags=0)
+
+
+def event():
+    return dict(
+        id=str(EVENT),
+        guild_id=str(GUILD),
+        channel_id=str(STAGE),
+        name='event',
+        scheduled_start_time=START,
+        scheduled_end_time=None,
+        privacy_level=2,
+        status=2,
+        entity_type=1,
+        entity_id=str(INSTANCE),
+        entity_metadata=None,
+        recurrence_rule=None,
+    )
+
+
+def stage(event=None):
+    return dict(
+        id=str(INSTANCE),
+        guild_id=str(GUILD),
+        channel_id=str(STAGE),
+        topic='topic',
+        privacy_level=2,
+        discoverable_disabled=False,
+        guild_scheduled_event_id=event and str(event),
+    )
+
+
+def sound():
+    return dict(sound_id=str(SOUND), guild_id=str(GUILD), name='s', volume=1.0, available=True, emoji_id=None, emoji_name=None)
+
+
+def emoji(id=EMOJI):
+    return dict(id=str(id), name='e', roles=[], require_colons=True, managed=False, animated=False, available=True)
+
+
+def sticker(id=STICKER):
+    return dict(id=str(id), name='s', description='', tags='', type=2, format_type=1, available=True, guild_id=str(GUILD))
+
+
+def member(id, name=None, **changes):
+    return p.member(id, user=p.user(id, username=name or f'user {id}', bot=id == BOT), **changes)
+
+
+class World:
+    """A client whose gateway events the test makes up. Nothing runs between them, so the tests need no event loop time."""
+
+    def __init__(self, client):
+        self.client, self.state = client, client._connection
+        self.events = []
+        self.state.dispatch = client.dispatch = lambda name, *args: self.events.append((name, *args))
+
+    def send(self, name, /, **data):
+        if name not in ('READY', 'GUILD_DELETE'):
+            validate_event(name, data)
+        self.state.parsers[name](data)
+
+    def ready(self, guilds=(GUILD,)):
+        self.send('READY', user=p.user(BOT, bot=True), guilds=[p.unavailable_guild(i) for i in guilds], shard=[0, 1])
+
+    def create(self, members=(BOT,), count=None, **data):
+        members = [member(m) if isinstance(m, int) else m for m in members]
+        data = {'unavailable': False, 'member_count': len(members) if count is None else count, 'members': members, **data}
+        self.send('GUILD_CREATE', **p.guild(GUILD, **data))
+
+    def outage(self):
+        self.send('GUILD_DELETE', id=str(GUILD), unavailable=True)
+
+    def message(self, channel=TEXT, author=BOT, **data):
+        self.send('MESSAGE_CREATE', **p.message(1000, channel_id=str(channel), guild_id=str(GUILD), author=p.user(author), **data))
+        return self.state._messages[-1]
+
+    @property
+    def guild(self):
+        return self.client.get_guild(GUILD)
+
+    def names(self):
+        return [name for name, *_ in self.events]
+
+
+@contextlib.asynccontextmanager
+async def world(sharded=False, **options):
+    options = {'intents': discord.Intents.all(), 'chunk_guilds_at_startup': False, **options}
+    client = discord.AutoShardedClient(shard_count=1, **options) if sharded else discord.Client(**options)
+    await client._async_setup_hook()
+    w = World(client)
+    w.state.shard_count, w.state.shard_ids = 1, [0]
+    w.ready()
+    try:
+        yield w
+    finally:
+        w.state.stop()
+        await client.close()
+
+
+# Leftovers: what was deleted during an outage stays in the cache
+
+
+@fake_clock
+async def test_outage_leaves_nothing_that_is_gone():
+    async with world() as w:
+        w.create(
+            [BOT, 2],
+            channels=[text(), stage_channel()],
+            threads=[thread()],
+            voice_states=[p.voice_state(2, channel_id=str(STAGE))],
+            stage_instances=[stage()],
+            guild_scheduled_events=[event()],
+            soundboard_sounds=[sound()],
+        )
+        guild = w.guild
+        lists = 'channels', 'threads', 'stage_instances', 'scheduled_events', 'soundboard_sounds'
+        assert [len(getattr(guild, name)) for name in lists] == [2, 1, 1, 1, 1]
+        assert guild.get_member(2).voice.channel.id == STAGE
+        w.outage()
+        w.events.clear()
+        w.create([BOT, 2])
+        assert w.guild is guild
+        assert [len(getattr(guild, name)) for name in lists] == [0, 0, 0, 0, 0]
+        assert guild.get_member(2).voice is None
+        assert w.client.get_channel(TEXT) is w.client.get_channel(THREAD) is w.client.get_soundboard_sound(SOUND) is None
+        assert w.names() == []  # As after a new session, nobody is told what was deleted meanwhile
+
+
+@fake_clock
+async def test_outage_brings_what_is_new():
+    async with world() as w:
+        w.create(channels=[text()])
+        w.outage()
+        w.create(channels=[text(name='renamed'), stage_channel()], stage_instances=[stage()])
+        assert {c.name for c in w.guild.channels} == {'renamed', 'channel'} and w.guild.stage_instances[0].id == INSTANCE
+
+
+@fake_clock
+async def test_guild_update_keeps_what_it_does_not_have():
+    async with world() as w:
+        w.create(channels=[text()], threads=[thread()], stage_instances=[stage()], guild_scheduled_events=[event()])
+        data = p.guild(GUILD, name='renamed')
+        gateway_only = 'channels threads members voice_states presences stage_instances guild_scheduled_events soundboard_sounds'
+        w.send('GUILD_UPDATE', **{key: value for key, value in data.items() if key not in gateway_only.split()})
+        assert w.guild.name == 'renamed' and len(w.guild.members) == 1
+        assert w.guild.channels and w.guild.threads and w.guild.stage_instances and w.guild.scheduled_events

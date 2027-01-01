@@ -1491,7 +1491,7 @@ class ConnectionState(Generic[ClientT]):
             guild = self._get_guild(int(data['id']))
             if guild is not None:
                 guild.unavailable = False
-                guild._from_data(data)
+                guild._from_snapshot(data)
                 return guild
 
         return self._add_guild_from_data(data)

@@ -574,6 +574,16 @@ class Guild(Hashable):
         data.update(id=guild_id)
         return cls(state=state, data=data)  # type: ignore
 
+    def _from_snapshot(self, data: GuildPayload) -> None:
+        # GUILD_CREATE has all there is, except for members. What else it doesn't have is gone: Discord sends no events
+        # about what happens while a guild is unavailable.
+        for key in ('channels', 'threads', 'voice_states', 'stage_instances', 'soundboard_sounds'):
+            if key in data:
+                setattr(self, f'_{key}', {})
+        if 'guild_scheduled_events' in data:
+            self._scheduled_events = {}
+        self._from_data(data)
+
     def _from_data(self, guild: GuildPayload) -> None:
         try:
             self._member_count = guild['member_count']  # pyright: ignore[reportTypedDictNotRequiredAccess]
