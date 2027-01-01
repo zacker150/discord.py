@@ -195,6 +195,10 @@ The help command:
 
 - |commands| Answer everybody who uses the help command at the same time. If a check or
   hook had to wait, both answers went to the user who asked last.
+- |commands| Call :meth:`HelpCommand.on_help_command_error <.ext.commands.HelpCommand.on_help_command_error>`
+  on the copy that belongs to the failed use. It could be the one of another user. It also
+  runs if the help command enters or leaves a cog meanwhile, which raised a :exc:`TypeError`.
+- |commands| Log errors of a help command that has left a cog and has no error handler.
 
 Slash command parameters:
 

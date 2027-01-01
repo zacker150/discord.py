@@ -265,7 +265,6 @@ class _HelpCommandImpl(Command):
     def __init__(self, inject: HelpCommand, *args: Any, **kwargs: Unpack[_CommandKwargs]) -> None:
         super().__init__(inject.command_callback, *args, **kwargs)
         self._original: HelpCommand = inject
-        self._injected: HelpCommand = inject
         self.params: Dict[str, Parameter] = get_signature_parameters(inject.command_callback, globals(), skip_parameters=1)
 
         @functools.wraps(inject.command_callback)
@@ -274,6 +273,12 @@ class _HelpCommandImpl(Command):
 
         # Not with the setter, which would read the parameters again
         self._callback = callback
+        self._set_error_handler()
+
+    def _set_error_handler(self) -> None:
+        # Without an override the command must not seem to have a handler, since the bot logs the error then
+        if not hasattr(self._original.on_help_command_error, '__help_command_not_overridden__'):
+            self.on_error = self._on_help_command_error
 
     def _start_use(self, ctx: Context[Any]) -> _HelpUse:
         ctx._help_use = use = _HelpUse(self, ctx)
@@ -287,15 +292,8 @@ class _HelpCommandImpl(Command):
         return use
 
     async def prepare(self, ctx: Context[Any]) -> None:
-        self._injected = injected = self._start_use(ctx).help_command
-
-        on_error = injected.on_help_command_error
-        if not hasattr(on_error, '__help_command_not_overridden__'):
-            if self.cog is not None:
-                self.on_error = self._on_error_cog_implementation
-            else:
-                self.on_error = on_error
-
+        self._start_use(ctx)
+        self._set_error_handler()
         await super().prepare(ctx)
 
     async def reinvoke(self, ctx: Context[BotT], /, *, call_hooks: bool = False) -> None:
@@ -317,8 +315,10 @@ class _HelpCommandImpl(Command):
         finally:
             self.cog = original_cog
 
-    async def _on_error_cog_implementation(self, _, ctx: Context[BotT], error: CommandError) -> None:
-        await self._injected.on_help_command_error(ctx, error)
+    async def _on_help_command_error(self, *args: Any) -> None:
+        # The cog comes first if there is one. That can change during a use
+        *_, ctx, error = args
+        await self._get_use(ctx).help_command.on_help_command_error(ctx, error)
 
     def _inject_into_cog(self, cog: Cog) -> None:
         # Warning: hacky
@@ -355,9 +355,6 @@ class _HelpCommandImpl(Command):
         cog.get_commands = cog.get_commands.__wrapped__
         cog.walk_commands = cog.walk_commands.__wrapped__
         self.cog = None
-
-        # Revert `on_error` to use the original one in case of race conditions
-        self.on_error = self._injected.on_help_command_error
 
     def update(self, **kwargs: Any) -> None:
         cog = self.cog
