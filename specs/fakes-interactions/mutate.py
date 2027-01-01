@@ -31,6 +31,7 @@ I8|response.event['id'] == callback[1]|True
 I9|return deepcopy(self.responses[token].event)|return {}
 I10|event['message'] = self.messages[str(source)]|event['message'] = {}
 I10|result['triggering_interaction_metadata'] = self.trigger|pass
+I10|any(submission.accepted for submission in response.submissions)|False
 I11|check(not node.get('disabled')|check(True
 I12|return 200, payloads.current_user(self.user)|return 200, {}
 F1|del self.messages[message['id']]|pass
