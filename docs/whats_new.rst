@@ -283,6 +283,27 @@ The fork requires Python 3.10 or newer and validates CI on Python 3.14.
 Install the ``voice`` extra for DAVE support. Free-threaded Python is not yet
 validated for DAVE and emits a warning at import.
 
+Changing commands:
+
+- |commands| Keep the checks, hooks and parent of a command in
+  :meth:`Command.update <.ext.commands.Command.update>`.
+- |commands| Keep the subcommands when a :class:`Group <.ext.commands.Group>` is updated.
+  Making it case insensitive raises
+  :exc:`CommandRegistrationError <.ext.commands.CommandRegistrationError>` if two names
+  become the same.
+- |commands| Keep the slash subcommands when a
+  :class:`HybridGroup <.ext.commands.HybridGroup>` is updated, and update the slash group
+  that is in the command tree. If the group gets a new name, both its text and its slash
+  command keep the old one until the group is removed and added again. The same goes for
+  the guilds of the slash command if it gets new ``guild_ids``.
+- |commands| Change nothing if :meth:`Command.update <.ext.commands.Command.update>`
+  raises an error.
+- |commands| Run the checks of a command in the order of their decorators also in a cog.
+  Each new instance of the cog reversed them, and a check that was added to the command of
+  one instance was added to all.
+
+Voice:
+
 - A1: Add voice opcode constants and a binary websocket hook, including frames
   received before the DAVE session exists.
 - A2: Handle JSON transitions and epochs without requiring an existing session;
