@@ -24,6 +24,9 @@ DEALINGS IN THE SOFTWARE.
 
 from __future__ import annotations
 
+import itertools
+import sys
+
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -1156,3 +1159,87 @@ def test_update_keeps_the_checks_of_the_slash_command(kind):
     command.update(help='new', **({'fallback': 'get'} if kind is commands.hybrid_group else {}))
     assert get_slash().checks == [allow]
     assert get_slash()._cooldowns is cooldowns
+
+
+def everything(bot) -> list:
+    """The bot, its command tree, and each command with its function and its slash command. Lists and dicts are copied."""
+    commands_ = list(bot.walk_commands())
+    slash = [getattr(command, name, None) for command in commands_ for name in ('app_command', '_fallback_command')]
+    objects = [bot.tree, *commands_, *(command.callback for command in commands_), *filter(None, slash)]
+    copy = lambda value: value.copy() if isinstance(value, (dict, list, set)) else value
+    states = [{key: copy(value) for key, value in vars(thing).items()} for thing in objects]
+    return [dict(bot.all_commands), dict(bot.tree._global_commands), *states]
+
+
+def bot_with_hybrid(kind, inside, **kwargs):
+    async def work(ctx, text: str = '', number: str = ''):
+        ...
+
+    async def child(ctx):
+        ...
+
+    bot = commands.Bot('!', intents=discord.Intents.none())
+    if kind is commands.hybrid_group:
+        command = kind(name='work', fallback='get', **kwargs)(work)  # only a fallback has parameters as a slash command
+        command.command()(child)
+    else:
+        command = kind(name='work', **kwargs)(work)
+    parent = bot
+    if inside:
+        parent = bot.hybrid_group(name='outer')(child)
+    parent.add_command(command)
+    return bot, command
+
+
+hybrid_anywhere = pytest.mark.parametrize(
+    'kind, inside', [(kind, inside) for kind in (commands.hybrid_command, commands.hybrid_group) for inside in (False, True)]
+)
+
+
+@hybrid_anywhere
+@pytest.mark.parametrize('with_app_command', [False, True])
+@pytest.mark.parametrize(
+    'names', [{'missing': 'other'}, {'text': 'Not Valid'}, {'text': 'number'}, {'text': 'same', 'number': 'same'}]
+)
+def test_update_that_is_refused_for_the_name_of_a_parameter_changes_nothing(kind, inside, with_app_command, names):
+    bot, command = bot_with_hybrid(kind, inside, with_app_command=with_app_command)
+    app_commands.rename(**names)(command.callback)  # nothing checks these before the next slash command is made
+    before = everything(bot)
+    with pytest.raises(ValueError):
+        command.update(with_app_command=True, help='new', aliases=['w'])
+    assert everything(bot) == before
+
+
+@hybrid_anywhere
+@pytest.mark.parametrize(
+    'created, change',
+    [({}, {'name': 'new', 'description': 'new'}), ({'with_app_command': False}, {'with_app_command': True})],
+)
+def test_update_that_fails_anywhere_in_the_slash_command_changes_nothing(kind, inside, created, change):
+    """The first call into discord.app_commands fails, then in another update the second one, and so on."""
+
+    class Failure(Exception):
+        pass
+
+    def fail(frame, event, arg):
+        nonlocal calls
+        if event == 'call' and frame.f_globals['__name__'].startswith('discord.app_commands'):
+            calls += 1
+            if calls == failing:
+                raise Failure
+
+    for failing in itertools.count(1):
+        calls = 0
+        bot, command = bot_with_hybrid(kind, inside, **created)
+        before, trace = everything(bot), sys.gettrace()
+        sys.settrace(fail)
+        try:
+            command.update(**change)
+        except Failure:
+            pass
+        else:
+            break
+        finally:
+            sys.settrace(trace)
+        assert everything(bot) == before
+    assert 20 < failing == calls + 1
