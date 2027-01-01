@@ -17,6 +17,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from decimal import Decimal, ROUND_CEILING
 from http import HTTPStatus
+from http.client import IncompleteRead, RemoteDisconnected
 from typing import Any, Optional, Tuple, cast
 from unittest.mock import patch
 
@@ -925,6 +926,18 @@ class FakeSession:
 def FakeSyncSession(rules, *, now=None, sleep=None, headers=None):
     """requests is an optional dependency. Prepare real requests but never send them."""
     import requests
+    from urllib3.exceptions import ProtocolError
+
+    class Cut:
+        def __init__(self, data):
+            self.data = data
+
+        def stream(self, *args, **kwargs):
+            yield self.data[: len(self.data) // 2]
+            raise ProtocolError('Connection broken: IncompleteRead', IncompleteRead(b'', len(self.data)))
+
+        def close(self):
+            pass
 
     class Session(requests.Session):
         def __init__(self):
@@ -993,16 +1006,23 @@ def FakeSyncSession(rules, *, now=None, sleep=None, headers=None):
             if isinstance(plan.kind, Exception):
                 raise plan.kind
             if plan.kind in ('drop', 'reset'):
-                cause = ConnectionResetError(plan.errno, 'Reset by fake') if plan.kind == 'reset' else EOFError()
-                raise requests.ConnectionError(cause)
+                cause = RemoteDisconnected('Remote end closed connection without response')
+                if plan.kind == 'reset':
+                    cause = ConnectionResetError(plan.errno, 'Reset by fake')
+                raise requests.ConnectionError(ProtocolError('Connection aborted.', cause))
             if data:
                 self.delay(plan.body_delay, read_timeout)
             response = requests.Response()
             response.status_code = status
             response.headers.update(h)
             response.reason = FakeResponse(status, h, data).reason
-            response._content = data
-            response._content_consumed = True
+            if plan.kind == 'cut' and data:
+                response.raw = Cut(data)  # type: ignore
+                if not kwargs.get('stream'):
+                    response.content
+            else:
+                response._content = data
+                response._content_consumed = True
             response.encoding = 'utf-8'
             return response
 

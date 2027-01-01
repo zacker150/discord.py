@@ -631,6 +631,7 @@ def test_sync_faults():
     rest.webhook()
     rest.plans.extend([Fault('drop'), Fault('reset', after=True), Fault('hang'), Fault(body_delay=2)])
     import requests
+    from urllib3.exceptions import ProtocolError
 
     delays = []
     with FakeSyncSession(rest, headers=UA, sleep=delays.append) as session:
@@ -645,7 +646,10 @@ def test_sync_faults():
         rest.plans.append(Fault('reset', errno=104))
         with pytest.raises(requests.ConnectionError) as reset:
             session.get('https://example.invalid' + HOOK)
-        assert reset.value.args[0].errno == 104
+        assert isinstance(reset.value.args[0], ProtocolError) and reset.value.args[0].args[1].errno == 104
+        rest.plans.append(Fault('cut'))
+        with pytest.raises(requests.exceptions.ChunkedEncodingError):
+            session.get('https://example.invalid' + HOOK)
 
 
 @pytest.mark.parametrize('number, repeated', [(54, True), (10054, True), (104, False)])
