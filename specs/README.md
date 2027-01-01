@@ -148,9 +148,9 @@ run DaveSession *.cfg
 
 | Folder | Commands |
 |---|---|
-| audio-player | `run FFmpegSource FFmpeg*.cfg`, `run AudioPlayer $(ls *.cfg \| grep -v FFmpeg)` |
+| audio-player | `run FFmpegSource FFmpeg*.cfg`, `run AudioPlayer $(grep -l Players *.cfg)` |
 | extension-lifecycle | `run CogRegistration Cog*.cfg`, `run ExtensionLifecycle Ext*.cfg` |
-| http-ratelimit | `run HttpRatelimit $(grep -l Kinds *.cfg)`, `run HttpBuckets $(grep -l Routes *.cfg)`, `run TwoLimiters $(grep -L 'Kinds\|Routes' *.cfg)` |
+| http-ratelimit | `run HttpRatelimit $(grep -l Kinds *.cfg)`, `run HttpBuckets $(grep -l Routes *.cfg)`, `run TwoLimiters $(grep -L -e Kinds -e Routes *.cfg)` |
 | All others, with the fakes | One module: `run MODULE *.cfg` |
 
 All of them together take many hours. The longest run in the READMEs is `Reopen` of gateway-client with 2 h 12 min.
