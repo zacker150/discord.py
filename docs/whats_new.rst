@@ -20,6 +20,7 @@ Messages:
   preserving the order of first occurrence. Discord rejects repeated IDs.
 - Behavior change: app command channel options send each channel type once
   when a union annotation includes overlapping channel classes.
+  :attr:`app_commands.Parameter.channel_types` also exposes each type once.
 - Behavior change: :class:`ui.ChannelSelect` sends each selected channel type
   once.
 
