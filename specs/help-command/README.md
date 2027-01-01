@@ -39,6 +39,7 @@ Nothing in `HelpRegistration.tla` waits. There the order of the calls matters.
 Not modeled:
 
 - Cooldowns. They are on the shared command like `max_concurrency`, and `specs/command-concurrency` has them.
+- Aliases of the help command, and bots with `case_insensitive=True`. The tests in the section "OldName" cover them.
 - Several pages. `send_pages` sends them one after the other from a copy.
 - Code of a subclass that changes the original help command during a use.
 - A `Context` that is used for two overlapping uses of the help command.

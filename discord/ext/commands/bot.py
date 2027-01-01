@@ -1702,7 +1702,8 @@ class BotBase(GroupMixin[None]):
             try:
                 value._add_to_bot(self)
             except Exception:
-                # Not with add_command, which would use the name that Command.update gave it since
+                # Not with add_command, which would use the name that Command.update gave it since.
+                # In the same order, since remove_command takes the first one for the name and the others for aliases
                 for name in names:
                     self._add_name(name, old._command_impl)  # type: ignore # old is not None
                 raise
