@@ -434,7 +434,7 @@ class Guild(Hashable):
         '_state',
         '_roles',
         '_member_count',
-        '_large',
+        '_members_missing',
         '_splash',
         '_voice_states',
         '_system_channel_id',
@@ -474,6 +474,7 @@ class Guild(Hashable):
         self._soundboard_sounds: Dict[int, SoundboardSound] = {}
         self._state: ConnectionState = state
         self._member_count: Optional[int] = None
+        self._members_missing: bool = True  # in the last GUILD_CREATE
         self._from_data(data)
 
     def _add_channel(self, channel: GuildChannel, /) -> None:
@@ -619,7 +620,7 @@ class Guild(Hashable):
         if 'members' not in data:
             return
 
-        if self._member_count is None or len(data['members']) < self._member_count:
+        if self._members_missing:
             # Only some of the members are in it, so the others may still be there. Nothing is known about their presence.
             for user_id, member in known.items():
                 if user_id not in self._members and self._keeps_member(user_id):
@@ -641,6 +642,8 @@ class Guild(Hashable):
             self._member_count = guild['member_count']  # pyright: ignore[reportTypedDictNotRequiredAccess]
         except KeyError:
             pass
+        if 'members' in guild:
+            self._members_missing = self._member_count is None or len(guild['members']) < self._member_count
 
         self.name: str = guild.get('name', '')
         self.verification_level: VerificationLevel = try_enum(VerificationLevel, guild.get('verification_level'))
@@ -694,7 +697,6 @@ class Guild(Hashable):
         self.approximate_member_count: Optional[int] = guild.get('approximate_member_count')
         self.premium_progress_bar_enabled: bool = guild.get('premium_progress_bar_enabled', False)
         self.owner_id: Optional[int] = utils._get_as_snowflake(guild, 'owner_id')
-        self._large: Optional[bool] = None if self._member_count is None else self._member_count >= 250
         self._afk_channel_id: Optional[int] = utils._get_as_snowflake(guild, 'afk_channel_id')
         self._incidents_data: Optional[IncidentData] = guild.get('incidents_data')
 
@@ -772,11 +774,7 @@ class Guild(Hashable):
         A large guild is defined as having more than ``large_threshold`` count
         members, which for this library is set to the maximum of 250.
         """
-        if self._large is None:
-            if self._member_count is not None:
-                return self._member_count >= 250
-            return len(self._members) >= 250
-        return self._large
+        return (len(self._members) if self._member_count is None else self._member_count) >= 250
 
     @property
     def voice_channels(self) -> List[VoiceChannel]:
