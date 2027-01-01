@@ -16,6 +16,7 @@ import threading
 import time
 
 import discord
+from discord.webhook.async_ import AsyncWebhookAdapter, async_context
 
 from fakes import payloads
 from fakes.clock import run, settle, until
@@ -87,6 +88,7 @@ class World:
     @contextlib.asynccontextmanager
     async def running(self):
         """Logs the bot in. The end checks that it did nothing that Discord forbids."""
+        async_context.set(AsyncWebhookAdapter())  # no rate limits left from an earlier test, whose clock was another one
         with memory(self.rest):
             async with self.server.running(self.client, memory=True, login=False):
                 await self.ready()
@@ -206,6 +208,12 @@ class World:
     def leave_out_message_ids(self):
         """Answers to responses don't say which message they made or changed. Discord calls that field optional."""
         self.api.callback_details = False
+
+    async def webhook(self):
+        """A webhook that the bot made in its channel. Its messages are in the same place as the bot's other ones."""
+        self.rest.store, self.rest.messages, self.rest.ids = self.api.store, self.messages, self.api.ids
+        self.rest.webhook(1, 'hook', channel=CHANNEL, application_id=str(APP))
+        return await self.client.fetch_webhook(1)
 
     def name_the_interaction(self, message_id):
         """Updates of this reply have the deprecated field `interaction` from now on, as Discord documents it.

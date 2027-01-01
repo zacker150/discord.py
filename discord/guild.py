@@ -51,6 +51,7 @@ import warnings
 from . import utils, abc
 from .role import Role
 from .member import Member, VoiceState
+from .presences import ClientStatus
 from .emoji import Emoji
 from .errors import InvalidData
 from .permissions import PermissionOverwrite
@@ -119,6 +120,7 @@ if TYPE_CHECKING:
     from .types.threads import (
         Thread as ThreadPayload,
     )
+    from .types.member import MemberWithUser as MemberWithUserPayload
     from .types.voice import GuildVoiceState
     from .permissions import Permissions
     from .channel import VoiceChannel, StageChannel, TextChannel, ForumChannel, CategoryChannel
@@ -425,13 +427,14 @@ class Guild(Hashable):
         '_widget_channel_id',
         '_afk_channel_id',
         '_members',
+        '_unconfirmed',
         '_channels',
         '_icon',
         '_banner',
         '_state',
         '_roles',
         '_member_count',
-        '_large',
+        '_members_missing',
         '_splash',
         '_voice_states',
         '_system_channel_id',
@@ -462,6 +465,8 @@ class Guild(Hashable):
     def __init__(self, *, data: GuildPayload, state: ConnectionState) -> None:
         self._channels: Dict[int, GuildChannel] = {}
         self._members: Dict[int, Member] = {}
+        # Cached members who may have left while the guild was unavailable. Discord hasn't said, and may never do.
+        self._unconfirmed: Set[int] = set()
         self._voice_states: Dict[int, VoiceState] = {}
         self._threads: Dict[int, Thread] = {}
         self._stage_instances: Dict[int, StageInstance] = {}
@@ -469,6 +474,7 @@ class Guild(Hashable):
         self._soundboard_sounds: Dict[int, SoundboardSound] = {}
         self._state: ConnectionState = state
         self._member_count: Optional[int] = None
+        self._members_missing: bool = True  # in the last GUILD_CREATE
         self._from_data(data)
 
     def _add_channel(self, channel: GuildChannel, /) -> None:
@@ -481,15 +487,44 @@ class Guild(Hashable):
         return self._voice_states.get(user_id)
 
     def _add_member(self, member: Member, /) -> None:
-        self._members[member.id] = member
+        if self._members.get(member.id) is not member:
+            self._members[member.id] = member
+            self._unconfirmed.discard(member.id)
 
-    def _store_thread(self, payload: ThreadPayload, /) -> Thread:
-        thread = Thread(guild=self, state=self._state, data=payload)
+    def _store_thread(self, payload: ThreadPayload, known: Optional[object] = None, /) -> Thread:
+        if isinstance(known, Thread):
+            # Messages, for example, have this object. Who else is in the thread may have changed.
+            thread = known
+            thread._members = {}
+            thread._from_data(payload)
+        else:
+            thread = Thread(guild=self, state=self._state, data=payload)
         self._threads[thread.id] = thread
         return thread
 
     def _remove_member(self, member: Snowflake, /) -> None:
         self._members.pop(member.id, None)
+        self._unconfirmed.discard(member.id)
+
+    def _confirm_members(
+        self, members: List[Member], data: List[MemberWithUserPayload], *, request: int, complete: bool
+    ) -> None:
+        # They are in an answer that Discord made after the guild was available again
+        if not self._unconfirmed:
+            return
+        for member, payload in zip(members, data):
+            if member.id in self._unconfirmed:
+                self._unconfirmed.remove(member.id)
+                cached = self._members[member.id]
+                cached._update_from_member(member)
+                # Discord may have made the answer before an event that came first. Members share their user, so it can be one
+                # about another guild.
+                if cached._user._heard < request:
+                    cached._update_inner_user({**payload['user'], **cached._user._get_heard(request)})  # type: ignore # It has the same keys
+        if complete:
+            for user_id in self._unconfirmed:
+                del self._members[user_id]
+            self._unconfirmed = set()
 
     def _add_thread(self, thread: Thread, /) -> None:
         self._threads[thread.id] = thread
@@ -548,7 +583,8 @@ class Guild(Hashable):
             # if we're here then we're getting added into the cache
             after = VoiceState(data=data, channel=channel)
             before = VoiceState(data=data, channel=None)
-            self._voice_states[user_id] = after
+            if channel is not None:
+                self._voice_states[user_id] = after
 
         member = self.get_member(user_id)
         if member is None:
@@ -574,11 +610,54 @@ class Guild(Hashable):
         data.update(id=guild_id)
         return cls(state=state, data=data)  # type: ignore
 
-    def _from_data(self, guild: GuildPayload) -> None:
+    def _from_snapshot(self, data: GuildPayload) -> None:
+        # GUILD_CREATE has all there is, except for members. What else it doesn't have is gone: Discord sends no events
+        # about what happens while a guild is unavailable.
+        channels: Dict[int, Union[GuildChannel, Thread]] = {**self._channels, **self._threads}
+        for key in ('channels', 'threads', 'voice_states', 'stage_instances', 'soundboard_sounds'):
+            if key in data:
+                setattr(self, f'_{key}', {})
+        if 'guild_scheduled_events' in data:
+            self._scheduled_events = {}
+
+        known = self._members
+        if 'members' in data:
+            self._members = {}
+            self._unconfirmed = set()
+        self._from_data(data, known, channels)
+        if 'members' not in data:
+            return
+
+        if self._members_missing:
+            # Only some of the members are in it, so the others may still be there. Nothing is known about their presence.
+            for user_id, member in known.items():
+                if user_id not in self._members and self._keeps_member(user_id):
+                    member.activities = ()
+                    if member.client_status._status != 'offline':  # Most are, and a new object for each takes long
+                        member.client_status = ClientStatus()
+                    self._members[user_id] = member
+                    self._unconfirmed.add(user_id)
+            self._unconfirmed.discard(self._state.self_id)  # type: ignore # It isn't None here
+
+    def _keeps_member(self, user_id: int) -> bool:
+        # With only the voice flag, a member leaves the cache together with the voice channel
+        return (
+            not self._state.member_cache_flags._voice_only or user_id in self._voice_states or user_id == self._state.self_id
+        )
+
+    def _from_data(
+        self,
+        guild: GuildPayload,
+        known_members: Collection[int] = (),
+        known_channels: Optional[Mapping[int, Union[GuildChannel, Thread]]] = None,
+    ) -> None:
+        # The last two are given if it's a whole snapshot of a guild that was known before
         try:
             self._member_count = guild['member_count']  # pyright: ignore[reportTypedDictNotRequiredAccess]
         except KeyError:
             pass
+        if 'members' in guild:
+            self._members_missing = self._member_count is None or len(guild['members']) < self._member_count
 
         self.name: str = guild.get('name', '')
         self.verification_level: VerificationLevel = try_enum(VerificationLevel, guild.get('verification_level'))
@@ -598,12 +677,12 @@ class Guild(Hashable):
             self._roles[role.id] = role
 
         self.emojis: Tuple[Emoji, ...] = (
-            tuple(map(lambda d: state.store_emoji(self, d), guild.get('emojis', [])))
+            tuple(Emoji(guild=self, state=state, data=d) for d in guild.get('emojis', []))
             if state.cache_guild_expressions
             else ()
         )
         self.stickers: Tuple[GuildSticker, ...] = (
-            tuple(map(lambda d: state.store_sticker(self, d), guild.get('stickers', [])))
+            tuple(GuildSticker(state=state, data=d) for d in guild.get('stickers', []))
             if state.cache_guild_expressions
             else ()
         )
@@ -632,7 +711,6 @@ class Guild(Hashable):
         self.approximate_member_count: Optional[int] = guild.get('approximate_member_count')
         self.premium_progress_bar_enabled: bool = guild.get('premium_progress_bar_enabled', False)
         self.owner_id: Optional[int] = utils._get_as_snowflake(guild, 'owner_id')
-        self._large: Optional[bool] = None if self._member_count is None else self._member_count >= 250
         self._afk_channel_id: Optional[int] = utils._get_as_snowflake(guild, 'afk_channel_id')
         self._incidents_data: Optional[IncidentData] = guild.get('incidents_data')
 
@@ -641,7 +719,13 @@ class Guild(Hashable):
             for c in channels:
                 factory, ch_type = _guild_channel_factory(c['type'])
                 if factory:
-                    self._add_channel(factory(guild=self, data=c, state=self._state))  # type: ignore
+                    channel = known_channels and known_channels.get(int(c['id']))
+                    if channel.__class__ is factory:
+                        # Messages, for example, have this object
+                        channel._update(self, c)  # type: ignore
+                    else:
+                        channel = factory(guild=self, data=c, state=self._state)  # type: ignore
+                    self._add_channel(channel)  # type: ignore
 
         for obj in guild.get('voice_states', []):
             self._update_voice_state(obj, int(obj['channel_id']))
@@ -651,8 +735,16 @@ class Guild(Hashable):
         self_id = self._state.self_id
         for mdata in guild.get('members', []):
             member = Member(data=mdata, guild=self, state=self._state)  # type: ignore # Members will have the 'user' key in this scenario
-            if cache_joined or member.id == self_id or (cache_voice and member.id in self._voice_states):
+            if (
+                cache_joined
+                or member.id == self_id
+                or (cache_voice and member.id in self._voice_states)
+                or (member.id in known_members and self._keeps_member(member.id))
+            ):
                 self._add_member(member)
+                if known_channels is not None:
+                    # The user may have been known already, with an old name
+                    self._state._update_user(member, mdata['user'])  # type: ignore # See above
 
         empty_tuple = ()
         for presence in guild.get('presences', []):
@@ -665,7 +757,7 @@ class Guild(Hashable):
         if 'threads' in guild:
             threads = guild['threads']
             for thread in threads:
-                self._add_thread(Thread(guild=self, state=self._state, data=thread))
+                self._store_thread(thread, known_channels and known_channels.get(int(thread['id'])))
 
         if 'stage_instances' in guild:
             for s in guild['stage_instances']:
@@ -702,11 +794,7 @@ class Guild(Hashable):
         A large guild is defined as having more than ``large_threshold`` count
         members, which for this library is set to the maximum of 250.
         """
-        if self._large is None:
-            if self._member_count is not None:
-                return self._member_count >= 250
-            return len(self._members) >= 250
-        return self._large
+        return (len(self._members) if self._member_count is None else self._member_count) >= 250
 
     @property
     def voice_channels(self) -> List[VoiceChannel]:
@@ -1219,9 +1307,12 @@ class Guild(Hashable):
 
         If this value returns ``False``, then you should request for
         offline members.
+
+        It is also ``False`` after the guild was unavailable, until all members were requested
+        again. Some of those in the cache may have left meanwhile.
         """
         count = self._member_count
-        if count is None:
+        if count is None or self._unconfirmed:
             return False
         return count == len(self._members)
 
@@ -1984,6 +2075,9 @@ class Guild(Hashable):
         Deletes the guild. You must be the guild owner to delete the
         guild.
 
+        `Discord's guild creation notice <https://docs.discord.com/developers/change-log#deprecating-guild-creation-by-apps>`_
+        announced that ownership of bot-owned guilds would be transferred to users.
+
         .. deprecated:: 2.6
            This method is deprecated and will be removed in a future version.
 
@@ -2088,7 +2182,9 @@ class Guild(Hashable):
             be owner of the guild to do this.
 
             .. deprecated:: 2.6
-               This parameter is deprecated and will be removed in a future version as bots can no longer own guilds.
+               This parameter is deprecated and will be removed in a future version.
+               `Discord's guild creation notice <https://docs.discord.com/developers/change-log#deprecating-guild-creation-by-apps>`_
+               announced that ownership of bot-owned guilds would be transferred to users.
         verification_level: :class:`VerificationLevel`
             The new verification level for the guild.
         default_notifications: :class:`NotificationLevel`
@@ -2148,7 +2244,9 @@ class Guild(Hashable):
 
             .. versionadded:: 2.3
             .. deprecated:: 2.6
-               This parameter is deprecated and will be removed in a future version as bots can no longer own guilds.
+               This parameter is deprecated and will be removed in a future version.
+               `Discord's guild creation notice <https://docs.discord.com/developers/change-log#deprecating-guild-creation-by-apps>`_
+               announced that ownership of bot-owned guilds would be transferred to users.
         reason: Optional[:class:`str`]
             The reason for editing this guild. Shows up on the audit log.
 
@@ -2795,7 +2893,7 @@ class Guild(Hashable):
             raise TypeError(f'Expected int for ``days``, received {days.__class__.__name__} instead.')
 
         if roles:
-            role_ids = [str(role.id) for role in roles]
+            role_ids = utils._unique(str(role.id) for role in roles)
         else:
             role_ids = []
 
@@ -2894,7 +2992,7 @@ class Guild(Hashable):
             raise TypeError(f'Expected int for ``days``, received {days.__class__.__name__} instead.')
 
         if roles:
-            role_ids = [str(role.id) for role in roles]
+            role_ids = utils._unique(str(role.id) for role in roles)
         else:
             role_ids = []
 
@@ -3530,7 +3628,7 @@ class Guild(Hashable):
 
         img = utils._bytes_to_base64_data(image)
         if roles:
-            role_ids: SnowflakeList = [role.id for role in roles]
+            role_ids: SnowflakeList = utils._unique(role.id for role in roles)
         else:
             role_ids = []
 

@@ -1592,8 +1592,8 @@ msgid ":meth:`Client.fetch_template` can be used to fetch a template's informati
 msgstr "テンプレートの情報を API から取得するには :meth:`Client.fetch_template` が使用できます。"
 
 #: ../../whats_new.rst:653
-msgid ":meth:`Client.create_guild` can now take an optional template to base the creation from."
-msgstr ":meth:`Client.create_guild` は任意で作成元のテンプレートを取ることができます。"
+msgid "``Client.create_guild`` can now take an optional template to base the creation from."
+msgstr "``Client.create_guild`` は任意で作成元のテンプレートを取ることができます。"
 
 #: ../../whats_new.rst:654
 msgid "Note that fetching a guild's template is currently restricted for bot accounts."

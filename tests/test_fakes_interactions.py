@@ -483,8 +483,8 @@ def test_modals_and_selections():
             send(api, 'POST', callback, dict(type=9, data=dict(MODAL, components=[bad])), 400, 50035)
         modal = dict(MODAL, components=[LABEL, dict(LABEL, component=select)])
         send(api, 'POST', callback, dict(type=9, data=modal), 204)
-        for code in (6, 7):
-            submitted = api.submit(lambda: 0, event['token'], dict(name='A', sel=['a']))
+        # An answer closes the modal, so both tries come before it
+        for code, submitted in [(c, api.submit(lambda: 0, event['token'], dict(name='A', sel=['a']))) for c in (6, 7)]:
             interaction(submitted)
             assert submitted['message'] == msg
             assert submitted['data']['components'][0]['component']['value'] == 'A'
@@ -1209,6 +1209,18 @@ def test_modal_source_and_optional_fields():
                 with pytest.raises(Invalid, match='Unknown source message'):
                     submit('ok')
             assert not api.messages
+
+
+def test_an_answer_closes_the_modal():
+    with Interactions() as api:
+        opening = api.deliver(lambda: 0)
+        send(api, 'POST', paths(opening)[0], dict(type=9, data=MODAL), 204)
+        first, second = [api.submit(lambda: 0, opening['token'], {'name': 'A'}) for _ in range(2)]
+        send(api, 'POST', paths(first)[0], dict(type=6), 400, 50035)
+        api.submit(lambda: 0, opening['token'], {'name': 'A'})
+        send(api, 'POST', paths(second)[0], dict(type=5), 204)
+        with pytest.raises(Invalid, match='The modal is closed'):
+            api.submit(lambda: 0, opening['token'], {'name': 'A'})
 
 
 def test_deprecated_interaction():

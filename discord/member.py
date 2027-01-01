@@ -34,7 +34,7 @@ import discord.abc
 from . import utils
 from .asset import Asset
 from .utils import MISSING
-from .user import BaseUser, ClientUser, User, _UserTag
+from .user import PROFILE, BaseUser, ClientUser, User, _UserTag
 from .permissions import Permissions
 from .enums import Status
 from .errors import ClientException
@@ -414,6 +414,20 @@ class Member(discord.abc.Messageable, _UserTag):
         self._user = member._user
         return self
 
+    def _update_from_member(self, other: Member) -> None:
+        # Everything but the presence and the user, which members share
+        self.nick = other.nick
+        self.joined_at = other.joined_at
+        self.premium_since = other.premium_since
+        self.pending = other.pending
+        self.timed_out_until = other.timed_out_until
+        self._roles = other._roles
+        self._avatar = other._avatar
+        self._banner = other._banner
+        self._flags = other._flags
+        self._permissions = other._permissions
+        self._avatar_decoration_data = other._avatar_decoration_data
+
     async def _get_channel(self) -> DMChannel:
         ch = await self.create_dm()
         return ch
@@ -444,7 +458,9 @@ class Member(discord.abc.Messageable, _UserTag):
         self.client_status = raw.client_status
 
         if len(user) > 1:
-            return self._update_inner_user(user)
+            # Discord may send only what changed
+            known = {field: getattr(self._user, name) for field, name in PROFILE.items()}
+            return self._update_inner_user({**known, **user})  # type: ignore # It has the same keys
 
     def _update_inner_user(self, user: UserPayload) -> Optional[Tuple[User, User]]:
         u = self._user
@@ -983,7 +999,7 @@ class Member(discord.abc.Messageable, _UserTag):
             payload['channel_id'] = voice_channel and voice_channel.id
 
         if roles is not MISSING:
-            payload['roles'] = tuple(r.id for r in roles)
+            payload['roles'] = utils._unique(role.id for role in roles)
 
         if timed_out_until is not MISSING:
             if timed_out_until is None:

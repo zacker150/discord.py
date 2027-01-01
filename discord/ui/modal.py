@@ -216,21 +216,25 @@ class Modal(BaseView):
         components: List[ModalSubmitComponentInteractionDataPayload],
         resolved: Dict[ResolveKey, Any],
     ):
+        accepted = succeeded = False
         try:
             self._refresh_timeout()
             self._refresh(interaction, components, resolved)
 
-            allow = await self.interaction_check(interaction)
-            if not allow:
+            accepted = await self.interaction_check(interaction)
+            if not accepted:
                 return
 
             await self.on_submit(interaction)
+            succeeded = True
         except Exception as e:
-            return await self.on_error(interaction, e)
-        else:
-            # No error, so assume this will always happen
-            # In the future, maybe this will require checking if we set an error response.
-            self.stop()
+            await self.on_error(interaction, e)
+        finally:
+            # If nobody answered, Discord keeps the modal open and asks the user to try again, so it has to go on.
+            # An answer closes it, and then no submission can come any more. But a submission that the check refused
+            # never ends it: wait() would return as if its text was fine, and the modal may be open for other users too.
+            if accepted and (succeeded or interaction.response._may_be_done()):
+                self.stop()
 
     def to_components(self) -> List[Dict[str, Any]]:
         def key(item: Item) -> int:
