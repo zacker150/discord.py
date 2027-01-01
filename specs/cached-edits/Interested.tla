@@ -5,10 +5,12 @@
    list, also for users that the library doesn't know.
 
    Fixed   names of the bugs that are treated as fixed, see README.md
-   Break   "GuessUnknown": count from 0 although the number was never told *)
+   Break   "GuessUnknown": count from 0 although the number was never told
+           "EventsOvertake": events arrive in any order
+   Tells   updates may have the number. In those of the real Discord it is never there. *)
 EXTENDS Integers, Sequences, FiniteSets
 
-CONSTANTS Fixed, Break, MaxToggles, MaxTouches
+CONSTANTS Fixed, Break, Tells, MaxToggles, MaxTouches
 
 Users == {"cached", "unknown"}
 None == -1
@@ -36,12 +38,14 @@ Toggle(u) ==
 (* Somebody renames the event, for example. *)
 Touch ==
   /\ touches < MaxTouches /\ touches' = touches + 1
-  /\ \E n \in {Cardinality(in), None} : net' = Append(net, [kind |-> "update", n |-> n, user |-> "cached"])
+  /\ \E n \in {None} \cup (IF Tells THEN {Cardinality(in)} ELSE {}) : net' = Append(net, [kind |-> "update", n |-> n, user |-> "cached"])
   /\ UNCHANGED <<in, count, known, toggles>>
 
 Arrive ==
-  /\ net # <<>> /\ net' = Tail(net)
-  /\ LET e == Head(net) IN
+  \E i \in 1..Len(net) :
+  /\ i = 1 \/ "EventsOvertake" \in Break
+  /\ net' = SubSeq(net, 1, i - 1) \o SubSeq(net, i + 1, Len(net))
+  /\ LET e == net[i] IN
      IF e.kind = "step"
      THEN /\ known' = known
           /\ count' = IF /\ "StepsIgnored" \in Fixed

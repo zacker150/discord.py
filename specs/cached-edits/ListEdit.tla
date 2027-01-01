@@ -14,6 +14,7 @@
             "Abandon": the bot gives up a call, and Discord handles its request later.
             "TurnKept": a call that fails keeps its turn.
             "SetsDontWait": a call that replaces the whole list doesn't wait for the others.
+            "EventsOvertake": events arrive in any order.
    Others   how often somebody else adds or removes an entry of their own *)
 EXTENDS Naturals, Sequences, FiniteSets
 
@@ -119,9 +120,10 @@ Other ==
   /\ UNCHANGED <<cache, call, turn, bad>>
 
 Arrive ==
-  /\ net # <<>>
-  /\ cache' = Head(net) /\ net' = Tail(net)
-  /\ UNCHANGED <<hist, writer, call, turn, others, bad>>
+  \E i \in 1..Len(net) :
+    /\ i = 1 \/ "EventsOvertake" \in Break
+    /\ cache' = net[i] /\ net' = SubSeq(net, 1, i - 1) \o SubSeq(net, i + 1, Len(net))
+    /\ UNCHANGED <<hist, writer, call, turn, others, bad>>
 
 Next == \/ \E c \in Calls : \/ Start(c) \/ Begin(c) \/ Read(c) \/ Refuse(c)
                             \/ Abandon(c) \/ Handle(c) \/ Reply(c)

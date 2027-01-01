@@ -9,7 +9,8 @@
 
    Fixed   names of the bugs that are treated as fixed, see README.md
    Break   mistakes that are not in the code
-   Overtake  events of different kinds may overtake each other *)
+   Overtake  events of different kinds may overtake each other. With "EventsOvertake" in
+             Break, those of the same kind too *)
 EXTENDS Integers, Sequences, FiniteSets
 
 CONSTANTS Fixed, Break, Overtake, MaxVotes, MaxTouches
@@ -98,7 +99,8 @@ OnResult(e) == [c EXCEPT !.count = e.by, !.winner = TRUE]
 
 Arrive ==
   \E i \in 1..Len(net) :
-    /\ i = 1 \/ (Overtake /\ \A j \in 1..(i - 1) : net[j].kind # net[i].kind)
+    /\ \/ i = 1 \/ "EventsOvertake" \in Break
+       \/ (Overtake /\ \A j \in 1..(i - 1) : net[j].kind # net[i].kind)
     /\ net' = SubSeq(net, 1, i - 1) \o SubSeq(net, i + 1, Len(net))
     /\ c' = CASE net[i].kind = "vote" -> OnVote(net[i])
               [] net[i].kind = "update" -> OnUpdate(net[i])
