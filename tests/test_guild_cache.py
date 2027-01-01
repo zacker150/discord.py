@@ -1186,3 +1186,60 @@ async def test_complete_guild_is_not_loaded():
         w.create([BOT, 2, 3])
         await asyncio.sleep(10)
         assert w.nonces == [] and w.names()[-1] == 'ready' and not w.guild.chunked
+
+
+# ReplacedObjects: messages in the cache have a channel or thread that no longer changes
+
+
+@fake_clock
+async def test_outage_keeps_channels_and_threads():
+    async with world() as w:
+        w.create(channels=[text(), stage_channel()], threads=[thread()])
+        channels = [w.client.get_channel(i) for i in (TEXT, STAGE, THREAD)]
+        message = w.message(THREAD)
+        w.outage()
+        w.create(channels=[text(name='new'), stage_channel(name='new')], threads=[thread(name='new', member=thread_member())])
+        assert [w.client.get_channel(i) for i in (TEXT, STAGE, THREAD)] == channels
+        assert all(w.client.get_channel(c.id) is c and c.name == 'new' for c in channels)
+        assert message.channel is w.guild.get_thread(THREAD) and message.channel.me.id == BOT
+
+
+@fake_clock
+async def test_outage_with_another_type_of_channel():
+    async with world() as w:
+        w.create(channels=[text()])
+        w.outage()
+        w.create(channels=[text(type=15, available_tags=[])])
+        assert isinstance(w.client.get_channel(TEXT), discord.ForumChannel)
+
+
+@pytest.mark.parametrize('first', ['create', 'members'])
+@fake_clock
+async def test_bot_is_added_to_a_thread_that_it_sees(first):
+    async with world() as w:
+        w.create(channels=[text()], threads=[thread()])
+        known, message = w.guild.get_thread(THREAD), w.message(THREAD)
+        known._add_member(discord.threads.ThreadMember(known, thread_member(2)))
+        w.events.clear()
+        joined = dict(thread_member(), member=member(BOT), presence=None)
+        events = [
+            ('THREAD_CREATE', dict(thread(name='new'), guild_id=str(GUILD))),
+            ('THREAD_MEMBERS_UPDATE', dict(id=str(THREAD), guild_id=str(GUILD), member_count=2, added_members=[joined])),
+        ]
+        for name, data in events if first == 'create' else reversed(events):
+            w.send(name, **data)
+        assert w.guild.get_thread(THREAD) is known is message.channel
+        assert known.name == 'new' and known.me.id == BOT and [m.id for m in known.members] == [2]
+        assert w.events == [('thread_join', known)]
+
+
+@pytest.mark.parametrize('channels', [None, [str(TEXT)]])
+@fake_clock
+async def test_list_of_threads_keeps_those_that_are_known(channels):
+    async with world() as w:
+        w.create(channels=[text()], threads=[thread()])
+        known = w.guild.get_thread(THREAD)
+        w.events.clear()
+        data = dict(guild_id=str(GUILD), threads=[dict(thread(name='new'), guild_id=str(GUILD))], members=[thread_member()])
+        w.send('THREAD_LIST_SYNC', **data, **({'channel_ids': channels} if channels else {}))
+        assert w.guild.get_thread(THREAD) is known and known.name == 'new' and w.events == []
