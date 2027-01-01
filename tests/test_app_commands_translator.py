@@ -171,3 +171,59 @@ async def test_load_can_set_another_translator():
     outer = Translator(load=lambda: tree.set_translator(other))
     await asyncio.wait_for(tree.set_translator(outer), 60)
     assert tree.translator is other and other.calls == ['load'] and outer.calls == ['load', 'unload']
+
+
+# SameTwice
+
+
+@pytest.mark.parametrize('hook', ['load', 'unload'])
+@fake_clock
+async def test_translator_is_refused_while_it_is_busy(hook):
+    tree, gate = make_tree(), asyncio.Event()
+    translator = Translator(**{hook: gate.wait})
+    if hook == 'load':
+        task = await start(tree.set_translator(translator))
+    else:
+        await tree.set_translator(translator)
+        task = await start(tree.set_translator(None))
+    calls = list(translator.calls)
+    with pytest.raises(discord.ClientException):
+        await tree.set_translator(translator)
+    assert translator.calls == calls
+
+    gate.set()
+    await task
+    assert tree.translator is (translator if hook == 'load' else None)
+    await tree.set_translator(translator)
+    assert tree.translator is translator and translator.loaded == 1
+
+
+@pytest.mark.parametrize('hook', ['load', 'unload'])
+@fake_clock
+async def test_busy_translator_that_sets_itself_is_refused(hook):
+    """It called itself until Python ran out of stack, and it can't wait for itself."""
+    tree, other, refused = make_tree(), Translator(), []
+
+    async def again():
+        try:
+            await tree.set_translator(translator)
+        except discord.ClientException as error:
+            refused.append(error)
+
+    translator = Translator(**{hook: again})
+    await tree.set_translator(translator)
+    await tree.set_translator(other)
+    assert len(refused) == 1
+    assert tree.translator is other and translator.calls == ['load', 'unload']
+
+
+@pytest.mark.parametrize('hook', ['load', 'unload'])
+@fake_clock
+async def test_translator_can_be_set_after_it_failed(hook):
+    tree, translator = make_tree(), Translator(**{hook: fail})
+    with pytest.raises(ValueError):
+        await tree.set_translator(translator)
+        await tree.set_translator(None)
+    translator.hooks = {}
+    await tree.set_translator(translator)
+    assert tree.translator is translator and translator.loaded == 1
