@@ -341,15 +341,17 @@ class ConnectionState(Generic[ClientT]):
         return self._intents.expressions
 
     async def close(self) -> None:
-        for voice in self.voice_clients:
-            try:
-                await voice.disconnect(force=True)
-            except Exception:
-                # if an error happens during disconnects, disregard it.
-                pass
-
-        # Older calls that are still loading theirs unload it, too
-        await self.set_translator(None)
+        try:
+            for voice in self.voice_clients:
+                try:
+                    await voice.disconnect(force=True)
+                except Exception:
+                    # if an error happens during disconnects, disregard it.
+                    pass
+        finally:
+            # A disconnect can be cancelled, for example when asyncio.run() ends.
+            # Older calls that are still loading their translator unload it, too.
+            await self.set_translator(None)
 
         # Purposefully don't call `clear` because users rely on cache being available post-close
 
