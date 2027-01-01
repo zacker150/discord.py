@@ -6,7 +6,7 @@ model checker, tries every order in which Discord, the library's tasks and the b
 The model finds 16 bugs in the library at commit `6a4a72e4`. Each was reproduced with the real library. With the fixes
 described [below](#fixes), TLC finds no error within the limits listed under [Results](#results).
 
-One more came up later, `QueuesKept`. The library here has all of these fixes except that one.
+One more came up later, `QueuesKept`. The library here has all of these fixes.
 
 ## How it works
 
