@@ -19,10 +19,10 @@ Send(i, enforce, action) ==
 
 Clear(action) ==
     /\ op' = action /\ reply' = 0
-    /\ IF action = 5 \/ Fault = 2
+    /\ IF (action = 5 /\ Fault # 5) \/ Fault = 2
        THEN /\ channel' = 0 /\ binding' = 0
        ELSE /\ UNCHANGED channel
-            /\ binding' = IF binding = 0 THEN 0 ELSE 2
+            /\ binding' = IF action = 5 \/ binding = 0 THEN binding ELSE 2
 
 InvalidSend(action) ==
     /\ op' = action
@@ -60,6 +60,9 @@ DeleteKeepsBinding ==
 
 ReplayKeepsBinding ==
     [][(op' \in 1..2 /\ binding # 0) => UNCHANGED <<channel, binding>>]_vars
+
+ExpiryClearsBinding ==
+    [][op' = 5 => (channel' = 0 /\ binding' = 0)]_vars
 
 InvalidBody ==
     [][op' = 7 => (reply' = 4 /\ UNCHANGED <<channel, binding>>)]_vars

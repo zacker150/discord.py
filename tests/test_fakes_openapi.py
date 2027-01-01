@@ -44,22 +44,40 @@ def test_nonce_validates_replay_and_keeps_deleted_binding(api):
     data = dict(content='audit', nonce='reserved', enforce_nonce=True)
     status, original = send('POST', CHANNEL, data)
     assert status == 200
+    ids_before = fixture.store.ids.used.copy()
     invalid = dict(data, embeds=[{'description': 'audit', 'color': -1}])
-    status, error = send('POST', CHANNEL, invalid)
-    assert (status, error['code']) == (400, 50035)
+    other = '/channels/3/messages'
+    for channel in (CHANNEL, other):
+        status, error = send('POST', channel, invalid)
+        assert (status, error['code']) == (400, 50035)
     assert send('POST', CHANNEL, data) == (200, original)
+    assert fixture.store.ids.used == ids_before
     assert [name for name, _ in fixture.store.events] == ['MESSAGE_CREATE']
 
     assert send('DELETE', f'{CHANNEL}/{original["id"]}') == (204, None)
-    status, error = send('POST', CHANNEL, data)
-    assert (status, error['code']) == (404, 10008)
+    for channel in (CHANNEL, other):
+        status, error = send('POST', channel, invalid)
+        assert (status, error['code']) == (400, 50035)
+        status, error = send('POST', channel, data)
+        assert (status, error['code']) == (404, 10008)
+    assert fixture.store.ids.used == ids_before
     assert not fixture.messages
     assert [name for name, _ in fixture.store.events] == ['MESSAGE_CREATE', 'MESSAGE_DELETE']
 
 
+def test_unenforced_send_rebinds_nonce(api):
+    _, send = api
+    data = dict(content='first', nonce='rebound')
+    status, first = send('POST', CHANNEL, data)
+    assert status == 200
+    status, second = send('POST', CHANNEL, dict(data, content='second'))
+    assert status == 200 and second['id'] != first['id']
+    assert send('POST', CHANNEL, dict(data, enforce_nonce=True)) == (200, second)
+
+
 def test_nonce_graph_replays_every_transition():
     graph = Path(__file__).resolve().parents[1] / 'specs/fakes-http/nonce-graph.json'
-    expired = 301  # One second beyond the fake's reuse interval.
+    reuse_seconds = 300  # Fixture policy. Discord's lifetime after deletion is unmeasured.
     for (channel, binding), edges in json.loads(graph.read_bytes()):
         for op, expected in enumerate(edges, 1):
             rest = Rest(limits=Limits())
@@ -88,6 +106,26 @@ def test_nonce_graph_replays_every_transition():
                 if binding == 2:
                     delete()
             before = set(rest.messages)
+            if op == 5:
+                old_id = rest.store.nonces[('1', 'n')][1] if binding else None
+                now += reuse_seconds
+                if binding == 1:
+                    status, _, body = post(channel, True)
+                    assert status == 200 and body['id'] == old_id
+                elif binding == 2:
+                    status, _, body = post(channel, True)
+                    assert (status, body['code']) == (404, 10008)
+                assert rest.messages.keys() == before
+
+                # Time alone has no reply. A send just after expiry must behave as if
+                # the binding were empty, even when the deleted message is gone.
+                assert expected == [0, 0, 0]
+                now += 1
+                status, _, body = post(1, True)
+                assert status == 200 and body['id'] != old_id
+                assert rest.messages.keys() == before | {body['id']}
+                assert rest.store.nonces[('1', 'n')] == (now, body['id'])
+                continue
             if op <= 4:
                 status, _, body = post((op - 1) % 2 + 1, op <= 2)
                 if status == 404:
@@ -102,13 +140,11 @@ def test_nonce_graph_replays_every_transition():
                 assert rest.messages.keys() == before
                 reply = 4
             else:
-                if op == 5:
-                    now += expired
-                elif rest.messages:
+                if rest.messages:
                     delete()
                 reply = 0
             record = rest.store.nonces.get(('1', 'n'))
-            if record is None or now - record[0] >= expired:
+            if record is None:
                 next_channel, next_binding = 0, 0
             else:
                 ident = record[1]
@@ -231,6 +267,7 @@ def test_webhook_field_bounds_and_avatar_shape():
         ({}, 'configured'),
         ({'avatar_url': ''}, 'configured'),
         ({'avatar_url': 'https://example.invalid/avatar.png'}, None),
+        ({'avatar_url': 'http://example.invalid/avatar.png'}, None),
     ]
     for fields, avatar in variants:
         data = dict(content='x', flags=None, tts=None, **fields)

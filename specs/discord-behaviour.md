@@ -537,15 +537,16 @@ The standard and preview v10 documents at [Discord's December 22, 2026 OpenAPI s
 |---|---|
 | Same author and nonce, same channel | A second enforced send returns the first message. |
 | Same author and nonce, different channel with `enforce_nonce` | 404 / 10008 while the first result is active. A subsequent valid request in the original channel replays the original. |
-| Invalid enforced replay | A valid original followed by a replay with a negative embed colour returned 400 / 50035. |
-| Enforced replay just after deletion | Deletion returned 204. Replay in the same channel returned 404 / 10008 with no new message. One sample in the same minute. The lifetime after deletion and replay in another channel after deletion are unmeasured. |
+| Invalid enforced replay | A retry with a negative embed colour returned 400 / 50035, including in another channel with the original still present and after its deletion. |
+| Enforced replay just after deletion | Deletion returned 204. Valid retries in the original channel and another channel returned 404 / 10008 immediately after deletion. The lifetime after deletion is unmeasured. |
+| Two sends without enforcement followed by an enforced retry | All three requests returned 200. The retry returned the second message. |
 | Integer and string nonce | They shared the same binding. Negative integers down to -2^63 were accepted. One less returned 400 / 50035. |
 | Embed colour and allowed-mentions parse | 0xFFFFFF was accepted. 0x1000000 and a repeated parse category each returned 400 / 50035. |
 | Send with nonexistent sticker, negative embed color, repeated mention ID or out-of-range integer nonce | 400. Nonexistent sticker is 50081. The others are 50035. |
 | Null flags or TTS | Accepted. |
 | Poll duration | Discord discarded the fraction in 1.4, 1.5 and 1.9 hours. All three expired after one hour. A duration of 0.5 hours returned 400 / 50035. Null and omitted durations both expired after 24 hours. 768.9 hours expired after 768 hours, and 769 hours returned 400 / 50035. |
 | Webhook name or override username at 81 characters | 400 / 50035. |
-| Webhook avatar | With a configured webhook avatar, the response returned its hash when the override was omitted or empty and returned null for a valid HTTPS override. A malformed URL and an FTP URL returned 400 / 50035. |
+| Webhook avatar | With a configured webhook avatar, the response returned its hash when the override was omitted or empty and returned null for a valid HTTPS override. An HTTP override also returned 200. A malformed URL and an FTP URL returned 400 / 50035. |
 | Webhook null flags, null TTS and empty name | Null flags and null TTS each returned 200 on message creation. An empty webhook name returned 400 / 50035 on webhook create and edit. |
 | Duplicate integration types or contexts in command registration | Either field alone returned 400 / 50035 on command create and edit. Bulk replacement is unmeasured. |
 | Message reply and embed response | The reference includes type 0. An omitted field inline value returns false. Message authors have flags, public_flags and primary_guild. |
