@@ -340,3 +340,29 @@ async def test_a_command_that_is_turned_off_stays_off(kind):
         work.update(help='new')
         discord.invoke(kind, 'work', 1)
         await discord.replied('DisabledCommand 1')
+
+
+@pytest.mark.asyncio
+async def test_discord_gets_an_updated_command():
+    bot = Bot()
+
+    @bot.hybrid_command(name='old', description='old')
+    async def work(ctx):
+        await ctx.send(f'{ctx.command.name}, {ctx.command.description}')
+
+    async with discord_with(bot) as (discord,):
+
+        async def sync(name):
+            await bot.tree.sync()
+            assert {name: command['description'] for name, command in discord.registered().items()} == {name: work.description}
+            discord.slash(name, 1)
+            await discord.replied(f'{work.name}, {work.description}')
+
+        await sync('old')
+        work.update(description='new')
+        await sync('old')
+        work.update(name='new')
+        await sync('old')
+        bot.remove_command('old')
+        bot.add_command(work)
+        await sync('new')

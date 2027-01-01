@@ -91,7 +91,7 @@ Init__(m, old) ==
 \* An object that the bot has keeps its slash half, which only gets the new texts. A new name and new guilds wait.
 KeepsHalf == (kind = "hybridgroup" /\ "SlashGroup" \in Fixed) \/ (kind = "hybrid" /\ "HybridHalf" \in Fixed)
 
-\* HybridGroup._use_new_place: a copy of the slash half gets the name and the guilds that waited.
+\* _use_new_place in hybrid.py: a copy of the slash half gets the name and the guilds that waited.
 \* Not while a GroupCog has the half, since that knows it by its name.
 Waits(cmd) == cmd.waitName \/ cmd.waitGuild # None
 MayMove(isSent) == ~(place = "groupcog" /\ isSent)

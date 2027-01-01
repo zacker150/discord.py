@@ -24,6 +24,7 @@ DEALINGS IN THE SOFTWARE.
 
 from __future__ import annotations
 
+import asyncio
 import itertools
 import sys
 
@@ -1580,7 +1581,7 @@ async def test_updates_of_a_cog_class_are_in_its_instances():
 
     old = Tags()
     others = {old.sub.app_command, Tags.sub.app_command}
-    Tags.add.update(name=app_commands.locale_str('create'), aliases=['make'])
+    Tags.add.update(name=app_commands.locale_str('create'), aliases=['make'], description='Creates')
     Tags.leaf.update(name=app_commands.locale_str('deep'))
     Tags.tag.update(name='label', description='Labels')
     Tags.alone.update(name='single')
@@ -1599,6 +1600,7 @@ async def test_updates_of_a_cog_class_are_in_its_instances():
             slash = command.app_command
             assert slash is slash.parent.get_command(command.name) and slash.parent is command.parent.app_command
         assert [command.app_command._locale_name.message for command in (cog.add, cog.leaf)] == ['create', 'deep']
+        assert cog.add.app_command.description == 'Creates'
         assert sub not in others
         others.add(sub)
     assert set(old.tag.all_commands) == {'add', 'plus', 'sub'}
@@ -1680,3 +1682,111 @@ def test_update_keeps_extras(kind, created):
     assert command.extras == {'later': 2, 'more': 3, 'last': 4}
     command.update(help='newer')
     assert command.extras == {'later': 2, 'more': 3, 'last': 4}
+
+
+def add_hybrid_to(place, **kwargs):
+    """A hybrid command in a bot, and a function that returns what the command tree has for it under a name."""
+
+    async def work(ctx):
+        ...
+
+    async def work_in_cog(self, ctx):
+        ...
+
+    work_in_cog.__qualname__ = 'Home.work'
+    bot = commands.Bot('!', intents=discord.Intents.none(), help_command=None)
+    if place in ('bot', 'group'):
+        home = bot if place == 'bot' else bot.hybrid_group(name='home')(work)
+        command = home.hybrid_command(**kwargs)(work) if home is bot else home.command(**kwargs)(work)
+    else:
+        kind = commands.GroupCog if place == 'group cog' else commands.Cog
+        cog = type('Home', (kind,), {'work': commands.hybrid_command(**kwargs)(work_in_cog)}, name='home')()
+        asyncio.run(bot.add_cog(cog))
+        (command,) = cog.get_commands()
+    slash = bot.tree if place in ('bot', 'cog') else bot.tree.get_command('home')
+    return bot if place != 'group' else home, command, slash.get_command
+
+
+PLACES = ['bot', 'group', 'cog', 'group cog']
+
+
+@pytest.mark.parametrize('place', PLACES)
+def test_update_changes_the_slash_command_that_the_bot_has(place):
+    _, command, in_tree = add_hybrid_to(place, name='work', description='old')
+    slash = in_tree('work')
+    full_name = slash.qualified_name
+    command.update(description='new')
+    assert command.app_command is in_tree('work') is slash
+    assert (slash.description, slash.binding, slash.qualified_name) == ('new', command.cog, full_name)
+    command.update(help='only for the text command')
+    assert slash.description == 'new'
+
+
+@pytest.mark.parametrize('place', ['bot', 'group', 'cog'])
+def test_renamed_hybrid_command_keeps_its_old_name_until_it_is_added_again(place):
+    old, new = app_commands.locale_str('old'), app_commands.locale_str('new')
+    home, command, in_tree = add_hybrid_to(place, name=old, description='old')
+    command.update(name=new, description='new')
+    command.update(help='new')
+    assert home.get_command('old') is command and home.get_command('new') is None
+    assert in_tree('old') is command.app_command and in_tree('new') is None
+    assert (command.name, command.app_command.name, command.app_command.description) == ('new', 'old', 'new')
+    assert command.app_command._locale_name.message == 'old'  # this is what a translator gets
+    assert home.remove_command('old') is command
+    assert in_tree('old') is None
+    home.add_command(command)
+    assert home.get_command('new') is command and home.get_command('old') is None
+    assert in_tree('new') is command.app_command and in_tree('old') is None
+    assert command.app_command._locale_name.message == 'new'
+    command.update(name='old')
+    command.update(name='new')
+    assert command.app_command is in_tree('new') and not command._new_name_waits
+
+
+def test_renamed_hybrid_command_leaves_a_copy_for_a_guild_alone():
+    bot, command, in_tree = add_hybrid_to('bot', name='old')
+    guild = discord.Object(10)
+    bot.tree.copy_global_to(guild=guild)
+    command.update(name='new')
+    bot.tree.remove_command('old')
+    bot.all_commands.clear()
+    bot.add_command(command)
+    assert in_tree('new') is command.app_command
+    assert bot.tree.get_command('old', guild=guild).name == 'old'
+
+
+def test_hybrid_command_that_was_never_added_gets_its_new_name_at_once():
+    @commands.hybrid_command(name=app_commands.locale_str('old'), description=app_commands.locale_str('old'))
+    async def command(ctx):
+        ...
+
+    command.update(name=app_commands.locale_str('new'), description=app_commands.locale_str('text'))
+    slash = command.app_command
+    assert (slash.name, slash._locale_name.message) == ('new', 'new')
+    assert (slash.description, slash._locale_description.message) == ('text', 'text')
+
+
+@pytest.mark.parametrize('place', PLACES)
+def test_update_keeps_what_was_set_on_a_slash_command(place):
+    _, command, in_tree = add_hybrid_to(place, name='work')
+    slash = in_tree('work')
+
+    async def on_error(interaction, error):
+        ...
+
+    slash.add_check(refuse)
+    slash.default_permissions = discord.Permissions(8)
+    slash.extras['key'] = 'value'
+    slash.on_error = on_error
+    command.update(description='new')
+    now = in_tree('work')
+    assert (now.checks, now.default_permissions.value, now.extras, now.on_error) == ([refuse], 8, {'key': 'value'}, on_error)
+
+
+def test_copy_of_a_renamed_hybrid_command_has_the_new_name():
+    bot, command, in_tree = add_hybrid_to('bot', name=app_commands.locale_str('old'))
+    command.update(name=app_commands.locale_str('new'), description='new')
+    copy = command.copy()
+    assert (copy.name, copy.app_command.name, copy.app_command._locale_name.message) == ('new', 'new', 'new')
+    assert (copy.app_command.description, copy.app_command.wrapped) == ('new', copy)
+    assert in_tree('old') is command.app_command and command.app_command.name == 'old'
