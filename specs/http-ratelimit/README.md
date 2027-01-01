@@ -7,7 +7,8 @@ breaks a rule.
 The code is the class `Ratelimit` and the method `HTTPClient.request`, both in `discord/http.py`. Every REST call of a bot
 goes through them. Webhooks have their own limiter, see [specs/webhook-ratelimit](../webhook-ratelimit/README.md).
 
-"Today", "the current code" and all line numbers mean commit `2059fd74`. "The fix" means the fixes for all bugs together.
+"Today", "the current code", "the code as it is" and all line numbers mean commit `2059fd74`. "The fix" and "the proposed design"
+mean the fixes for all bugs together. The library here has them.
 
 Result: 17 bugs. Each one is reproduced against the real code. Two can make requests wait forever. Today's
 code also doesn't know that most buckets free their tokens one by one. The proposed design

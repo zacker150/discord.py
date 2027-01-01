@@ -4,15 +4,16 @@ DAVE is Discord's end-to-end encryption for calls. This folder has a TLA+ model 
 config for each bug it found.
 
 The model and the line numbers here describe the library at commit `6a4a72e4`, which has all the bugs. `Fixed` in a
-config lists the bugs that are treated as fixed.
+config lists the bugs that are treated as fixed. The library here has all of these fixes.
 
 TLA+ describes a system as states and steps. Its checker, TLC, tries every order of steps and reports any order that
 breaks a rule.
 
 ## The most important result
 
-**With davey 0.2.0 or later, the bot joins an encrypted call but never sends any audio.** `pyproject.toml` allows
-`davey>=0.1.0`, so a fresh install gets 0.2.x and has this bug. davey is the package that does the encryption.
+**At `6a4a72e4`, with davey 0.2.0 or later, the bot joins an encrypted call but never sends any audio.** `pyproject.toml`
+allows `davey>=0.1.0`, so a fresh install of that commit gets 0.2.x and has this bug. davey is the package that does the
+encryption.
 
 This is what another person in the call hears. That person was a real davey session, and the server was a fake one on the
 same computer.
@@ -24,7 +25,7 @@ same computer.
 
 - Before 0.2.0, `process_commit` and `process_welcome` installed the new keys at once.
 - Since 0.2.0 they don't. The library has to call `prepare_transition` and `execute_transition` (davey changelog,
-  0.2.0, "Breaking"). It calls neither.
+  0.2.0, "Breaking"). At `6a4a72e4` it calls neither.
 - The last column is a gap in davey 0.1.x itself: the bot switches keys before the server says so. No change to this
   library can fix it there.
 - The tests at that commit pass on 0.2.2 all the same, because their stand-ins behave like davey 0.1.

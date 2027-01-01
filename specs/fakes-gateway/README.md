@@ -195,7 +195,7 @@ TLC generated 27132 states and found 2219 distinct states. The graph test compar
 
 The model mutations test login, replay, live delivery, control replies, logout, timer fairness, initial state, state and label shapes, enabledness, misreporting, stuttering, overflow, an impossible offline cursor, repeated replay, ignored confirmation, rejection that destroys a session and the wrong timeout code. Partial removes delivery only at authenticated log length two. A dash means TLC stopped at initialization before printing counts. Early counterexamples can vary with scheduling.
 
-Python 3.14.11 passed 903 tests with fourteen expected failures at the root with the optional requests dependency installed. Python 3.10.22 passed 174 gateway tests with five expected failures. The extended run passed 3750 Hypothesis cases plus 500 generated graph walks. Resource audits excluding graph tests found no new open loops, sockets, threads or pending tasks after 418 loops on each Python version. The mutation run caught 163 individual edits with zero survivors. Pyright 1.1.394 reported no gateway diagnostics and 19 warnings elsewhere. Ruff 0.12.0 accepted all files on an LF checkout.
+The 270 gateway tests pass on Python 3.10 and 3.14, with no expected failures. The extended run passed 3750 Hypothesis cases plus 500 generated graph walks. Resource audits excluding graph tests found no new open loops, sockets, threads or pending tasks after 418 loops on each Python version. The mutation run caught 163 individual edits with zero survivors. Pyright 1.1.394 reported no gateway diagnostics and 19 warnings elsewhere. Ruff 0.12.0 accepted all files on an LF checkout.
 
 | Hypothesis property | CI | Extended | Meaning |
 |---|---:|---:|---|
@@ -218,9 +218,9 @@ A separate in-memory integration with voice at `3f7714d5` used the placement cal
 
 ### Library findings
 
-Five strict expected failures exercise discord.py. `test_prehello` sends RECONNECT before HELLO over both transports. Client.connect reads the sequence on a missing WebSocket and raises AttributeError. The same test reached READY on both transports with the gateway-client stack at `stack/gateway-client/27-reopen-closed-connector`. `test_new_session[4007]` and `test_new_session[4009]` see a resume decision where Discord calls for a new login. `test_shard_retry` invalidates a shard session, then closes its replacement with 4000 before HELLO. The next attempt sends RESUME with null session ID and sequence. These tests inspect the first decision and make no claim about eventual recovery.
+Three tests cover discord.py bugs that are fixed. The [gateway client model](../gateway-client/README.md) and the [shard supervisor model](../shard-supervisor/README.md) describe them. `test_prehello` sends RECONNECT before HELLO over both transports, and the client still gets to READY. `test_new_session` closes with 4007 and 4009, and the client decides for a new login. `test_shard_retry` invalidates a shard session, then closes its replacement with 4000 before HELLO. The next attempt sends IDENTIFY. The last two inspect the first decision and make no claim about eventual recovery.
 
-Cancelling master in `before_identify_hook` can leave a heartbeat thread running. The WebSocket has started it before `Client.connect` assigns the socket to `client.ws`. The gateway-client stack did not leave a thread in the same experiment. The fixture stops handlers belonging to its own sockets on exit. `test_cancel_identify` checks this cleanup on both transports.
+Cancelling the client in `before_identify_hook` ends the heartbeat thread, although the WebSocket has started it before `Client.connect` assigns the socket to `client.ws`. The fixture also stops handlers belonging to its own sockets on exit. `test_cancel_identify` checks on both transports that no thread is left after that.
 
 ## Not proven
 

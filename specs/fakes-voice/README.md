@@ -360,8 +360,9 @@ cd specs/fakes-voice
 python verify.py /path/to/tlc.py --mutate
 ```
 
-Three strict expected failures isolate library behavior. After a move, a
-fresh Identify carries the old heartbeat acknowledgement. A 4021 refusal during
-reconnection leads to another socket. With davey 0.2, discord.py processes a
-welcome and execution without activating the sending key. Independent peers
-exchange encrypted audio with both davey APIs.
+Three tests cover library bugs that are fixed. `test_fresh_identify_ack`: after
+a move, a fresh Identify doesn't carry the old heartbeat acknowledgement.
+`test_4021_during_reconnect`: a 4021 refusal during reconnection ends the
+client without another socket. `test_bot_audio`: with davey 0.2, discord.py activates
+the sending key after a welcome and its execution. Independent peers exchange
+encrypted audio with both davey APIs.

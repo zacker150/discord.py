@@ -172,13 +172,13 @@ Each Python mutation runs in a temporary copy against a selected test. All 63 cl
 
 ## Windows verification
 
-The Python 3.14 repository suite has 530 passes and one strict expected failure. These core counts include the clock, graph and payload tests.
+These core counts include the clock, graph and payload tests. The expected failure is `test_application_without_owner`, see [Not proven](#not-proven).
 
 | Python | Passed | Expected failures |
 |---|---:|---:|
-| 3.10 | 97 | 1 |
-| 3.12 | 99 | 1 |
-| 3.14 | 99 | 1 |
+| 3.10 | 103 | 1 |
+| 3.12 | 105 | 1 |
+| 3.14 | 105 | 1 |
 
 TaskGroup and timeout cases run on Python 3.11 or later. The real-loop comparison uses a fresh `asyncio.run` per program. Its socket allocation depends on the host.
 
