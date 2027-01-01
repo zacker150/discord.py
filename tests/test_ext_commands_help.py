@@ -617,3 +617,45 @@ async def test_cog_error_handler_stays_too():
     bot.help_command.cog = cog
     await while_one_waits(bot, gate, lambda: bot.remove_cog('Catches'))
     assert caught == [(ONE, 'fails')]
+
+
+# DirectUse
+
+
+@pytest.mark.parametrize('command', [None, 'outer'])
+@pytest.mark.asyncio
+async def test_context_invoke_with_help_in_a_cog(command):
+    bot = await logged_in()
+    bot.help_command.cog = Cog()
+
+    @bot.command(help='The text')
+    async def outer(ctx):
+        await ctx.invoke(bot.get_command('help'), **({'command': command} if command else {}))
+
+    await bot.use(ONE, '!outer')
+    await asyncio.sleep(0)
+    assert not bot.errors
+    assert bot.channels == [ONE] and 'The text' in bot.sent[0][1]
+
+
+@pytest.mark.asyncio
+async def test_help_inside_help_has_a_copy_of_its_own():
+    """An override calls help again with the same Context, and then fails."""
+
+    class Help(commands.DefaultHelpCommand):
+        depth = 0
+
+        async def send_bot_help(self, mapping, /):
+            ran.append(self)
+            if len(ran) == 1:
+                await self.context.invoke(self.context.bot.get_command('help'))
+                raise commands.CommandError('fails')
+
+        async def on_help_command_error(self, ctx, error, /):
+            handled.append(self)
+
+    ran, handled = [], []
+    bot = await logged_in(Help())
+    await bot.use(ONE)
+    assert len(ran) == 2 and ran[0] is not ran[1]
+    assert len(handled) == 1 and handled[0] is ran[0]

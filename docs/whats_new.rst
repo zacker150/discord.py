@@ -207,6 +207,8 @@ The help command:
 - |commands| Behavior change: a use of the help command belongs to the cog where it began.
   The check, hooks and error handler of that cog run even if the help command leaves it
   meanwhile. The after hook was skipped.
+- |commands| Allow :meth:`Context.invoke <.ext.commands.Context.invoke>` with a help command
+  that is in a cog. It raised a :exc:`TypeError`.
 
 Slash command parameters:
 

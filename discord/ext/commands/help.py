@@ -303,6 +303,10 @@ class _HelpCommandImpl(Command):
         self._set_error_handler()
         await super().prepare(ctx)
 
+    async def __call__(self, context: Context[BotT], /, *args: Any, **kwargs: Any) -> Any:
+        # The callback doesn't take the cog, and another use of this context can be under way
+        return await _HelpUse(self, context).help_command.command_callback(context, *args, **kwargs)
+
     async def reinvoke(self, ctx: Context[BotT], /, *, call_hooks: bool = False) -> None:
         # The use that this is called from goes on afterwards
         previous = ctx._help_use
