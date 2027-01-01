@@ -308,6 +308,11 @@ validated for DAVE and emits a warning at import.
   error.
 - End the ffmpeg process and the threads of a source that is dropped without a cleanup,
   and don't use a full CPU core after ffmpeg has ended if ``stderr`` is a file-like object.
+- Behavior change: :meth:`FFmpegOpusAudio.probe` and :meth:`FFmpegOpusAudio.from_probe` raise
+  :exc:`asyncio.CancelledError` when they are cancelled, for example by
+  :func:`asyncio.wait_for`. They went on with ``ffmpeg`` instead.
+- End the ``ffmpeg`` process of :meth:`FFmpegOpusAudio.probe` after its timeout of 20 seconds.
+  It could stay for ever.
 - Retry the first gateway connection if it fails.
 - Support ``davey`` 0.2. Joining an encrypted call with it left the client silent,
   because it takes new keys into use only when it's told to.
