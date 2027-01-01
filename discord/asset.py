@@ -276,26 +276,6 @@ class Asset(AssetMixin):
         )
 
     @classmethod
-    def _from_app_icon(
-        cls, state: _State, object_id: int, icon_hash: str, asset_type: Literal['icon', 'cover_image']
-    ) -> Self:
-        return cls(
-            state,
-            url=f'{cls.BASE}/app-icons/{object_id}/{asset_type}.png?size=1024',
-            key=icon_hash,
-            animated=False,
-        )
-
-    @classmethod
-    def _from_cover_image(cls, state: _State, object_id: int, cover_image_hash: str) -> Self:
-        return cls(
-            state,
-            url=f'{cls.BASE}/app-assets/{object_id}/store/{cover_image_hash}.png?size=1024',
-            key=cover_image_hash,
-            animated=False,
-        )
-
-    @classmethod
     def _from_scheduled_event_cover_image(cls, state: _State, scheduled_event_id: int, cover_image_hash: str) -> Self:
         return cls(
             state,
