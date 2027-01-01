@@ -25,6 +25,7 @@ LIBRARY = [
     'checks',
     'limits',
     'hooks',
+    'enabled',
     'Subcommands',
     'SlashGroup',
     'Parent',
@@ -34,13 +35,12 @@ LIBRARY = [
     'Forgets',
 ]
 VARIABLES = ['kind', 'place', 'setting', 'other', 'made', 'c', 'text', 'first', 'sent', 'same', 'run']
-# What the others cover is left out: settings do not depend on the place, and Names has the descriptions. "enabled" is no
-# part of Settings.cfg, since nothing keeps it. The library and the model have to agree on that too.
+# What the others cover is left out: settings do not depend on the place, and Names has the descriptions.
 SMALLER: Dict[str, Dict[str, str]] = {
     'Names': {},
     'Aliases': {},
     'SlashGroups': {'Changes': '{"fallback", "guild"}'},
-    'Settings': {'Places': '{"bot"}', 'Settings': '{"checks", "hooks", "limits", "enabled"}'},
+    'Settings': {'Places': '{"bot"}'},
     'Switch': {},
 }
 TOKEN = re.compile(r'\s*(<<|>>|:>|@@|\|->|\w+|"[^"]*"|[{}()\[\],])')

@@ -48,16 +48,16 @@ RUNS = {
     'OldAliasStays': Run('Aliases', 'RemovesItsNames', 'OldAliases'),
     'SlashWithoutArguments': Run('Switch', 'SlashUseHasArguments', 'SlashArguments'),
     'Forgets': Run('Names', 'NothingLost', 'Forgets'),
+    'DropsEnabled': Run('Settings', 'NothingLost', 'enabled', {'Settings': '{"enabled"}'}),
     'NoPutBack': Run('Aliases', 'OthersUntouched', 'OldAliases', {'Wrong': '{"NoPutBack"}'}),
     # Known limits, which are not fixed. The other configs overlook them
     'HybridHalf': Run('Names', 'DiscordGetsIt', 'HybridHalf'),
     'GroupCogKeeps': Run('Names', 'KnownAsAdded', 'GroupCogKeeps'),
-    'DropsEnabled': Run('Settings', 'NothingLost', '', {'Settings': '{"enabled"}'}),
     # and would be gone with these fixes
     'AllFixedNames': Run('Names', changes=ALL_FIXED),
     'AllFixedAliases': Run('Aliases', changes=ALL_FIXED),
     'AllFixedSlashGroups': Run('SlashGroups', changes=ALL_FIXED),
-    'AllFixedSettings': Run('Settings', changes={**ALL_FIXED, 'Settings': '{"checks", "hooks", "limits", "enabled"}'}),
+    'AllFixedSettings': Run('Settings', changes=ALL_FIXED),
 }
 
 
