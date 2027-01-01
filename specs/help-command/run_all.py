@@ -52,6 +52,7 @@ RUNS = {
     'DirectUseInCog': Run('Kinds', 'NoCrash', 'DirectUse'),
     'CheckSkipped': Run('Moves', 'OwnChecksRun', 'CheckOrder'),
     'CancelSwallowed': Run('Kinds', 'CancelReachesCaller', 'SendCancel'),
+    'CancelHidden': Run('Moves', 'CancelReachesCaller', 'HidesCancel'),
     'ChecksDropped': Run('Registration', 'ChecksStay', 'KeepsChecks'),
     'OthersRemoved': Run('Registration', 'OwnCommandsStay', 'OnlyOwnCommand'),
     'RefusedHalfway': Run('Registration', 'RefusedChangesNothing', 'OnlyOwnCommand', OTHER),

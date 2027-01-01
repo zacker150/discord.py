@@ -648,7 +648,6 @@ class Context(discord.abc.Messageable, Generic[BotT]):
                 return None
 
         try:
-            # Not with wrap_callback, since that hides from the caller that its task was cancelled
             try:
                 return await send(entity)  # type: ignore # send is the one for this entity
             except CommandError:

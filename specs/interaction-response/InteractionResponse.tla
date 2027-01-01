@@ -444,10 +444,11 @@ BodyReturn ==
   /\ UNCHANGED <<Rest, cmdKind, err, failed, checked, flag, runs>>
 
 \* A library call raised, or the body raises by itself. _call (app),
-\* _call_context_menu (menu) or _invoke_with_namespace (hybrid) catches it.
+\* _call_context_menu (menu) or _invoke_with_namespace (hybrid) catches it. Each
+\* sets the flag before the handlers run; for a hybrid, dispatch_error does.
 BodyRaise ==
   /\ BodyIdle /\ failed' = TRUE /\ stage' = "h1" /\ BodyOver
-  /\ flag' = (cmdKind = "app" \/ (cmdKind = "menu" /\ "FailedFlag" \in Fixed))
+  /\ flag' = (cmdKind = "app" \/ "FailedFlag" \in Fixed)
   /\ UNCHANGED <<Rest, cmdKind, err, checked, runs>>
 
 \* _dispatch_error runs a command's own handler, but not a context menu's.
@@ -483,9 +484,9 @@ HandlerEnds ==
               ELSE IF err' = No \/ "OnErrorSkipped" \in Fixed THEN "e1"
               ELSE IF err' = "app" THEN Leaves ELSE "end"
   /\ flag' = (flag \/ (stage' = Dispatch /\ stage = "h1run")
-              \* _invoke_with_namespace's last line but one, reached only if
-              \* dispatch_error returns
-              \/ (cmdKind = "hybrid" /\ (err' = No \/ "FailedFlag" \in Fixed)))
+              \* as written: _invoke_with_namespace's last line but one, reached
+              \* only if dispatch_error returns
+              \/ (cmdKind = "hybrid" /\ err' = No))
   /\ UNCHANGED <<Rest, call, cmdKind, failed, checked, runs>>
 
 \* CommandTree.on_error, which may re-raise; Bot.on_command_error runs in a task
@@ -577,6 +578,8 @@ HandlersRunOnce     == hRuns <= 1 /\ eRuns <= 1
 MenuHandlerHearsMenu == cmdKind = "menu" /\ checked => hRuns = 0
 GlobalHandlerHears  == stage = "end" /\ failed => eRuns >= 1
 FlagIsRight         == stage = "end" => flag = failed
+\* Every error handler can read it, from its first line on.
+HandlersSeeFlag     == stage \notin {"body", "end"} => flag
 DeleteIsQuiet       == del # "crashed"
 
 (* Not guaranteed; Limit*.cfg shows how each fails with every bug fixed *)

@@ -8,7 +8,7 @@ Two TLA+ models of how the library limits the use of a command, and one of a use
 - `CommandCooldown.tla`: `@commands.cooldown`, `@commands.dynamic_cooldown` and their `app_commands.checks` versions. A
   key has `rate` uses, then has to wait until `per` seconds after the first of them.
 - `GroupUse.tla`: one use of `!root sub leaf`, whose commands are unloaded, reloaded or changed while it waits, for
-  example for its turn. See "A use of a subcommand". The rest of this page is about the other two.
+  example for its turn, or whose task is cancelled. See "A use of a subcommand". The rest of this page is about the other two.
 
 The first two are separate because they share no state. The cooldown code only runs while a slot is held, and it can fail there.
 The first model has that failure.
@@ -697,13 +697,15 @@ slot is one more wait like those in checks and converters.
 | --- | --- |
 | `KeepsItsVersion` | A group finds the subcommand that it had when the bot found the root, and not another one with the same name. |
 | `FindsAddedOnes` | A group also finds a subcommand that was added while the use waited, for example by a `before_invoke` hook. |
+| `CallerHears` | If the task was cancelled, whoever awaits `bot.invoke` gets a `CancelledError`. |
+| `NothingAfterCancel` | After that no other callback begins. |
+| `CompletionIsTrue` | `on_command_completion` is only called if the task was not cancelled. The docs say "if the command succeeded". |
+| `CancelIsNoError` | A cancelled use is not reported as an error of the command. |
 | `UseEnds` | Liveness: the use ends. |
 
 | Bug | What happens | Where (in `discord/`), at `42bdac57` | Trigger | Config |
 | --- | --- | --- | --- | --- |
 | `QueuedUse` | The group's own callback runs instead of the subcommand, or after it nothing. The use counts as completed. With `invoke_without_command`, `!tag delete x` answers like `!tag` with the argument `delete`. | `ext/commands/core.py:1838`, `1872` | The extension is unloaded or reloaded while a use waits before its subcommand is looked up: in a check, a converter or hook of the group, or for its turn with `wait=True`. For a nested group also while the callback of the outer one runs. | `UseQueued.cfg` |
-
-The model also has the bug `HidesCancel`, about a use whose task is cancelled. The library still has it.
 
 **Fix:** `Bot.get_context` notes in the `Context` what is in the group and the groups below it. `Group.invoke` and
 `Group.reinvoke` look there first, and then in the group as it is now. If a bot has a `get_context` of its own, `Bot.invoke` notes
@@ -720,6 +722,36 @@ So `remove_command` on a group doesn't stop a use that began before it. That is 
 because an unload takes the subcommands out with it, too. `Context.reinvoke` stays with that version as well, however much later
 it is called. The command of the `Context` is the old one then, too.
 
+### A cancelled use
+
+| Bug | What happens | Where (in `discord/`), at `42bdac57` | Trigger | Config |
+| --- | --- | --- | --- | --- |
+| `HidesCancel` | The use goes on with the subcommand, and counts as completed, although `ctx.command_failed` is true. Whoever awaits `bot.invoke` or `bot.process_commands` is told that it returned. So a `tasks.loop` that runs commands goes on after `cancel()` (see `CommandSwallows` in [tasks-loop](../tasks-loop/README.md)), and `asyncio.wait_for` and `asyncio.timeout` report no timeout. When the program ends, `asyncio.run` cancels each task once and waits for it, so it waits for a subcommand that only begins then. | `ext/commands/core.py:369`, `265` | The task is cancelled while the callback waits. In checks, converters and hooks it did end the use. | `UseAfterCancel.cfg`, `UseCompletes.cfg`, `UseHidesCancel.cfg` |
+
+**Fix:** the wrapper of the callback (`hooked_wrapped_callback`) raises the `CancelledError` after the clean-up: the slot is given
+back, the `after_invoke` hooks run, and `ctx.command_failed` is set. `Group.invoke` and `Bot.invoke` then do the right thing by
+themselves. The wrapper of error handlers (`wrap_callback`) does not catch it anymore either.
+
+- **If the clean-up fails**, for example in an `after_invoke` hook, its error is logged and the `CancelledError` is raised. Raising the error
+  would hide the cancellation again, because `Bot.invoke` takes a `CommandError` for that of the command and returns.
+- **The callback awaited another task, and that one was cancelled.** This is treated in the same way: the `CancelledError` reaches
+  the caller, no subcommand runs, and neither `on_command_completion` nor `on_command_error` is called. The callback did not
+  finish, so it is no success. A `tasks.loop` that runs such a command ends, and nothing is logged, as for any other
+  `CancelledError` in a loop. The two cases look the same to the library: Python 3.10 has no `Task.cancelling`. It is also
+  what slash commands, `Context.invoke`, `Context.reinvoke` and plain asyncio do. A command that wants something else catches
+  `CancelledError` itself.
+- **An error handler is cancelled.** The caller gets the `CancelledError`, too. The `cog_command_error` of the cog doesn't run after
+  a cancelled handler of the command. `on_command_error` is still called, because the command did fail.
+- **Commands of messages.** `on_message` runs in a task of the client, which ends quietly if it is cancelled. So nothing new is
+  logged. Code in an `on_message` after `await bot.process_commands(message)` doesn't run anymore in these two cases.
+- **Left as it is:** `Context.reinvoke(call_hooks=True)`, and the slash use of a hybrid command. There, an error of an
+  `after_invoke` hook still replaces the cancellation.
+
+Stopping the group quietly (`StopsQuietly` in `UseHidesCancel.cfg`) is not enough: no subcommand runs then, but the caller is still not
+told.
+
+### Configs
+
 | Config | What it shows | Expected result | Distinct states |
 | --- | --- | --- | --- |
 | `GroupUse.cfg` | 3 changes of the commands, 1 cancellation, 1 failure, every bug fixed | no error | 38,770 |
@@ -729,9 +761,23 @@ it is called. The command of the `Context` is the old one then, too.
 | `UseOnlyKnown.cfg` | the group as it is now is not looked at | fails `FindsAddedOnes` | 1,024 |
 | `UseGroupFirst.cfg` | a group looks at what it has now first, and then at the note | fails `KeepsItsVersion` | 2,108 |
 | `UseWaitsForReload.cfg` | a use waits while the extension is unloaded | fails `UseEnds` | 34,471 |
+| `UseAfterCancel.cfg` | without the fix for `HidesCancel` | fails `NothingAfterCancel` | 7,950 |
+| `UseCompletes.cfg` | the same | fails `CompletionIsTrue` | 3,289 |
+| `UseHidesCancel.cfg` | the same, and the group stops quietly | fails `CallerHears` | 2,906 |
+| `UseReportsCancel.cfg` | the cancellation is also reported as an error | fails `CancelIsNoError` | 92 |
 
 `tests/test_ext_commands_group_use.py` uses the library: an extension with three levels is unloaded, reloaded, reloaded with
 an error, or loses its subcommands, while a use waits in each of five places. Or a subcommand is replaced by another one.
+`tests/test_ext_commands_cancelled.py` cancels uses.
+
+`tests/test_ext_commands_group_use_model.py` replays 400 random behaviors of the model with the library. After each step it
+compares where the use waits, which callbacks ran, which subcommand the group found, how the use ended, what was reported, which
+version the bot has, and what is in the old groups. `UseTraces.cfg` has the setup. After a change of the model, make the
+behaviors again:
+
+```sh
+python use_traces.py "java -cp tla2tools.jar tlc2.TLC"
+```
 
 Left out: `ctx.invoke`, which calls one callback and no subcommand, and the slash use of a hybrid group. Discord names
 the subcommand there, and the library holds it from the start.

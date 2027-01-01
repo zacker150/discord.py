@@ -1258,8 +1258,12 @@ class ConcurrencyTour:
         if pc == 'body' and started:
             crashed = CRASHED if route == 'text' else SLASH_CRASHED
             self.due[move.who] = crashed if move.kind == 'crash' else AT_CODE.get(move.kind)
+            if move.kind == 'cancel' and route == 'text':
+                self.due[move.who] = 'cancelled'
         if pc in ('after', 'errFree') and move.kind != 'cancel':
             due = self.due.pop(move.who, None)
+            if due == 'cancelled':
+                return None  # also if the hook fails. The library logs that
             # The library wraps errors of an error handler like those of a callback, and those of a hook not at all
             return CRASHED if move.kind == 'crash' and pc != 'after' else AT_CODE[move.kind] or due
         if pc == 'after':

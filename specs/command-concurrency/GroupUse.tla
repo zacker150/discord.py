@@ -146,12 +146,14 @@ Fails ==
             ELSE End(use, "returned", "error")
   /\ UNCHANGED <<kinds, bot, changes, cancels>>
 
+CancelEvent == IF "ReportsCancel" \in Break THEN "error" ELSE "-"
+
 (* CancelledError is thrown where the use waits. As written, the wrapper of the
    callback catches it, calls the after hooks, and returns. *)
 Cancelled ==
   /\ Waits /\ cancels < MaxCancels /\ cancels' = cancels + 1
   /\ use' = IF use.pc = "body" THEN [use EXCEPT !.pc = "after", !.cancel = TRUE, !.hit = TRUE]
-            ELSE End([use EXCEPT !.hit = TRUE], "cancelled", "-")
+            ELSE End([use EXCEPT !.hit = TRUE], "cancelled", CancelEvent)
   /\ UNCHANGED <<kinds, bot, changes, faults>>
 
 -----------------------------------------------------------------------------

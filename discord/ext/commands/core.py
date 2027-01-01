@@ -28,6 +28,7 @@ import asyncio
 import datetime
 import functools
 import inspect
+import logging
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -136,6 +137,8 @@ __all__ = (
 )
 
 MISSING: Any = discord.utils.MISSING
+
+_log = logging.getLogger(__name__)
 
 T = TypeVar('T')
 CommandT = TypeVar('CommandT', bound='Command[Any, ..., Any]')
@@ -262,8 +265,6 @@ def wrap_callback(coro: Callable[P, Coro[T]], /) -> Callable[P, Coro[Optional[T]
             ret = await coro(*args, **kwargs)
         except CommandError:
             raise
-        except asyncio.CancelledError:
-            return
         except Exception as exc:
             raise CommandInvokeError(exc) from exc
         return ret
@@ -361,25 +362,33 @@ def hooked_wrapped_callback(
 ) -> Callable[P, Coro[Optional[T]]]:
     @functools.wraps(coro)
     async def wrapped(*args: P.args, **kwargs: P.kwargs) -> Optional[T]:
+        cancelled = False
         try:
             ret = await coro(*args, **kwargs)
         except CommandError:
             ctx.command_failed = True
             raise
         except asyncio.CancelledError:
-            ctx.command_failed = True
-            return
+            # Whoever runs the command has to learn of it, or for example a tasks.loop that was cancelled goes on
+            ctx.command_failed = cancelled = True
+            raise
         except Exception as exc:
             ctx.command_failed = True
             raise CommandInvokeError(exc) from exc
         finally:
-            if invocation is not None:
-                await invocation.end()
-            elif command._max_concurrency is not None:
-                # An override of invoke that called prepare directly
-                await command._max_concurrency.release(ctx.message)
+            try:
+                if invocation is not None:
+                    await invocation.end()
+                elif command._max_concurrency is not None:
+                    # An override of invoke that called prepare directly
+                    await command._max_concurrency.release(ctx.message)
 
-            await command.call_after_hooks(ctx)
+                await command.call_after_hooks(ctx)
+            except Exception:
+                if not cancelled:
+                    raise
+                # Raising it would replace the cancellation
+                _log.exception('Ignoring exception in the clean-up of the cancelled command %s', command)
         return ret
 
     return wrapped
