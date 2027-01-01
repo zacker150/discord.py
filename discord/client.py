@@ -28,6 +28,7 @@ import asyncio
 import datetime
 import logging
 import random
+import weakref
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -157,6 +158,33 @@ Coro = Coroutine[Any, Any, T]
 CoroT = TypeVar('CoroT', bound=Callable[..., Coro[Any]])
 
 _log = logging.getLogger(__name__)
+
+
+class _Waiter(weakref.ref[Any]):
+    """A call of Client.wait_for(), as a reference to the coroutine that it returned.
+
+    One object has all of it, because a bot can have thousands of these.
+    """
+
+    __slots__ = ('future', 'check', 'event', 'waiters')
+
+    future: asyncio.Future[Any]
+    check: Callable[..., bool]
+    event: str
+    waiters: Dict[str, Dict[asyncio.Future[Any], _Waiter]]  # Client._listeners
+
+    def forget(self, _: Optional[asyncio.Future[Any]] = None) -> None:
+        waiters = self.waiters.get(self.event, {})
+        waiters.pop(self.future, None)
+        if not waiters:
+            self.waiters.pop(self.event, None)
+
+    def abandon(self) -> None:
+        """Called when nobody can await the future any more, maybe by the garbage collector and in any thread."""
+        try:
+            self.future.get_loop().call_soon_threadsafe(self.future.cancel)
+        except RuntimeError:
+            pass  # The loop is closed
 
 
 class _LoopSentinel:
@@ -322,7 +350,7 @@ class Client:
         self.loop: asyncio.AbstractEventLoop = _loop
         # self.ws is set in the connect method
         self.ws: DiscordWebSocket = None  # type: ignore
-        self._listeners: Dict[str, List[Tuple[asyncio.Future, Callable[..., bool]]]] = {}
+        self._listeners: Dict[str, Dict[asyncio.Future[Any], _Waiter]] = {}  # By event
         self.shard_id: Optional[int] = options.get('shard_id')
         self.shard_count: Optional[int] = options.get('shard_count')
 
@@ -556,28 +584,22 @@ class Client:
         _log.debug('Dispatching event %s', event)
         method = 'on_' + event
 
-        listeners = self._listeners.get(event)
-        if listeners:
+        if event in self._listeners:
             result = args[0] if len(args) == 1 else args or None
             # A check can call wait_for(), which is for the next event, and dispatch this event again
-            for future, condition in tuple(listeners):
+            for waiter in tuple(self._listeners[event].values()):
+                future = waiter.future
                 if future.done():
                     continue
 
                 try:
-                    if not condition(*args):
+                    if not waiter.check(*args):
                         continue
                 except (Exception, asyncio.CancelledError) as exc:
                     utils._fail_wait(future, exc)
                 else:
                     if not future.done():  # The check can have ended the wait
                         future.set_result(result)
-
-            waiting = [entry for entry in self._listeners.get(event, ()) if not entry[0].done()]
-            if waiting:
-                self._listeners[event] = waiting
-            else:
-                self._listeners.pop(event, None)
 
         try:
             coro = getattr(self, method)
@@ -2180,14 +2202,13 @@ class Client:
             check = _check
 
         ev = event.lower()
-        try:
-            listeners = self._listeners[ev]
-        except KeyError:
-            listeners = []
-            self._listeners[ev] = listeners
-
-        listeners.append((future, check))
-        return asyncio.wait_for(future, timeout)
+        waiting = asyncio.wait_for(future, timeout)
+        # If its task is cancelled before the first step, or nobody awaits it, the coroutine never cancels the future
+        waiter = _Waiter(waiting, _Waiter.abandon)
+        waiter.future, waiter.check, waiter.event, waiter.waiters = future, check, ev, self._listeners
+        future.add_done_callback(waiter.forget)
+        self._listeners.setdefault(ev, {})[future] = waiter
+        return waiting
 
     # event registration
 
