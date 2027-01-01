@@ -605,6 +605,9 @@ Task loops:
   cancelled right then.
 - |tasks| Start each run of a loop fresh. After a cancel, or an error in ``after_loop``,
   the next run could end at once or ignore its count.
+- |tasks| With :func:`asyncio.eager_task_factory`, let ``before_loop`` stop, cancel and
+  restart its loop before its first ``await``. These calls were ignored, and
+  :meth:`Loop.start <.ext.tasks.Loop.start>` ran the loop twice instead of raising.
 
 Subclass :class:`VoiceClient` to override ``on_dave_transition_prepared``,
 ``on_dave_transition_executed`` and ``on_dave_epoch_prepared``. The

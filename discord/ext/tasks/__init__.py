@@ -212,6 +212,8 @@ class Loop(Generic[LF]):
         return self._time is not MISSING
 
     async def _loop(self, *args: Any, **kwargs: Any) -> None:
+        # With asyncio.eager_task_factory this runs before create_task() returns, and before_loop can call our methods
+        self._task = asyncio.current_task()
         backoff = ExponentialBackoff()
         try:
             await self._call_loop_function('before_loop')
