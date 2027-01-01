@@ -900,7 +900,19 @@ def test_stickers_and_uploads():
         component = dict(type=13, file=dict(url='attachment://a'))
         body = dict(flags=32768, components=[component])
         send(api, 'POST', CHANNEL, body, 400, 50035)
-        send(api, 'POST', CHANNEL, body, files=files)
+        m = send(api, 'POST', CHANNEL, body, files=files)
+        (stored,), (upload,) = m['components'], m['attachments']
+        media = dict(url=upload['url'], proxy_url=upload['url'], attachment_id=upload['id'])
+        assert stored == dict(component, id=1, file=media, name='a', size=3)
+        path = CHANNEL + '/' + m['id']
+        for nested in ([stored], [dict(type=17, components=[stored])]):
+            send(api, 'PATCH', path, dict(components=nested), 400, 50035)
+        assert send(api, 'PATCH', path, dict(flags=32768))['components'] == [stored]
+        send(api, 'PATCH', path, dict(attachments=[]), 400, 50035)
+        nested = [dict(type=17, components=[component]), dict(type=24, items=[dict(label='x', components=[component])])]
+        box, carousel = send(api, 'PATCH', path, dict(components=nested))['components']
+        for c in (box, carousel['items'][0]):
+            assert c['components'][0]['file'] == media
         bad_url = dict(component, file=dict(url='x' * len('attachment://') + 'a'))
         send(api, 'POST', CHANNEL, dict(body, components=[bad_url]), 400, 50035, files=files)
         send(api, 'POST', CHANNEL, dict(body, shared_client_theme={}), 400, 50035, files=files)

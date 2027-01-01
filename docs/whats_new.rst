@@ -90,6 +90,8 @@ Views and modals:
 - Don't undo changes of a view with an older update of its message while several edits of
   the message are under way.
 - Update the view in a reply to an interaction when its message changes, as before 2.7.1.
+- Allow editing a message with a received view that has a :class:`ui.File`, for example
+  from :meth:`ui.LayoutView.from_message`. Discord refused it.
 
 HTTP requests:
 

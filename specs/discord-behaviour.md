@@ -425,6 +425,7 @@ without DAVE.
 - `wait` accepts `True`, `true`, `1`, `False` and `0`, and refuses `TRUE`, `yes` and an empty value.
 - Webhooks: 401 with 50027 for a wrong token, 404 with 10015 for a deleted webhook, 404 with 10008 for an unknown message or without
   `thread_id` for one in a thread.
+- A file component only accepts `attachment://` and a file name. An edit with the link that a received file component has gives 400.
 - 50006 for an empty message, 50035 for 2001 characters, 10063 for an unknown command, 400 for a nonce of 26 characters.
 - Commands: creating one with a known name gives 200 and keeps the ID. Replacing all of them keeps the ID for the same name and
   type, and gives a new one for another type.

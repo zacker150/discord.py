@@ -36,6 +36,7 @@ from fakes.messages import (
     file_types,
     integer,
     string,
+    unlink_files,
 )
 
 LIMITS = {1: 100, 2: 15, 3: 15, 4: 1}
@@ -414,7 +415,7 @@ class Interactions:
         if message['flags'] & EPHEMERAL:
             check(message['interaction_metadata']['user']['id'] == str(user_id), 'Private message')
         node = components(
-            deepcopy(message['components']),
+            unlink_files(deepcopy(message['components'])),
             v2=bool(message['flags'] & V2),
             filenames={a['filename'] for a in message['attachments']},
         )[custom_id]

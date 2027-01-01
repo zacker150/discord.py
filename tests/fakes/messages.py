@@ -213,6 +213,34 @@ def components(items, *, modal=False, v2=False, legacy_modal=False, filenames=()
     return names
 
 
+def file_components(items):
+    for c in items:
+        if c['type'] == 13:
+            yield c
+        elif c['type'] == 17:
+            yield from file_components(c['components'])
+        elif c['type'] == 24:
+            for group in c['items']:
+                yield from file_components(group['components'])
+
+
+def link_files(items, uploads):
+    """Discord returns a file component with the link of its attachment, which it refuses in a request."""
+    for c in file_components(items):
+        for a in uploads:
+            if c['file']['url'] == 'attachment://' + a['filename']:
+                media = dict(url=a['url'], proxy_url=a['proxy_url'], attachment_id=a['id'])
+                c.update(file=media, name=a['filename'], size=a['size'])
+                break  # The docs don't say which one Discord takes if several have the name
+
+
+def unlink_files(items):
+    """What a bot would send for these stored components."""
+    for c in file_components(items):
+        c['file'] = dict(url='attachment://' + c['name'])
+    return items
+
+
 def embeds(items):
     total = 0
     for item in array(items, 10):
@@ -532,6 +560,8 @@ class MessageStore:
         for key, empty in (('content', ''), ('components', []), ('embeds', [])):
             if key in data:
                 msg[key] = empty if data[key] is None and (previous or key == 'content' and allow_null) else data[key]
+        if 'components' not in data:
+            unlink_files(msg['components'])
         if 'poll' in data:
             if incoming and previous and data['poll'] is not None:
                 raise Invalid('Cannot edit a poll', 520003)
@@ -563,6 +593,7 @@ class MessageStore:
                 'V2 message cannot contain other content',
             )
         controls = components(msg['components'], v2=v2, filenames={a['filename'] for a in msg['attachments']})
+        link_files(msg['components'], msg['attachments'])
         check(interactive or not controls, 'Interactive components require an application')
         check(
             loading or any(msg.get(k) for k in (*other, 'components', 'attachments')), 'Cannot send an empty message', 50006
