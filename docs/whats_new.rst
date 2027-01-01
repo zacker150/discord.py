@@ -204,6 +204,9 @@ The help command:
   could mix the lines of two answers.
 - |commands| Keep the help command in its cog while arguments are converted. Meanwhile
   others could use it without the check of the cog, and a removed cog came back.
+- |commands| Behavior change: a use of the help command belongs to the cog where it began.
+  The check, hooks and error handler of that cog run even if the help command leaves it
+  meanwhile. The after hook was skipped.
 
 Slash command parameters:
 

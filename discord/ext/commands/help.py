@@ -252,11 +252,13 @@ def _not_overridden(f: FuncT) -> FuncT:
 class _HelpUse:
     """What belongs to one use of a help command. Uses can overlap, and share the command."""
 
-    __slots__ = ('command', 'ctx', 'help_command')
+    __slots__ = ('command', 'ctx', 'cog', 'help_command')
 
     def __init__(self, command: _HelpCommandImpl, ctx: Context[Any]) -> None:
         self.command: _HelpCommandImpl = command
         self.ctx: Context[Any] = ctx
+        # The help command can enter and leave cogs during a use
+        self.cog: Optional[Cog] = command.cog
         self.help_command: HelpCommand = command._original.copy()
         self.help_command.context = ctx
 
@@ -284,12 +286,17 @@ class _HelpCommandImpl(Command):
         ctx._help_use = use = _HelpUse(self, ctx)
         return use
 
-    def _get_use(self, ctx: Context[Any]) -> _HelpUse:
+    def _find_use(self, ctx: Context[Any]) -> Optional[_HelpUse]:
         use = ctx._help_use
         # It is for another context if this one was copied
-        if use is None or use.command is not self or use.ctx is not ctx:
-            use = self._start_use(ctx)
-        return use
+        return use if use is not None and use.command is self and use.ctx is ctx else None
+
+    def _get_use(self, ctx: Context[Any]) -> _HelpUse:
+        return self._find_use(ctx) or self._start_use(ctx)
+
+    def _get_cog(self, ctx: Context[Any]) -> Optional[Cog]:
+        use = self._find_use(ctx)
+        return self.cog if use is None else use.cog
 
     async def prepare(self, ctx: Context[Any]) -> None:
         self._start_use(ctx)
