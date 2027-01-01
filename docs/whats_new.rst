@@ -81,6 +81,9 @@ Views and modals:
 - Forget all messages of a view when it ends, not only the last one.
 - Keep dynamic items when a view with them ends, if another view has them or they were
   added with :meth:`Client.add_dynamic_items`. They stopped working.
+- Keep the bot running with :func:`asyncio.eager_task_factory` if the callback of a
+  :class:`ui.DynamicItem` adds or removes dynamic items. A click on it ended
+  :meth:`Client.start` with a :exc:`RuntimeError`.
 - Behavior change: setting :attr:`~ui.View.timeout` on a view that was sent counts from
   that moment, and 0 means no timeout. A new timeout could come too late, or never.
   In a thread other than the one of the view's event loop, it still counts when the old
@@ -400,6 +403,10 @@ Extensions and cogs:
   for permissions. The removed check still runs for the uses whose checks had begun. The
   same is true for :meth:`Bot.check_once <.ext.commands.Bot.check_once>` and
   ``bot_check_once``, which run before the others and are a list of their own.
+- |commands| Behavior change: the same for the checks of a single command, if one is
+  removed with :meth:`Command.remove_check <.ext.commands.Command.remove_check>` while
+  they run. This includes slash commands, context menus and the checks of an
+  :func:`autocomplete <app_commands.autocomplete>` function.
 - |commands| Behavior change: add the slash commands of a
   :class:`.ext.commands.GroupCog` after :meth:`Cog.cog_load <.ext.commands.Cog.cog_load>`,
   like everything else of a cog. They could be used before the cog was ready, and without

@@ -290,6 +290,7 @@ These stay as they are. The last section of `tests/test_view_store.py` shows mos
 
 ## Left out
 
-- `Client.remove_dynamic_items`, classes that share a pattern, and custom `asyncio` task factories.
+- `Client.remove_dynamic_items`, classes that share a pattern, and custom `asyncio` task factories. A test in
+  `tests/test_view_callbacks.py` adds and removes classes from a callback, with and without `asyncio.eager_task_factory`.
 - What a button's callback does, and whether an interaction was answered. See `specs/interaction-response`.
 - `Client.clear`, which makes a new store. Tests use a modal and a view again after it.

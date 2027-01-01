@@ -94,7 +94,7 @@ without its fix. `CogGroupLeak` leaves out the fix of `EarlyGroup` too, which wo
 | `RollbackNewCode` | The roll-back runs the old `setup` with the new, broken submodule. The extension is lost | A failed reload, if `setup` itself imports a submodule | `bot.py` 1148-1152 | high | `OwnCode` | `ExtRollbackNewCode` |
 | `InjectNoUndo` | Commands, listeners and the bot-wide check of a failed cog stay. The check can block every command | A slash command of the cog has a name that is taken | `cog.py` 709-751, `bot.py` 262 | high | `AllOrNothing`, `HooksPaired` | `CogInjectNoUndo` |
 | `RemoveByName` | Cleaning up a hybrid command deletes a slash command of another cog | A hybrid command fails to load because its name or alias is taken | `bot.py` 273-287 | high | `OthersUntouched` | `CogRemoveByName` |
-| `LiveChecks` | A use of a command skips a check that the bot still has, often one for permissions | A check for all commands is removed while it or an earlier one runs, for example with its cog. Or it removes itself | `bot.py` 500 | high | `RegisteredChecksRun` | `CogLiveChecks` |
+| `LiveChecks` | A use of a command skips a check that the bot still has, often one for permissions | A check for all commands is removed while it or an earlier one runs, for example with its cog. Or it removes itself. The same for a check of one command | `bot.py` 500, `core.py` 1323, `hybrid.py` 490, 493, `app_commands/commands.py` 916, 1027, 1323 | high | `RegisteredChecksRun` | `CogLiveChecks` |
 | `EarlyGroup` | Slash commands of a cog run before the cog is ready. `cog_before_invoke` is skipped, and `cog_after_invoke` can still run | A `GroupCog` is loaded or reloaded while the bot is online, and somebody uses its slash commands during `cog_load` | `bot.py` 806-809 | high | `OnlyLoadedCogs`, `UseHooksPaired` | `CogEarlyGroup`, `CogEarlyGroupHooks` |
 | `GroupNotRemoved` | `remove_cog` looks for the slash group under the cog's name. The group stays, and a command with the cog's name is deleted | The group's name differs from the cog's, which is the default, or the group is for a guild | `bot.py` 892-898 | medium | `AllOrNothing` | `CogGroupNotRemoved` |
 | `GroupEmptied` | Command groups of the extension come back without their subcommands, as text and as slash commands | A failed reload, if decorators at module level add the subcommands | `bot.py` 922 | medium | `GroupsIntact` | `ExtGroupEmptied` |
@@ -159,6 +159,10 @@ old `setup` it puts back what is missing:
 of a command is in its checks still runs for that use. `CogSkippedCheck.cfg` shows why it isn't skipped: a reload removes the
 check of a cog and adds the one of the new version at the end of the list. A use that began before that would run neither.
 
+A single command has checks of its own, and so has the autocomplete of a parameter. These lists have the same loop, with the same
+copy. Cogs and extensions don't change them, so the model leaves them out. `tests/test_command_checks.py` removes, replaces and
+adds a check at each moment of a use instead, for every kind of command.
+
 ## What users notice
 
 - The bot has two lists of checks for all commands. Those of `check_once` and `bot_check_once` run first, and then those of
@@ -166,6 +170,8 @@ check of a cog and adds the one of the new version at the end of the list. A use
   those that are removed meanwhile, for example with their cog. So a check can run after `cog_unload` of its cog was called.
   A check that is added meanwhile counts for the next use. But if a check of the second list is removed while the first list
   runs, then it doesn't run.
+- The checks of a single command are a third list, and follow the same rule: what counts is the list when the first of them
+  begins.
 - A slash command that somebody else registered stays if a cog or hybrid command with the same name fails to load or is removed.
 - A command that was renamed while it was registered, by `Command.update` or by setting `name`, is removed with its cog or
   extension. Before, it stayed under its old name. An overridden `remove_command` is called with each name that it is
@@ -352,11 +358,13 @@ From the root of the repository, with the library installed. No network is used:
 
 ```
 python -m pytest tests/test_ext_commands_cog_registration.py
+python -m pytest tests/test_command_checks.py
 python -m pytest tests/test_ext_commands_extensions.py
 python -m pytest tests/test_ext_commands_extensions_end_to_end.py
 ```
 
-These are the tests of single cogs and commands, of extensions, and of a real bot that is connected to a fake Discord on 127.0.0.1.
+These are the tests of single cogs and commands, of the checks of single commands, of extensions, and of a real bot that is
+connected to a fake Discord on 127.0.0.1.
 
 ## Not checked by TLC
 
@@ -373,7 +381,7 @@ The tests cover these parts, which TLC doesn't:
 - That the bot has two lists of checks for all commands. The model has one, which stands for each of them alone. What
   happens to the second list while the first one runs is in
   `test_each_list_of_checks_counts_from_its_first_check`.
-- `GuildArguments`.
+- `GuildArguments`, and the checks of single commands.
 - Cooldowns after a failed reload. `LimitRespected` is only about uses at the same time.
 - The parts of a command group: nesting, aliases, slash halves, names that are used twice, and subcommands that belong to
   another extension, except when that extension is unloaded meanwhile (see "Known limits").
@@ -383,6 +391,6 @@ The tests cover these parts, which TLC doesn't:
 Nothing checks these:
 
 - Hooks that ignore a cancellation.
-- Context menus, message commands with several aliases, the help command, and other threads. The bot isn't thread-safe.
+- Context menus except for their checks, message commands with several aliases, the help command, and other threads. The bot isn't thread-safe.
 - That each fix works without the others. The models fix all bugs but one, or none. The tests ran after each fix, in the order
   in which they were made.

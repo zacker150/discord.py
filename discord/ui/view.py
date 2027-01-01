@@ -1100,7 +1100,7 @@ class ViewStore:
             _log.exception('Ignoring exception in dynamic item callback for %r', item)
 
     def dispatch_dynamic_items(self, component_type: int, custom_id: str, interaction: Interaction[ClientT]) -> None:
-        for pattern, item in self._dynamic_items.items():
+        for pattern, item in tuple(self._dynamic_items.items()):
             match = pattern.fullmatch(custom_id)
             if match is not None:
                 self.add_task(

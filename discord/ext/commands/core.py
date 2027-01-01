@@ -675,6 +675,9 @@ class Command(_BaseCommand, Generic[CogT, P, T]):
         This function is idempotent and will not raise an exception
         if the function is not in the command's checks.
 
+        If a use of the command is going through its checks at the moment, then
+        the removed one can still run for it.
+
         .. versionadded:: 1.3
 
         .. versionchanged:: 2.0
@@ -1488,7 +1491,7 @@ class Command(_BaseCommand, Generic[CogT, P, T]):
                 # since we have no checks, then we just return True.
                 return True
 
-            return await discord.utils.async_all(predicate(ctx) for predicate in predicates)  # type: ignore
+            return await discord.utils.async_all(predicate(ctx) for predicate in tuple(predicates))  # type: ignore
         finally:
             ctx.command = original
 
