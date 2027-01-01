@@ -32,7 +32,7 @@ I9|return deepcopy(self.responses[token].event)|return {}
 I10|event['message'] = self.messages[str(source)]|event['message'] = {}
 I10|result['triggering_interaction_metadata'] = self.trigger|pass
 I11|check(not node.get('disabled')|check(True
-I12|return 200, self.user|return 200, {}
+I12|return 200, payloads.current_user(self.user)|return 200, {}
 F1|del self.messages[message['id']]|pass
 F1|if method == 'GET':\n            return 200, message|if False:\n            return 200, message
 F2|previous=previous if completing else None|previous=None
@@ -99,7 +99,7 @@ M4|allowed.get(key, []), 100|allowed.get(key, []), 101
 M5|not message['flags'] & EPHEMERAL,\n|True,\n
 M5|if not msg['flags'] & EPHEMERAL:|if True:
 M5|message['channel_id'] == channel[1]|True
-M6|len(str(data['nonce'])) <= 25|True
+M6|len(value) <= 25|True
 M6|msg.update(type=19|msg.update(type=0
 M7|max(len(meta), len(pending)) <= 10|max(len(meta), len(pending)) <= 11
 M7|if key in existing:|if False:
@@ -144,7 +144,7 @@ I4|{'type': code, 'message': message}|{'type': 4, 'message': message}
 F4|return 200, message\n\n    def _existing|return 200, dict(message,id='999') if len(response.followups)==4 and message['content']=='edited' else message\n\n    def _existing
 M5|'MESSAGE_DELETE'|'MESSAGE_UPDATE'
 M5|channel_id=message['channel_id']|channel_id='999'
-M5|'MESSAGE_CREATE', deepcopy(msg)|'MESSAGE_CREATE', {}
+M5|self.emit('MESSAGE_UPDATE' if previous else 'MESSAGE_CREATE', event)|self.emit('MESSAGE_UPDATE' if previous else 'MESSAGE_CREATE', event if previous else {})
 I10|result['interacted_message_id'] = event['message']['id']|result['interacted_message_id'] = '999'
 I10|fields['referenced_message'] = response.event['data']['resolved']['messages'][\n                            meta['target_message_id']\n                        ]|fields['referenced_message'] = None
 R1|dict(query)|{}
@@ -157,7 +157,7 @@ C9|child['value'] = answer\n            elif kind in (21, 28):|child['value'] = 
 M3|('provider', 'video')|()
 F4|return 200, message\n\n    def _existing|if len(response.followups)==4 and data.get('content')=='edited' and [m['flags'] for k,m in self.messages.items() if k in response.followups][:3]==[64,0,64]:\n            return 200,dict(message,content='initial')\n        return 200, message\n\n    def _existing
 F1|return 200, self._write(data, at, message['channel_id'], response, previous=message, files=files)|msg = self._write(data, at, message['channel_id'], response, previous=message, files=files)\n        if response and response.followups and response.original == msg['id']:\n            del self.messages[msg['id']]\n            response.original = msg['id'] = str(int(msg['id']) + 1000)\n            self.messages[msg['id']] = msg\n        return 200, msg
-I12|flags_new=str(flags)|flags_new='0'
+I12|payloads.current_application(self.user, flags=flags)|payloads.current_application(self.user, flags=0)
 I10|context.pop('user_id', 1)|context.pop('user_id', 1) and 1
 F4|self.numeric_original and ident == response.original|False
 C4|default['type'] in types[kind]|True
@@ -200,7 +200,7 @@ M3|entry, 'value', 1024|entry, 'value', 1025
 M3|entry, 'name', 256|entry, 'name', 257
 M3|'description', 4096|'description', 4097
 M6|msg['nonce'] = data['nonce']|msg['nonce'] = 'replaced'
-M6|msg['tts'] = data.get('tts', False)|msg['tts'] = False
+M6|msg['tts'] = tts if tts is not None else False|msg['tts'] = False
 M7|attachment['description'] = string(item['description'], 1024)|attachment['description'] = string(item['description'], 1024)[:1]
 M8|duration_secs=item['duration_secs']|duration_secs=0
 M9|question=question,|question={},
@@ -217,7 +217,7 @@ M9|array(data['answers'], 10, 1)|array(data['answers'], 11, 1)
 M9|string(question['text'], 300)|string(question['text'], 301)
 M9|string(media['text'], 55)|string(media['text'], 56)
 M9|32 * 24|32 * 24 + 1
-M7|if append else []|if False else []
+M7|existing = {a['id']: deepcopy(a) for a in previous}|existing = {}
 M4|if reply_author and allowed.get('replied_user')|if False
 M6|target['type'] in (0, 19, 20, 21, 23, 46)|True
 M4|collect(message['components'])|collect(message['components'])\n        texts = [''.join(texts)]

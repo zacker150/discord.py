@@ -33,7 +33,6 @@ AGENT = 'DiscordBot (https://example.invalid, 1.0)'
 BOOLEAN = {'true': True, 'True': True, '1': True, 'false': False, 'False': False, '0': False}
 MIB = 1024 * 1024
 GATEWAY = 'wss://gateway.invalid/'
-NONCE_SECONDS = 300
 
 
 @dataclass(frozen=True)
@@ -343,7 +342,6 @@ class Rest:
         self.store = MessageStore(ids=ids)
         self.ids = self.store.ids
         self.messages = self.store.messages
-        self.nonces = {}
         self.replies = defaultdict(list)
         self.mounts = []
         self.requests = []
@@ -510,9 +508,9 @@ class Rest:
                     return 200, {}, dict(url=gateway.url, shards=self.shards, session_start_limit=gateway.limit())
                 return 200, {}, dict(url=GATEWAY, shards=self.shards, session_start_limit=self.session_start)
             if path == '/users/@me':
-                return 200, {}, payloads.user(bot, bot=True)
+                return 200, {}, payloads.current_user(payloads.user(bot, bot=True))
             if path in ('/applications/@me', '/oauth2/applications/@me'):
-                return 200, {}, payloads.application(bot)
+                return 200, {}, payloads.current_application(payloads.user(bot, bot=True))
 
         if req.body is not None and not isinstance(req.body, dict):
             return _invalid('', 'Expected an object')
@@ -541,7 +539,7 @@ class Rest:
                 if 'channel_id' in body:
                     if token or not _id(body['channel_id']):
                         return _invalid('channel_id')
-                if 'name' in body and not isinstance(body['name'], str):
+                if 'name' in body and not (isinstance(body['name'], str) and 1 <= len(body['name']) <= 80):
                     return _invalid('name')
                 if body.get('avatar') is not None and not isinstance(body['avatar'], str):
                     return _invalid('avatar')
@@ -616,26 +614,27 @@ class Rest:
             body = {key: value for key, value in body.items() if key != 'components'}
         if creating and hook:
             username = body.get('username', hook['name'])
-            if not isinstance(username, str):
+            if not (isinstance(username, str) and len(username) <= 80):
                 return _invalid('username')
-            author = payloads.user(hook['id'], username=username or 'hook', avatar=hook['avatar'], bot=True)
+            avatar_url = body.get('avatar_url')
+            if avatar_url is not None and not isinstance(avatar_url, str):
+                return _invalid('avatar_url')
+            if avatar_url:
+                try:
+                    url = URL(avatar_url)
+                    if url.scheme not in ('http', 'https') or not url.host:
+                        return _invalid('avatar_url')
+                except ValueError:
+                    return _invalid('avatar_url')
+            avatar = None if avatar_url else hook['avatar']
+            author = payloads.user(hook['id'], username=username or 'hook', avatar=avatar, bot=True)
             fields['webhook_id'] = hook['id']
             if interactive:
                 fields['application_id'] = hook['application_id']
         elif creating:
             author = payloads.user(bot, bot=True)
-            if 'nonce' in body:
-                key = bot, str(body['nonce'])
-                at, existing = self.nonces.get(key, (0, None))
-                if body.get('enforce_nonce') is True and req.at - at <= NONCE_SECONDS and existing in self.messages:
-                    return 200, {}, self.messages[existing]
         try:
-            message = self.store.write(
-                body,
-                req.at,
-                channel,
-                self.ids,
-                previous=old,
+            write_options = dict(
                 author=author,
                 fields=fields,
                 files=req.files,
@@ -646,14 +645,16 @@ class Rest:
                 interactive=interactive,
                 commit=commit,
             )
+            if creating and not hook:
+                message, fresh = self.store.send(body, req.at, channel, **write_options)
+                if fresh:
+                    self.replies[req.headers['Authorization'][4:]].append(message['content'])
+            else:
+                message = self.store.write(body, req.at, channel, previous=old, **write_options)
         except Invalid as exc:
             if exc.code != 50035:
                 return _error(exc.status, exc.code, str(exc))
             return _invalid(exc.field, str(exc))
-        if creating and not hook:
-            self.replies[req.headers['Authorization'][4:]].append(message['content'])
-            if 'nonce' in body:
-                self.nonces[bot, str(body['nonce'])] = req.at, message['id']
         return 200, {}, message
 
 

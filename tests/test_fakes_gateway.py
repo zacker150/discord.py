@@ -1075,7 +1075,7 @@ def test_publish():
     # User 4 is mentioned, but not a member.
     assert [(user['id'], user.get('member', {}).get('nick')) for user in data['mentions']] == [('3', 'nick3'), ('4', None)]
     store.write({'content': 'reply', 'message_reference': {'message_id': first['id']}}, 0, '6', author=p.user(1))
-    assert c.out[-1]['d']['message_reference'] == dict(guild_id='5', channel_id='6', message_id=first['id'])
+    assert c.out[-1]['d']['message_reference'] == dict(type=0, guild_id='5', channel_id='6', message_id=first['id'])
     assert 'guild_id' not in first and 'member' not in first
     store.write({'content': 'edited'}, 0, '6', previous=first)
     assert c.out[-1]['t'] == 'MESSAGE_UPDATE' and c.out[-1]['d']['guild_id'] == '5'

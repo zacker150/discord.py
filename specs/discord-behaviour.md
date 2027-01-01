@@ -529,6 +529,24 @@ without DAVE.
 - **Undocumented fields are common.** `fields.py` finds 29 in the application, 13 in a server, 23 in GUILD_CREATE and 10 in READY. No
   required field was missing, and none was null against the docs.
 
+### January 1, 2027 OpenAPI comparison
+
+The standard and preview v10 documents at [Discord's December 22, 2026 OpenAPI snapshot](https://github.com/discord/discord-api-spec/tree/860a27080be053cf05dc1a7f810eec5e0631ef43/specs) describe HTTP resources. Live results below use bot credentials.
+
+| Request or response | Observation |
+|---|---|
+| Same author and nonce, same channel | A second enforced send returns the first message. |
+| Same author and nonce, different channel | 404 / 10008 while the first result is active. |
+| Send with nonexistent sticker, negative embed color, repeated mention ID or out-of-range integer nonce | 400. Nonexistent sticker is 50081. The others are 50035. |
+| Null flags or TTS | Accepted. |
+| Poll duration | Discord discarded the fraction in 1.4, 1.5 and 1.9 hours. All three expired after one hour. A duration of 0.5 hours returned 400 / 50035. Null and omitted durations both expired after 24 hours. |
+| Webhook name or override username at 81 characters | 400 / 50035. |
+| Webhook invalid avatar URL | 400 / 50035. A valid URL, a URL without a picture, and an empty string produced successful responses with a null author avatar. |
+| Duplicate integration types or contexts in command registration | 400 / 50035. |
+| Message reply and embed response | The reference includes type 0. An omitted field inline value returns false. Message authors have flags, public_flags and primary_guild. |
+| Current user/application, guild/member/role | Bot login includes account fields and private app metadata. The sampled member's avatar, banner, nick, premium time and communication deadline were present as null. All three sampled roles included icon and unicode_emoji. |
+| Single-ban deletion parameter | Discord validates delete_message_seconds in the query as well as JSON. 604801 was rejected and 0 passed parameter validation. No existing user was banned and message deletion was not tested. |
+
 ## Matches the documentation
 
 - API versions 3 and 5 give 400 with 50041, and so does 11. Without a version it is v6: its errors have the old format.

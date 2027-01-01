@@ -20,6 +20,7 @@ SELECTS = (3, 5, 6, 7, 8)
 LAYOUT = (1, 9, 10, 12, 13, 14)
 ALL_MENTIONS = ('users', 'roles', 'everyone')
 DEFAULT_UPLOAD = 20 << 20
+NONCE_SECONDS = 300
 
 
 def snowflake(value):
@@ -42,6 +43,13 @@ def check(condition, message, code=50035, status=400):
 def string(value, maximum, minimum=0):
     check(isinstance(value, str) and minimum <= len(value) <= maximum, f'Expected {minimum} to {maximum} characters')
     return value
+
+
+def validate_nonce(value):
+    check(
+        type(value) is str and len(value) <= 25 or type(value) is int and -(2**63) <= value < 2**63,
+        'Bad nonce',
+    )
 
 
 def integer(value, low, high):
@@ -252,12 +260,16 @@ def embeds(items):
             if part in item:
                 fields.append((item[part], key, limit))
         for entry in array(item.get('fields', []), 25):
+            entry.setdefault('inline', False)
+            check(type(entry['inline']) is bool, 'Invalid embed field inline')
             fields.extend([(entry, 'name', 256), (entry, 'value', 1024)])
         for source, key, limit in fields:
             if source is not item or key in source:
                 source[key] = string(source[key].strip(), limit)
                 total += len(source[key])
         item['type'] = 'rich'
+        if 'color' in item:
+            integer(item['color'], 0, 0xFFFFFF)
         for key in ('provider', 'video'):
             item.pop(key, None)
         for key in ('image', 'thumbnail'):
@@ -289,17 +301,19 @@ def mentions(message, allowed, defaults, refresh, reply_author):
     check(type(allowed.get('replied_user', False)) is bool, 'Invalid replied_user')
     parse = allowed.get('parse', [])
     check(isinstance(parse, (list, tuple)) and set(parse) <= {'users', 'roles', 'everyone'}, 'Invalid mentions')
+    check(len(parse) == len(set(parse)), 'Duplicate mention category')
     for key, pattern in (('users', r'<@!?([0-9]+)>'), ('roles', r'<@&([0-9]+)>')):
         ids = array(allowed.get(key, []), 100)
         check(all(map(snowflake, ids)), 'Invalid mention ID')
         ids = set(map(str, ids))
+        check(len(ids) == len(allowed.get(key, [])), 'Duplicate mention ID')
         check(not (ids and key in parse), 'Conflicting mentions')
         if not refresh:
             continue
         matches = (i for text in texts for i in re.findall(pattern, text))
         found = [i for i in dict.fromkeys(matches) if snowflake(i) and (key in parse or i in ids)]
         if key == 'users':
-            users = {i: payloads.user(i) for i in found}
+            users = {i: payloads.rest_user(payloads.user(i)) for i in found}
             if reply_author and allowed.get('replied_user'):
                 users[reply_author['id']] = deepcopy(reply_author)
             message['mentions'] = list(users.values())
@@ -397,8 +411,10 @@ def create_poll(data, at):
     check(set(question) == {'text'}, 'Poll questions support text only')
     string(question['text'], 300)
     duration = data.get('duration', 24)
-    # discord.py encodes even whole hours as JSON floating-point numbers.
-    if type(duration) is float and duration.is_integer():
+    if duration is None:
+        duration = 24
+    # Discord discards a fractional hour before applying the duration limits.
+    if type(duration) is float:
         duration = int(duration)
     hours = integer(duration, 1, 32 * 24)
     multiple = data.get('allow_multiselect', False)
@@ -455,6 +471,8 @@ class MessageStore:
         self.ids = Ids() if ids is None else ids
         self.messages: dict[str, dict] = {}
         self.sources: dict[str, Source] = {}
+        self.stickers: dict[str, dict] = {}
+        self.nonces: dict[tuple[str, str], tuple[float, str]] = {}
         self.events = []
         self.listeners = []
 
@@ -474,6 +492,25 @@ class MessageStore:
         self.sources.pop(message['id'], None)
         if not message['flags'] & EPHEMERAL:
             self.emit('MESSAGE_DELETE', dict(id=message['id'], channel_id=message['channel_id']))
+
+    def send(self, data, at, channel, *, author, **kwargs):
+        """Create a channel message or replay its result without another message event."""
+        if not isinstance(data, dict) or 'nonce' not in data:
+            return self.write(data, at, channel, author=author, **kwargs), True
+
+        nonce = data['nonce']
+        validate_nonce(nonce)
+        key = author['id'], str(nonce)
+        if data.get('enforce_nonce') is True and key in self.nonces:
+            sent_at, ident = self.nonces[key]
+            original = self.messages.get(ident)
+            if at - sent_at <= NONCE_SECONDS and original is not None:
+                check(original['channel_id'] == channel, 'Unknown Message', 10008, 404)
+                return original, False
+
+        message = self.write(data, at, channel, author=author, **kwargs)
+        self.nonces[key] = at, message['id']
+        return message, True
 
     @validate_fields
     def write(
@@ -505,12 +542,12 @@ class MessageStore:
         if previous is not None:
             previous = self.messages[previous['id']]
             check('poll' not in previous, 'Cannot edit a poll message', 520003)
-            if 'flags' in data and data['flags'] is None:
-                data['flags'] = 0
             if 'attachments' in data and data['attachments'] is None:
                 data['attachments'] = []
             check(channel == previous['channel_id'], 'Unknown message', 10008, 404)
         flags = data.get('flags', 0)
+        if flags is None:
+            flags = 0
         check(type(flags) is int, 'Invalid flags')
         if mask is None:
             mask = 4 | V2 if previous else 4 | SILENT | V2 | VOICE
@@ -533,7 +570,7 @@ class MessageStore:
         else:
             msg = payloads.message(
                 new_id(at),
-                author=deepcopy(author),
+                author=payloads.rest_user(deepcopy(author)),
                 channel_id=channel,
                 components=[],
                 flags=flags | (LOADING if loading else 0),
@@ -551,15 +588,16 @@ class MessageStore:
                     msg['flags'] |= FORWARD
                 elif target and target['channel_id'] == channel and not target['flags'] & EPHEMERAL:
                     check(target['type'] in (0, 19, 20, 21, 23, 46), 'Cannot reply to a system message')
-                    msg.update(type=19, message_reference=dict(channel_id=channel, message_id=target['id']))
+                    msg.update(type=19, message_reference=dict(type=0, channel_id=channel, message_id=target['id']))
                 else:
                     check(not ref.get('fail_if_not_exists', True), 'Unknown message', 10008, 404)
             if 'nonce' in data:
-                check(type(data['nonce']) in (str, int) and len(str(data['nonce'])) <= 25, 'Bad nonce')
+                validate_nonce(data['nonce'])
                 msg['nonce'] = data['nonce']
             check(type(data.get('enforce_nonce', False)) is bool, 'Invalid enforce_nonce')
-            check(type(data.get('tts', False)) is bool, 'Invalid tts')
-            msg['tts'] = data.get('tts', False)
+            tts = data.get('tts')
+            check(tts is None or type(tts) is bool, 'Invalid tts')
+            msg['tts'] = tts if tts is not None else False
         if not previous and flags & V2:
             # Channel creation treats null legacy lists as empty, just like null content.
             for key in ('embeds', 'sticker_ids'):
@@ -568,7 +606,8 @@ class MessageStore:
         if 'sticker_ids' in data:
             ids = array(data['sticker_ids'], 3)
             check(allow_stickers and all(map(snowflake, ids)) and (not previous or not ids), 'Invalid stickers')
-            msg['sticker_items'] = [dict(id=str(i), name='sticker', format_type=1) for i in ids]
+            check(all(str(i) in self.stickers for i in ids), 'Invalid sticker sent', 50081)
+            msg['sticker_items'] = [deepcopy(self.stickers[str(i)]) for i in ids]
         for key, empty in (('content', ''), ('components', []), ('embeds', [])):
             if key in data:
                 msg[key] = empty if data[key] is None and (previous or key == 'content' and allow_null) else data[key]
@@ -584,9 +623,7 @@ class MessageStore:
         string(msg['content'], 2000)
         embeds(msg['embeds'])
         if files or 'attachments' in data:
-            msg['attachments'] = attachments(
-                data, msg['attachments'], files, new_id, at, msg['flags'] & VOICE, limit
-            )
+            msg['attachments'] = attachments(data, msg['attachments'], files, new_id, at, msg['flags'] & VOICE, limit)
         other = ('content', 'embeds', 'poll', 'sticker_items')
         if msg['flags'] & VOICE:
             check(len(msg['attachments']) == 1, 'One audio attachment required', 50160)

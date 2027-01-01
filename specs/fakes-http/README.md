@@ -1,6 +1,6 @@
 # Discord REST test service
 
-`Rest` owns the messages, incoming webhooks, configured bot identities, quotas and request history. It accepts a clock function and does no network I/O. The three adapters use the shared `fakes.forms` parser and the same synchronous transaction. Gates, sleeps and socket operations happen outside the lock. Each request has one place in the history even when its reply never arrives. Channel messages and incoming webhooks use the same `MessageStore` as the interactions fixture. The REST layer handles routing, authorisation, nonce lookup and thread selection.
+`Rest` owns the messages, incoming webhooks, configured bot identities, quotas and request history. It accepts a clock function and does no network I/O. The three adapters use the shared `fakes.forms` parser and the same synchronous transaction. Gates, sleeps and socket operations happen outside the lock. Each request has one place in the history even when its reply never arrives. Channel messages and incoming webhooks use the same `MessageStore` as the interactions fixture. The REST layer handles routing, authorisation and thread selection. The shared message store owns nonce replay.
 
 ```python
 from fakes.http import AGENT, Bucket, FakeSession, Rest
@@ -55,9 +55,9 @@ The source key and section identify the short quotation in each row. The 48 rows
 | W5 | Webhook, Get, Edit and Delete Webhook Message | “same token” | GET and PATCH return the selected hook's message in the requested channel or thread. DELETE gives empty 204. An unknown target gives 404 with 10008. TLC uses the newest target on one webhook. | TLC, conformance, schema, fuzz |
 | M1 | Message, Create Message and Webhook, Execute Webhook | “2000 characters” | Channel and webhook sends require content or supported media. Empty sends use 50006. Channel creates enforce 25 MiB per request. Webhook ID and author reflect the source. TLC distinguishes empty and nonempty text on one webhook. | TLC, conformance, schema, fuzz |
 | M2 | Message, Edit Message and Delete Message | “original message author” | The author can edit and delete. Another bot without moderation rights receives 403. Edits set an ISO8601 time, with microseconds in MESSAGE_UPDATE and [milliseconds](../discord-behaviour.md#the-time-of-an-edit) everywhere else. | conformance, schema |
-| M3 | Message, Create Message | “enforce_nonce” | String or integer nonce up to 25 characters. Enforcement returns the prior message for the same author through 300 seconds. | conformance, fuzz |
-| M4 | Message, Allowed Mentions | “max 100” | By default channel messages parse users, roles and everyone. Ordinary incoming webhooks also parse all three categories. Interaction responses have separate rules. Respect explicit lists, reject overlap with parse and recompute on content edit. | conformance, schema |
-| M5 | Message, Embed Limits | “6000 characters” | At most 10 embeds and 25 fields each. Trim and check title, description, field names and values, author and footer plus the aggregate. Force rich type and strip server-set media metadata. | conformance, schema |
+| M3 | Message, Create Message | “enforce_nonce” | String nonce up to 25 characters or signed 64-bit integer. Through 300 seconds, an enforced nonce returns the same author's previous message in its original channel, or 404 / 10008 from another channel. A deleted or expired result allows a new send. | conformance, fuzz |
+| M4 | Message, Allowed Mentions | “max 100” | Duplicate IDs in explicit user or role lists are refused. By default channel messages parse users, roles and everyone. Ordinary incoming webhooks also parse all three categories. Interaction responses have separate rules. Respect explicit lists, reject overlap with parse and recompute on content edit. | conformance, schema |
+| M5 | Message, Embed Limits | “6000 characters” | At most 10 embeds and 25 fields each. Trim and check title, description, field names and values, author and footer plus the aggregate. Validate RGB color and fill omitted response field inline values with false. Force rich type and strip server-set media metadata. | conformance, schema |
 | M6 | Message, Message Flags and Edit Message | “SUPPRESS_EMBEDS” | Suppressed embeds return when the flag clears. Incoming webhooks require application ownership for interactive components. Components V2 excludes ordinary content, embeds and polls. Files are allowed, also for webhooks, where the documentation forbids them ([measured](../discord-behaviour.md#rest)). Edits can clear fields with null. V2 stays set. | conformance |
 | F1 | Reference, Uploading Files | “files[n]” | Form fields or payload_json and uniquely indexed file parts with Content-Disposition and filename. Preserve file bytes and associate placeholder IDs. | conformance, fuzz |
 | F2 | Reference, Uploading Files and Codes, JSON | “20 MiB” | Default per-file limit and at most ten attachments. Return 50045 or 30015 on overflow. | conformance |
@@ -78,6 +78,14 @@ The source key and section identify the short quotation in each row. The 48 rows
 | N10 | Message, Allowed Mentions and Embed Object | “push notification” | No notification side effects, markdown parsing, link previews, URL deduplication, file rendering, media scans or attachment expiry. Component mention handling belongs to the shared tests. | not checked |
 | N11 | Message, Get Channel Messages and Bulk Delete Messages | “newest to oldest” | No history pages, search, bulk delete, crossposts, pins or reactions. Single-message operations are the surface under test. | not checked |
 | N12 | Codes, HTTP and JSON | “304” | Cache validators, create-only status 201 and error codes for unrelated resources require other routes. The fake implements the errors listed above. | not checked |
+
+## January 1, 2027 REST comparison
+
+The [Discord OpenAPI snapshot](https://github.com/discord/discord-api-spec/tree/860a27080be053cf05dc1a7f810eec5e0631ef43/specs) provides v10 shapes. Live bot requests confirmed that nonce reuse from another channel gives 404 / 10008, unregistered sticker IDs give 400 / 50081, and null message flags, TTS and poll duration are accepted. The fixture uses empty flags, false TTS and the normal 24-hour poll default. A null or omitted poll duration expired after 24 hours. Discord discarded the fractional hour in 1.4, 1.5 and 1.9 hours and rejected 0.5 hours.
+
+Live webhook writes rejected 81-character names and usernames and malformed avatar URLs. Valid and empty avatar URLs succeeded; the creation response had a null avatar. The fixture validates the URL shape and does not fetch it. Current-user and application REST replies and ordinary message authors include the observed fields tested by the OpenAPI regression cases. Partial gateway projections still use their own shapes.
+
+Nonce.tla covers one bot, one nonce and two channels. It separates fresh sends, same-channel replay and cross-channel refusal before a deletion or expiry. The graph replay checks both forgetting paths and preserves the prior binding across a refusal. The quota and webhook graphs have no nonce state.
 
 ## Measured defaults
 

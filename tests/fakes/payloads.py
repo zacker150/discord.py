@@ -238,6 +238,21 @@ _EVENTS: dict = {
     },
 }
 _FIELDS = {**SCHEMA['objects'], **{kind: fields for kinds, fields in _EVENTS.items() for kind in kinds.split()}}
+# The generated tables reflect the prose docs. These optional fields also
+# appeared in the observed HTTP projections and are accepted in fixture data.
+_FIELDS['application'] = {
+    **_FIELDS['application'],
+    'type?': '?integer',
+    'eligible_oauth2_scopes?': 'array of strings',
+    'explicit_content_filter?': 'integer',
+}
+for _name in ('guild', 'guild_create'):
+    _FIELDS[_name] = {
+        **_FIELDS[_name],
+        'home_header?': '?string',
+        'widget_enabled?': 'boolean',
+        'widget_channel_id?': '?snowflake',
+    }
 
 _ALIASES = {
     'member': 'guild_member',
@@ -701,9 +716,30 @@ def user(id, **overrides):
     return dict(id=str(id), username='user', discriminator='0', global_name=None, avatar=None)
 
 
+def rest_user(user_payload):
+    return {'flags': 0, 'public_flags': 0, 'primary_guild': None, **user_payload}
+
+
+def current_user(user_payload):
+    return dict(rest_user(user_payload), locale='en-US', mfa_enabled=False, premium_type=0)
+
+
 @_builder
 def member(id, **overrides):
-    return dict(user=user(id), roles=[], joined_at=_timestamp(id), deaf=False, mute=False, flags=0, pending=False)
+    return dict(
+        user=user(id),
+        roles=[],
+        joined_at=_timestamp(id),
+        deaf=False,
+        mute=False,
+        flags=0,
+        pending=False,
+        avatar=None,
+        banner=None,
+        nick=None,
+        premium_since=None,
+        communication_disabled_until=None,
+    )
 
 
 @_builder
@@ -721,6 +757,8 @@ def role(id, **overrides):
         managed=False,
         mentionable=False,
         flags=0,
+        icon=None,
+        unicode_emoji=None,
     )
 
 
@@ -775,6 +813,9 @@ def guild(id, **overrides):
         premium_progress_bar_enabled=False,
         safety_alerts_channel_id=None,
         incidents_data=None,
+        home_header=None,
+        widget_enabled=False,
+        widget_channel_id=None,
         joined_at=_timestamp(id),
         large=False,
         unavailable=False,
@@ -846,6 +887,24 @@ def application(id, **overrides):
         flags=_low_flags(bits) if isinstance(bits, str) and re.fullmatch('[0-9]+', bits) else 0,
         flags_new=bits,
         owner=user(1),
+    )
+
+
+def current_application(bot, *, flags=0):
+    return application(
+        bot['id'],
+        bot=rest_user(bot),
+        owner=rest_user(user(1)),
+        type=None,
+        flags=flags,
+        approximate_guild_count=0,
+        approximate_user_authorization_count=0,
+        approximate_user_install_count=0,
+        eligible_oauth2_scopes=[],
+        explicit_content_filter=0,
+        interactions_endpoint_url=None,
+        redirect_uris=[],
+        role_connections_verification_url=None,
     )
 
 
