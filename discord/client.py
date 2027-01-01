@@ -1094,6 +1094,9 @@ class Client:
         """:class:`bool`: Indicates if the websocket connection is closed."""
         return self._closing_task is not None
 
+    def _is_closing(self) -> bool:
+        return self._closing_task is not None and not self._closing_task.done()
+
     @property
     def activity(self) -> Optional[ActivityTypes]:
         """Optional[:class:`.BaseActivity`]: The activity being used upon

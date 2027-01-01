@@ -224,6 +224,8 @@ Translators of slash commands:
   :meth:`app_commands.CommandTree.sync` uploads the commands without translations, and
   :meth:`Interaction.translate` returns ``None``, as it also does after ``close``. The reopened
   client used the unloaded one, and unloaded it a second time.
+- Behavior change: :meth:`app_commands.CommandTree.set_translator` ignores a translator while
+  the client closes. It was loaded, and never unloaded if the closing had got past that.
 
 Images and videos:
 
