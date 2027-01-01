@@ -239,8 +239,7 @@ in the same order as before (`test_a_subclass_sees_every_call`). Other `VoicePro
   old session for a while, and ignores a leave by the new one. The bot is shown until Discord ends the old session.
 - **The wait for the send limit takes no place in line.** A client looks every 0.5 s whether it may send, and everything
   that already waits goes first. At startup, the library asks for the members of each guild, if it's to cache them. A call
-  then comes back after about as many minutes as the shard has guilds, divided by 110. In a test, 55 requests were waiting,
-  with a limit of 11 per second, and the call came back right after the last one (12 of 12).
+  then comes back after about as many minutes as the shard has guilds, divided by 110.
 - **Leaving can undo a `move_to()`.** Take a client whose websocket has closed. It leaves and joins again while the answer to a
   `move_to()` is on its way, so it joins the old channel. `WhereWanted` leaves out this case.
 - **Connecting again at once can fail.** If `disconnect()` comes while Discord hasn't answered a reconnect, or `connect()`
@@ -439,7 +438,9 @@ multiply the states. Not tried: other orders at those sizes, four calls with two
 - What the library sends gets to Discord before a timeout, unless the gateway is away. On the real Discord, the library
   sends at most 110 requests per minute on one connection. A join in a new session or after a lost voice connection waits
   until it may send, so its timeout doesn't run meanwhile. `test_many_calls_come_back_despite_the_send_limit` and
-  `test_a_reconnecting_call_waits_for_the_send_limit_outside_of_its_timeout` test that. In the model, `hold` is that wait.
+  `test_a_reconnecting_call_waits_for_the_send_limit_outside_of_its_timeout` test that. The model has no send limit.
+- In the model, `hold` keeps such a join from failing while the gateway is away. After a lost voice connection, the code
+  tries the join and fails, and then leaves again.
 
 ## Looked like bugs, but aren't
 
