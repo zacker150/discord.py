@@ -505,6 +505,12 @@ class Interaction(Generic[ClientT]):
         if channel is None:
             raise ClientException('Channel for message could not be resolved')
 
+        message = await self._fetch_original_response(channel)
+        self._original_response = message
+        self._original_message_id = message.id
+        return message
+
+    async def _fetch_original_response(self, channel: Any) -> InteractionMessage:
         adapter = async_context.get()
         http = self._state.http
         data = await adapter.get_original_interaction_response(
@@ -516,10 +522,7 @@ class Interaction(Generic[ClientT]):
         )
         state = _InteractionMessageState(self, self._state)
         # The state and channel parameters are mocked here
-        message = InteractionMessage(state=state, channel=channel, data=data)  # type: ignore
-        self._original_response = message
-        self._original_message_id = message.id
-        return message
+        return InteractionMessage(state=state, channel=channel, data=data)  # type: ignore
 
     async def edit_original_response(
         self,
@@ -1562,6 +1565,9 @@ class InteractionMessage(Message):
             await self.delete(delay=delete_after)
         return res
 
+    async def _fetch_current(self) -> Message:
+        return await self._state._interaction._fetch_original_response(self.channel)
+
     async def add_files(self, *files: File) -> InteractionMessage:
         r"""|coro|
 
@@ -1586,7 +1592,8 @@ class InteractionMessage(Message):
         :class:`InteractionMessage`
             The newly edited message.
         """
-        return await self.edit(attachments=[*self.attachments, *files])
+        async with utils._edit_turn(self.id):
+            return await self.edit(attachments=[*await self._fetch_attachments(), *files])
 
     async def remove_attachments(self, *attachments: Attachment) -> InteractionMessage:
         r"""|coro|
@@ -1612,7 +1619,8 @@ class InteractionMessage(Message):
         :class:`InteractionMessage`
             The newly edited message.
         """
-        return await self.edit(attachments=[a for a in self.attachments if a not in attachments])
+        async with utils._edit_turn(self.id):
+            return await self.edit(attachments=[a for a in await self._fetch_attachments() if a not in attachments])
 
     async def delete(self, *, delay: Optional[float] = None) -> None:
         """|coro|

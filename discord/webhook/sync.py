@@ -490,6 +490,10 @@ class SyncWebhookMessage(Message):
             view=view,
         )
 
+    def _fetch_attachments(self) -> List[Attachment]:
+        # This message doesn't change with the edits
+        return self._state._webhook.fetch_message(self.id, thread=self._state._thread).attachments
+
     def add_files(self, *files: File) -> SyncWebhookMessage:
         r"""Adds new files to the end of the message attachments.
 
@@ -512,7 +516,7 @@ class SyncWebhookMessage(Message):
         :class:`SyncWebhookMessage`
             The newly edited message.
         """
-        return self.edit(attachments=[*self.attachments, *files])
+        return self.edit(attachments=[*self._fetch_attachments(), *files])
 
     def remove_attachments(self, *attachments: Attachment) -> SyncWebhookMessage:
         r"""Removes attachments from the message.
@@ -536,7 +540,7 @@ class SyncWebhookMessage(Message):
         :class:`SyncWebhookMessage`
             The newly edited message.
         """
-        return self.edit(attachments=[a for a in self.attachments if a not in attachments])
+        return self.edit(attachments=[a for a in self._fetch_attachments() if a not in attachments])
 
     def delete(self, *, delay: Optional[float] = None) -> None:
         """Deletes the message.
