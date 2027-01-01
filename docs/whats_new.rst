@@ -533,6 +533,8 @@ Connecting, reconnecting and closing:
   reply from Discord, with a :exc:`ClientException`. It ran :meth:`Client.setup_hook` a
   second time, and could replace :attr:`Client.user` and :attr:`Client.application` of the
   reopened client.
+- Keep the token of a reopened client if a :meth:`Client.login` from before
+  :meth:`Client.clear` fails. All requests of the client failed after that.
 - Let a client start again after :meth:`Client.close` and :meth:`Client.clear`. It
   raised "Session is closed". If you gave the client a connector, set a new one first.
 

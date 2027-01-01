@@ -1495,6 +1495,35 @@ async def test_login_from_before_clear_changes_nothing(world, reply):
         await closed(client, new)
 
 
+# OldLoginTakesToken: an old login() that fails takes the token away from the reopened client
+
+
+@pytest.mark.asyncio
+async def test_failed_login_from_before_clear_leaves_the_token(world):
+    client = world.client()
+    async with reopened_while_repeating(world, client, USER, failures=5) as (old, new):
+        end = time.monotonic() + LIMIT
+        while not old.done():
+            assert time.monotonic() < end, 'the old start() goes on'
+            clock.skip(1)
+            await asyncio.sleep(0.01)
+        with pytest.raises(discord.DiscordServerError):
+            old.result()
+        await world.ready(client, new)
+        assert client.http.token == world.gateway.token
+
+
+@pytest.mark.asyncio
+async def test_failed_login_puts_the_old_token_back(world):
+    client = world.client()
+    async with client:
+        await client.login(world.gateway.token)
+        world.rest.expect(401)
+        with pytest.raises(discord.LoginFailure):
+            await client.login('wrong')
+        assert client.http.token == world.gateway.token
+
+
 # OldLoopDisturbsNew: the old connect() dispatches `disconnect` to the reopened client, or closes it
 
 
