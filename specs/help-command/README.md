@@ -8,7 +8,7 @@ The bot only knows one command, though: `_HelpCommandImpl` in `discord/ext/comma
 checks that all uses share. In commit `69436263` it also holds what belongs to the use that came last.
 
 Two models in TLA+ describe this. TLC, their checker, tries every possible order of events. They found eleven bugs in that
-commit. "As written" in this folder means that commit.
+commit. "As written" in this folder means that commit. A twelfth, `LoggedCog`, came with the fixes of the others.
 
 ## Terms
 
@@ -49,7 +49,8 @@ Not modeled:
 | --- | --- |
 | `AnswersItsOwnUser` | The copy that answers a use is the one that was made for it, so the answer goes to its channel |
 | `OwnLines` | An answer has only lines that were written for it |
-| `ErrorsReachOwnHandler` | `on_help_command_error` is called on the copy of the use that failed. If the class has none, the error is logged |
+| `ErrorsReachOwnHandler` | `on_help_command_error` is called on the copy of the use that failed |
+| `ErrorsAreSeen` | The bot logs an error if neither `on_help_command_error` nor the cog's handler got it, and no other error |
 | `NoCrash` | No use ends with a `TypeError` or `AttributeError` of the library |
 | `CogCheckRuns` | The check runs of the cog that the help command was in when the use began |
 | `OwnChecksRun` | Both checks above `command_callback` run |
@@ -71,6 +72,7 @@ Not modeled:
 The constant `Fixed` lists the bugs treated as fixed. Empty means commit `69436263`, and line numbers are those of that
 commit. Those without a file are in `discord/ext/commands/help.py`. "Run" is a name in `run_all.py`. It has every bug
 fixed except this one. [#39](https://github.com/zacker150/discord.py/pull/39) fixed `CheckOrder` for every kind of command.
+The line numbers of `LoggedCog` are those of commit `42bdac57`.
 
 | Name | What happens | Where | Trigger | Property | Run |
 | --- | --- | --- | --- | --- | --- |
@@ -82,6 +84,7 @@ fixed except this one. [#39](https://github.com/zacker150/discord.py/pull/39) fi
 | `CogStays` | The help command is in no cog while somebody's argument is parsed, and is back in the old one afterwards, even if the cog was removed | `:278`, `:282` | A converter in an override of `command_callback` waits | `StaysInCog`, `StaysInCogAtRest` | `HiddenCog`, `HiddenCogComesBack` |
 | `CogStays` | Somebody whom the cog's check refuses gets an answer | `:278` | The same, and another user asks meanwhile | `CogCheckRuns` | `HiddenCogSkipsCheck` |
 | `CogHooks` | The cog's before hook runs, but not its after hook, or the other way around | `core.py:1025`, `:1048` | The cog is removed during a use | `HooksPaired` | `UnpairedHooks` |
+| `LoggedCog` | An error that no handler got is not logged, or one that the cog handled is logged as if nobody had | `bot.py:540` by way of `context.py:452` | The use fails, and meanwhile the help command entered a cog with a `cog_command_error`, or left one | `ErrorsAreSeen` | `UnseenError` |
 | `DirectUse` | `TypeError`: the callback gets the cog as an argument | `core.py:734` | `ctx.invoke(bot.get_command('help'))`, and the help command is in a cog | `NoCrash` | `DirectUseInCog` |
 | `CheckOrder` | One of two checks runs twice, and the other one never | `core.py:563` | Two checks above `command_callback`, and another use starts while the first one waits | `OwnChecksRun` | `CheckSkipped` |
 | `SendCancel` | A command that was cancelled during `send_help` goes on. A time limit around `send_help` is ignored. | `core.py:263` by way of `context.py:608` | The task is cancelled | `CancelReachesCaller` | `CancelSwallowed` |
@@ -102,8 +105,8 @@ models can happen ("never taken: -"), and that each property can fail.
 
 | Config | States |
 | --- | --- |
-| `Kinds`: two uses of any kind, one change of the cog, two errors | 182,676 |
-| `Moves`: two uses, two cogs, two changes, one error | 425,552 |
+| `Kinds`: two uses of any kind, one change of the cog, two errors | 329,106 |
+| `Moves`: two uses, two cogs, two changes, one error | 1,178,718 |
 | `Limited`: three uses that share a slot, one error | 62,186 |
 | `Registration`: two help commands with one name, six calls | 6,192 |
 | `RegistrationOtherName`: the same with two names | 6,204 |
@@ -111,8 +114,8 @@ models can happen ("never taken: -"), and that each property can fail.
 ## Does the library do that?
 
 `tests/test_ext_commands_help_model.py` takes a real bot through every step of smaller models, and compares what can be seen
-after each one: where each use waits, which copy answers, which lines it sends, which checks, hooks and handlers ran, and
-which cog the help command is in. `graphs/` has the steps, so this needs no Java. `graph.py` makes them from the models, and
+after each one: where each use waits, which copy answers, which lines it sends, which checks, hooks and handlers ran, which
+errors are in the log, and which cog the help command is in. `graphs/` has the steps, so this needs no Java. `graph.py` makes them from the models, and
 its `LIBRARY` says which bugs are fixed in the library. A test fails if somebody changes a model and not the graphs.
 
 With `--big`, `graph.py` also makes `moves`: two uses while the help command enters and leaves a cog. The tests use it if it is

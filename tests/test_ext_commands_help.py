@@ -624,6 +624,91 @@ async def test_cog_error_handler_stays_too():
     assert caught == [(ONE, 'fails')]
 
 
+# LoggedCog
+
+
+class Hears(commands.Cog):
+    """A cog that handles the errors of its commands. Then the bot doesn't log them."""
+
+    def __init__(self, handled: List[int], wait: Any = None) -> None:
+        self.handled, self.wait = handled, wait
+
+    async def cog_command_error(self, ctx, error) -> None:
+        self.handled.append(ctx.channel.id)
+        if self.wait is not None:
+            await self.wait(ctx)
+
+
+def log_of(caplog: pytest.LogCaptureFixture) -> List[str]:
+    return [record.getMessage() for record in caplog.records if record.levelno == logging.ERROR]
+
+
+@pytest.mark.parametrize('change', ['enters', 'moves to', 'leaves', 'moves away', 'is unloaded', 'replaced'])
+@pytest.mark.asyncio
+async def test_error_is_logged_if_no_handler_got_it(change, caplog):
+    """It is logged if the cog where the use began has no handler, whatever cog the help command is in at the end."""
+    bot, gate, hears = await logged_in(), Gate(), Hears(handled := [])
+    help_command: Any = bot.help_command
+    await bot.add_cog(hears)
+    began_there = change not in ('enters', 'moves to')
+    help_command.cog = hears if began_there else {'enters': None, 'moves to': Cog()}[change]
+
+    @bot.check
+    async def refuse(ctx):
+        await gate(ctx)
+        return False
+
+    def meanwhile():
+        if change == 'is unloaded':
+            return bot.remove_cog('Hears')
+        if change == 'replaced':
+            bot.help_command = None
+        else:
+            help_command.cog = {'leaves': None, 'moves away': Cog()}.get(change, hears)
+
+    await while_one_waits(bot, gate, meanwhile)
+    assert handled == [ONE] * began_there
+    assert log_of(caplog) == ['Ignoring exception in command help'] * (not began_there)
+
+
+@pytest.mark.parametrize('way', ['leaves', 'enters'])
+@pytest.mark.asyncio
+async def test_context_has_the_cog_of_its_use_in_the_error_handler_of_the_bot(way):
+    class Own(Bot):
+        async def on_command_error(self, context, exception, /):
+            seen.append(context.cog)
+
+    bot, gate, cog, seen = Own(), Gate(), Cog(), []
+    await bot.log_in()
+    help_command: Any = bot.help_command
+    before, after = (cog, None) if way == 'leaves' else (None, cog)
+    help_command.cog = before
+
+    @bot.check
+    async def refuse(ctx):
+        seen.append(ctx.cog)
+        await gate(ctx)
+        seen.append(ctx.cog)
+        return False
+
+    await while_one_waits(bot, gate, lambda: setattr(help_command, 'cog', after))
+    assert seen == [before] * 3
+    # Nobody uses this one yet
+    assert (await bot.context(ONE)).cog is after
+
+
+@pytest.mark.asyncio
+async def test_error_of_a_use_that_was_refused_at_once_belongs_to_one_cog(caplog):
+    """check_once comes before the use has a cog. The handler of the cog waits, and the help command leaves the cog."""
+    bot, gate = await logged_in(), Gate()
+    help_command: Any = bot.help_command
+    await bot.add_cog(hears := Hears(handled := [], gate))
+    help_command.cog = hears
+    bot.check_once(refuse_one)
+    await while_one_waits(bot, gate, lambda: setattr(help_command, 'cog', None))
+    assert handled == [ONE] and log_of(caplog) == []
+
+
 # DirectUse
 
 

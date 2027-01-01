@@ -254,6 +254,10 @@ The help command:
   on the copy that belongs to the failed use. It could be the one of another user. It also
   runs if the help command enters or leaves a cog meanwhile, which raised a :exc:`TypeError`.
 - |commands| Log errors of a help command that has left a cog and has no error handler.
+- |commands| Log an error of the help command if neither it nor the cog where the use began
+  has an error handler. It was lost if the help command entered a cog with a handler
+  meanwhile, and logged in spite of the handler if it left one. :attr:`Context.cog
+  <.ext.commands.Context.cog>` is the cog where the use began, too.
 - |commands| Behavior change: each use of the help command gets its own copy of what was
   passed to its constructor, as documented. Uses shared it, so a custom ``paginator``
   could mix the lines of two answers.

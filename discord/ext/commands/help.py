@@ -329,6 +329,11 @@ class _HelpCommandImpl(Command):
             if ctx.args[0] is not ctx:
                 del ctx.args[0]
 
+    async def dispatch_error(self, ctx: Context[BotT], error: CommandError, /) -> None:
+        # A use that was refused before prepare belongs to a cog from here on, also for the handler of the bot
+        self._get_use(ctx)
+        await super().dispatch_error(ctx, error)
+
     async def _on_help_command_error(self, *args: Any) -> None:
         # The cog comes first if there is one. That can change during a use
         *_, ctx, error = args
