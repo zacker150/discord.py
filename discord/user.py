@@ -150,6 +150,7 @@ class BaseUser(_UserTag):
         self._banner = user._banner
         self._accent_colour = user._accent_colour
         self.bot = user.bot
+        self.system = user.system
         self._state = user._state
         self._public_flags = user._public_flags
         self._avatar_decoration_data = user._avatar_decoration_data

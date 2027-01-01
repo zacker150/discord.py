@@ -527,6 +527,11 @@ Connecting, reconnecting and closing:
 - Let a client start again after :meth:`Client.close` and :meth:`Client.clear`. It
   raised "Session is closed". If you gave the client a connector, set a new one first.
 
+User updates:
+
+- Set :attr:`User.system` in the ``before`` user of :func:`on_user_update`. Reading it
+  raised an :exc:`AttributeError`.
+
 Shards:
 
 - Try again if Discord drops the new connection of a shard before it has said hello.
