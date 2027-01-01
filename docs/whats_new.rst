@@ -265,6 +265,8 @@ Translators of slash commands:
   client used the unloaded one, and unloaded it a second time.
 - Behavior change: :meth:`app_commands.CommandTree.set_translator` ignores a translator while
   the client closes. It was loaded, and never unloaded if the closing had got past that.
+- Ignore a translator that ``unload`` sets while the client closes, also with
+  :func:`asyncio.eager_task_factory`. It stayed installed after :meth:`Client.close`.
 - Behavior change: unload the translator if the closing is cancelled while it disconnects from
   voice, for example because the program ends. The program then waits for ``unload``.
 - Behavior change: :meth:`app_commands.CommandTree.sync` starts the translations again if the
@@ -707,6 +709,9 @@ Connecting, reconnecting and closing:
 - Finish closing the client if a task that waits for :meth:`Client.close` is cancelled,
   for example by :func:`asyncio.wait_for`. A cleanup that runs while the client closes
   can call :meth:`Client.close`, which returns at once there.
+- Close the client only once if such a cleanup calls :meth:`Client.close` while
+  :func:`asyncio.eager_task_factory` is in use. :meth:`Client.is_closed` is ``True`` in it
+  there, too.
 - Finish closing the client if a cleanup raises, for example
   :meth:`Translator.unload() <.app_commands.Translator.unload>`. :meth:`Client.close`
   still raises the error.
