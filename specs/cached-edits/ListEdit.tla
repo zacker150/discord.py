@@ -13,6 +13,7 @@
    Break    "ReadsAreOld": a read may miss a change that Discord has already confirmed.
             "Abandon": the bot gives up a call, and Discord handles its request later.
             "TurnKept": a call that fails keeps its turn.
+            "MayNotRead": Discord may refuse the read, and then the call takes the library's copy.
             "SetsDontWait": a call that replaces the whole list doesn't wait for the others.
             "EventsOvertake": events arrive in any order.
    Others   how often somebody else adds or removes an entry of their own *)
@@ -67,9 +68,10 @@ Begin(c) ==
 
 Read(c) ==
   /\ call[c].at = "reads"
-  /\ \E v \in 1..Len(hist) :
-       /\ v = Len(hist) \/ "ReadsAreOld" \in Break
-       /\ call' = [call EXCEPT ![c].at = "sent", ![c].base = hist[v]]
+  /\ \/ \E v \in 1..Len(hist) :
+          /\ v = Len(hist) \/ "ReadsAreOld" \in Break
+          /\ call' = [call EXCEPT ![c].at = "sent", ![c].base = hist[v]]
+     \/ "MayNotRead" \in Break /\ call' = [call EXCEPT ![c].at = "sent"]
   /\ UNCHANGED <<hist, writer, net, cache, turn, others, bad>>
 
 Release(c) == turn' = IF turn = c THEN 0 ELSE turn

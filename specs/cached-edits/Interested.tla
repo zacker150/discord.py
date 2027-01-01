@@ -62,7 +62,7 @@ Spec == Init /\ [][Next]_vars /\ WF_vars(Arrive)
 -----------------------------------------------------------------------------
 (* When all has arrived, a number that was told once is right. *)
 RightNumber == net = <<>> /\ known => count = Cardinality(in)
-(* Otherwise it is 0, as documented. *)
+(* Otherwise the library shows 0, which can also be a real number. *)
 UnknownIsZero == ~known => count = 0
 Converges == <>[](known => count = Cardinality(in))
 =============================================================================

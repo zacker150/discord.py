@@ -10,13 +10,16 @@
              "set"   Message.pin and Message.unpin. The reply means "done".
              "read"  a fetch of a message. The reply has the state of the thread
                      that belongs to it, as it was when Discord read it.
+             "edit"  call 2 is an edit of something else, such as the text. It leaves the
+                     value alone, but its event has the whole message, and so the value.
    Fixed   names of the bugs that are treated as fixed, see README.md
    Break   mistakes that are not in the code. They show what a wrong fix does, or
            what an assumption is worth.
              "OverlapsSwap"    the events of two of the bot's calls that were under way at
                                the same time can change places. The real Discord does that.
              "EventsOvertake"  any two events can. Somebody else's change can overlap a
-                               call too, so this is what can happen in the worst case.
+                               call too, so this is what can happen in the worst case. It
+                               includes the events of edits that have an older value.
    Calls   the bot's calls. OneAtATime: each starts after the one before.
    Listens the object is the one in the library's cache. Otherwise no event reaches it. *)
 EXTENDS Naturals, Sequences, FiniteSets
@@ -27,9 +30,9 @@ VARIABLES hist,    \* every value that Discord had, the newest last. The index i
           net,     \* events on their way, oldest first: version and value
           cache,   \* what the library shows
           shown,   \* the version of that, which the library doesn't know
-          call,    \* the bot's calls. seen: whether the library knew the value when the call
-                   \* began, or an event has told it since. Only wrong fixes read the others:
-                   \* came, whether an event came; changed, whether one changed `cache`
+          call,    \* the bot's calls. knew: whether the cache had the value when the call began.
+                   \* Since then: told, whether an event told the value; came, whether any event
+                   \* came. Only a wrong fix reads changed, whether an event changed `cache`
           flips, touches, lost,
           pairs,   \* the pairs of calls that were under way at the same time. Only for "OverlapsSwap"
           bad
@@ -41,7 +44,7 @@ Event(h, c) == [ver |-> Len(h), val |-> h[Len(h)], by |-> IF Swaps THEN c ELSE 0
 Busy(c) == call[c].at \in {"sent", "handled"}
 
 NoCall  == [at |-> "no", kind |-> "set", val |-> FALSE, ver |-> 0, did |-> FALSE,
-            came |-> FALSE, changed |-> FALSE, seen |-> FALSE]
+            knew |-> FALSE, told |-> FALSE, came |-> FALSE, changed |-> FALSE]
 Done    == [NoCall EXCEPT !.at = "over"]
 
 Init ==
@@ -55,9 +58,9 @@ Start(c) ==
   /\ call[c].at = "no"
   /\ \A d \in Calls : d < c => call[d].at # "no" /\ (OneAtATime => ~Busy(d))
   /\ \E k \in Kinds, v \in BOOLEAN :
-       /\ k = "read" => ~v
-       /\ call' = [call EXCEPT ![c] = [at |-> "sent", kind |-> k, val |-> v, ver |-> 0, did |-> FALSE,
-                                       came |-> FALSE, changed |-> FALSE, seen |-> cache = v]]
+       /\ k # "set" => ~v
+       /\ (k = "edit") = (c = 2 /\ "edit" \in Kinds)
+       /\ call' = [call EXCEPT ![c] = [NoCall EXCEPT !.at = "sent", !.kind = k, !.val = v, !.knew = cache = v]]
   /\ pairs' = pairs \cup (IF Swaps THEN {{c, d} : d \in {e \in Calls : Busy(e)}} ELSE {})
   /\ UNCHANGED <<hist, net, cache, shown, flips, touches, lost, bad>>
 
@@ -67,7 +70,8 @@ Handle(c) ==
   /\ IF call[c].kind = "set" /\ call[c].val # Now
      THEN hist' = Append(hist, call[c].val) /\ net' = Append(net, Event(hist', c))
      ELSE /\ hist' = hist
-          /\ net' = net \/ (call[c].kind = "set" /\ net' = Append(net, Event(hist, c)))
+          /\ \/ call[c].kind # "edit" /\ net' = net
+             \/ call[c].kind # "read" /\ net' = Append(net, Event(hist, c))
   /\ call' = [call EXCEPT ![c].at = "handled", ![c].ver = Len(hist'), ![c].val = hist'[Len(hist')],
                           ![c].did = hist' # hist]
   /\ UNCHANGED <<cache, shown, flips, touches, lost, pairs, bad>>
@@ -78,17 +82,19 @@ Refuse(c) ==
   /\ call' = [call EXCEPT ![c] = Done]
   /\ UNCHANGED <<hist, net, cache, shown, flips, touches, lost, pairs, bad>>
 
-(* The library knew the value already when the call began, or an event has told it since.
-   Then the cache is as new as the reply, or an event with the value is still to come. *)
+(* An event has told the value since the call began. Or the library knew it before, and
+   events come. Then the cache is as new as the reply, or an event with the value is still
+   to come. Without any event, the reply is the only news. *)
 Newer(c) ==
   IF "AnyEventCounts" \in Break THEN call[c].came
   ELSE IF "ChangesCount" \in Break THEN call[c].changed
-  ELSE call[c].seen
+  ELSE IF "KnownIsEnough" \in Break THEN call[c].told \/ call[c].knew
+  ELSE call[c].told \/ (call[c].knew /\ call[c].came)
 
 (* The reply arrives, and the call returns. *)
 Writes(c) ==
   IF call[c].kind = "read" THEN "ThreadRewound" \notin Fixed
-  ELSE "NeverWrites" \notin Break /\ ("LatePinReply" \in Fixed => ~Newer(c))
+  ELSE call[c].kind = "set" /\ "NeverWrites" \notin Break /\ ("LatePinReply" \in Fixed => ~Newer(c))
 
 Reply(c) ==
   /\ call[c].at = "handled"
@@ -125,7 +131,7 @@ Arrive ==
        THEN /\ cache' = net[i].val /\ shown' = net[i].ver
             /\ call' = [c \in Calls |-> IF ~Busy(c) THEN call[c]
                         ELSE [call[c] EXCEPT !.came = TRUE, !.changed = @ \/ net[i].val # cache,
-                                             !.seen = @ \/ net[i].val = call[c].val]]
+                                             !.told = @ \/ net[i].val = call[c].val]]
        ELSE UNCHANGED <<cache, shown, call>>
     /\ UNCHANGED <<hist, flips, touches, lost, pairs, bad>>
 

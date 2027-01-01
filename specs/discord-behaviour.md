@@ -302,8 +302,6 @@ last update can be an old one.
 Among the edits of the text, those before the last one came in another order than their `edited_timestamp` in one of the two tries
 that compared it.
 
-An `edited_timestamp` doesn't show whether an event and a GET have the same edit, unless both are [cut off](#the-time-of-an-edit).
-
 **What it means:** neither the last event nor the last reply is always right, and a pin has no time or version that would tell. Send
 changes of one message one after another if the cached copy has to be right.
 

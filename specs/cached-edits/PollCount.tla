@@ -4,7 +4,7 @@
 
    Discord sends an event for each vote. A while after the end it counts again and
    sends the final result twice: as an update of the message with the poll, and as
-   a new message of type "poll result", which also names the winner. An update of
+   a new message of type "poll result", which also names the winner, if there is one. An update of
    the message for another reason (a pin) has the poll too, with or without counts.
 
    Fixed   names of the bugs that are treated as fixed, see README.md
@@ -23,7 +23,8 @@ VARIABLES votes,  \* who has voted
           net,    \* events on their way: kind, and for an update or result the count
           end,    \* the bot's call of Poll.end
           reply,  \* what its reply says
-          c,      \* the cached poll: count, final, and whether the winner is known
+          c,      \* the cached poll: count, final, and winner: whether the library has read
+                  \* the message that tells it. Without votes, it tells that there is none
           toggles, touches
 vars == <<votes, phase, net, end, reply, c, toggles, touches>>
 
@@ -120,6 +121,9 @@ Right == c.final /\ c.count = Count /\ c.winner
 FinalResult == Quiet /\ phase = "final" => Right
 (* While it runs: the count is the number of votes, if events keep their order. *)
 RunningCount == Quiet /\ phase = "open" => c.count = Count
+(* Not true: between the end and the final result, a vote counts twice if the reply to the
+   end has it already, and its event comes later. *)
+EndedCount == Quiet /\ phase = "ended" /\ end = "over" => c.count = Count
 (* A finished poll doesn't change any more. *)
 StaysFinal == [][c.final => c'.final /\ c'.count = c.count /\ (c.winner => c'.winner)]_c
 (* A poll that ends gets its final result. *)
