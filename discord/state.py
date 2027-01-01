@@ -285,6 +285,10 @@ class ConnectionState(Generic[ClientT]):
         # Those from before a new session, until Discord sends their guild
         self._lost_voice_clients: Dict[int, VoiceProtocol] = {}
 
+        # For guild.me, as the bot gave them. An activity can't always be made again from what Discord gets
+        self._given_activity: Optional[BaseActivity] = options.get('activity') or None
+        self._given_status: Optional[Status] = options.get('status') or None
+
         activity = options.get('activity', None)
         if activity:
             if not isinstance(activity, BaseActivity):
@@ -1563,10 +1567,14 @@ class ConnectionState(Generic[ClientT]):
         return guild
 
     def _show_presence(self, guild: Guild) -> None:
-        """For a new guild.me. Later changes come from change_presence(), and Discord tells the bot nothing about its own."""
+        """For a new guild.me. Later changes come from change_presence(). Discord sends none, or that of the login."""
         me = guild.get_member(self.self_id)  # type: ignore # It isn't None here
-        ws = self._get_websocket(guild.id)
-        if me is not None and ws is not None:  # Tests give events to a client that has no connection
+        try:
+            ws = self._get_websocket(guild.id)
+        except (KeyError, TypeError):  # A sharded client without this shard, or without any
+            ws = None
+        # Tests give events to a client that has no connection, and a web server can give it interactions
+        if me is not None and ws is not None:
             presence = ws._presence_limiter.presence
             me.activities = presence.activities
             me.client_status._status = presence.status

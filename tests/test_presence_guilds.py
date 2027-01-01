@@ -1,13 +1,14 @@
 """`guild.me` of a server that arrives has the presence of the bot.
 
-Discord doesn't send it to the bot, neither in GUILD_CREATE nor later, see specs/discord-behaviour.md. So the library
-remembers it. The rule is CacheIsRight in specs/gateway-limiter/PresenceLimiter.tla.
+Discord sends the bot at most the one of its login, in GUILD_CREATE and with the presences intent, see
+specs/discord-behaviour.md. So the library remembers it. The rule is CacheIsRight in specs/gateway-limiter/PresenceLimiter.tla.
 """
 
 from __future__ import annotations
 
 import asyncio
 import random
+from unittest import mock
 
 import pytest
 
@@ -107,7 +108,7 @@ async def test_without_a_member_cache(shards, flags):
 @both_clients
 @fake_clock
 async def test_presence_in_the_server_is_older(shards):
-    """Discord sends none without the presences intent. If it has one, it may be from before the change."""
+    """With the presences intent it has the one of the login."""
     async with World(1, shards=shards) as w:
         await w.client.change_presence(activity=CHESS, status=IDLE)
         playing = {**GO.to_dict(), 'created_at': 0}
@@ -116,13 +117,34 @@ async def test_presence_in_the_server_is_older(shards):
         assert shows(w) == (IDLE, (CHESS,))
 
 
-def test_client_without_a_connection():
+@pytest.mark.parametrize('shards', [None, {}, {'shard_count': 2}])
+def test_client_without_a_connection(shards):
     """Tests of bots give it events. Nothing has a presence then."""
-    client = discord.Client(intents=discord.Intents.all())
+    cls = discord.Client if shards is None else discord.AutoShardedClient
+    client = cls(intents=discord.Intents.all(), **shards or {})
     client._connection.user = discord.ClientUser(state=client._connection, data=payloads.user(BOT, bot=True))
     client._connection.parse_guild_create(guild(1))
     me = client.get_guild(1).me
     assert (me.status, me.activities) == (OFFLINE, ())
+    interaction = discord.Interaction(data=payloads.interaction(5, guild_id='2'), state=client._connection)
+    assert interaction.guild.me.status is OFFLINE
+
+
+@both_clients
+@pytest.mark.parametrize('changed', [False, True])
+@fake_clock
+async def test_interaction_before_the_server_arrives(shards, changed):
+    """guild.me is made from Client.user until then."""
+    async with World(1, shards=shards, activity=GO, status=DND) as w:
+        if changed:
+            await w.client.change_presence(activity=CHESS, status=IDLE)
+        for id in (1, 2):  # The library knows nothing of the second one
+            interaction = discord.Interaction(data=payloads.interaction(5, guild_id=str(id)), state=w.state)
+            me = interaction.guild.me
+            assert (me.status, me.activities) == ((IDLE, (CHESS,)) if changed else (DND, (GO,)))
+        assert interaction.guild.unavailable and w.client.get_guild(2) is None
+        await w.client.change_presence()
+        assert shows(w) == NOTHING
 
 
 # The presence of the login
@@ -135,8 +157,25 @@ LOGINS = {
     'both': ({'activity': CHESS, 'status': DND}, (DND, (CHESS,))),
     'custom': ({'activity': CUSTOM}, (ONLINE, (CUSTOM,))),
     'offline': ({'status': OFFLINE}, (OFFLINE, ())),
-    'invisible': ({'status': INVISIBLE}, (OFFLINE, ())),  # What others see
+    'invisible': ({'status': INVISIBLE}, (INVISIBLE, ())),  # As after change_presence()
 }
+
+
+class Chess(discord.BaseActivity):
+    """Discord gets a name, but create_activity() makes an Activity of it."""
+
+    def to_dict(self):
+        return {'type': 0, 'name': 'chess', 'state': 'white'}
+
+
+class Nothing(discord.BaseActivity):
+    """Discord refuses it, as it has no name."""
+
+    def to_dict(self):
+        return {'type': 0}
+
+
+PLAYING, STREAMING = discord.ActivityType.playing, discord.ActivityType.streaming
 
 
 @both_clients
@@ -156,6 +195,58 @@ async def test_presence_of_the_login(shards, login):
         await w.client.change_presence()
         await w.join(3)
         assert [shows(w, i) for i in (1, 2, 3)] == [NOTHING] * 3
+
+
+@both_clients
+@pytest.mark.parametrize('later', [False, True])
+@pytest.mark.parametrize(
+    'activity',
+    [Chess(), discord.Activity(type=PLAYING, name='chess', state='white', details='endgame'), CUSTOM, CHESS],
+    ids=['own class', 'details', 'custom', 'game'],
+)
+@fake_clock
+async def test_activity_is_the_one_that_the_bot_gave(shards, later, activity):
+    """What can be made again from the data for Discord has less, for example no details of a game."""
+    async with World(1, shards=shards, **({} if later else {'activity': activity})) as w:
+        await w.log_in()
+        if later:
+            w.client.activity = activity
+            await w.new_session()
+            await w.up(1)
+        await w.join(2)
+        assert w.client.get_guild(1).me.activity is w.client.get_guild(2).me.activity is activity
+        w.client.activity = None
+        await w.new_session()
+        await w.up(1)
+        assert shows(w) == NOTHING
+
+
+@both_clients
+@pytest.mark.parametrize(
+    'activity', [discord.Activity(type=PLAYING, state='x'), discord.Activity(type=STREAMING, url='x'), Nothing()]
+)
+@fake_clock
+async def test_login_goes_out_with_any_activity(shards, activity):
+    """What Discord makes of an activity without a name is up to Discord."""
+    w = World(1, shards=shards, activity=activity)
+    sent = []
+    send = discord.gateway.DiscordWebSocket.send_as_json
+
+    async def record(ws, data):
+        if data['op'] != 2:
+            return await send(ws, data)
+        sent.append(data['d']['presence']['game'])
+        data['d']['presence']['game'] = CHESS.to_dict()  # The fake refuses the other one
+        await send(ws, data)
+
+    async def log_in():
+        async with w:
+            await w.up(1)
+            assert sent == [activity.to_dict()]
+            assert w.client.get_guild(1).me.activity is activity
+
+    with mock.patch.object(discord.gateway.DiscordWebSocket, 'send_as_json', record):
+        await asyncio.wait_for(log_in(), 60)  # A sharded client tries again after an error
 
 
 @both_clients
