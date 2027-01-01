@@ -13,6 +13,10 @@ library again. This folder holds a TLA+ model of what can happen meanwhile, and 
 | `CommandTranslator.tla` | The model. `Fixed` lists the bugs treated as fixed, so one model covers the original and the fixed library. |
 | `*.cfg` | One setup per check, see "Configs". |
 | `run_all.py` | Runs the configs and compares the results with the expected ones. |
+| `traces.txt` | 160 random behaviors of the fixed model, which a test replays with the library. |
+| `traces.py`, `Traces.cfg` | Write `traces.txt`. |
+| `../../tests/test_app_commands_translator.py` | Has a section for each bug, whose tests fail without its fix. |
+| `../../tests/test_app_commands_translator_model.py` | Replays `traces.txt`, see "The model and the library". |
 
 ## What is modeled
 
@@ -84,6 +88,20 @@ The documentation doesn't say these things. With every fix, the library does thi
 - **`sync()` doesn't wait either.** If the translator is removed meanwhile, or the client closes, it raises `TranslationError`
   and uploads nothing.
 
+## The model and the library
+
+TLC picks random behaviors of the fixed model. The test does the same things to the real library, one step after another:
+it lets a certain `load()` raise, cancels the closing, or answers an upload. After each step it compares what can be seen:
+
+- the installed translator, and which ones are loaded
+- for each call, whether its `load()` or `unload()` runs and of which translator, or how the call ended
+- for each sync, which translator it asks for which string, whose translations it uploads, or how it ended
+- how far the closing is
+
+The model and the library have to agree in every step. `UnloadStepEnds` is the only step that the test leaves out, because the
+library does it together with the one before it. The test doesn't show that the library can do nothing else: it covers
+only the behaviors in the file. 2,000 more, with more calls, were replayed once without a difference.
+
 ## Known limits
 
 Each has a config that shows it.
@@ -101,7 +119,7 @@ Each has a config that shows it.
 - A sync that begins while the installed translator is being reloaded uploads the commands without translations
   (`LimitSyncDuringReload.cfg`).
 
-Outside the model: one translator in two clients is loaded by both, each `unload()` included. A `load()` or `unload()` that waits
+Outside the model: a `translate()` that always sets a translator makes `sync()` start again forever. One translator in two clients is loaded by both, each `unload()` included. A `load()` or `unload()` that waits
 for another task is covered only if that task does nothing but call `set_translator` or `close`.
 
 ## Configs
@@ -151,4 +169,9 @@ the main config and finds nothing else.
 
 ```
 python run_all.py "java -cp /path/to/tla2tools.jar tlc2.TLC -workers 4"
+python traces.py "java -cp /path/to/tla2tools.jar tlc2.TLC" --count 160
+python -m pytest ../../tests/test_app_commands_translator.py ../../tests/test_app_commands_translator_model.py
 ```
+
+To replay other behaviors than those in the repository, write them with `traces.py --seed 2 --out FILE` and set the environment
+variable `TRANSLATOR_TRACES` to the file.

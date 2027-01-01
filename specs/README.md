@@ -25,8 +25,9 @@ A green run does **not** show:
 - **That the Python code does what the model says.** TLC never sees the code. Three models are compared with it step by step:
   [command-concurrency](command-concurrency/README.md) in `tests/test_ext_commands_limits_model.py`,
   [command-update](command-update/README.md) in `tests/test_ext_commands_update_model.py`, and
-  [event-waiters](event-waiters/README.md) in `tests/test_event_waiters_model.py`. For the other parts, tests reproduce the
-  bugs on the real library.
+  [event-waiters](event-waiters/README.md) in `tests/test_event_waiters_model.py`. Random behaviors of a fourth one,
+  [command-translator](command-translator/README.md), are replayed in `tests/test_app_commands_translator_model.py`. For the other
+  parts, tests reproduce the bugs on the real library.
 - **Anything beyond the bounds.** Most READMEs say why their bounds should be large enough.
 - **That Discord behaves as assumed.** Each README lists its assumptions. [`discord-behaviour.md`](discord-behaviour.md) has what
   was measured, and [`tests/live`](../tests/live/README.md#assumptions) checks assumptions against the real Discord.
@@ -36,8 +37,8 @@ A green run does **not** show:
 folder's README names. The line numbers in the README are those of that commit. The full set stands for the library as it is
 here.
 
-CI doesn't run TLC. It runs the tests, which include the comparisons of command-concurrency, command-update, event-waiters and the fakes with
-their models.
+CI doesn't run TLC. It runs the tests, which include the comparisons of command-concurrency, command-translator, command-update,
+event-waiters and the fakes with their models.
 
 ## Models of the library
 
