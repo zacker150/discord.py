@@ -1243,3 +1243,23 @@ async def test_list_of_threads_keeps_those_that_are_known(channels):
         data = dict(guild_id=str(GUILD), threads=[dict(thread(name='new'), guild_id=str(GUILD))], members=[thread_member()])
         w.send('THREAD_LIST_SYNC', **data, **({'channel_ids': channels} if channels else {}))
         assert w.guild.get_thread(THREAD) is known and known.name == 'new' and w.events == []
+
+
+# SelfInThread: Thread.me stays when the bot leaves the thread
+
+
+@pytest.mark.parametrize('how', ['added', 'list'])
+@fake_clock
+async def test_bot_leaves_a_thread(how):
+    async with world() as w:
+        w.create(channels=[text()], threads=[thread()])
+        if how == 'added':
+            joined = dict(thread_member(), member=member(BOT), presence=None)
+            w.send('THREAD_MEMBERS_UPDATE', id=str(THREAD), guild_id=str(GUILD), member_count=2, added_members=[joined])
+        else:
+            w.send('THREAD_LIST_SYNC', guild_id=str(GUILD), threads=[dict(thread(), guild_id='10')], members=[thread_member()])
+        known = w.guild.get_thread(THREAD)
+        assert known.me.id == BOT
+        w.events.clear()
+        w.send('THREAD_MEMBERS_UPDATE', id=str(THREAD), guild_id=str(GUILD), member_count=1, removed_member_ids=[str(BOT)])
+        assert known.me is None and known.members == [] and w.events == [('thread_remove', known)]
