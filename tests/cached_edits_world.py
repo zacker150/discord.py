@@ -49,8 +49,9 @@ def scheduled_event(**fields):
 
 
 class Request:
-    def __init__(self, name):
+    def __init__(self, name, sent):
         self.name = name
+        self.sent = sent
         self.handled = asyncio.get_running_loop().create_future()
         self.replied = asyncio.get_running_loop().create_future()
 
@@ -104,8 +105,8 @@ class Discord:
             name, data = self.events.popleft()
             getattr(self.state, 'parse_' + name)(data)
 
-    async def _request(self, name, work):
-        request = Request(name)
+    async def _request(self, name, work, sent=None):
+        request = Request(name, sent)
         self.requests.append(request)
         if self.steps:
             await request.handled
@@ -185,7 +186,7 @@ class Discord:
             self.change('guild', **fields)
             return self.sent_guild()
 
-        return self._request('edit guild', work)
+        return self._request('edit guild', work, dict(fields, reason=reason))
 
     def _edit_channel(self, channel_id, fields):
         for tag in fields.get('available_tags', []):
