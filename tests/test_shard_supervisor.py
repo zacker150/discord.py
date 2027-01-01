@@ -881,6 +881,12 @@ async def test_resume_url_that_resets_connections_is_given_up(world, monkeypatch
 # ResumeUrlForgotten: a session that was resumed at the default gateway never goes back to its resume URL
 
 
+def held(client, *shards):
+    """The connections of these shards have held for long enough to count as ones that worked."""
+    for shard in shards:
+        client.shards[shard]._parent.ws._login_time -= 100
+
+
 async def reconnected(world, client, connection, task):
     """Discord asks the shard to reconnect. Returns its next connection."""
     number, shard = len(world.connections) + 1, shard_of(world, connection)
@@ -996,6 +1002,7 @@ async def test_connection_that_worked_is_replaced_without_a_pause(world, request
     client, task = await started(world, 1)
     connection = await reconnected(world, client, world.connections[0], task)
     assert login_of(connection) == RESUME
+    held(client, 0)
     await send(connection, *request_)
     connection = await world.connection(3, login=True)
     await up(world, client, 0, task=task)
@@ -1906,6 +1913,7 @@ async def test_from_the_first_launch_to_the_last(world):
     client.seen.clear()  # each failed attempt is a disconnect, too
 
     # Discord has forgotten a session. That shard starts a new one after a short pause
+    held(client, 0, 1, 2)
     world.server.history.clear()
     world.sessions[2].alive = False
     connection = live(world, 2)[0]

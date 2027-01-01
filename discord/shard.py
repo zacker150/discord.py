@@ -33,8 +33,8 @@ import yarl
 
 from .state import AutoShardedConnectionState
 from .client import Client
-from .backoff import ExponentialBackoff
 from .gateway import *
+from .gateway import GatewayBackoff
 from .errors import (
     ClientException,
     HTTPException,
@@ -99,7 +99,7 @@ class Shard:
         self._queue_put: Callable[[EventItem], None] = queue_put
         self._disconnect: bool = False
         self._reconnect = client._reconnect
-        self._backoff: ExponentialBackoff = ExponentialBackoff()
+        self._backoff: GatewayBackoff = GatewayBackoff()
         # Reads the connection, or waits before the next attempt
         self._task: Optional[asyncio.Task] = None
         # Asks for the next attempt. Any older event is out of date
@@ -157,6 +157,7 @@ class Shard:
         if not e.resume:
             self.ws.session_id = None
 
+        retry = self._backoff.lost(self.ws)
         if not self.ws._logged_in:
             if resuming and not e.resume:
                 # Discord answered, but the session is gone. That happens once per session, so it needs no backoff.
@@ -164,6 +165,7 @@ class Shard:
                 retry = random.uniform(1.0, 5.0)
             else:
                 retry = self._backoff.delay()
+        if retry is not None:
             _log.info('Attempting a reconnect for shard ID %s in %.2fs', self.id, retry)
             await asyncio.sleep(retry)
 
@@ -196,7 +198,9 @@ class Shard:
                 self._queue_put(EventItem(EventType.close, self, e))
                 return
 
-        retry = self._backoff.delay()
+        retry = self._backoff.lost(self.ws)
+        if retry is None:
+            retry = self._backoff.delay()
         _log.error('Attempting a reconnect for shard ID %s in %.2fs', self.id, retry, exc_info=e)
         await asyncio.sleep(retry)
         self._request(EventType.reconnect, e)

@@ -162,6 +162,21 @@ def test_gateway():
     assert rules.receive(select()) == [Close(4006)]
 
 
+def test_another_gateway_session():
+    """Measured: it can't leave for the one that joined. Joining the same channel brings both events."""
+    p = Placement()
+
+    def ask(channel, session):
+        data = dict(guild_id=1, channel_id=channel, self_mute=False, self_deaf=False)
+        return [name for name, _ in p.update(data, session=session)]
+
+    assert ask(100, 'old') == [STATE, SERVER]
+    assert ask(None, 'new') == [] and p.channel == '100'
+    assert ask(100, 'new') == [STATE, SERVER] and p.session == 'new'
+    assert ask(100, 'new') == [STATE]
+    assert ask(None, 'new') == [STATE] and p.channel is None
+
+
 def test_measured_moves():
     """One bot's calls on the real Discord. See specs/discord-behaviour.md, Session ID, token and endpoint."""
     p = Placement()

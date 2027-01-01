@@ -2,7 +2,8 @@
 
 A bot joins a voice channel with `channel.connect()`. That returns a `VoiceClient`, which has `move_to()` and
 `disconnect()`. This folder checks what happens when a program uses those calls in unlucky ways: several tasks at once,
-a call that is cancelled halfway, a move during a join, or `Client.close()` in the middle of anything.
+a call that is cancelled halfway, a move during a join, a new gateway session, or `Client.close()` in the middle of
+anything.
 
 Behind a `VoiceClient` is a `VoiceConnectionState` (`discord/voice_state.py`). It works like this:
 
@@ -15,14 +16,14 @@ Behind a `VoiceClient` is a `VoiceConnectionState` (`discord/voice_state.py`). I
   second task, the *runner*, watches that websocket and reconnects when it closes.
 - The library allows one voice client per guild. The one it has is the *registered* client, and gets the events.
 
-This folder has a TLA+ model of that. It and the code show 24 bugs. All of them are fixed. TLA+ is a
+This folder has a TLA+ model of that. It and the code show 26 bugs. All of them are fixed. TLA+ is a
 language for describing a system as steps. The program TLC then tries every order in which the steps can happen.
 
 ## Bugs
 
 "The original library" and the line numbers are those of commit 64186693, which has the DAVE fixes. Lines are in
 `discord/voice_state.py` unless another file is named. Every fix comes with a section in `tests/test_voice_client.py` that
-has the name of the bug.
+has the name of the bug. The section for `kept` and `persist` is "A new gateway session".
 
 | Name | What goes wrong | Where | Trigger | Property broken | Config | Severity | Fixed |
 |---|---|---|---|---|---|---|---|
@@ -50,6 +51,8 @@ has the name of the bug.
 | `endpoint` | The client drops the server event it waits for as a repeated one, and uses an old token. The voice server rejects that, so the client leaves and joins again, or gives up with `reconnect=False`. | 470-479, 504-505 | the bot joins or moves, and Discord sends a server event without an endpoint first, then one with the same token and the endpoint from before | not modeled | none | low | yes |
 | `codes` | The client goes on joining after Discord has told it not to: without end while it reconnects, and up to five times in `connect()`. On an open connection it obeys the same codes. | 578-588, 868 | the voice server refuses a handshake with close code 4014, 4021 or 4022 | `HeedsRefusal` | `No_codes` | medium | yes |
 | `seqack` | The heartbeats of a new voice session acknowledge a message of the old one. | 767-768 | the bot moves or reconnects after it got a numbered message | not modeled | none | low | yes |
+| `kept` | The library forgets its voice clients when the gateway starts a new session. The bot stays out of voice, and nothing ends the old client. | `state.py:360`, 787 | Discord ends the gateway session of a bot in voice | `Vanishes` | `No_kept` | high | yes |
+| `persist` | A client that was moved gives up when its next connection fails, though `reconnect=True`. A client that wasn't moved goes on trying. | 686-696 | the voice server or the gateway can't be reached just after a move | `EndsForAReason` | `No_persist` | medium | yes |
 
 `codes` and `seqack` were found by comparing the library with Discord's documentation, `codes` in its
 [voice close codes](https://docs.discord.com/developers/topics/opcodes-and-status-codes.md) and `seqack` in its
@@ -65,7 +68,7 @@ The DAVE stack fixes the other half of `channel`: a move whose server event come
 
 ## Fixes
 
-The fixes rest on seven rules. Each covers several bugs.
+The fixes rest on eight rules. Each covers several bugs.
 
 1. **A client is closed once, and stays closed.** `disconnect()` marks the client before it waits for anything, and stops
    the connector as well as the runner. Afterwards nothing may join again. An event handler that was closing a websocket
@@ -111,16 +114,30 @@ The fixes rest on seven rules. Each covers several bugs.
    among them 4004 (authentication failed) and 4017 (encryption required), for which the documentation doesn't say
    whether to reconnect, and 1000, which it doesn't list. (`codes`) `_is_final` decides, in one place, for `connect()`,
    a reconnect and a move to a new voice server.
+8. **A new gateway session starts every client over** (`session_lost`, `new_session`). READY keeps the clients. Nothing that
+   the old session still owed a client can come any more, so it forgets what it asked for and what it was told, and counts
+   the events anew. It joins once Discord has sent the guild, and ends if the channel is gone. It never asks to leave before
+   that, because Discord ignores a leave by a session that didn't join. (`kept`) It goes to the channel of the latest
+   `move_to()` that still waits, or else to the last one it heard of. A waiting `connect()`, `move_to()` or `disconnect()`
+   goes on in the new session. While the gateway is away, only a `connect()` runs out of time: there can be no news for the
+   others. **A connection that fails ends the client only if a `connect()` waits for it, if Discord has refused the client
+   for good, or with `reconnect=False`.** (`persist`)
 
 `seqack` needs no rule: a new session starts without a sequence number, and only a resumed one keeps it. The library
 never resumes a voice session by itself.
 
-Three parts of the fixes have configs of their own, though the original library doesn't have these bugs. Other fixes
+Eight parts of the fixes have configs of their own, though the original library doesn't have these bugs. Other fixes
 would bring them in. `halves` is the count of the events. Without it, `move_to()` returns before the client has the new
 server, because `movestate` leaves the client connected during a move. A move during a join whose server event comes
 first would wait for another one, because `rejoin` doesn't ask again. `older` is the rule for events from before a
 leave. `wiped` is the count across a leave. If the count starts again at each leave, a server event that passed the
 leave is lost, and every later `move_to()` raises `TimeoutError`.
+
+The other five belong to `kept`. `anew` forgets what the old session owed. `deaf` ignores the state events of an old
+session, because Discord can still have the bot in voice there, and move it or end that. A state event has the ID of the
+gateway session that joined ([measured](../discord-behaviour.md#session-id-token-and-endpoint)). `outlast` is the wait
+without a timeout while the gateway is away. `target` is the channel of a waiting `move_to()`. `guild` holds the join back
+until the guild has come.
 
 ### What users notice
 
@@ -158,6 +175,18 @@ leave is lost, and every later `move_to()` raises `TimeoutError`.
   forever before.
 - `Client.close()` still tells Discord that the bot leaves, but doesn't wait for the answer.
 - The private `VoiceConnectionState._move_to` is gone.
+- After a new gateway session, the bot joins its channel again, as muted or deafened as it was. `guild.voice_client` stays
+  set. With `reconnect=False`, the client disconnects.
+- `connect()` goes on in a new session. Its timeout counts from the start. With `reconnect=False`, it raises
+  `ClientException` once the new session is there.
+- A `move_to()` between READY and the guild sends nothing. It changes the channel of the next join, and returns when the
+  client is connected there. While there is no gateway connection, it raises `ConnectionResetError`, as before.
+- `disconnect()` sends nothing and waits for no answer if the client hasn't joined in the new session yet.
+- A client that joins in a new session, or again after a lost connection, waits while the library may send nothing more on
+  this gateway connection (110 requests per minute). Before, the join waited behind the limit and could time out there. Each
+  new attempt then sent a leave and a join more. Requests to leave still wait behind the limit, and so do `disconnect()` and
+  `Client.close()` while a client reconnects. In a new session they send nothing, and return at once.
+- With `reconnect=True`, a client that was moved goes on trying if its connection fails. Before, it disconnected.
 
 In a join, a move and a `disconnect()`, a subclass of `VoiceClient` sees its methods called with the same arguments and
 in the same order as before (`test_a_subclass_sees_every_call`). Other `VoiceProtocol`s only get the changed `cleanup()`.
@@ -206,6 +235,13 @@ in the same order as before (`test_a_subclass_sees_every_call`). Other `VoicePro
   the server event of the next join passes the leave. Nothing in the events tells the two cases apart: after a voice
   server change, too, Discord's answer to a second request can arrive before the server event of the move.
   `NoFalseTimeout` leaves out exactly this case.
+- **A call that ends just after a new session can leave the bot shown in voice.** Discord may have the bot in voice in the
+  old session for a while, and ignores a leave by the new one. The bot is shown until Discord ends the old session.
+- **The wait for the send limit takes no place in line.** A client looks every 0.5 s whether it may send, and everything
+  that already waits goes first. At startup, the library asks for the members of each guild, if it's to cache them. A call
+  then comes back after about as many minutes as the shard has guilds, divided by 110.
+- **Leaving can undo a `move_to()`.** Take a client whose websocket has closed. It leaves and joins again while the answer to a
+  `move_to()` is on its way, so it joins the old channel. `WhereWanted` leaves out this case.
 - **Connecting again at once can fail.** If `disconnect()` comes while Discord hasn't answered a reconnect, or `connect()`
   is cancelled before Discord has answered it, the next client may get those answers. That attempt can fail or take
   longer. The one after it works (`test_connecting_while_a_reconnect_is_unanswered`).
@@ -235,68 +271,86 @@ in the same order as before (`test_a_subclass_sees_every_call`). Other `VoicePro
 | `KeepsRequest` | A join asks for the channel that `move_to()` chose since the client last left. |
 | `NoMissedAnswer` | A join that Discord has answered doesn't time out. |
 | `QuickExit` | `Client.close()` never waits out a timeout. |
+| `WaitsForGuild` | After a new session, a client doesn't join before Discord has sent the guild. |
+| `EndsForAReason` | With `reconnect=True`, a client only ends because of a call of the program, or because something in `Faults` ends it. Its configs have no kicks and no refusals. |
+| `WhereWanted` | In the end, the bot is in the channel that the last `connect()` or `move_to()` asked for, or the client is gone. A `move_to()` that raised doesn't count. The exception is under "Known limits". |
 | `CallsEnd` | Every call ends at some point. The exception is a `move_to()` without a timeout while its client lives. |
 | `Settles` | In the end, the registered client is connected to the channel Discord has the bot in, or there is none. |
 | `Vanishes` | In the end, a client that isn't registered is out of voice, with no task and no websocket. |
 
-The last three are about what must happen at some point, the others about what may never happen. `TypeOK` only checks the
+The last four are about what must happen at some point, the others about what may never happen. `TypeOK` only checks the
 model itself. Every other property fails in at least one config below.
 
 ## Configs
 
 | Config | What is fixed | Expected result | Different states | Time |
 |---|---|---|---|---|
-| `VoiceClientApi` | all fixed: 2 calls, 1 fault | passes | 341,542 | 42 min 10 s |
-| `ThreeCalls` | all fixed: 3 calls, no faults | passes | 224,104 | 25 min 36 s |
-| `TwoFaults` | all fixed: 1 call, 2 faults | passes | 31,420 | 1 min 9 s |
-| `NoReconnect` | all fixed: `connect(reconnect=False)`, 2 calls, 1 fault | passes | 154,358 | 21 min 43 s |
-| `NeverConnects` | all fixed: 2 calls, and errors that never stop. `Settles` is left out, since no client can connect then. | passes | 25,816 | 1 min 9 s |
-| `Safety22` | all fixed: 2 calls, 2 faults, without the last three properties | passes | 6,484,058 | 2 min 41 s |
-| `Safety31` | all fixed: 3 calls, 1 fault, without the last three | passes | 19,837,288 | 7 min 28 s |
-| `Safety32` | all fixed: 3 calls, 2 faults, without the last three, state event first | passes | 88,149,644 | 1 h 23 min |
-| `Safety40` | all fixed: 4 calls, no faults, without the last three | passes | 6,566,916 | 2 min 41 s |
-| `Safety41` | all fixed: 4 calls, 1 fault, without the last three, state event first | passes | 44,078,932 | 27 min 52 s |
-| `Moves50` | all fixed: 5 calls that connect or move, no faults, without the last three, state event first | passes | 5,419,049 | 1 min 49 s |
-| `ThreeClients` | all fixed: 3 clients, 3 calls, 1 fault, without the last three, state event first | passes | 8,879,562 | 3 min 33 s |
-| `AnyOrder22` | all fixed: 2 calls, 2 faults, events of different moves mixed, without the last three | passes | 8,169,530 | 3 min 27 s |
-| `AnyOrder40` | all fixed: 4 calls that connect or move, no faults, events of different moves mixed, without the last three | passes | 7,612,797 | 3 min 22 s |
-| `Passing21` | all fixed: 2 calls, 1 fault, server events can pass leaves | passes | 658,806 | 1 h 13 min |
-| `Passing22` | all fixed: 2 calls, 2 faults, server events can pass leaves, without the last three | passes | 33,734,740 | 25 min 49 s |
-| `Passing31` | all fixed: 3 calls, 1 fault, server events can pass leaves, without the last three | passes | 116,578,264 | 1 h 39 min |
-| `AsWritten` | nothing fixed: 2 calls, 1 fault | `NothingLeft` fails | 39 | 6 s |
-| `No_arrive` | all but `arrive` | `HonestMove` fails | 26,471 | 6 s |
-| `No_cancel` | all but `cancel` | `NothingLeft` fails | 39 | 6 s |
-| `No_clock` | all but `clock` | `CallsEnd` fails | 24,637 | 36 s |
-| `No_codes` | all but `codes` | `HeedsRefusal` fails | 29,992 | 6 s |
-| `No_early` | all but `early` | `NoMissedAnswer` fails | 2,851 | 6 s |
-| `No_evict` | all but `evict` | `NoEviction` fails | 249 | 6 s |
-| `No_force` | all but `force` | `FullDisconnect` fails | 43 | 6 s |
-| `No_force_Vanishes` | all but `force` | `Vanishes` fails | 347,902 | 28 s |
-| `No_gone` | all but `gone` | `CallsEnd` fails | 340,630 | 44 s |
-| `No_gone_Zombie` | all but `gone` | `StaysEnded` fails | 319 | 6 s |
-| `No_halves` | all but `halves`: 2 calls, no faults | `HonestMove` fails | 3,729 | 6 s |
-| `No_halves_Join` | all but `halves` | `NoMissedAnswer` fails | 25,669 | 6 s |
-| `No_handler` | all but `handler` | `StaysEnded` fails | 1,471 | 6 s |
-| `No_joining` | all but `joining` | `StaysEnded` fails | 71 | 6 s |
-| `No_late` | all but `late` | `Settles` fails | 10,545 | 6 s |
-| `No_movestate` | all but `movestate` | `Settles` fails | 318,602 | 27 s |
-| `No_older` | all but `older` | `KeepsRequest` fails | 120,299 | 9 s |
-| `No_oldpython` | all but `oldpython` | `NothingLeft` fails | 590 | 6 s |
-| `No_pending` | all but `pending` | `HonestMove` fails | 3,338 | 6 s |
-| `No_rejoin` | all but `rejoin` | `KeepsMoves` fails | 354 | 6 s |
-| `No_rejoin_Endless` | all but `rejoin` | `Settles` fails | 15,205 | 7 s |
-| `No_restart` | all but `restart` | `NoFalseCancel` fails | 3,287 | 6 s |
-| `No_shutdown` | all but `shutdown` | `QuickExit` fails | 486 | 6 s |
-| `No_silent` | all but `silent` | `HonestMove` fails | 246 | 6 s |
-| `No_stale` | all but `stale` | `NoStaleKick` fails | 18,131 | 6 s |
-| `No_swallow` | all but `swallow` | `CancelArrives` fails | 740 | 6 s |
-| `No_wiped` | all but `wiped`, server events can pass leaves | `NoFalseTimeout` fails | 263,364 | 10 s |
+| `VoiceClientApi` | all fixed: 2 calls, 1 fault | passes | 371,426 | 37 min 38 s |
+| `ThreeCalls` | all fixed: 3 calls, no faults | passes | 244,216 | 19 min 41 s |
+| `TwoFaults` | all fixed: 1 call, 2 faults | passes | 43,132 | 2 min 6 s |
+| `NoReconnect` | all fixed: `connect(reconnect=False)`, 2 calls, 1 fault | passes | 161,290 | 13 min 42 s |
+| `NeverConnects` | all fixed: 2 calls, and errors that never stop. `Settles` is left out, since no client can connect then. | passes | 27,792 | 1 min 10 s |
+| `Safety22` | all fixed: 2 calls, 2 faults, without `CallsEnd`, `Settles` and `Vanishes` | passes | 7,458,168 | 2 min 26 s |
+| `Safety31` | all fixed: 3 calls, 1 fault, without those three | passes | 22,876,728 | 7 min 18 s |
+| `Safety32` | all fixed: 3 calls, 2 faults, without those three, state event first | passes | 104,473,026 | 32 min 34 s |
+| `Safety40` | all fixed: 4 calls, no faults, without those three | passes | 7,501,234 | 2 min 18 s |
+| `Safety41` | all fixed: 4 calls, 1 fault, without those three, state event first | passes | 51,202,598 | 10 min 13 s |
+| `Moves50` | all fixed: 5 calls that connect or move, no faults, without those three, state event first | passes | 6,088,553 | 2 min 2 s |
+| `ThreeClients` | all fixed: 3 clients, 3 calls, 1 fault, without those three, state event first | passes | 10,123,740 | 3 min 41 s |
+| `AnyOrder22` | all fixed: 2 calls, 2 faults, events of different moves mixed, without those three | passes | 9,499,862 | 3 min 12 s |
+| `AnyOrder40` | all fixed: 4 calls that connect or move, no faults, events of different moves mixed, without those three | passes | 9,848,061 | 2 min 47 s |
+| `Passing21` | all fixed: 2 calls, 1 fault, server events can pass leaves | passes | 717,166 | 1 h 12 min |
+| `Passing22` | all fixed: 2 calls, 2 faults, server events can pass leaves, without those three | passes | 70,197,628 | 14 min 17 s |
+| `Passing31` | all fixed: 3 calls, 1 fault, server events can pass leaves, without those three | passes | 510,952,812 | 2 h 57 min |
+| `Session21` | all fixed: 2 calls, a new gateway session at any moment | passes | 181,514 | 17 min 19 s |
+| `Session22` | all fixed: 2 calls, and 2 of these: a new session, a closed websocket, a mute, a slow send | passes | 1,642,902 | 1 h 48 min |
+| `Session22All` | all fixed: 2 calls, 2 faults of any kind, new sessions among them, without those three | passes | 10,535,426 | 3 min 3 s |
+| `SessionPassing` | all fixed: 2 calls, and 2 of these: a new session, a closed websocket, a move, a new voice server. Server events can pass leaves. Without those three | passes | 69,273,156 | 19 min 30 s |
+| `SessionNoReconnect` | all fixed: `connect(reconnect=False)`, 2 calls, 2 faults of any kind, without those three | passes | 2,782,106 | 1 min 2 s |
+| `Session31` | all fixed: 3 calls, a new session, without those three | passes | 9,365,286 | 2 min 26 s |
+| `Session32` | all fixed: 3 calls, 2 faults as in `Session22`, without those three | passes | 96,159,716 | 33 min 59 s |
+| `AsWritten` | nothing fixed: 2 calls, 1 fault | `NothingLeft` fails | 25 | 9 s |
+| `No_anew` | all but `anew`: 2 calls, 2 faults | `NoFalseTimeout` fails | 447,241 | 18 s |
+| `No_arrive` | all but `arrive` | `HonestMove` fails | 28,776 | 12 s |
+| `No_cancel` | all but `cancel` | `NothingLeft` fails | 25 | 9 s |
+| `No_clock` | all but `clock` | `CallsEnd` fails | 26,477 | 1 min 37 s |
+| `No_codes` | all but `codes` | `HeedsRefusal` fails | 39,255 | 12 s |
+| `No_deaf` | all but `deaf`: 1 call, 2 faults | `NoStaleKick` fails | 5,588 | 6 s |
+| `No_early` | all but `early` | `NoMissedAnswer` fails | 2,393 | 9 s |
+| `No_evict` | all but `evict` | `NoEviction` fails | 205 | 9 s |
+| `No_force` | all but `force` | `FullDisconnect` fails | 27 | 12 s |
+| `No_force_Vanishes` | all but `force` | `Vanishes` fails | 378,246 | 1 min 37 s |
+| `No_gone` | all but `gone` | `CallsEnd` fails | 365,146 | 2 min 11 s |
+| `No_gone_Zombie` | all but `gone` | `StaysEnded` fails | 232 | 7 s |
+| `No_guild` | all but `guild`: 1 call, a new session | `WaitsForGuild` fails | 144 | 6 s |
+| `No_halves` | all but `halves`: 2 calls, no faults | `HonestMove` fails | 3,453 | 6 s |
+| `No_halves_Join` | all but `halves` | `NoMissedAnswer` fails | 25,493 | 7 s |
+| `No_handler` | all but `handler` | `StaysEnded` fails | 1,322 | 7 s |
+| `No_joining` | all but `joining` | `StaysEnded` fails | 43 | 6 s |
+| `No_kept` | all but `kept`: 1 call, a new session | `Vanishes` fails | 2,572 | 6 s |
+| `No_late` | all but `late` | `Settles` fails | 13,145 | 18 s |
+| `No_movestate` | all but `movestate` | `Settles` fails | 347,350 | 1 min 23 s |
+| `No_older` | all but `older` | `KeepsRequest` fails | 124,696 | 15 s |
+| `No_oldpython` | all but `oldpython` | `NothingLeft` fails | 201 | 5 s |
+| `No_outlast` | all but `outlast`: 1 call, a new session | `EndsForAReason` fails | 1,404 | 5 s |
+| `No_pending` | all but `pending` | `HonestMove` fails | 2,739 | 6 s |
+| `No_persist` | all but `persist`: 2 calls, a new session | `EndsForAReason` fails | 138,909 | 11 s |
+| `No_rejoin` | all but `rejoin` | `KeepsMoves` fails | 348 | 7 s |
+| `No_rejoin_Endless` | all but `rejoin` | `Settles` fails | 42,257 | 16 s |
+| `No_restart` | all but `restart` | `NoFalseCancel` fails | 5,023 | 6 s |
+| `No_shutdown` | all but `shutdown` | `QuickExit` fails | 328 | 6 s |
+| `No_silent` | all but `silent` | `HonestMove` fails | 131 | 5 s |
+| `No_stale` | all but `stale` | `NoStaleKick` fails | 20,798 | 7 s |
+| `No_swallow` | all but `swallow` | `CancelArrives` fails | 357 | 7 s |
+| `No_target` | all but `target`: 2 calls, a new session | `WhereWanted` fails | 185,738 | 30 s |
+| `No_wiped` | all but `wiped`, server events can pass leaves | `NoFalseTimeout` fails | 275,506 | 20 s |
 
-All gave the expected result, on a shared PC with 4 workers and `-lncheck final`. Where a property fails, TLC stops early,
-and the number of states varies a little between runs. Every bug's config leaves out that one fix only.
+All gave the expected result, on a shared PC with 2 to 7 workers and `-lncheck final`. Where a property fails, TLC stops early,
+and the number of states varies a little between runs. Every bug's config leaves out that one fix only. `Session22` was run as
+five configs at the same time, one for each of its `PROPERTIES`. The time is that of the longest.
 
-`Safety22` takes every step of the model at least once. In `AsWritten` without properties, four steps never happen: three
-exist only with the fixes, and one needs two faults.
+`Session22All` takes every step of the model at least once. In `AsWritten` without properties, four steps never happen, besides
+those of a new gateway session: three exist only with the fixes, and one needs two faults.
 
 ## Commands
 
@@ -314,10 +368,11 @@ end.
 (`tests/fakes`): `Client`, `Guild` and everything in `voice_state.py` is the real code. Time passes by
 itself, so a timeout of 30 s takes no time.
 
-- 347 tests pass on Python 3.14, and one is skipped, because it's about `asyncio.wait_for` before 3.12. On 3.10, all 348
+- 449 tests pass on Python 3.14, and one is skipped, because it's about `asyncio.wait_for` before 3.12. On 3.10, all 450
   pass.
 - With one piece of the fixes removed, some test fails, for each of 114 pieces in `discord/`. Two of them, which put
-  `asyncio.wait_for` back, are only noticed before Python 3.12.
+  `asyncio.wait_for` back, are only noticed before Python 3.12. The same goes for 63 pieces of the fixes for `kept` and
+  `persist`, together with `tests/test_voice_new_session.py`.
 
 ## What the model covers
 
@@ -330,6 +385,12 @@ These can go wrong: a moderator kicks, moves or mutes the bot; the voice server 
 voice server rejects a handshake, with or without a code that forbids reconnecting, or can't be reached; the gateway
 can't send; Discord ignores a join or a move; a send returns only after the answer has come. Discord may or may not
 close the old websocket after a move.
+
+A new gateway session (`SessionEnds`) can come at any moment. The events on their way are lost, and the voice websocket
+closes or stays open. The library first sends into nothing (`silent`), then notices (`away`). READY and the guild come
+one after the other. The channel can be gone by then. Discord may have the bot in voice in the old session for longer,
+where somebody can move it (`ghost`). `VoiceSessions.tla` in [`ready-chunking`](../ready-chunking/README.md) has several
+guilds and shards, and a call is one step there.
 
 `Order` says in which order the two events of a join or a move can arrive: `"state"` first, `"either"` one first,
 `"any"`, where those of two moves can also mix, or `"pass"`, where a server event can also arrive before the state event
@@ -344,7 +405,8 @@ and none, and broke `HonestMove` only with three calls and two faults, or five c
 pass at both of those now, the five calls being joins and moves only, and with four calls and one fault. `Safety32`,
 `Safety41`, `Moves50` and `ThreeClients` only have the state event first (`Order = "state"`), because the other orders
 multiply the states. Not tried: other orders at those sizes, four calls with two faults, five calls with faults or with
-`disconnect()` or `close()`, and the last three properties beyond the first five configs and `Passing21`.
+`disconnect()` or `close()`, and `CallsEnd`, `Settles` and `Vanishes` beyond the first five configs, `Passing21`,
+`Session21` and `Session22`. New sessions were only tried with the bounds in the table.
 
 ## Assumptions TLC doesn't check
 
@@ -364,6 +426,20 @@ multiply the states. Not tried: other orders at those sizes, four calls with two
   on their way.
 - What can go on does go on, and a handshake that stays possible works in the end. Nothing forces a call or a fault.
 
+- The library notices that the gateway is gone before anything times out. If it takes longer, a `connect()` ends with
+  `TimeoutError`, and every other client tries again.
+- If a new session joins while Discord still has the bot in voice in the old one, Discord names a voice server, as for any
+  join. The end of the old session then brings nothing. A leave by the new session does nothing, either. All three were
+  [measured](../discord-behaviour.md#when-the-gateway-session-ends), the first two for the same channel and for another one.
+- The state events of an old session have its ID, also when somebody moves the bot in that session after the new one began.
+  The ID was measured for moves, leaves and kicks, but not in that moment.
+- What the library sends gets to Discord before a timeout, unless the gateway is away. On the real Discord, the library
+  sends at most 110 requests per minute on one connection. A join in a new session or after a lost voice connection waits
+  until it may send, so its timeout doesn't run meanwhile. `test_many_calls_come_back_despite_the_send_limit` and
+  `test_a_reconnecting_call_waits_for_the_send_limit_outside_of_its_timeout` test that. The model has no send limit.
+- In the model, `hold` keeps such a join from failing while the gateway is away. After a lost voice connection, the code
+  tries the join and fails, and then leaves again.
+
 ## Looked like bugs, but aren't
 
 - **A client that reconnects forever.** Each attempt can use the token of a server event from before the last leave, and
@@ -380,6 +456,5 @@ multiply the states. Not tried: other orders at those sizes, four calls with two
 - What makes an open websocket close, and which close codes the runner reconnects for. The tests of `codes` check each code, on
   an open connection and in a handshake.
 - `connect()` while `Client.close()` runs, and `Client.close()` called twice.
-- Channels that aren't cached, changing the guild or deleting the channel, and a gateway that reconnects with a new
-  session.
-- Several guilds. They share nothing but the gateway and its rate limit.
+- Channels that aren't cached, changing the guild, and deleting the channel other than between two sessions.
+- Several guilds. They share nothing but the gateway and its rate limit. `VoiceSessions.tla` has several.

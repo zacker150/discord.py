@@ -5,6 +5,7 @@ Discord is `Call` of tests/fakes. The sections have the names of the bugs in spe
 
 import asyncio
 import collections
+import contextlib
 import copy
 import gc
 import itertools
@@ -27,6 +28,7 @@ from discord import ClientException, ConnectionClosed, VoiceClient, VoiceProtoco
 from discord.backoff import ExponentialBackoff
 from discord.gateway import DiscordVoiceWebSocket, VoiceKeepAliveHandler
 from discord.voice_state import ConnectionFlowState, SocketReader, VoiceConnectionState
+from fakes import payloads
 from fakes.clock import fake_clock, settle, until
 from fakes.voice import CONNECT, HELLO, SERVER, STATE, Call, Frame, Link, VoiceRules
 
@@ -43,6 +45,8 @@ class Discord(Call):
         self.full = False  # The channels are full for the bot. Moderators can still move it.
         # The voice server hangs up when the bot leaves or is moved. Otherwise the library hears of that first.
         self.closes_sockets = True
+        self.away = None  # What the gateway does with requests between two sessions: 'refuses' or 'swallows' them.
+        self.refused = 0  # Requests.
         self.told = 0  # The voice server of the channel that the client was last told of.
         self._servers = []  # The same for the state events that are on their way.
         self._allocations = {}  # Of each voice server that Discord has named.
@@ -53,6 +57,8 @@ class Discord(Call):
         def update_place(data, **options):
             if not self.closes_sockets:
                 self.place.link = None
+            if 'requested' not in options:
+                options['session'] = self.session_id
             return update(data, **{'full': self.full, **options})
 
         self.place.update = update_place
@@ -92,6 +98,8 @@ class Discord(Call):
 
     def _unaware(self):
         """The news of a move, or of having left voice, is still on its way to the client."""
+        if self.away:
+            return True  # It hasn't heard of the end of the session yet.
         if self.channel is None:
             return (STATE, None) in [(name, data.get('channel_id')) for name, data in self.pending]
         news = (SERVER, self.place.token, self.place.endpoint)
@@ -133,6 +141,43 @@ class Discord(Call):
         for _ in range(count):
             self.arrive(self.pending[0])
         await settle()
+
+    async def voice_state(self, *args):
+        if self.away == 'refuses':
+            self.refused += 1
+            raise ConnectionResetError('gateway unavailable')
+        if self.away == 'swallows':
+            await settle()  # The client notices only later.
+        else:
+            await super().voice_state(*args)
+
+    def lose_session(self, *, away='refuses', knows=True):
+        """The gateway session is over. If Discord doesn't know yet, it keeps the bot in voice."""
+        self.pending.clear()  # The answers belong to that session.
+        self._servers.clear()
+        self.away, self.open = away, away == 'swallows'
+        if knows:
+            self.place.drop()
+
+    def ready(self):
+        """The client logs in again."""
+        self.away, self.open = None, True
+        self.session_id = f'after {self.session_id}'
+        self.client._ready = asyncio.Event()  # As after start()
+        guild = {'id': self.place.guild, 'unavailable': True}
+        self.client._connection.parse_ready({'user': payloads.user(self.place.user), 'guilds': [guild]})
+
+    def create(self, channels=(A, B)):
+        """Discord sends the guild of the new session."""
+        data = payloads.guild(
+            self.place.guild,
+            members=[payloads.member(self.place.user)],
+            channels=[payloads.channel(id, type=2, bitrate=64000, user_limit=0) for id in channels],
+        )
+        voice_states = [self.place.state] if self.channel is not None else []
+        self.client._connection.parse_guild_create({**data, 'unavailable': False, 'voice_states': voice_states})
+        self.guild = self.client.get_guild(int(self.place.guild))
+        self.a, self.b = self.guild.get_channel(A), self.guild.get_channel(B)
 
     def move(self, channel_id):
         """A moderator moves the bot."""
@@ -2662,3 +2707,579 @@ async def test_random_programs(seed):
         if discord.registered:
             await discord.registered.disconnect(force=True)
         await nothing_left(discord)
+
+
+# --- A new gateway session ------------------------------------------------------
+#
+# Discord takes the bot out of voice when a gateway session ends. The next session doesn't say so, and nothing that the old
+# one still owed the client ever comes.
+
+DURING = pytest.mark.parametrize('away', ['refuses', 'swallows'])
+KNOWS = pytest.mark.parametrize('knows', [True, False], ids=['known', 'unknown'])
+
+
+async def end_session(discord, away='refuses', knows=True, pause=0.0):
+    discord.lose_session(away=away, knows=knows)
+    await asyncio.sleep(min(pause, 3))
+    discord.away, discord.open = 'refuses', False  # By now the client has noticed that the connection is gone.
+    await asyncio.sleep(max(pause - 3, 0))
+    await settle()
+
+
+async def replace_session(discord, away='refuses', knows=True, pause=0.0):
+    await end_session(discord, away, knows, pause)
+    discord.ready()
+    await asyncio.sleep(pause)
+    discord.create()
+
+
+async def works(discord, vc, channel_id):
+    """`vc` is back in that channel for good. It can move, and it notices a kick."""
+    await soon(lambda: discord.served(vc), 300)
+    assert vc.channel.id == discord.channel == channel_id
+    assert vc.channel is discord.guild.get_channel(channel_id) and discord.registered is vc
+    await quiet(discord)
+    events = vc._connection._events
+    assert (events.balance, events.leaves) == (0, [])
+    assert len(voice_tasks()) == 1
+    await moves_work(discord, vc)
+    discord.kick()
+    await nothing_left(discord)
+    again = await discord.a.connect(timeout=5)
+    assert discord.served(again)
+
+
+@KNOWS
+@DURING
+@pytest.mark.parametrize('pause', [0, 3])
+@fake_clock
+async def test_a_new_session_anywhere_in_a_join(away, knows, pause):
+    for count in range(0, 40, 1 if not pause else 3):
+        async with Discord(latency=0) as discord:
+            joining = asyncio.ensure_future(discord.a.connect(timeout=30))
+            await turns(count)
+            await replace_session(discord, away, knows, pause)
+            error = await outcome(joining)
+            if discord.refused:
+                assert isinstance(error, ConnectionResetError)  # The join was never sent.
+                await nothing_left(discord)
+                continue
+            assert error is None
+            await works(discord, discord.registered, A)
+
+
+@KNOWS
+@DURING
+@pytest.mark.parametrize('pause', [0, 60])
+@fake_clock
+async def test_a_new_session_anywhere_in_a_move(away, knows, pause):
+    for count in range(0, 40, 1 if not pause else 3):
+        async with Discord(latency=0) as discord:
+            vc = await discord.a.connect(timeout=5)
+            moving = asyncio.ensure_future(outcome(vc.move_to(discord.b, timeout=300)))
+            await turns(count)
+            await end_session(discord, away, knows, pause)
+            done = moving.done()
+            discord.ready()
+            await asyncio.sleep(pause)
+            discord.create()
+            error = await moving
+            if discord.refused:
+                assert isinstance(error, ConnectionResetError)
+                await works(discord, vc, A)
+                continue
+            assert error is None and (done or discord.served(vc))
+            await works(discord, vc, B)
+
+
+@KNOWS
+@DURING
+@pytest.mark.parametrize('pause', [0, 60])
+@fake_clock
+async def test_a_new_session_anywhere_in_a_leave(away, knows, pause):
+    for count in range(0, 20, 1 if not pause else 3):
+        async with Discord(latency=0) as discord:
+            vc = await discord.a.connect(timeout=5)
+            discord.gates['sent'].clear()  # The send takes a moment.
+            leaving = asyncio.ensure_future(vc.disconnect())
+            await turns(count)
+            discord.gates['sent'].set()
+            await turns(2)
+            await replace_session(discord, away, knows, pause)
+            await leaving
+            await quiet(discord)
+            assert discord.registered is None and not voice_tasks()
+            if not knows:
+                discord.lose_session()  # A leave that was never sent leaves the bot shown in voice until then.
+                discord.ready()
+                discord.create()
+            again = await discord.a.connect(timeout=5)
+            await works(discord, again, A)
+
+
+@KNOWS
+@DURING
+@pytest.mark.parametrize('pause', [0, 60])
+@pytest.mark.parametrize('code', [4006, 4014, 4015])
+@fake_clock
+async def test_a_new_session_anywhere_in_a_reconnect(away, knows, pause, code):
+    steps = [n / 50 for n in range(6)] + [n / 7 for n in range(1, 20, 1 if not pause else 4)]
+    for wait in steps:
+        async with Discord() as discord:
+            vc = await discord.a.connect(timeout=30)
+            discord.link.end(code)
+            await asyncio.sleep(wait)
+            await replace_session(discord, away, knows, pause)
+            await works(discord, vc, A)
+
+
+@DURING
+@pytest.mark.parametrize('pause', [0, 60])
+@pytest.mark.parametrize('first', ['state', 'server'])
+@fake_clock
+async def test_a_new_session_while_a_client_follows_a_move(away, pause, first):
+    """It goes to the last channel that it heard of."""
+    for count in range(0, 40, 1 if not pause else 3):
+        async with Discord(latency=0) as discord:
+            vc = await discord.a.connect(timeout=30)
+            discord.place.state_first = first == 'state'
+            discord.move(B)
+            await turns(count)
+            await end_session(discord, away, pause=pause)
+            channel = vc.channel.id
+            discord.ready()
+            discord.create()
+            await works(discord, vc, channel)
+
+
+@pytest.mark.parametrize('code', [4014, 4022])
+@pytest.mark.parametrize('client', ['joins', 'reconnects', 'follows'])
+@fake_clock
+async def test_a_new_session_during_the_wait_for_a_move(client, code):
+    """The voice server refuses the client, because the session is over, which the gateway hears of much later."""
+    async with Discord() as discord:
+        if client == 'joins':
+            discord.plan.append(code)
+            joining = asyncio.ensure_future(discord.a.connect(timeout=30))
+        else:
+            vc = await discord.a.connect(timeout=30)
+            discord.plan.append(code)
+            if client == 'follows':
+                discord.move(B)
+            else:
+                discord.link.end(4006)
+        await soon(lambda: len(discord.links) == (1 if client == 'joins' else 2) and discord.links[-1].ended.is_set(), 10)
+        await settle()
+        discord.lose_session()
+        # Without the gateway, a call waits for as long as it takes, and connect() until its timeout.
+        await asyncio.sleep(20 if client == 'joins' else 100)
+        discord.ready()
+        await asyncio.sleep(5 if client == 'joins' else 100)
+        discord.create()
+        if client == 'joins':
+            assert await outcome(joining) is None
+            vc = discord.registered
+        await works(discord, vc, B if client == 'follows' else A)
+
+
+@pytest.mark.parametrize('during', ['away', 'before the guild'])
+@fake_clock
+async def test_connect_times_out_without_the_gateway(during):
+    async with Discord() as discord:
+        discord.hold = True
+        started = asyncio.get_running_loop().time()
+        joining = asyncio.ensure_future(outcome(discord.a.connect(timeout=10)))
+        await asyncio.sleep(3)
+        discord.lose_session()
+        await asyncio.sleep(3)
+        if during == 'before the guild':
+            discord.ready()
+        assert isinstance(await joining, asyncio.TimeoutError)
+        assert asyncio.get_running_loop().time() - started == pytest.approx(10, abs=0.1)
+        await nothing_left(discord)
+
+
+@fake_clock
+async def test_the_gateway_goes_away_between_two_attempts():
+    async with Discord() as discord:
+        discord.plan.append(4006)
+        joining = asyncio.ensure_future(outcome(discord.a.connect(timeout=30)))
+        await soon(lambda: len(discord.ops) == 2)  # It has left, and waits for a second.
+        discord.away, discord.open = 'refuses', False
+        await asyncio.sleep(3)
+        assert not joining.done() and not discord.refused
+        discord.away, discord.open = None, True  # The same session
+        assert await joining is None
+        assert discord.served(discord.registered)
+
+
+@pytest.mark.parametrize('reconnect, error', [(True, asyncio.TimeoutError), (False, ConnectionClosed)])
+@fake_clock
+async def test_a_refusal_without_the_gateway(reconnect, error):
+    """4014 can be how the voice server tells that the gateway session is over. A new one would take the client back."""
+    async with Discord() as discord:
+        discord.plan.append(4014)
+        joining = asyncio.ensure_future(outcome(discord.a.connect(timeout=10, reconnect=reconnect)))
+        await soon(lambda: discord.links and discord.links[-1].ended.is_set())
+        discord.lose_session()
+        assert isinstance(await joining, error)
+        await nothing_left(discord)
+
+
+@fake_clock
+async def test_a_client_that_was_moved_while_reconnecting_waits_for_the_gateway():
+    async with Discord() as discord:
+        vc = await discord.a.connect(timeout=5)
+        discord.gates['open'].clear()
+        discord.link.end(4006)
+        await soon(lambda: vc._connection.state is ConnectionFlowState.got_both_voice_updates, 10)
+        discord.move(B)
+        await quiet(discord)
+        discord.lose_session()
+        await asyncio.sleep(60)
+        discord.gates['open'].set()
+        assert discord.registered is vc
+        discord.ready()
+        discord.create()
+        await works(discord, vc, B)
+
+
+@pytest.mark.parametrize('gateway', ['works', 'is silent'])
+@pytest.mark.parametrize('was', ['reconnecting', 'joining again'])
+@fake_clock
+async def test_a_client_that_was_moved_keeps_trying(gateway, was):
+    """No connect() waits for it, so nothing ends it but a refusal, as when it reconnects."""
+    async with Discord() as discord:
+        vc = await discord.a.connect(timeout=2)
+        discord.gates['open'].clear()
+        if was == 'reconnecting':
+            discord.link.end(4006)
+        else:
+            await replace_session(discord)
+        await soon(lambda: vc._connection.state is ConnectionFlowState.got_both_voice_updates, 10)
+        discord.move(B)
+        await quiet(discord)
+        if gateway == 'is silent':
+            discord.lose_session(away='swallows')
+        await asyncio.sleep(3)
+        assert discord.registered is vc
+        discord.gates['open'].set()
+        if gateway == 'is silent':
+            discord.away, discord.open = 'refuses', False
+            discord.ready()
+            discord.create()
+        await works(discord, vc, B)
+
+
+@pytest.mark.parametrize('code', [4014, 4021, 4022])
+@fake_clock
+async def test_a_client_that_was_moved_heeds_a_refusal(code):
+    async with Discord() as discord:
+        vc = await discord.a.connect(timeout=2)
+        discord.gates['open'].clear()
+        discord.link.end(4006)
+        await soon(lambda: vc._connection.state is ConnectionFlowState.got_both_voice_updates, 10)
+        discord.move(B)
+        await quiet(discord)
+        discord.plan.append(code)
+        discord.gates['open'].set()
+        await soon(lambda: discord.registered is None, 10)
+        await nothing_left(discord)
+
+
+@fake_clock
+async def test_a_client_without_reconnect_that_was_moved_tries_once():
+    async with Discord() as discord:
+        await discord.a.connect(timeout=2, reconnect=False)
+        discord.gates['udp'].clear()
+        discord.place.state_first = False
+        discord.hold = True
+        discord.move(B)
+        await discord.deliver()
+        await soon(lambda: len(discord.links) == 2 and discord.links[-1].authenticated)
+        await discord.deliver()
+        discord.hold = False
+        await soon(lambda: discord.registered is None, 10)
+        discord.gates['udp'].set()
+        await nothing_left(discord)
+
+
+@pytest.mark.parametrize('when', ['away', 'before the guild', 'with the guild'])
+@fake_clock
+async def test_moving_between_two_sessions(when):
+    async with Discord() as discord:
+        vc = await discord.a.connect(timeout=5)
+        discord.lose_session()
+        if when == 'away':
+            # It can't be sent, and the program hears that.
+            assert isinstance(await outcome(vc.move_to(discord.b)), ConnectionResetError)
+        discord.ready()
+        assert not vc.is_connected()
+        sent = len(discord.ops)
+        if when == 'with the guild':
+            discord.create()
+        moving = asyncio.ensure_future(outcome(vc.move_to(discord.b) if when != 'away' else asyncio.sleep(0)))
+        await asyncio.sleep(0 if when == 'with the guild' else 3)
+        if when != 'with the guild':
+            assert len(discord.ops) == sent
+            discord.create()
+        assert await moving is None
+        await works(discord, vc, A if when == 'away' else B)
+
+
+@fake_clock
+async def test_only_a_move_that_still_waits_counts():
+    async with Discord() as discord:
+        vc = await discord.a.connect(timeout=5)
+        discord.full = True
+        first = asyncio.ensure_future(outcome(vc.move_to(discord.b, timeout=None)))
+        await asyncio.sleep(1)
+        assert isinstance(await outcome(vc.move_to(discord.b, timeout=1)), asyncio.TimeoutError)
+        discord.full = False
+        await replace_session(discord)
+        await soon(lambda: discord.served(vc), 10)
+        assert vc.channel.id == A and not first.done()
+        sent = len(discord.ops)
+        await vc.move_to(discord.a)  # It's there, and no move is on its way any more.
+        assert len(discord.ops) == sent
+        await vc.disconnect()
+        assert isinstance(await first, ClientException)
+
+
+@fake_clock
+async def test_an_earlier_move_ends_while_a_later_one_waits():
+    async with Discord() as discord:
+        vc = await discord.a.connect(timeout=5)
+        discord.full = True
+        first = asyncio.ensure_future(outcome(vc.move_to(discord.b, timeout=1)))
+        await asyncio.sleep(0.5)
+        second = asyncio.ensure_future(outcome(vc.move_to(discord.b, timeout=100)))
+        assert isinstance(await first, asyncio.TimeoutError)
+        discord.full = False
+        await replace_session(discord)
+        assert await second is None
+        await works(discord, vc, B)
+
+
+@fake_clock
+async def test_a_client_joins_once_when_its_guild_comes_late():
+    """The wait doesn't count for the timeout of the connection. Otherwise, the client would leave and start again."""
+    async with Discord() as discord:
+        vc = await discord.a.connect(timeout=5)
+        discord.lose_session()
+        discord.ready()
+        sent = len(discord.ops)
+        await asyncio.sleep(60)
+        discord.create()
+        await soon(lambda: discord.served(vc), 0.5)
+        assert len(discord.ops) == sent + 1
+        await works(discord, vc, A)
+
+
+@pytest.mark.parametrize('code', [4014, 4021, 4022])
+@fake_clock
+async def test_a_refusal_in_the_new_session(code):
+    async with Discord() as discord:
+        await discord.a.connect(timeout=5)
+        discord.plan.append(code)
+        sent = len(discord.ops)
+        await replace_session(discord)
+        await soon(lambda: discord.registered is None, 10)
+        await nothing_left(discord)
+        assert len(discord.ops) == sent + 2  # A join and a leave
+
+
+@pytest.mark.parametrize('knows', [True, False], ids=['known', 'unknown'])
+@pytest.mark.parametrize('was', ['connected', 'reconnecting'])
+@fake_clock
+async def test_a_kick_while_joining_in_a_new_session(was, knows):
+    async with Discord() as discord:
+        vc = await discord.a.connect(timeout=5)
+        discord.gates['open'].clear()
+        if was == 'reconnecting':
+            # Discord never confirms this leave.
+            discord.link.end(4006)
+            await soon(lambda: len(discord.ops) == 3, 10)
+            assert vc._connection._expecting_disconnect
+        await replace_session(discord, knows=knows)
+        await soon(lambda: vc._connection.state is ConnectionFlowState.got_both_voice_updates, 10)
+        discord.kick()
+        await soon(lambda: discord.registered is None, 10)
+        discord.gates['open'].set()
+        await nothing_left(discord)
+
+
+@fake_clock
+async def test_what_the_old_session_owed_does_not_count():
+    """The answers to a leave and to a join get lost. A later kick isn't taken for one of them."""
+    async with Discord() as discord:
+        vc = await discord.a.connect(timeout=5)
+        discord.link.end(4006)
+        await soon(lambda: len(discord.ops) == 3, 10)
+        assert vc._connection._events.leaves and vc._connection._expecting_disconnect
+        await replace_session(discord)
+        await works(discord, vc, A)
+
+
+@contextlib.contextmanager
+def closing_slowly():
+    """Closing a voice websocket takes until the event is set."""
+    closing, close = asyncio.Event(), DiscordVoiceWebSocket.close
+
+    async def slow_close(self, *args, **kwargs):
+        await closing.wait()
+        await close(self, *args, **kwargs)
+
+    with patch.object(DiscordVoiceWebSocket, 'close', slow_close):
+        yield closing
+
+
+@fake_clock
+async def test_a_client_without_reconnect_ends_after_a_move():
+    """The handler of the move goes on after the session was replaced. The client has a runner then, and no connector."""
+    async with Discord() as discord:
+        vc = await discord.a.connect(timeout=30, reconnect=False)
+        discord.gates['udp'].clear()
+        discord.place.state_first = False
+        discord.hold = True
+        discord.move(B)
+        await discord.deliver()
+        await soon(lambda: len(discord.links) == 2 and discord.links[-1].authenticated)
+        with closing_slowly() as closing:
+            state = asyncio.ensure_future(discord.deliver())
+            await settle()
+            discord.lose_session()
+            discord.ready()
+            await settle()
+            closing.set()
+            await state
+            await settle()
+        discord.gates['udp'].set()
+        discord.create()
+        await nothing_left(discord)
+        assert vc.is_connected() is False
+
+
+@fake_clock
+async def test_what_is_left_of_the_old_session_does_not_count():
+    """Discord moves the bot in the old session and then ends it, while the client still closes its websocket."""
+    async with Discord() as discord:
+        vc = await discord.a.connect(timeout=5)
+        with closing_slowly() as closing:
+            discord.lose_session(knows=False)
+            discord.ready()
+            discord.create()
+            await settle()
+            discord.move(B)
+            discord.kick()
+            await quiet(discord)
+            closing.set()
+            await settle()
+        await works(discord, vc, A)
+
+
+@pytest.mark.parametrize('first', ['state', 'server'])
+@pytest.mark.parametrize('during', ['connect', 'move_to', 'reconnect'])
+@fake_clock
+async def test_a_move_just_before_the_new_session_joins_does_not_count(during, first):
+    """Discord still has the bot in voice in the old session. Somebody moves it there, and then the join arrives."""
+    async with Discord() as discord:
+        discord.place.state_first = first == 'state'
+        waiting = None
+        if during == 'connect':
+            discord.hold = True
+            waiting = asyncio.ensure_future(outcome(discord.a.connect(timeout=5)))
+            await settle()
+            discord.hold = False
+        else:
+            await discord.a.connect(timeout=5)
+        discord.lose_session(knows=False)
+        discord.ready()
+        await settle()
+        discord.hold = True
+        discord.create()
+        if during == 'move_to':
+            waiting = asyncio.ensure_future(outcome(discord.registered.move_to(discord.a, timeout=5)))
+        moved, _ = sorted(discord.place.join(B, move_members=True), key=lambda event: event[0] != STATE)
+        discord.queue([moved])  # Only the old session gets the voice server.
+        await settle()
+        assert [name for name, _ in discord.pending] == (
+            [STATE, STATE, SERVER] if first == 'state' else [STATE, SERVER, STATE]
+        )
+        discord.hold = False
+        while discord.pending:
+            await discord.deliver()
+        assert waiting is None or await waiting is None
+        await soon(lambda: discord.served(discord.registered), 5)
+        await moves_work(discord, discord.registered)
+
+
+@fake_clock
+async def test_the_end_of_the_old_session_is_not_a_kick_for_a_new_client():
+    """Its events arrive between connect() and the answer to that, the last move for the same channel."""
+    async with Discord() as discord:
+        vc = await discord.a.connect(timeout=5)
+        discord.lose_session(knows=False)
+        discord.ready()
+        await vc.disconnect()
+        discord.create()
+        discord.hold = True
+        discord.move(B)
+        discord.move(A)
+        discord.kick()
+        waiting = asyncio.ensure_future(outcome(discord.a.connect(timeout=5)))
+        await settle()
+        discord.hold = False
+        while discord.pending:
+            await discord.deliver()
+        assert await waiting is None
+        await works(discord, discord.registered, A)
+
+
+@fake_clock
+async def test_a_move_restarts_nothing_after_the_session_was_replaced():
+    """A handler that was closing the websocket of a join goes on in the new session."""
+    async with Discord() as discord:
+        discord.gates['udp'].clear()
+        joining = asyncio.ensure_future(discord.a.connect(timeout=30))
+        await soon(lambda: discord.links and discord.links[-1].authenticated)
+        with closing_slowly() as closing:
+            discord.closes_sockets = False
+            discord.move(B)
+            await quiet(discord)
+            discord.lose_session()
+            discord.ready()
+            await settle()
+            sent = len(discord.ops)
+            closing.set()
+            await settle()
+            assert len(discord.ops) == sent
+        discord.gates['udp'].set()
+        discord.create()
+        assert await outcome(joining) is None
+        await works(discord, discord.registered, B)
+
+
+@fake_clock
+async def test_disconnecting_between_two_sessions_waits_for_nothing():
+    async with Discord() as discord:
+        vc = await discord.a.connect(timeout=5)
+        discord.lose_session()
+        discord.ready()
+        started = asyncio.get_running_loop().time()
+        await vc.disconnect()
+        assert asyncio.get_running_loop().time() == started
+        discord.create()
+        await nothing_left(discord)
+
+
+@fake_clock
+async def test_a_client_that_never_connected_joins_nothing():
+    async with Discord() as discord:
+        vc = VoiceClient(discord.client, discord.a)
+        discord.client._connection._add_voice_client(discord.guild.id, vc)
+        await replace_session(discord)
+        await asyncio.sleep(5)
+        assert discord.ops == [] and discord.registered is vc
+        await vc.connect(reconnect=True, timeout=5)
+        await works(discord, vc, A)

@@ -291,8 +291,9 @@ class Gateway:
     def place(self, data, session=None):
         """Move the bot for one of its sessions.
 
-        Measured: a leave by a session that didn't join does nothing. What a join or a mute by another one does
-        was not measured. Here the bot's place in voice then belongs to that session, with a new voice server.
+        Measured: a leave by a session that didn't join does nothing. A join by another one brings both events, for the
+        channel that the bot is in and for another one. A mute was not measured. Here the bot's place in voice belongs to
+        the session that asked last.
         """
         if callable(self.voice):
             return self.voice(data)

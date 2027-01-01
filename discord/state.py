@@ -264,6 +264,9 @@ class ConnectionState(Generic[ClientT]):
 
         self.allowed_mentions: Optional[AllowedMentions] = allowed_mentions
         self._chunk_requests: Dict[Union[int, str], ChunkRequest] = {}
+        self._voice_clients: Dict[int, VoiceProtocol] = {}
+        # Those from before a new session, until Discord sends their guild
+        self._lost_voice_clients: Dict[int, VoiceProtocol] = {}
 
         activity = options.get('activity', None)
         if activity:
@@ -356,8 +359,6 @@ class ConnectionState(Generic[ClientT]):
             self._view_store: ViewStore = ViewStore(self)
             # Those whose on_guild_join is still to come, even if a new session starts before that
             self._joined_guilds: Set[int] = set()
-
-        self._voice_clients: Dict[int, VoiceProtocol] = {}
 
         # LRU of max size 128
         self._private_channels: OrderedDict[int, PrivateChannel] = OrderedDict()
@@ -490,6 +491,43 @@ class ConnectionState(Generic[ClientT]):
 
     def _remove_voice_client(self, guild_id: int) -> None:
         self._voice_clients.pop(guild_id, None)
+        self._lost_voice_clients.pop(guild_id, None)
+
+    def _clear_voice_clients(self) -> None:
+        self._voice_clients.clear()
+        self._lost_voice_clients.clear()
+
+    def _lose_voice_clients(self, shard_id: Optional[int] = None) -> None:
+        # Discord took the bot out of voice when the old session ended. The guilds of the new one are cached already.
+        count = self.shard_count or 1
+        for guild_id, voice in list(self._voice_clients.items()):
+            if shard_id is not None and (guild_id >> 22) % count != shard_id:
+                continue
+            self._lose_voice_client(guild_id, voice)
+            guild = self._get_guild(guild_id)
+            # Usually its GUILD_CREATE is still to come. Without the intent there is none.
+            if guild is None or not self._intents.guilds:
+                self._restore_voice_client(guild_id, guild)
+
+    def _lose_voice_client(self, guild_id: int, voice: VoiceProtocol) -> None:
+        self._lost_voice_clients[guild_id] = voice
+        voice._on_session_lost()
+
+    def _restore_voice_client(self, guild_id: int, guild: Optional[Guild]) -> None:
+        voice = self._lost_voice_clients.pop(guild_id, None)
+        if voice is not None:
+            coro = voice._on_new_session(guild_id, guild)
+            asyncio.create_task(logging_coroutine(coro, info='Voice Protocol new session handler'))
+
+    def _is_gateway_away(self, guild_id: int) -> bool:
+        ws = self._get_websocket(guild_id)
+        return ws is None or not ws.open or not ws._logged_in
+
+    def _is_gateway_session(self, guild_id: int, session_id: Optional[str]) -> bool:
+        return self._get_websocket(guild_id).session_id == session_id
+
+    def _is_gateway_ratelimited(self, guild_id: int) -> bool:
+        return self._get_websocket(guild_id).is_ratelimited()
 
     def _forget_voice_client(self, voice: VoiceProtocol) -> None:
         # Not by its channel, which may be unknown by now. Another client may have taken its place, and stays.
@@ -800,6 +838,7 @@ class ConnectionState(Generic[ClientT]):
         for guild_data in data['guilds']:
             self._add_guild_from_data(guild_data)  # type: ignore
 
+        self._lose_voice_clients()
         self.dispatch('connect')
         self._ready_task = asyncio.create_task(self._delay_ready())
 
@@ -1488,6 +1527,7 @@ class ConnectionState(Generic[ClientT]):
         if unavailable is not False and self._get_guild(int(data['id'])) is None:
             self._joined_guilds.add(int(data['id']))
         guild = self._get_create_guild(data)
+        self._restore_voice_client(guild.id, guild)
 
         request = self._chunk_requests.get(guild.id)
         if request is not None:
@@ -1536,6 +1576,12 @@ class ConnectionState(Generic[ClientT]):
         self._joined_guilds.discard(guild.id)
         for key in [key for key, request in self._chunk_requests.items() if request.guild_id == guild.id]:
             self._chunk_requests.pop(key).done()
+
+        voice = self._get_voice_client(guild.id)
+        if voice is not None:
+            # It may be between two sessions, or reconnecting. Nothing else would tell it.
+            self._lose_voice_client(guild.id, voice)
+            self._restore_voice_client(guild.id, None)
         self.dispatch('guild_remove', guild)
 
     def parse_guild_ban_add(self, data: gw.GuildBanAddEvent) -> None:
@@ -2163,6 +2209,7 @@ class AutoShardedConnectionState(ConnectionState[ClientT]):
         if self._messages:
             self._update_message_references()
 
+        self._lose_voice_clients(shard_id)
         self.dispatch('connect')
         self.dispatch('shard_connect', shard_id)
 

@@ -144,6 +144,8 @@ class Placement:
                 return []
         elif self.channel is None:
             return []
+        elif session is not None and str(session) != self.session:
+            return []  # Only the session that joined can leave. Measured, specs/discord-behaviour.md.
         # Another gateway session has another ID, and a login needs the ID and the token of one allocation.
         taken = None not in (session, channel, self.channel) and str(session) != self.session
         changed = channel != self.channel or taken
@@ -1247,6 +1249,8 @@ class Call(VoiceServer):
 
     open = True
     stop_timeout = 30  # Seconds. A thread of the bot that is still running then fails the test.
+    _logged_in = True
+    session_id = 's1'  # Of the gateway session, as in Placement
 
     def __init__(self, *, wait_reader=True, **options):
         super().__init__(**options)
@@ -1256,6 +1260,9 @@ class Call(VoiceServer):
     async def close(self, *, code=1000):
         self.gateway_close_code = code
         self.open = False
+
+    def is_ratelimited(self):
+        return False
 
     def deliver(self, packet, address):
         if not self.memory or (len(packet) == DISCOVERY.size and packet.startswith(b'\0\2')):

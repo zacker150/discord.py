@@ -12,8 +12,10 @@ import gc
 import json
 import math
 import time
+from unittest import mock
 
 import discord
+from discord.backoff import ExponentialBackoff
 from fakes import payloads
 from fakes.clock import settle, until
 from fakes.gateway import Gateway, Plan, Server
@@ -73,9 +75,11 @@ class World:
 
     @contextlib.asynccontextmanager
     async def _run(self):
-        async with self.server.running(self.client, memory=True, shards=self.shards or 1) as self.task:
-            await self.until(lambda: self.seen['connect'] == (self.shards or 1))
-            yield self
+        # The library's own pauses are random, and the tests count seconds
+        with mock.patch.object(ExponentialBackoff, 'delay', lambda _: 0.0):
+            async with self.server.running(self.client, memory=True, shards=self.shards or 1) as self.task:
+                await self.until(lambda: self.seen['connect'] == (self.shards or 1))
+                yield self
         await self.server.cleanup()
         await settle()
         gc.collect()  # Futures with an exception that nobody has read tell the loop, and the test fails
