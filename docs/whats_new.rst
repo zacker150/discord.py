@@ -434,6 +434,8 @@ Cache of servers:
   bot is no longer in when a shard has a new session, as :class:`Client` already did.
 - Look up :attr:`StageInstance.scheduled_event` each time. It kept an event that had been
   deleted, and stayed ``None`` if the event came later.
+- Return ``None`` from :attr:`Member.voice` if Discord says twice that a member has left
+  voice. It was a :class:`VoiceState` without a channel.
 
 Extensions and cogs:
 

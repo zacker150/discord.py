@@ -1342,3 +1342,19 @@ async def test_event_of_a_stage_is_current():
         w.send('STAGE_INSTANCE_UPDATE', **stage(EVENT))
         w.send('GUILD_SCHEDULED_EVENT_DELETE', **event())
         assert instance.scheduled_event is None
+
+
+# EmptyVoiceState: somebody who isn't in voice leaves, and then has a voice state
+
+
+@fake_clock
+async def test_leaving_voice_twice():
+    async with world() as w:
+        w.create([BOT, 2], channels=[stage_channel()])
+        known = w.guild.get_member(2)
+        for channel in (str(STAGE), None, None, None):
+            w.send('VOICE_STATE_UPDATE', **p.voice_state(2, channel_id=channel, guild_id=str(GUILD)))
+            assert (known.voice is not None) == (channel is not None)
+        assert not w.guild._voice_states
+        name, _, before, after = w.events[-1]
+        assert name == 'voice_state_update' and before.channel is after.channel is None
