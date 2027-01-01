@@ -385,6 +385,11 @@ Avatars and other images:
   have such a link. Their ``%2F`` and ``#fragment`` are kept now, too.
 - Add :attr:`Asset.format` and :attr:`Asset.size`.
 
+Cache of servers:
+
+- Forget the channels, threads, voice states, stages, scheduled events and sounds that were
+  deleted while a :class:`Guild` was unavailable. They stayed until the next login.
+
 Extensions and cogs:
 
 - |commands| Remove only the slash commands that belong to a cog or a hybrid command. If its
