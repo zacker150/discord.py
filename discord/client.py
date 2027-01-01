@@ -173,6 +173,15 @@ class _Waiter(weakref.ref[Any]):
     event: str
     waiters: Dict[str, Dict[asyncio.Future[Any], _Waiter]]  # Client._listeners
 
+    def end(self, result: Any, error: Optional[BaseException] = None) -> None:
+        if self.future.get_loop().is_closed():
+            # Its task never goes on, and telling the future would raise an error
+            self.forget()
+        elif error is not None:
+            utils._fail_wait(self.future, error)
+        elif not self.future.done():  # The check can have ended the wait
+            self.future.set_result(result)
+
     def forget(self, _: Optional[asyncio.Future[Any]] = None) -> None:
         waiters = self.waiters.get(self.event, {})
         waiters.pop(self.future, None)
@@ -588,18 +597,16 @@ class Client:
             result = args[0] if len(args) == 1 else args or None
             # A check can call wait_for(), which is for the next event, and dispatch this event again
             for waiter in tuple(self._listeners[event].values()):
-                future = waiter.future
-                if future.done():
+                if waiter.future.done():
                     continue
 
                 try:
                     if not waiter.check(*args):
                         continue
                 except (Exception, asyncio.CancelledError) as exc:
-                    utils._fail_wait(future, exc)
+                    waiter.end(None, exc)
                 else:
-                    if not future.done():  # The check can have ended the wait
-                        future.set_result(result)
+                    waiter.end(result)
 
         try:
             coro = getattr(self, method)
@@ -660,6 +667,11 @@ class Client:
         if self._ready is MISSING or self._connection.loop is not loop:
             # Otherwise the client was reopened, and somebody may be waiting for this already
             self._ready = asyncio.Event()
+
+        for waiters in tuple(self._listeners.values()):
+            for waiter in tuple(waiters.values()):
+                if waiter.future.get_loop().is_closed():  # Nobody can wait for it any more
+                    waiter.forget()
 
         self.loop = loop
         self.http.loop = loop
