@@ -205,7 +205,6 @@ M7|attachment['description'] = string(item['description'], 1024)|attachment['des
 M8|duration_secs=item['duration_secs']|duration_secs=0
 M9|question=question,|question={},
 M7|existing.pop(key)|existing[key]
-M2|(v2_files or not msg['attachments'])|True
 M10|(not previous or not ids)|True
 I15|result['target_user'] = data['resolved']['users'][data['target_id']]|result['target_user'] = dict(data['resolved']['users'][data['target_id']],id='998')
 I1|if response.accepted and|if response.accepted and not (len(self.requests)==19 and at==0) and

@@ -824,17 +824,39 @@ def test_webhook_constraints():
             'flags': 32768,
             'content': None,
             'embeds': None,
-            'attachments': None,
-            'components': [{'type': 10, 'content': 'abc'}],
+            'components': [{'type': 13, 'file': {'url': 'attachment://a'}}],
         }
-        for field in ('content', 'embeds', 'attachments'):
+        for field in ('content', 'embeds'):
             rest.expect(400)
             partial = {k: v for k, v in v2.items() if k != field}
             assert call(rest, path, 'PATCH', partial, query=query)[2]['code'] == 50035
             assert call(rest, path)[2] == sent
         changed = call(rest, path, 'PATCH', v2, query=query)[2]
         assert changed['flags'] == 32768 and not any(changed[k] for k in ('content', 'embeds', 'attachments'))
+        assert changed['components'][0]['size'] == 3
         assert call(rest, path, 'PATCH', {'flags': 0})[2]['flags'] == 32768
+        # Discord accepts files in V2 messages of webhooks
+        file = {'type': 13, 'file': {'url': 'attachment://a'}}
+        body = {'flags': 32768, 'components': [file]}
+        sent = call(rest, HOOK, 'POST', body, query=query, files={'0': ('a', b'abc')})[2]
+        assert sent['components'][0]['size'] == 3 and sent['attachments'] == []
+        body = {'components': [file, {'type': 10, 'content': 'abc'}]}
+        edited = call(rest, HOOK + '/messages/' + sent['id'], 'PATCH', body, query=query)[2]
+        assert edited['components'][0] == sent['components'][0]
+
+
+def test_v2_uploads_replace_files():
+    """In a channel, an edit with an upload doesn't find the old files, even if it lists them."""
+    with Rest(limits=Limits()) as rest:
+        a, b = ({'type': 13, 'file': {'url': 'attachment://' + name}} for name in 'ab')
+        sent = call(rest, CHANNEL, 'POST', {'flags': 32768, 'components': [a]}, files={'0': ('a', b'abc')})[2]
+        path = CHANNEL + '/' + sent['id']
+        old = {'id': sent['components'][0]['file']['attachment_id']}
+        for body in ({'components': [a, b], 'attachments': [old, {'id': 0}]}, {'components': [a, b]}):
+            rest.expect(400)
+            assert call(rest, path, 'PATCH', body, files={'0': ('b', b'12')})[2]['code'] == 50035
+        assert call(rest, path)[2] == sent
+        assert call(rest, path, 'PATCH', {'components': [b]}, files={'0': ('b', b'12')})[2]['components'][0]['size'] == 2
 
 
 def test_field_limits():

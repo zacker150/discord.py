@@ -183,7 +183,6 @@ CASES = [
     ('D4', 'mount_files', 'files=deepcopy(req.files)', 'files=None'),
     ('W3', 'webhook_constraints', "self.threads.get(thread, {}).get('parent_id') != channel", 'False'),
     ('W2', 'webhook_constraints', 'interactive or not controls', 'True'),
-    ('M6', 'webhook_constraints', 'v2_files or not msg', 'True or not msg'),
     ('R2', 'boundaries', 'end - self.grace:', 'end:'),
     ('R2', 'rebind', 'max(0, bucket.limit - used)', 'bucket.limit - used'),
     ('R1', 'rebind', 'bucket.name if bucket.identity is None else bucket.identity', 'bucket.name'),

@@ -902,18 +902,29 @@ def test_stickers_and_uploads():
         body = dict(flags=32768, components=[component])
         send(api, 'POST', CHANNEL, body, 400, 50035)
         m = send(api, 'POST', CHANNEL, body, files=files)
-        (stored,), (upload,) = m['components'], m['attachments']
-        media = dict(url=upload['url'], proxy_url=upload['url'], attachment_id=upload['id'])
-        assert stored == dict(component, id=1, file=media, name='a', size=3)
+        (stored,) = m['components']
+        media = stored['file']
+        assert m['attachments'] == [] and media['url'] == f'https://cdn.invalid/{media["attachment_id"]}/a'
+        assert stored == dict(component, id=1, file=dict(media, proxy_url=media['url']), name='a', size=3)
         path = CHANNEL + '/' + m['id']
         for nested in ([stored], [dict(type=17, components=[stored])]):
             send(api, 'PATCH', path, dict(components=nested), 400, 50035)
-        assert send(api, 'PATCH', path, dict(flags=32768))['components'] == [stored]
-        send(api, 'PATCH', path, dict(attachments=[]), 400, 50035)
         nested = [dict(type=17, components=[component]), dict(type=24, items=[dict(label='x', components=[component])])]
         box, carousel = send(api, 'PATCH', path, dict(components=nested))['components']
         for c in (box, carousel['items'][0]):
             assert c['components'][0]['file'] == media
+        # An edit without components keeps them, and looks up the file by its name
+        assert send(api, 'PATCH', path, dict(flags=32768))['components'] == [box, carousel]
+        send(api, 'PATCH', path, dict(components=[component]))
+        for change in (dict(attachments=[]), dict(flags=32768)):
+            (gone,) = send(api, 'PATCH', path, change)['components']
+            assert gone == dict(component, id=1, name=None, size=None)
+        send(api, 'PATCH', path, dict(components=[component]), 400, 50035)
+        (found,) = send(api, 'PATCH', path, {}, files={'0': ('a', b'abcd')})['components']
+        assert found['size'] == 4 and found['file']['attachment_id'] != media['attachment_id']
+        # The last one of a name counts
+        m = send(api, 'POST', CHANNEL, body, files={'0': ('a', b'1'), '1': ('a', b'22')})
+        assert m['components'][0]['size'] == 2
         bad_url = dict(component, file=dict(url='x' * len('attachment://') + 'a'))
         send(api, 'POST', CHANNEL, dict(body, components=[bad_url]), 400, 50035, files=files)
         send(api, 'POST', CHANNEL, dict(body, shared_client_theme={}), 400, 50035, files=files)
@@ -1149,16 +1160,9 @@ def test_edit_fields_and_uploads():
                 assert cleared['attachments'] == newer['attachments']
                 assert send(api, 'PATCH', path, dict(content='new', attachments=None))['attachments'] == []
                 send(api, 'PATCH', path, dict(sticker_ids=['1']), 400, 50035)
-                if not channel:
-                    send(
-                        api,
-                        'PATCH',
-                        path,
-                        dict(content=None, flags=32768, components=[dict(type=10, content='x')]),
-                        400,
-                        50035,
-                        files=files,
-                    )
+                # A message with a file can become a V2 message
+                body = dict(content=None, flags=32768, components=[dict(type=13, file=dict(url='attachment://a'))])
+                assert send(api, 'PATCH', path, body, files=files)['components'][0]['size'] == len(files['0'][1])
 
 
 def test_mention_sources():

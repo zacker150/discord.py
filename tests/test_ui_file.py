@@ -37,9 +37,9 @@ def received(*components):
     return SimpleNamespace(components=[_component_factory(c) for c in components])
 
 
-def received_file(name='a.txt', **fields):
+def received_file(name='a.txt', shown='a.txt'):
     media = dict(url=CDN + name + SIGNED, proxy_url=CDN + name + SIGNED, attachment_id='99')
-    return dict(type=13, id=1, file=media, spoiler=False, name='shown.txt', size=3, **fields)
+    return dict(type=13, id=1, file=media, spoiler=False, name=shown, size=3)
 
 
 @pytest.mark.parametrize('file', [dict(name='a.txt'), dict(name='my-file_1.tar.gz'), dict(name='a.txt', spoiler=True)])
@@ -48,28 +48,27 @@ def received_file(name='a.txt', **fields):
 async def test_edit_with_the_received_view(d, file, wrap):
     f = upload(**file)
     message = await d.channel.send(view=layout(wrap(discord.ui.File(f))), file=f)
-    (attachment,) = message.attachments
+    sent = files(message)[0].media
     for text in ('first edit', 'second edit'):
         view = discord.ui.LayoutView.from_message(message).add_item(discord.ui.TextDisplay(text))
         message = await message.edit(view=view)
         (component,) = files(message)
-        assert component.media.url == attachment.url and component.spoiler == file.get('spoiler', False)
-        assert component.media.attachment_id == attachment.id and message.attachments == [attachment]
+        assert component.media.url == sent.url and component.media.attachment_id == sent.attachment_id
+        assert component.spoiler == file.get('spoiler', False)
         assert message.components[-1].content == text
 
 
 @on_fake_clock
-async def test_edit_after_a_click(d):
-    """The message comes with the interaction. The fake refuses files in an answer to it, so this is an ordinary edit."""
+async def test_edit_in_answer_to_a_click(d):
     button = discord.ui.ActionRow(discord.ui.Button(custom_id='ok'))
     f = upload()
     message = await d.channel.send(view=layout(discord.ui.File(f), button), file=f)
     interaction = await d.click(message.id)
     view = discord.ui.LayoutView.from_message(interaction.message)
-    await interaction.message.edit(view=view.add_item(discord.ui.TextDisplay('clicked')))
+    await interaction.response.edit_message(view=view.add_item(discord.ui.TextDisplay('clicked')))
     edited = d.messages[str(message.id)]
     assert [c['type'] for c in edited['components']] == [13, 1, 10]
-    assert edited['components'][0]['file']['attachment_id'] == str(message.attachments[0].id)
+    assert edited['components'][0]['file']['attachment_id'] == str(files(message)[0].media.attachment_id)
 
 
 @on_fake_clock
@@ -88,7 +87,7 @@ async def test_edit_that_replaces_or_removes_the_file(d):
     # An upload with the same name takes its place
     f = upload(content=b'longer')
     edited = await message.edit(view=view, attachments=[f])
-    assert files(edited)[0].size == 6 and files(edited)[0].media.attachment_id != message.attachments[0].id
+    assert files(edited)[0].size == 6 and files(edited)[0].media.attachment_id != files(message)[0].media.attachment_id
 
     # So does one with another name, if the component is pointed at it
     view = discord.ui.LayoutView.from_message(edited)
@@ -97,21 +96,28 @@ async def test_edit_that_replaces_or_removes_the_file(d):
     edited = await edited.edit(view=view, attachments=[f])
     assert files(edited)[0].name == 'b.txt'
 
+    # An edit can remove the file and leave the component. A new upload with that name fills it again.
+    empty = await edited.edit(attachments=[])
+    assert files(empty)[0].name is None and files(empty)[0].media.attachment_id is None
+    view = discord.ui.LayoutView.from_message(empty)
+    assert files(await empty.edit(view=view, attachments=[upload('b.txt', b'newer')]))[0].size == 5
+
 
 @pytest.mark.parametrize(
-    'in_url, name',
+    'shown, in_url, name',
     [
-        ('a.txt', 'a.txt'),
-        ('SPOILER_a.txt', 'SPOILER_a.txt'),
-        ('a%20b%281%29.txt', 'a b(1).txt'),
-        ('%E6%97%A5.txt', '日.txt'),
-        ('a+b%2525.txt', 'a+b%25.txt'),
-        ('a%3Fb%23c.txt', 'a?b#c.txt'),
+        # As Discord stores them
+        ('a.txt', 'a.txt', 'a.txt'),
+        ('SPOILER_a.txt', 'SPOILER_a.txt', 'SPOILER_a.txt'),
+        ('my file (1).txt', 'my_file_1.txt', 'my_file_1.txt'),
+        ('q?x#y&z.txt', 'qxyz.txt', 'qxyz.txt'),
+        # Discord has no such names, but the link could have them
+        ('a b.txt', 'a%20b.txt', 'a b.txt'),
+        ('a?b%25.txt', 'a%3Fb%2525.txt', 'a?b%25.txt'),
     ],
 )
-def test_name_comes_from_the_link(in_url, name):
-    """`name` of the component is what users see, which the docs don't promise to be the name of the attachment."""
-    message = received(received_file(in_url))
+def test_name_comes_from_the_link(shown, in_url, name):
+    message = received(received_file(in_url, shown=shown))
     expected = dict(type=13, id=1, file=dict(url='attachment://' + name), spoiler=False)
     assert message.components[0].to_dict() == expected
     assert discord.ui.LayoutView.from_message(message).to_components() == [expected]
@@ -126,6 +132,14 @@ def test_link_from_the_user_stays(url):
         setattr(item, change, url)
         assert item.to_component_dict()['file'] == {'url': url}
     assert discord.ui.File(url).to_component_dict()['file'] == {'url': url}
+
+
+@pytest.mark.parametrize('url', ['attachment://a.txt', CDN + 'a.txt'])
+def test_link_without_an_attachment_stays(url):
+    """Discord sends the first one if an edit has removed the file but not the component."""
+    data = dict(type=13, id=1, file=dict(url=url), spoiler=False, name=None, size=None)
+    (item,) = discord.ui.LayoutView.from_message(received(data)).children
+    assert item.to_component_dict()['file'] == {'url': url}
 
 
 def test_link_changed_in_place():
