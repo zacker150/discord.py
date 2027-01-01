@@ -4524,6 +4524,10 @@ class Guild(Hashable):
 
         This is a websocket operation and can be slow.
 
+        If the other members can no longer arrive, this returns only those that have, possibly none.
+        That is so if the client starts to close, is no longer connected by :meth:`Client.connect`,
+        gets a new session or is removed from the guild.
+
         .. versionadded:: 1.5
 
         Parameters
@@ -4535,6 +4539,8 @@ class Guild(Hashable):
         -------
         ClientException
             The members intent is not enabled.
+        ConnectionResetError
+            The client or the shard is not connected, for example because it is closed.
 
         Returns
         --------
@@ -4596,7 +4602,8 @@ class Guild(Hashable):
         -------
         asyncio.TimeoutError
             The query timed out waiting for the members, or they can no longer arrive because the
-            client got a new session, was closed or was removed from the guild. The query can be
+            client got a new session, was closed, is no longer connected by :meth:`Client.connect`
+            or was removed from the guild. The query can be
             repeated if the client is still in the guild and connected.
         ValueError
             Invalid parameters were passed to the function

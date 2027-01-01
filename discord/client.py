@@ -400,6 +400,8 @@ class Client:
         # When the last IDENTIFY went out. clear() keeps it, because Discord doesn't forget it either
         self._last_identify: float = -math.inf
         self._identify_lock: asyncio.Lock = MISSING
+        # Whether connect() is over, so that nobody reads the connection or opens it again
+        self._gateway_ended: bool = False
         self._ready: asyncio.Event = MISSING
         self._application: Optional[AppInfo] = None
         self._connection._get_websocket = self._get_websocket
@@ -837,6 +839,7 @@ class Client:
         """
 
         closing = self._closing
+        self._gateway_ended = False
         try:
             await self._run_gateway(reconnect=reconnect)
         finally:
@@ -846,13 +849,20 @@ class Client:
 
     def _end_gateway(self) -> None:
         # Nobody opens another connection. The closing waits for the cleanups, and they can wait for a change of the presence
+        # or for members
+        self._gateway_ended = True
         if self.ws is not None:
             self.ws._presence_limiter.finish()
+        self._connection.clear_chunk_requests(None)
 
     async def _close_after_loss(self) -> None:
         # Bot.close() runs the cleanups of cogs before the client counts as closed
         self._end_gateway()
         await self.close()
+
+    def _ignores_answers(self, shard_id: int) -> bool:
+        """Whether a request could still be sent, but nobody would handle the answer. On a closed connection, sending raises."""
+        return self.ws is not None and self.ws.open and self._gateway_ended
 
     async def _run_gateway(self, *, reconnect: bool) -> None:
         backoff = GatewayBackoff()

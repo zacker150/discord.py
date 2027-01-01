@@ -213,6 +213,8 @@ class ChunkRequest:
 
     def done(self) -> None:
         self.ended = True
+        if self.loop.is_closed():
+            return  # Nobody can wait for it any more
         if self.sending is not None:
             self.sending.cancel()
         for future in self.waiters:
@@ -849,6 +851,8 @@ class ConnectionState(Generic[ClientT]):
             raise RuntimeError('Somehow do not have a websocket for this guild_id')
 
         request = ChunkRequest(guild.id, guild.shard_id, self.loop, self._get_guild, cache=cache)
+        if self._get_client()._ignores_answers(guild.shard_id):
+            raise asyncio.TimeoutError(f'The members of guild ID {guild_id} can no longer arrive')
         self._member_queries[request.nonce] = request
 
         try:
@@ -1595,9 +1599,10 @@ class ConnectionState(Generic[ClientT]):
     ) -> Union[List[Member], asyncio.Future[List[Member]]]:
         cache = cache or self.member_cache_flags.joined
         request = self._chunk_requests.get(guild.id)
-        if request is None:
+        ignored = self._get_client()._ignores_answers(guild.shard_id)
+        if request is None or ignored:
             request = ChunkRequest(guild.id, guild.shard_id, self.loop, self._get_guild, cache=cache)
-            if self.is_guild_evicted(guild):
+            if ignored or self.is_guild_evicted(guild):
                 request.done()
             else:
                 self._chunk_requests[guild.id] = request
