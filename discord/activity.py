@@ -878,13 +878,8 @@ def create_activity(data: Optional[ActivityPayload], state: ConnectionState) -> 
             return Activity(**data)
         return Game(**data)
     elif game_type is ActivityType.custom:
-        try:
-            name = data.pop('name')  # type: ignore
-        except KeyError:
-            ret = Activity(**data)
-        else:
-            # we removed the name key from data already
-            ret = CustomActivity(name=name, **data)  # type: ignore
+        # The data stays as it is. That of Client.activity is for the next login, too
+        ret = CustomActivity(**data) if 'name' in data else Activity(**data)  # type: ignore # An emoji is a dict
     elif game_type is ActivityType.streaming:
         if 'url' in data:
             # the url won't be None here

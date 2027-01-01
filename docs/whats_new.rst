@@ -360,6 +360,9 @@ Cached messages, threads and events:
 - Behavior change: :attr:`ScheduledEvent.user_count` is read-only. A bot that counts itself,
   for example in :func:`on_scheduled_event_user_add`, gets an :exc:`AttributeError` there. It
   can drop that code, because the library counts now.
+- Keep each :class:`Member` in :attr:`Message.mentions` of a cached message when the message
+  is edited. Those who aren't in the member cache became a :class:`User`, without nickname
+  and roles. They also lost their ``member`` in :attr:`RawMessageUpdateEvent.data`.
 
 Images and videos:
 
@@ -925,6 +928,9 @@ Connecting, reconnecting and closing:
   :meth:`Guild.query_members` lost a cancellation in the same way.
 - Don't log "Task exception was never retrieved" if the client is closed while it connects.
   This also only happened before Python 3.12.
+- Keep the whole :class:`CustomActivity` of a client for its next login when
+  :attr:`Client.activity` is read. The first read removed its name: the next one returned an
+  :class:`Activity` without a name, and the next login sent it like that.
 
 User updates:
 
