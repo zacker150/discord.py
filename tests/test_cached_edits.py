@@ -146,3 +146,27 @@ async def test_pin_of_messages_without_updates():
     partial = w.guild.get_channel(20).get_partial_message(100)
     await partial.pin()
     await partial.unpin()
+
+
+@pytest.mark.asyncio
+async def test_fetched_message_keeps_newer_state_of_its_thread():
+    w = World(steps=True)
+    w.discord.message['thread'] = dict(w.discord.post, name='old', applied_tags=['1'])
+    task, request = await w.start(w.message.fetch())
+    await request.handle()  # Discord reads the message, with the thread as it is now
+    w.discord.change('post', name='new', applied_tags=['1', '2'])
+    w.discord.deliver()
+    await request.reply()
+    message = await task
+    assert message.thread is w.post
+    assert w.post.name == 'new'
+    assert [tag.id for tag in w.post.applied_tags] == [1, 2]
+
+
+@pytest.mark.asyncio
+async def test_fetched_message_has_a_thread_that_is_not_cached():
+    w = World()
+    w.discord.message['thread'] = dict(w.discord.post, id='71', name='other')
+    message = await w.message.fetch()
+    assert message.thread is not None and message.thread.name == 'other'
+    assert w.guild.get_thread(71) is None

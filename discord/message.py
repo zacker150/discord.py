@@ -2259,11 +2259,10 @@ class Message(PartialMessage, Hashable):
             except KeyError:
                 pass
             else:
+                # The gateway keeps a cached thread up to date. This data may be older.
                 self._thread = self.guild.get_thread(int(thread['id']))
 
-                if self._thread is not None:
-                    self._thread._update(thread)
-                else:
+                if self._thread is None:
                     self._thread = Thread(guild=self.guild, state=state, data=thread)
 
         self._interaction: Optional[MessageInteraction] = None
