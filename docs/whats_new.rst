@@ -258,6 +258,8 @@ The help command:
   has an error handler. It was lost if the help command entered a cog with a handler
   meanwhile, and logged in spite of the handler if it left one. :attr:`Context.cog
   <.ext.commands.Context.cog>` is the cog where the use began, too.
+- |commands| Report an error in the ``__init__`` of a help command to ``on_command_error`` if
+  it happens when a use copies the help command. It only reached :func:`on_error`.
 - |commands| Behavior change: each use of the help command gets its own copy of what was
   passed to its constructor, as documented. Uses shared it, so a custom ``paginator``
   could mix the lines of two answers.

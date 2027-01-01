@@ -28,6 +28,7 @@ import itertools
 import copy
 import functools
 import re
+import weakref
 
 from typing import (
     TYPE_CHECKING,
@@ -254,15 +255,24 @@ def _not_overridden(f: FuncT) -> FuncT:
 class _HelpUse:
     """What belongs to one use of a help command. Uses can overlap, and share the command."""
 
-    __slots__ = ('command', 'ctx', 'cog', 'help_command')
+    __slots__ = ('command', 'ctx', 'cog', '_help_command')
 
     def __init__(self, command: _HelpCommandImpl, ctx: Context[Any]) -> None:
         self.command: _HelpCommandImpl = command
-        self.ctx: Context[Any] = ctx
+        # The context has this object
+        self.ctx: weakref.ref[Context[Any]] = weakref.ref(ctx)
         # The help command can enter and leave cogs during a use
         self.cog: Optional[Cog] = command.cog
-        self.help_command: HelpCommand = command._original.copy()
-        self.help_command.context = ctx
+        self._help_command: Optional[HelpCommand] = None
+
+    @property
+    def help_command(self) -> HelpCommand:
+        # Made when it is needed first, since a use that is refused mostly needs none. This runs code of the user
+        if self._help_command is None:
+            help_command = self.command._original.copy()
+            help_command.context = self.ctx()  # type: ignore # whoever asks for this has the context
+            self._help_command = help_command
+        return self._help_command
 
 
 class _HelpCommandImpl(Command):
@@ -294,7 +304,7 @@ class _HelpCommandImpl(Command):
     def _find_use(self, ctx: Context[Any]) -> Optional[_HelpUse]:
         use = ctx._help_use
         # It is for another context if this one was copied
-        return use if use is not None and use.command is self and use.ctx is ctx else None
+        return use if use is not None and use.command is self and use.ctx() is ctx else None
 
     def _get_use(self, ctx: Context[Any]) -> _HelpUse:
         return self._find_use(ctx) or self._start_use(ctx)

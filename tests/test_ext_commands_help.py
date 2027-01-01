@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import gc
 import logging
+import weakref
 from types import SimpleNamespace
 from typing import Any, List, Optional, Tuple
 
@@ -707,6 +709,66 @@ async def test_error_of_a_use_that_was_refused_at_once_belongs_to_one_cog(caplog
     bot.check_once(refuse_one)
     await while_one_waits(bot, gate, lambda: setattr(help_command, 'cog', None))
     assert handled == [ONE] and log_of(caplog) == []
+
+
+@pytest.mark.parametrize('when', ['check_once', 'check'])
+@pytest.mark.asyncio
+async def test_refused_use_makes_no_copy_and_no_reference_cycle(when):
+    made = []
+
+    class Help(commands.MinimalHelpCommand):
+        def __init__(self, **options):
+            if made:
+                raise RuntimeError('a copy')
+            made.append(self)
+            super().__init__(**options)
+
+    class Quiet(Bot):
+        async def on_command_error(self, context, exception, /) -> None:
+            # A log record would keep the error, and that the context
+            heard.append((type(exception), context.cog))
+
+    bot, heard = Quiet(Help()), []
+    await bot.log_in()
+    getattr(bot, when)(refuse_one)
+    gc.collect()
+    gc.disable()
+    try:
+        ctx = await bot.context(ONE)
+        await bot.invoke(ctx)
+        await settle()
+        # The bot hears of the refusal, and not of an error in __init__
+        assert heard == [(commands.CheckFailure, None)]
+        ref = weakref.ref(ctx)
+        del ctx
+        assert ref() is None
+    finally:
+        gc.enable()
+
+
+@pytest.mark.asyncio
+async def test_error_arrives_if_the_help_command_can_not_be_copied():
+    class Help(commands.MinimalHelpCommand):
+        broken = False
+
+        def __init__(self, **options):
+            if self.broken:
+                raise RuntimeError('a copy')
+            super().__init__(**options)
+
+        async def on_help_command_error(self, ctx, error, /): ...
+
+    bot = await logged_in(Help())
+    Help.broken = True
+    bot.check_once(refuse_one)
+    for channel in (ONE, TWO):
+        # The handler is a method of the copy
+        with pytest.raises(commands.CommandInvokeError, match='a copy'):
+            await bot.use(channel)
+    await settle()
+    [(_, refused), (_, failed)] = bot.errors
+    assert type(refused) is commands.CheckFailure
+    assert isinstance(failed, commands.CommandInvokeError) and str(failed.original) == 'a copy'
 
 
 # DirectUse
