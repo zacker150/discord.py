@@ -452,11 +452,16 @@ async def settle():
     # A single observer avoids keeping other settle() callers runnable.
     if not hasattr(loop, '_fake_settled'):
         done = loop._fake_settled = loop.create_future()
+        resolution = loop._clock_resolution
 
         def check():
             if loop._ready or _due(loop):
+                # asyncio runs a timer early if its time comes within the resolution of the clock: 16 ms on Windows before
+                # Python 3.13. A task that sleeps for less than that, over and over, would always be ready.
+                loop._clock_resolution = math.ulp(loop.time())
                 loop.call_soon(check)
             else:
+                loop._clock_resolution = resolution
                 del loop._fake_settled
                 done.set_result(None)
 
