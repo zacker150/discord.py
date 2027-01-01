@@ -710,6 +710,10 @@ Waiting for events:
 - Behavior change: :meth:`Client.wait_for` raises :exc:`ClientException` once the client is
   closed, until :meth:`Client.clear` is called. :class:`Client` raised an
   :exc:`AttributeError`, and :class:`AutoShardedClient` waited although no events come.
+- Let :meth:`Client.wait_for` and :meth:`Client.wait_until_ready` begin between
+  :meth:`Client.clear` and :meth:`Client.start` in another event loop, for example in a
+  second :func:`asyncio.run`. They raised a :exc:`RuntimeError` or waited forever. They
+  still do if the earlier event loop was left without closing it.
 
 Connecting, reconnecting and closing:
 
