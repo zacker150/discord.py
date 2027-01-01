@@ -19,13 +19,14 @@ import types
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
+from http.client import RemoteDisconnected
 from unittest import mock
 
 import aiohttp
 import pytest
 import requests
 from aiohttp.client_reqrep import ConnectionKey
-from urllib3.exceptions import MaxRetryError, ProtocolError, ReadTimeoutError
+from urllib3.exceptions import MaxRetryError, NewConnectionError, ProtocolError, ProxyError, ReadTimeoutError
 
 import discord
 from discord import utils
@@ -1128,7 +1129,17 @@ SYNC_ERRORS = {
     'silence in the body': lambda: requests.ConnectionError(ReadTimeoutError(mock.Mock(), '/', 'Read timed out.')),
     'no connection': lambda: requests.ConnectionError(MaxRetryError(mock.Mock(), '/', OSError('refused'))),
     'no details': lambda: requests.ConnectionError(),
+    'no connection to the proxy': lambda: behind_proxy(NewConnectionError(mock.Mock(), 'refused')),
+    'proxy refuses the connection': lambda: behind_proxy(
+        OSError('Tunnel connection failed: 407 Proxy Authentication Required')
+    ),
+    'proxy is silent': lambda: behind_proxy(TimeoutError('timed out')),
 }
+
+
+def behind_proxy(error):
+    """urllib3 blames the proxy for every error of a connection that it has closed again."""
+    return requests.exceptions.ProxyError(MaxRetryError(mock.Mock(), '/', ProxyError('Unable to connect to proxy', error)))
 
 
 @pytest.mark.parametrize('error', SYNC_ERRORS)
@@ -1137,6 +1148,17 @@ def test_other_errors_are_not_repeated(new_api, clock, error):
     error = SYNC_ERRORS[error]()
     assert play('sync', api, clock, CALLS['edit_message'], Fault(error)) is error
     assert len(api.requests) == 2
+
+
+@pytest.mark.parametrize(
+    'error',
+    [RemoteDisconnected('closed'), ConnectionResetError(104, 'reset'), ConnectionAbortedError(10053, 'aborted')],
+    ids=repr,
+)
+def test_lost_connection_through_a_proxy_is_repeated(new_api, clock, error):
+    api = new_api()
+    play('sync', api, clock, CALLS['edit_message'], Fault(behind_proxy(error), after=True))
+    assert [message['content'] for message in api.messages.values()] == ['new'] and len(api.requests) == 3
 
 
 @fake_clock

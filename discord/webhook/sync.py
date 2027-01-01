@@ -387,10 +387,16 @@ class WebhookAdapter:
 
 def _is_connection_lost(error: BaseException) -> bool:
     """Whether the connection ended after the request was sent, or while it was. The server may have handled the request."""
-    from urllib3.exceptions import ProtocolError
+    from urllib3.exceptions import MaxRetryError, ProtocolError, ProxyError
 
     # A timeout and a failed connect have other errors in there
-    return bool(error.args) and isinstance(error.args[0], ProtocolError)
+    reason = error.args[0] if error.args else None
+    if isinstance(reason, MaxRetryError) and isinstance(reason.reason, ProxyError):
+        # urllib3 says "Unable to connect to proxy" also if the connection through the proxy ends later. Then there is one of
+        # these in it. If the proxy can't be reached or refuses the connection, it is another error.
+        lost = (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)
+        return any(isinstance(arg, lost) for arg in reason.reason.args)
+    return isinstance(reason, ProtocolError)
 
 
 class _WebhookContext(threading.local):

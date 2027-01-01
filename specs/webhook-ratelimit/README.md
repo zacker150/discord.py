@@ -251,6 +251,20 @@ What counts as a lost reply is in `_is_connection_lost`, once in `discord/http.p
 connection. A timeout and a connection that was never made aren't. These raise the error as before. `SyncWebhook` has no timeout of
 its own. If closing the client is what ended the connection, the caller gets the error of the connection at once.
 
+Behind a proxy, `urllib3` closes the connection and then no longer knows that it got through. So `requests` raises
+`ProxyError: Unable to connect to proxy` for a lost reply as well. The error inside of that one tells the cases apart. This is
+what a real proxy gives with `urllib3` 1.26.5, 1.26.20, 2.0.7, 2.2.3, 2.5.0 and 2.8.1:
+
+| What happens | The error inside | Repeated |
+|---|---|---|
+| The proxy can't be reached | `NewConnectionError` or `ConnectTimeoutError` | no |
+| The proxy answers 407 or 502 | `OSError('Tunnel connection failed: ...')` | no |
+| The reply is lost | `RemoteDisconnected` or `ConnectionResetError` | yes, except for a POST |
+| The proxy hangs up without an answer | as for a lost reply, in some versions with another error around it | yes, except for a POST. Nothing was sent, so this does no harm. |
+
+Limit: `urllib3` 1.x doesn't tell that a reply with a `Content-Length` broke off in the middle, with and without a proxy. Then
+the call raises the error of `json.loads`, as before.
+
 ### A client that is closed
 
 Interactions, and webhooks that a client has fetched or made, use the HTTP session of that client. `Client.close` closes it
