@@ -293,6 +293,9 @@ Cached messages, threads and events:
   :attr:`Poll.total_votes`. As before, :func:`on_poll_vote_add` isn't called for them.
 - Keep the final result of a poll when the reply to :meth:`Poll.end` comes late. It put the
   earlier counts back. The :class:`PollAnswer` objects also stay the same now.
+- Keep :attr:`ScheduledEvent.user_count` right while users join and leave, also users who
+  aren't cached. It didn't change, and became 0 when the event was edited. It is still 0 if
+  Discord hasn't told the number yet.
 
 Images and videos:
 

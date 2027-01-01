@@ -121,6 +121,7 @@ class ScheduledEvent(Hashable):
         'status',
         '_cover_image',
         'user_count',
+        '_user_count_known',
         'creator',
         'channel_id',
         'creator_id',
@@ -130,6 +131,9 @@ class ScheduledEvent(Hashable):
     def __init__(self, *, state: ConnectionState, data: GuildScheduledEventPayload) -> None:
         self._state = state
         self._users: Dict[int, User] = {}
+        self.user_count: int = 0
+        # Whether Discord has told the number. Otherwise it is 0, and changes of it mean nothing.
+        self._user_count_known: bool = False
         self._update(data)
 
     def _update(self, data: GuildScheduledEventPayload) -> None:
@@ -143,7 +147,9 @@ class ScheduledEvent(Hashable):
         self.privacy_level: PrivacyLevel = try_enum(PrivacyLevel, data['privacy_level'])
         self.status: EventStatus = try_enum(EventStatus, data['status'])
         self._cover_image: Optional[str] = data.get('image', None)
-        self.user_count: int = data.get('user_count', 0)
+        if 'user_count' in data:
+            self.user_count = data['user_count']
+            self._user_count_known = True
         self.creator_id: Optional[int] = _get_as_snowflake(data, 'creator_id')
 
         creator = data.get('creator')
@@ -186,12 +192,17 @@ class ScheduledEvent(Hashable):
         """:class:`str`: The url for the scheduled event."""
         return f'https://discord.com/events/{self.guild_id}/{self.id}'
 
+    def _edited(self, data: GuildScheduledEventPayload) -> ScheduledEvent:
+        s = ScheduledEvent(state=self._state, data=data)
+        s._users = self._users
+        if not s._user_count_known:
+            s.user_count = self.user_count
+        return s
+
     async def __modify_status(self, status: EventStatus, reason: Optional[str], /) -> ScheduledEvent:
         payload = {'status': status.value}
         data = await self._state.http.edit_scheduled_event(self.guild_id, self.id, **payload, reason=reason)
-        s = ScheduledEvent(state=self._state, data=data)
-        s._users = self._users
-        return s
+        return self._edited(data)
 
     async def start(self, *, reason: Optional[str] = None) -> ScheduledEvent:
         """|coro|
@@ -550,9 +561,7 @@ class ScheduledEvent(Hashable):
             payload['entity_metadata'] = metadata
 
         data = await self._state.http.edit_scheduled_event(self.guild_id, self.id, **payload, reason=reason)
-        s = ScheduledEvent(state=self._state, data=data)
-        s._users = self._users
-        return s
+        return self._edited(data)
 
     async def delete(self, *, reason: Optional[str] = None) -> None:
         """|coro|
@@ -690,8 +699,13 @@ class ScheduledEvent(Hashable):
                 # There's no data left after this
                 break
 
-    def _add_user(self, user: User) -> None:
-        self._users[user.id] = user
+    def _add_user(self, user: Optional[User]) -> None:
+        if self._user_count_known:
+            self.user_count += 1
+        if user is not None:
+            self._users[user.id] = user
 
     def _pop_user(self, user_id: int) -> None:
+        if self._user_count_known:
+            self.user_count -= 1
         self._users.pop(user_id, None)

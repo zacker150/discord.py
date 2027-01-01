@@ -8,7 +8,7 @@ import copy
 import discord
 import pytest
 
-from cached_edits_world import World, poll
+from cached_edits_world import World, poll, scheduled_event
 from fakes.clock import settle
 
 
@@ -447,3 +447,60 @@ async def test_result_of_a_poll_that_the_bot_ends(result):
     assert w.message.poll is held and held.message is w.message
     assert held.is_finalized() and votes(held) == [4, 0, 0]
     assert held.victor_answer is not None and held.victor_answer.victor and held.victor_answer.poll is held
+
+
+@pytest.mark.asyncio
+async def test_number_of_interested_users_follows_the_events():
+    w = World(events=[scheduled_event(user_count=3)])
+    for user_id in (2, 555, 556):  # Only 2 is cached
+        w.discord.interest(user_id)
+    w.discord.interest(555, added=False)
+    w.discord.deliver()
+    assert w.event.user_count == 5
+    rich = [(name, event, user.id) for name, event, user in w.dispatched]
+    assert rich == [('scheduled_event_user_add', w.event, 2)]
+    w.discord.interest(2, added=False)
+    w.discord.deliver()
+    assert w.event.user_count == 4
+    assert not w.event._users
+
+
+@pytest.mark.asyncio
+async def test_edit_of_an_event_keeps_the_number_of_interested_users():
+    w = World(events=[scheduled_event(user_count=3)])
+    edited = await w.event.edit(name='new')
+    started = await w.event.start()
+    assert edited.user_count == started.user_count == 3
+    w.discord.interest(555)
+    w.discord.deliver()
+    before, after = w.dispatched[0][1:]
+    assert before.user_count == 3 and after is w.event
+    assert w.event.user_count == 4
+    w.discord.event_fields['user_count'] = 7
+    assert (await w.event.edit(name='newer')).user_count == 7
+    w.discord.deliver()
+    assert w.event.user_count == 7
+
+
+@pytest.mark.asyncio
+async def test_new_event_starts_with_nobody():
+    w = World()
+    w.discord.emit('guild_scheduled_event_create', scheduled_event())
+    w.discord.interest(555)
+    w.discord.deliver()
+    assert w.event.user_count == 1
+
+
+@pytest.mark.asyncio
+async def test_number_of_interested_users_is_zero_until_discord_tells_it():
+    w = World(events=[scheduled_event()])
+    w.discord.interest(2)
+    w.discord.interest(555, added=False)
+    w.discord.deliver()
+    assert w.event.user_count == 0
+    edited = await w.event.edit(name='new')
+    assert edited.user_count == 0
+    w.discord.emit('guild_scheduled_event_update', scheduled_event(user_count=7))
+    w.discord.interest(555)
+    w.discord.deliver()
+    assert w.event.user_count == 8

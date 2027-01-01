@@ -1816,6 +1816,7 @@ class ConnectionState(Generic[ClientT]):
         guild = self._get_guild(int(data['guild_id']))
         if guild is not None:
             scheduled_event = ScheduledEvent(state=self, data=data)
+            scheduled_event._user_count_known = True  # Nobody has joined a new one, unless the data says so
             guild._scheduled_events[scheduled_event.id] = scheduled_event
             self.dispatch('scheduled_event_create', scheduled_event)
         else:
@@ -1848,8 +1849,8 @@ class ConnectionState(Generic[ClientT]):
             scheduled_event = guild._scheduled_events.get(int(data['guild_scheduled_event_id']))
             if scheduled_event is not None:
                 user = self.get_user(int(data['user_id']))
+                scheduled_event._add_user(user)
                 if user is not None:
-                    scheduled_event._add_user(user)
                     self.dispatch('scheduled_event_user_add', scheduled_event, user)
                 else:
                     _log.debug('SCHEDULED_EVENT_USER_ADD referencing unknown user ID: %s. Discarding.', data['user_id'])
@@ -1866,9 +1867,10 @@ class ConnectionState(Generic[ClientT]):
         if guild is not None:
             scheduled_event = guild._scheduled_events.get(int(data['guild_scheduled_event_id']))
             if scheduled_event is not None:
-                user = self.get_user(int(data['user_id']))
+                user_id = int(data['user_id'])
+                user = self.get_user(user_id)
+                scheduled_event._pop_user(user_id)
                 if user is not None:
-                    scheduled_event._pop_user(user.id)
                     self.dispatch('scheduled_event_user_remove', scheduled_event, user)
                 else:
                     _log.debug('SCHEDULED_EVENT_USER_REMOVE referencing unknown user ID: %s. Discarding.', data['user_id'])
