@@ -13,7 +13,11 @@
 EXTENDS Integers, Sequences, FiniteSets
 
 CONSTANTS Fixed, Break, Translators, Calls, Syncs, MaxFaults, MaxCloses,
-          MaxGroupChanges, Strings
+          MaxGroupChanges, Strings,
+          Eager,        \* the program uses asyncio.eager_task_factory
+          Repeats       \* TRUE, as in the library: a close() that waits for a closing that is cancelled begins
+                        \* another one. A cancel can also reach the unload() that the closing runs.
+                        \* FALSE: the wait ends, and there is no such cancel. That has fewer states.
 
 None == "none"
 Ids == 1..Calls
@@ -25,9 +29,17 @@ VARIABLE s
    live       for each translator: load() calls that succeeded minus unload()
               calls that began
    busy       for each translator: load() and unload() calls that run
-   client     "open", "voice" (closing, disconnects from voice), "unload"
+   client     "open", "begun" (close() has made the closing task, which hasn't
+              run yet), "voice" (closing, disconnects from voice), "unload"
               (closing, in the translator's step), "rest" (closing, sockets),
-              "closed"
+              "closed", "cancelled" (the closing task was cancelled before it ran)
+   cut        the closing task was cancelled, whether it had run or not. With Repeats, an error of its unload() after that
+              sets it back, because the task then ends with that error. Without Repeats it stays.
+   waits      with Repeats: the calls whose load() or unload() waits for a closing that another close() has begun,
+              in the order in which they began to wait
+   removed    ConnectionState._closing_removed_translator
+   told       _closing_task is set, if the client closes. Only an eager close()
+              can run before that: see Alone.
    call       the set_translator() calls, and the translator's step of close()
      pc       "none", "lock" (only with Break), "before" (unload() before
               load()), "load", "after" (unload() of what was replaced), "done"
@@ -56,7 +68,12 @@ VARIABLE s
 
 vars == <<s>>
 Fix(b) == b \in Fixed
-Closing == s.client \in {"voice", "unload", "rest"}
+CloseRuns == s.client \in {"begun", "voice", "unload", "rest"}
+Closing == CloseRuns /\ s.told          \* Client._is_closing()
+
+(* An eager task begins inside create_task(), and nothing else runs until it
+   waits for something. Only then create_task() returns it. *)
+Alone == CloseRuns /\ ~s.told
 
 NoCall == [pc |-> "none", what |-> "set", target |-> None, old |-> None,
            reload |-> FALSE, out |-> "-", child |-> 0, forClose |-> FALSE,
@@ -68,7 +85,7 @@ Init ==
     s = [installed |-> first, decided |-> 0, n |-> 0,
          live |-> [t \in Translators |-> IF t = first THEN 1 ELSE 0],
          busy |-> [t \in Translators |-> 0],
-         client |-> "open", closes |-> 0, faults |-> 0, changes |-> 0,
+         client |-> "open", told |-> TRUE, cut |-> FALSE, waits |-> <<>>, removed |-> FALSE, closes |-> 0, faults |-> 0, changes |-> 0,
          call |-> [c \in Ids |-> NoCall], sync |-> [y \in Syncs |-> NoSync],
          syncs |-> 0, order |-> [y \in Syncs |-> 0], server |-> 0,
          crashed |-> FALSE, asked |-> FALSE, first |-> first]
@@ -132,6 +149,11 @@ CloseStep(x, c) ==
 InHook(c) == s.call[c].pc \in {"before", "load", "after"}
 Free(c)   == InHook(c) /\ s.call[c].child = 0 /\ ~s.call[c].forClose
 
+(* If the closing is cancelled, the close() that has begun it raises. Of those that
+   wait for it, the first one begins another closing, and the others wait for that. *)
+Waited == s.waits # <<>>
+WaitsOn(c) == \E i \in 1..Len(s.waits) : s.waits[i] = c
+
 LockFree(x) == \A c \in Ids : x.call[c].pc \in {"none", "lock", "done"}
 
 New(x, what, t, by, inClose) ==
@@ -141,12 +163,15 @@ New(x, what, t, by, inClose) ==
                              !.inClose = inClose, !.born = x.client]]
   IN IF by = 0 THEN y ELSE [y EXCEPT !.call[by].child = c]
 
-(* Every close() that can still come needs a call for its step. *)
-Reserved == MaxCloses - s.closes + (IF s.client = "voice" THEN 1 ELSE 0)
+(* Every closing that can still come needs a call for its step. With Repeats each
+   cancel can lead to one more. *)
+Reserved == MaxCloses - s.closes + (IF s.client \in {"begun", "voice", "cancelled"} THEN 1 ELSE 0)
+            + (IF Repeats THEN MaxFaults - s.faults + (IF s.cut /\ s.client # "cancelled" THEN 1 ELSE 0) ELSE 0)
 
 Begin(t, by) ==
   /\ s.n + Reserved < Calls
   /\ by # 0 => Free(by)
+  /\ Alone => by # 0 /\ s.call[by].inClose
   /\ LET c == s.n + 1
          x == New(s, "set", t, by, by # 0 /\ s.call[by].inClose)
      IN s' = IF t # None /\ Fix("SetWhileClosing") /\ Closing
@@ -161,7 +186,7 @@ SetTranslator  == \E t \in Translators \cup {None} : Begin(t, 0)
 SetInsideHook  == \E t \in Translators \cup {None}, by \in Ids : Begin(t, by)
 
 GetLock ==          \* Break "Lock": one call at a time, the oldest first
-  /\ LockFree(s)
+  /\ ~Alone /\ LockFree(s)
   /\ \E c \in Ids :
        /\ s.call[c].pc = "lock"
        /\ \A d \in 1..(c - 1) : s.call[d].pc # "lock"
@@ -170,15 +195,18 @@ GetLock ==          \* Break "Lock": one call at a time, the oldest first
 (* load() or unload() ends. It waits for what it awaits. *)
 CanEnd(c) ==
   /\ InHook(c)
+  /\ Alone => s.call[c].inClose
   /\ s.call[c].child # 0 => s.call[s.call[c].child].pc = "done"
-  /\ s.call[c].forClose => ~Closing
+  /\ s.call[c].forClose => ~Closing /\ ~(s.cut /\ WaitsOn(c))
+
+WaitsWithout(c) == SelectSeq(s.waits, LAMBDA d : d # c)
 
 HookReturns(c) ==
   /\ CanEnd(c)
   /\ LET k == s.call[c]
          t == IF k.pc = "load" THEN k.target ELSE k.old
          x == [s EXCEPT !.busy[t] = @ - 1, !.call[c].child = 0,
-                        !.call[c].forClose = FALSE]
+                        !.call[c].forClose = FALSE, !.waits = WaitsWithout(c)]
      IN s' = CASE k.pc = "before" ->
                     IF Fix("UnloadedStays") THEN Load(x, c) ELSE AsWrittenLoad(x, c)
                [] k.pc = "load" ->
@@ -195,19 +223,49 @@ HookFails(c) ==
   /\ LET k == s.call[c]
          t == IF k.pc = "load" THEN k.target ELSE k.old
          x == [s EXCEPT !.busy[t] = @ - 1, !.faults = @ + 1, !.call[c].child = 0,
-                        !.call[c].forClose = FALSE]
-     IN s' = Done(x, c, IF k.pc = "after" THEN k.out ELSE "failed")
+                        !.call[c].forClose = FALSE, !.waits = WaitsWithout(c)]
+         y == Done(x, c, IF k.pc = "after" THEN k.out ELSE "failed")
+     IN \* The closing task ends in the same way as its unload(), also if it was cancelled before
+        IF Repeats /\ k.what = "close" THEN \E cut \in BOOLEAN : s' = [y EXCEPT !.cut = cut]
+        ELSE s' = y
 
 -----------------------------------------------------------------------------
 (* Client.close and Client.clear *)
 
 CloseBegins ==
   /\ s.client = "open" /\ s.closes < MaxCloses
-  /\ s' = [s EXCEPT !.client = "voice", !.closes = @ + 1]
+  /\ s' = [s EXCEPT !.client = IF Eager THEN "voice" ELSE "begun", !.closes = @ + 1,
+                     !.told = ~Eager \/ Fix("EagerClose")]
+
+CloserStarts == s.client = "begun" /\ s' = [s EXCEPT !.client = "voice"]
+
+(* Every task is cancelled in the moment after close() was called. A task that
+   hasn't run yet then never runs, not even its `finally`. *)
+CloserNeverRuns ==
+  /\ s.client = "begun" /\ s.faults < MaxFaults
+  /\ s' = [s EXCEPT !.client = "cancelled", !.cut = TRUE, !.faults = @ + 1]
+
+(* close() is called again after the closing task was cancelled, or one that waited
+   for it goes on. As written it only raises the CancelledError of that task, and
+   the client counts as closed. *)
+CloseAgain ==
+  /\ s.cut /\ s.client \in {"cancelled", "closed"}
+  /\ IF Fix("ClosingNeverRan")
+     THEN LET new == s.client = "closed" /\ ~Waited
+          IN /\ new => s.closes < MaxCloses
+             /\ s' = [s EXCEPT !.client = IF Eager THEN "voice" ELSE "begun", !.cut = FALSE,
+                                !.closes = IF new THEN @ + 1 ELSE @,
+                                !.waits = IF Waited THEN Tail(@) ELSE @,
+                                \* The close() that had begun the old one has raised, so that wait is over
+                                !.call = IF Repeats THEN [c \in Ids |-> [@[c] EXCEPT !.forClose = WaitsOn(c)]] ELSE @]
+     ELSE s' = [s EXCEPT !.client = "closed"]
+
+CloserWaits == Alone /\ s' = [s EXCEPT !.told = TRUE]
 
 ToUnload(x) ==
   LET c == x.n + 1
-      y == [New(x, "close", None, 0, TRUE) EXCEPT !.client = "unload"]
+      y == [New(x, "close", None, 0, TRUE) EXCEPT !.client = "unload",
+                                                        !.removed = x.installed # None]
   IN IF "Lock" \in Break /\ ~LockFree(x) THEN [y EXCEPT !.call[c].pc = "lock"]
      ELSE CloseStep(y, c)
 
@@ -218,8 +276,8 @@ VoiceEnds ==        \* errors are ignored
 (* The closing task is cancelled while it disconnects from voice, for example
    at the end of asyncio.run(). *)
 VoiceCancelled ==
-  /\ s.client = "voice" /\ s.faults < MaxFaults
-  /\ LET x == [s EXCEPT !.faults = @ + 1]
+  /\ s.client = "voice" /\ ~Alone /\ s.faults < MaxFaults
+  /\ LET x == [s EXCEPT !.faults = @ + 1, !.cut = TRUE]
      IN s' = IF Fix("CancelledClose") THEN ToUnload(x) ELSE [x EXCEPT !.client = "rest"]
 
 CloseCall == CHOOSE c \in Ids : s.call[c].what = "close" /\ \A d \in Ids : d > c => s.call[d].what # "close"
@@ -228,16 +286,20 @@ UnloadStepEnds ==
   /\ s.client = "unload" /\ s.call[CloseCall].pc = "done"
   /\ s' = [s EXCEPT !.client = "rest"]
 
-CloseEnds == s.client = "rest" /\ s' = [s EXCEPT !.client = "closed"]
+CloseEnds == s.client = "rest" /\ s' = [s EXCEPT !.client = "closed", !.told = TRUE]
 
-Reopen == s.client = "closed" /\ s.closes < MaxCloses /\ s' = [s EXCEPT !.client = "open"]
+Reopen ==           \* clear() only looks whether the closing task is done
+  /\ s.client \in {"closed", "cancelled"} /\ s.closes < MaxCloses
+  /\ s' = [s EXCEPT !.client = "open", !.cut = FALSE, !.removed = FALSE, !.waits = <<>>,
+                     \* A close() that waited has returned, and doesn't close the client that is open again
+                     !.call = IF Repeats THEN [c \in Ids |-> [@[c] EXCEPT !.forClose = FALSE]] ELSE @]
 
 (* load() or unload() awaits client.close(). In the task that closes the client
    that returns at once. *)
 HookAwaitsClose ==
   \E c \in Ids :
     /\ Free(c) /\ Closing /\ ~s.call[c].inClose
-    /\ s' = [s EXCEPT !.call[c].forClose = TRUE]
+    /\ s' = [s EXCEPT !.call[c].forClose = TRUE, !.waits = IF Repeats THEN Append(@, c) ELSE @]
 
 -----------------------------------------------------------------------------
 (* CommandTree.sync *)
@@ -249,14 +311,11 @@ Translate(x, y) ==
                               left |-> Strings, stale |-> FALSE]]
 
 (* The client is closing, and that has removed a translator. *)
-ClosingRemovedIt ==
-  /\ s.client \in {"unload", "rest"}
-  /\ \E c \in Ids : /\ s.call[c].what = "close" /\ s.call[c].old # None
-                    /\ \A d \in Ids : d > c => s.call[d].what # "close"
+ClosingRemovedIt == CloseRuns /\ s.removed
 
 SyncBegins ==
   \E y \in Syncs :
-    /\ s.sync[y].pc = "idle"
+    /\ ~Alone /\ s.sync[y].pc = "idle"
     /\ LET x == [s EXCEPT !.syncs = @ + 1, !.order[y] = s.syncs + 1]
        IN s' = IF Fix("SyncMixes") /\ s.installed = None /\ ClosingRemovedIt
                THEN [x EXCEPT !.sync[y].pc = "raised"] ELSE Translate(x, y)
@@ -270,24 +329,24 @@ SyncChecks(x, y, pc) ==
   ELSE [x EXCEPT !.sync[y].pc = pc]
 
 SyncTranslates(y) ==    \* translate() returns
-  /\ s.sync[y].pc = "read"
+  /\ ~Alone /\ s.sync[y].pc = "read"
   /\ LET x == [s EXCEPT !.sync[y].left = @ - 1, !.asked = @ \/ (s.sync[y].stale /\ s.sync[y].left < Strings)]
      IN s' = IF s.sync[y].left > 1 THEN x ELSE SyncChecks(x, y, "send")
 
 SyncWakes(y) ==         \* Break "SyncWaits": wait for a translator
-  /\ s.sync[y].pc = "wait" /\ s.installed # None
+  /\ ~Alone /\ s.sync[y].pc = "wait" /\ s.installed # None
   /\ s' = Translate(s, y)
 
 SyncFails(y) ==         \* translate() raises
-  /\ s.sync[y].pc = "read" /\ (s.sync[y].stale \/ s.faults < MaxFaults)
+  /\ ~Alone /\ s.sync[y].pc = "read" /\ (s.sync[y].stale \/ s.faults < MaxFaults)
   /\ s' = SyncChecks([s EXCEPT !.faults = IF s.sync[y].stale THEN @ ELSE @ + 1], y, "raised")
 
 SyncArrives(y) ==
-  /\ s.sync[y].pc = "send"
+  /\ ~Alone /\ s.sync[y].pc = "send"
   /\ s' = [s EXCEPT !.sync[y].pc = "done", !.server = s.order[y]]
 
 GroupChanges ==         \* Group.add_command while a sync reads that group
-  /\ s.changes < MaxGroupChanges
+  /\ ~Alone /\ s.changes < MaxGroupChanges
   /\ \E y \in Syncs :
        /\ s.sync[y].pc = "read"
        /\ s' = IF Fix("GroupChanges") THEN [s EXCEPT !.changes = @ + 1]
@@ -297,7 +356,8 @@ GroupChanges ==         \* Group.add_command while a sync reads that group
 Next ==
   \/ SetTranslator \/ SetInsideHook \/ GetLock
   \/ \E c \in Ids : HookReturns(c) \/ HookFails(c)
-  \/ CloseBegins \/ VoiceEnds \/ VoiceCancelled \/ UnloadStepEnds \/ CloseEnds
+  \/ CloseBegins \/ CloserWaits \/ CloserStarts \/ CloserNeverRuns \/ CloseAgain
+  \/ VoiceEnds \/ VoiceCancelled \/ UnloadStepEnds \/ CloseEnds
   \/ Reopen \/ HookAwaitsClose
   \/ SyncBegins \/ GroupChanges
   \/ \E y \in Syncs : SyncTranslates(y) \/ SyncWakes(y) \/ SyncFails(y) \/ SyncArrives(y)
@@ -307,8 +367,8 @@ Next ==
 Spec ==
   /\ Init /\ [][Next]_vars
   /\ \A c \in Ids : WF_vars(HookReturns(c))
-  /\ WF_vars(VoiceEnds) /\ WF_vars(UnloadStepEnds) /\ WF_vars(CloseEnds)
-  /\ WF_vars(GetLock)
+  /\ WF_vars(CloserStarts) /\ WF_vars(VoiceEnds) /\ WF_vars(UnloadStepEnds) /\ WF_vars(CloseEnds)
+  /\ WF_vars(GetLock) /\ WF_vars(Waited /\ CloseAgain)
   /\ \A y \in Syncs : WF_vars(SyncTranslates(y)) /\ WF_vars(SyncWakes(y)) /\ WF_vars(SyncArrives(y))
 
 -----------------------------------------------------------------------------
@@ -336,10 +396,16 @@ Expected(c) ==
 Quiet == \A c \in Ids : s.call[c].pc \in {"none", "after", "done"}
 NewestDecides == Quiet => s.installed = Expected(s.n)
 
-(* After close() only a call that began after it can have installed something. *)
+(* After close() only a call that began after it can have installed something.
+   That includes a close() that follows one that was cancelled. *)
 CloseLeavesNothing ==
   s.client = "closed" =>
     s.installed = None \/ (s.decided # 0 /\ s.call[s.decided].born = "closed")
+
+(* A close() that waits for a closing of another one, here in a load() or unload(), ends when the client is closed. *)
+WaitEndsClosed ==
+  [][\A c \in Ids : s.call[c].forClose /\ ~s'.call[c].forClose /\ (Repeats => WaitsOn(c))
+       => (s.client = "closed" /\ ~s.cut) \/ s'.client = "open"]_vars
 
 SyncIsWhole    == \A y \in Syncs : s.sync[y].pc = "send" => ~s.sync[y].stale
 SyncNeverBreaks == ~s.crashed
@@ -361,4 +427,9 @@ LimitAskedAfterUnload == ~s.asked
 LimitFailedReload == \A c \in Ids : ~(s.call[c].out = "failed" /\ s.call[c].reload /\ s.installed = None /\ c = s.n)
 LimitSyncDuringReload == \A y \in Syncs : ~(s.sync[y].pc = "send" /\ s.sync[y].tr = None
                             /\ \E c \in Ids : s.call[c].reload /\ s.call[c].pc \in {"before", "load"})
+
+(* For Traces.cfg: the closing task runs in the next turn of the event loop. *)
+StartsAtOnce == s.client = "begun" => s'.client # "begun"
+(* And a close() that waits goes on at once, unless clear() is called in that moment. *)
+RepeatsAtOnce == Waited /\ s.cut /\ s.client \in {"cancelled", "closed"} => s'.client \in {"begun", "open"}
 =============================================================================

@@ -84,6 +84,7 @@ if TYPE_CHECKING:
         ContextT,
         MaybeAwaitableFunc,
     )
+    from .cog import _Limits
     from .core import Command
     from .hybrid import CommandCallback, ContextT, P, _HybridCommandDecoratorKwargs, _HybridGroupDecoratorKwargs
     from discord.client import _ClientOptions
@@ -329,6 +330,8 @@ class BotBase(GroupMixin[None]):
         # The names that add_cog, or an extension operation, is busy with
         self.__busy_cogs: Set[str] = set()
         self.__busy_extensions: Set[str] = set()
+        # The limits of the cogs in extensions that are being rolled back, by class and name
+        self.__old_limits: Dict[Tuple[Type[Cog], str], _Limits] = {}
         self._checks: List[UserCheck] = []
         self._check_once: List[UserCheck] = []
         self._before_invoke: Optional[CoroFunc] = None
@@ -609,6 +612,9 @@ class BotBase(GroupMixin[None]):
         This function is idempotent and will not raise an exception
         if the function is not in the global checks.
 
+        If a use of a command is going through these checks at the moment, then
+        the removed one can still run for it.
+
         .. versionchanged:: 2.0
 
             ``func`` parameter is now positional-only.
@@ -676,7 +682,8 @@ class BotBase(GroupMixin[None]):
         if len(data) == 0:
             return True
 
-        return await discord.utils.async_all(f(ctx) for f in data)  # type: ignore
+        # A check can be removed while another one runs, for example with its cog, and none may be skipped because of that
+        return await discord.utils.async_all(f(ctx) for f in tuple(data))  # type: ignore
 
     async def is_owner(self, user: User, /) -> bool:
         """|coro|
@@ -988,6 +995,10 @@ class BotBase(GroupMixin[None]):
         try:
             if existing is not None:
                 await self.remove_cog(cog_name, guild=guild, guilds=guilds)
+
+            limits = self.__old_limits.get((type(cog), cog_name))
+            if limits is not None:
+                cog._set_limits(limits)
 
             cog = await cog._inject(self, override=override, guild=guild, guilds=guilds)
             self.__cogs[cog_name] = cog
@@ -1385,6 +1396,12 @@ class BotBase(GroupMixin[None]):
 
             # get the previous module states from sys modules
             modules = self._get_modules(lib.__name__)
+            # not the cogs, since an error that somebody keeps also keeps this
+            limits = {
+                (type(cog), cog_name): cog._get_limits()
+                for cog_name, cog in self.__cogs.items()
+                if self._owns_module(lib.__name__, cog.__module__)
+            }
 
             # Unload and then load the module...
             clean_up = _CleanUp()
@@ -1405,7 +1422,12 @@ class BotBase(GroupMixin[None]):
                 clean_up.finish()
             except Exception:
                 # if the old setup fails, then Python adds this error at the end of its context
-                await self._roll_back(lib, name, modules, subcommands)
+                self.__old_limits.update(limits)
+                try:
+                    await self._roll_back(lib, name, modules, subcommands)
+                finally:
+                    for key in limits:
+                        self.__old_limits.pop(key, None)
                 raise
             # no roll-back after a cancellation: the task has to end, but setup could take forever
 
@@ -1425,7 +1447,11 @@ class BotBase(GroupMixin[None]):
                 for table, before in now + copies:
                     for key, command in before.items():
                         if key not in table and table.get(command.name, command) is command:
-                            table[key] = command
+                            if table is group.all_commands:
+                                # The group has to know all names, also for a removal after Command.update has changed them
+                                group._add_name(key, command)
+                            else:
+                                table[key] = command
 
         clean_up = _CleanUp()
         await clean_up.run(setup)

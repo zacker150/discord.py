@@ -909,7 +909,7 @@ class Command(Generic[GroupT, P, T]):
         predicates = getattr(param.autocomplete, '__discord_app_commands_checks__', [])
         if predicates:
             try:
-                passed = await async_all(f(interaction) for f in predicates)  # type: ignore
+                passed = await async_all(f(interaction) for f in tuple(predicates))  # type: ignore
             except Exception:
                 passed = False
 
@@ -1020,7 +1020,7 @@ class Command(Generic[GroupT, P, T]):
         if not predicates:
             return True
 
-        return await async_all(f(interaction) for f in predicates)  # type: ignore
+        return await async_all(f(interaction) for f in tuple(predicates))  # type: ignore
 
     def error(self, coro: Error[GroupT]) -> Error[GroupT]:
         """A decorator that registers a coroutine as a local error handler.
@@ -1142,6 +1142,9 @@ class Command(Generic[GroupT, P, T]):
 
         This function is idempotent and will not raise an exception
         if the function is not in the command's checks.
+
+        If a use of the command is going through its checks at the moment, then
+        the removed one can still run for it.
 
         Parameters
         -----------
@@ -1320,7 +1323,7 @@ class ContextMenu:
         if not predicates:
             return True
 
-        return await async_all(f(interaction) for f in predicates)  # type: ignore
+        return await async_all(f(interaction) for f in tuple(predicates))  # type: ignore
 
     def _has_any_error_handlers(self) -> bool:
         return self.on_error is not None
@@ -1380,6 +1383,9 @@ class ContextMenu:
 
         This function is idempotent and will not raise an exception
         if the function is not in the command's checks.
+
+        If a use of the command is going through its checks at the moment, then
+        the removed one can still run for it.
 
         Parameters
         -----------

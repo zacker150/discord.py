@@ -7,7 +7,11 @@
 (* One event loop thread runs all tasks. A task gives it up only when a     *)
 (* user hook (cog_load or cog_unload) suspends. So one action here is what  *)
 (* Python runs from the end of one hook to the start of the next.           *)
-EXTENDS Naturals, FiniteSets
+(*                                                                          *)
+(* Meanwhile somebody can use a command: bot.py can_run, hybrid.py          *)
+(* _invoke_with_namespace. The checks and the callback of the command       *)
+(* suspend too.                                                             *)
+EXTENDS Naturals, Sequences, FiniteSets
 
 CONSTANTS
   Tasks,        \* each task does one operation
@@ -19,7 +23,10 @@ CONSTANTS
   SlashHalf,    \* with RemoveByName fixed, which slash command belongs to the hybrid command of cog k:
                 \*   "any":     each one that was made for this hybrid command
                 \*   "present": only the one that it has now. None after TurnOff
-  Hang          \* a task whose hooks may never return, or 0
+  Hang,         \* a task whose hooks may never return, or 0
+  Using,        \* the commands that somebody may use, once. "main": one of the main program. "grp": a hybrid one
+                \* in the slash group of cog g. {}: nobody uses one
+  RemovedCheck  \* with LiveChecks fixed, a check that is removed while an earlier one runs: "runs" or "skipped"
 
 F(bug) == bug \in Fixed
 None   == <<>>
@@ -33,6 +40,7 @@ Cogs    == {"g", "k", "n"}
 Keys    == {"grp", "hyb", "guild", "global", "name-g"}
 KeysOf(c) == CASE c = "g" -> {"grp"} [] c = "k" -> {"hyb", "guild", "global"} [] c = "n" -> {}
 HasCheck(c) == c \in {"k", "n"}
+Range(q) == {q[j] : j \in 1..Len(q)}
 Ops     == [kind : {"add"}, cog : Cogs, over : {FALSE}] \cup [kind : {"add"}, cog : {"k"}, over : {TRUE}]
            \cup [kind : {"remove"}, cog : Cogs, over : {FALSE}]
 Foreign == <<0, "foreign">>
@@ -41,10 +49,11 @@ VARIABLES
   cogs,      \* bot.cogs: name -> cog instance <<task that added it, name>>
   cmd,       \* bot.all_commands: whose text command of cog k is registered
   tree,      \* bot.tree: slash command name -> owner
-  lis, chk,  \* bot.extra_events, bot._checks: the cogs that have a listener, a check
+  lis, chk,  \* bot.extra_events, bot._checks: the cogs that have a listener, a check. The checks have an order
   at,        \* where each task is suspended
   turnedOff, \* cogs whose hybrid command lost its slash command after that was registered
   op, result, faults, cancels,
+  use,       \* the use of a command, see below
   \* history, only read by the properties
   foreign,   \* the slash command that the main program owns, or "no". override=True can take it away
   live,      \* cogs whose add_cog succeeded and that nobody removed since
@@ -54,7 +63,7 @@ VARIABLES
 
 regs == <<cogs, cmd, tree, lis, chk>>
 hist == <<live, started, ended>>
-vars == <<regs, turnedOff, at, op, result, faults, cancels, foreign, hist, cancelled>>
+vars == <<regs, turnedOff, at, op, result, faults, cancels, use, foreign, hist, cancelled>>
 
 Inst(p) == <<p, op[p].cog>>
 Suspended == {"load", "undo", "unload", "replace"}
@@ -63,11 +72,12 @@ BusyNames == {op[p].cog : p \in Adding}
 
 Init ==
   /\ foreign \in ForeignKeys
-  /\ cogs = [c \in Cogs |-> None] /\ cmd = None /\ lis = {} /\ chk = {}
+  /\ cogs = [c \in Cogs |-> None] /\ cmd = None /\ lis = {} /\ chk = <<>>
   /\ tree = [x \in Keys |-> IF x = foreign THEN Foreign ELSE None]
   /\ at = [p \in Tasks |-> "start"] /\ result = [p \in Tasks |-> "-"]
   /\ op \in [Tasks -> Ops]
   /\ faults = MaxFaults /\ cancels = MaxCancels
+  /\ use = [at |-> "none", of |-> None, early |-> FALSE, before |-> FALSE, after |-> FALSE, begun |-> <<>>, i |-> 0, ran |-> {}, missed |-> {}]
   /\ turnedOff = {} /\ live = {} /\ started = {} /\ ended = {} /\ cancelled = {}
 
 Finish(p, out) == at' = [at EXCEPT ![p] = "done"] /\ result' = [result EXCEPT ![p] = out]
@@ -82,7 +92,7 @@ Without(t, i, ks) == [x \in Keys |-> IF x \in ks /\ (F("RemoveByName") => Own(t,
 Eject(c) ==
   LET i == cogs[c] IN
   /\ cogs' = [cogs EXCEPT ![c] = None]
-  /\ lis' = lis \ {i} /\ chk' = chk \ {i}
+  /\ lis' = lis \ {i} /\ chk' = SelectSeq(chk, LAMBDA x : x # i)
   /\ cmd' = IF c = "k" THEN None ELSE cmd
   /\ tree' = CASE c = "k" -> Without(tree, i, (IF cmd # None THEN {"hyb"} ELSE {}) \cup {"guild"}
                                                \cup (IF F("StickyGuild") THEN {"global"} ELSE {}))
@@ -90,10 +100,12 @@ Eject(c) ==
                [] c = "n" -> tree
   /\ ended' = ended \cup {i} /\ live' = live \ {i}
 
-(* The part of add_cog before cog_load: a GroupCog's group goes into the    *)
-(* tree. t is the tree at this point.                                       *)
+(* The part of add_cog before cog_load. As written, a GroupCog's group goes *)
+(* into the tree here. With EarlyGroup fixed, nothing does.                 *)
+(* t is the tree at this point.                                             *)
 BeginLoad(p, t) ==
-  IF op[p].cog = "g" /\ t["grp"] # None
+  IF F("EarlyGroup") THEN Suspend(p, "load") /\ tree' = t
+  ELSE IF op[p].cog = "g" /\ t["grp"] # None
   THEN Finish(p, "err") /\ tree' = t                       \* CommandAlreadyRegistered
   ELSE Suspend(p, "load") /\ tree' = IF op[p].cog = "g" THEN [t EXCEPT !["grp"] = Inst(p)] ELSE t
 
@@ -129,7 +141,8 @@ CogLoaded(p, aliasClash) ==
          i == Inst(p)
          over == op[p].over
          textFails  == c = "k" /\ (aliasClash \/ cmd # None \/ tree["hyb"] # None)
-         slashFails == c = "k" /\ ~over /\ (tree["guild"] # None \/ tree["global"] # None)
+         slashFails == \/ c = "k" /\ ~over /\ (tree["guild"] # None \/ tree["global"] # None)
+                       \/ c = "g" /\ F("EarlyGroup") /\ tree["grp"] # None
          undo == Suspend(p, "undo") /\ ended' = ended \cup {i}
      IN
      /\ started' = started \cup {i}
@@ -139,14 +152,15 @@ CogLoaded(p, aliasClash) ==
           /\ undo /\ UNCHANGED <<cogs, lis, chk, live, foreign>>
         ELSE IF slashFails THEN                            \* bot.tree.add_command raised
           IF F("InjectNoUndo") THEN undo /\ UNCHANGED <<regs, live, foreign>>
-          ELSE /\ cmd' = i /\ lis' = lis \cup {i} /\ chk' = chk \cup {i}
-               /\ tree' = [tree EXCEPT !["hyb"] = i, !["guild"] = IF @ = None THEN i ELSE @]
+          ELSE /\ lis' = lis \cup {i} /\ cmd' = (IF c = "k" THEN i ELSE cmd)
+               /\ chk' = (IF c = "k" THEN Append(chk, i) ELSE chk)
+               /\ tree' = IF c = "g" THEN tree ELSE [tree EXCEPT !["hyb"] = i, !["guild"] = IF @ = None THEN i ELSE @]
                /\ Finish(p, "err") /\ UNCHANGED <<cogs, live, ended, foreign>>
         ELSE
           /\ cogs' = [cogs EXCEPT ![c] = i]
           /\ cmd' = IF c = "k" THEN i ELSE cmd
           /\ tree' = [x \in Keys |-> IF x \in KeysOf(c) THEN i ELSE tree[x]]
-          /\ lis' = lis \cup {i} /\ chk' = IF HasCheck(c) THEN chk \cup {i} ELSE chk
+          /\ lis' = lis \cup {i} /\ chk' = IF HasCheck(c) THEN Append(chk, i) ELSE chk
           /\ live' = live \cup {i}
           /\ foreign' = IF foreign \in KeysOf(c) THEN "no" ELSE foreign   \* only possible with override=True
           /\ Finish(p, "ok") /\ UNCHANGED ended
@@ -187,20 +201,55 @@ TurnOff ==
   /\ cogs["k"] \notin {None} \cup turnedOff /\ turnedOff' = turnedOff \cup {cogs["k"]}
   /\ UNCHANGED <<regs, at, op, result, faults, cancels, foreign, hist, cancelled>>
 
+(* A use of a command: bot.can_run awaits the checks one by one, then the   *)
+(* callback runs. A use changes nothing that others read, so one is enough. *)
+(*   of      the cog of the command                                         *)
+(*   early   the use began before cog_load of that cog had finished         *)
+(*   before, after   cog_before_invoke and cog_after_invoke ran             *)
+(*   begun   bot._checks when the first check began                         *)
+(*   i       the position of the check that runs                            *)
+(*   ran     the checks that ran                                            *)
+(*   missed  when the callback started: the checks that the bot had all the *)
+(*           time, but that did not run                                     *)
+(* Cog._inject sets command.cog after cog_load, and the hooks look there.   *)
+HasHooks(u) == u.of \in started
+NextCheck(u) ==
+  LET list == IF F("LiveChecks") THEN u.begun ELSE chk
+      left == {j \in 1..Len(list) : j > u.i /\ (RemovedCheck = "skipped" => list[j] \in Range(chk))}
+      j == CHOOSE x \in left : \A y \in left : x <= y
+  IN IF left = {} THEN [u EXCEPT !.at = "callback", !.before = HasHooks(u),
+                                    !.missed = (Range(u.begun) \cap Range(chk)) \ u.ran]
+     ELSE [u EXCEPT !.i = j, !.ran = @ \cup {list[j]}]
+UseBegins ==
+  /\ use.at = "none"
+  /\ \E c \in Using :
+       /\ c = "grp" => tree["grp"] \notin {None, Foreign}
+       /\ LET i == IF c = "grp" THEN tree["grp"] ELSE None IN
+          use' = NextCheck([use EXCEPT !.at = "checks", !.begun = chk, !.of = i, !.early = i # None /\ i \notin started])
+UseGoesOn ==
+  \/ use.at = "checks" /\ use' = NextCheck(use)
+  \/ use.at = "callback" /\ use' = [use EXCEPT !.at = "done", !.after = HasHooks(use)]
+
 Start(p)  == (AddCog(p) \/ RemoveCog(p)) /\ UNCHANGED turnedOff
 Resume(p) == /\ UNCHANGED turnedOff
              /\ \/ Replaced(p) \/ CogLoaded(p, FALSE) \/ CogLoaded(p, TRUE) \/ CogLoadRaised(p)
                 \/ CogLoadCancelled(p) \/ UndoDone(p) \/ UndoCancelled(p) \/ Unloaded(p) \/ UnloadCancelled(p)
-Next == TurnOff \/ \E p \in Tasks : Start(p) \/ Resume(p)
+NotUse == <<regs, turnedOff, at, op, result, faults, cancels, foreign, hist, cancelled>>
+Next == \/ (TurnOff \/ \E p \in Tasks : Start(p) \/ Resume(p)) /\ UNCHANGED use
+        \/ (UseBegins \/ UseGoesOn) /\ UNCHANGED NotUse
 
-(* A started task runs. Every hook ends, except those of the task Hang.     *)
-Spec == Init /\ [][Next]_vars /\ \A p \in Tasks : WF_vars(Start(p)) /\ (p # Hang => WF_vars(Resume(p)))
+(* A started task runs. Every hook ends, except those of the task Hang. So  *)
+(* do the checks and callbacks of commands.                                 *)
+Spec == /\ Init /\ [][Next]_vars
+        /\ \A p \in Tasks : /\ WF_vars(Start(p) /\ UNCHANGED use)
+                            /\ p # Hang => WF_vars(Resume(p) /\ UNCHANGED use)
+        /\ WF_vars(UseGoesOn /\ UNCHANGED NotUse)
 
 -----------------------------------------------------------------------------
 Complete(i) == LET c == i[2] IN
-  /\ cogs[c] = i /\ i \in lis /\ (HasCheck(c) => i \in chk) /\ (c = "k" => cmd = i)
+  /\ cogs[c] = i /\ i \in lis /\ (HasCheck(c) => i \in Range(chk)) /\ (c = "k" => cmd = i)
   /\ \A x \in KeysOf(c) : tree[x] = i
-Pieces == (lis \cup chk \cup {cmd} \cup {cogs[c] : c \in Cogs} \cup {tree[x] : x \in Keys}) \ {None, Foreign}
+Pieces == (lis \cup Range(chk) \cup {cmd} \cup {cogs[c] : c \in Cogs} \cup {tree[x] : x \in Keys}) \ {None, Foreign}
 
 (* A cog that nobody is adding is registered completely or not at all.      *)
 AllOrNothing == \A i \in Pieces : (i[1] \in Adding) \/ Complete(i)
@@ -212,6 +261,18 @@ HooksPaired == \A i \in started : cogs[i[2]] = i \/ i \in ended
 OthersUntouched == foreign # "no" => tree[foreign] = Foreign
 (* A task that was cancelled ends as cancelled.                             *)
 CancelIsRaised == \A p \in cancelled : result[p] = "cancel"
+(* No use gets past a check that the bot had all the time.                  *)
+RegisteredChecksRun == use.missed = {}
+(* Nor past one that was removed meanwhile. A reload removes the check of a *)
+(* cog and adds that of the new version, which this use doesn't run.        *)
+RemovedChecksRun == use.at \in {"callback", "done"} => Range(use.begun) \subseteq use.ran
+(* Nobody uses a command of a cog whose cog_load has not finished.          *)
+OnlyLoadedCogs == ~use.early
+(* A use that runs cog_after_invoke has run cog_before_invoke, and the      *)
+(* other way round.                                                         *)
+UseHooksPaired == use.at = "done" => use.before = use.after
+(* Every use of a command ends.                                             *)
+UsesEnd == (use.at = "checks") ~> (use.at = "done")
 (* Nobody waits forever, not even if a hook of another task never returns.  *)
 EveryoneFinishes == \A p \in Tasks \ {Hang} : <>(at[p] = "done")
 =============================================================================

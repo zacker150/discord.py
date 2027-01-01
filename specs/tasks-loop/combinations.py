@@ -1,8 +1,9 @@
-"""2304 combinations of two method calls, too slow for every run of the test suite. From the root of the repository:
+"""4608 combinations of two method calls, too slow for every run of the test suite. From the root of the repository:
 
     python -m pytest specs/tasks-loop/combinations.py
 
-The parts, one for each kind of loop and hook, are independent. `-k "relative-body"` runs one of them.
+The parts, one for each kind of loop and hook, without and with asyncio.eager_task_factory, are independent.
+`-k "lazy-relative-body"` runs one of them.
 """
 
 import asyncio
@@ -125,10 +126,16 @@ async def one(loop, kind, hook, late, first, second, delay):
 
 @pytest.mark.parametrize('hook', ['before', 'body', 'after', 'error'])
 @pytest.mark.parametrize('kind', ['relative', 'explicit'])
-def test_every_method_from_every_hook(kind, hook):
+@pytest.mark.parametrize('tasks_are', ['lazy', 'eager'])
+def test_every_method_from_every_hook(tasks_are, kind, hook):
+    if tasks_are == 'eager' and sys.version_info < (3, 12):
+        pytest.skip('asyncio.eager_task_factory is new in Python 3.12')
+
     async def scenario():
         loop = asyncio.get_running_loop()
         loop.late = 1e-5  # like a real loop
+        if tasks_are == 'eager':
+            loop.set_task_factory(asyncio.eager_task_factory)
         problems = {}
         for case in itertools.product(
             (False, True),

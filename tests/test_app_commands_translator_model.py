@@ -103,6 +103,8 @@ class World:
         try:
             while (order := await orders.get()) != 'return':
                 if order == 'raise':
+                    if call.get() == 'close':
+                        raise ValueError
                     self.faults += 1
                     # One of them stands for a cancel
                     raise asyncio.CancelledError if self.faults % 2 else ValueError
@@ -176,11 +178,26 @@ class World:
             self.orders[args[0]].put_nowait(self.client.close)
         elif what in ('hook returns', 'hook fails'):
             self.orders[args[0]].put_nowait('return' if what == 'hook returns' else 'raise')
-        elif what == 'close':
-            self.phase = 'voice'
+        elif what == 'hook is cancelled':  # the unload() of the closing
+            self.client._closing_task.cancel()
+        elif what in ('close', 'close again', 'waiting close again'):
+            self.phase = 'begun'
             self.voice_gate, self.http_gate = asyncio.Event(), asyncio.Event()
             self.client._connection._voice_clients[1] = Voice(self.client, self.voice_gate)
-            self.spawn(self.close())
+            old = self.client._closing_task
+            if what != 'waiting close again':
+                self.spawn(self.close())
+            for _ in range(20):
+                if self.client._closing_task is not old:
+                    return  # The closing task exists now, and runs in the next turn of the event loop
+                await asyncio.sleep(0)
+            raise AssertionError('no closing began')
+        elif what == 'closing begins':
+            self.phase = 'voice'
+        elif what == 'closing never runs':
+            self.phase = 'cancelled'
+            self.client._closing_task.cancel()
+            return  # The next close() can come in the same turn
         elif what in ('voice ends', 'voice is cancelled'):
             self.phase = 'unload'
             self.calls = self.closing = self.calls + 1
@@ -190,7 +207,10 @@ class World:
                 self.client._closing_task.cancel()
         elif what == 'close ends':
             self.http_gate.set()
+            await self.closing_done()
+            return  # A close() that waited may begin again soon
         elif what == 'reopen':
+            await self.closing_done()
             self.client.clear()
             await self.client._async_setup_hook()
             self.phase = 'open'
@@ -210,6 +230,10 @@ class World:
         else:
             raise ValueError(what)
         await settle()
+
+    async def closing_done(self):
+        while not self.client._closing_task.done():
+            await asyncio.sleep(0)
 
     def state(self):
         if self.phase == 'rest' and self.client._closing_task.done():
@@ -234,6 +258,7 @@ async def replay(line):
         await world.do(*step)
         expected = {key: value for key, value in {**expected, **changed}.items() if value is not None}
         assert world.state() == expected, f'step {number} of {first} {steps[:number]}'
+    await settle()  # Those who called close() get its error
     for task in world.tasks:
         task.cancel()
     await asyncio.gather(*world.tasks, return_exceptions=True)
