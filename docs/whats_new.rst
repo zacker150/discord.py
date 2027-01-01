@@ -398,6 +398,20 @@ Cache of servers:
   good. Without a gateway connection both are empty.
 - Keep the :class:`Guild` object if the bot is removed from a guild and joins it again while
   that guild is unavailable. Messages in the cache had the old one.
+- Forget members who left while a :class:`Guild` was unavailable. Discord often sends only
+  some of the members after that, so the others stay until the library has requested all of
+  them, which it does with ``chunk_guilds_at_startup``. They are shown as offline meanwhile.
+- Behavior change: :attr:`Guild.chunked` is ``False`` after the guild was unavailable if
+  Discord did not send all members. Then the library requests them even if their number is
+  the same as before.
+- Behavior change: :func:`on_guild_available` comes at once if the guild was loaded before it
+  became unavailable. It waited for the members if their number had changed. They are loaded
+  in the background, with at most half of what the library sends in a minute, and what the
+  bot itself leaves free, so that :meth:`Client.change_presence` and others don't wait after
+  a large outage. If the bot always sends as much as it may, about one guild is loaded per
+  minute.
+- Call :func:`on_member_join` for a member who had left while the guild was unavailable and
+  comes back. It was ignored, and :attr:`Guild.member_count` was too low.
 
 Extensions and cogs:
 

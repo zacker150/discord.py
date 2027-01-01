@@ -414,6 +414,20 @@ class Member(discord.abc.Messageable, _UserTag):
         self._user = member._user
         return self
 
+    def _update_from_member(self, other: Member) -> None:
+        # Everything but the presence and the user, which members share
+        self.nick = other.nick
+        self.joined_at = other.joined_at
+        self.premium_since = other.premium_since
+        self.pending = other.pending
+        self.timed_out_until = other.timed_out_until
+        self._roles = other._roles
+        self._avatar = other._avatar
+        self._banner = other._banner
+        self._flags = other._flags
+        self._permissions = other._permissions
+        self._avatar_decoration_data = other._avatar_decoration_data
+
     async def _get_channel(self) -> DMChannel:
         ch = await self.create_dm()
         return ch

@@ -50,7 +50,7 @@ async def test_request_ends_during_its_send(kind):
         assert len(w.requests()) == 1
         await w.new_session()
         await w.log_in()
-        assert w.state._chunk_requests == {}
+        assert w.state._chunk_requests == {} and w.state._member_queries == {}
         await asyncio.sleep(16)  # query_members would then wait for 30 s
         assert task.done()
         assert kind == 'chunk' or isinstance(task.exception(), asyncio.TimeoutError)
@@ -586,7 +586,7 @@ def test_requests_end_at_any_moment(kind):
                 expected = (type(None), ConnectionResetError) + (asyncio.TimeoutError,) * (task is tasks[-1])
                 assert isinstance(task.exception(), expected)
             assert not pending
-            assert not [request for request in w.state._chunk_requests.values() if request.waiters]
+            assert not [request for request in w.state._chunk_requests.values() if request.waiters] and not w.state._member_queries
 
     for ticks in range(1, 13):
         clock.run(main(ticks))
@@ -669,7 +669,7 @@ async def test_query_members_leaves_no_request():
         w.behave(broken=True)
         with pytest.raises(ConnectionResetError):
             await guild.query_members('a')
-        assert w.state._chunk_requests == {}
+        assert w.state._chunk_requests == {} and w.state._member_queries == {}
 
 
 @pytest.mark.parametrize('arrived', [False, True])
@@ -692,7 +692,7 @@ async def test_query_members_ends_without_the_whole_answer(end, arrived):
         else:
             w.client.clear()
         assert await finishes(task, 1) and isinstance(task.exception(), asyncio.TimeoutError)
-        assert w.state._chunk_requests == {}
+        assert w.state._chunk_requests == {} and w.state._member_queries == {}
 
 
 @fake_clock
@@ -981,7 +981,10 @@ async def test_member_leaves_before_the_answer(kind, rejoins):
 @pytest.mark.parametrize('kind', ['chunk', 'query'])
 @fake_clock
 async def test_cached_member_is_out_of_date(kind):
-    """The events of an unavailable guild are lost. The result has what Discord answered, and the cache keeps its member."""
+    """The events of an unavailable guild are lost. The result has what Discord answered, and the cache keeps its member.
+
+    An answer about all members brings that up to date, because it also says who has left.
+    """
     async with World(1, chunk_guilds_at_startup=False) as w:
         await w.log_in()
         guild = w.client.get_guild(1)
@@ -993,7 +996,7 @@ async def test_cached_member_is_out_of_date(kind):
         await settle()
         await send_answer(w, member(2, nick='new'))
         assert [m.nick for m in await task] == ['new']
-        assert guild.get_member(2) is cached and cached.nick == 'old'
+        assert guild.get_member(2) is cached and cached.nick == ('new' if kind == 'chunk' else 'old')
 
 
 @pytest.mark.parametrize('before', ['offline', 'dnd'])
