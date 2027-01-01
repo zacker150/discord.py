@@ -104,6 +104,9 @@ Views and modals:
   had closed an older modal with the same ``custom_id`` before, that one got the text.
 - Behavior change: after such an error, the modal listens for its submission and its
   ``timeout`` runs, unless it is certain that Discord refused it.
+- Allow :meth:`~ui.View.wait` and :meth:`~ui.View.stop` for a view or modal that an earlier
+  event loop waited for, for example before the client was closed and started again with
+  another :func:`asyncio.run`. Both raised :exc:`RuntimeError`, and the view stayed.
 - Forget all messages of a view when it ends, not only the last one.
 - Keep dynamic items when a view with them ends, if another view has them or they were
   added with :meth:`Client.add_dynamic_items`. They stopped working.

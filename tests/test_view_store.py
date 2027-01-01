@@ -18,8 +18,8 @@ import discord
 import pytest
 
 from fake_views import APP, CHANNEL, Clicks, Counter, Form, World, in_a_thread, on_fake_clock
-from fakes.clock import settle, until
-from fakes.http import Fault
+from fakes.clock import run, settle, until
+from fakes.http import Fault, memory
 
 
 # CancelledWait
@@ -926,6 +926,111 @@ async def test_lost_form_reply_an_ended_form_is_not_stored(d):
     sending.cancel()
     await asyncio.wait([sending])
     assert not d.anything_stored() and form.is_finished()
+
+
+# ClosedLoop
+
+
+def in_two_event_loops(before, after):
+    """Runs a client, closes it, and runs it again, each time in an event loop of its own. So do two calls of Client.run."""
+    d = World()
+
+    async def life(use):
+        with memory(d.rest):
+            if d.client.is_closed():
+                d.client.clear()
+            await d.client.login(d.gateway.token)
+            d.channel = d.client.get_partial_messageable(CHANNEL)
+            await use(d)
+            await d.client.close()
+
+    for number, use in enumerate((before, after)):
+        run(life(use), start=1000 * number, patch_datetime=True)
+
+
+async def stop_waiting(view):
+    """What happens to a task that waits for a view when the event loop ends."""
+    waiting = asyncio.create_task(view.wait())
+    await settle()
+    waiting.cancel()
+    await asyncio.wait([waiting])
+    assert waiting.cancelled()
+
+
+@pytest.mark.parametrize('kind', [lambda: Clicks('ok'), Form], ids=['view', 'modal'])
+def test_closed_loop_wait_and_stop_work_in_the_next_one(kind):
+    view = in_a_thread(kind)
+
+    async def before(d):
+        d.client.add_view(view)
+        await stop_waiting(view)
+
+    async def after(d):
+        d.client.add_view(view)
+        waiting = asyncio.create_task(view.wait())
+        await settle()
+        assert not waiting.done()
+        view.stop()
+        assert await waiting is False
+        assert not view.is_dispatching() and not d.anything_stored()
+
+    in_two_event_loops(before, after)
+
+
+def test_closed_loop_a_view_can_be_stopped_after_it():
+    view = Clicks('ok')
+
+    async def before(d):
+        d.client.add_view(view)
+        await stop_waiting(view)
+
+    async def after(d):
+        view.stop()
+        assert view.is_finished() and not view.is_dispatching()
+        assert await view.wait() is False
+
+    in_two_event_loops(before, after)
+
+
+def test_closed_loop_a_view_times_out_in_the_next_one():
+    view = Clicks('ok', timeout=10)
+
+    async def before(d):
+        await d.send(view)
+        await stop_waiting(view)
+
+    async def after(d):
+        await d.send(view)
+        assert await view.wait() is True
+        await settle()
+        assert view.timed_out
+
+    in_two_event_loops(before, after)
+
+
+@pytest.mark.parametrize('action', ['stop', 'store'])
+def test_closed_loop_it_left_the_timer_behind(action):
+    """asyncio.run cancels all tasks before it closes its loop. A program that runs a loop by hand may not do that."""
+    view = Clicks('ok', timeout=10)
+    client = World().client
+
+    async def store():
+        client._connection.store_view(view, 1)
+        await asyncio.sleep(0)
+
+    loops = [asyncio.new_event_loop() for _ in range(2)]
+    loops[0].run_until_complete(store())
+    (timer,) = asyncio.all_tasks(loops[0])
+    loops[0].close()
+    if action == 'store':
+        loops[1].run_until_complete(store())
+        assert len(asyncio.all_tasks(loops[1])) == 1
+        loops[1].run_until_complete(asyncio.sleep(0, view.stop()))
+    else:
+        view.stop()
+    loops[1].close()
+    assert view.is_finished() and not view.is_dispatching()
+    timer._log_destroy_pending = False  # asyncio would write this to the log, rightly
 
 
 # Known limits, and behavior that looks like a bug
