@@ -650,17 +650,22 @@ class ConnectionState(Generic[ClientT]):
 
     def _add_guild(self, guild: Guild) -> None:
         self._guilds[guild.id] = guild
+        self._add_expressions(guild)
 
     def _remove_guild(self, guild: Guild) -> None:
         self._guilds.pop(guild.id, None)
+        self._remove_expressions(guild)
 
+    # Only for guilds in the cache. Guild objects that come from HTTP requests have emojis and stickers of their own.
+    def _add_expressions(self, guild: Guild) -> None:
+        self._emojis.update((emoji.id, emoji) for emoji in guild.emojis)
+        self._stickers.update((sticker.id, sticker) for sticker in guild.stickers)
+
+    def _remove_expressions(self, guild: Guild) -> None:
         for emoji in guild.emojis:
             self._emojis.pop(emoji.id, None)
-
         for sticker in guild.stickers:
             self._stickers.pop(sticker.id, None)
-
-        del guild
 
     @property
     def emojis(self) -> Sequence[Emoji]:
@@ -1491,7 +1496,9 @@ class ConnectionState(Generic[ClientT]):
             guild = self._get_guild(int(data['id']))
             if guild is not None:
                 guild.unavailable = False
+                self._remove_expressions(guild)
                 guild._from_snapshot(data)
+                self._add_expressions(guild)
                 return guild
 
         return self._add_guild_from_data(data)
@@ -1601,7 +1608,9 @@ class ConnectionState(Generic[ClientT]):
         guild = self._get_guild(int(data['id']))
         if guild is not None:
             old_guild = copy.copy(guild)
+            self._remove_expressions(guild)
             guild._from_data(data)
+            self._add_expressions(guild)
             self.dispatch('guild_update', old_guild, guild)
         else:
             _log.debug('GUILD_UPDATE referencing an unknown guild ID: %s. Discarding.', data['id'])

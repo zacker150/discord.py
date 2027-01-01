@@ -179,3 +179,48 @@ async def test_guild_update_keeps_what_it_does_not_have():
         w.send('GUILD_UPDATE', **{key: value for key, value in data.items() if key not in gateway_only.split()})
         assert w.guild.name == 'renamed' and len(w.guild.members) == 1
         assert w.guild.channels and w.guild.threads and w.guild.stage_instances and w.guild.scheduled_events
+
+
+# GlobalLeftovers: Client.get_emoji finds emojis that are gone
+
+
+@pytest.mark.parametrize('how', ['outage', 'update'])
+@fake_clock
+async def test_emojis_of_the_client_are_those_of_its_guilds(how):
+    async with world() as w:
+        w.create(emojis=[emoji(), emoji(81)], stickers=[sticker(), sticker(91)])
+        old = w.client.get_emoji(EMOJI)
+        if how == 'outage':
+            w.outage()
+            w.create(emojis=[emoji(81), emoji(82)], stickers=[sticker(91)])
+        else:
+            w.send('GUILD_UPDATE', **p.guild(GUILD, emojis=[emoji(81), emoji(82)], stickers=[sticker(91)]))
+        assert old is not None and w.client.get_emoji(EMOJI) is w.client.get_sticker(STICKER) is None
+        assert list(w.client.emojis) == list(w.guild.emojis) and [e.id for e in w.client.emojis] == [81, 82]
+        assert list(w.client.stickers) == list(w.guild.stickers) and [s.id for s in w.client.stickers] == [91]
+        assert all(w.client.get_emoji(e.id) is e and e.guild is w.guild for e in w.guild.emojis)
+        w.send('GUILD_DELETE', id=str(GUILD))
+        assert not w.client.emojis and not w.client.stickers
+
+
+# RestStores: the reply to fetch_guild puts its emojis into the cache of the client
+
+
+@fake_clock
+async def test_fetched_guild_leaves_the_cache_alone():
+    async with world() as w:
+        w.create(emojis=[emoji()], stickers=[sticker()])
+        cached = w.client.get_emoji(EMOJI)
+
+        async def get_guild(*args, **kwargs):
+            reply = p.guild(GUILD, emojis=[emoji(), emoji(81)], stickers=[sticker(), sticker(91)])
+            # The events overtake the reply
+            w.send('GUILD_EMOJIS_UPDATE', guild_id=str(GUILD), emojis=[emoji()])
+            w.send('GUILD_STICKERS_UPDATE', guild_id=str(GUILD), stickers=[sticker()])
+            return reply
+
+        w.client.http.get_guild = get_guild
+        fetched = await w.client.fetch_guild(GUILD)
+        assert [e.id for e in fetched.emojis] == [EMOJI, 81] and [s.id for s in fetched.stickers] == [STICKER, 91]
+        assert cached is not None and w.client.get_emoji(EMOJI) is w.guild.emojis[0]
+        assert [e.id for e in w.client.emojis] == [EMOJI] and [s.id for s in w.client.stickers] == [STICKER]
