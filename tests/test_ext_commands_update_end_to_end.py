@@ -322,3 +322,21 @@ async def test_checks_of_another_command_during_a_slash_use(kind):
         for kind in ('text', 'slash'):
             discord.invoke(kind, 'work', 1)
             await discord.replied('True False')
+
+
+@text_and_slash
+@pytest.mark.asyncio
+async def test_a_command_that_is_turned_off_stays_off(kind):
+    bot = Bot()
+
+    @bot.hybrid_command()
+    async def work(ctx):
+        await ctx.send('done')
+
+    async with discord_with(bot) as (discord,):
+        discord.invoke(kind, 'work', 1)
+        await discord.replied('done')
+        work.enabled = False
+        work.update(help='new')
+        discord.invoke(kind, 'work', 1)
+        await discord.replied('DisabledCommand 1')

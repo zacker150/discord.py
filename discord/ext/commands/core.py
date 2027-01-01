@@ -698,8 +698,9 @@ class Command(_BaseCommand, Generic[CogT, P, T]):
         This works similarly to the :func:`~discord.ext.commands.command` decorator in terms
         of parameters in that they are passed to the :class:`Command` or
         subclass constructors, sans the name and callback. What earlier calls passed stays,
-        unless it is passed again. Attributes like :attr:`~.commands.Command.hidden` that were set
-        directly go back to that, or to what the command was created with.
+        unless it is passed again. :attr:`~.commands.Command.enabled` and :attr:`~.commands.Command.extras`
+        stay also if they were set directly. Other attributes like :attr:`~.commands.Command.hidden` then
+        go back to what was passed last, or to what the command was created with.
 
         If this raises an error, the command stays as it was.
         """
@@ -716,6 +717,7 @@ class Command(_BaseCommand, Generic[CogT, P, T]):
         # Subclasses may only change other objects, or lists and dicts of this one, once nothing can fail any more.
         # Decorators above the command and its methods can have changed these, which __init__ knows nothing about
         checks, before_invoke, after_invoke = self.checks.copy(), self._before_invoke, self._after_invoke
+        enabled, extras = self.enabled, self.extras
         parent = self.parent
         cog = self.cog
         buckets, max_concurrency = self._buckets, self._max_concurrency
@@ -725,6 +727,10 @@ class Command(_BaseCommand, Generic[CogT, P, T]):
             self._buckets = buckets
         if 'max_concurrency' not in kwargs or hasattr(self.callback, '__commands_max_concurrency__'):
             self._max_concurrency = max_concurrency
+        if 'enabled' not in kwargs:
+            self.enabled = enabled
+        if 'extras' not in kwargs:
+            self.extras = extras
         self.cog = cog
         self.parent = parent
         self._before_invoke = before_invoke

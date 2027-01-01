@@ -283,6 +283,10 @@ Changing commands:
 - |commands| Keep what earlier calls of :meth:`Command.update <.ext.commands.Command.update>` have
   changed. Each call went back to the arguments that the command was created with, except for its
   own. Copies of the command, and so new instances of a cog, now have the changes too.
+- |commands| Keep :attr:`Command.enabled <.ext.commands.Command.enabled>` and
+  :attr:`Command.extras <.ext.commands.Command.extras>` in
+  :meth:`Command.update <.ext.commands.Command.update>` if they were changed on the command. A
+  command that had been turned off with ``command.enabled = False`` was on again.
 - |commands| Run the checks of a command in the order of their decorators also in a cog.
   Each new instance of the cog reversed them, and a check that was added to the command of
   one instance was added to all.

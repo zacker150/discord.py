@@ -1646,3 +1646,37 @@ async def test_new_names_in_a_cog_class_are_translated(ending):
         await bot.add_cog(Tags())
         names = german_names(await translated(bot, 'label'))
         assert names == {**expected, 'label get': 'get-de', 'label under other': 'other-de'}
+
+
+@pytest.mark.parametrize('kind', KINDS)
+@pytest.mark.parametrize('created, now', [({}, False), ({'enabled': False}, True)])
+def test_update_keeps_enabled(kind, created, now):
+    @kind(**created)
+    async def command(ctx):
+        ...
+
+    command.enabled = now
+    command.update(help='new')
+    command.update(help='newer')
+    assert command.enabled is now
+    command.update(enabled=not now)
+    assert command.enabled is not now
+    command.update(help='newest')
+    assert command.enabled is not now
+
+
+@pytest.mark.parametrize('kind', KINDS)
+@pytest.mark.parametrize('created', [{}, {'extras': {'created': 1}}])
+def test_update_keeps_extras(kind, created):
+    @kind(**created)
+    async def command(ctx):
+        ...
+
+    command.extras = extras = {'later': 2}
+    command.update(help='new')
+    assert command.extras is extras
+    command.extras['more'] = 3
+    command.update(extras=dict(command.extras, last=4))
+    assert command.extras == {'later': 2, 'more': 3, 'last': 4}
+    command.update(help='newer')
+    assert command.extras == {'later': 2, 'more': 3, 'last': 4}
