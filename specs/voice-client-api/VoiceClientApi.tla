@@ -216,7 +216,9 @@ Both(ev, ch) ==
                             w \in Put(ev, {1, 2, Same(1), Same(2)}, ch, FALSE)}
 
 (* Discord may close the old websocket after a move, or leave that to the client.
-   Joining the channel it's already in changes nothing, so there's no new server. *)
+   Joining the channel it's already in changes nothing, so there's no new server.
+   If Discord still has the bot in voice because of an old session, a join takes the call over:
+   the end of that session brings nothing then. This was measured, see discord-behaviour.md. *)
 In(z, c, ch, t) ==
     LET w(ev) == [z EXCEPT !.owner = c, !.place = ch, !.fresh = 0, !.last = t, !.ev = ev, !.ghost = 0] IN
     IF ~Reaches(z) THEN {z}
@@ -448,7 +450,7 @@ NewServer(c) ==
        \/ /\ s.k[c].st \notin {"gotV", "both", "disc"} /\ Quiet(s) /\ ~Outlasts(c)
           /\ s' = OwnDisconnect(s, c, "ok")
 
-\* The runner sleeps, then leaves and joins again.
+\* The runner sleeps, then leaves and joins again. Before the join it waits until it may send (hold).
 Reconnects(c) ==
     /\ s.k[c].drv = "lost" /\ s.gw # "away"
     /\ LET now == Leave(s, c, TRUE)
