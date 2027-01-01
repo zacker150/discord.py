@@ -314,3 +314,114 @@ async def test_a_use_that_fails_leaves_the_other_alone(end, place):
     await bot.use(TWO)
     assert bot.channels == [TWO, TWO]
     assert bot.get_command('help')._max_concurrency._mapping == {}  # type: ignore
+
+
+# OwnHandler
+
+
+class Handles(commands.DefaultHelpCommand):
+    """A help command that fails, and remembers whose errors it handled."""
+
+    def __init__(self, handled: Any = None, **options: Any) -> None:
+        super().__init__(**options)
+        self.handled = handled
+
+    def copy(self):
+        copy = super().copy()
+        copy.handled = self.handled  # the same list, unlike what is passed to __init__
+        return copy
+
+    async def send_bot_help(self, mapping, /):
+        raise commands.CommandError('fails')
+
+    async def on_help_command_error(self, ctx, error, /):
+        self.handled.append((ctx.channel.id, self.context and self.context.channel.id, str(error)))
+
+
+@pytest.mark.parametrize('used', [False, True])
+@pytest.mark.asyncio
+async def test_refused_use_gets_to_its_own_handler(used):
+    bot = await logged_in(Handles(handled := []))
+    bot.check_once(refuse_one)
+    if used:
+        await bot.use(TWO)
+    await bot.use(ONE)
+    refused = ONE, ONE, 'The global check once functions failed.'
+    assert handled == [(TWO, TWO, 'fails')] * used + [refused]
+
+
+@pytest.mark.parametrize('cog', [False, True])
+@pytest.mark.asyncio
+async def test_each_error_gets_to_its_own_handler(cog):
+    bot, gate = await logged_in(Handles(handled := [])), Gate()
+    bot.help_command.cog = Cog() if cog else None
+    bot.check(gate)
+    await while_one_waits(bot, gate, lambda: bot.use(TWO))
+    assert handled == [(TWO, TWO, 'fails'), (ONE, ONE, 'fails')]
+
+
+@pytest.mark.parametrize('change', ['enters', 'leaves', 'moves', 'is unloaded', 'replaced'])
+@pytest.mark.asyncio
+async def test_handler_runs_if_the_cog_changes(change):
+    bot, gate, cog = await logged_in(Handles(handled := [])), Gate(), Cog()
+    bot.check(gate)
+    await bot.add_cog(cog)
+    help_command: Any = bot.help_command
+    if change != 'enters':
+        help_command.cog = cog
+
+    def meanwhile():
+        if change == 'is unloaded':
+            return bot.remove_cog('Cog')
+        if change == 'replaced':
+            bot.help_command = None
+        else:
+            help_command.cog = {'enters': cog, 'leaves': None, 'moves': Cog()}[change]
+
+    await while_one_waits(bot, gate, meanwhile)
+    assert handled == [(ONE, ONE, 'fails')]
+
+
+@pytest.mark.asyncio
+async def test_error_is_logged_after_the_cog_was_left(caplog):
+    class Fails(commands.DefaultHelpCommand):
+        async def send_bot_help(self, mapping, /):
+            raise commands.CommandError('fails')
+
+    bot = await logged_in(Fails())
+    bot.help_command.cog = Cog()
+    bot.help_command.cog = None
+    await bot.use(ONE)
+    await asyncio.sleep(0)
+    assert not bot.get_command('help').has_error_handler()  # type: ignore
+    assert [record.getMessage() for record in caplog.records if record.levelno == logging.ERROR] == [
+        'Ignoring exception in command help'
+    ]
+
+
+@pytest.mark.asyncio
+async def test_handler_of_the_command_stays_after_the_cog_was_left():
+    """Command.error also works for a help command without an override."""
+    bot, handled = await logged_in(), []
+
+    @bot.get_command('help').error  # type: ignore
+    async def handler(*args):
+        handled.append(args[-2].channel.id)
+
+    bot.help_command.cog = Cog()
+    bot.help_command.cog = None
+    bot.check(refuse_one)
+    await bot.use(ONE)
+    assert handled == [ONE]
+
+
+@pytest.mark.asyncio
+async def test_override_wins_over_the_handler_of_the_command():
+    bot, others = await logged_in(Handles(handled := [])), []
+
+    @bot.get_command('help').error  # type: ignore
+    async def handler(*args):
+        others.append(args)
+
+    await bot.use(ONE)
+    assert handled == [(ONE, ONE, 'fails')] and not others
