@@ -2558,9 +2558,13 @@ class Client:
     ) -> Guild:
         """|coro|
 
-        Creates a :class:`.Guild`.
+        Creates a :class:`.Guild` through Discord's legacy guild creation API.
 
-        Bot accounts in more than 10 guilds are not allowed to create guilds.
+        This method no longer works for ordinary bots. Discord ended support on
+        July 15, 2025.
+        See `Discord's guild creation notice <https://docs.discord.com/developers/change-log#deprecating-guild-creation-by-apps>`_.
+        The template creation endpoint used by ``code`` is also absent from the
+        current bot API reference.
 
         .. versionchanged:: 2.0
             ``name`` and ``icon`` parameters are now keyword-only. The ``region`` parameter has been removed.

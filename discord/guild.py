@@ -1984,6 +1984,9 @@ class Guild(Hashable):
         Deletes the guild. You must be the guild owner to delete the
         guild.
 
+        Discord transferred bot-owned guilds to user accounts as part of its
+        July 2025 change. See `Discord's guild creation notice <https://docs.discord.com/developers/change-log#deprecating-guild-creation-by-apps>`_.
+
         .. deprecated:: 2.6
            This method is deprecated and will be removed in a future version.
 
@@ -2088,7 +2091,9 @@ class Guild(Hashable):
             be owner of the guild to do this.
 
             .. deprecated:: 2.6
-               This parameter is deprecated and will be removed in a future version as bots can no longer own guilds.
+               This parameter is deprecated and will be removed in a future version.
+               Discord transferred bot-owned guilds to user accounts in its
+               `July 2025 change <https://docs.discord.com/developers/change-log#deprecating-guild-creation-by-apps>`_.
         verification_level: :class:`VerificationLevel`
             The new verification level for the guild.
         default_notifications: :class:`NotificationLevel`

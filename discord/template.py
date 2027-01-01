@@ -168,9 +168,12 @@ class Template:
     async def create_guild(self, name: str, icon: bytes = MISSING) -> Guild:
         """|coro|
 
-        Creates a :class:`.Guild` using the template.
+        Creates a :class:`.Guild` using the template through the legacy API.
 
-        Bot accounts in more than 10 guilds are not allowed to create guilds.
+        Discord ended guild creation for ordinary bot applications on July 15, 2025.
+        See `Discord's guild creation notice <https://docs.discord.com/developers/change-log#deprecating-guild-creation-by-apps>`_.
+        The current bot API reference documents template management but omits
+        the endpoint for creating a guild from a template.
 
         .. versionchanged:: 2.0
             The ``region`` parameter has been removed.
