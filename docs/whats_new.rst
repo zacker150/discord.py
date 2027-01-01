@@ -475,6 +475,11 @@ Extensions and cogs:
   second operation could undo what the first one did.
 - |commands| Run the old ``setup`` with the old submodules when a reload fails. If it imports
   one that is broken now, the extension was lost.
+- |commands| Behavior change: remove the help command when the extension that defines its
+  class is unloaded or fails to load. :attr:`Bot.help_command <.ext.commands.Bot.help_command>`
+  is ``None`` afterwards. :meth:`Context.send_help <.ext.commands.Context.send_help>` went on
+  running the code of the unloaded extension, and mostly the command itself, too. To have
+  another help command then, set it in ``teardown`` or ``cog_unload``.
 - |commands| Finish unloading an extension when that is cancelled, and raise
   :exc:`asyncio.CancelledError` afterwards. Half of the extension stayed. The cancellation
   ends one ``cog_unload`` or ``teardown``, and a second one ends all that are left.

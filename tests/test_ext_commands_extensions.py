@@ -2021,3 +2021,130 @@ async def test_failed_reload_keeps_no_old_cog_alive(bot, ext, gates, end):
     assert (bot.get_cog('Jobs') is not None) == (end == 'goes back')
     gc.collect()
     assert old() is None
+
+
+# The help command
+
+HELP = """
+class Help(commands.MinimalHelpCommand):
+    version = {version}
+async def setup(bot):
+    bot.help_command = Help()
+"""
+OWN_CALLBACK = """
+    async def command_callback(self, ctx, /, *, command=None):
+        await super().command_callback(ctx, command=command)
+async def setup"""
+
+
+@pytest.mark.parametrize('own_callback', [False, True])
+@pytest.mark.parametrize('renamed', [False, True])
+async def test_unload_removes_the_help_command(bot, ext, own_callback, renamed):
+    """Context.send_help would go on using it, and the command too unless it had a callback of its own."""
+    source = HELP.format(version=1)
+    ext('ext_a.py', source.replace('\nasync def setup', OWN_CALLBACK) if own_callback else source)
+    await bot.load_extension('ext_a')
+    assert bot.get_command('help') is bot.help_command._command_impl
+    if renamed:
+        bot.get_command('help').update(name='assist', aliases=['a'])
+    await bot.unload_extension('ext_a')
+    assert bot.help_command is None
+    assert registered(bot, 'ext_a') == {}
+
+
+async def test_unload_removes_a_help_command_with_a_callback_of_the_extension(bot, ext):
+    """Its command goes with the other commands of the extension, so the object may not stay without one."""
+    ext('ext_a.py', HELP.format(version=1).replace('\nasync def setup', OWN_CALLBACK))
+    await bot.load_extension('ext_a')
+
+    class Mine(bot.extensions['ext_a'].Help): ...
+
+    bot.help_command = Mine()
+    await bot.unload_extension('ext_a')
+    assert bot.help_command is None and registered(bot, 'ext_a') == {}
+
+
+async def test_unload_takes_the_help_command_out_of_its_cog(bot, ext):
+    ext('ext_a.py', HELP.format(version=1))
+    await bot.load_extension('ext_a')
+    cog = commands.Cog()
+    help_command = bot.help_command
+    help_command.cog = cog
+    await bot.unload_extension('ext_a')
+    assert help_command.cog is None and cog.get_commands() == []
+
+
+@pytest.mark.parametrize('place', ['bot', 'another extension'])
+async def test_unload_keeps_the_help_command_of_somebody_else(bot, ext, place):
+    ext('ext_a.py', HELP.format(version=1))
+    ext('ext_b.py', HELP.format(version=1))
+    await bot.load_extension('ext_a')
+    if place == 'bot':
+        bot.help_command = commands.MinimalHelpCommand()
+    else:
+        await bot.load_extension('ext_b')
+    mine = bot.help_command
+    await bot.unload_extension('ext_a')
+    assert bot.help_command is mine and bot.get_command('help') is mine._command_impl
+
+
+@pytest.mark.parametrize('where', ['cog_unload', 'teardown'])
+async def test_extension_can_give_the_old_help_command_back(bot, ext, where):
+    source = """
+    class Help(commands.MinimalHelpCommand): pass
+    class Cog(commands.Cog):
+        def __init__(self, bot):
+            self.bot, self.old = bot, bot.help_command
+            bot.help_command = Help()
+            bot.help_command.cog = self
+        async def WHERE(self, *args):
+            self.bot.help_command = self.old
+    async def setup(bot):
+        global cog
+        cog = Cog(bot)
+        await bot.add_cog(cog)
+    """
+    source = source.replace('WHERE', where)
+    if where == 'teardown':
+        source += 'async def teardown(bot): await cog.teardown()\n    '
+    ext('ext_a.py', source)
+    bot.help_command = old = commands.DefaultHelpCommand()
+    for _ in range(2):
+        await bot.load_extension('ext_a')
+        assert bot.help_command is not old
+        await bot.unload_extension('ext_a')
+        assert bot.help_command is old and bot.get_command('help') is old._command_impl
+
+
+async def test_reload_replaces_the_help_command(bot, ext):
+    ext('ext_a.py', HELP.format(version=1))
+    await bot.load_extension('ext_a')
+    ext('ext_a.py', HELP.format(version=2))
+    await bot.reload_extension('ext_a')
+    assert bot.help_command.version == 2
+    # The roll-back brings it back too
+    ext('ext_a.py', HELP.format(version=3) + '    raise RuntimeError\n')
+    with pytest.raises(commands.ExtensionFailed):
+        await bot.reload_extension('ext_a')
+    assert bot.help_command.version == 2
+    assert bot.get_command('help') is bot.help_command._command_impl
+
+
+async def test_failed_load_leaves_no_help_command(bot, ext):
+    ext('ext_a.py', HELP.format(version=1) + '    raise RuntimeError\n')
+    with pytest.raises(commands.ExtensionFailed):
+        await bot.load_extension('ext_a')
+    assert bot.help_command is None and registered(bot, 'ext_a') == {}
+
+
+async def test_help_command_is_removed_if_an_override_fails(ext):
+    class Bot(commands.Bot):
+        def remove_command(self, name, /):
+            raise RuntimeError
+
+    bot = make_bot(Bot)
+    ext('ext_a.py', HELP.format(version=1))
+    await bot.load_extension('ext_a')
+    with pytest.raises(RuntimeError):
+        await bot.unload_extension('ext_a')
+    assert bot.help_command is None and registered(bot, 'ext_a') == {}

@@ -1153,6 +1153,18 @@ class BotBase(GroupMixin[None]):
                     # an override has failed before it called this
                     await clean_up.run(BotBase.remove_cog, self, cogname)
 
+        # remove the help command of the module. Its command can have the callback of the library, so it is not found below
+        help_command = self._help_command
+        if help_command is not None:
+            command = help_command._command_impl
+            if self._owns_module(name, type(help_command).__module__) or self._owns_module(name, command.module):
+                with clean_up.step():
+                    try:
+                        self._remove_commands([command])
+                    finally:
+                        command._eject_cog()
+                        self._help_command = None
+
         # remove all the commands from the module
         subcommands: _Subcommands = []
         owned = {cmd: None for cmd in self.all_commands.values() if self._owns_module(name, cmd.module)}
@@ -1303,6 +1315,9 @@ class BotBase(GroupMixin[None]):
 
         When the extension is unloaded, all commands, listeners, and cogs are
         removed from the bot and the module is un-imported.
+
+        If :attr:`help_command` is of a class that the extension defines, the bot has no help
+        command afterwards. Set another one in ``teardown`` if it should have one.
 
         This includes the submodules of the extension, except for those that were loaded as
         extensions themselves. Unload these separately, for example in ``teardown``.

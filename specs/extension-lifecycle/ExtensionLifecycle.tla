@@ -34,6 +34,10 @@ CONSTANTS
   Hang,        \* a task whose hooks may never return, or 0
   HangIn       \* which hooks of it
 
+(* The extensions whose setup sets bot.help_command. Two configs have some, with Helps <- HelpOfAB *)
+Helps    == {}
+HelpOfAB == {"A", "B"}
+
 F(bug) == bug \in Fixed
 None   == <<>>
 Exts   == {"A", "B", "N"}      \* N is nested: its module is a submodule of A
@@ -71,6 +75,7 @@ vars == <<s, faults, cancels>>
 (*   lim   the limiter of the command of cog c1, as <<identity, module      *)
 (*         object of the cog>>. Only with "uses"                            *)
 (*   held  the limiters whose slot a use has                                *)
+(*   help  the run of setup that has set bot.help_command, or None          *)
 (*   t     what each task is doing; at says which hook it is suspended in   *)
 (* History, only read by the properties:                                    *)
 (*   want       what the last successful operation promised per extension   *)
@@ -79,6 +84,7 @@ vars == <<s, faults, cancels>>
 (*              from Task.cancelling()                                      *)
 (*   removed    modules whose subcommand "own" the main program removed      *)
 (*   otherCode  a module or a setup used a submodule of another version     *)
+(*   replaced   the runs whose help command another one has replaced        *)
 
 Task0(o) == [op |-> o[1], e |-> "-", next |-> o[2], at |-> "start", stage |-> "-", j |-> 0, run |-> None,
              lib |-> None, old |-> None, oldSub |-> None, todo |-> {}, snap |-> None, kept |-> None, sweep |-> "ok", saved |-> {},
@@ -92,6 +98,7 @@ Init ==
             cogs |-> [c \in Cogs |-> IF \E e \in loaded : c \in Range(CogsOf(e))
                                      THEN << <<CHOOSE e \in loaded : c \in Range(CogsOf(e)), 0, 1>>, c >> ELSE None],
             lis |-> {<<e, 0, 1>> : e \in loaded},
+            help |-> IF loaded \cap Helps = {} THEN None ELSE <<CHOOSE e \in loaded \cap Helps : TRUE, 0, 1>>, replaced |-> {},
             t |-> [p \in Tasks |-> Task0(ops[p])],
             want |-> lib, gone |-> {}, subs |-> UNION {Full(<<e, 0, 1>>) \cup {<< <<e, 0, 1>>, "names">>} : e \in loaded}, removed |-> {},
             lim |-> <<lib["A"], lib["A"]>>, held |-> {},
@@ -122,6 +129,7 @@ SweepDone(S, p) ==
       kept == IF F("RenamedKept") THEN {} ELSE {x \in S.subs : x[2] = "added" /\ <<x[1], "renamed">> \in S.subs}
       mine == {x \in S.subs : x[1] \in libs} \ kept
       T == [S EXCEPT !.lis = {r \in S.lis : ~Under(S, e, r[1])},
+                     !.help = IF F("HelpStays") /\ @ # None /\ Under(S, e, @[1]) THEN None ELSE @,
                      !.subs = IF F("GroupEmptied") /\ Groups = "keep" THEN @ ELSE @ \ mine,
                      !.t[p].saved = IF F("GroupEmptied") /\ Groups = "put back" /\ S.t[p].stage = "swap" THEN mine ELSE @]
   IN IF S.t[p].stage = "undo" /\ S.t[p].sweep = "cancel" /\ ~F("CancelLoad")
@@ -138,8 +146,8 @@ SweepStart(S, p, stage) ==
                       !.t[p].kept = IF stage = "swap" /\ "uses" \in Others /\ S.cogs["c1"] # None THEN S.lim[1] ELSE @,
                       !.t[p].todo = {c \in Cogs : S.cogs[c] # None /\ Under(S, S.t[p].e, Owner(S.cogs[c]))}], p)
 
-(* ---- setup: a listener, a subcommand for the group of the module, the    *)
-(* cogs, and an await of its own at the end                                 *)
+(* ---- setup: a listener, the help command, a subcommand for the group of  *)
+(* the module, the cogs, and an await of its own at the end                 *)
 AddCog(S, p) ==
   LET r == S.t[p]
       c == CogsOf(r.e)[r.j]
@@ -154,6 +162,8 @@ SetupStart(S, p, stage, run, lib) ==
   LET e == S.t[p].e
       sub == IF S.sub[e] = None THEN <<e, p, "again">> ELSE S.sub[e]    \* setup imports the submodule
       T == [S EXCEPT !.sub[e] = sub, !.otherCode = @ \/ sub # lib, !.lis = @ \cup {run},
+                     !.help = IF e \in Helps THEN run ELSE @,
+                     !.replaced = IF e \in Helps /\ S.help # None THEN @ \cup {S.help} ELSE @,
                      !.t[p].stage = stage, !.t[p].run = run, !.t[p].lib = lib, !.t[p].j = 0]
   IN IF <<lib, "added">> \in S.subs
      THEN [SetupEnds(T, p, "err") EXCEPT !.want[e] = S.want[e]]   \* CommandRegistrationError. No hook failed,
@@ -357,6 +367,10 @@ RemovedForGood == \A lib \in s.removed : Own(lib) \cap s.subs = {}
 (* One version of a command never has more uses at a time than it allows. A *)
 (* successful reload makes a new version, whose uses are counted anew.      *)
 LimitRespected == \A a, b \in s.held : a[2] = b[2] => a = b
+(* The help command of an extension goes with it, and not before.           *)
+HelpGoesToo == \A e \in Helps : Idle(e) =>
+  /\ s.ext[e] = None => s.help = None \/ s.help[1] # e
+  /\ \A r \in s.lis : r[1] = e => s.help = r \/ r \in s.replaced
 (* A task that was cancelled ends as cancelled.                             *)
 CancelIsRaised == \A p \in Tasks : s.t[p].at = "done" /\ s.cancelled[p] > 0 => s.t[p].result = "cancel"
 (* Nobody waits forever, not even if a hook of another task never returns.  *)
