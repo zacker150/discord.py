@@ -583,6 +583,9 @@ class Cog(metaclass=CogMeta):
 
         Exceptions raised in this method are ignored during extension unloading.
 
+        Uses of commands that had begun can go on after this, and can still run
+        :meth:`bot_check_once` and :meth:`bot_check`.
+
         .. versionchanged:: 2.0
 
             This method can now be a :term:`coroutine`.
@@ -596,6 +599,9 @@ class Cog(metaclass=CogMeta):
 
         This function **can** be a coroutine and must take a sole parameter,
         ``ctx``, to represent the :class:`.Context`.
+
+        If the cog is removed while a use of a command is going through these checks,
+        then this one can still run for it, also after :meth:`cog_unload`.
         """
         return True
 
@@ -606,6 +612,9 @@ class Cog(metaclass=CogMeta):
 
         This function **can** be a coroutine and must take a sole parameter,
         ``ctx``, to represent the :class:`.Context`.
+
+        If the cog is removed while a use of a command is going through these checks,
+        then this one can still run for it, also after :meth:`cog_unload`.
         """
         return True
 

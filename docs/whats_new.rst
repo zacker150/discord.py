@@ -387,6 +387,12 @@ Extensions and cogs:
   up after an error. The cancellation was lost.
 - |commands| Raise the :exc:`TypeError` for ``guild`` together with ``guilds`` before
   ``add_cog`` and ``remove_cog`` change anything.
+- |commands| Behavior change: run every :meth:`Bot.check <.ext.commands.Bot.check>` and
+  ``bot_check`` that the bot had when the first one of them began. If a check was removed
+  meanwhile, for example with its cog, then the next one was skipped, which could be one
+  for permissions. The removed check still runs for the uses whose checks had begun. The
+  same is true for :meth:`Bot.check_once <.ext.commands.Bot.check_once>` and
+  ``bot_check_once``, which run before the others and are a list of their own.
 
 The fork requires Python 3.10 or newer and validates CI on Python 3.14.
 Install the ``voice`` extra for DAVE support. Free-threaded Python is not yet
