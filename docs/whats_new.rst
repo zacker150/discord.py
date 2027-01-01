@@ -14,6 +14,11 @@ in specific versions.
 Fork
 ----
 
+Messages:
+
+- Behavior change: :class:`AllowedMentions` sends each user or role ID once,
+  preserving the order of first occurrence. Discord rejects repeated IDs.
+
 Webhooks:
 
 - Return from a webhook call as soon as it has its result. If no requests are left, the
