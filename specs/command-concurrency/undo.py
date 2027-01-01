@@ -1,6 +1,6 @@
 """Take a fix out of the library again, to see whether a check notices.
 
-`UNDO` has the 12 fixes, some of their parts, wrong versions of fixes, and other mistakes. Each entry is text to replace
+`UNDO` has the 13 fixes, some of their parts, wrong versions of fixes, and other mistakes. Each entry is text to replace
 in discord/.
 `undone(name)` gives a copy of the library without that fix. All other fixes stay in, so this is not an older version.
 walk.py undo runs the conformance walk with each of them.
@@ -145,6 +145,7 @@ NOT_FROM_MAPPING = [(LIMITERS, '        except:\n            self._forget_unused
 UNOWNED = """class _Unowned:
     def __init__(self, command, ctx):
         self.command, self.ctx = command, ctx
+        self.ended = False
 
     async def __aenter__(self):
         return self
@@ -153,6 +154,12 @@ UNOWNED = """class _Unowned:
         await self.command.prepare(self.ctx)
 
     async def __aexit__(self, *args):
+        await self.end()
+
+    async def end(self):
+        if self.ended:
+            return
+        self.ended = True
         limiter = self.command._max_concurrency
         if limiter is not None and limiter._slots.get(id(self.ctx.message)):
             await limiter.release(self.ctx.message)
@@ -165,6 +172,29 @@ UNOWNED = """class _Unowned:
 
 
 """
+
+# A slash command only runs its after hooks if the callback returns, and has its slot until the error handler is done
+AFTER_HOOK = [
+    (HYBRID, """                except:
+                    ctx.command_failed = True
+                    raise
+                finally:
+                    # The same order as in hooked_wrapped_callback. The error handler comes after this
+                    await invocation.end()
+                    interaction.command_failed = ctx.command_failed
+                    await command.call_after_hooks(ctx)
+""", """                finally:
+                    interaction.command_failed = ctx.command_failed
+"""),
+    (HYBRID, """        if not ctx.command_failed:
+            bot.dispatch('command_completion', ctx)
+
+        interaction""", """        if not ctx.command_failed:
+            await command.call_after_hooks(ctx)
+            bot.dispatch('command_completion', ctx)
+
+        interaction"""),
+]  # fmt: skip
 
 # name: what to replace, as (file, old, new)
 UNDO = {
@@ -190,6 +220,7 @@ UNDO = {
     '10 stale-bucket': [(CHECKS, AFTER_KEY, AFTER_KEY.replace('get_live_bucket()', 'mapping.get(k)'))],
     '11 factory-race': [(CHECKS, AFTER_FACTORY, '            bucket = mapping[k] = created\n')],
     '12 cancelled-waiter-leaks': [*NOT_FROM_QUEUE, *NOT_FROM_MAPPING],
+    '13 after-hook-skipped': AFTER_HOOK,
     # Parts of them
     '01 only waiter-starves': [
         (LIMITERS, HAND_OFF_ACQUIRE, COMPETE_ACQUIRE),
@@ -282,8 +313,10 @@ UNDO = {
     'mistake: a refused invocation removes the entry': [
         (LIMITERS, '        if not acquired:\n', '        if not acquired:\n            self._mapping.pop(key, None)\n')],
     'mistake: the slot is released after the after hooks': [
-        (HYBRID, '= ctx.command_failed\n\n        if callback_completed:\n            await command.call_after_hooks(ctx)\n',
-         '= ctx.command_failed\n\n            if callback_completed:\n                await command.call_after_hooks(ctx)\n')],
+        (HYBRID, 'comes after this\n                    await invocation.end()\n', 'comes after this\n')],
+    'mistake: no after hooks for a slash command that fails': [
+        (HYBRID, '                    await command.call_after_hooks(ctx)\n',
+         '                    if not ctx.command_failed:\n                        await command.call_after_hooks(ctx)\n')],
     'mistake: a failed override keeps the slot until the error handler is done': [
         (CORE, 'can start something else with the same Context\n            await self.end()\n', 'can start something else with the same Context\n')],
     'mistake: edited messages count from when they were sent': [

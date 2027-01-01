@@ -35,7 +35,8 @@ CONSTANTS
 
 BugNames == {"DeletedWhileWoken", "WaiterStarves", "CancelledWaiterLeaks",
              "KeyRecomputed", "ExtraRelease", "SharedLimiter",
-             "OverrideLeaks", "UpdateDropsLimiter", "OwnRelease", "KeyStack"}
+             "OverrideLeaks", "UpdateDropsLimiter", "OwnRelease", "KeyStack",
+             "AfterHookSkipped"}
 ASSUME Fixed \subseteq BugNames
 ASSUME Wrong \subseteq {"PendingCancelReleases", "SharedRecord", "ClaimAfterChecks"}
 ASSUME Limits \subseteq (Nat \ {0})
@@ -89,7 +90,8 @@ TypeOK ==
          "prep",      \* in prepare's try: cooldown, converters, before hooks
          "body",      \* Command.prepare is done: the rest of an override of
                       \* prepare, if there is one, and then the callback
-         "errHold",   \* slash: error handler runs, the slot is still held
+         "errHold",   \* slash: error handler runs, the slot is still held.  Only
+                      \* without the fix for AfterHookSkipped or OverrideLeaks
          "errFree",   \* slash: error handler runs, no slot is held
          "after"}]    \* after_invoke hooks, the slot is already released
     /\ key \in [Tasks -> Uses]
@@ -359,19 +361,23 @@ Update(i) ==
     /\ dropped' = dropped \cup {i}
     /\ UNCHANGED <<limit, wait, pc, key, sem, mapping, value, waiters, lost, freed, stack, wrong>>
 
-(* The callback returns; for text also: raises or is cancelled.  Then      *)
-(* `finally` in hooked_wrapped_callback or _invoke_with_namespace releases *)
-(* and calls the after hooks.                                              *)
+(* The callback returns, raises or is cancelled.  Then `finally` in        *)
+(* hooked_wrapped_callback or _invoke_with_namespace releases and calls    *)
+(* the after hooks.  As written, slash does so only for a callback that    *)
+(* returns; see SlashBodyFails.                                            *)
 BodyEnds(t) ==
     /\ pc[t] = "body"
     /\ \E k \in ReleaseKeys(t), r \in Routes :
          Commit(RecordRelease(Leave(Now, t, "after"), t, k, Recorded(r)))
 
-(* Slash only: the callback raises, or, as written, an override of prepare *)
+(* Slash only, as written: the callback raises, or an override of prepare  *)
 (* after super().prepare.  dispatch_error is awaited before the `finally`  *)
-(* block releases.                                                         *)
+(* block releases, and the after hooks never run.  Fixed                   *)
+(* (AfterHookSkipped): a callback that raises is BodyEnds, as for text.    *)
+(* Fixed (OverrideLeaks): the other one is OverrideFails.                  *)
 SlashBodyFails(t) ==
     /\ pc[t] = "body" /\ "slash" \in Routes
+    /\ ~({"AfterHookSkipped", "OverrideLeaks"} \subseteq Fixed)
     /\ Commit([Now EXCEPT !.pc[t] = "errHold"])
 
 (* Slash only: `finally` in _invoke_with_namespace after an error.  As     *)
@@ -386,10 +392,14 @@ ErrorHandled(t) ==
        ELSE \E k \in ReleaseKeys(t) :
               Commit(RecordRelease(Leave(Now, t, "idle"), t, k, Recorded("slash")))
 
-(* after_invoke hooks return, raise or are cancelled. *)
+(* after_invoke hooks return, raise or are cancelled.  Fixed               *)
+(* (AfterHookSkipped): for slash, the error handler comes next if the      *)
+(* callback or a hook failed.  The model does not store whether it did.    *)
 AfterDone(t) ==
     /\ pc[t] = "after"
-    /\ Commit(Leave(Now, t, "idle"))
+    /\ \/ Commit(Leave(Now, t, "idle"))
+       \/ /\ "slash" \in Routes /\ "AfterHookSkipped" \in Fixed
+          /\ Commit(Leave(Now, t, "errFree"))
 
 (* Steps that must happen in the end if user code ends. *)
 Progress(t) ==
@@ -409,7 +419,7 @@ Spec == Init /\ [][Next]_vars /\ \A t \in Tasks : WF_vars(Progress(t))
 ---------------------------------------------------------------------------
 (* Safety *)
 
-(* The first five are about what users see: who runs, who waits and who is *)
+(* The first six are about what users see: who runs, who waits and who is *)
 (* refused.  They never look at a semaphore.  An invocation that gave its  *)
 (* slot back itself does not count as running.                             *)
 
@@ -439,12 +449,18 @@ Following(stage) ==
       [] stage = "cancelled" -> {"idle", "errFree"}
       [] stage = "prep" -> {"body", "idle", "errFree"}
       [] stage = "body" -> {"after", "idle", "errHold", "errFree"}
-      [] stage \in {"errHold", "errFree", "after"} -> {"idle"}
+      [] stage = "after" -> {"idle", "errFree"}
+      [] stage \in {"errHold", "errFree"} -> {"idle"}
 Woken(t) == pc[t] = "waiting" /\ pc'[t] = "woken"
 StagesInOrder ==
     [][LET moved == {t \in Tasks : pc'[t] # pc[t]}
        IN  /\ \A t \in moved : pc'[t] \in Following(pc[t])
            /\ Cardinality({t \in moved : ~Woken(t)}) <= 1]_vars
+
+(* No error handler runs while its invocation still holds the slot.  This  *)
+(* does not check that the after hooks ran before it: the steps BodyEnds   *)
+(* and AfterDone say so, and the comparison with the library checks that.  *)
+HandlerComesLast == \A t \in Tasks : pc[t] # "errHold"
 
 (* The rest is about the bookkeeping of the library.  Mistakes there show  *)
 (* later or as memory that is never freed.                                 *)

@@ -114,8 +114,8 @@ What the comparison does not cover:
 
 ## Left out
 
-- A callback that fails. The after hook of a slash use doesn't run then, with or without `update`. That is a bug of its own, and
-  `specs/command-concurrency` has it as the current behavior.
+- A callback that fails. It ends like one that returns, and its after hook runs. Direct tests have it, and
+  `specs/command-concurrency` has the order of the after hook and the error handler.
 - A name that was an alias before, or the other way round: the model has other values for names than for aliases.
   Direct tests have it.
 - A use of a command that is turned off. `enabled` is a setting that has to stay, and no step looks at what it does.
