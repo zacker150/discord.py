@@ -2563,8 +2563,8 @@ class Client:
         This method no longer works for ordinary bots. Discord ended support on
         July 15, 2025.
         See `Discord's guild creation notice <https://docs.discord.com/developers/change-log#deprecating-guild-creation-by-apps>`_.
-        The template creation endpoint used by ``code`` is also absent from the
-        current bot API reference.
+        The current bot API reference documents template management but omits
+        the endpoint for creating a guild from a template.
 
         .. versionchanged:: 2.0
             ``name`` and ``icon`` parameters are now keyword-only. The ``region`` parameter has been removed.
