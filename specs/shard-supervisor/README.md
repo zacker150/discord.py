@@ -289,7 +289,7 @@ The tests check this, too. It is the same with and without the fixes.
 
 ## Results
 
-Run from this directory, with `tla2tools.jar` from the TLA+ tools in it:
+Run from this directory, with `tla2tools.jar` from the TLA+ tools in it. The configs of `LoginSpacing.tla` are [further down](#logins-close-together).
 
 ```
 java -cp tla2tools.jar tlc2.TLC -config ShardSupervisor.cfg -lncheck final ShardSupervisor.tla
@@ -396,6 +396,58 @@ caught that way. Then the action is never taken, which the run with `-coverage 1
   - The loop in `launch_shard()`, and `Shard.reconnect()` once it has connected, look at the closing of their own opening. The
     checks are needed, but there they could also ask whether the client is closed now: nothing gets there after `clear()`.
 
+## Logins close together
+
+`ShardSupervisor` has an attempt to connect as one step, and no clock. So it takes for granted that two attempts never log in at
+the same moment. That was wrong. A second module, `LoginSpacing.tla`, has only the logins, and time in ticks of half a second.
+It models `Client.before_identify_hook`.
+
+Discord takes one IDENTIFY in 5 seconds from most bots, and refuses the next one with INVALID_SESSION. The launch, the supervisor and each
+call on a `ShardInfo` used to sleep for 5 seconds on their own. Two that began together also ended together.
+
+| Bug | What happens | Trigger | Property | Severity |
+| --- | --- | --- | --- | --- |
+| `LoginsTogether` | Discord refuses all but the first login. Each refused one still counts for the 1000 logins a day, and its shard comes back about 6 s later. | `reconnect()` on several shards at once, or during the launch. Or a client, also one without shards, that is closed, cleared and started again within 5 s of its last login. | `LoginsApart` | low |
+
+**Fix.** The hook still sleeps for 5 seconds first. Then it takes its turn, and waits until the last login of this client is 5.5 seconds ago if it is
+less than 5. `clear()` doesn't forget when that was. The half second is for the network: the later login can travel faster.
+RESUME isn't limited and doesn't wait.
+
+A bot's own `before_identify_hook` replaces all of this, as documented. One that calls the library's hook first and then does more is covered
+as long as that takes less than 5 seconds.
+
+| Property | In plain words |
+| --- | --- |
+| `LoginsApart` | Discord never gets a login less than 5 seconds after the one before. |
+| `NoNeedlessWait` | Nobody waits longer than until the last login is 5.5 seconds ago. |
+| `OneWaits` | Whoever waits for that moment has the lock. |
+| `EverybodyGoes` (liveness) | Every login gets its turn or is cancelled, however often the others log in. |
+
+| Config | What is different | Result | Distinct states | Time |
+| --- | --- | --- | --- | --- |
+| `Logins.cfg` | all fixed, 3 callers, safety only | no error | 24,787 | 3 s |
+| `LoginsRestart.cfg` | the same, one caller is from before `clear()` | no error | 23,847 | 4 s |
+| `LoginsLive.cfg` | all fixed, 2 callers, with liveness | no error | 1,660 | 5 s |
+| `LoginsOwnHook.cfg` | the same, with a hook of the bot that goes on for up to 4.5 s | no error | 5,638 | 4 s |
+| `LoginsTogether.cfg` | not fixed, 2 callers | `LoginsApart` fails | 278 | 2 s |
+| `LoginsTogetherRestart.cfg` | not fixed, 1 caller that restarts the client | `LoginsApart` fails | 14 | 2 s |
+| `LoginsNoTurns.cfg` | wrong fix without a lock | `EverybodyGoes` fails | 1,605 | 5 s |
+| `LoginsLooksOnce.cfg` | wrong fix that waits once and doesn't look again | `LoginsApart` fails | 1,488 | 2 s |
+| `LoginsMarksAtSendOnly.cfg` | wrong fix that only notes when it sends | `LoginsApart` fails | 1,688 | 3 s |
+| `LoginsMarksInHookOnly.cfg` | wrong fix that only notes when the library's hook ends | `LoginsApart` fails | 4,095 | 2 s |
+| `LimitLongHook.cfg` | known limit: the bot's own hook goes on for up to 6 s | `LoginsApart` fails | 5,261 | 4 s |
+
+Callers log in again and again and can be cancelled at any moment, so a run has no end. `tests/test_login_spacing.py` checks
+`LoginsApart` and `NoNeedlessWait` on the real hook with every pair and 2,000 random triples of calls.
+
+**Known limits.**
+
+- Many calls at once take long: 20 shards need about 110 seconds. An attempt is given up after 60 seconds, without a login, and the shard
+  then tries again by itself. While the supervisor waits for its turn, other lost shards wait, too.
+- Two programs, or two `Client` objects, with the same token know nothing of each other.
+- Bots for which Discord allows several logins at once (`max_concurrency`) still get one in 5 seconds from the library's hook, as in
+  the launch. They need a hook of their own.
+
 ## Assumptions that TLC doesn't check
 
 - aiohttp 3.14 behaves as read in its source: `close()` wakes a task that is inside `receive()`. Closing the session cuts
@@ -439,7 +491,7 @@ These happen with the fixes. Unless it says otherwise, they happen without them,
   in which Discord's close frame arrives. The call ends the worker before it has read the code, so `connect()` doesn't raise
   for it. The library at `6a4a72e4` does the same.
 - **Lost shards wait until every shard is launched**, and so does a fatal error. The supervisor starts after the launch.
-  Launching and reconnecting at the same time would break Discord's limit on how fast a bot may IDENTIFY.
+  A call on a `ShardInfo` doesn't wait for that. It [gets its turn](#logins-close-together) between two launches.
 - **`close()` while `start()` still logs in or asks for the number of shards** makes `start()` raise
   `aiohttp.ClientConnectionError: Connector is closed.` or `RuntimeError: Session is closed`. `Client` does the same during
   login.
@@ -463,7 +515,7 @@ These happen with the fixes. Unless it says otherwise, they happen without them,
 
 - The [limit on sending](../gateway-limiter/README.md), which has a model of its own. Here a send takes any time.
 - What happens inside one connection (the gateway client model), and READY and member chunking (`state.py`).
-- Real time. A pause is a state that ends some time later, so TLC can't tell 5 s from 1024 s.
+- Real time, except in [`LoginSpacing`](#logins-close-together). A pause is a state that ends some time later, so TLC can't tell 5 s from 1024 s.
 - Python before 3.12, where `wait_for` runs `from_client` in a task of its own. Only the tests cover that.
 - A close code 4007 or 4009 before HELLO, which ends the session. Only a test covers it. The model has
   INVALID_SESSION after the connection is set up.

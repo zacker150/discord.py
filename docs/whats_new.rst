@@ -966,6 +966,11 @@ Shards:
 - Keep the number of shards of a reopened :class:`AutoShardedClient` if a
   :meth:`Client.start` from before :meth:`Client.clear` gets another one from Discord.
   The client could use the wrong shard for a guild, or none.
+- Behavior change: log in with one shard after the other, at least 5 seconds apart, if
+  :meth:`ShardInfo.reconnect` is called for several shards at once. Discord refused all but
+  the first one, and each refusal used up one of the bot's logins for the day. The same
+  holds for a client that is closed and started again right after it has logged in. Bots
+  with their own :meth:`Client.before_identify_hook` aren't affected.
 
 .. _vp2p7p1:
 

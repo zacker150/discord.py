@@ -27,7 +27,9 @@ from __future__ import annotations
 import asyncio
 import datetime
 import logging
+import math
 import random
+import time
 import weakref
 from typing import (
     TYPE_CHECKING,
@@ -395,6 +397,9 @@ class Client:
         self._closing_task: Optional[asyncio.Task[None]] = None
         # Tells one opening of the client from the next: close() starts it, and clear() makes a new one
         self._closing: _Closing = _Closing()
+        # When the last IDENTIFY went out. clear() keeps it, because Discord doesn't forget it either
+        self._last_identify: float = -math.inf
+        self._identify_lock: asyncio.Lock = MISSING
         self._ready: asyncio.Event = MISSING
         self._application: Optional[AppInfo] = None
         self._connection._get_websocket = self._get_websocket
@@ -639,6 +644,8 @@ class Client:
         # It allows the library to have its own hook without stepping on the
         # toes of those who need to override their own hook.
         await self.before_identify_hook(shard_id, initial=initial)
+        # It is sent right after this
+        self._last_identify = time.monotonic()
 
     async def before_identify_hook(self, shard_id: Optional[int], *, initial: bool = False) -> None:
         """|coro|
@@ -647,7 +654,9 @@ class Client:
         if you wish to have more control over the synchronization of multiple
         IDENTIFYing clients.
 
-        The default implementation sleeps for 5 seconds.
+        The default implementation sleeps for 5 seconds, unless ``initial`` is ``True``.
+        If the client sent another IDENTIFY less than 5 seconds ago, it also waits for its
+        turn, because Discord only accepts one in 5 seconds from most bots.
 
         .. versionadded:: 1.4
 
@@ -661,6 +670,13 @@ class Client:
 
         if not initial:
             await asyncio.sleep(5.0)
+
+        # Calls on several shards get here at once, and a client that is closed and started again right after its last login
+        async with self._identify_lock:
+            while (wait := self._last_identify + 5.0 - time.monotonic()) > 0:
+                # Half a second more, because this one can be faster on its way to Discord than the last one
+                await asyncio.sleep(wait + 0.5)
+            self._last_identify = time.monotonic()
 
     def _use_running_loop(self) -> None:
         # A client that was closed still has the event loop of its last opening. If a wait begins in another loop before
@@ -702,6 +718,7 @@ class Client:
                 if waiter.future.get_loop().is_closed():  # Nobody can wait for it any more
                     waiter.forget()
 
+        self._identify_lock = asyncio.Lock()
         self.loop = loop
         self.http.loop = loop
         self._connection.loop = loop
