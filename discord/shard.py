@@ -754,7 +754,9 @@ class AutoShardedClient(Client):
         ConnectionResetError
             A shard isn't connected, or was closed before the change could be sent, also by
             :meth:`ShardInfo.disconnect` or :meth:`ShardInfo.reconnect`. Or it lost its connection
-            while the client was closing, and doesn't connect again.
+            while the client was closing or after :meth:`connect` has ended, and doesn't connect
+            again. Without a ``shard_id`` the shards after that one don't get the change, so a
+            cleanup that has to reach them calls this for each shard.
         """
 
         if status is None:

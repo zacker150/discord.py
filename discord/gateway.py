@@ -301,6 +301,10 @@ class PresenceRatelimiter:
         if not self.ready:
             self._fail()
 
+    def resume(self) -> None:
+        """Somebody opens connections again, and passes this on to them. So changes can wait for the next one again."""
+        self.final = False
+
     def close(self) -> None:
         """Nobody tries to connect again by themselves, so this ends the wait of everybody."""
         self.closed, self.ready = True, False
