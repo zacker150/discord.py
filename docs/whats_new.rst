@@ -774,6 +774,11 @@ Starting up and loading members:
   any more because :meth:`Client.connect` was cancelled or has failed. A
   :class:`~.ext.commands.Cog` that is unloaded by :meth:`Bot.close <.ext.commands.Bot.close>`
   while the client is connected still gets all members.
+- End :meth:`Guild.chunk` when its shard is disconnected by :meth:`ShardInfo.disconnect`,
+  with the members that have arrived. It waited until the shard had a new session, and so
+  did every later call for that :class:`Guild`. Later calls now raise
+  :exc:`ConnectionResetError` at once, as always without a connection.
+- Raise :exc:`asyncio.TimeoutError` from :meth:`Guild.query_members` at once in that case.
 - Free the memory of :meth:`Guild.query_members` calls that failed.
 - Free the memory of guilds that were still loading when the client was closed.
 - Cache the members if ``Guild.chunk(cache=True)`` is called while a call without

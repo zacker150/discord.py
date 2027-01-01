@@ -147,6 +147,9 @@ class Shard:
     async def close(self) -> None:
         self.ws._presence_limiter.close()
         self._cancel_task()
+        # Nobody reads the answers any more, though the socket stays open for a moment. The next connection is a new session
+        self._task = None
+        self._client._connection.clear_chunk_requests(self.id)
         # Goes on if the caller is cancelled, as nobody reads this connection any more
         await asyncio.shield(asyncio.create_task(self.ws.close(code=1000)))
 
@@ -337,7 +340,9 @@ class ShardInfo:
         """|coro|
 
         Disconnects a shard. When this is called, the shard connection will no
-        longer be open.
+        longer be open. Until :meth:`connect` or :meth:`reconnect` is called, members of its guilds
+        can't be requested. A :meth:`Guild.chunk` that waits returns those that have arrived, and a
+        :meth:`Guild.query_members` raises :exc:`asyncio.TimeoutError`.
 
         If the shard is already disconnected this does nothing.
         """
