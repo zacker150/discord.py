@@ -627,7 +627,7 @@ class TextChannel(discord.abc.Messageable, discord.abc.GuildChannel, Hashable):
             return  # do nothing
 
         if len(message_ids) == 1:
-            await self._state.http.delete_message(self.id, message_ids[0])
+            await self._state.http.delete_message(self.id, message_ids[0], reason=reason)
             return
 
         if len(message_ids) > 100:
@@ -1267,7 +1267,7 @@ class VocalGuildChannel(discord.abc.Messageable, discord.abc.Connectable, discor
             return  # do nothing
 
         if len(message_ids) == 1:
-            await self._state.http.delete_message(self.id, message_ids[0])
+            await self._state.http.delete_message(self.id, message_ids[0], reason=reason)
             return
 
         if len(message_ids) > 100:

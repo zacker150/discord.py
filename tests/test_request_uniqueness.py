@@ -172,7 +172,7 @@ async def test_automod_serializes_unique_exempt_roles_and_channels(operation):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('channel_class', [discord.TextChannel, discord.VoiceChannel, discord.StageChannel, discord.Thread])
-@pytest.mark.parametrize('mode', ['single', 'bulk'])
+@pytest.mark.parametrize('mode', ['single', 'two', 'bulk'])
 async def test_delete_messages_counts_distinct_ids_before_choosing_route(channel_class, mode):
     with Rest() as fake:
         async with rest_client(fake) as client:
@@ -195,24 +195,29 @@ async def test_delete_messages_counts_distinct_ids_before_choosing_route(channel
             if mode == 'single':
                 message = await channel.send('single')
                 original = [message, discord.Object(message.id)]
-                await channel.delete_messages(original)
+                await channel.delete_messages(original, reason='single')
                 single = fake.requests[-1]
+                assert single.headers['X-Audit-Log-Reason'] == 'single'
                 assert (single.method, single.path, single.status) == ('DELETE', f'/channels/3/messages/{message.id}', 204)
                 assert [item.id for item in original] == [message.id, message.id]
                 assert fake.messages == {}
                 return
 
             first = discord.utils.time_snowflake(discord.utils.utcnow())
-            ids = list(range(first, first - 100, -1))
+            count = 2 if mode == 'two' else 100
+            ids = list(range(first, first - count, -1))
             for ident in ids:
                 fake.messages[str(ident)] = payloads.message(ident, channel_id='3', flags=0)
-            original = [discord.Object(ident) for ident in ids[:50] + ids]
+            entries = ids + ids[:50] if mode == 'bulk' else ids
+            original = [discord.Object(ident) for ident in entries]
+            request_count = len(fake.requests)
             await channel.delete_messages(iter(original), reason='bulk')
+            assert len(fake.requests) == request_count + 1
             bulk = fake.requests[-1]
             assert (bulk.method, bulk.path, bulk.status) == ('POST', '/channels/3/messages/bulk-delete', 204)
             assert bulk.body['messages'] == ids
             assert bulk.headers['X-Audit-Log-Reason'] == 'bulk'
-            assert [item.id for item in original] == ids[:50] + ids
+            assert [item.id for item in original] == entries
             assert fake.messages == {}
             assert fake.store.events[-1] == ('MESSAGE_DELETE_BULK', {'ids': list(map(str, ids)), 'channel_id': '3'})
 
@@ -343,3 +348,49 @@ def test_rest_rejects_duplicate_ids_before_changing_state(method, path, field, s
         assert [emoji['roles'] for emoji in fake.emojis.values()] == [['7']]
         status, _, _ = fake.handle(method, path, {}, {**controls, field: ids}, lambda: 0, headers=headers)
         assert status == success
+
+
+@pytest.mark.parametrize('count', [0, 1, 101])
+def test_rest_bulk_delete_rejects_invalid_lengths(count):
+    headers = {'Authorization': 'Bot bot'}
+    with Rest() as fake:
+        fake.messages['1'] = payloads.message(1, channel_id='3', flags=0)
+        fake.expect(400)
+        status, _, body = fake.handle(
+            'POST',
+            '/channels/3/messages/bulk-delete',
+            {},
+            {'messages': list(range(1, count + 1))},
+            lambda: 0,
+            headers=headers,
+        )
+        assert status == 400 and body['code'] == 50035
+        assert body['errors'] == {
+            'messages': {'_errors': [{'code': 'BASE_TYPE_BAD_LENGTH', 'message': 'Must be between 2 and 100 in length.'}]}
+        }
+        assert set(fake.messages) == {'1'}
+        assert fake.store.events == []
+
+
+@pytest.mark.parametrize('other_id', ['2', '9'], ids=['other-channel', 'unknown'])
+def test_rest_bulk_delete_ignores_messages_outside_the_channel(other_id):
+    headers = {'Authorization': 'Bot bot'}
+    with Rest() as fake:
+        fake.messages['1'] = payloads.message(1, channel_id='3', flags=0)
+        fake.messages['2'] = payloads.message(2, channel_id='4', flags=0)
+        fake.messages['3'] = payloads.message(3, channel_id='3', flags=0)
+        status, _, body = fake.handle(
+            'POST', '/channels/3/messages/bulk-delete', {}, {'messages': ['1', other_id]}, lambda: 0, headers=headers
+        )
+        assert status == 204 and body is None
+        assert set(fake.messages) == {'2', '3'}
+        assert fake.store.events == [('MESSAGE_DELETE_BULK', {'ids': ['1'], 'channel_id': '3'})]
+
+
+def test_rest_edit_unknown_member_does_not_create_it():
+    headers = {'Authorization': 'Bot bot'}
+    with Rest() as fake:
+        fake.expect(404)
+        status, _, body = fake.handle('PATCH', '/guilds/2/members/3', {}, {'roles': ['8']}, lambda: 0, headers=headers)
+        assert (status, body['code']) == (404, 10007)
+        assert not fake.members

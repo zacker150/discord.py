@@ -549,11 +549,13 @@ The standard and preview v10 documents at [Discord's December 22, 2026 OpenAPI s
 | Webhook avatar | With a configured webhook avatar, the response returned its hash when the override was omitted or empty and returned null for a valid HTTPS override. An HTTP override also returned 200. A malformed URL and an FTP URL returned 400 / 50035. |
 | Webhook null flags, null TTS and empty name | Null flags and null TTS each returned 200 on message creation. An empty webhook name returned 400 / 50035 on webhook create and edit. |
 | Duplicate integration types or contexts in command registration | Either field alone returned 400 / 50035 on command create and edit. Bulk replacement is unmeasured. |
-| Repeated message ID in bulk delete | Two distinct message IDs returned 204. Repeating one returned 400 / 50035 with `SET_TYPE_ALREADY_CONTAINS_VALUE`. |
+| Repeated message ID in bulk delete | Two distinct message IDs returned 204. Repeating one returned 400 / 50035 with `SET_TYPE_ALREADY_CONTAINS_VALUE` at the repeated entry. |
+| Bulk delete request length | 0, 1 and 101 IDs each returned 400 / 50035 with `BASE_TYPE_BAD_LENGTH` on `messages` and the message "Must be between 2 and 100 in length." |
+| Bulk delete with an unknown ID or an ID from another channel | Both combinations returned 204. The requested message in the target channel was deleted. The message in the other channel and an untouched message remained available. |
 | Repeated role ID when editing a member | One occurrence returned 200. The repeat returned 400 / 50035 with `SET_TYPE_ALREADY_CONTAINS_VALUE` at the repeated entry in `roles`. |
-| Repeated role ID when creating a server emoji | One occurrence returned 201. The repeat returned 400 / 50035 with `SET_TYPE_ALREADY_CONTAINS_VALUE`. |
-| Repeated role ID when editing a server emoji | One occurrence returned 200. The repeat returned 400 / 50035 with `SET_TYPE_ALREADY_CONTAINS_VALUE`. |
-| Repeated role ID in a prune estimate | One occurrence in the `include_roles` query returned 200. The repeat returned 400 / 50035. The prune request sends the same field in its JSON body and was left untested because it removes members. |
+| Repeated role ID when creating a server emoji | One occurrence returned 201. The repeat returned 400 / 50035 with `SET_TYPE_ALREADY_CONTAINS_VALUE` at the repeated entry in `roles`. |
+| Repeated role ID when editing a server emoji | One occurrence returned 200. The repeat returned 400 / 50035 with `SET_TYPE_ALREADY_CONTAINS_VALUE` at the repeated entry in `roles`. |
+| Repeated role ID in a prune estimate | One occurrence in the `include_roles` query returned 200. The repeat returned 400 / 50035 with `SET_TYPE_ALREADY_CONTAINS_VALUE` at the repeated entry in `include_roles`. The prune request sends the same field in its JSON body and was left untested because it removes members. |
 | Message reply and embed response | The reference includes type 0. An omitted field inline value returns false. Message authors have flags, public_flags and primary_guild. |
 | Current user/application, guild/member/role | Bot login includes account fields and private app metadata. The sampled member's avatar, banner, nick, premium time and communication deadline were present as null. All three sampled roles included icon and unicode_emoji. |
 | Single-ban deletion parameter | Discord validates delete_message_seconds in the query as well as JSON. 604801 was rejected and 0 passed parameter validation. No existing user was banned and message deletion was not tested. |

@@ -559,7 +559,7 @@ class Rest:
         if invalid:
             return invalid
         if not 2 <= len(ids) <= 100:
-            return _invalid('messages', 'Expected 2 to 100 entries')
+            return _invalid('messages', 'Must be between 2 and 100 in length.', code='BASE_TYPE_BAD_LENGTH')
         self.store.delete_bulk(channel, [str(int(ident)) for ident in ids])
         return 204, {}, None
 

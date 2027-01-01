@@ -27,6 +27,9 @@ Messages:
   :meth:`VoiceChannel.delete_messages`, :meth:`StageChannel.delete_messages`,
   and :meth:`Thread.delete_messages` ignore repeated message IDs before choosing
   a delete route and checking the 100-message limit.
+- Bug fix: :meth:`TextChannel.delete_messages`, :meth:`VoiceChannel.delete_messages`,
+  and :meth:`StageChannel.delete_messages` now pass the audit log reason when
+  deleting a single distinct message.
 
 Server moderation:
 
