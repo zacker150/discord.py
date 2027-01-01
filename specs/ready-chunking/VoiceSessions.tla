@@ -13,6 +13,7 @@ EXTENDS ReadyChunking
 CONSTANTS
     KeepsVoice,     \* FALSE: READY empties `_voice_clients`, as the library was written. TRUE: the fix.
     ByShard,        \* TRUE: a READY only touches the guilds of its own shard.
+    RefusesJoins,   \* FALSE: a call can begin while the client closes. TRUE: the fix, connect() raises then.
     MaxCalls        \* How often a call can begin.
 
 VARIABLES
@@ -24,16 +25,17 @@ VARIABLES
     wants,      \* [Guilds -> BOOLEAN] it was connected with reconnect=True
     listed,     \* [Guilds -> BOOLEAN] it is in `_voice_clients`, so it gets events and close() ends it
     inVoice,    \* [Guilds -> BOOLEAN] Discord has the bot in voice there, in the session of today
+    sweep,      \* [Guilds -> BOOLEAN] close() ends it. close() goes through the clients that are listed when it begins.
     calls       \* counts up to MaxCalls
 
-voice == <<client, wants, listed, inVoice, calls>>
+voice == <<client, wants, listed, inVoice, sweep, calls>>
 allVars == <<vars, voice>>
 
 NoClient == [g \in Guilds |-> FALSE]
 VoiceInit ==
     /\ Init
     /\ client = [g \in Guilds |-> "none"]
-    /\ wants = NoClient /\ listed = NoClient /\ inVoice = NoClient
+    /\ wants = NoClient /\ listed = NoClient /\ inVoice = NoClient /\ sweep = NoClient
     /\ calls = 0
 
 -----------------------------------------------------------------------------
@@ -43,7 +45,9 @@ NewSession(g) == latest'[ShardOf[g]] # latest[ShardOf[g]]
 SomeSession   == \E s \in Shards : latest'[s] # latest[s] /\ latest'[s] # 0
 Appears(g)    == ~NewSession(g) /\ cache[g] # "avail" /\ cache'[g] = "avail"
 Vanishes(g)   == cache[g] # "absent" /\ cache'[g] = "absent"
+Closes        == closing' /\ ~closing
 AllClosed     == closed' /\ ~closed
+Reopens       == closed /\ ~closed'
 
 \* The voice client of g ends, and Discord hears of it.
 Ended == [client |-> "none", listed |-> FALSE, inVoice |-> FALSE]
@@ -51,8 +55,11 @@ Now(g) == [client |-> client[g], listed |-> listed[g], inVoice |-> inVoice[g]]
 
 After(g) ==
     IF AllClosed
-    THEN \* close() ends every voice client that is listed. The sockets are closed, so Discord ends the session.
-         IF listed[g] THEN Ended ELSE [Now(g) EXCEPT !.inVoice = FALSE]
+    THEN \* The sockets are closed, so Discord ends the session.
+         IF sweep[g] THEN Ended ELSE [Now(g) EXCEPT !.inVoice = FALSE]
+    ELSE IF Reopens
+    THEN \* clear() empties `_voice_clients`.
+         [Now(g) EXCEPT !.listed = FALSE]
     ELSE IF NewSession(g)
     THEN IF ~KeepsVoice THEN [Now(g) EXCEPT !.listed = FALSE, !.inVoice = FALSE]
          ELSE IF ~listed[g] \/ Vanishes(g) THEN Ended
@@ -70,31 +77,33 @@ VoiceFollows ==
     /\ client'  = [g \in Guilds |-> After(g).client]
     /\ listed'  = [g \in Guilds |-> After(g).listed]
     /\ inVoice' = [g \in Guilds |-> After(g).inVoice]
+    /\ sweep'   = [g \in Guilds |-> IF Closes THEN listed[g] ELSE sweep[g] /\ After(g).client # "none"]
     /\ UNCHANGED <<wants, calls>>
 
 -----------------------------------------------------------------------------
 (* Steps of voice alone *)
 
-\* connect() has joined.
+\* connect() has joined. Once the client is closed, no call can begin: connect() can't send the join, and raises.
 Connect(g, w) ==
-    /\ calls < MaxCalls /\ ~closing /\ cache[g] = "avail" /\ srv[g] = "up" /\ ~listed[g] /\ client[g] = "none"
+    /\ calls < MaxCalls /\ ~closed /\ (closing => ~RefusesJoins)
+    /\ cache[g] = "avail" /\ srv[g] = "up" /\ ~listed[g] /\ client[g] = "none"
     /\ client' = [client EXCEPT ![g] = "on"] /\ wants' = [wants EXCEPT ![g] = w]
     /\ listed' = [listed EXCEPT ![g] = TRUE] /\ inVoice' = [inVoice EXCEPT ![g] = TRUE]
     /\ calls' = calls + 1
-    /\ UNCHANGED vars
+    /\ UNCHANGED sweep /\ UNCHANGED vars
 
 \* disconnect(), at any moment. Somebody who kept the object can also call it when it isn't listed any more.
 Disconnect(g) ==
     /\ client[g] # "none"
     /\ client' = [client EXCEPT ![g] = "none"] /\ listed' = [listed EXCEPT ![g] = FALSE]
-    /\ inVoice' = [inVoice EXCEPT ![g] = FALSE]
+    /\ inVoice' = [inVoice EXCEPT ![g] = FALSE] /\ sweep' = [sweep EXCEPT ![g] = FALSE]
     /\ UNCHANGED <<wants, calls>> /\ UNCHANGED vars
 
 \* Discord answers the join of a client that comes back.
 Rejoins(g) ==
     /\ client[g] = "back" /\ ~closed /\ conn[ShardOf[g]] = "up" /\ srv[g] = "up"
     /\ client' = [client EXCEPT ![g] = "on"] /\ inVoice' = [inVoice EXCEPT ![g] = TRUE]
-    /\ UNCHANGED <<wants, listed, calls>> /\ UNCHANGED vars
+    /\ UNCHANGED <<wants, listed, sweep, calls>> /\ UNCHANGED vars
 
 VoiceNext ==
     \/ Next /\ VoiceFollows
@@ -112,7 +121,7 @@ VoiceSpec ==
 VoiceTypeOK ==
     /\ client \in [Guilds -> {"none", "on", "lost", "back"}]
     /\ wants \in [Guilds -> BOOLEAN] /\ listed \in [Guilds -> BOOLEAN] /\ inVoice \in [Guilds -> BOOLEAN]
-    /\ calls \in 0..MaxCalls
+    /\ sweep \in [Guilds -> BOOLEAN] /\ calls \in 0..MaxCalls
 
 \* A voice client that still has its tasks, thread and sockets is one that gets events and that close() ends.
 NoVoiceOrphan == \A g \in Guilds : client[g] # "none" => listed[g]

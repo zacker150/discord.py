@@ -573,6 +573,11 @@ Voice:
 - Keep working after being moved to a channel that isn't cached. The client
   couldn't disconnect there, and stayed registered.
 - :meth:`Client.close` no longer waits for voice events that nobody reads.
+- Behavior change: ``channel.connect()`` raises :exc:`ClientException` while the client
+  closes. Such a call could stay in voice after :meth:`Client.close`. After
+  :meth:`Client.clear`, nothing ended it, and its leave could end a call of the reopened
+  client. On a closed client it raises :exc:`ClientException`, too, instead of an error of
+  aiohttp.
 - Stop reconnecting to voice when Discord refuses it with close code 4014, 4021
   or 4022, unless the client was moved.
 - Voice heartbeats no longer acknowledge messages of an earlier voice session.
