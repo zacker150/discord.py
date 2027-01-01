@@ -2236,6 +2236,8 @@ class Client:
         -------
         asyncio.TimeoutError
             If a timeout is provided and it was reached.
+        ClientException
+            The client is closed. Call :meth:`clear` first to use it again.
 
         Returns
         --------
@@ -2244,6 +2246,9 @@ class Client:
             arguments that mirrors the parameters passed in the
             :ref:`event reference <discord-api-events>`.
         """
+
+        if self._closing_task is not None and self._closing_task.done():
+            raise ClientException('The client is closed. Call clear() first to use it again')
 
         future = self.loop.create_future()
         if check is None:
