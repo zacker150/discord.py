@@ -588,3 +588,25 @@ async def test_empty_translator_is_used():
     interaction = SimpleNamespace(_state=tree.client._connection)
     text = await discord.Interaction.translate(interaction, 'hi', locale=discord.Locale.german, data=interaction)
     assert text == 'empty-hi'
+
+
+# GroupChanges
+
+
+@pytest.mark.parametrize('change', ['add', 'remove'])
+@fake_clock
+async def test_group_can_change_while_it_is_translated(change):
+    """The upload has the commands from before the change."""
+    tree = make_tree()
+    group = add_group(tree)
+    sent = uploads(tree)
+
+    async def do():
+        if change == 'add':
+            group.add_command(app_commands.Command(name='three', description='...', callback=nothing))
+        else:
+            group.remove_command('two')
+
+    await tree.set_translator(German('old', {'one': do}))
+    await tree.sync()
+    assert sent == [['old-all', 'old-one', 'old-two']]
