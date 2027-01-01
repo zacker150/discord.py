@@ -776,3 +776,41 @@ def test_reloads_after_a_restart_in_another_event_loop():
 
     clock.run(start())
     clock.run(start())
+
+
+# OldAnswer: an answer that was made before the outage and arrives after it brings back who left
+
+
+@fake_clock
+async def test_answer_from_before_the_outage_does_not_count():
+    async with world() as w:
+        w.create([BOT, 2, 3], count=4)
+        task = await w.request()
+        old = w.nonces[-1]
+        w.outage()
+        w.create([BOT], count=3)  # 2 and 4 have left, and 5 is new
+        w.answer([BOT, 2, 3, 4], old)
+        await settle()
+        assert not task.done() and ids(w) == {BOT, 2, 3}
+        await asyncio.sleep(31)  # Discord takes one request for all members in 30 seconds
+        assert w.nonces[-1] != old
+        w.answer([BOT, 3, 5])
+        assert {m.id for m in await task} == ids(w) == {BOT, 3, 5} and w.guild.chunked
+
+
+@fake_clock
+async def test_old_answer_to_a_query_brings_nobody_back():
+    async with world() as w:
+        w.create([BOT, 2, 3])
+        task = await w.request(query=True, cache=True)
+        w.outage()
+        w.create([BOT, 3])
+        w.answer([2])
+        assert [m.id for m in await task] == [2] and ids(w) == {BOT, 3} and w.guild.chunked
+        # An outage of another guild changes nothing
+        w.send('GUILD_CREATE', **p.guild(11, unavailable=False, member_count=1, members=[member(BOT)]))
+        task = await w.request(query=True, cache=True)
+        w.send('GUILD_CREATE', **p.guild(11, unavailable=False, member_count=1, members=[member(BOT)]))
+        w.answer([4])
+        await task
+        assert ids(w) == {BOT, 3, 4}

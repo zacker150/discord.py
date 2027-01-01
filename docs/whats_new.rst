@@ -394,6 +394,9 @@ Cache of servers:
   minute.
 - Call :func:`on_member_join` for a member who had left while the guild was unavailable and
   comes back. It was ignored, and :attr:`Guild.member_count` was too low.
+- Ignore an answer to :meth:`Guild.chunk` that Discord made before the guild was unavailable
+  and that arrives afterwards. It brought back members who had left. The library asks again.
+  Such an answer to :meth:`Guild.query_members` is still returned, but no longer cached.
 
 Extensions and cogs:
 
