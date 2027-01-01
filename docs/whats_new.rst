@@ -645,6 +645,9 @@ Shards:
 - Don't raise :exc:`RuntimeError` from :meth:`AutoShardedClient.change_presence` if a
   shard is launched meanwhile. :attr:`Guild.me` shows the new presence only in the
   guilds of the shards that got it.
+- Keep the number of shards of a reopened :class:`AutoShardedClient` if a
+  :meth:`Client.start` from before :meth:`Client.clear` gets another one from Discord.
+  The client could use the wrong shard for a guild, or none.
 
 .. _vp2p7p1:
 

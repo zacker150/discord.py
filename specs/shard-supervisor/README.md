@@ -8,7 +8,7 @@ With the fixes described [below](#fixes), TLC finds no error within the limits l
 
 Two more came up [later](#found-later).
 
-The library here has all of these fixes except those for `OldDiscoveryCounts` and `LatePresence`.
+The library here has all of these fixes except the one for `LatePresence`.
 
 The fixes build on those of the [gateway client model](#the-gateway-fixes).
 
