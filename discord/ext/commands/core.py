@@ -698,8 +698,8 @@ class Command(_BaseCommand, Generic[CogT, P, T]):
         This works similarly to the :func:`~discord.ext.commands.command` decorator in terms
         of parameters in that they are passed to the :class:`Command` or
         subclass constructors, sans the name and callback. What earlier calls passed stays,
-        unless it is passed again. Attributes like :attr:`hidden` that were set directly go back
-        to that, or to what the command was created with.
+        unless it is passed again. Attributes like :attr:`~.commands.Command.hidden` that were set
+        directly go back to that, or to what the command was created with.
 
         If this raises an error, the command stays as it was.
         """
