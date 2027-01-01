@@ -3537,7 +3537,7 @@ class Guild(Hashable):
 
         img = utils._bytes_to_base64_data(image)
         if roles:
-            role_ids: SnowflakeList = [role.id for role in roles]
+            role_ids: SnowflakeList = utils._unique(role.id for role in roles)
         else:
             role_ids = []
 

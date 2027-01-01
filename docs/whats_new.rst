@@ -23,11 +23,17 @@ Messages:
   :attr:`app_commands.Parameter.channel_types` also exposes each type once.
 - Behavior change: :class:`ui.ChannelSelect` sends each selected channel type
   once.
+- Behavior change: :meth:`TextChannel.delete_messages`,
+  :meth:`VoiceChannel.delete_messages`, :meth:`StageChannel.delete_messages`,
+  and :meth:`Thread.delete_messages` ignore repeated message IDs before choosing
+  a delete route and checking the 100-message limit.
 
 Server moderation:
 
 - Behavior change: :meth:`Guild.create_automod_rule` and :meth:`AutoModRule.edit`
   send each exempt role or channel ID once.
+- Behavior change: :meth:`Member.edit`, :meth:`Guild.create_custom_emoji`,
+  and :meth:`Emoji.edit` send each role ID once in first-seen order.
 
 Webhooks:
 

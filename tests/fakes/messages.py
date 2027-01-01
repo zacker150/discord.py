@@ -494,6 +494,17 @@ class MessageStore:
         if not message['flags'] & EPHEMERAL:
             self.emit('MESSAGE_DELETE', dict(id=message['id'], channel_id=message['channel_id']))
 
+    def delete_bulk(self, channel, ids):
+        deleted = []
+        for ident in ids:
+            message = self.messages.get(ident)
+            if message and message['channel_id'] == channel and not message.get('flags', 0) & EPHEMERAL:
+                del self.messages[ident]
+                self.sources.pop(ident, None)
+                deleted.append(ident)
+        if deleted:
+            self.emit('MESSAGE_DELETE_BULK', dict(ids=deleted, channel_id=channel))
+
     def send(self, data, at, channel, *, author, **kwargs):
         """Create a channel message or replay its result without another message event."""
         if not isinstance(data, dict) or 'nonce' not in data:
