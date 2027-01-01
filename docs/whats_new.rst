@@ -18,6 +18,15 @@ Messages:
 
 - Behavior change: :class:`AllowedMentions` sends each user or role ID once,
   preserving the order of first occurrence. Discord rejects repeated IDs.
+- Behavior change: app command channel options send each channel type once
+  when a union annotation includes overlapping channel classes.
+- Behavior change: :class:`ui.ChannelSelect` sends each selected channel type
+  once.
+
+Server moderation:
+
+- Behavior change: :meth:`Guild.create_automod_rule` and :meth:`AutoModRule.edit`
+  send each exempt role or channel ID once.
 
 Webhooks:
 

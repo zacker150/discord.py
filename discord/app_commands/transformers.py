@@ -53,7 +53,7 @@ from ..channel import StageChannel, VoiceChannel, TextChannel, CategoryChannel, 
 from ..abc import GuildChannel
 from ..threads import Thread
 from ..enums import Enum as InternalEnum, AppCommandOptionType, ChannelType, Locale
-from ..utils import MISSING, maybe_coroutine, _human_join, _iscoroutinefunction, TIMESTAMP_PATTERN
+from ..utils import MISSING, maybe_coroutine, _human_join, _iscoroutinefunction, _unique, TIMESTAMP_PATTERN
 from ..user import User
 from ..role import Role
 from ..member import Member
@@ -140,7 +140,7 @@ class CommandParameter:
         if self.choices:
             base['choices'] = [choice.to_dict() for choice in self.choices]
         if self.channel_types:
-            base['channel_types'] = [t.value for t in self.channel_types]
+            base['channel_types'] = _unique(t.value for t in self.channel_types)
         if self.autocomplete:
             base['autocomplete'] = True
 

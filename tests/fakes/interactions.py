@@ -137,6 +137,7 @@ def options(items, parent=0):
                 ),
                 'Invalid channel types',
             )
+            check(len(item['channel_types']) == len(set(item['channel_types'])), 'Duplicate channel type')
         if 'file_types' in item:
             check(kind == 11, 'Expected attachment option')
             file_types(item)
