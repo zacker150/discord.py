@@ -2237,19 +2237,40 @@ class AutoShardedConnectionState(ConnectionState[ClientT]):
         self._ready_tasks: Dict[int, asyncio.Task[None]] = {}
         self._ready_states: Dict[int, asyncio.Queue[Guild]] = {}
 
+    def clear(self, *, views: bool = True) -> None:
+        super().clear(views=views)
+        # By guild ID. A new session replaced their guild, and its channels and members come with the next GUILD_CREATE.
+        # If that never comes, they don't outlive the message cache.
+        self._waiting_messages: Dict[int, List[weakref.ref[Message]]] = {}
+
     def _update_message_references(self) -> None:
+        kept: List[Message] = []
         # self._messages won't be None when this is called
         for msg in self._messages:  # type: ignore
-            if not msg.guild:
-                continue
+            if msg.guild:
+                new_guild = self._get_guild(msg.guild.id)
+                if new_guild is None:
+                    continue  # As in parse_guild_delete: the bot was removed while it had no session
+                if new_guild is not msg.guild:
+                    channel = PartialMessageable(state=self, id=msg.channel.id, guild_id=new_guild.id)
+                    msg._rebind_cached_references(new_guild, channel)
+                    self._waiting_messages.setdefault(new_guild.id, []).append(weakref.ref(msg))
+            kept.append(msg)
+        self._messages = deque(kept, maxlen=self.max_messages)
 
-            new_guild = self._get_guild(msg.guild.id)
-            if new_guild is not None and new_guild is not msg.guild:
-                channel_id = msg.channel.id
-                channel = new_guild._resolve_channel(channel_id) or PartialMessageable(
-                    state=self, id=channel_id, guild_id=new_guild.id
-                )
-                msg._rebind_cached_references(new_guild, channel)
+    def _remove_guild(self, guild: Guild) -> None:
+        super()._remove_guild(guild)
+        self._waiting_messages.pop(guild.id, None)
+
+    def _get_create_guild(self, data: gw.GuildCreateEvent) -> Guild:
+        guild = super()._get_create_guild(data)
+        for reference in self._waiting_messages.pop(guild.id, ()):
+            msg = reference()
+            if msg is None:
+                continue
+            msg._rebind_cached_references(guild, guild._resolve_channel(msg.channel.id) or msg.channel)  # type: ignore
+            msg._rebind_cached_members(guild)
+        return guild
 
     async def chunker(
         self,

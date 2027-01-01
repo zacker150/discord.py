@@ -2195,6 +2195,7 @@ class Message(PartialMessage, Hashable):
         'message_snapshots',
         '_pinned_at',
         '_pinned_updates',
+        '__weakref__',
     )
 
     if TYPE_CHECKING:
@@ -2560,6 +2561,20 @@ class Message(PartialMessage, Hashable):
     ) -> None:
         self.guild = new_guild
         self.channel = new_channel  # type: ignore # Not all "GuildChannel" are messageable at the moment
+
+    def _rebind_cached_members(self, new_guild: Guild) -> None:
+        def current(user: Union[User, Member]) -> Union[User, Member]:
+            if not isinstance(user, Member) or user.guild is new_guild:
+                return user
+            member = new_guild.get_member(user.id)
+            if member is None:
+                # Not cached, or not loaded yet
+                member = Member._copy(user)
+                member.guild = new_guild
+            return member
+
+        self.author = current(self.author)
+        self.mentions = [current(user) for user in self.mentions]
 
     @utils.cached_slot_property('_cs_raw_mentions')
     def raw_mentions(self) -> List[int]:

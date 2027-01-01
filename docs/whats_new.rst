@@ -409,6 +409,11 @@ Cache of servers:
 - Set :attr:`Thread.me` to ``None`` and take the bot out of :attr:`Thread.members` when it
   leaves a thread or is removed from it. Set :attr:`Thread.me` when Discord sends the list
   of threads.
+- Give messages in the cache of an :class:`AutoShardedClient` their channel and author back
+  when a shard has a new session. Their channel stayed a :class:`PartialMessageable`, and
+  their author had the old :class:`Guild`.
+- Behavior change: :class:`AutoShardedClient` forgets the cached messages of guilds that the
+  bot is no longer in when a shard has a new session, as :class:`Client` already did.
 
 Extensions and cogs:
 
