@@ -218,6 +218,12 @@ Translators of slash commands:
 - Behavior change: :meth:`app_commands.CommandTree.set_translator` raises
   :exc:`ClientException` if another call is still loading or unloading the same translator.
   It was loaded twice, or unloaded while it was in use.
+- Behavior change: :meth:`Client.close` removes the translator after it has unloaded it, also
+  one that is still being loaded. Set it again if you open the client again with
+  :meth:`Client.clear`, for example in :meth:`Client.setup_hook`. Otherwise
+  :meth:`app_commands.CommandTree.sync` uploads the commands without translations, and
+  :meth:`Interaction.translate` returns ``None``, as it also does after ``close``. The reopened
+  client used the unloaded one, and unloaded it a second time.
 
 Images and videos:
 
