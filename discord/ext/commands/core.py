@@ -697,13 +697,17 @@ class Command(_BaseCommand, Generic[CogT, P, T]):
 
         This works similarly to the :func:`~discord.ext.commands.command` decorator in terms
         of parameters in that they are passed to the :class:`Command` or
-        subclass constructors, sans the name and callback.
+        subclass constructors, sans the name and callback. What earlier calls passed stays,
+        unless it is passed again. Attributes like :attr:`hidden` that were set directly go back
+        to that, or to what the command was created with.
 
         If this raises an error, the command stays as it was.
         """
         before = self.__dict__.copy()
         try:
             self._apply_update(kwargs)
+            # The next update and copies of the command start from here
+            self.__original_kwargs__ = dict(self.__original_kwargs__, **kwargs)
         except Exception:
             self.__dict__ = before
             raise

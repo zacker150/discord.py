@@ -47,9 +47,9 @@ RUNS = {
     'RefusedHalfway': Run('SlashGroups', 'RefusedChangesNothing', 'Refused'),
     'OldAliasStays': Run('Aliases', 'RemovesItsNames', 'OldAliases'),
     'SlashWithoutArguments': Run('Switch', 'SlashUseHasArguments', 'SlashArguments'),
+    'Forgets': Run('Names', 'NothingLost', 'Forgets'),
     'NoPutBack': Run('Aliases', 'OthersUntouched', 'OldAliases', {'Wrong': '{"NoPutBack"}'}),
     # Known limits, which are not fixed. The other configs overlook them
-    'Forgets': Run('Names', 'NothingLost', 'Forgets'),
     'HybridHalf': Run('Names', 'DiscordGetsIt', 'HybridHalf'),
     'GroupCogKeeps': Run('Names', 'KnownAsAdded', 'GroupCogKeeps'),
     'DropsEnabled': Run('Settings', 'NothingLost', '', {'Settings': '{"enabled"}'}),

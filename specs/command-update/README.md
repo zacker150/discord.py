@@ -80,20 +80,21 @@ every bug fixed except this one.
 | `Refused` | An `update` that raises an error leaves the command half changed | `RefusedChangesNothing` | `RefusedHalfway` | [#39](https://github.com/zacker150/discord.py/pull/39) |
 | `OldAliases` | The command got new aliases while the bot had it. After `remove_command()`, the old aliases still run it | `RemovesItsNames` | `OldAliasStays` | `GroupMixin.remove_command` |
 | `SlashArguments` | After `update(with_app_command=False)`, or `update(fallback=None)` during a use, a slash use gets no arguments. It fails, or runs with the default values. The checks of the slash command don't run either | `SlashUseHasArguments` | `SlashWithoutArguments` | `_get_running` in `hybrid.py` |
+| `Forgets` | Each `update` starts from the arguments that the command was created with. So a second one undoes the first one | `NothingLost` | `Forgets` | `Command.update` |
 
-The model found the last two.
+The model found `OldAliases` and `SlashArguments`.
 
 ## Known limits
 
-These are not fixed. The model has a fix for the first four, and with it no property fails (runs `AllFixed...`).
+These are not fixed. The model has a fix for the first three, and with it no property fails (runs `AllFixed...`).
 
 | Name | What happens | Run |
 |---|---|---|
-| `Forgets` | Each `update` starts from the arguments that the command was created with. So a second one undoes the first one | `Forgets` |
 | `enabled` | A command that was turned off with `command.enabled = False` is on again. `extras` is reset as well | `DropsEnabled` |
 | `HybridHalf` | A hybrid command that is not a group gets a new slash half, and the bot keeps sending the old one, with the old description, until the command is added again | `HybridHalf` |
 | `GroupCogKeeps` | A GroupCog knows its slash commands from its creation. A hybrid group never gets its new name there, not even when the cog is added again | `GroupCogKeeps` |
 | - | Turning the slash command off or on has no effect for the bot until the command is added again, and none at all in a GroupCog | left out of `Switch.cfg` |
+| - | The built-in help command has an `update` of its own, `_HelpCommandImpl.update` in `help.py`. There, a second one still undoes the first one, and `enabled` and `extras` are reset | not in the model |
 
 ## Does the library do what the model does?
 
@@ -136,7 +137,7 @@ What the comparison does not cover:
 | `Names` | names and descriptions, for every kind of command and every place | 2,622 |
 | `Aliases` | names and aliases, and the command is removed | 2,057 |
 | `SlashGroups` | fallback and guilds of a hybrid group | 4,080 |
-| `Settings` | checks, hooks, limits and `enabled`, while the command is used | 28,244 |
+| `Settings` | checks, hooks, limits and `enabled`, while the command is used | 28,292 |
 | `Switch` | the slash half is turned off and on, while the command is used | 5,719 |
 
 ## Commands
