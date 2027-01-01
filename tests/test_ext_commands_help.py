@@ -469,3 +469,72 @@ async def test_passed_paginator_is_not_shared(help_command, by):
     await while_one_waits(bot, gate, other)
     assert alone.startswith('<') and 'listed' in alone
     assert bot.sent == [(TWO, alone), (ONE, alone)]
+
+
+# CogStays
+
+
+class Slow(commands.Converter):
+    async def convert(self, ctx, argument):
+        await ctx.bot.gate(ctx)
+        return argument
+
+
+class Parses(commands.DefaultHelpCommand):
+    async def command_callback(self, ctx, /, *, command: Any = None):
+        await ctx.send(f'{command} {ctx.args[1:]} {ctx.kwargs}')
+
+    command_callback.__annotations__['command'] = Slow
+
+
+async def parses(cog: commands.Cog, help_command: Any = Parses) -> Any:
+    bot: Any = await logged_in(help_command())
+    bot.gate, bot.cog = Gate(), cog
+    await bot.add_cog(bot.cog)
+    bot.help_command.cog = bot.cog
+    return bot
+
+
+@pytest.mark.asyncio
+async def test_cog_check_runs_while_another_user_waits():
+    class Refuses(commands.Cog):
+        async def cog_check(self, ctx):  # type: ignore
+            return ctx.channel.id != TWO
+
+    bot = await parses(Refuses())
+    await while_one_waits(bot, bot.gate, lambda: bot.use(TWO, '!help me'), '!help me')
+    assert bot.sent == [(ONE, "me [] {'command': 'me'}")]
+
+
+@pytest.mark.asyncio
+async def test_help_command_is_in_its_cog_while_it_parses():
+    bot = await parses(Cog())
+    found = []
+    await while_one_waits(bot, bot.gate, lambda: found.append(bot.help_command.cog), '!help me')
+    assert found == [bot.cog] and bot.help_command.cog is bot.cog
+
+
+@pytest.mark.asyncio
+async def test_removed_cog_does_not_come_back():
+    bot = await parses(Cog())
+    await while_one_waits(bot, bot.gate, lambda: bot.remove_cog('Cog'), '!help me')
+    assert bot.help_command.cog is None
+    assert bot.cog.get_commands() == []
+    assert bot.channels == [ONE]
+
+
+
+@pytest.mark.asyncio
+async def test_handler_finds_no_cog_in_the_arguments_after_a_failed_conversion():
+    class Fails(Parses):
+        async def on_help_command_error(self, ctx, error, /):
+            handled.append((ctx.args, str(error)))
+
+    def refuse(ctx):
+        raise commands.BadArgument('no such topic')
+
+    bot, handled = await parses(Cog(), Fails), []
+    bot.gate = refuse
+    ctx = await bot.context(ONE, '!help me')
+    await bot.invoke(ctx)
+    assert handled == [([ctx], 'no such topic')]
