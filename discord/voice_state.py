@@ -52,6 +52,7 @@ from typing import TYPE_CHECKING, Optional, Dict, List, Callable, Coroutine, Any
 from .enums import Enum
 from .utils import MISSING
 from .errors import ClientException, ConnectionClosed
+from .object import Object
 from .backoff import ExponentialBackoff
 from .gateway import DiscordVoiceWebSocket
 
@@ -314,6 +315,16 @@ class VoiceConnectionState:
     _closed: bool = False
     _cleaned_up: bool = False
     _connector: Optional[asyncio.Task] = None
+    # The gateway session was replaced, and we haven't asked to join again yet.
+    _out_of_voice: bool = False
+    # Until new_session(), which follows session_lost() once Discord has sent the guild.
+    _awaits_guild: bool = False
+    # A connect() is waiting for the connection.
+    _connecting: bool = False
+    # When connecting times out, on the clock of the event loop. It is missing until connect() is called.
+    _deadline: Optional[float] = MISSING
+    # Where the latest move_to() that is still waiting wants to go.
+    _move: Optional[Object] = None
 
     def __init__(
         self,
@@ -406,7 +417,8 @@ class VoiceConnectionState:
 
     @property
     def self_voice_state(self) -> Optional[VoiceState]:
-        return self.guild.me.voice
+        me = self.guild.me
+        return me and me.voice
 
     @property
     def max_dave_protocol_version(self) -> int:
@@ -533,6 +545,11 @@ class VoiceConnectionState:
     async def voice_state_update(self, data: GuildVoiceStatePayload) -> None:
         channel_id = data['channel_id']
 
+        if not self.voice_client._state._is_gateway_session(self.guild.id, data['session_id']):
+            # This is the ID of the session that joined. Discord may still have us in voice in an old one.
+            _log.debug('Ignoring a voice_state_update of another gateway session.')
+            return
+
         if channel_id is None:
             if self.session_id is None:
                 # Discord confirms our join before anything else, so an earlier client left.
@@ -636,8 +653,9 @@ class VoiceConnectionState:
 
     async def _start_over(self, with_state: ConnectionFlowState) -> None:
         await self.soft_disconnect(with_state=with_state)
-        # Closing the websocket takes a while. Meanwhile, we may have been disconnected, or moved again.
-        if self._closed or self._connector:
+        # Closing the websocket takes a while. Meanwhile, we may have been disconnected, or moved again, or the gateway
+        # session was replaced.
+        if self._closed or self._connector or self._runner:
             return
         await self.connect(
             reconnect=self.reconnect,
@@ -666,6 +684,9 @@ class VoiceConnectionState:
 
         self.timeout = timeout
         self.reconnect = reconnect
+        self.self_deaf = self_deaf
+        self.self_mute = self_mute
+        self._deadline = None if timeout is None else self.voice_client.loop.time() + timeout
         self._connector = self.voice_client.loop.create_task(
             self._wrap_connect(reconnect, timeout, self_deaf, self_mute, resume), name='Voice connector'
         )
@@ -673,12 +694,15 @@ class VoiceConnectionState:
             return
 
         # Not for the connector itself, because another one takes over if we're moved meanwhile.
+        self._connecting = True
         try:
             await self._wait_until(lambda: self._runner is not None or self._cleaned_up)
         except asyncio.CancelledError:
             # Nobody else will clean up.
             await self.disconnect()
             raise
+        finally:
+            self._connecting = False
 
         if self._cleaned_up:
             raise self._connect_error or ClientException('Disconnected from voice while connecting.')
@@ -686,17 +710,25 @@ class VoiceConnectionState:
     async def _wrap_connect(self, *args: Any) -> None:
         try:
             await self._connect(*args)
-        except asyncio.TimeoutError as exc:
-            _log.info('Timed out connecting to voice')
-            self._connect_error = exc
-            await self.disconnect()
         except Exception as exc:
-            _log.exception('Error connecting to voice... disconnecting')
+            if self.reconnect and not self._connecting and not self._is_final(exc):
+                # We were moved, so this isn't the first connection and no connect() waits for it.
+                _log.warning('Could not connect to voice after a move. Retrying...', exc_info=True)
+                self._runner, self._connector = self._connector, None
+                await self._reconnect_until_connected(ExponentialBackoff())
+                await self._poll_voice_ws(True)
+                return
+            if isinstance(exc, asyncio.TimeoutError):
+                _log.info('Timed out connecting to voice')
+            else:
+                _log.exception('Error connecting to voice... disconnecting')
             self._connect_error = exc
             await self.disconnect()
 
     async def _inner_connect(self, reconnect: bool, self_deaf: bool, self_mute: bool, resume: bool) -> None:
         for i in range(5):
+            if i > 0 or self._out_of_voice:
+                await self._wait_for_gateway()
             if not resume:
                 self._reset_dave_state()
             _log.info('Starting voice handshake... (connection attempt %d)', i + 1)
@@ -713,12 +745,18 @@ class VoiceConnectionState:
                 self.ws = await self._connect_websocket(resume)
                 await self._handshake_websocket()
                 break
-            except ConnectionClosed as exc:
+            except (
+                ConnectionClosed,
+                ConnectionResetError,
+            ) as exc:  # Which one depends on whether we were reading or sending
+                if isinstance(exc, ConnectionResetError) and self.state is ConnectionFlowState.got_both_voice_updates:
+                    raise  # The websocket hasn't even opened.
                 # Give up after five attempts, or if we were disconnected from voice meanwhile.
                 if not reconnect or i == 4 or self.state is ConnectionFlowState.disconnected or self._is_final(exc):
                     raise
                 wait = 1 + i * 2.0
                 _log.exception('Failed to connect to voice... Retrying in %ss...', wait)
+                await self._wait_for_gateway()  # It has to send the leave.
                 await self.disconnect(cleanup=False)
                 await asyncio.sleep(wait)
 
@@ -732,6 +770,9 @@ class VoiceConnectionState:
                 await self._inner_connect(reconnect=reconnect, self_deaf=self_deaf, self_mute=self_mute, resume=resume)
         except ConnectionClosed as exc:
             await self._wait_for_a_move(exc, None if timeout is None else timeout - (loop.time() - started))
+            if self._connecting and self.reconnect and self._gateway_is_away():
+                # This isn't Discord's last word. A new session would have taken us back.
+                raise asyncio.TimeoutError() from exc
             raise
         except asyncio.TimeoutError:
             # Discord has ignored the leaves that it hasn't confirmed by now, because we weren't in voice.
@@ -741,6 +782,91 @@ class VoiceConnectionState:
 
         if not self._runner:
             self._runner = self.voice_client.loop.create_task(self._poll_voice_ws(reconnect), name='Voice websocket poller')
+
+    def _remember_flags(self) -> None:
+        """Keep how we're muted and deafened. The guild only knows it until it hears that we left."""
+        voice_state = self.self_voice_state
+        if voice_state is not None:
+            self.self_deaf = voice_state.self_deaf
+            self.self_mute = voice_state.self_mute
+
+    def session_lost(self) -> None:
+        """The gateway session was replaced, and Discord took us out of voice with the old one."""
+        self._out_of_voice = self._awaits_guild = True
+        # What Discord still owed us in the old session won't come any more. Without a session ID, the next join counts the
+        # events anew.
+        self.session_id = None
+        self._requested_channel_id = None
+        self._expecting_disconnect = False
+        if self._closed:
+            self._disconnected.set()
+            self._wake_waiters()
+            return
+
+        self._remember_flags()  # Our channel still belongs to the guild of the old session.
+
+        previous = [task for task in (self._connector, self._runner) if task is not None and not task.done()]
+        ws = self._let_go(ConnectionFlowState.disconnected)
+        if self._move is not None:
+            self._update_voice_channel(self._move.id)
+        if self._deadline is MISSING:
+            return  # Nobody has called connect() yet.
+
+        loop, coro = self.voice_client.loop, self._start_over_in_new_session(previous, ws)
+        if self._connecting:
+            self._connector = loop.create_task(coro, name='Voice connector')
+        else:
+            self._runner = loop.create_task(coro, name='Voice websocket poller')
+
+    async def new_session(self, guild: Optional[Guild]) -> None:
+        """This follows session_lost() once Discord has sent the guild. It's None if the bot isn't in it any more."""
+        self._awaits_guild = False
+        channel = self.voice_client.channel
+        if guild is None:
+            channel = None
+        elif not guild.unavailable:
+            channel = guild.get_channel(channel.id)
+        if channel is None:
+            _log.info('The voice channel is gone, disconnecting from voice.')
+            await self.disconnect()
+            return
+
+        self.voice_client.channel = channel  # type: ignore
+        self._wake_waiters()
+
+    async def _start_over_in_new_session(self, previous: List[asyncio.Task], ws: DiscordVoiceWebSocket) -> None:
+        # Before Python 3.12, poll_event can lose a cancellation.
+        while previous and (await asyncio.wait(previous, timeout=1.0))[1]:
+            for task in previous:
+                task.cancel()
+        await self._close_websocket(ws)
+        if not self.reconnect:
+            _log.info('The gateway session was replaced, disconnecting from voice.')
+            await self.disconnect()
+            return
+
+        _log.info('The gateway session was replaced, joining voice again.')
+        if self._connecting:
+            # Its timeout counts from the start.
+            timeout = None if self._deadline is None else self._deadline - asyncio.get_running_loop().time()
+            await self._wrap_connect(True, timeout, self.self_deaf, self.self_mute, False)
+            return
+
+        try:
+            await self._wait_for_gateway()
+            await self._connect(
+                reconnect=True, timeout=self.timeout, self_deaf=self.self_deaf, self_mute=self.self_mute, resume=False
+            )
+        except Exception as exc:
+            if self._is_final(exc):
+                _log.warning(
+                    'Discord refused to connect us to voice in the new gateway session. Disconnecting...', exc_info=True
+                )
+                await self.disconnect()
+                return
+            _log.warning('Could not join voice in the new gateway session. Retrying...', exc_info=True)
+            await self._reconnect_until_connected(ExponentialBackoff())
+        await self._poll_voice_ws(True)
 
     async def disconnect(self, *, force: bool = True, cleanup: bool = True, wait: bool = False) -> None:
         if cleanup:
@@ -793,8 +919,14 @@ class VoiceConnectionState:
                 self.ip = MISSING
                 self.port = MISSING
 
-                # Skip this part if the client isn't registered anymore, because then it won't be told.
-                if wait and self._can_wait_for_events() and self.guild.voice_client is self.voice_client:
+                # Skip this part if the client isn't registered anymore, because then it won't be told. Discord only
+                # confirms a leave if we're in voice.
+                if (
+                    wait
+                    and not self._out_of_voice
+                    and self._can_wait_for_events()
+                    and self.guild.voice_client is self.voice_client
+                ):
                     # Wait for the voice_state_update event confirming the bot left the voice channel.
                     # This prevents a race condition caused by disconnecting and immediately connecting again.
                     # The new VoiceConnectionState object receives the voice_state_update event containing channel=None while still
@@ -820,6 +952,9 @@ class VoiceConnectionState:
 
     async def soft_disconnect(self, *, with_state: ConnectionFlowState = ConnectionFlowState.got_both_voice_updates) -> None:
         _log.debug('Soft disconnecting from voice')
+        await self._close_websocket(self._let_go(with_state))
+
+    def _let_go(self, with_state: ConnectionFlowState) -> DiscordVoiceWebSocket:
         # Stop the websocket reader because closing the websocket will trigger an unwanted reconnect
         if self._runner:
             self._runner.cancel()
@@ -837,7 +972,9 @@ class VoiceConnectionState:
         self.ip = MISSING
         self.port = MISSING
         self.state = with_state
+        return ws
 
+    async def _close_websocket(self, ws: DiscordVoiceWebSocket) -> None:
         try:
             if ws:
                 await ws.close()
@@ -859,17 +996,23 @@ class VoiceConnectionState:
                 self._events.note_server_changes()
 
         self._requested_channel_id = channel.id
-        if self.state is ConnectionFlowState.disconnected:
-            # The next join takes us there. If we went ahead of it, it would change nothing and get no server.
-            self._update_voice_channel(channel.id)
-        else:
-            # Discord answers as it does when somebody else moves us, so that's how we follow. Until then we stay connected.
-            try:
-                await self.voice_client.channel.guild.change_voice_state(channel=channel)
-            except BaseException:
-                self._requested_channel_id = 0
-                raise
-        await self._wait_until(lambda: self._closed or self._connected_to(channel), timeout=timeout)
+        self._move = move = Object(channel.id)
+        try:
+            if self.state is ConnectionFlowState.disconnected:
+                # The next join takes us there. If we went ahead of it, it would change nothing and get no server.
+                self._update_voice_channel(channel.id)
+            else:
+                # Discord answers as it does when somebody else moves us, so that's how we follow. Until then we stay
+                # connected.
+                try:
+                    await self.voice_client.channel.guild.change_voice_state(channel=channel)
+                except BaseException:
+                    self._requested_channel_id = 0
+                    raise
+            await self._wait_until(lambda: self._closed or self._connected_to(channel), timeout=timeout)
+        finally:
+            if self._move is move:
+                self._move = None
         if self._closed:
             raise ClientException('Disconnected from voice while moving.')
 
@@ -939,11 +1082,14 @@ class VoiceConnectionState:
         if self.state is not ConnectionFlowState.disconnected:
             # We were moved, so we're in voice already. Joining again could undo another move that is on its way.
             return
+        # Discord may still have us in voice in the old session. A join is enough then: it brings a voice server, also in the
+        # same channel. Discord ignores a leave by the new session.
         if self.session_id is None:
             # We haven't been in voice yet, so whatever came was for an earlier client.
             self._events = VoiceEvents()
         # The answer can arrive before sending the join returns.
         self._events.ask_to_join()
+        self._out_of_voice = False
         self.state = ConnectionFlowState.set_guild_voice_state
         channel = self.voice_client.channel
         try:
@@ -951,6 +1097,26 @@ class VoiceConnectionState:
         except Exception:
             self._events.join_failed()
             raise
+
+    def _gateway_is_away(self) -> bool:
+        return self.voice_client._state._is_gateway_away(self.guild.id)
+
+    def _waits_for_gateway(self) -> bool:
+        # A connect() has a timeout of its own.
+        return self.reconnect and not self._connecting and self._gateway_is_away()
+
+    async def _wait_for_gateway(self) -> None:
+        """Wait until we can join. A join from before new_session() would be for the guild of the old session."""
+        while not self._closed:
+            if self._awaits_guild:
+                await self._wait_until(lambda: self._closed or not self._awaits_guild)
+            elif self._gateway_is_away() or self.voice_client._state._is_gateway_ratelimited(self.guild.id):
+                # Nothing tells us when it's back. If we send too much, a join has to wait. With many calls, that can be
+                # longer than the timeout for connecting, and trying again sends even more.
+                await asyncio.sleep(0.5)
+            else:
+                return
+        raise ClientException('Disconnected from voice while connecting.')
 
     async def _voice_disconnect(self) -> None:
         _log.info(
@@ -961,6 +1127,8 @@ class VoiceConnectionState:
         self.state = ConnectionFlowState.disconnected
         # Discord has handled our earlier moves by the time it handles the next join.
         self._requested_channel_id = None
+        if self._out_of_voice:
+            return  # Discord ignores a leave by a session that didn't join.
         # The answer can arrive before sending this returns.
         self._events.ask_to_leave()
         self._expecting_disconnect = True
@@ -1072,7 +1240,13 @@ class VoiceConnectionState:
             retry = backoff.delay()
             _log.info('Reconnecting to voice in %.2fs.', retry)
             await asyncio.sleep(retry)
+            await self._wait_for_gateway()
+            self._remember_flags()
             await self.disconnect(cleanup=False)
+            if not self._gateway_is_away():
+                # The leave may have been the last that we may send for now. But if the gateway is gone, the leave may be
+                # lost. The join fails as well then, and we try both again. A join alone would bring no voice server.
+                await self._wait_for_gateway()
             try:
                 await self._connect(
                     reconnect=True,
@@ -1104,23 +1278,30 @@ class VoiceConnectionState:
         """
         if refusal.code in DISCONNECTED:
             _log.info('Voice handshake refused, close code %d. Waiting for a possible move.', refusal.code)
-            try:
-                # Without a timeout for connecting, this has the usual one. There may be no move.
-                await self._wait_for_state(ConnectionFlowState.disconnected, timeout=30.0 if timeout is None else timeout)
-            except asyncio.TimeoutError:
-                pass
+            await self._wait_for_news(ConnectionFlowState.disconnected, timeout=timeout)
 
     async def _wait_for_new_server(self) -> bool:
-        try:
-            await self._wait_for_state(
+        return (
+            await self._wait_for_news(
                 ConnectionFlowState.got_voice_server_update,
                 ConnectionFlowState.got_both_voice_updates,
                 ConnectionFlowState.disconnected,
-                timeout=30.0 if self.timeout is None else self.timeout,
+                timeout=self.timeout,
             )
-        except asyncio.TimeoutError:
-            return False
-        return self.state is not ConnectionFlowState.disconnected
+            and self.state is not ConnectionFlowState.disconnected
+        )
+
+    async def _wait_for_news(self, *states: ConnectionFlowState, timeout: Optional[float]) -> bool:
+        while True:
+            try:
+                # Without a timeout for connecting, this has the usual one. There may be no news.
+                await self._wait_for_state(*states, timeout=30.0 if timeout is None else timeout)
+                return True
+            except asyncio.TimeoutError:
+                # While the gateway is away, none can come. A new session starts us over.
+                if not self._waits_for_gateway():
+                    return False
+                timeout = self.timeout
 
     async def _follow_to_new_server(self) -> None:
         previous_ws = self.ws

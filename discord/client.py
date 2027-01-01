@@ -924,6 +924,8 @@ class Client:
             self.loop = self._connection.loop  # so that wait_for() works before start(), too
             self._closing = _Closing()
             self.ws = None  # type: ignore
+            # Closing has disconnected them, unless that raised
+            self._connection._clear_voice_clients()
         self._ready.clear()
         self._connection.clear()
         self._connection.user = user

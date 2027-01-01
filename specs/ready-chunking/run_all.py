@@ -57,6 +57,13 @@ EXPECT = {
     'Fails_NoRequestForRemovedGuild': 'NoRequestForRemovedGuild',
     'Fails_NoRequestWithoutSend': 'NoRequestWithoutSend',
     'Fails_OneReadyTask': 'OneReadyTask',
+    'VoiceSessions': None,
+    'VoiceForgotten': 'NoVoiceOrphan',
+    'VoiceForgottenClosed': 'ClosedMeansNoVoice',
+    'VoiceForgottenShards': 'NoDeadCall',
+    'VoiceEveryShard': 'OthersKeepTheirCall',
+    'VoiceNeverBack': 'CallsComeBack',
+    'VoiceSessionsShards': None,
     'LargerShards': None,
     'Larger': None,
 }
@@ -64,12 +71,13 @@ EXPECT = {
 
 def run(name):
     expected = EXPECT[name]
-    args = ['-noGenerateSpecTE', '-coverage', '1', '-lncheck', 'final', '-config', name + '.cfg', 'ReadyChunking.tla']
+    module = 'VoiceSessions.tla' if name.startswith('Voice') else 'ReadyChunking.tla'
+    args = ['-noGenerateSpecTE', '-coverage', '1', '-lncheck', 'final', '-config', name + '.cfg', module]
     with open(name + '.out', 'w') as f:
         subprocess.run(CMD + args, stdout=f, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
     with open(name + '.out') as f:
         out = f.read()
-    found = re.search(r'(?:Invariant|Temporal property) (\w+) (?:is|was) violated', out)
+    found = re.search(r'(?:Invariant|Action property|Temporal property) (\w+) (?:is|was) violated', out)
     complete = 'No error has been found' in out
     got = found.group(1) if found else 'no error' if complete else 'TLC FAILED'
     ok = complete if expected is None else bool(found) and expected in ('any', got)
