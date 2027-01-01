@@ -373,6 +373,11 @@ def _copy_texts(source: Any, target: Any) -> None:
     target.description, target._locale_description = source.description, source._locale_description
 
 
+def _get_slash_name(command: Any) -> Tuple[str, app_commands.locale_str]:
+    """The name that a hybrid command gives to a new slash command. A plain one can be translated, too."""
+    return command.name, command._locale_name or app_commands.locale_str(command.name)
+
+
 class HybridAppCommand(discord.app_commands.Command[CogT, P, T]):
     __commands_is_hybrid_app_command__: ClassVar[bool] = True
 
@@ -890,7 +895,7 @@ class HybridGroup(Group[CogT, P, T]):
         # The tree can still have the old one for some guild, so that has to keep its name
         self.app_command = new = shallow_copy(old)
         if self._new_name_waits:
-            new.name, new._locale_name = self.name, self._locale_name
+            new.name, new._locale_name = _get_slash_name(self)
         if self._new_guild_ids is not MISSING:
             new._guild_ids = self._new_guild_ids
         for child in new._children.values():

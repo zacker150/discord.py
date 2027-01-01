@@ -1113,6 +1113,131 @@ def test_update_keeps_translations():
     assert fallback._locale_name.message == 'get'
 
 
+class Ending(app_commands.Translator):
+    """Adds "-de" to every text for Germans, or the ending that a locale_str has."""
+
+    async def translate(self, string, locale, context):
+        return string.message + string.extras.get('ending', '-de') if locale is discord.Locale.german else None
+
+
+async def translated(bot, name: str) -> dict:
+    """What sync() sends to Discord for this slash command."""
+    return await bot.tree.get_command(name).get_translated_payload(bot.tree, Ending())
+
+
+def german_names(payload: dict) -> dict:
+    """The German names of a slash command and its subcommands, by their English paths."""
+    names = {payload['name']: payload['name_localizations'].get('de')}
+    for option in payload['options']:
+        if option['type'] in (1, 2):
+            names.update({f'{payload["name"]} {path}': german for path, german in german_names(option).items()})
+    return names
+
+
+@pytest.mark.parametrize('base', [commands.Cog, commands.GroupCog])
+@pytest.mark.asyncio
+async def test_cog_that_is_never_updated_is_translated(base):
+    """The whole payload. It was the same before Command.update kept the slash command."""
+    text = app_commands.locale_str
+
+    class Tags(base, name='tags', description='All tags'):
+        @commands.hybrid_group(fallback='get', description='One tag')
+        async def tag(self, ctx, word: str):
+            ...
+
+        @tag.command(description='Adds one')
+        @app_commands.describe(number='How many')
+        async def add(self, ctx, number: int = 1):
+            ...
+
+        @tag.command(name=text('drop', ending='-DE'), description=text('Drops one', ending='-DE'))
+        async def remove(self, ctx):
+            ...
+
+        @tag.app_command.command(description='Only a slash command')
+        async def slash(self, interaction):
+            ...
+
+        if base is commands.Cog:  # a GroupCog is a group itself, and Discord has no more levels
+
+            @tag.group(fallback=text('show', ending='-DE'), description='More')
+            async def more(self, ctx):
+                ...
+
+            @more.command(description='The last one')
+            async def leaf(self, ctx):
+                ...
+
+    def entry(name, kind, description, *options, ending='-de', **other):
+        both = {'name_localizations': {'de': name + ending}, 'description_localizations': {'de': description + ending}}
+        entry = {'name': name, 'type': kind, 'description': description, **both, **other}
+        return entry if kind in (3, 4) else {**entry, 'options': list(options)}
+
+    word = entry('word', 3, '…', required=True)
+    top = {'nsfw': False, 'dm_permission': True, 'default_member_permissions': None}
+    top.update(contexts=None, integration_types=None)
+    tag = [
+        entry('get', 1, 'One tag', word),
+        entry('add', 1, 'Adds one', entry('number', 4, 'How many', required=False)),
+        entry('drop', 1, 'Drops one', ending='-DE'),
+        entry('slash', 1, 'Only a slash command'),
+    ]
+    if base is commands.Cog:
+        show = {**entry('show', 1, 'More'), 'name_localizations': {'de': 'show-DE'}}
+        tag.append(entry('more', 2, 'More', show, entry('leaf', 1, 'The last one')))
+        expected = entry('tag', 1, 'One tag', *tag, **top)
+    else:
+        expected = entry('tags', 1, 'All tags', entry('tag', 2, 'One tag', *tag), **top)
+
+    def by_name(payload):
+        options = {option['name']: by_name(option) for option in payload.get('options', [])}
+        return {**payload, 'options': options}
+
+    bot = commands.Bot('!', intents=discord.Intents.none(), help_command=None)
+    for _ in range(2):  # the second instance comes from the same class
+        await bot.add_cog(Tags())
+        assert by_name(await translated(bot, expected['name'])) == by_name(expected)
+        await bot.remove_cog('tags')
+
+
+@pytest.mark.parametrize('name', ['label', app_commands.locale_str('label', ending='-DE')], ids=['str', 'locale_str'])
+@pytest.mark.parametrize('place', ['bot', 'group', 'cog', 'nowhere'])
+@pytest.mark.asyncio
+async def test_new_name_of_a_group_is_translated(name, place):
+    class Cog(commands.Cog):
+        @commands.hybrid_group()
+        async def group(self, ctx):
+            ...
+
+        @group.command()
+        async def child(self, ctx):
+            ...
+
+    async def names():
+        [slash] = bot.tree.get_commands()
+        return {path.split()[-1]: german for path, german in german_names(await translated(bot, slash.name)).items()}
+
+    bot = commands.Bot('!', intents=discord.Intents.none(), help_command=None)
+    group = make_hybrid_group()
+    renamed, parent = (group.get_command('nested'), group) if place == 'group' else (group, bot)
+    if place == 'cog':
+        await bot.add_cog(Cog())
+        renamed = bot.get_command('group')
+    elif place != 'nowhere':
+        bot.add_command(group)
+    old = renamed.name
+    renamed.update(name=name)
+    if place != 'nowhere':
+        before = await names()
+        assert before[old] == f'{old}-de' and 'label' not in before
+        parent.remove_command(old)
+    parent.add_command(renamed)
+    after = await names()
+    assert old not in after
+    assert after['label'] == ('label-de' if isinstance(name, str) else 'label-DE')
+    assert after['child'] == 'child-de'
+
+
 def test_update_keeps_a_group_case_insensitive():
     @commands.group(case_insensitive=True)
     async def group(ctx):
