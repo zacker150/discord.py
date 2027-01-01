@@ -2421,15 +2421,9 @@ class Client:
         """
 
         if status is None:
-            status_str = 'online'
             status = Status.online
-        elif status is Status.offline:
-            status_str = 'invisible'
-            status = Status.offline
-        else:
-            status_str = str(status)
 
-        latest = await self.ws.change_presence(activity=activity, status=status_str)
+        latest = await self.ws.change_presence(activity=activity, status=str(status))
         if not latest:
             # The guilds show a later presence, or belong to a later connection
             return

@@ -58,7 +58,7 @@ import aiohttp
 import yarl
 
 from . import utils
-from .activity import BaseActivity
+from .activity import BaseActivity, create_activity
 from .backoff import LOGIN_INTERVAL, ExponentialBackoff
 from .enums import SpeakingState
 from .errors import ConnectionClosed
@@ -174,12 +174,20 @@ class GatewayRatelimiter:
         self.background.append(time.monotonic())
 
 
-class PresenceChange:
-    __slots__ = ('number', 'data', 'result')
+class Presence(NamedTuple):
+    """What guild.me shows."""
 
-    def __init__(self, number: int, data: str) -> None:
+    activities: Tuple[Any, ...] = ()
+    status: str = 'online'
+
+
+class PresenceChange:
+    __slots__ = ('number', 'data', 'presence', 'result')
+
+    def __init__(self, number: int, data: str, presence: Presence) -> None:
         self.number: int = number
         self.data: str = data
+        self.presence: Presence = presence
         # The number of the connection on which it was sent, or None once a later one was sent in its place
         self.result: asyncio.Future[Optional[int]] = asyncio.get_running_loop().create_future()
 
@@ -212,6 +220,8 @@ class PresenceRatelimiter:
         # The last one that was written, and the number of the last one whose send is over
         self.last: Optional[PresenceChange] = None
         self.done: int = 0
+        # The one that guild.me shows: of that change, or of the login if this session had none. Discord sends neither
+        self.presence: Presence = Presence()
         # The last connection that was logged in, which one that is, and whether it still is logged in
         self.ws: DiscordWebSocket = ws
         self.connection: int = 0
@@ -229,15 +239,14 @@ class PresenceRatelimiter:
             return 0.0
         return max(0.0, self.sent[0] + self.per - time.monotonic())
 
-    async def send(self, number: int, data: str) -> bool:
+    async def send(self, change: PresenceChange) -> bool:
         """Returns whether guild.me should show this change: no later one was sent meanwhile, and the connection is still the last one."""
         if self.closed or (self.final and not self.ready):
             # Nobody would end the wait. The socket can still be open, or a new one not logged in yet
             raise self._closed_error()
 
-        change = PresenceChange(number, data)
         last = self.last
-        if last is not None and number < last.number:
+        if last is not None and change < last:
             # What becomes of the later one is what becomes of this one, as for those that wait
             await last.wait()
             return False
@@ -249,13 +258,13 @@ class PresenceRatelimiter:
             self.last = change
             error: Optional[Exception] = None
             try:
-                await self.ws.send(data)
+                await self.ws.send(change.data)
             except Exception as exc:
                 error = exc
                 raise
             finally:
                 self._end(change, connection, error)
-            return self._is_latest(number, connection)
+            return self._is_latest(change, connection)
 
         insort(self.waiting, change)
         self._wake()
@@ -266,18 +275,21 @@ class PresenceRatelimiter:
                 self.waiting.remove(change)
                 if not self.waiting:
                     self._interrupt()
-        return self._is_latest(number, connection)
+        return self._is_latest(change, connection)
 
-    def _is_latest(self, number: int, connection: Optional[int]) -> bool:
+    def _is_latest(self, change: PresenceChange, connection: Optional[int]) -> bool:
         # A send can take long, and a later one can overtake it
-        if connection != self.connection or number < self.done:
+        if connection != self.connection or change.number < self.done:
             return False
         # Not the last one that was written: its send can still fail
-        self.done = number
+        self.done, self.presence = change.number, change.presence
         return True
 
-    def new_session(self) -> None:
+    def new_session(self, presence: Presence) -> None:
+        """The guilds of the last session go, and those of this one show the presence of the login until the next change."""
         self.sent.clear()
+        self.connection += 1
+        self.presence = presence
 
     def connected(self, ws: DiscordWebSocket) -> None:
         if ws is not self.ws:  # A change can be sent on the first one before its READY
@@ -819,6 +831,7 @@ class DiscordWebSocket:
             payload['d']['shard'] = [self.shard_id, self.shard_count]
 
         state = self._connection
+        presence = Presence()
         if state._activity is not None or state._status is not None:
             payload['d']['presence'] = {
                 'status': state._status,
@@ -826,13 +839,17 @@ class DiscordWebSocket:
                 'since': 0,
                 'afk': False,
             }
+            # A copy, because create_activity() changes what it gets
+            activity = create_activity({**state._activity}, state) if state._activity else None
+            status = 'offline' if state._status == 'invisible' else state._status
+            presence = Presence((activity,) if activity is not None else (), status or 'online')
 
         if state._intents is not None:
             payload['d']['intents'] = state._intents.value
 
         await self.call_hooks('before_identify', self.shard_id, initial=self._initial_identify)
         self._identified = True
-        self._presence_limiter.new_session()
+        self._presence_limiter.new_session(presence)
         await self.send_as_json(payload)
         _log.debug('Shard ID %s has sent the IDENTIFY payload.', self.shard_id)
 
@@ -1075,6 +1092,8 @@ class DiscordWebSocket:
     ) -> bool:
         """Returns whether this is still the last presence that was sent. If not, a later one is sent or was sent after it.
 
+        The status is what guild.me shows then. Discord calls 'offline' 'invisible' here.
+
         The number is from ``presence_numbers``. It tells which call came first.
         """
         if number is None:
@@ -1096,7 +1115,7 @@ class DiscordWebSocket:
                 'activities': activities,
                 'afk': False,
                 'since': since,
-                'status': status,
+                'status': 'invisible' if status == 'offline' else status,
             },
         }
 
@@ -1105,7 +1124,8 @@ class DiscordWebSocket:
         if self._over:
             await self.send(sent)  # Raises, unless the connection is only just closing
             return False
-        return await self._presence_limiter.send(number, sent)
+        presence = Presence((activity,) if activity is not None else (), status or 'online')
+        return await self._presence_limiter.send(PresenceChange(number, sent, presence))
 
     async def request_chunks(
         self,
