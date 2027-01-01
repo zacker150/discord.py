@@ -877,6 +877,9 @@ class HybridGroup(_KeepsAppCommand, Group[CogT, P, T]):
             fallback.binding = value
 
     async def can_run(self, ctx: Context[BotT], /) -> bool:
+        if not self.enabled:
+            raise DisabledCommand(f'{self.name} command is disabled')
+
         fallback = _get_running(self, ctx) or self._fallback_command
         if ctx.interaction is not None and fallback:
             return await fallback._check_can_run(ctx.interaction)

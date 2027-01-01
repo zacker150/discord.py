@@ -320,6 +320,8 @@ Changing commands:
   command also when it is used as a slash command and its callback raises an error or is
   cancelled, as documented and as for text commands. They run before the error handler, and
   ``max_concurrency`` has the slot back before both. Before, the error handler ran with the slot.
+- |commands| Refuse the slash command of a :class:`HybridGroup <.ext.commands.HybridGroup>` that
+  is turned off with ``enabled=False``, as its text command does. The fallback still ran.
 - |commands| Run the checks of a command in the order of their decorators also in a cog.
   Each new instance of the cog reversed them, and a check that was added to the command of
   one instance was added to all.

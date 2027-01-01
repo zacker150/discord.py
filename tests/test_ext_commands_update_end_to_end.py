@@ -323,21 +323,27 @@ async def test_checks_of_another_command_during_a_slash_use(kind):
 
 
 @text_and_slash
+@pytest.mark.parametrize('group', [False, True])
 @pytest.mark.asyncio
-async def test_a_command_that_is_turned_off_stays_off(kind):
+async def test_a_command_that_is_turned_off_stays_off(kind, group):
     bot = Bot()
 
-    @bot.hybrid_command()
-    async def work(ctx):
+    async def callback(ctx):
         await ctx.send('done')
 
+    work = (bot.hybrid_group(fallback='get') if group else bot.hybrid_command())(callback)
+    name = 'callback get' if group and kind == 'slash' else 'callback'
     async with discord_with(bot) as (discord,):
-        discord.invoke(kind, 'work', 1)
+        discord.invoke(kind, name, 1)
         await discord.replied('done')
-        work.enabled = False
-        work.update(help='new')
-        discord.invoke(kind, 'work', 1)
-        await discord.replied('DisabledCommand 1')
+        for change in (lambda: None, lambda: work.update(help='new')):
+            work.enabled = False
+            change()
+            discord.invoke(kind, name, 1)
+            await discord.replied('DisabledCommand 1')
+        work.enabled = True
+        discord.invoke(kind, name, 1)
+        await discord.replied('done')
 
 
 @pytest.mark.asyncio
