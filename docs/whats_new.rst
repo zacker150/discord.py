@@ -687,6 +687,11 @@ Waiting for events:
   connection and from each other, and forget a call when its future is done. An error in
   ``result`` ended the connection. Behavior change: if a ``predicate`` calls
   ``DiscordWebSocket.wait_for()``, the new call waits for the next event.
+- Stay connected if the ``check`` of a wait for a deleted message calls
+  :meth:`Client.clear`. :meth:`Client.start` ended with a :exc:`ValueError`.
+- Take exactly the deleted messages out of the cache if a ``check`` changes
+  :attr:`RawBulkMessageDeleteEvent.cached_messages`. Messages stayed in the cache, or
+  :meth:`Client.start` ended with a :exc:`ValueError`.
 
 Connecting, reconnecting and closing:
 
