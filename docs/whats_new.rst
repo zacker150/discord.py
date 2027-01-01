@@ -285,8 +285,11 @@ Cached messages, threads and events:
 - Keep the files of earlier calls in :meth:`Message.add_files` and
   :meth:`Message.remove_attachments`, also for messages of webhooks and interactions. A
   second call on the same object removed the files that the first one had added.
-- Behavior change: the methods for tags and files fetch the current ones first, which is one
-  more request. Calls for the same thread, forum or message wait for each other.
+- Keep earlier changes of ``community``, ``discoverable``, ``invites_disabled`` and
+  ``raid_alerts_disabled`` in :meth:`Guild.edit`. Two calls in a row could undo each other.
+- Behavior change: the methods for tags and files, and :meth:`Guild.edit` with one of these
+  four, fetch the current state first, which is one more request. Calls for the same thread,
+  forum, message or guild wait for each other.
 - Update the :class:`Poll` of a cached message with its final result. The counts stayed
   approximate, and :meth:`Poll.is_finalized` stayed ``False``.
 - Count votes of users who aren't cached in :attr:`PollAnswer.vote_count` and

@@ -337,6 +337,47 @@ async def test_turns_leave_nothing_behind():
     assert not discord.utils._edit_locks
 
 
+@pytest.mark.asyncio
+async def test_features_of_a_guild_add_up_before_the_events_arrive():
+    w = World(guild={'features': ['NEWS', 'RAID_ALERTS_DISABLED']})
+    await w.guild.edit(invites_disabled=True)
+    await w.guild.edit(raid_alerts_disabled=False)
+    w.discord.change('guild', features=w.discord.guild['features'] + ['COMMUNITY'])  # By somebody else
+    edited = await w.guild.edit(discoverable=True)
+    after = ['COMMUNITY', 'DISCOVERABLE', 'INVITES_DISABLED', 'NEWS']
+    assert sorted(w.discord.guild['features']) == sorted(edited.features) == after
+    w.discord.deliver()
+    assert sorted(w.guild.features) == after
+    await w.guild.edit(community=False, discoverable=False, invites_disabled=False, raid_alerts_disabled=True)
+    assert sorted(w.discord.guild['features']) == ['NEWS', 'RAID_ALERTS_DISABLED']
+
+
+@pytest.mark.asyncio
+async def test_edits_of_the_features_of_a_guild_take_turns():
+    w = World(steps=True)
+    calls = [w.guild.edit(invites_disabled=True), w.guild.edit(raid_alerts_disabled=True), w.guild.edit(name='new')]
+    calls = [asyncio.ensure_future(call) for call in calls]
+    await settle()
+    # An edit without features neither waits nor reads
+    assert [request.name for request in w.discord.requests] == ['get guild', 'edit guild']
+    await finish(w)
+    await asyncio.gather(*calls)
+    assert sorted(w.discord.guild['features']) == ['INVITES_DISABLED', 'RAID_ALERTS_DISABLED']
+    assert w.discord.guild['name'] == 'new'
+
+
+@pytest.mark.asyncio
+async def test_guild_becomes_a_community_only_with_its_channels():
+    w = World()
+    channel = w.guild.get_channel(20)
+    with pytest.raises(ValueError):
+        await w.guild.edit(community=True, rules_channel=channel)
+    assert not w.discord.requests
+    await w.guild.edit(community=True, rules_channel=channel, public_updates_channel=channel)
+    assert w.discord.guild['features'] == ['COMMUNITY']
+    assert w.discord.guild['rules_channel_id'] == w.discord.guild['public_updates_channel_id'] == 20
+
+
 def votes(poll):
     return [answer.vote_count for answer in poll.answers]
 
