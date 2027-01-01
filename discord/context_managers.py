@@ -25,7 +25,7 @@ DEALINGS IN THE SOFTWARE.
 from __future__ import annotations
 
 import asyncio
-from typing import TYPE_CHECKING, Generator, Optional, Type, TypeVar
+from typing import TYPE_CHECKING, Generator, List, Optional, Type, TypeVar
 
 if TYPE_CHECKING:
     from .abc import Messageable, MessageableChannel
@@ -54,6 +54,8 @@ class Typing:
         self.loop: asyncio.AbstractEventLoop = messageable._state.loop
         self.messageable: Messageable = messageable
         self.channel: Optional[MessageableChannel] = None
+        # One for each time that this is entered, as the same object can be entered again before it is exited
+        self._tasks: List[asyncio.Task[None]] = []
 
     async def _get_channel(self) -> MessageableChannel:
         if self.channel:
@@ -80,8 +82,9 @@ class Typing:
     async def __aenter__(self) -> None:
         channel = await self._get_channel()
         await channel._state.http.send_typing(channel.id)
-        self.task: asyncio.Task[None] = self.loop.create_task(self.do_typing())
-        self.task.add_done_callback(_typing_done_callback)
+        task = self.loop.create_task(self.do_typing())
+        task.add_done_callback(_typing_done_callback)
+        self._tasks.append(task)
 
     async def __aexit__(
         self,
@@ -89,4 +92,4 @@ class Typing:
         exc: Optional[BE],
         traceback: Optional[TracebackType],
     ) -> None:
-        self.task.cancel()
+        self._tasks.pop().cancel()

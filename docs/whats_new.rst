@@ -346,6 +346,12 @@ Application images:
 - Fix the links of :attr:`MessageApplication.icon`, :attr:`MessageApplication.cover`,
   :attr:`AppInfo.cover_image` and :attr:`PartialAppInfo.cover_image`. They led to a 404.
 
+Typing indicator:
+
+- Stop typing once every ``async with`` has ended that uses the same object from
+  :meth:`abc.Messageable.typing`. If it was used again before the first one had ended, the
+  bot typed until it was restarted. The undocumented attribute ``task`` of that object is gone.
+
 Task loops:
 
 - |tasks| Don't run one more iteration when :meth:`Loop.stop <.ext.tasks.Loop.stop>` is
