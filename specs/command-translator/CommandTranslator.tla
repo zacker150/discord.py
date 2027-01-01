@@ -13,7 +13,7 @@
 EXTENDS Integers, Sequences, FiniteSets
 
 CONSTANTS Fixed, Break, Translators, Calls, Syncs, MaxFaults, MaxCloses,
-          MaxGroupChanges, Strings,
+          MaxGroupChanges, MaxReadies, Strings,
           Eager,        \* the program uses asyncio.eager_task_factory
           Repeats       \* TRUE, as in the library: a close() that waits for a closing that is cancelled begins
                         \* another one. A cancel can also reach the unload() that the closing runs.
@@ -37,7 +37,11 @@ VARIABLE s
               sets it back, because the task then ends with that error. Without Repeats it stays.
    waits      with Repeats: the calls whose load() or unload() waits for a closing that another close() has begun,
               in the order in which they began to wait
-   removed    ConnectionState._closing_removed_translator
+   removed    ConnectionState._closing_removed_translator: a closing since the last opening has removed a
+              translator, or set_translator() with one has returned during a closing
+   took       the same, whatever happens after that. Only the properties read it.
+   reads      the connection to Discord is open, so the client still reads from it. A closing that has run
+              to its end has closed it. One that was cancelled before it ran has not.
    told       _closing_task is set, if the client closes. Only an eager close()
               can run before that: see Alone.
    call       the set_translator() calls, and the translator's step of close()
@@ -64,7 +68,7 @@ VARIABLE s
    crashed    a sync ended with an undocumented error
    asked      a sync asked a translator that was unloaded
    first      the translator that is installed in the initial state
-   closes, faults, changes   budget used *)
+   closes, faults, changes, readies   budget used *)
 
 vars == <<s>>
 Fix(b) == b \in Fixed
@@ -85,7 +89,8 @@ Init ==
     s = [installed |-> first, decided |-> 0, n |-> 0,
          live |-> [t \in Translators |-> IF t = first THEN 1 ELSE 0],
          busy |-> [t \in Translators |-> 0],
-         client |-> "open", told |-> TRUE, cut |-> FALSE, waits |-> <<>>, removed |-> FALSE, closes |-> 0, faults |-> 0, changes |-> 0,
+         client |-> "open", told |-> TRUE, cut |-> FALSE, waits |-> <<>>, removed |-> FALSE, took |-> FALSE,
+         reads |-> TRUE, closes |-> 0, faults |-> 0, changes |-> 0, readies |-> 0,
          call |-> [c \in Ids |-> NoCall], sync |-> [y \in Syncs |-> NoSync],
          syncs |-> 0, order |-> [y \in Syncs |-> 0], server |-> 0,
          crashed |-> FALSE, asked |-> FALSE, first |-> first]
@@ -149,6 +154,13 @@ CloseStep(x, c) ==
 InHook(c) == s.call[c].pc \in {"before", "load", "after"}
 Free(c)   == InHook(c) /\ s.call[c].child = 0 /\ ~s.call[c].forClose
 
+(* CommandTree.set_translator, after the code above: if it returns while the client
+   closes, its translator is not in use, or not for long. *)
+Returns(x, c) ==
+  IF Closing /\ x.call[c].pc = "done" /\ x.call[c].what = "set" /\ x.call[c].target # None
+             /\ x.call[c].out \in {"ok", "skipped"}
+  THEN [x EXCEPT !.removed = @ \/ Fix("SetTooLate"), !.took = TRUE] ELSE x
+
 (* If the closing is cancelled, the close() that has begun it raises. Of those that
    wait for it, the first one begins another closing, and the others wait for that. *)
 Waited == s.waits # <<>>
@@ -175,7 +187,7 @@ Begin(t, by) ==
   /\ LET c == s.n + 1
          x == New(s, "set", t, by, by # 0 /\ s.call[by].inClose)
      IN s' = IF t # None /\ Fix("SetWhileClosing") /\ Closing
-             THEN Done(x, c, "skipped")
+             THEN Returns(Done(x, c, "skipped"), c)
              ELSE IF t # None /\ Fix("SameTwice") /\ s.busy[t] > 0
              THEN Done(x, c, "refused")
              ELSE IF "Lock" \in Break /\ ~LockFree(s)
@@ -207,13 +219,14 @@ HookReturns(c) ==
          t == IF k.pc = "load" THEN k.target ELSE k.old
          x == [s EXCEPT !.busy[t] = @ - 1, !.call[c].child = 0,
                         !.call[c].forClose = FALSE, !.waits = WaitsWithout(c)]
-     IN s' = CASE k.pc = "before" ->
-                    IF Fix("UnloadedStays") THEN Load(x, c) ELSE AsWrittenLoad(x, c)
-               [] k.pc = "load" ->
-                    LET y == [x EXCEPT !.live[t] = @ + 1]
-                    IN IF Fix("UnloadedStays") THEN Decide(y, c)
-                       ELSE Done([y EXCEPT !.installed = t, !.decided = c], c, "ok")
-               [] k.pc = "after" -> Done(x, c, "ok")
+         z == CASE k.pc = "before" ->
+                     IF Fix("UnloadedStays") THEN Load(x, c) ELSE AsWrittenLoad(x, c)
+                [] k.pc = "load" ->
+                     LET y == [x EXCEPT !.live[t] = @ + 1]
+                     IN IF Fix("UnloadedStays") THEN Decide(y, c)
+                        ELSE Done([y EXCEPT !.installed = t, !.decided = c], c, "ok")
+                [] k.pc = "after" -> Done(x, c, "ok")
+     IN s' = Returns(z, c)
 
 (* load() or unload() raises or is cancelled. A cancel reaches the innermost
    call first, so an outer one fails when that is done. *)
@@ -265,7 +278,8 @@ CloserWaits == Alone /\ s' = [s EXCEPT !.told = TRUE]
 ToUnload(x) ==
   LET c == x.n + 1
       y == [New(x, "close", None, 0, TRUE) EXCEPT !.client = "unload",
-                                                        !.removed = x.installed # None]
+                                                        !.removed = x.installed # None \/ (@ /\ Fix("ClosesAgain")),
+                                                        !.took = @ \/ x.installed # None]
   IN IF "Lock" \in Break /\ ~LockFree(x) THEN [y EXCEPT !.call[c].pc = "lock"]
      ELSE CloseStep(y, c)
 
@@ -286,13 +300,21 @@ UnloadStepEnds ==
   /\ s.client = "unload" /\ s.call[CloseCall].pc = "done"
   /\ s' = [s EXCEPT !.client = "rest"]
 
-CloseEnds == s.client = "rest" /\ s' = [s EXCEPT !.client = "closed", !.told = TRUE]
+CloseEnds == s.client = "rest" /\ s' = [s EXCEPT !.client = "closed", !.told = TRUE, !.reads = FALSE]
 
 Reopen ==           \* clear() only looks whether the closing task is done
   /\ s.client \in {"closed", "cancelled"} /\ s.closes < MaxCloses
-  /\ s' = [s EXCEPT !.client = "open", !.cut = FALSE, !.removed = FALSE, !.waits = <<>>,
+  /\ s' = [s EXCEPT !.client = "open", !.cut = FALSE, !.waits = <<>>, !.reads = TRUE,
+                     !.removed = @ /\ "FlagStays" \in Break, !.took = FALSE,
                      \* A close() that waited has returned, and doesn't close the client that is open again
                      !.call = IF Repeats THEN [c \in Ids |-> [@[c] EXCEPT !.forClose = FALSE]] ELSE @]
+
+(* ConnectionState.parse_ready. The client reads from Discord until the closing
+   is done with the sockets, also while it disconnects from voice and after a closing
+   that never ran. A new session resets most of the state. *)
+Ready ==
+  /\ s.reads /\ ~Alone /\ (CloseRuns \/ s.client = "cancelled") /\ s.readies < MaxReadies
+  /\ s' = [s EXCEPT !.readies = @ + 1, !.removed = @ /\ Fix("LateReady")]
 
 (* load() or unload() awaits client.close(). In the task that closes the client
    that returns at once. *)
@@ -310,14 +332,15 @@ Translate(x, y) ==
   ELSE [x EXCEPT !.sync[y] = [pc |-> "read", tr |-> x.installed, at |-> x.decided,
                               left |-> Strings, stale |-> FALSE]]
 
-(* The client is closing, and that has removed a translator. *)
-ClosingRemovedIt == CloseRuns /\ s.removed
+(* The client is closing, and that has taken a translator away. Only the properties
+   read this. The library has s.removed. *)
+ClosingRemovedIt == CloseRuns /\ s.took
 
 SyncBegins ==
   \E y \in Syncs :
     /\ ~Alone /\ s.sync[y].pc = "idle"
     /\ LET x == [s EXCEPT !.syncs = @ + 1, !.order[y] = s.syncs + 1]
-       IN s' = IF Fix("SyncMixes") /\ s.installed = None /\ ClosingRemovedIt
+       IN s' = IF Fix("SyncMixes") /\ s.installed = None /\ s.removed /\ Closing
                THEN [x EXCEPT !.sync[y].pc = "raised"] ELSE Translate(x, y)
 
 (* The translations are complete, or one has failed. *)
@@ -358,7 +381,7 @@ Next ==
   \/ \E c \in Ids : HookReturns(c) \/ HookFails(c)
   \/ CloseBegins \/ CloserWaits \/ CloserStarts \/ CloserNeverRuns \/ CloseAgain
   \/ VoiceEnds \/ VoiceCancelled \/ UnloadStepEnds \/ CloseEnds
-  \/ Reopen \/ HookAwaitsClose
+  \/ Reopen \/ Ready \/ HookAwaitsClose
   \/ SyncBegins \/ GroupChanges
   \/ \E y \in Syncs : SyncTranslates(y) \/ SyncWakes(y) \/ SyncFails(y) \/ SyncArrives(y)
 
@@ -411,10 +434,14 @@ SyncIsWhole    == \A y \in Syncs : s.sync[y].pc = "send" => ~s.sync[y].stale
 SyncNeverBreaks == ~s.crashed
 
 (* A sync that begins while the client closes doesn't upload commands without
-   translations that had some before. *)
+   translations if the bot had a translator, or has set one meanwhile. *)
 SyncKeepsTranslations ==
   [][\A y \in Syncs : (s.sync[y].pc = "idle" /\ s'.sync[y].pc = "send" /\ s'.sync[y].tr = None)
                          => ~ClosingRemovedIt]_vars
+
+(* And it is refused for no other reason. *)
+SyncRefusedOnlyThen ==
+  [][\A y \in Syncs : (s.sync[y].pc = "idle" /\ s'.sync[y].pc = "raised") => ClosingRemovedIt]_vars
 
 (* Liveness *)
 CloseReturns == Closing ~> ~Closing
@@ -428,8 +455,8 @@ LimitFailedReload == \A c \in Ids : ~(s.call[c].out = "failed" /\ s.call[c].relo
 LimitSyncDuringReload == \A y \in Syncs : ~(s.sync[y].pc = "send" /\ s.sync[y].tr = None
                             /\ \E c \in Ids : s.call[c].reload /\ s.call[c].pc \in {"before", "load"})
 
-(* For Traces.cfg: the closing task runs in the next turn of the event loop. *)
-StartsAtOnce == s.client = "begun" => s'.client # "begun"
+(* For Traces.cfg: the closing task runs in the next turn of the event loop. Only a READY can come in the same one. *)
+StartsAtOnce == s.client = "begun" => s'.client # "begun" \/ s'.readies # s.readies
 (* And a close() that waits goes on at once, unless clear() is called in that moment. *)
 RepeatsAtOnce == Waited /\ s.cut /\ s.client \in {"cancelled", "closed"} => s'.client \in {"begun", "open"}
 =============================================================================

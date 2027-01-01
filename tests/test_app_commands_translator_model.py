@@ -16,6 +16,7 @@ import discord
 import pytest
 from discord import app_commands
 
+from fakes import payloads
 from fakes.clock import run, settle
 
 FILE = pathlib.Path(__file__).parents[1] / 'specs' / 'command-translator' / 'traces.txt'
@@ -61,6 +62,9 @@ class Voice(discord.VoiceProtocol):
 
     async def disconnect(self, *, force=False):
         await self.gate.wait()
+
+    async def on_voice_state_update(self, data, /):
+        pass  # READY says that the bot has left voice
 
 
 class World:
@@ -209,6 +213,10 @@ class World:
             self.http_gate.set()
             await self.closing_done()
             return  # A close() that waited may begin again soon
+        elif what == 'ready':
+            self.client._connection.parse_ready({'user': payloads.user(99), 'guilds': []})
+            if self.phase == 'begun':
+                return  # The closing task hasn't run yet
         elif what == 'reopen':
             await self.closing_done()
             self.client.clear()

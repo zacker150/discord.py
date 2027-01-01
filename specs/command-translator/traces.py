@@ -87,6 +87,8 @@ def what_happened(old, new):
             if not fault:
                 return ['hook returns', c]
             return ['hook is cancelled' if b['what'] == 'close' and new['cut'] else 'hook fails', c]
+    if new['readies'] > old['readies']:
+        return ['ready']
     if new['changes'] > old['changes']:
         return ['group changes']
     for y, (a, b) in enumerate(zip(old['sync'], new['sync']), 1):

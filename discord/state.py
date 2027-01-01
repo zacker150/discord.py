@@ -363,7 +363,8 @@ class ConnectionState(Generic[ClientT]):
         finally:
             # A disconnect can be cancelled, for example when asyncio.run() ends.
             # Older calls that are still loading their translator unload it, too.
-            self._closing_removed_translator = self._translator is not None
+            # A closing that was cancelled before this one may have removed the translator already.
+            self._closing_removed_translator = self._closing_removed_translator or self._translator is not None
             await self.set_translator(None)
 
         # Purposefully don't call `clear` because users rely on cache being available post-close
@@ -405,14 +406,15 @@ class ConnectionState(Generic[ClientT]):
             self._busy_translators.remove(id(translator))
 
     def clear(self, *, views: bool = True) -> None:
-        # Then a sync() during the closing must not upload the commands without their translations
-        self._closing_removed_translator: bool = False
         self.user: Optional[ClientUser] = None
         self._users: weakref.WeakValueDictionary[int, User] = weakref.WeakValueDictionary()
         self._emojis: Dict[int, Emoji] = {}
         self._stickers: Dict[int, GuildSticker] = {}
         self._guilds: Dict[int, Guild] = {}
         if views:
+            # Then a sync() during the closing must not upload the commands without their translations.
+            # A READY that comes during the closing doesn't change that.
+            self._closing_removed_translator: bool = False
             self._view_store: ViewStore = ViewStore(self)
             # Those whose on_guild_join is still to come, even if a new session starts before that
             self._joined_guilds: Set[int] = set()
