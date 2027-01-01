@@ -306,7 +306,11 @@ def test_channel_lifecycle():
         assert call(rest, path, 'PATCH', {}, other)[2]['code'] == 50005
         assert call(rest, path, 'DELETE', headers=other)[2]['code'] == 50013
         edit = call(rest, path, 'PATCH', {'content': '<@!3> <@&4> @everyone'}, at=NOW + 15)[2]
-        assert edit['mentions'] == [payloads.user(3)] and edit['mention_roles'] == ['4'] and edit['mention_everyone']
+        assert (
+            edit['mentions'] == [payloads.rest_user(payloads.user(3))]
+            and edit['mention_roles'] == ['4']
+            and edit['mention_everyone']
+        )
         assert edit['edited_timestamp'] == '2023-11-14T22:13:35+00:00'
         assert call(rest, path, 'DELETE')[::2] == (204, None)
         assert not rest.messages
@@ -355,7 +359,7 @@ def test_validation():
             {'embeds': [{'description': 'x' * 3001}] * 2},
             {'embeds': [{'fields': [{'name': 'a', 'value': 'v'}] * 26}]},
             {'content': 'x', 'allowed_mentions': {'parse': ['roles'], 'roles': ['1']}},
-            {'content': 'x', 'allowed_mentions': {'users': ['1'] * 101}},
+            {'content': 'x', 'allowed_mentions': {'users': [str(i + 1) for i in range(101)]}},
         ]
         for body in errors:
             rest.expect(400)
@@ -937,7 +941,11 @@ def test_field_limits():
             )
             body = {'content': '<@1> <@&2> @everyone'}
             msg = call(rest, path, 'POST', body, query={'wait': '1'})[2]
-            assert msg['mentions'] == [payloads.user('1')] and msg['mention_roles'] == ['2'] and msg['mention_everyone']
+            assert (
+                msg['mentions'] == [payloads.rest_user(payloads.user('1'))]
+                and msg['mention_roles'] == ['2']
+                and msg['mention_everyone']
+            )
         for nonce in (0, ''):
             body = {'content': 'x', 'nonce': nonce, 'enforce_nonce': True}
             assert call(rest, CHANNEL, 'POST', body)[2] == call(rest, CHANNEL, 'POST', body)[2]
@@ -1124,7 +1132,7 @@ def test_ownership():
         )
         msg = call(rest, HOOK, 'POST', fields, query={'wait': '1'})[2]
         assert {key: msg[key] for key in fields} == fields
-        assert msg['author'] == payloads.user('1', username='renamed', avatar='face', bot=True)
+        assert msg['author'] == payloads.rest_user(payloads.user('1', username='renamed', avatar='face', bot=True))
         assert (msg['webhook_id'], msg['application_id'], msg['channel_id']) == ('1', '7', '2')
         target = '/messages/' + msg['id']
         for method in ('GET', 'PATCH', 'DELETE'):
@@ -1194,7 +1202,11 @@ def test_limit_pairs():
                         if key in body:
                             assert data[key] == body[key]
                     if 'embeds' in body:
-                        assert data['embeds'] == [dict(item, type='rich') for item in body['embeds']]
+                        expected = [dict(item, type='rich') for item in body['embeds']]
+                        for item in expected:
+                            if 'fields' in item:
+                                item['fields'] = [{'inline': False, **field} for field in item['fields']]
+                        assert data['embeds'] == expected
                     if 'files' in kwargs:
                         assert [(a['filename'], a['size']) for a in data['attachments']] == [
                             (name, len(raw)) for name, raw in kwargs['files'].values()
@@ -1341,7 +1353,9 @@ def test_gateways():
     with Rest(gateways=[one, two], bots={'third': '3'}) as rest:
         for gw, url in ((one, 'ws://127.0.0.1/gw'), (two, 'ws://127.0.0.1:2/gw')):
             auth = {'Authorization': 'Bot ' + gw.token}
-            assert call(rest, '/users/@me', headers=auth)[2] == gw.user
+            assert call(rest, '/users/@me', headers=auth)[2] == dict(
+                gw.user, locale='en-US', mfa_enabled=False, premium_type=0, flags=0, public_flags=0, primary_guild=None
+            )
             assert call(rest, '/gateway/bot', headers=auth)[2] == dict(url=url, shards=1, session_start_limit=gw.limit())
             assert call(rest, '/gateway', headers=auth)[2] == dict(url=url)
         assert call(rest, '/gateway', headers=UA)[2] == dict(url=one.url)

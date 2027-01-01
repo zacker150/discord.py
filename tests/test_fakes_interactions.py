@@ -583,6 +583,7 @@ def test_v2_legacy_fields_on_create():
     ]
     nonempty = [dict(content='x'), dict(embeds=[dict(title='x')]), dict(sticker_ids=['1']), dict(poll=poll_data())]
     with Interactions() as api:
+        api.store.stickers['1'] = dict(id='1', name='sticker', format_type=1)
         callback, hook, _ = paths(api.deliver(lambda: 0, guild_id='2'))
         send(api, 'POST', callback, dict(type=4, data=dict(content='initial')), 204)
 
@@ -621,7 +622,7 @@ def test_message_rules():
             dict(content='x', flags=32768),
             dict(content='x', nonce='x' * 26),
             dict(content='x', allowed_mentions=dict(parse=['roles'], roles=['1'])),
-            dict(content='x', allowed_mentions=dict(users=['1'] * 101)),
+            dict(content='x', allowed_mentions=dict(users=[str(i + 1) for i in range(101)])),
         ):
             send(api, 'POST', CHANNEL, bad, 400, 50035)
         text = '<@1> <@&2> @everyone'
@@ -893,6 +894,7 @@ def test_mention_defaults_and_serialization():
 
 def test_stickers_and_uploads():
     with Interactions() as api:
+        api.store.stickers['1'] = dict(id='1', name='sticker', format_type=1)
         assert send(api, 'POST', CHANNEL, dict(sticker_ids=['1']))['sticker_items'][0]['id'] == '1'
         send(api, 'POST', CHANNEL, dict(content='x', sticker_ids=['1'] * 4), 400, 50035)
         audio = dict(id=0, filename='a', duration_secs=1, waveform='YQ==')
@@ -1066,11 +1068,11 @@ def test_store_author_thread_and_source():
             defaults=('users',),
             context=context,
         )
-        assert msg['author'] == author and msg['channel_id'] == '9' and msg['webhook_id'] == '2'
+        assert msg['author'] == payloads.rest_user(author) and msg['channel_id'] == '9' and msg['webhook_id'] == '2'
         context.clear()
         assert api.click(lambda: 0, msg['id'], 'ok')['guild_id'] == '4'
         edited = api.store.write(dict(content='@everyone'), 1, '9', api._id, previous=msg)
-        assert edited['author'] == author and not edited['mention_everyone']
+        assert edited['author'] == payloads.rest_user(author) and not edited['mention_everyone']
         assert api.events[-1] == ('MESSAGE_UPDATE', edited)
         api.store.delete(edited)
         assert msg['id'] not in api.store.sources
@@ -1125,8 +1127,9 @@ def test_message_store_boundary():
             store.write(dict(content=None), 0, '1', api._id, author=api.user, files=file, allow_null=False)
         data = dict(content='reply', nonce='once', enforce_nonce=True, tts=True)
         sent = [send(api, 'POST', CHANNEL, data) for _ in range(2)]
-        assert sent[0]['id'] != sent[1]['id']
-        assert api.events[-2:] == [('MESSAGE_CREATE', m) for m in sent]
+        assert sent[0] == sent[1]
+        assert api.events[-1] == ('MESSAGE_CREATE', sent[0])
+        assert sum(event == ('MESSAGE_CREATE', sent[0]) for event in api.events) == 1
         assert all(m['nonce'] == 'once' and m['tts'] is True for m in sent)
 
 
@@ -1153,9 +1156,7 @@ def test_edit_fields_and_uploads():
                 path,
                 dict(content=None, flags=None, allowed_mentions=None, embeds=None, components=None, poll=None),
             )
-            assert (
-                cleared['flags'] == 0 and cleared['content'] == '' and cleared['embeds'] == cleared['components'] == []
-            )
+            assert cleared['flags'] == 0 and cleared['content'] == '' and cleared['embeds'] == cleared['components'] == []
             assert cleared['attachments'] == newer['attachments']
             assert send(api, 'PATCH', path, dict(content='new', attachments=None))['attachments'] == []
             send(api, 'PATCH', path, dict(sticker_ids=['1']), 400, 50035)
@@ -1175,7 +1176,7 @@ def test_mention_sources():
         reply = dict(content='reply', message_reference=dict(message_id=target['id']))
         for enabled in (True, False):
             sent = send(api, 'POST', CHANNEL, dict(reply, allowed_mentions=dict(replied_user=enabled)))
-            assert sent['type'] == 19 and sent['mentions'] == ([author] if enabled else [])
+            assert sent['type'] == 19 and sent['mentions'] == ([payloads.rest_user(author)] if enabled else [])
         system = api.store.write(dict(content='system'), 0, '1', api._id, author=author, fields=dict(type=7))
         send(api, 'POST', CHANNEL, dict(reply, message_reference=dict(message_id=system['id'])), 400, 50035)
 
@@ -1354,8 +1355,8 @@ def test_limits_and_copied_fields():
         ('message', 256, lambda n: dict(embeds=[dict(fields=[dict(name='x' * n, value='y')])])),
         ('message', 1024, lambda n: dict(embeds=[dict(fields=[dict(name='x', value='y' * n)])])),
         ('message', 6000, lambda n: dict(embeds=[dict(description='x' * 3000), dict(description='y' * (n - 3000))])),
-        ('message', 100, lambda n: dict(content='x', allowed_mentions=dict(users=['1'] * n))),
-        ('message', 100, lambda n: dict(content='x', allowed_mentions=dict(roles=['1'] * n))),
+        ('message', 100, lambda n: dict(content='x', allowed_mentions=dict(users=[str(i + 1) for i in range(n)]))),
+        ('message', 100, lambda n: dict(content='x', allowed_mentions=dict(roles=[str(i + 1) for i in range(n)]))),
         ('message', 3, lambda n: dict(sticker_ids=[str(i + 1) for i in range(n)])),
         (
             'message',
@@ -1430,6 +1431,7 @@ def test_limits_and_copied_fields():
         cases.append(('message', 100, lambda n, key=key: row(dict(pick, options=[{**choices[0], key: 'x' * n}]))))
     for kind, limit, build in cases:
         with Interactions(activities=True) as api:
+            api.store.stickers.update({str(i): dict(id=str(i), name='sticker', format_type=1) for i in range(1, 5)})
             for n in (limit, limit + 1):
                 data = build(n)
                 bad = n > limit

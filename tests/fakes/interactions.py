@@ -207,6 +207,7 @@ def validate_command(data, guild, activities):
             check(isinstance(data[key], list), 'Invalid command context')
             for value in data[key]:
                 integer(value, 0, maximum)
+            check(len(data[key]) == len(set(data[key])), 'Duplicate command context')
     permissions = data.setdefault('default_member_permissions', None)
     check(permissions is None or isinstance(permissions, str) and re.fullmatch(r'[0-9]+', permissions), 'Bad permissions')
     check(length + options(data.get('options', [])) <= 8000, 'Command too large')
@@ -523,10 +524,10 @@ class Interactions:
     def _route(self, method, path, query, body, at, files):
         if method == 'GET':
             if path == '/users/@me':
-                return 200, self.user
+                return 200, payloads.current_user(self.user)
             if path in ('/oauth2/applications/@me', '/applications/@me'):
                 flags = 1 << 17 if self.activities else 0
-                return 200, payloads.application(self.app, bot=self.user, flags=flags, flags_new=str(flags))
+                return 200, payloads.current_application(self.user, flags=flags)
         command = re.fullmatch(r'/applications/(\d+)(?:/guilds/(\d+))?/commands(?:/(\d+))?', path)
         if command:
             check(command[1] == self.app, 'Unknown application', 10002, 404)
@@ -698,12 +699,8 @@ class Interactions:
         mask = 4 | V2
         if not previous or post:
             mask |= SILENT | (EPHEMERAL if response else 0) | (0 if post else VOICE)
-        return self.store.write(
-            data,
-            at,
-            channel,
-            self._id,
-            previous=previous,
+        write_options = dict(
+            new_id=self._id,
             author=self.user,
             fields=fields,
             context=context,
@@ -715,6 +712,10 @@ class Interactions:
             allow_null=self.accept_null_content,
             allow_stickers=not response,
         )
+        if not response and not previous:
+            message, _ = self.store.send(data, at, channel, **write_options)
+            return message
+        return self.store.write(data, at, channel, previous=previous, **write_options)
 
     def _commands(self, method, guild, ident, body, query, at):
         current = self.commands.get(guild, {})
