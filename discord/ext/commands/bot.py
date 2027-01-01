@@ -1697,13 +1697,14 @@ class BotBase(GroupMixin[None]):
         operation = _operation.get()
         extension = next((name for name, other in self.__busy_extensions.items() if other is operation), None)
         # It makes room for the new one, but leaves its cog only when nothing can fail any more
-        was_registered = old is not None and old._unregister(self)
+        names = [] if old is None else old._unregister(self)
         if value is not None:
             try:
                 value._add_to_bot(self)
             except Exception:
-                if was_registered:
-                    self.add_command(old._command_impl)  # type: ignore # old is not None
+                # Not with add_command, which would use the name that Command.update gave it since
+                for name in names:
+                    self._add_name(name, old._command_impl)  # type: ignore # old is not None
                 raise
             limits = self.__old_help_limits.get((extension, type(value)))
             if limits is not None:
