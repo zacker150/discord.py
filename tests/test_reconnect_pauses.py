@@ -276,8 +276,11 @@ async def test_a_day_of_refused_logins(world, bot, clock):
     world.server.hosts[DEFAULT] = Plan(login=INVALID_SESSION)
     midnight = clock()
     await session_ended(world, world.wires[-1])
-    await until(lambda: clock() > midnight + DAY or len(world.wires) > LOGINS_PER_DAY, 'the end of the day')
-    assert len(world.wires) < LOGINS_PER_DAY
+    while clock() <= midnight + DAY:
+        # Each login has to come in time. How long they take together depends on the machine
+        count = len(world.wires)
+        await until(lambda: len(world.wires) > count, 'the next login')
+        assert len(world.wires) < LOGINS_PER_DAY
     # The login on the last one may still be on its way
     assert {world.login(wire) for wire in world.wires[:-1]} == {IDENTIFY}
     world.server.hosts.clear()

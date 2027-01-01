@@ -30,16 +30,13 @@ DEFAULT, RESUME_URL = '/gw', '/resume'
 
 LIMIT = 10.0  # Seconds until a test gives up on something that should happen. It decides only when to fail.
 
-POLL = max(0.002, 2 * time.get_clock_info('monotonic').resolution)
-
 
 async def until(condition, what='the condition'):
     """Wait for condition(). The time is real time, so clock.skip doesn't shorten it."""
-    # settle() never returns while a task sleeps for less than a tick of the clock: 16 ms on Windows before Python 3.13
     end = time.monotonic() + LIMIT
     while not condition():
         assert time.monotonic() < end, f'waited {LIMIT:.0f} s for {what}'
-        await asyncio.sleep(POLL)
+        await asyncio.sleep(0.002)
 
 
 async def ended(task, what='the task to end'):

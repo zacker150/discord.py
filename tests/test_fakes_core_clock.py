@@ -9,6 +9,7 @@ import socket
 import sys
 import threading
 import time
+from typing import Any
 
 import discord
 import pytest
@@ -720,6 +721,40 @@ def test_real_drain_and_offset():
         skip(10)
         now = loop.time()
         assert before + 10 <= now <= time.monotonic() + 10
+
+    asyncio.run(main())
+
+
+def test_settle_while_a_task_polls():
+    async def poll():
+        while True:
+            await asyncio.sleep(0.002)
+
+    async def main():
+        loop: Any = asyncio.get_running_loop()
+        loop._clock_resolution = 1 / 64  # As on Windows before Python 3.13
+        polling = asyncio.create_task(poll())
+        await asyncio.sleep(0)  # It sleeps now. Before that, settle() could still return
+        await asyncio.wait_for(settle(), 10)
+        assert loop._clock_resolution == 1 / 64
+        polling.cancel()
+
+    asyncio.run(main())
+
+
+def test_skip_while_another_task_settles():
+    async def main():
+        loop: Any = asyncio.get_running_loop()
+        loop._clock_resolution = 1 / 64
+        settling = asyncio.create_task(settle())
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)  # It waits for an idle loop now, with a finer resolution
+        assert loop._clock_resolution < 1 / 64
+        before = loop.time()
+        skip(365 * 24 * 3600)
+        assert loop.time() - before >= 365 * 24 * 3600
+        await asyncio.wait_for(settling, 10)
+        assert loop._clock_resolution == 1 / 64
 
     asyncio.run(main())
 
