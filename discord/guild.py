@@ -491,8 +491,14 @@ class Guild(Hashable):
             self._members[member.id] = member
             self._unconfirmed.discard(member.id)
 
-    def _store_thread(self, payload: ThreadPayload, /) -> Thread:
-        thread = Thread(guild=self, state=self._state, data=payload)
+    def _store_thread(self, payload: ThreadPayload, known: Optional[object] = None, /) -> Thread:
+        if isinstance(known, Thread):
+            # Messages, for example, have this object. Who else is in the thread may have changed.
+            thread = known
+            thread._members = {}
+            thread._from_data(payload)
+        else:
+            thread = Thread(guild=self, state=self._state, data=payload)
         self._threads[thread.id] = thread
         return thread
 
@@ -606,6 +612,7 @@ class Guild(Hashable):
     def _from_snapshot(self, data: GuildPayload) -> None:
         # GUILD_CREATE has all there is, except for members. What else it doesn't have is gone: Discord sends no events
         # about what happens while a guild is unavailable.
+        channels: Dict[int, Union[GuildChannel, Thread]] = {**self._channels, **self._threads}
         for key in ('channels', 'threads', 'voice_states', 'stage_instances', 'soundboard_sounds'):
             if key in data:
                 setattr(self, f'_{key}', {})
@@ -616,7 +623,7 @@ class Guild(Hashable):
         if 'members' in data:
             self._members = {}
             self._unconfirmed = set()
-        self._from_data(data, known, snapshot=True)
+        self._from_data(data, known, channels)
         if 'members' not in data:
             return
 
@@ -637,7 +644,13 @@ class Guild(Hashable):
             not self._state.member_cache_flags._voice_only or user_id in self._voice_states or user_id == self._state.self_id
         )
 
-    def _from_data(self, guild: GuildPayload, known: Collection[int] = (), *, snapshot: bool = False) -> None:
+    def _from_data(
+        self,
+        guild: GuildPayload,
+        known_members: Collection[int] = (),
+        known_channels: Optional[Mapping[int, Union[GuildChannel, Thread]]] = None,
+    ) -> None:
+        # The last two are given if it's a whole snapshot of a guild that was known before
         try:
             self._member_count = guild['member_count']  # pyright: ignore[reportTypedDictNotRequiredAccess]
         except KeyError:
@@ -705,7 +718,13 @@ class Guild(Hashable):
             for c in channels:
                 factory, ch_type = _guild_channel_factory(c['type'])
                 if factory:
-                    self._add_channel(factory(guild=self, data=c, state=self._state))  # type: ignore
+                    channel = known_channels and known_channels.get(int(c['id']))
+                    if channel.__class__ is factory:
+                        # Messages, for example, have this object
+                        channel._update(self, c)  # type: ignore
+                    else:
+                        channel = factory(guild=self, data=c, state=self._state)  # type: ignore
+                    self._add_channel(channel)  # type: ignore
 
         for obj in guild.get('voice_states', []):
             self._update_voice_state(obj, int(obj['channel_id']))
@@ -719,10 +738,10 @@ class Guild(Hashable):
                 cache_joined
                 or member.id == self_id
                 or (cache_voice and member.id in self._voice_states)
-                or (member.id in known and self._keeps_member(member.id))
+                or (member.id in known_members and self._keeps_member(member.id))
             ):
                 self._add_member(member)
-                if snapshot:
+                if known_channels is not None:
                     # The user may have been known already, with an old name
                     self._state._update_user(member, mdata['user'])  # type: ignore # See above
 
@@ -737,7 +756,7 @@ class Guild(Hashable):
         if 'threads' in guild:
             threads = guild['threads']
             for thread in threads:
-                self._add_thread(Thread(guild=self, state=self._state, data=thread))
+                self._store_thread(thread, known_channels and known_channels.get(int(thread['id'])))
 
         if 'stage_instances' in guild:
             for s in guild['stage_instances']:

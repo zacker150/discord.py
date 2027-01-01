@@ -1223,10 +1223,15 @@ class ConnectionState(Generic[ClientT]):
             _log.debug('THREAD_CREATE referencing an unknown guild ID: %s. Discarding', guild_id)
             return
 
-        thread = Thread(guild=guild, state=guild._state, data=data)
-        has_thread = guild.get_thread(thread.id)
-        guild._add_thread(thread)
-        if not has_thread:
+        thread = guild.get_thread(int(data['id']))
+        if thread is not None:
+            # Discord also sends this when the bot is added to a thread that it could see already
+            me = thread.me
+            thread._from_data(data)
+            thread.me = thread.me or me
+        else:
+            thread = Thread(guild=guild, state=guild._state, data=data)
+            guild._add_thread(thread)
             if data.get('newly_created'):
                 if thread.parent.__class__ is ForumChannel:
                     thread.parent.last_message_id = thread.id  # type: ignore
@@ -1289,7 +1294,7 @@ class ConnectionState(Generic[ClientT]):
         else:
             previous_threads = guild._filter_threads(channel_ids)
 
-        threads = {d['id']: guild._store_thread(d) for d in data.get('threads', [])}
+        threads = {d['id']: guild._store_thread(d, previous_threads.get(int(d['id']))) for d in data.get('threads', [])}
 
         for member in data.get('members', []):
             try:

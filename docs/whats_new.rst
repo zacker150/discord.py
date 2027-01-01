@@ -421,6 +421,9 @@ Cache of servers:
 - Call :func:`on_presence_update` and :func:`on_user_update` if Discord sends only those
   details of the user that changed. It raised a :exc:`KeyError`.
 - Keep :attr:`Guild.large` up to date when members join and leave.
+- Keep the channel and :class:`Thread` objects when a :class:`Guild` is available again, when
+  the bot is added to a thread, and when Discord sends the list of threads again. Messages and
+  views had the old ones, which no longer changed.
 
 Extensions and cogs:
 
