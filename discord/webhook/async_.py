@@ -1797,6 +1797,8 @@ class Webhook(BaseWebhook):
             means that the return type of this function changes from ``None`` to
             a :class:`WebhookMessage` if set to ``True``. If the type of webhook
             is :attr:`WebhookType.application` then this is always set to ``True``.
+            If the ``view`` has components that a user can interact with then the
+            server always waits, but without this the return value is still ``None``.
         username: :class:`str`
             The username to send with this message. If no username is provided
             then the default username for the webhook is used.
@@ -1923,6 +1925,9 @@ class Webhook(BaseWebhook):
             if ephemeral is True and view.timeout is None and view.is_dispatchable():
                 view.timeout = 15 * 60.0
 
+        # Clicks are looked up by the ID of the message, and only a reply with the message has it
+        needs_message = wait or (view is not MISSING and view.is_dispatchable())
+
         if thread_name is not MISSING and thread is not MISSING:
             raise TypeError('Cannot mix thread_name and thread keyword arguments.')
 
@@ -1963,22 +1968,21 @@ class Webhook(BaseWebhook):
                 multipart=params.multipart,
                 files=params.files,
                 thread_id=thread_id,
-                wait=wait,
+                wait=needs_message,
                 with_components=view is not MISSING,
             )
 
         msg = None
-        if wait:
+        if needs_message:
             msg = self._create_message(data, thread=thread)
 
-        if view is not MISSING and not view.is_finished() and view.is_dispatchable():
-            message_id = None if msg is None else msg.id
-            self._state.store_view(view, message_id)
+            if view is not MISSING and not view.is_finished() and view.is_dispatchable():
+                self._state.store_view(view, msg.id)
 
-        if poll is not MISSING and msg:
-            poll._update(msg)
+            if poll is not MISSING:
+                poll._update(msg)
 
-        return msg
+        return msg if wait else None
 
     async def fetch_message(self, id: int, /, *, thread: Snowflake = MISSING) -> WebhookMessage:
         """|coro|

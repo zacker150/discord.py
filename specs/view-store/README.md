@@ -13,6 +13,9 @@ leaves when it ends. Most of what goes wrong here is one view's end or edit touc
 Three models in TLA+ describe this. TLC, their checker, tries every possible order of events. They found ten bugs in
 commit `6a4a72e4`. The library here has the fixes. "Today" and "as written", in this folder, mean that commit.
 
+The models take some things for granted about the rest of the library. A comparison of these with the code found more
+bugs, in commit `42bdac57`. They are in a [table of their own](#bugs-in-what-the-models-took-for-granted).
+
 ## What is modeled
 
 | Model | What it covers | Code |
@@ -24,7 +27,8 @@ commit `6a4a72e4`. The library here has the fixes. "Today" and "as written", in 
 In `ViewStore.tla` and `ModalStore.tla` a view may end at any moment. `ViewLife.tla` shows how that happens. In the code
 an end is one step without an `await`, so it can be split like this.
 
-The constant `Fixed` lists the bugs treated as fixed. Empty means commit `6a4a72e4`. All ten mean the library with all fixes.
+The constant `Fixed` lists the bugs treated as fixed. Empty means commit `6a4a72e4`. All names mean the library with all
+fixes.
 
 ## Bugs
 
@@ -48,8 +52,21 @@ fix.
 `CommandReplyUntracked` hides `UnguardedEdit` and `OverlappingEdits` in such replies. Fixing only the first would spread
 the other two.
 
+### Bugs in what the models took for granted
+
+Line numbers are those of commit `42bdac57`, which has the ten fixes above.
+
+| Name | What happens | Where | Trigger | Property violated | Config |
+| --- | --- | --- | --- | --- | --- |
+| `NoMessageId` | A view that a webhook sends is stored without the ID of its message, like a persistent view. A newer view with the same `custom_id` takes its clicks. It also takes those of a persistent view, which gets none any more when the newer one has ended. | `webhook/async_.py:1975` | Send two views with the same fixed `custom_id` through a webhook of the bot, without `wait=True` | `ClickReachesView`, `ViewFollowsMessage`, `PersistentViewKept` | `NoMessageId*` |
+
+`NoMessageId` also happens if Discord's answer to a response has the message but not the field `response_message_id`. Discord
+documents the field as optional and doesn't say when it is missing. Only a fake Discord has done that so far.
+
 ## Fixes
 
+- `NoMessageId`: ask Discord to wait, and use the ID of the message in the answer, also in that of a response. The caller
+  of `Webhook.send` still gets `None` without `wait=True`.
 - `CancelledWait`: await `asyncio.shield(future)`.
 - `MadeOutsideLoop`: remember the result in a field. Only `wait()` makes a future. A modal made while no event loop runs
   can be used again: `send_modal` and `Client.add_view` start it again, with a new future. It then also answers other
@@ -84,6 +101,8 @@ the other two.
   submission and the next send; today it returns `False` unless the app calls `wait()`.
 - A modal made at import time with a `timeout` now times out. Then `on_timeout` runs, and submissions are dropped until the
   modal is sent again. Today it never times out. The default is no timeout.
+- `Webhook.send` with buttons or menus returns when Discord has saved the message, and raises if it couldn't. Before, such
+  a message got lost without an error, unless `wait=True` was given.
 - Views in replies to commands and clicks follow their messages again. That was so before 2.7.1.
 - After a failed `edit_original_response` or `followup.edit_message` with a view, the old view no longer follows updates.
   `Message.edit` already behaves like that. With overlapping edits, a failure of the last one to end has this effect too.
@@ -197,6 +216,9 @@ first error.
 | `UnguardedEditOldView` | `ViewStore` | `UpdateHitsShownView` violated | 15,706 | 3 s |
 | `OverlappingEdits` | `ViewStore` | `EditNotUndone` violated | 47,288 | 5 s |
 | `CommandReplyUntracked` | `ViewStore` | `LookSettles` violated | 40,384 | 5 s |
+| `NoMessageId` | `ViewStore` | `ClickReachesView` violated | 15,701 | 31 s |
+| `NoMessageIdUpdates` | `ViewStore` | `ViewFollowsMessage` violated | 462 | 4 s |
+| `NoMessageIdPersistent` | `ViewStore` | `PersistentViewKept` violated | 2,203 | 15 s |
 | `CancelledWait` | `ViewLife` | `ClickHandled` violated | 2,252 | 2 s |
 | `CancelledWaitOthers` | `ViewLife` | `WaitTellsTruth` violated | 1,125 | 2 s |
 | `CancelledWaitTimeout` | `ViewLife` | `TimesOut` violated | 66,208 | 5 s |

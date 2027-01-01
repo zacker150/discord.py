@@ -8,6 +8,7 @@ must stay.
 from __future__ import annotations
 
 import asyncio
+import datetime
 import gc
 import threading
 import weakref
@@ -775,6 +776,82 @@ async def test_command_reply_untracked_a_view_in_a_reply_follows_its_message(d):
     d.name_the_interaction(reply.message_id)
     await d.disable(reply.message_id)
     assert view.buttons['ok'].disabled
+
+
+# NoMessageId
+
+
+@pytest.mark.parametrize('route', ['webhook', 'webhook that waits', 'reply without the ID of its message'])
+@on_fake_clock
+async def test_no_message_id_clicks_reach_the_view_of_their_message(d, route):
+    """The bot sends two messages whose buttons have the same custom_id, and a user clicks the first one."""
+    d.leave_out_message_ids()
+    views = Clicks('ok'), Clicks('ok')
+    webhook = await d.webhook()
+    for view in views:
+        if route.startswith('webhook'):
+            await webhook.send('menu', view=view, wait=route == 'webhook that waits')
+        else:
+            await (await d.command()).response.send_message('menu', view=view)
+    first, second = d.messages
+    await d.click(first)
+    assert [view.clicks for view in views] == [['ok'], []]
+    assert all(d.store.is_message_tracked(int(message)) for message in (first, second))  # the views follow their messages
+
+
+@on_fake_clock
+async def test_no_message_id_a_persistent_view_stays(d):
+    """It answers a message from before a restart, also while and after a webhook message has the same button."""
+    persistent, other = Clicks('ok'), Clicks('ok', timeout=10)
+    d.client.add_view(persistent)
+    old = d.message_from_before_a_restart('ok')
+    await (await d.webhook()).send('menu', view=other)
+    await d.click(old)
+    await asyncio.sleep(11)
+    assert other.timed_out
+    await d.click(old)
+    assert (persistent.clicks, other.clicks) == (['ok', 'ok'], [])
+
+
+@on_fake_clock
+async def test_no_message_id_a_webhook_waits_only_for_a_message_with_buttons(d):
+    """Discord reports that it couldn't save a message only to those who wait."""
+    webhook = await d.webhook()
+    d.rest.save_quiet = False  # Discord saves only the messages of requests that wait
+    link = discord.ui.View().add_item(discord.ui.Button(label='link', url='https://example.com'))
+    for view in (discord.utils.MISSING, link):
+        assert await webhook.send('menu', view=view) is None
+    assert not d.messages
+    assert await webhook.send('menu', view=Clicks('ok')) is None
+    assert len(d.messages) == 1
+
+
+@pytest.mark.parametrize('wait', [False, True])
+@on_fake_clock
+async def test_no_message_id_a_webhook_message_with_a_poll(d, wait):
+    webhook, view = await d.webhook(), Clicks('ok')
+    poll = discord.Poll('question', datetime.timedelta(hours=1)).add_answer(text='answer')
+    await webhook.send(poll=poll, view=view, wait=wait)
+    (message_id,) = d.messages
+    assert poll.message is not None and poll.message.id == int(message_id)
+    await d.click(message_id)
+    assert view.clicks == ['ok']
+
+
+@pytest.mark.parametrize('end', ['before the send', 'during the send'])
+@on_fake_clock
+async def test_no_message_id_a_finished_view_is_not_stored(d, end):
+    webhook, view = await d.webhook(), Clicks('ok')
+    if end == 'before the send':
+        view.stop()
+        await webhook.send('menu', view=view)
+    else:
+        sending, gate = await d.held(webhook.send('menu', view=view))
+        view.stop()
+        gate.set()
+        await sending
+    assert len(d.messages) == 1 and not view.is_dispatching()
+    assert not d.anything_stored()
 
 
 # Known limits, and behavior that looks like a bug

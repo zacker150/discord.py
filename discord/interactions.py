@@ -779,7 +779,13 @@ class InteractionCallbackResponse(Generic[ClientT]):
         self._thinking: bool = interaction.get('response_message_loading', False)
         self._ephemeral: bool = interaction.get('response_message_ephemeral', False)
 
+        resource = data.get('resource')
+        message = None if resource is None else resource.get('message')
+
         self.message_id: Optional[int] = utils._get_as_snowflake(interaction, 'response_message_id')
+        if self.message_id is None and message is not None:
+            # Discord documents the field as optional
+            self.message_id = int(message['id'])
         if self.message_id is not None:
             self._parent._original_message_id = self.message_id
         elif self.type is InteractionResponseType.deferred_message_update and self._parent.message is not None:
@@ -789,11 +795,9 @@ class InteractionCallbackResponse(Generic[ClientT]):
 
         self.resource: Optional[InteractionCallbackResource] = None
 
-        resource = data.get('resource')
         if resource is not None:
             self.type = try_enum(InteractionResponseType, resource['type'])
 
-            message = resource.get('message')
             activity_instance = resource.get('activity_instance')
             if message is not None:
                 self.resource = InteractionMessage(

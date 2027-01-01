@@ -169,13 +169,15 @@ Give(v, buttons) ==
 UsedElsewhere(v, m) == \E o \in Msgs \ {m} : shown[o].view = v \/ \E x \in op[o] : x.view = v
 NoteUse(v, m) == shared' = [shared EXCEPT ![v] = @ \/ UsedElsewhere(v, m)]
 
-\* Messageable.send, ForumChannel.create_thread, Webhook.send, InteractionResponse.send_message.
-StartSend(m, v, buttons, isReply) ==
+\* Messageable.send, ForumChannel.create_thread, Webhook.send, InteractionResponse.send_message. `named`:
+\* the answer says which message it is. That of a webhook doesn't if the request didn't ask it to wait, and
+\* Discord calls the field of a response's answer optional.
+StartSend(m, v, buttons, isReply, named) ==
     /\ n < MaxSteps /\ n' = n + 1
     /\ ~Exists(m) /\ ~Busy(m) /\ ~ended[v]
     /\ Give(v, buttons)
     /\ op' = [op EXCEPT ![m] = {[phase |-> "sent", kind |-> "send", view |-> v, keys |-> buttons,
-                                 look |-> n + 1, guard |-> FALSE]}]
+                                 look |-> n + 1, guard |-> FALSE, named |-> named]}]
     /\ newest' = [newest EXCEPT ![m] = n + 1]
     /\ reply' = [reply EXCEPT ![m] = isReply]
     /\ NoteUse(v, m)
@@ -194,7 +196,7 @@ StartEdit(m, v, buttons, route) ==
     /\ LET guard == route = "guarded" \/ Fix("UnguardedEdit")
        IN  /\ synced' = IF guard THEN [synced EXCEPT ![m] = None] ELSE synced
            /\ op' = [op EXCEPT ![m] = @ \cup {[phase |-> "sent", kind |-> "edit", view |-> v, keys |-> buttons,
-                                               look |-> n + 1, guard |-> guard]}]
+                                               look |-> n + 1, guard |-> guard, named |-> TRUE]}]
     /\ newest' = [newest EXCEPT ![m] = n + 1]
     /\ UNCHANGED <<store, dynOn, pinned, listening, cacheKey, kept, appReg, ended, shown, reply, updates,
                    latest, last, applied, answered, faults>>
@@ -211,12 +213,13 @@ Apply(m, o) ==
                    reply, latest, last, newest, answered, shared, n, faults>>
 
 \* The answer arrives: `if view and not view.is_finished() and view.is_dispatchable(): store_view(...)`.
+\* Today, a view whose message isn't named is stored like one that Client.add_view added for all messages.
 Answer(m, o) ==
     /\ o \in op[m] /\ o.phase = "applied"
     /\ LET v == o.view
            others == \E x \in op[m] \ {o} : x.guard
        IN  IF v # None /\ ~ended[v] /\ items[v] # {}
-           THEN AddView(v, m, items[v], ~others \/ ~Fix("OverlappingEdits"))
+           THEN AddView(v, IF o.named THEN m ELSE NoMsg, items[v], ~others \/ ~Fix("OverlappingEdits"))
            ELSE UNCHANGED <<store, synced, dynOn, pinned, listening, cacheKey, kept>>
     /\ op' = [op EXCEPT ![m] = @ \ {o}]
     /\ last' = [last EXCEPT ![m] = "ok"]
@@ -282,7 +285,8 @@ OutsideEdit(m) ==
 
 Next ==
     \/ \E m \in Msgs :
-          \/ \E b \in Contents, v \in Views, r \in BOOLEAN : StartSend(m, v, b, r)
+          \/ \E b \in Contents, v \in Views, r \in BOOLEAN, named \in {TRUE, Fix("NoMessageId")} :
+                StartSend(m, v, b, r, named)
           \/ \E b \in Contents \cup {{}}, v \in Views \cup {None}, r \in {"guarded", "unguarded"} :
                 StartEdit(m, v, b, r)
           \/ \E o \in op[m] : Apply(m, o) \/ Answer(m, o) \/ Raise(m, o)

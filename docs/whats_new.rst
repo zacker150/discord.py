@@ -93,6 +93,12 @@ Views and modals:
   same ``custom_id`` stopped working.
 - Give each user their own modal if several have one with the same ``custom_id`` open. One
   user's submission could go to the modal of another.
+- Answer clicks on a :class:`ui.View` that :meth:`Webhook.send` sent without ``wait=True``
+  with that view. If two views had a button with the same ``custom_id``, clicks on the
+  older message went to the newer view.
+- Behavior change: :meth:`Webhook.send` waits until Discord has saved the message if its
+  view has buttons or menus, and raises :exc:`HTTPException` if Discord couldn't save it.
+  Without ``wait=True`` it still returns ``None``.
 - Forget all messages of a view when it ends, not only the last one.
 - Keep dynamic items when a view with them ends, if another view has them or they were
   added with :meth:`Client.add_dynamic_items`. They stopped working.
