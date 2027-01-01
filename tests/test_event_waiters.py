@@ -7,7 +7,12 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import gc
 import inspect
+import sys
+import threading
+import time
+import weakref
 
 import discord
 import pytest
@@ -238,3 +243,128 @@ async def test_wait_that_starts_inside_of_a_check(bot):
     bot.dispatch('ping', 2)
     assert await ends(late[0]) == 2
     assert not waiting.done()
+
+
+# EndedKept, NeverStarted: a wait is over, but the client still has its check
+
+
+class Payload:
+    """Something that a check refers to."""
+
+    def check(self, number):
+        return True
+
+
+@pytest.mark.parametrize('end', ['event', 'timeout', 'cancel', 'cancel at once', 'never awaited', 'error'])
+@with_bot
+async def test_check_is_freed_after_the_wait(bot, end):
+    def fails(number, payload):
+        raise ValueError
+
+    payload = Payload()
+    freed = weakref.ref(payload)
+    check = functools.partial(fails, payload=payload) if end == 'error' else payload.check
+    coroutine = bot.wait_for('PING', check=check, timeout=5 if end == 'timeout' else None)
+    del payload, check
+    if end == 'never awaited':
+        with pytest.warns(RuntimeWarning, match='never awaited'):
+            del coroutine
+    else:
+        task = asyncio.create_task(coroutine)
+        del coroutine
+        if end != 'cancel at once':
+            await settle()
+            assert freed()
+        if end in ('event', 'error'):
+            bot.dispatch('ping', 1)
+        elif end == 'timeout':
+            await asyncio.sleep(6)
+        else:
+            task.cancel()
+        await asyncio.wait([task])
+        if end == 'cancel at once':
+            del task  # It has the coroutine, which was never started
+        elif end == 'timeout':
+            assert type(task.exception()) is asyncio.TimeoutError
+        elif end == 'error':
+            assert type(task.exception()) is ValueError
+            del task  # The traceback has the check
+    await settle()
+    gc.collect()
+    assert freed() is None
+    assert not bot._listeners  # An app can have any number of event names
+
+
+def test_coroutine_that_is_dropped_after_its_loop(monkeypatch):
+    """Nothing can run in a closed loop any more. That is no error."""
+    bot = Bot()
+
+    async def main():
+        await bot._async_setup_hook()
+        return bot.wait_for('ping')
+
+    loop = asyncio.new_event_loop()
+    coroutine = loop.run_until_complete(main())
+    loop.close()
+    errors = []
+    monkeypatch.setattr(sys, 'unraisablehook', lambda error: errors.append(repr(error.exc_value)))
+    with pytest.warns(RuntimeWarning, match='never awaited'):
+        del coroutine
+        gc.collect()
+    assert errors == []
+
+
+def test_coroutine_that_is_dropped_in_another_thread():
+    """The garbage collector runs in any thread. The event loop sleeps, and has to wake up for it."""
+    bot = Bot()
+
+    async def main():
+        await bot._async_setup_hook()
+        loop, over = asyncio.get_running_loop(), asyncio.Event()
+        coroutines = [bot.wait_for('ping')]
+        [future] = bot._listeners['ping']
+        ended = threading.Event()
+        future.add_done_callback(lambda _: ended.set())
+
+        def drop():
+            time.sleep(0.1)  # Until the loop sleeps
+            coroutines.clear()
+            gc.collect()
+            woken.append(ended.wait(5))
+            loop.call_soon_threadsafe(over.set)
+
+        thread = threading.Thread(target=drop)
+        thread.start()
+        await over.wait()
+        thread.join()
+
+    woken = []
+    with pytest.warns(RuntimeWarning, match='never awaited'):
+        asyncio.run(main())
+    assert woken == [True]
+    assert not bot._listeners
+
+
+@with_bot
+async def test_waits_that_end_leave_the_others(bot):
+    tasks = [bot.wait(timeout=5 if number % 3 == 0 else None) for number in range(30)]
+    await settle()
+    for task in tasks[1::3]:
+        task.cancel()
+    await asyncio.sleep(6)
+    bot.dispatch('ping', 1)
+    assert [await ends(task) for task in tasks[2::3]] == [1] * 10
+    assert all(task.cancelled() for task in tasks[1::3])
+    assert {type(task.exception()) for task in tasks[::3]} == {asyncio.TimeoutError}
+
+
+@with_bot
+async def test_wait_across_a_reopening(bot):
+    """close() and clear() leave a wait alone, as before."""
+    waiting = bot.wait()
+    await settle()
+    await bot.close()
+    bot.clear()
+    async with bot:
+        bot.dispatch('ping', 1)
+        assert await ends(waiting) == 1

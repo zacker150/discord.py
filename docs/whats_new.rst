@@ -477,6 +477,9 @@ Waiting for events:
   forgotten, and the event handlers missed the event.
 - Behavior change: if a ``check`` calls :meth:`Client.wait_for`, the new call waits for
   the next event. It returned the event that was being checked, from before the call.
+- Forget a :meth:`Client.wait_for` when it is over. After a timeout or a cancellation,
+  the client kept it, with its ``check`` and everything that the ``check`` refers to,
+  until the same event came again.
 
 Connecting, reconnecting and closing:
 
