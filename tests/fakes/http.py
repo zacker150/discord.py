@@ -833,6 +833,7 @@ class FakeSession:
         self.rules = rules
         self.now = now or time.time
         self.headers = CIMultiDict(headers or {})
+        self.timeout = aiohttp.ClientTimeout()  # Only what a request asks for counts
         self.closed = False
         self._pending = set()
 

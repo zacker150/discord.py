@@ -224,8 +224,7 @@ class WebhookAdapter:
 
                 # See AsyncWebhookAdapter.request
                 except OSError as e:
-                    is_repeated = e.errno in (54, 10054) or (method != 'POST' and _is_connection_lost(e))
-                    if attempt == 4 or not is_repeated:
+                    if attempt == 4 or method == 'POST' or not _is_connection_lost(e):
                         raise
                     time.sleep(1 + attempt * 2)
 

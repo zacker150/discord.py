@@ -241,8 +241,9 @@ the library without these repeats.
 The same goes for the follow-ups of an interaction and for `Interaction.edit_original_response`, which use the same routes. The
 first response to an interaction is a POST.
 
-None of the PATCH and DELETE routes does more the second time: an edit sets the same values, and files of an edit are there once. Only
-a deletion finds nothing any more, so **`delete` and `delete_message` can raise `NotFound` although they worked.** The library
+None of the PATCH and DELETE routes does more the second time: an edit sets the same values, and files of an edit are there once. If
+another edit was made in between, the repeated one overwrites it. Only a deletion finds nothing any more, so **`delete` and
+`delete_message` can raise `NotFound` although they worked.** The library
 doesn't take that for a success, because it can also mean that the webhook is gone while its message is still there. A
 deletion after a 5xx ends in the same way, as before.
 
@@ -417,8 +418,9 @@ These remain with all fixes. Removing them would cost more than it gives.
 - **An event loop must allow weak references and be hashable.** The `CrossLoopLock` fix needs both. Every subclass of
   `asyncio.AbstractEventLoop` allows weak references, and is hashable unless it defines `__eq__` without `__hash__`. The
   loops of `asyncio`, `uvloop`, `winloop` and `rloop` work.
-- **Sync code never repeats a POST after a lost connection**, also not after errno 54 and 10054. `requests` puts the real error
-  two levels deep inside its own, so `e.errno` is `None`. That is the better behavior, and async code differs.
+- **Sync code never repeats a POST after a lost connection**, also not after errno 54 and 10054. That is the better behavior, and
+  async code differs. There was a check for these numbers, but it was never true: `requests` puts the real error two levels deep inside
+  its own, so `e.errno` is `None`.
 - **A signal handler that sends to the webhook just before the outer request starts to sleep** makes the outer one wait
   longer than needed. The window is between working out the delay and calling `time.sleep`. It never sends early.
 - **There is no order between threads.** When the limit resets, any waiting thread may send first. A thread can lose this race
