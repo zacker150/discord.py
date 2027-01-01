@@ -2,9 +2,9 @@
 
 The library keeps copies of messages, threads and scheduled events. The bot edits the real ones at Discord over HTTP.
 Discord answers each request with a *reply* on that connection, and tells every bot about each change with an *event* on
-another one, the gateway. Nothing says which of the two comes first, and neither has a version number. When it was measured, the
-event came first each time. So a reply that is older than the newest event is the normal case, not a rare one. Other people change
-the same things at the same time.
+another one, the gateway. Nothing says which of the two comes first, and neither has a version number. The event came first in
+117 of 120 measured edits, and the reply in the other 3. So both orders happen, and a reply that tells nothing new is the normal case.
+Other people change the same things at the same time.
 
 Two things can go wrong. A late reply can write an old value over a newer one. And an edit that is built from an old copy
 can undo another edit at Discord.
@@ -75,7 +75,8 @@ The cached copy of a pin or a list does need it. If the newest event isn't the l
 (`LimitOverlappingCalls`, `LimitListAnyOrder`), until something about the message or thread changes again. Nothing in the events or
 replies shows that they are in the wrong order. With `pin()` and `unpin()` at once, the last event was right in 22 of 24 tries, and so
 was the last reply, but not in the same ones. So neither can correct the other: some orders come out right that a library which
-believes the last reply gets wrong, and the other way round. A bot that waits for each of its pins before the next one avoids it, as far as its own changes go.
+believes the last reply gets wrong, and the other way round. In 3 of 16 tries with an unpin, an edit of the text and a pin at
+once, the last event was an old one too. A bot that waits for each of its pins before the next one avoids it, as far as its own changes go.
 
 ## Known limits
 
@@ -104,10 +105,10 @@ an `asyncio.Lock` belongs to one loop. Both still read the list first.
 
 | Assumption | If it is wrong | Checked with the real Discord |
 | --- | --- | --- |
-| The events of one message or thread keep the order of the changes, if the requests didn't overlap | `AssumptionEventOrder`: the cache can stay wrong. No rule without versions could help | Yes. One after another, the last event was right in 24 of 24 tries with pins and 16 of 16 with edits. With `pin()` and `unpin()` at once it was wrong in 2 of 24 |
+| The events of one message or thread keep the order of the changes, if the requests didn't overlap | `AssumptionEventOrder`: the cache can stay wrong. No rule without versions could help | Yes. One after another, the last event was right in 24 of 24 tries with pins and 16 of 16 with edits. With `pin()` and `unpin()` at once it was wrong in 2 of 24, and with an edit of the text too in 3 of 16 |
 | No event gets lost while the bot is connected | `AssumptionNoLoss` | No. After a lost connection Discord repeats the missed events |
-| A read right after the reply to an edit has that edit | `AssumptionFreshReads`: the next `add` can undo it | Yes, 6 of 6 for tags and 6 of 6 for messages |
-| The final result of a poll comes as an update of its message | `FinalIgnoredForGood`: the count stays approximate | Yes, 173 and 490 ms after the reply to the end of the poll |
+| A read right after the reply to an edit has that edit | `AssumptionFreshReads`: the next `add` can undo it | Yes, 24 of 24 for tags and 24 of 24 for messages |
+| The final result of a poll comes as an update of its message | `FinalIgnoredForGood`: the count stays approximate | Yes, 8 of 8, 140 to 1346 ms after the reply to the end of the poll |
 | No event tells the number of interested users, and a new scheduled event has none | `LimitInterestedAnyOrder` | Yes. The number is only in the reply to a GET that asks for it, and the creator isn't counted |
 
 ## The same pattern elsewhere

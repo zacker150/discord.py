@@ -269,19 +269,20 @@ wrong. **Fakes:** only MESSAGE_UPDATE has the microseconds. The reply to an edit
 
 **Documentation:** nothing about which comes first.
 
-**Discord:** the event came before the reply each time. Times as the library sees them:
+**Discord:** the event came first in 117 of 120 edits, and the reply in 3. Times as the library sees them:
 
-| Request | Event | Before the reply |
-|---|---|---|
-| Pin or unpin a message | MESSAGE_UPDATE | 16 of 16, by 6 to 136 ms |
-| Tags of a forum post | THREAD_UPDATE | 6 of 6, by 12 to 132 ms |
-| A new tag of a forum | CHANNEL_UPDATE | 2 of 2, by 9 and 68 ms |
-| Name of a scheduled event | GUILD_SCHEDULED_EVENT_UPDATE | 6 of 6, by 17 to 223 ms |
+| Request | Event | Event first | Reply first |
+|---|---|---|---|
+| Pin or unpin a message | MESSAGE_UPDATE | 62 of 64, by 6 to 389 ms | 2, by 1 and 9 ms |
+| Tags of a forum post | THREAD_UPDATE | 24 of 24, by 10 to 132 ms | - |
+| A new tag of a forum | CHANNEL_UPDATE | 8 of 8, by 9 to 68 ms | - |
+| Name of a scheduled event | GUILD_SCHEDULED_EVENT_UPDATE | 23 of 24, by 1 to 223 ms | 1, by 2 ms |
 
-A GET right after the reply had the change: 6 of 6 for tags, 6 of 6 for messages. Pinning a message that is pinned brings no event
-(2 of 2).
+A GET right after the reply had the change: 24 of 24 for tags, 24 of 24 for messages. Pinning a message that is pinned brings no event
+(8 of 8).
 
-**What it means:** a reply is often older than what the gateway has told already. It must not overwrite that blindly.
+**What it means:** both orders happen, even one edit at a time. Mostly, the gateway has told the change before the reply does, and can
+have told a newer one too. So a reply must not overwrite the copy blindly. And nothing may rely on the event being there already.
 [cached-edits](cached-edits/README.md) has the rules.
 
 ### The order of updates
@@ -295,11 +296,11 @@ last update can be an old one.
 |---|---|---|
 | Pin and unpin, one after the other | 24 of 24 | 24 of 24 |
 | Pin and unpin at once | 22 of 24 | 22 of 24, wrong in two other tries |
-| Unpin, edit and pin at once | 3 of 4 | not counted |
+| Unpin, edit and pin at once | 13 of 16 | not counted |
 | 4 edits of the text, one after the other | 16 of 16 | 16 of 16 |
-| 4 or 5 edits of the text at once | 58 of 58 | 58 of 58 |
+| 4 or 5 edits of the text at once | 64 of 64 | 58 of 58, not counted in the others |
 
-Among the edits of the text, those before the last one came in another order than their `edited_timestamp` in one of the two tries
+Among the edits of the text, those before the last one came in another order than their `edited_timestamp` in 6 of the 8 tries
 that compared it.
 
 **What it means:** neither the last event nor the last reply is always right, and a pin has no time or version that would tell. Send
@@ -309,12 +310,12 @@ changes of one message one after another if the cached copy has to be right.
 
 **Documentation:** the results may not be exact at first, `is_finalized` tells when they are.
 
-**Discord**, after a request that ended a poll without votes, 2 of 2:
+**Discord**, after a request that ended a poll without votes, 8 of 8:
 
-1. MESSAGE_UPDATE without `results`, 41 and 161 ms before the reply.
+1. MESSAGE_UPDATE without `results`, 26 to 161 ms before the reply.
 2. The reply, with `is_finalized: false` and an empty `answer_counts`.
-3. MESSAGE_UPDATE with `is_finalized: true`, 173 and 490 ms after the reply. It lists each answer, with a `count` of 0.
-4. MESSAGE_CREATE of type 46 with the result, 44 and 215 ms later. Its embed had `poll_question_text`, `total_votes` and
+3. MESSAGE_UPDATE with `is_finalized: true`, 140 to 1346 ms after the reply. It lists each answer, with a `count` of 0.
+4. MESSAGE_CREATE of type 46 with the result, 35 to 551 ms later. Its embed had `poll_question_text`, `total_votes` and
    `victor_answer_votes`, and no winner.
 
 ### Interested users of a scheduled event
@@ -322,7 +323,7 @@ changes of one message one after another if the cached copy has to be right.
 **Documentation:** `user_count` is optional, and `with_user_count` asks for it in a GET.
 
 **Discord:** only that GET has it. It is missing in GUILD_CREATE, in GUILD_SCHEDULED_EVENT_CREATE and _UPDATE, and in the reply to an
-edit. The creator isn't counted, and brings no GUILD_SCHEDULED_EVENT_USER_ADD (2 of 2). So a bot can only count the users of scheduled
+edit. The creator isn't counted, and brings no GUILD_SCHEDULED_EVENT_USER_ADD (8 of 8). So a bot can only count the users of scheduled
 events that were created while it was connected.
 
 ### The order of messages

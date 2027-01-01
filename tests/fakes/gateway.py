@@ -1183,9 +1183,10 @@ class Server:
 
         Requests must arrive on the loop of the connections. The docs don't say whether an event or the
         response to its request comes first. For a sent message the event came first, 12 to 614 ms earlier
-        (30 of 30), so the HTTP fake waits with its reply until the bots have read the events. Other requests were
-        not measured, and are treated the same. For the other order hold the event with
-        Plan(hold={'MESSAGE_CREATE'}), and call release() on the wire after the reply.
+        (30 of 30), and for an edit nearly always (117 of 120). So the HTTP fake waits with its reply until
+        the bots have read the events. Other requests were not measured, and are treated the same. For the
+        other order hold the event with Plan(hold={'MESSAGE_CREATE'}), and call release() on the wire after
+        the reply.
 
         So a message in the store doesn't mean that the bot's send() has returned. With event_first=False the reply
         doesn't wait. Then either can come first.
