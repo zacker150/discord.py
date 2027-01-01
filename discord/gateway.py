@@ -72,9 +72,6 @@ except ImportError:
 
 _log = logging.getLogger(__name__)
 
-# What a send raises once the connection is over. aiohttp before 3.10.6 raises the other one
-ClientConnectionResetError = getattr(aiohttp, 'ClientConnectionResetError', ConnectionResetError)
-
 __all__ = (
     'DiscordWebSocket',
     'KeepAliveHandler',
@@ -354,7 +351,7 @@ class PresenceRatelimiter:
         self.closed = False
 
     def _closed_error(self) -> ConnectionResetError:
-        return ClientConnectionResetError('The connection was closed before the presence could be sent')
+        return aiohttp.ClientConnectionResetError('The connection was closed before the presence could be sent')
 
     def _interrupt(self) -> None:
         if self._sending is not None:
