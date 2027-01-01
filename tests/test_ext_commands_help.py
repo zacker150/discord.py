@@ -1116,6 +1116,22 @@ async def test_commands_that_are_used_while_help_waits_have_their_cooldown():
 
 
 @pytest.mark.asyncio
+async def test_cooldowns_count_again_after_help_in_the_same_task():
+    async with with_slash_commands() as bot:
+        add_ping(bot, app_commands.checks.cooldown(1, 60))
+
+        @bot.hybrid_command()
+        async def both(ctx):
+            await ctx.send_help()
+            ping = bot.get_command('ping')
+            bot.happened.append(await ping.can_run(ctx))
+            await ping.can_run(ctx)
+
+        await slash(bot, 'both')
+        assert bot.happened == [['both', 'manual', 'ping'], True, app_commands.CommandOnCooldown]
+
+
+@pytest.mark.asyncio
 async def test_help_lists_text_commands_during_their_cooldown():
     async with with_slash_commands() as bot:
         add_ping(bot, commands.cooldown(1, 60, commands.BucketType.user))
