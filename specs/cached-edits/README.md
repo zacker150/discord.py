@@ -2,7 +2,8 @@
 
 The library keeps copies of messages, threads and scheduled events. The bot edits the real ones at Discord over HTTP.
 Discord answers each request with a *reply* on that connection, and tells every bot about each change with an *event* on
-another one, the gateway. Nothing says which of the two comes first, and neither has a version number. Other people change
+another one, the gateway. Nothing says which of the two comes first, and neither has a version number. When it was measured, the
+event came first each time. So a reply that is older than the newest event is the normal case, not a rare one. Other people change
 the same things at the same time.
 
 Two things can go wrong. A late reply can write an old value over a newer one. And an edit that is built from an old copy
@@ -12,10 +13,11 @@ can undo another edit at Discord.
 
 | | Promise | Not promised |
 | --- | --- | --- |
-| One value with updates, like `Message.pinned` | When all replies and events have arrived, the cached value is right. After `await message.pin()` it shows the pin, if nobody else changes it and the events of earlier changes have arrived. | That the value never goes back for a moment. An old event can arrive after the reply, until the next one corrects it. |
+| One value with updates, like `Message.pinned` | When all replies and events have arrived, the cached value is right, unless two changes overlapped and their events changed places. After `await message.pin()` it shows the pin, if nobody else changes it and the events of earlier changes have arrived. | That the value never goes back for a moment. An old event can arrive after the reply, until the next one corrects it. |
 | One value without updates, on a message that was fetched or sent | It shows the bot's own last call, if the calls don't overlap. | Changes by others. |
 | A list that can only be replaced, like tags and files | `add` and `remove` undo no earlier call of this bot, and nothing that others did before the call. | What others do between the library's read and its edit, usually a fraction of a second. Discord has no "replace only if unchanged". |
-| The number of votes, and of interested users | The final result of a poll is exact and stays. Interested users are counted exactly once Discord has told a number. | Votes while the poll runs are approximate. |
+| The number of votes | The final result of a poll is exact and stays, in whatever order the events come. | Votes while the poll runs are approximate. |
+| The number of interested users | It is exact for scheduled events that were created while the bot was connected. | For older ones it is 0, because no event has the number. Only a fetch tells it. |
 
 ## The models
 
@@ -57,6 +59,22 @@ The constant `Fixed` lists the bugs that are treated as fixed. The configs endin
 | An answer that the result doesn't list has no votes | Keep its count | `CarelessUnlistedKept` |
 | The number of interested users changes only if it was told once | Count from 0 | `CarelessGuessUnknown` |
 
+## If events change places
+
+Discord sends the events of two requests that overlap in either order. Requests overlap if the second one starts before the first one
+has its reply. They can come from the bot, or one of them from somebody else. These properties need no order at all:
+
+| Config | What holds with events in any order |
+| --- | --- |
+| `ListEditAnyOrder`, `ListEditReplaceAnyOrder` | No edit of a list undoes what it doesn't mention. `add` and `remove` read the list from Discord, so events don't matter for them. |
+| `PollCountAnyOrder` | The cached poll gets its exact final result, and keeps it. |
+| `InterestedAnyOrder` | The number of interested users is right in the end. The events only say "one more" or "one less". |
+
+The cached copy of a pin or a list does need it. If the newest event isn't the last one, an old value stays in the cache
+(`LimitOverlappingCalls`, `LimitListAnyOrder`), until something about the message or thread changes again. Nothing in the events or
+replies shows that they are in the wrong order, and in some cases the last reply was the wrong one instead. So the library can't
+correct it. A bot that waits for each of its pins before the next one avoids it, as far as its own changes go.
+
 ## Known limits
 
 | Config | What can still happen |
@@ -66,6 +84,10 @@ The constant `Fixed` lists the bugs that are treated as fixed. The configs endin
 | `LimitShownAfterCall` | The same, if somebody else changes it. |
 | `LimitNoEventsOverlap` | Two overlapping `pin()` and `unpin()` calls on a message without updates: the last reply wins. |
 | `LimitOthersDuringCall` | What others change between the read and the edit of a list is undone. |
+| `LimitOverlappingCalls` | `pin()` and `unpin()` of one message at once: their events can change places, and the cache keeps the older value. |
+| `LimitShownAnyOrder` | The same with somebody else's change: `pinned` can be wrong right after `pin()`. |
+| `LimitListAnyOrder` | The same for the cached tags. The tags at Discord are right. |
+| `LimitInterestedAnyOrder` | If Discord told the number in updates, it could be wrong after events that changed places. It doesn't. |
 | `LimitAbandoned` | A call that is cancelled during its request gives up its turn, but Discord can still carry out the request later. |
 | `LimitSetsDontWait` | A call that replaces the whole list takes turns with `add` and `remove` for tags. `Message.edit(attachments=...)` doesn't, so it can be undone by an `add_files` at the same moment. |
 | `LimitRunningCount` | Votes of a running poll are miscounted if votes and updates of the message change places. The final result corrects it. |
@@ -77,10 +99,11 @@ and uses the one of the message object, as before. Calls on a `SyncWebhookMessag
 
 | Assumption | If it is wrong | Checked with the real Discord |
 | --- | --- | --- |
-| The events of one message or thread keep the order of the changes | `AssumptionEventOrder`: the cache can stay wrong. No rule without versions could help | Not yet |
+| The events of one message or thread keep the order of the changes, if the requests didn't overlap | `AssumptionEventOrder`: the cache can stay wrong. No rule without versions could help | Yes. One after another, the last event was right in 24 of 24 tries with pins and 16 of 16 with edits. With `pin()` and `unpin()` at once it was wrong in 2 of 24 |
 | No event gets lost while the bot is connected | `AssumptionNoLoss` | No. After a lost connection Discord repeats the missed events |
-| A read right after the reply to an edit has that edit | `AssumptionFreshReads`: the next `add` can undo it | Not yet |
-| The final result of a poll comes as an update of its message | `FinalIgnoredForGood`: the count stays approximate | Not yet |
+| A read right after the reply to an edit has that edit | `AssumptionFreshReads`: the next `add` can undo it | Yes, 6 of 6 for tags and 6 of 6 for messages |
+| The final result of a poll comes as an update of its message | `FinalIgnoredForGood`: the count stays approximate | Yes, 173 and 490 ms after the reply to the end of the poll |
+| No event tells the number of interested users, and a new scheduled event has none | `LimitInterestedAnyOrder` | Yes. The number is only in the reply to a GET that asks for it, and the creator isn't counted |
 
 ## The same pattern elsewhere
 
@@ -123,7 +146,8 @@ python run_all.py "java -cp tla2tools.jar tlc2.TLC -workers 4"   # all, compared
 ```
 
 With names of configs at the end, it runs only those. These must find no error. The others must find the violation that
-`run_all.py` lists, and take a few seconds each.
+`run_all.py` lists, and take a few seconds each. The numbers in the table of assumptions are in
+[`discord-behaviour.md`](../discord-behaviour.md#the-order-of-updates).
 
 | Config | Distinct states | Time |
 | --- | --- | --- |
@@ -134,6 +158,10 @@ With names of configs at the end, it runs only those. These must find no error. 
 | `ListEdit` | 42,473 | 18 s |
 | `ListEditReplace` | 44,235 | 18 s |
 | `ListEditLarge` | 1,366,895 | 15 s |
+| `ListEditAnyOrder` | 121,649 | 46 s |
+| `ListEditReplaceAnyOrder` | 119,919 | 46 s |
 | `PollCount` | 15,368 | 4 s |
+| `PollCountAnyOrder` | 27,968 | 5 s |
 | `PollCountInOrder` | 113,943 | 4 s |
 | `Interested` | 23,832 | 3 s |
+| `InterestedAnyOrder` | 15,504 | 3 s |

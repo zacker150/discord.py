@@ -9,7 +9,8 @@ Discord, for authors of the test fakes in `tests/fakes`, and for the design of t
   the same day, [the order of messages](#the-order-of-messages), [`compress: true`](#close-codes-and-payloads), what happens to
   [a client that goes quiet](#close-codes-and-payloads), [SPEAKING](#7-the-last-speaking-decides-which-audio-is-heard) and
   [a new session while the old one is in a call](#when-the-gateway-session-ends) on 2026-12-31, and
-  [embed images, pictures and files in components](#rest) on 2027-01-01 (UTC). The scripts don't cover the last six. API v10 and
+  [embed images, pictures and files in components](#rest) and
+  [edits and their events](#an-edit-and-its-reply) on 2027-01-01 (UTC). The scripts don't cover the last seven. API v10 and
   gateway v10 unless the text says otherwise. Limits can differ between bots and change at any time.
 - **Library** and **fakes** mean `discord/` and `tests/fakes` next to this file. [The fakes](#the-fakes) lists where the fakes do
   something else.
@@ -263,6 +264,68 @@ differ was not looked at.
 
 **What it means:** cut both times off after the milliseconds before comparing them. Rounding, or allowing a small difference, is
 wrong. **Fakes:** only MESSAGE_UPDATE has the microseconds. The reply to an edit was not measured and has milliseconds there.
+
+### An edit and its reply
+
+**Documentation:** nothing about which comes first.
+
+**Discord:** the event came before the reply each time. Times as the library sees them:
+
+| Request | Event | Before the reply |
+|---|---|---|
+| Pin or unpin a message | MESSAGE_UPDATE | 16 of 16, by 6 to 136 ms |
+| Tags of a forum post | THREAD_UPDATE | 6 of 6, by 12 to 132 ms |
+| A new tag of a forum | CHANNEL_UPDATE | 2 of 2, by 9 and 68 ms |
+| Name of a scheduled event | GUILD_SCHEDULED_EVENT_UPDATE | 6 of 6, by 17 to 223 ms |
+
+A GET right after the reply had the change: 6 of 6 for tags, 6 of 6 for messages. Pinning a message that is pinned brings no event
+(2 of 2).
+
+**What it means:** a reply is often older than what the gateway has told already. It must not overwrite that blindly.
+[cached-edits](cached-edits/README.md) has the rules.
+
+### The order of updates
+
+**Documentation:** nothing about changes of one message that happen at the same moment.
+
+**Discord:** the updates of one message keep their order if each request waits for the reply to the one before. If they overlap, the
+last update can be an old one.
+
+| Requests for one message | The last event was the newest state | The last reply was |
+|---|---|---|
+| Pin and unpin, one after the other | 24 of 24 | 24 of 24 |
+| Pin and unpin at once | 22 of 24 | 22 of 24, wrong in two other tries |
+| Unpin, edit and pin at once | 3 of 4 | not counted |
+| 4 edits of the text, one after the other | 16 of 16 | 16 of 16 |
+| 4 or 5 edits of the text at once | 58 of 58 | 58 of 58 |
+
+Among the edits of the text, those before the last one came in another order than their `edited_timestamp` in one of the two tries
+that compared it.
+
+An `edited_timestamp` doesn't show whether an event and a GET have the same edit, unless both are [cut off](#the-time-of-an-edit).
+
+**What it means:** neither the last event nor the last reply is always right, and a pin has no time or version that would tell. Send
+changes of one message one after another if the cached copy has to be right.
+
+### The end of a poll
+
+**Documentation:** the results may not be exact at first, `is_finalized` tells when they are.
+
+**Discord**, after a request that ended a poll without votes, 2 of 2:
+
+1. MESSAGE_UPDATE without `results`, 41 and 161 ms before the reply.
+2. The reply, with `is_finalized: false` and an empty `answer_counts`.
+3. MESSAGE_UPDATE with `is_finalized: true`, 173 and 490 ms after the reply. It lists each answer, with a `count` of 0.
+4. MESSAGE_CREATE of type 46 with the result, 44 and 215 ms later. Its embed had `poll_question_text`, `total_votes` and
+   `victor_answer_votes`, and no winner.
+
+### Interested users of a scheduled event
+
+**Documentation:** `user_count` is optional, and `with_user_count` asks for it in a GET.
+
+**Discord:** only that GET has it. It is missing in GUILD_CREATE, in GUILD_SCHEDULED_EVENT_CREATE and _UPDATE, and in the reply to an
+edit. The creator isn't counted, and brings no GUILD_SCHEDULED_EVENT_USER_ADD (2 of 2). So a bot can only count the users of scheduled
+events that were created while it was connected.
 
 ### The order of messages
 
@@ -540,6 +603,7 @@ The voice fake closes with 4022 after a move or leave. A test that has somebody 
 - Which error does a follow-up before the first response get?
 - Which bucket do interaction tokens have, and do they really not count for the global limit?
 - Does an interaction response accept null `content`? Does an optional text input accept an empty text?
+- Does GUILD_SCHEDULED_EVENT_USER_ADD or _REMOVE come for each user who joins or leaves the interested users?
 - Does a button work when its message is deleted in between? Do two quick clicks arrive in order?
 
 **Can't be measured fairly**
@@ -552,7 +616,7 @@ The voice fake closes with 4022 after a move or leave. A test that has somebody 
   servers or members.
 - A voice server that fails, a server event without an endpoint, a call without DAVE: a bot can't cause them.
 - Events that come twice or late: the docs allow them, but none showed up. Only [messages](#the-order-of-messages) came in another
-  order.
+  order, and [updates of requests that overlap](#the-order-of-updates).
 
 ## Measuring again
 

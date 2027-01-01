@@ -50,6 +50,7 @@ with liveness properties follows.
 | Model | System | Files | Main properties | Largest configs without an error |
 |---|---|---|---|---|
 | [audio-player](audio-player/README.md) | Playing audio in a call: the player thread, `play`, `stop`, `pause`, `resume`, a new `source`, and the `ffmpeg` process with its helper threads | `player.py`, `voice_client.py` | Never: two players send at once (`OneSender`), old audio comes after new (`NoStaleFrame`), nothing can stop a player (`NoOrphan`).<br>In the end: a stopped player ends (`StopEnds`), every call returns (`CallsReturn`), no process is left (`NothingLeft`). | `LargeMixed`: 16,221,789, safety.<br>`AudioPlayer`: 332,334.<br>`FFmpegLarge`: 253,040 |
+| [cached-edits](cached-edits/README.md) | What the library remembers about messages, threads, polls and scheduled events that the bot edits, while replies and events come in different orders | `message.py`, `threads.py`, `channel.py`, `poll.py`, `scheduled_event.py`, `interactions.py`, `webhook/async_.py`, `webhook/sync.py`, `utils.py`, `state.py` | Never: an edit undoes an earlier one that it doesn't mention (`OwnEditsKept`, `OthersKept`), a finished poll changes (`StaysFinal`).<br>In the end: the copy is right (`Settles`, `Converges`), a poll has its exact result (`GetsResult`), every call gets its turn (`EveryCallEnds`). | `OneValueLarge`: 11,698,716, safety.<br>`ListEditAnyOrder`: 121,649.<br>`OneValue`: 37,886 |
 | [command-concurrency](command-concurrency/README.md) | Limits on commands: how many uses run at once, and how often one may be used | `ext/commands/cooldowns.py`, `ext/commands/core.py`, `ext/commands/hybrid.py`, `app_commands/checks.py` | Never: too many uses run (`LimitRespected`, `CooldownRespected`), or one is refused without a reason (`RefusedOnlyWhenFull`, `RefusedForAReason`).<br>In the end: every use ends (`EveryInvocationEnds`) or is decided (`EveryMessageDecided`). | `CooldownDynamic`: 417,768.<br>`FourTasks`: 113,760 |
 | [command-translator](command-translator/README.md) | Replacing the translator of a bot's slash commands, which is the bot's own code, while commands are uploaded or the client closes | `app_commands/tree.py`, `app_commands/commands.py`, `state.py`, `client.py` | Never: an unloaded translator is in use (`InstalledIsLoaded`), one is unloaded twice (`UnloadedOnce`) or never (`NothingLost`, `CloseLeavesNothing`), an older call wins (`NewestDecides`), an upload mixes two (`SyncIsWhole`).<br>In the end: `close()`, `set_translator()` and `sync()` return (`CloseReturns`, `CallsReturn`, `SyncReturns`). | `TwoSyncs`: 5,639,759, safety.<br>`MoreTranslators`: 492,858.<br>`Sync`: 190,180, with `sync()` |
 | [command-update](command-update/README.md) | Changing a command while the bot runs, with `Command.update`: what stays, and what the bot tells Discord | `ext/commands/core.py`, `ext/commands/hybrid.py`, `ext/commands/cog.py` | Never: something that was set before is lost (`NothingLost`), text and slash commands have different subcommands (`TextAndSlashAgree`), Discord gets an old description (`DiscordGetsIt`), a refused update changes something (`RefusedChangesNothing`). | `Settings`: 36,016, safety |
@@ -132,9 +133,9 @@ It ends with `No error has been found` and 5,970 distinct states. Useful options
 If a property fails, TLC prints the steps that lead there. It stops at the first failure, so the number of states then varies from
 run to run.
 
-**All configs of a model.** Nine folders have a script that runs them one after another and compares each with the expected result:
-command-concurrency, command-translator, command-update, event-waiters, gateway-client, help-command, interaction-response,
-ready-chunking and view-store.
+**All configs of a model.** Ten folders have a script that runs them one after another and compares each with the expected result:
+cached-edits, command-concurrency, command-translator, command-update, event-waiters, gateway-client, help-command,
+interaction-response, ready-chunking and view-store.
 
 ```sh
 cd specs/gateway-client
@@ -180,7 +181,7 @@ table of the code that each step stands for, under "What is modeled".
 | `app_commands/checks.py` | command-concurrency |
 | `app_commands/commands.py` | command-translator |
 | `app_commands/tree.py` | command-translator, extension-lifecycle, interaction-response |
-| `channel.py` | view-store |
+| `channel.py` | cached-edits, view-store |
 | `client.py` | command-translator, event-waiters, gateway-client, ready-chunking, shard-supervisor, view-store, voice-client-api |
 | `errors.py` | webhook-ratelimit |
 | `ext/commands/bot.py` | event-waiters, extension-lifecycle, gateway-client, help-command |
@@ -193,18 +194,21 @@ table of the code that each step stands for, under "What is modeled".
 | `ext/tasks/__init__.py` | tasks-loop |
 | `gateway.py` | dave-session, event-waiters, gateway-client, gateway-limiter, socket-reader |
 | `http.py` | gateway-client, http-ratelimit |
-| `interactions.py` | interaction-response, view-store |
-| `message.py` | view-store |
+| `interactions.py` | cached-edits, interaction-response, view-store |
+| `message.py` | cached-edits, view-store |
 | `player.py` | audio-player |
+| `poll.py` | cached-edits |
+| `scheduled_event.py` | cached-edits |
 | `shard.py` | ready-chunking, shard-supervisor |
-| `state.py` | command-translator, ready-chunking, view-store, voice-client-api |
+| `state.py` | cached-edits, command-translator, ready-chunking, view-store, voice-client-api |
+| `threads.py` | cached-edits |
 | `ui/modal.py` | view-store |
 | `ui/view.py` | view-store |
-| `utils.py` | http-ratelimit, webhook-ratelimit |
+| `utils.py` | cached-edits, http-ratelimit, webhook-ratelimit |
 | `voice_client.py` | audio-player, dave-session, voice-client-api |
 | `voice_state.py` | dave-session, socket-reader, voice-client-api |
-| `webhook/async_.py` | interaction-response, view-store, webhook-ratelimit |
-| `webhook/sync.py` | webhook-ratelimit |
+| `webhook/async_.py` | cached-edits, interaction-response, view-store, webhook-ratelimit |
+| `webhook/sync.py` | cached-edits, webhook-ratelimit |
 
 A model needs a change if the code now does something else between two points where another task or thread can run: a new `await`, a
 moved assignment, another order of two steps. The model then gets the same steps, and its configs run again. A bug fix gets a name
@@ -242,4 +246,4 @@ Gaps in one area:
 | Background loops | Time zones, daylight saving time, and calls from other threads. |
 
 No model covers the rest of the library, such as the arguments and converters of commands, what an upload of slash commands
-contains, permissions, and the cache of messages, users and roles.
+contains, permissions, and what else is in the cache, such as users, members and roles.
