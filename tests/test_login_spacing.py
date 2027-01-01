@@ -159,14 +159,14 @@ def test_second_event_loop():
     """A client can be started again with another asyncio.run()."""
     client = None
 
-    async def two_logins():
+    async def three_logins():  # The third one waits for the lock
         nonlocal client
         client = await set_up(client)
-        await asyncio.gather(client.before_identify_hook(0), client.before_identify_hook(1))
+        await asyncio.gather(*map(client.before_identify_hook, range(3)))
         return asyncio.get_running_loop().time()
 
-    assert run(two_logins()) == 10.5
-    assert run(two_logins(), start=12) == 12 + 10.5
+    assert run(three_logins()) == 16
+    assert run(three_logins(), start=17) == 17 + 16
 
 
 async def schedule(calls):
