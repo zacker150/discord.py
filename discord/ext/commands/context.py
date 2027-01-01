@@ -592,8 +592,8 @@ class Context(discord.abc.Messageable, Generic[BotT]):
         Any
             The result of the help command, if any.
         """
-        from .core import Command, Group, wrap_callback
-        from .errors import CommandError
+        from .core import Command, Group
+        from .errors import CommandError, CommandInvokeError
 
         bot = self.bot
         cmd = bot.help_command
@@ -606,41 +606,41 @@ class Context(discord.abc.Messageable, Generic[BotT]):
 
         if len(args) == 0:
             await cmd.prepare_help_command(self, None)
-            mapping = cmd.get_bot_mapping()
-            injected = wrap_callback(cmd.send_bot_help)
-            try:
-                return await injected(mapping)
-            except CommandError as e:
-                await cmd.on_help_command_error(self, e)
+            entity = cmd.get_bot_mapping()
+            send = cmd.send_bot_help
+        else:
+            entity = args[0]
+            if isinstance(entity, str):
+                entity = bot.get_cog(entity) or bot.get_command(entity)
+
+            if entity is None:
                 return None
 
-        entity = args[0]
-        if isinstance(entity, str):
-            entity = bot.get_cog(entity) or bot.get_command(entity)
+            try:
+                entity.qualified_name
+            except AttributeError:
+                # if we're here then it's not a cog, group, or command.
+                return None
 
-        if entity is None:
-            return None
+            await cmd.prepare_help_command(self, entity.qualified_name)
 
-        try:
-            entity.qualified_name
-        except AttributeError:
-            # if we're here then it's not a cog, group, or command.
-            return None
-
-        await cmd.prepare_help_command(self, entity.qualified_name)
-
-        try:
             if is_cog(entity):
-                injected = wrap_callback(cmd.send_cog_help)
-                return await injected(entity)
+                send = cmd.send_cog_help
             elif isinstance(entity, Group):
-                injected = wrap_callback(cmd.send_group_help)
-                return await injected(entity)
+                send = cmd.send_group_help
             elif isinstance(entity, Command):
-                injected = wrap_callback(cmd.send_command_help)
-                return await injected(entity)
+                send = cmd.send_command_help
             else:
                 return None
+
+        try:
+            # Not with wrap_callback, since that hides from the caller that its task was cancelled
+            try:
+                return await send(entity)  # type: ignore # send is the one for this entity
+            except CommandError:
+                raise
+            except Exception as exc:
+                raise CommandInvokeError(exc) from exc
         except CommandError as e:
             await cmd.on_help_command_error(self, e)
 
