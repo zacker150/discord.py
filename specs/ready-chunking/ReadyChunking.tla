@@ -23,6 +23,7 @@ CONSTANTS
     CanClose,       \* Whether Client.close() may be called.
     CanReopen,      \* Whether Client.clear() may follow it, and new logins.
     CanEnd,         \* Whether connect() may end before that: a fatal close code, or run() cancels it on Ctrl+C.
+    CanStop,        \* Whether the bot may disconnect a shard, and connect it again.
     Hooks,          \* The Callers whose call a cleanup waits for: cog_unload in Bot.close(), or Translator.unload in Client.close().
     OldPython,      \* Python 3.8 to 3.11, where asyncio.wait_for can ignore a cancellation.
     CacheCallers,   \* The Callers that pass cache=True while the member cache is off. Usually {}, which skips this part.
@@ -36,7 +37,7 @@ Interchangeable == Permutations(Callers)
 
 AllBugs == {"TaskRef", "GatherCancel", "LateGuild", "SendKillsReady", "SendKillsEvent", "WrongEvent", "Phantom",
             "ShardClear", "OwnedSend", "LostWakeup", "NoAnswer", "Evicted", "QueryLeak", "Closing", "CacheIgnored",
-            "SwallowedCancel", "QueuesKept", "CloseWaits", "ReaderGone"}
+            "SwallowedCancel", "QueuesKept", "CloseWaits", "ReaderGone", "StoppedShard"}
 ASSUME Fixed \subseteq AllBugs
 ASSUME Sharded \/ Cardinality(Shards) = 1
 
@@ -259,7 +260,9 @@ ReadyEvent(s, L) ==
         newq  == ~Sharded \/ curq[s] = 0 \/ Is("WrongEvent")  \* The sharded state reuses a queue that is still there.
         full  == Sharded /\ \A t \in Shards : tasks[t] # 0
     IN
-    /\ ~closed /\ nready < MaxReady /\ L \subseteq mine /\ conn[s] \in {"up", "dead"} /\ ~over
+    /\ ~closed /\ nready < MaxReady /\ L \subseteq mine
+    /\ \/ conn[s] \in {"up", "dead"} /\ ~over
+       \/ conn[s] = "shut" /\ CanStop /\ ~closing    \* The bot has called ShardInfo.connect().
     /\ conn' = [conn EXCEPT ![s] = "up"]
     /\ nready' = n
     /\ latest' = [latest EXCEPT ![s] = n]
@@ -388,6 +391,17 @@ Resumed(s) ==
     /\ req' = SendAgain(req, {g \in Guilds : ShardOf[g] = s})
     /\ UNCHANGED <<srv, cache, nready, latest, queue, curq, rt, rtasks, agg, rtask, ev, user, ready, closing,
                    closed, reopened, changes, lacks, faults, uncached, owed, shown, bad, ending, over>>
+
+\* ShardInfo.disconnect(). Only the bot connects this shard again.
+\* Fix "StoppedShard": its requests end.
+ShardStops(s) ==
+    LET K == IF Is("StoppedShard") THEN KeysOf({g \in Guilds : ShardOf[g] = s}) ELSE {} IN
+    /\ CanStop /\ Sharded /\ ~closing /\ latest[s] # 0 /\ conn[s] = "up"
+    /\ conn' = [conn EXCEPT ![s] = "shut"]
+    /\ req' = [k \in Keys |-> IF k \in K THEN "none" ELSE req[k]]
+    /\ rt' = EndRt(rt, K, "ok") /\ ev' = EndEv(ev, K, "ok") /\ user' = EndUser(user, K, "ok")
+    /\ UNCHANGED <<srv, cache, nready, latest, queue, curq, rtasks, agg, rtask, ready, closing, closed, reopened, changes,
+                   lacks, faults, uncached, owed, shown, bad, ending, over>>
 
 \* connect() ends, and then Bot.close() or Client.close() follows. Without shards, either the connection was closed with a
 \* fatal code, or run() has cancelled the only reader. A shard has a reader of its own, which goes on. Only F have a fatal code.
@@ -745,6 +759,7 @@ UserCode ==
     \/ \E c \in Users : UserStops(c)
     \/ BotCloseStarts \/ CloseStarts \/ Reopen
     \/ \E F \in SUBSET Shards : GatewayEnds(F)
+    \/ \E s \in Shards : ShardStops(s)
 
 \* What happens by itself: the library's own tasks and timers, and sends, which succeed or raise.
 Library ==
@@ -826,7 +841,7 @@ CallsEnd == \A c \in Users : Waiting(c) ~> ~Waiting(c)
 
 \* If the library asked for the members of a guild, they arrive, unless the guild goes away. The guild may have been
 \* announced before that, because the library waits only for some time.
-Lacks(g) == lacks[g] # {} /\ srv[g] = "up" /\ ~closing /\ ~over
+Lacks(g) == lacks[g] # {} /\ srv[g] = "up" /\ ~closing /\ ~over /\ conn[ShardOf[g]] # "shut"
 MembersArrive == \A g \in Guilds : Lacks(g) ~> ~Lacks(g)
 
 \* close() ends, although it waits for cleanups that wait for members. One in cog_unload may still wait as long as the guild is

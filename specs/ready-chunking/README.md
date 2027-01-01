@@ -6,7 +6,7 @@ model checker, tries every order in which Discord, the library's tasks and the b
 The model finds 16 bugs in the library at commit `6a4a72e4`. Each was reproduced with the real library. With the fixes
 described [below](#fixes), TLC finds no error within the limits listed under [Results](#results).
 
-Three more came up later: `QueuesKept`, `CloseWaits` and `ReaderGone`. The library here has all of these fixes.
+Four more came up later: `QueuesKept`, `CloseWaits`, `ReaderGone` and `StoppedShard`. The library here has all of these fixes.
 
 ## How it works
 
@@ -38,6 +38,7 @@ One module, `ReadyChunking.tla`, covers `ConnectionState` (`Sharded = FALSE`) an
 | `CloseStarts`, `CloseEnds`, `Reopen` | `Client.close()` and `AutoShardedClient.close()`, which wait until the sockets are closed, then `Client.clear()` |
 | `BotCloseStarts`, `CogsUnloaded` | `Bot.close()`, which unloads the cogs before it calls `Client.close()` |
 | `GatewayEnds`, `LossNoticed` | `connect()` ends, by a fatal close code or because `run()` cancels it on Ctrl+C. Shards are still read until they lose their connection, but not connected again |
+| `ShardStops` | `ShardInfo.disconnect()`. A `ReadyEvent` of that shard then means that the bot has connected it again |
 
 The callers in `Hooks` are calls of `chunk()` that a cleanup waits for: `cog_unload` during `Bot.close()`, or
 `Translator.unload` during `Client.close()`. So closing waits for them, and they may wait for the end of closing.
@@ -104,8 +105,9 @@ fixes all other bugs and fails with the property given here (for a liveness prop
 | `QueuesKept` | The memory of guilds isn't freed after `close()` and `clear()`, until the next READY of the client or of that shard. | `ConnectionState.stop` | `close()` while guilds wait for the ready task. Loading the members of many large guilds takes minutes, because of the limit on sending. | `NoOldQueue` | low |
 | `CloseWaits` | `close()` never returns, and neither does `start()` or a second `close()`. | `Client.close`, `AutoShardedClient.close` | `Translator.unload` waits for `chunk()`, and the answer doesn't come: the connection is lost after `close()` was called, or the guild is unavailable. Only the last step of `close()` ended the request. | `CloseReturns` | low: few translators do this |
 | `ReaderGone` | `Bot.close()` never returns, so the process stays until it is killed. | `Client.connect`, `AutoShardedClient.connect` | A cog waits for `chunk()` in `cog_unload` after Ctrl+C or a fatal close code. Nobody reads the connection any more. With shards, after Ctrl+C only if the shard loses its connection meanwhile. | `CloseReturns` | high for bots with such a cog |
+| `StoppedShard` | `chunk()` waits until the bot connects the shard again or closes, and so does every later `chunk()` for that guild. | `Shard.disconnect` | The bot calls `ShardInfo.disconnect()` while a request of that shard is open. | `CallsEnd` | low: few bots disconnect a shard |
 
-The last three were found later, so their places are those in the library here. The config of `QueuesKept` leaves out everything
+The last four were found later, so their places are those in the library here. The config of `QueuesKept` leaves out everything
 but `close()`. `ReaderGoneShards` is `ReaderGone` with two shards.
 
 `ClosingReopened.cfg` shows the second half of `Closing`: `clear()` and a new login.
@@ -132,6 +134,7 @@ This is what each name in `Fixed` stands for.
 | `QueuesKept` | Forget the queues together with the ready tasks. |
 | `CloseWaits` | End all requests when `close()` starts, before any cleanup. Until the sockets are closed, a new one ends at once. After that its send raises, as before. |
 | `ReaderGone` | The same when `connect()` ends, before it closes the client itself. With shards only for those that nobody reads, and for the others when they lose their connection. |
+| `StoppedShard` | End the shard's requests when the bot disconnects it. Later ones raise, as on any closed connection. Once the shard has a new session, they work again. |
 | `QueryLeak` | `finally: self._chunk_requests.pop(...)`. |
 | `CacheIgnored` | Turn on caching for the shared request, and cache what already arrived. Until then, keep that up to date when a member joins, leaves or changes, also if another copy of it is cached. A chunk never replaces a member that the request already has, and never brings back one who left since the request was sent. |
 
@@ -172,7 +175,7 @@ The first three use the real client, state, `DiscordWebSocket` and send limit. O
 - `chunk()` returns what has arrived so far if the bot is removed from the guild.
 - `chunk()` returns what has arrived so far if the client is closed. That is at the start of `close()`, so an answer that
   comes while the client closes doesn't count any more. A call during `close()` returns nothing.
-- The same if `connect()` has ended and nobody reads the connection.
+- The same if `connect()` has ended and nobody reads the connection, or if the bot disconnects the shard.
 - `AutoShardedClient.is_ready()` is false after `close()`, like `Client.is_ready()`.
 - No guild event, `on_ready` or `on_shard_ready` comes once `close()` was called.
 - `chunk()` doesn't return members that left while the rest of the answer was still to come. It returns those that joined
@@ -234,6 +237,7 @@ ran with 4 workers. The times of the configs that close the client are from a bu
 | `CleanupsShards` | `chunk()` in `cog_unload`, 2 shards with 1 guild each, 2 READYs, 1 fault, close, `connect()` ends | 14,669,476 | 1,969,194 | 7 min 25 s |
 | `CleanupsReopened` | `chunk()` in `cog_unload`, 2 READYs, 1 fault, close and reopen, `connect()` ends | 122,030 | 21,597 | 12 s |
 | `CleanupsLive` | temporal formulas: `chunk()` in `cog_unload`, 1 READY, 1 change, 1 fault, close, `connect()` ends | 112,132 | 19,150 | 57 s |
+| `Stops` | sharded: 1 caller, 1 query, 2 READYs, 1 guild task, 1 fault, close, the bot disconnects the shard | 23,792,501 | 2,497,098 | 7 min 28 s |
 
 `OldPython` with all fixes is the same search as `Reopened`, because the model has no ignored cancellations once
 `SwallowedCancel` is fixed. In the library, an old ready task still ignores its cancellation there, takes one guild from its
