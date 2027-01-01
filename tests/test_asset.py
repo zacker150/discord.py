@@ -166,6 +166,161 @@ def test_same_link_means_equal():
     assert avatar != avatar.with_format('gif') and avatar != avatar.with_size(64)
 
 
+# Links that users make assets with. Each is followed by what these calls make of it:
+CALLS = {
+    'replace()': lambda a: a.replace(),
+    'size': lambda a: a.with_size(64),
+    'webp': lambda a: a.with_format('webp'),
+    'png': lambda a: a.with_format('png'),
+    'replace webp': lambda a: a.replace(format='webp'),
+    'replace both': lambda a: a.replace(format='webp', size=64),
+}
+# A string is what the library always did. A pair is what it did before, and what it does now.
+OWN = {
+    ('https://cdn.discordapp.com/attachments/1/2/clip.png?ex=6a&is=6b&hm=6c&', False): [
+        'https://cdn.discordapp.com/attachments/1/2/clip.png?ex=6a&is=6b&hm=6c&',
+        'https://cdn.discordapp.com/attachments/1/2/clip.png?size=64',
+        'https://cdn.discordapp.com/attachments/1/2/clip.webp?ex=6a&is=6b&hm=6c&',
+        'https://cdn.discordapp.com/attachments/1/2/clip.png?ex=6a&is=6b&hm=6c&',
+        (
+            'https://cdn.discordapp.com/attachments/1/2/clip.webp',
+            'https://cdn.discordapp.com/attachments/1/2/clip.webp?ex=6a&is=6b&hm=6c&',
+        ),
+        'https://cdn.discordapp.com/attachments/1/2/clip.webp?size=64',
+    ],
+    ('https://cdn.discordapp.com/attachments/1/2/clip.gif?ex=6a&is=6b&hm=6c&', True): [
+        'https://cdn.discordapp.com/attachments/1/2/clip.gif?ex=6a&is=6b&hm=6c&',
+        'https://cdn.discordapp.com/attachments/1/2/clip.gif?size=64',
+        (
+            'https://cdn.discordapp.com/attachments/1/2/clip.webp?ex=6a&is=6b&hm=6c&',
+            'https://cdn.discordapp.com/attachments/1/2/clip.webp?ex=6a&is=6b&hm=6c&animated=true',
+        ),
+        'https://cdn.discordapp.com/attachments/1/2/clip.png?ex=6a&is=6b&hm=6c&',
+        (
+            'https://cdn.discordapp.com/attachments/1/2/clip.webp',
+            'https://cdn.discordapp.com/attachments/1/2/clip.webp?ex=6a&is=6b&hm=6c&animated=true',
+        ),
+        (
+            'https://cdn.discordapp.com/attachments/1/2/clip.webp?size=64',
+            'https://cdn.discordapp.com/attachments/1/2/clip.webp?size=64&animated=true',
+        ),
+    ],
+    ('https://example.com/x.webp?size=32', True): [
+        'https://example.com/x.webp?size=32',
+        'https://example.com/x.webp?size=64',
+        ('https://example.com/x.webp?size=32', 'https://example.com/x.webp?size=32&animated=true'),
+        'https://example.com/x.png?size=32',
+        ('https://example.com/x.webp', 'https://example.com/x.webp?size=32&animated=true'),
+        ('https://example.com/x.webp?size=64', 'https://example.com/x.webp?size=64&animated=true'),
+    ],
+    ('https://example.com/x.webp?size=32&animated=true', True): [
+        'https://example.com/x.webp?size=32&animated=true',
+        ('https://example.com/x.webp?size=64', 'https://example.com/x.webp?size=64&animated=true'),
+        'https://example.com/x.webp?size=32&animated=true',
+        ('https://example.com/x.png?size=32&animated=true', 'https://example.com/x.png?size=32'),
+        ('https://example.com/x.webp', 'https://example.com/x.webp?size=32&animated=true'),
+        ('https://example.com/x.webp?size=64', 'https://example.com/x.webp?size=64&animated=true'),
+    ],
+    ('https://example.com/x.webp?animated=true&size=32&a=1', True): [
+        'https://example.com/x.webp?animated=true&size=32&a=1',
+        ('https://example.com/x.webp?size=64', 'https://example.com/x.webp?size=64&animated=true'),
+        'https://example.com/x.webp?animated=true&size=32&a=1',
+        ('https://example.com/x.png?animated=true&size=32&a=1', 'https://example.com/x.png?size=32&a=1'),
+        ('https://example.com/x.webp', 'https://example.com/x.webp?animated=true&size=32&a=1'),
+        ('https://example.com/x.webp?size=64', 'https://example.com/x.webp?size=64&animated=true'),
+    ],
+    ('https://example.com/x.webp?animated=false&a=1', True): [
+        'https://example.com/x.webp?animated=false&a=1',
+        'https://example.com/x.webp?size=64',
+        ('https://example.com/x.webp?animated=false&a=1', 'https://example.com/x.webp?a=1&animated=true'),
+        ('https://example.com/x.png?animated=false&a=1', 'https://example.com/x.png?a=1'),
+        ('https://example.com/x.webp', 'https://example.com/x.webp?a=1&animated=true'),
+        ('https://example.com/x.webp?size=64', 'https://example.com/x.webp?size=64&animated=true'),
+    ],
+    ('https://example.com/x.webp?animated=true&a=1', False): [
+        'https://example.com/x.webp?animated=true&a=1',
+        ('https://example.com/x.webp?size=64', 'https://example.com/x.webp?size=64&animated=true'),
+        'https://example.com/x.webp?animated=true&a=1',
+        'https://example.com/x.png?animated=true&a=1',
+        ('https://example.com/x.webp', 'https://example.com/x.webp?animated=true&a=1'),
+        ('https://example.com/x.webp?size=64', 'https://example.com/x.webp?size=64&animated=true'),
+    ],
+    ('https://example.com/v1.2/x?a=1&a=2', False): [
+        'https://example.com/v1.2/x?a=1&a=2',
+        'https://example.com/v1.2/x?size=64',
+        'https://example.com/v1.2/x.webp?a=1&a=2',
+        'https://example.com/v1.2/x.png?a=1&a=2',
+        ('https://example.com/v1.2/x.webp', 'https://example.com/v1.2/x.webp?a=1&a=2'),
+        'https://example.com/v1.2/x.webp?size=64',
+    ],
+    ('https://example.com/v1.2%2Fx?flag', True): [
+        'https://example.com/v1.2%2Fx?flag',
+        'https://example.com/v1.2%2Fx?size=64',
+        ('https://example.com/v1.2/x.webp?flag', 'https://example.com/v1.2%2Fx.webp?flag&animated=true'),
+        ('https://example.com/v1.2/x.png?flag', 'https://example.com/v1.2%2Fx.png?flag'),
+        ('https://example.com/v1.2/x.webp', 'https://example.com/v1.2%2Fx.webp?flag&animated=true'),
+        ('https://example.com/v1.2/x.webp?size=64', 'https://example.com/v1.2%2Fx.webp?size=64&animated=true'),
+    ],
+    ('https://example.com/a%20b/c%2Fd.png?r=a%2Bb+c', False): [
+        ('https://example.com/a%20b/c%2Fd.png?r=a%252Bb+c', 'https://example.com/a%20b/c%2Fd.png?r=a%2Bb+c'),
+        'https://example.com/a%20b/c%2Fd.png?size=64',
+        ('https://example.com/a%20b/c/d.webp?r=a%252Bb+c', 'https://example.com/a%20b/c%2Fd.webp?r=a%2Bb+c'),
+        ('https://example.com/a%20b/c/d.png?r=a%252Bb+c', 'https://example.com/a%20b/c%2Fd.png?r=a%2Bb+c'),
+        ('https://example.com/a%20b/c/d.webp', 'https://example.com/a%20b/c%2Fd.webp?r=a%2Bb+c'),
+        ('https://example.com/a%20b/c/d.webp?size=64', 'https://example.com/a%20b/c%2Fd.webp?size=64'),
+    ],
+    ('https://example.com/x.tar.gz?size=32#part', False): [
+        'https://example.com/x.tar.gz?size=32#part',
+        'https://example.com/x.tar.gz?size=64#part',
+        ('https://example.com/x.tar.webp?size=32', 'https://example.com/x.tar.webp?size=32#part'),
+        ('https://example.com/x.tar.png?size=32', 'https://example.com/x.tar.png?size=32#part'),
+        ('https://example.com/x.tar.webp', 'https://example.com/x.tar.webp?size=32#part'),
+        ('https://example.com/x.tar.webp?size=64', 'https://example.com/x.tar.webp?size=64#part'),
+    ],
+}
+
+
+@pytest.mark.parametrize(
+    'link, animated, call, expected',
+    [
+        pytest.param(
+            link, animated, CALLS[name], result if isinstance(result, str) else result[1], id=f'{name}-{animated}-{link}'
+        )
+        for (link, animated), results in OWN.items()
+        for name, result in zip(CALLS, results, strict=True)
+    ],
+)
+def test_own_link(link, animated, call, expected):
+    asset = Asset(STATE, url=link, key='k', animated=animated)
+    changed = call(asset)
+    assert changed.url == expected
+    if call is CALLS['size'] or call is CALLS['replace both']:
+        assert changed.size == 64
+        assert call(changed) == changed
+    if call is CALLS['size']:
+        assert asset.replace(size=64) == changed
+    if call is CALLS['webp'] and not animated:
+        assert asset.with_static_format('webp') == asset.replace(static_format='webp') == changed
+
+
+@pytest.mark.parametrize('animated', [False, True])
+@pytest.mark.parametrize('link', ['HTTPS://Example.com:443/\u2713 x.png?a=%2B&', 'https://example.com/x.png?', 'x%2e.png#'])
+def test_replace_without_a_change(link, animated):
+    asset = Asset(STATE, url=link, key='k', animated=animated)
+    assert asset.replace().url == link
+    if animated:
+        assert asset.replace(static_format='png').url == asset.with_static_format('png').url == link
+
+
+@pytest.mark.parametrize(
+    'query, size',
+    [('size=64', 64), ('a=1&size=64&b', 64), ('', None), ('size=', None), ('size=big', None), ('size=6.4', None)]
+    + [('size=-64', None), ('size=+64', None), ('size=%2064', None), ('size=%C2%B2', None), ('size=6_4', None)],
+)
+def test_size_of_own_link(query, size):
+    assert Asset(STATE, url=f'https://example.com/x.png?{query}', key='k').size == size
+
+
 @pytest.mark.parametrize(
     'url',
     [
@@ -186,9 +341,15 @@ def test_subclass_with_the_old_constructor():
             super().__init__(state, url=url, key=key, animated=animated)
 
     asset = Own._from_avatar(STATE, 1, 'a_x')
-    for changed in (asset.with_size(64), asset.with_format('webp'), asset.replace(size=64, format='webp')):
+    for changed, end in [
+        (asset.with_size(64), 'webp?size=64&animated=true'),
+        (asset.with_format('webp'), WEBP),
+        (asset.replace(size=64, format='png'), 'png?size=64'),
+        (asset.with_static_format('png'), WEBP),
+        (asset.replace(), WEBP),
+    ]:
         assert type(changed) is Own
-        assert changed.url.startswith(f'{BASE}/avatars/1/a_x.webp?size=')
+        assert changed.url == f'{BASE}/avatars/1/a_x.{end}'
 
 
 @pytest.mark.parametrize(

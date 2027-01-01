@@ -183,8 +183,11 @@ Avatars and other images:
 - Behavior change: :meth:`Asset.with_format` and :meth:`Asset.replace` give an animated
   ``webp`` if the asset is animated. It was a still image before. ``png`` and ``jpg`` are
   still images, except that an avatar decoration is animated as ``png``.
-- Keep the size in :meth:`Asset.replace` if only the format is changed. The image was 128
-  pixels wide at most.
+- Keep the size and the rest of the query in :meth:`Asset.replace` if only the format is
+  changed. The image was 128 pixels wide at most.
+- Don't encode the query a second time in :meth:`Asset.with_format` and
+  :meth:`Asset.replace`. ``%2B`` became ``%252B``. Only assets that you make yourself can
+  have such a link. Their ``%2F`` and ``#fragment`` are kept now, too.
 - Add :attr:`Asset.format` and :attr:`Asset.size`.
 
 Extensions and cogs:

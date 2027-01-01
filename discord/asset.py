@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import io
 import os
+from urllib.parse import urlsplit
 from typing import Any, Literal, Optional, TYPE_CHECKING, Tuple, Union
 from .errors import DiscordException
 from . import utils
@@ -409,7 +410,8 @@ class Asset(AssetMixin):
 
     @property
     def size(self) -> Optional[int]:
-        """Optional[:class:`int`]: Returns the size that the URL of the asset asks for, if any.
+        """Optional[:class:`int`]: Returns the size that the URL of the asset asks for.
+        This is ``None`` if it has no size, or one that isn't a whole number.
 
         It can be changed with :meth:`with_size` or :meth:`replace`. The image is smaller if
         the original is.
@@ -417,29 +419,41 @@ class Asset(AssetMixin):
         .. versionadded:: 2.8
         """
         size = yarl.URL(self._url).query.get('size')
-        return int(size) if size is not None else None
+        return int(size) if size is not None and size.isascii() and size.isdigit() else None
 
     def is_animated(self) -> bool:
         """:class:`bool`: Returns whether the asset is animated."""
         return self._animated
 
     def _with(self, *, size: int = MISSING, format: str = MISSING) -> Self:
-        url = yarl.URL(self._url)
-        path, extension = os.path.splitext(url.path)
+        # Users make assets with links of their own, so this only changes what it has to
+        link = self._url
         if format is not MISSING:
-            extension = f'.{format}'
+            url = yarl.URL(link)
+            path, query = url.raw_path, url.raw_query_string
+            if os.path.splitext(url.path)[1]:
+                path = path[: path.rindex('.')]
+
+            # Discord sends a still image for a webp without animated=true
+            if self._animated and not (format == 'webp' and 'true' in url.query.getall('animated', ())):
+                params = [param for param in query.split('&') if param.partition('=')[0] != 'animated']
+                if format == 'webp':
+                    if params and not params[-1]:
+                        params.pop()
+                    params.append('animated=true')
+                query = '&'.join(params)
+
+            # yarl would encode the query a second time
+            link = urlsplit(str(url))._replace(path=f'{path}.{format}', query=query).geturl()
 
         if size is not MISSING:
-            query = {'size': str(size)}
-        else:
-            query = {key: value for key, value in url.query.items() if key != 'animated'}
+            url = yarl.URL(link)
+            params = {'size': str(size)}
+            if 'true' in url.query.getall('animated', ()):
+                params['animated'] = 'true'
+            link = str(url.with_query(params))
 
-        # Without this, a webp is a still image
-        if self._animated and extension == '.webp':
-            query['animated'] = 'true'
-
-        url = str(url.with_path(f'{path}{extension}').with_query(query))
-        return self.__class__(state=self._state, url=url, key=self._key, animated=self._animated)
+        return self.__class__(state=self._state, url=link, key=self._key, animated=self._animated)
 
     def replace(
         self,
@@ -460,7 +474,8 @@ class Asset(AssetMixin):
             ``InvalidArgument``.
 
         .. versionchanged:: 2.8
-            A new format no longer resets the size, and ``webp`` is animated if the asset is.
+            A new format no longer removes the size and the rest of the query, and ``webp`` is
+            animated if the asset is.
 
         Parameters
         -----------
