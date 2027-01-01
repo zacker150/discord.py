@@ -646,12 +646,18 @@ async def test_many_calls_come_back_despite_the_send_limit(world, cls, shards, m
     limiter.max = 110  # So that the end of the test takes no time
 
 
-async def held_up(world, client, guild_id=GUILD):
+def a_minute_passes(limiter):
+    limiter.sent.clear()  # skip() only moves the clock of the event loop
+    clock.skip(limiter.per)
+
+
+async def held_up(world, client, guild_id=GUILD, per=60.0):
     """A new session, in which the client has sent as much as it may in this minute. Returns its limiter."""
     world.creates = False
     await world.new_session(guild_id)
     limiter = client._get_websocket(guild_id)._rate_limiter
     limiter.sent.extend([time.monotonic()] * limiter.max)
+    limiter.per = per
     world.creates = True
     await world.create(guild_id)
     await until(lambda: client.get_guild(guild_id).channels, 'the guild')
@@ -665,7 +671,7 @@ async def test_a_call_waits_for_the_send_limit_of_its_shard(world):
     client = world.client(ShardedClient, shards=2)
     voice = await world.joined(client, cls=VoiceClient, timeout=5)
     other = await world.join(client, OTHER, cls=VoiceClient, timeout=5)
-    limiter = await held_up(world, client)
+    limiter = await held_up(world, client, per=25.0)  # After 30 seconds of silence, the other call would reconnect.
     joins = len(world.ops)
     clock.skip(20)
     await settle()
@@ -675,7 +681,7 @@ async def test_a_call_waits_for_the_send_limit_of_its_shard(world):
     await world.back(other, OTHER)
     assert GUILD not in [op[0] for op in world.ops[joins:]]
     limiter.sent.clear()
-    clock.skip(1)
+    clock.skip(5)
     await world.back(voice)
 
 
@@ -709,14 +715,12 @@ async def test_a_first_join_that_waits_for_the_send_limit_times_out(world):
     limiter.sent.clear()
 
 
-async def left(world, client, *, ago=0.0):
-    """The voice connection fails. The leave is the last that the client may send in this minute. Returns the limiter.
-
-    It sent everything else so many seconds ago.
-    """
+async def left(world, client):
+    """The voice connection fails. The leave is the last that the client may send in this minute. Returns the limiter."""
     limiter = client._get_websocket(GUILD)._rate_limiter
     limiter.sent.clear()
-    limiter.sent.extend([time.monotonic() - ago] * (limiter.max - 1))
+    limiter.sent.extend([time.monotonic()] * (limiter.max - 1))
+    limiter.per = 25.0  # A gateway connection that is silent for a minute is replaced.
     before = len(world.ops)
     world.links[-1].end(4006)
     await until(lambda: len(world.ops) > before, 'the leave')
@@ -736,7 +740,7 @@ async def test_a_reconnecting_call_waits_for_the_send_limit_outside_of_its_timeo
         clock.skip(5)
         await asyncio.sleep(0.03)
     assert client.voice_clients == [voice] and len(world.ops) == 2
-    limiter.sent.clear()
+    a_minute_passes(limiter)
     await world.back(voice)
     assert [op[1] for op in world.ops] == [A, None, A]  # After a timeout, it would leave once more.
 
@@ -751,7 +755,7 @@ async def test_a_reconnecting_call_that_waits_for_the_send_limit_stays_deafened(
     limiter = await left(world, client)
     await world.connection().seen()
     assert voice.guild.me.voice is None
-    limiter.sent.clear()
+    a_minute_passes(limiter)
     await world.back(voice)
     assert world.ops[-1] == (GUILD, A, mute, deaf)
 
@@ -787,6 +791,19 @@ async def test_a_new_session_while_a_reconnecting_call_waits_for_the_send_limit(
 
 
 @pytest.mark.asyncio
+async def test_a_resumed_session_while_a_reconnecting_call_waits_for_the_send_limit(world):
+    """The new connection has a limit of its own, so the call goes on at once."""
+    client = world.client()
+    voice = await world.joined(client, cls=VoiceClient, timeout=5)
+    limiter = await left(world, client)
+    session = world.session()
+    await world.connection().abort()
+    await world.back(voice)
+    assert [op[1] for op in world.ops] == [A, None, A] and world.session() is session
+    assert client.ws._rate_limiter is not limiter
+
+
+@pytest.mark.asyncio
 async def test_a_reconnecting_call_whose_leave_could_not_be_sent_leaves_again(world):
     """The gateway connection breaks, too, and the session goes on. Another join alone would bring no voice server."""
     client = world.client()
@@ -817,13 +834,11 @@ async def test_a_reconnecting_call_that_waits_for_the_send_limit_can_end(world, 
     """It stops at once, and joins no more. It asks to leave first, and that has to wait for the limit as well."""
     client = world.client()
     voice = await world.joined(client, cls=VoiceClient, timeout=5)
-    limiter = await left(world, client, ago=30)
+    limiter = await left(world, client)
     call = asyncio.create_task(getattr(voice if ending == 'disconnect' else client, ending)())
     await settle()
     assert voice._runner_ended() and not call.done() and len(world.ops) == 2
-    # The minute ends. After a whole minute without a message, the client would also give up its connection to the gateway
-    limiter.sent.clear()  # skip() only moves the clock of the event loop
-    clock.skip(30)
+    a_minute_passes(limiter)
     await until(lambda: len(world.ops) == 3, 'the second leave')
     await settle()
     clock.skip(5)  # Discord doesn't answer that one.

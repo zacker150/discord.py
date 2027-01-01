@@ -1265,6 +1265,8 @@ class Call(VoiceServer):
 
     # It has the library's own limit for sending.
     is_ratelimited: Any = DiscordWebSocket.is_ratelimited
+    reserve_send: Any = DiscordWebSocket.reserve_send
+    has_reserved_send: Any = DiscordWebSocket.has_reserved_send
     _wait_to_send: Any = DiscordWebSocket._wait_to_send
 
     def use_up_rate_limit(self, seconds=60.0):

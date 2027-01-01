@@ -30,6 +30,7 @@ CONSTANTS
          "refuse"  another error: the gateway can't send a join or a move, or
                    the voice server can't be reached or doesn't answer
          "full"    Discord ignores a join or a move, as for a full channel
+         "packed"  channel 2 is full all the time. This one doesn't count as a fault.
          "server"  the bot gets another voice server in the same channel
          "drain"   a send to the gateway writes its message, but returns only
                    after the answers have arrived
@@ -57,7 +58,7 @@ AllBugs == {"cancel", "restart", "joining", "handler", "force", "evict", "stale"
             "pending", "gone", "clock", "late", "early", "shutdown", "rejoin",
             "halves", "older", "wiped", "codes",
             "kept", "anew", "deaf", "outlast", "target", "guild", "persist",
-            "cleared", "overlap", "deadline", "unsent", "surviving", "opening"}
+            "cleared", "overlap", "deadline", "unsent", "surviving", "opening", "overtaken", "once"}
 
 ASSUME /\ Fixed \subseteq AllBugs /\ Endless \subseteq Faults
        /\ Reconnect \in BOOLEAN /\ 0 \notin Tasks
@@ -145,6 +146,8 @@ IsLeave(e) == e > 10
    asked  it may have asked to join in this gateway session (_asked_to_join, which the "unsent"
           fix adds)
    to     the channel of the join that waits in the send queue, or 0
+   fol    the task whose move_to() its last join was for (_followed), or 0. Negative while that join waits
+          in the send queue
    over   somebody has called disconnect(cleanup=True) on it (_closed, which
           the fixes add)
    gone   its cleanup is done (_cleaned_up)
@@ -154,7 +157,7 @@ Client(ch) ==
     [st |-> "disc", chan |-> ch, drv |-> "join", role |-> "conn", res |-> "none",
      ws |-> "none", due |-> FALSE, told |-> FALSE, heard |-> FALSE,
      req |-> 0, at |-> 0, bal |-> 0, srv |-> 0, old |-> 0, pre |-> <<>>,
-     mis |-> FALSE, ban |-> FALSE, out |-> FALSE, lost |-> FALSE, hold |-> FALSE, asked |-> FALSE, to |-> 0, over |-> FALSE, gone |-> FALSE, hs |-> {}]
+     mis |-> FALSE, ban |-> FALSE, out |-> FALSE, lost |-> FALSE, hold |-> FALSE, asked |-> FALSE, to |-> 0, fol |-> 0, over |-> FALSE, gone |-> FALSE, hs |-> {}]
 Unsure == 3
 Unused == [Client(1) EXCEPT !.drv = "none", !.gone = TRUE, !.over = TRUE]
 
@@ -241,6 +244,7 @@ Both(ev, ch) ==
 In(z, c, ch, t) ==
     LET w(ev) == [z EXCEPT !.owner = c, !.place = ch, !.fresh = 0, !.last = t, !.ev = ev, !.ghost = 0] IN
     IF ~Reaches(z) THEN {z}
+    ELSE IF "packed" \in Faults /\ ch = 2 THEN {[z EXCEPT !.ignored = TRUE]}
     ELSE IF z.owner = c /\ z.place = ch THEN {[z EXCEPT !.last = t, !.ev = Append(@, Same(ch))]}
     ELSE IF z.owner = c THEN UNION {{w(ev), EndSocket(w(ev), c, "c14")} : ev \in Both(z.ev, ch)}
     ELSE {EndSocket(w(ev), z.owner, "c14") : ev \in Both(z.ev, ch)}
@@ -343,13 +347,19 @@ Heal(z, c) == [z EXCEPT !.swap =
    Discord may still have the bot in voice because of the old session. The join is enough then. *)
 Join(c) ==
     LET k == s.k[c]
+        \* The "overtaken" fix: a move_to() that still waits may have asked just before the client left.
+        \* With the "once" fix, only one join is for that call: Discord ignores it if the channel is full.
+        follows == Fix("overtaken") /\ Line(s, c) # <<>> /\ (Fix("once") => Last(Line(s, c)) # k.fol)
+        fol == IF Fix("once") /\ follows THEN Last(Line(s, c)) ELSE k.fol
+        ch == IF follows THEN s.u[Last(Line(s, c))].ch ELSE k.chan
         before == Say(Say(Say(Say(Say(s, k.lost, "early"), k.over \/ s.reg # c, "zombie"),
-                              s.owner = c /\ s.place # k.chan, "wrong"),
-                          k.st = "disc" /\ k.req \notin {0, k.chan}, "older"),
+                              s.owner = c /\ s.place # ch, "wrong"),
+                          k.st = "disc" /\ k.req \notin {0, ch} /\ ~follows, "older"),
                       k.ban, "again")
         \* With the "wiped" fix, the count starts anew if all that came was for an earlier client.
         anew == ~k.heard
         ready == [k EXCEPT !.st = IF @ = "disc" THEN "guild" ELSE @, !.drv = "wait", !.out = FALSE, !.asked = TRUE,
+                           !.fol = fol,
                            !.bal = IF Fix("wiped") /\ anew THEN 0 ELSE @,
                            !.srv = IF Fix("wiped") /\ anew THEN 0 ELSE @,
                            !.old = IF anew THEN 0 ELSE @,
@@ -357,15 +367,15 @@ Join(c) ==
                            !.pre = IF anew THEN <<>>
                                    ELSE [i \in DOMAIN @ |-> IF i = Len(@) THEN <<k.bal + k.old>> ELSE @[i]]]
         slow == [ready EXCEPT !.st = IF Fix("early") THEN @ ELSE k.st, !.drv = "sent"]
-        queued == [ready EXCEPT !.drv = "queued", !.asked = k.asked, !.to = k.chan]
+        queued == [ready EXCEPT !.drv = "queued", !.asked = k.asked, !.to = ch, !.fol = IF follows THEN -fol ELSE @]
     IN
     /\ k.drv = "join" /\ Queued(s, c) = {}
     /\ k.hold => s.gw # "away" /\ (Fix("guild") => ~k.lost)
     /\ IF Fix("rejoin") /\ k.st # "disc"
        THEN s' = K(Say(s, k.over \/ s.reg # c, "zombie"), c, [k EXCEPT !.drv = "wait"])
        ELSE IF s.exited \/ s.gw = "away" THEN s' = Fails(s, c, "error")
-       ELSE \/ s' \in In(Heal(K(before, c, ready), c), c, k.chan, 0)
-            \/ Can("drain") /\ s' \in In(Hurt(Heal(K(before, c, slow), c), "drain"), c, k.chan, 0)
+       ELSE \/ s' \in In(Heal(K(before, c, ready), c), c, ch, 0)
+            \/ Can("drain") /\ s' \in In(Hurt(Heal(K(before, c, slow), c), "drain"), c, ch, 0)
             \/ Can("full") /\ s' = Hurt(Heal(K(before, c, ready), c), "full")
             \/ Can("refuse") /\ s' = Hurt(Fails(K(s, c, [k EXCEPT !.asked = TRUE]), c, "error"), "refuse")
             \/ Can("limit") /\ s' = Hurt(Heal(K(before, c, queued), c), "limit")
@@ -374,7 +384,7 @@ Join(c) ==
 JoinGoesOut(c) ==
     LET k == s.k[c]
         z == K(Say(Say(s, k.over \/ s.reg # c, "zombie"), s.owner = c /\ s.place # k.to, "wrong"), c,
-               [k EXCEPT !.drv = "wait", !.asked = TRUE, !.to = 0]) IN
+               [k EXCEPT !.drv = "wait", !.asked = TRUE, !.to = 0, !.fol = IF @ < 0 THEN -@ ELSE @]) IN
     /\ k.drv = "queued"
     /\ IF s.exited \/ s.gw = "away" THEN s' = Fails(K(s, c, [k EXCEPT !.asked = TRUE, !.to = 0]), c, "error")
        ELSE \/ s' \in In(z, c, k.to, 0)
@@ -721,6 +731,7 @@ MoveTo(t, c, ch, tmo) ==
         now == [Called EXCEPT !.swap = IF @ # 0 /\ s.ev # <<>> THEN 2
                                        ELSE IF @ = 2 /\ calm THEN 1 ELSE @]
         r == [k EXCEPT !.st = IF Fix("movestate") THEN @ ELSE "guild", !.req = ch,
+                       !.fol = IF @ \in {t, -t} THEN 0 ELSE @,  \* This is another call.
                        !.asked = @ \/ k.st # "disc",  \* Also if it only waits in the send queue; see "zombie" at Leave
                        !.srv = IF Fix("halves") /\ calm THEN Max(k.bal, 0) ELSE @,
                        !.mis = IF Fix("halves") /\ calm THEN Count(s.ev, Channels) > Count(s.ev, {Server}) ELSE @]
@@ -996,6 +1007,7 @@ TypeOK ==
         /\ s.k[c].old \in Int /\ s.k[c].pre \in Seq(Seq(Int)) /\ {s.k[c].mis, s.k[c].ban} \subseteq BOOLEAN
         /\ s.k[c].hs \subseteq {"restart", "setV", "clean"}
         /\ {s.k[c].out, s.k[c].lost, s.k[c].hold, s.k[c].asked} \subseteq BOOLEAN
+        /\ s.k[c].fol = 0 \/ s.k[c].fol \in Tasks \/ -s.k[c].fol \in Tasks
         /\ s.k[c].to \in 0..2 /\ (s.k[c].to # 0) = (s.k[c].drv = "queued")
     /\ s.gw \in {"up", "silent", "away", "login"} /\ s.ghost \in 0..2 /\ s.want \in 0..2
     /\ \A t \in Tasks : s.u[t].pc \in {"idle", "conn", "mqueue", "mwait", "dclose", "dwait", "djoin"}
@@ -1067,12 +1079,16 @@ Truthful == \/ s.reg = 0 \/ s.closing
             \/ /\ s.k[s.reg].st = "conn" /\ s.k[s.reg].ws = "open"
                /\ s.owner = s.reg /\ s.fresh = s.reg /\ s.k[s.reg].chan = s.place
 Settles == <>[]Truthful
+\* For "packed". A client whose own channel is the full one stays out until there is room: see "Known limits" in the README.
+ComesBack == <>[](Truthful \/ s.k[s.reg].chan = 2)
 
 (* The bot ends up where the program wanted it. This is for configs in which nobody else moves it.
-   A client that leaves while the answer to a move is on its way joins the channel from before. If Discord has ignored
+   Without the "overtaken" fix, a client that leaves while the answer to a move is on its way joins the channel from
+   before, so Wanted leaves that out. WantedStrictly doesn't. If Discord has ignored
    the last request, because the channel is full, the bot stays where it is until the next session. And a session
    can end before Discord has told the library of the last move; see SessionEnds. *)
-Wanted == s.reg = 0 \/ s.closing \/ s.crossed \/ s.ignored \/ s.want \in {0, s.place}
+WantedStrictly == s.reg = 0 \/ s.closing \/ s.ignored \/ s.want \in {0, s.place}
+Wanted == s.crossed \/ WantedStrictly
 WhereWanted == <>[]Wanted
 
 \* A client that isn't registered ends up out of voice, with no task or socket.
@@ -1086,4 +1102,5 @@ AtRest == ~ENABLED <<Gateway \/ Deliver \/ Exits \/ (\E c \in Clients : ClientSt
                      \/ (\E t \in Tasks : TaskGoesOn(t))>>_s
 RestsWell == AtRest => Truthful /\ \A c \in Clients : ~Leftover(c)
 RestsWhereWanted == AtRest => Wanted
+RestsWhereMoved == AtRest => WantedStrictly
 =============================================================================
