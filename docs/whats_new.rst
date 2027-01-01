@@ -209,6 +209,9 @@ The help command:
   meanwhile. The after hook was skipped.
 - |commands| Allow :meth:`Context.invoke <.ext.commands.Context.invoke>` with a help command
   that is in a cog. It raised a :exc:`TypeError`.
+- |commands| Run every check above an override of
+  :meth:`HelpCommand.command_callback <.ext.commands.HelpCommand.command_callback>` if several
+  people use the help command at once. One could run twice and another one never.
 
 Slash command parameters:
 
@@ -382,9 +385,15 @@ Changing commands:
   ``max_concurrency`` has the slot back before both. Before, the error handler ran with the slot.
 - |commands| Refuse the slash command of a :class:`HybridGroup <.ext.commands.HybridGroup>` that
   is turned off with ``enabled=False``, as its text command does. The fallback still ran.
-- |commands| Run the checks of a command in the order of their decorators also in a cog.
-  Each new instance of the cog reversed them, and a check that was added to the command of
-  one instance was added to all.
+- |commands| Behavior change: run the checks of a command in a cog in the order of their
+  decorators, from top to bottom, as for a command outside a cog. With one instance of the
+  cog they ran from bottom to top, except for those of a direct subcommand of a group, and
+  another instance could turn them around for all. If an upper check relies on a lower one,
+  swap the two decorators. This is about decorators below ``@command``. Those above it
+  still run from bottom to top, and so do the checks of commands that are only slash
+  commands.
+- |commands| Behavior change: :meth:`Command.add_check <.ext.commands.Command.add_check>` adds
+  the check only to the command of that instance of a cog. It was added to all.
 
 Voice:
 
