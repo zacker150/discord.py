@@ -425,3 +425,47 @@ async def test_override_wins_over_the_handler_of_the_command():
 
     await bot.use(ONE)
     assert handled == [(ONE, ONE, 'fails')] and not others
+
+
+# OwnPages
+
+
+@pytest.mark.asyncio
+async def test_copies_do_not_share_positional_arguments():
+    class Help(commands.DefaultHelpCommand):
+        def __init__(self, lines, /, **options):
+            super().__init__(**options)
+            self.lines = lines
+
+        async def send_bot_help(self, mapping, /):
+            self.lines.append('end')
+            await self.get_destination().send(' '.join(self.lines))
+
+    bot = await logged_in(Help(['start']))
+    await bot.use(ONE)
+    await bot.use(TWO)
+    assert bot.sent == [(ONE, 'start end'), (TWO, 'start end')]
+    used = bot.help_command.copy()
+    used.lines.append('end')
+    assert used.copy().lines == ['start']
+
+
+@pytest.mark.parametrize('help_command', [commands.DefaultHelpCommand, commands.MinimalHelpCommand])
+@pytest.mark.parametrize('by', ['prefix', 'send_help'])
+@pytest.mark.asyncio
+async def test_passed_paginator_is_not_shared(help_command, by):
+    bot, gate = await logged_in(help_command(paginator=commands.Paginator(prefix='<', suffix='>'))), Gate()
+
+    @bot.command()
+    async def listed(ctx): ...
+
+    await bot.use(TWO)
+    alone = bot.sent.pop()[1]
+    listed.add_check(gate)  # the help command calls it for its list
+
+    async def other():
+        await (bot.use(TWO) if by == 'prefix' else (await bot.context(TWO, '!other')).send_help())
+
+    await while_one_waits(bot, gate, other)
+    assert alone.startswith('<') and 'listed' in alone
+    assert bot.sent == [(TWO, alone), (ONE, alone)]
