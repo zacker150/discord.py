@@ -154,12 +154,19 @@ With names of configs at the end, it runs only those. These must find no error. 
 `run_all.py` lists, and take a few seconds each. The numbers in the table of assumptions are in
 [`discord-behaviour.md`](../discord-behaviour.md#the-order-of-updates).
 
+`OneValueLarge` checks only `Settles`. Its `VIEW` keeps the current value, the values of events in order, the cache,
+each call's phase and kind, and both remaining budgets. For a set it also keeps the target and whether a reply
+would write. Until the reply is superseded, it matters whether any event suffices or a matching value is needed.
+Handling a set keeps its target. Reads never write with both fixes. So two states with this view allow the same
+next steps with the same next views, and agree on `Settles`. The other configs still track versions and ignored
+replies, which `NeverOlder` and `ShownAfterCall` need.
+
 | Config | Distinct states | Time |
 | --- | --- | --- |
 | `OneValue` | 49,971 | 7 s |
 | `OneValueAlone` | 209 | 2 s |
 | `OneValueEdit` | 90,850 | 4 s |
-| `OneValueLarge` | 19,106,666 | 5 min 15 s |
+| `OneValueLarge` | 821,942 | 25 s |
 | `OneValueNoEvents` | 232 | 1 s |
 | `ListEdit` | 42,473 | 18 s |
 | `ListEditReplace` | 44,235 | 18 s |

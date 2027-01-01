@@ -150,6 +150,21 @@ Quiet == net = <<>> /\ \A c \in Calls : ~Busy(c)
 
 (* When nothing is on its way any more, the cache is right. *)
 Settles == Quiet => cache = Now
+
+(* Only for Settles with both fixes and no broken assumptions. Events tell
+   values in order. Neither the next step nor Settles needs their versions,
+   the old values of hist, or the record of ignored replies. A read cannot
+   write. For a set, once Newer holds it stays true until Reply. Until then
+   knew distinguishes whether any event or only a matching one suffices. *)
+SettlesView ==
+  LET Pending(c) ==
+        IF ~Busy(c) \/ call[c].kind # "set" THEN <<>>
+        ELSE <<call[c].val, Newer(c), ~Newer(c) /\ call[c].knew>>
+  IN  IF Break = {} /\ {"LatePinReply", "ThreadRewound"} \subseteq Fixed
+      THEN <<Now, [i \in 1..Len(net) |-> net[i].val], cache,
+             [c \in Calls |-> <<call[c].at, call[c].kind, Pending(c)>>], flips, touches>>
+      ELSE vars
+
 (* After `await pin()`, if it has pinned the message, the cache says "pinned". Only where
    nobody else changes it, and no event of an earlier change is still on its way. *)
 ShownAfterCall == "ignored" \notin bad
