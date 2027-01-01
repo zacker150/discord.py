@@ -14,6 +14,13 @@ in specific versions.
 Fork
 ----
 
+Removed:
+
+- Breaking change: ``Client.create_guild`` and ``Template.create_guild`` are gone. Discord
+  `ended the creation of guilds by bots <https://docs.discord.com/developers/change-log#deprecating-guild-creation-by-apps>`_
+  on July 15, 2025. To get a new guild, a user has to create it and
+  invite the bot.
+
 Messages:
 
 - Behavior change: :class:`AllowedMentions` sends each user or role ID once,
@@ -23,11 +30,22 @@ Messages:
   :attr:`app_commands.Parameter.channel_types` also exposes each type once.
 - Behavior change: :class:`ui.ChannelSelect` sends each selected channel type
   once.
+- Behavior change: :meth:`TextChannel.delete_messages`,
+  :meth:`VoiceChannel.delete_messages`, :meth:`StageChannel.delete_messages`,
+  and :meth:`Thread.delete_messages` ignore repeated message IDs before choosing
+  a delete route and checking the 100-message limit.
+- Bug fix: :meth:`TextChannel.delete_messages`, :meth:`VoiceChannel.delete_messages`,
+  and :meth:`StageChannel.delete_messages` now pass the audit log reason when
+  deleting a single distinct message.
 
 Server moderation:
 
 - Behavior change: :meth:`Guild.create_automod_rule` and :meth:`AutoModRule.edit`
   send each exempt role or channel ID once.
+- Behavior change: :meth:`Member.edit`, :meth:`Guild.create_custom_emoji`,
+  and :meth:`Emoji.edit` send each role ID once in first-seen order.
+- Behavior change: :meth:`Guild.estimate_pruned_members` and :meth:`Guild.prune_members`
+  send each role ID once in first-seen order.
 
 Webhooks:
 
@@ -93,6 +111,25 @@ Views and modals:
   same ``custom_id`` stopped working.
 - Give each user their own modal if several have one with the same ``custom_id`` open. One
   user's submission could go to the modal of another.
+- Answer clicks on a :class:`ui.View` that :meth:`Webhook.send` sent without ``wait=True``
+  with that view. If two views had a button with the same ``custom_id``, clicks on the
+  older message went to the newer view.
+- Behavior change: :meth:`Webhook.send` waits until Discord has saved the message if its
+  view has buttons or menus, and raises :exc:`HTTPException` if Discord couldn't save it.
+  Without ``wait=True`` it still returns ``None``.
+- Give a submission to the right modal if :meth:`InteractionResponse.send_modal` raised
+  although the user got the modal, for example because the connection broke. If the user
+  had closed an older modal with the same ``custom_id`` before, that one got the text.
+- Behavior change: after such an error, the modal listens for its submission and its
+  ``timeout`` runs, unless it is certain that Discord refused it.
+- Allow :meth:`~ui.View.wait` and :meth:`~ui.View.stop` for a view or modal that an earlier
+  event loop waited for, for example before the client was closed and started again with
+  another :func:`asyncio.run`. Both raised :exc:`RuntimeError`, and the view stayed.
+- Behavior change: a :class:`ui.Modal` also ends if :meth:`~ui.Modal.on_submit` or
+  :meth:`~ui.Modal.on_error` fails or is cancelled after the interaction was responded to,
+  or may have been. :meth:`~ui.Modal.wait` went on forever. If nobody responded, Discord
+  lets the user submit the modal again, so it goes on as before. It also goes on if
+  :meth:`~ui.Modal.interaction_check` refused the submission.
 - Forget all messages of a view when it ends, not only the last one.
 - Keep dynamic items when a view with them ends, if another view has them or they were
   added with :meth:`Client.add_dynamic_items`. They stopped working.
@@ -366,6 +403,58 @@ Avatars and other images:
   :meth:`Asset.replace`. ``%2B`` became ``%252B``. Only assets that you make yourself can
   have such a link. Their ``%2F`` and ``#fragment`` are kept now, too.
 - Add :attr:`Asset.format` and :attr:`Asset.size`.
+
+Cache of servers:
+
+- Forget the channels, threads, voice states, stages, scheduled events and sounds that were
+  deleted while a :class:`Guild` was unavailable. They stayed until the next login.
+- Forget emojis and stickers in :meth:`Client.get_emoji` and :meth:`Client.get_sticker` that
+  were deleted while their guild was unavailable. They stayed even after the bot had left
+  the guild.
+- Behavior change: :meth:`Client.fetch_guild` and the other requests that return a
+  :class:`Guild` no longer add its emojis and stickers to :attr:`Client.emojis` and
+  :attr:`Client.stickers`. A reply that was older than a deletion brought the emoji back for
+  good. Without a gateway connection both are empty.
+- Keep the :class:`Guild` object if the bot is removed from a guild and joins it again while
+  that guild is unavailable. Messages in the cache had the old one.
+- Forget members who left while a :class:`Guild` was unavailable. Discord often sends only
+  some of the members after that, so the others stay until the library has requested all of
+  them, which it does with ``chunk_guilds_at_startup``. They are shown as offline meanwhile.
+- Behavior change: :attr:`Guild.chunked` is ``False`` after the guild was unavailable if
+  Discord did not send all members. Then the library requests them even if their number is
+  the same as before.
+- Behavior change: :func:`on_guild_available` comes at once if the guild was loaded before it
+  became unavailable. It waited for the members if their number had changed. They are loaded
+  in the background, with at most half of what the library sends in a minute, and what the
+  bot itself leaves free, so that :meth:`Client.change_presence` and others don't wait after
+  a large outage. If the bot always sends as much as it may, about one guild is loaded per
+  minute.
+- Call :func:`on_member_join` for a member who had left while the guild was unavailable and
+  comes back. It was ignored, and :attr:`Guild.member_count` was too low.
+- Ignore an answer to :meth:`Guild.chunk` that Discord made before the guild was unavailable
+  and that arrives afterwards. It brought back members who had left. The library asks again.
+  Such an answer to :meth:`Guild.query_members` is still returned, but no longer cached.
+- Use the current name and avatar of a user who joins a guild, or who changed them while the
+  guild was unavailable. If a message or another guild in the cache had the old ones, then
+  they stayed until the next change.
+- Call :func:`on_presence_update` and :func:`on_user_update` if Discord sends only those
+  details of the user that changed. It raised a :exc:`KeyError`.
+- Keep :attr:`Guild.large` up to date when members join and leave.
+- Keep the channel and :class:`Thread` objects when a :class:`Guild` is available again, when
+  the bot is added to a thread, and when Discord sends the list of threads again. Messages and
+  views had the old ones, which no longer changed.
+- Set :attr:`Thread.me` to ``None`` and take the bot out of :attr:`Thread.members` when it
+  leaves a thread or is removed from it. Set :attr:`Thread.me` when Discord sends the list
+  of threads.
+- Give messages in the cache of an :class:`AutoShardedClient` their channel and author back
+  when a shard has a new session. Their channel stayed a :class:`PartialMessageable`, and
+  their author had the old :class:`Guild`.
+- Behavior change: :class:`AutoShardedClient` forgets the cached messages of guilds that the
+  bot is no longer in when a shard has a new session, as :class:`Client` already did.
+- Look up :attr:`StageInstance.scheduled_event` each time. It kept an event that had been
+  deleted, and stayed ``None`` if the event came later.
+- Return ``None`` from :attr:`Member.voice` if Discord says twice that a member has left
+  voice. It was a :class:`VoiceState` without a channel.
 
 Extensions and cogs:
 
@@ -2106,7 +2195,7 @@ New Features
 - Add support for guild templates (:issue:`2652`)
     - This adds :class:`Template` to read a template's information.
     - :meth:`Client.fetch_template` can be used to fetch a template's information from the API.
-    - :meth:`Client.create_guild` can now take an optional template to base the creation from.
+    - ``Client.create_guild`` can now take an optional template to base the creation from.
     - Note that fetching a guild's template is currently restricted for bot accounts.
 
 - Add support for guild integrations (:issue:`2051`, :issue:`1083`)

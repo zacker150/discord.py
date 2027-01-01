@@ -614,9 +614,13 @@ class BaseView:
 
         self.__restart_timeout()
 
-    def __restart_timeout(self) -> None:
-        if self.__timeout_task is not None:
+    def __cancel_timeout_task(self) -> None:
+        # A task of a closed event loop never runs again, and it can't be cancelled
+        if self.__timeout_task is not None and not self.__timeout_task.get_loop().is_closed():
             self.__timeout_task.cancel()
+
+    def __restart_timeout(self) -> None:
+        self.__cancel_timeout_task()
 
         if self.timeout:
             self.__timeout_expiry = time.monotonic() + self.timeout
@@ -625,7 +629,7 @@ class BaseView:
     def __finish(self, result: bool) -> None:
         if self.__result is None:
             self.__result = result
-            if self.__stopped is not None:
+            if self.__stopped is not None and not self.__stopped.get_loop().is_closed():
                 self.__stopped.set_result(result)
 
     def _dispatch_timeout(self):
@@ -672,9 +676,8 @@ class BaseView:
         self.__finish(False)
 
         self.__timeout_expiry = None
-        if self.__timeout_task is not None:
-            self.__timeout_task.cancel()
-            self.__timeout_task = None
+        self.__cancel_timeout_task()
+        self.__timeout_task = None
 
         if self.__store is not None:
             self.__store.remove_view(self)
@@ -713,7 +716,8 @@ class BaseView:
         if self.__result is not None:
             return self.__result
 
-        if self.__stopped is None:
+        if self.__stopped is None or self.__stopped.get_loop().is_closed():
+            # Nobody can wait for a future of a closed event loop any more
             self.__stopped = asyncio.get_running_loop().create_future()
 
         # The future is shared, so cancelling one waiting task must not cancel it

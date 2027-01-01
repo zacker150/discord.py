@@ -922,8 +922,8 @@ The following methods have been changed:
 - :meth:`Message.clear_reaction`
 - :meth:`Guild.create_category`
 - :meth:`Guild.create_custom_emoji`
-- :meth:`Client.create_guild`
-- :meth:`Template.create_guild`
+- ``Client.create_guild``
+- ``Template.create_guild``
 - :meth:`StageChannel.create_instance`
 - :meth:`Guild.create_role`
 - :meth:`Guild.create_stage_channel`
@@ -1065,7 +1065,7 @@ The following parameters are now positional-only:
 The following are now keyword-only:
 
 - Parameters in :meth:`Reaction.users`
-- Parameters in :meth:`Client.create_guild`
+- Parameters in ``Client.create_guild``
 - ``permissions``, ``guild``, ``redirect_uri``, and ``scopes`` parameters in :func:`utils.oauth_url`
 - ``high`` in :func:`utils.snowflake_time`
 
@@ -1075,7 +1075,7 @@ As a result, these parameters can no longer be ``None``:
 
 - ``size``, ``format``, and ``static_format`` in :meth:`Asset.replace`
 - ``check`` in :meth:`TextChannel.purge`
-- ``icon`` and ``code`` in :meth:`Client.create_guild`
+- ``icon`` and ``code`` in ``Client.create_guild``
 - ``roles`` in :meth:`Emoji.edit`
 - ``topic``, ``position`` and ``overwrites`` in :meth:`Guild.create_text_channel`
 - ``position`` and ``overwrites`` in :meth:`Guild.create_voice_channel`
@@ -1089,7 +1089,7 @@ As a result, these parameters can no longer be ``None``:
 - ``enable_emoticons`` in :meth:`StreamIntegration.edit`
 - ``mute``, ``deafen``, ``suppress``, and ``roles`` in :meth:`Member.edit`
 - ``position`` in :meth:`Role.edit`
-- ``icon`` in :meth:`Template.create_guild`
+- ``icon`` in ``Template.create_guild``
 - ``name`` in :meth:`Template.edit`
 - ``permissions``, ``guild``, ``redirect_uri``, ``scopes`` in :meth:`utils.oauth_url`
 - ``content``, ``username``, ``avatar_url``, ``tts``, ``file``, ``files``, ``embed``, ``embeds``, and ``allowed_mentions`` in :meth:`Webhook.send`
@@ -1201,8 +1201,8 @@ The following have been removed:
 
     - This has been marked deprecated by Discord and it was usually more or less out of date due to the pace they added them anyway.
 
-- ``region`` parameter from :meth:`Client.create_guild`
-- ``region`` parameter from :meth:`Template.create_guild`
+- ``region`` parameter from ``Client.create_guild``
+- ``region`` parameter from ``Template.create_guild``
 - ``region`` parameter from :meth:`Guild.edit`
 - ``on_private_channel_create`` event
 

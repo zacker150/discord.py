@@ -588,9 +588,9 @@ class TextChannel(discord.abc.Messageable, discord.abc.GuildChannel, Hashable):
         Deletes a list of messages. This is similar to :meth:`Message.delete`
         except it bulk deletes multiple messages.
 
-        As a special case, if the number of messages is 0, then nothing
-        is done. If the number of messages is 1 then single message
-        delete is done. If it's more than two, then bulk delete is used.
+        Repeated message IDs are ignored. With no distinct messages, nothing
+        is done. One distinct message is deleted individually. Two or more
+        distinct messages are deleted in bulk.
 
         You cannot bulk delete more than 100 messages or messages that
         are older than 14 days old.
@@ -613,7 +613,7 @@ class TextChannel(discord.abc.Messageable, discord.abc.GuildChannel, Hashable):
         Raises
         ------
         ClientException
-            The number of messages to delete was more than 100.
+            There were more than 100 distinct message IDs.
         Forbidden
             You do not have proper permissions to delete the messages.
         NotFound
@@ -621,21 +621,18 @@ class TextChannel(discord.abc.Messageable, discord.abc.GuildChannel, Hashable):
         HTTPException
             Deleting the messages failed.
         """
-        if not isinstance(messages, (list, tuple)):
-            messages = list(messages)
+        message_ids: SnowflakeList = utils._unique(message.id for message in messages)
 
-        if len(messages) == 0:
+        if not message_ids:
             return  # do nothing
 
-        if len(messages) == 1:
-            message_id: int = messages[0].id
-            await self._state.http.delete_message(self.id, message_id)
+        if len(message_ids) == 1:
+            await self._state.http.delete_message(self.id, message_ids[0], reason=reason)
             return
 
-        if len(messages) > 100:
+        if len(message_ids) > 100:
             raise ClientException('Can only bulk delete messages up to 100 messages')
 
-        message_ids: SnowflakeList = [m.id for m in messages]
         await self._state.http.delete_messages(self.id, message_ids, reason=reason)
 
     async def purge(
@@ -1235,9 +1232,9 @@ class VocalGuildChannel(discord.abc.Messageable, discord.abc.Connectable, discor
         Deletes a list of messages. This is similar to :meth:`Message.delete`
         except it bulk deletes multiple messages.
 
-        As a special case, if the number of messages is 0, then nothing
-        is done. If the number of messages is 1 then single message
-        delete is done. If it's more than two, then bulk delete is used.
+        Repeated message IDs are ignored. With no distinct messages, nothing
+        is done. One distinct message is deleted individually. Two or more
+        distinct messages are deleted in bulk.
 
         You cannot bulk delete more than 100 messages or messages that
         are older than 14 days old.
@@ -1256,7 +1253,7 @@ class VocalGuildChannel(discord.abc.Messageable, discord.abc.Connectable, discor
         Raises
         ------
         ClientException
-            The number of messages to delete was more than 100.
+            There were more than 100 distinct message IDs.
         Forbidden
             You do not have proper permissions to delete the messages.
         NotFound
@@ -1264,21 +1261,18 @@ class VocalGuildChannel(discord.abc.Messageable, discord.abc.Connectable, discor
         HTTPException
             Deleting the messages failed.
         """
-        if not isinstance(messages, (list, tuple)):
-            messages = list(messages)
+        message_ids: SnowflakeList = utils._unique(message.id for message in messages)
 
-        if len(messages) == 0:
+        if not message_ids:
             return  # do nothing
 
-        if len(messages) == 1:
-            message_id: int = messages[0].id
-            await self._state.http.delete_message(self.id, message_id)
+        if len(message_ids) == 1:
+            await self._state.http.delete_message(self.id, message_ids[0], reason=reason)
             return
 
-        if len(messages) > 100:
+        if len(message_ids) > 100:
             raise ClientException('Can only bulk delete messages up to 100 messages')
 
-        message_ids: SnowflakeList = [m.id for m in messages]
         await self._state.http.delete_messages(self.id, message_ids, reason=reason)
 
     async def purge(

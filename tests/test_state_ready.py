@@ -136,9 +136,7 @@ async def test_guild_goes_away_while_it_loads(happens, shards):
 @fake_clock
 async def test_guild_goes_away_while_it_loads_after_ready(happens):
     async with World(1) as w:
-        await w.log_in()
-        w.events.clear()
-        await w.down(1)
+        await asyncio.sleep(10)  # Ready without the guild, which is still unavailable
         await w.up(1, members=BIG)
         await (w.down if happens == 'unavailable' else w.gone)(1)
         await asyncio.sleep(60)
@@ -148,9 +146,7 @@ async def test_guild_goes_away_while_it_loads_after_ready(happens):
 @fake_clock
 async def test_new_session_while_a_guild_loads_after_ready():
     async with World(1) as w:
-        await w.log_in()
-        w.events.clear()
-        await w.down(1)
+        await asyncio.sleep(10)
         await w.up(1, members=HUGE)
         await w.new_session()
         await asyncio.sleep(60)

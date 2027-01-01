@@ -8,8 +8,11 @@ must stay.
 from __future__ import annotations
 
 import asyncio
+import datetime
 import gc
+import itertools
 import threading
+import time
 import weakref
 
 import aiohttp
@@ -17,8 +20,9 @@ import discord
 import pytest
 
 from fake_views import APP, CHANNEL, Clicks, Counter, Form, World, in_a_thread, on_fake_clock
-from fakes.clock import settle, until
-from fakes.http import Fault
+from fakes.clock import run, settle, until
+from fakes.http import Fault, memory
+from fakes.messages import Invalid
 
 
 # CancelledWait
@@ -777,6 +781,623 @@ async def test_command_reply_untracked_a_view_in_a_reply_follows_its_message(d):
     assert view.buttons['ok'].disabled
 
 
+# NoMessageId
+
+
+@pytest.mark.parametrize('route', ['webhook', 'webhook that waits', 'reply without the ID of its message'])
+@on_fake_clock
+async def test_no_message_id_clicks_reach_the_view_of_their_message(d, route):
+    """The bot sends two messages whose buttons have the same custom_id, and a user clicks the first one."""
+    d.leave_out_message_ids()
+    views = Clicks('ok'), Clicks('ok')
+    webhook = await d.webhook()
+    for view in views:
+        if route.startswith('webhook'):
+            await webhook.send('menu', view=view, wait=route == 'webhook that waits')
+        else:
+            await (await d.command()).response.send_message('menu', view=view)
+    first, second = d.messages
+    await d.click(first)
+    assert [view.clicks for view in views] == [['ok'], []]
+    assert all(d.store.is_message_tracked(int(message)) for message in (first, second))  # the views follow their messages
+
+
+@on_fake_clock
+async def test_no_message_id_a_persistent_view_stays(d):
+    """It answers a message from before a restart, also while and after a webhook message has the same button."""
+    persistent, other = Clicks('ok'), Clicks('ok', timeout=10)
+    d.client.add_view(persistent)
+    old = d.message_from_before_a_restart('ok')
+    await (await d.webhook()).send('menu', view=other)
+    await d.click(old)
+    await asyncio.sleep(11)
+    assert other.timed_out
+    await d.click(old)
+    assert (persistent.clicks, other.clicks) == (['ok', 'ok'], [])
+
+
+@on_fake_clock
+async def test_no_message_id_a_webhook_waits_only_for_a_message_with_buttons(d):
+    """Discord reports that it couldn't save a message only to those who wait."""
+    webhook = await d.webhook()
+    d.rest.save_quiet = False  # Discord saves only the messages of requests that wait
+    link = discord.ui.View().add_item(discord.ui.Button(label='link', url='https://example.com'))
+    for view in (discord.utils.MISSING, link):
+        assert await webhook.send('menu', view=view) is None
+    assert not d.messages
+    assert await webhook.send('menu', view=Clicks('ok')) is None
+    assert len(d.messages) == 1
+
+
+@pytest.mark.parametrize('wait', [False, True])
+@on_fake_clock
+async def test_no_message_id_a_webhook_message_with_a_poll(d, wait):
+    webhook, view = await d.webhook(), Clicks('ok')
+    poll = discord.Poll('question', datetime.timedelta(hours=1)).add_answer(text='answer')
+    await webhook.send(poll=poll, view=view, wait=wait)
+    (message_id,) = d.messages
+    assert poll.message is not None and poll.message.id == int(message_id)
+    await d.click(message_id)
+    assert view.clicks == ['ok']
+
+
+@pytest.mark.parametrize('end', ['before the send', 'during the send'])
+@on_fake_clock
+async def test_no_message_id_a_finished_view_is_not_stored(d, end):
+    webhook, view = await d.webhook(), Clicks('ok')
+    if end == 'before the send':
+        view.stop()
+        await webhook.send('menu', view=view)
+    else:
+        sending, gate = await d.held(webhook.send('menu', view=view))
+        view.stop()
+        gate.set()
+        await sending
+    assert len(d.messages) == 1 and not view.is_dispatching()
+    assert not d.anything_stored()
+
+
+# LostFormReply
+
+
+CALLBACK = ('POST', '/interactions/.*/callback')
+LOST = {
+    'server error, then refused': lambda: [Fault(502, after=True, only=CALLBACK)],
+    'server errors': lambda: [Fault(502, after=n == 0, only=CALLBACK) for n in range(5)],
+    'lost connection': lambda: [Fault('drop', after=True, only=CALLBACK)],
+}
+
+
+@pytest.mark.parametrize('made', ['in the loop', 'at import time'])
+@pytest.mark.parametrize('how', [*LOST, 'cancelled'])
+@on_fake_clock
+async def test_lost_form_reply_the_new_form_gets_its_text(d, how, made):
+    """A user closes a form and opens another one with the same custom_id. The bot gets an error, but the form opens."""
+    old, new = Form(), Form() if made == 'in the loop' else in_a_thread(Form)
+    await d.send_modal(old)
+    interaction = await d.command()
+    if how == 'cancelled':
+        sending, _ = await d.held(interaction.response.send_modal(new))
+        sending.cancel()
+        await asyncio.wait([sending])
+    else:
+        d.rest.plans.extend(LOST[how]())
+        if how == 'server error, then refused':
+            d.rest.expect(400)
+        with pytest.raises((discord.HTTPException, aiohttp.ClientError)):
+            await interaction.response.send_modal(new)
+        if how == 'server error, then refused':
+            d.api.assert_clean(40060)  # the second try, because the first one had opened the form
+    await d.submit()
+    assert (old.submitted_by, new.submitted_by) == ([], [1])
+    assert new.is_finished() and not d.store._modals.keys() - {id(old)}
+
+
+@on_fake_clock
+async def test_lost_form_reply_the_form_times_out(d):
+    form = Form(timeout=10)
+    d.rest.plans.append(Fault('drop', after=True, only=CALLBACK))
+    with pytest.raises(aiohttp.ClientError):
+        await d.send_modal(form)
+    await asyncio.sleep(11)
+    assert form.timeouts == 1
+    assert not d.anything_stored()
+
+
+@on_fake_clock
+async def test_lost_form_reply_a_refused_form_changes_nothing(d):
+    """The older form may still be open on another device."""
+    old, new = Form(), Form(timeout=10)
+    await d.send_modal(old)
+    form = next(reversed(d.api.responses))
+    interaction = await d.command()
+    d.rest.plans.append(Fault(400, only=CALLBACK))
+    with pytest.raises(discord.HTTPException):
+        await interaction.response.send_modal(new)
+    assert not new.is_dispatching()
+    await d.submit(form=form)
+    await asyncio.sleep(11)
+    assert (old.submitted_by, new.submitted_by, new.timeouts) == ([1], [], 0)
+
+
+@on_fake_clock
+async def test_lost_form_reply_an_ended_form_is_not_stored(d):
+    """The app stops the modal while it is on its way."""
+    form = Form()
+    sending, gate = await d.held((await d.command()).response.send_modal(form))
+    form.stop()
+    sending.cancel()
+    await asyncio.wait([sending])
+    assert not d.anything_stored() and form.is_finished()
+
+
+# ClosedLoop
+
+
+def in_two_event_loops(before, after):
+    """Runs a client, closes it, and runs it again, each time in an event loop of its own. So do two calls of Client.run."""
+    d = World()
+
+    async def life(use):
+        with memory(d.rest):
+            if d.client.is_closed():
+                d.client.clear()
+            await d.client.login(d.gateway.token)
+            d.channel = d.client.get_partial_messageable(CHANNEL)
+            await use(d)
+            await d.client.close()
+
+    for number, use in enumerate((before, after)):
+        run(life(use), start=1000 * number, patch_datetime=True)
+
+
+async def stop_waiting(view):
+    """What happens to a task that waits for a view when the event loop ends."""
+    waiting = asyncio.create_task(view.wait())
+    await settle()
+    waiting.cancel()
+    await asyncio.wait([waiting])
+    assert waiting.cancelled()
+
+
+@pytest.mark.parametrize('kind', [lambda: Clicks('ok'), Form], ids=['view', 'modal'])
+def test_closed_loop_wait_and_stop_work_in_the_next_one(kind):
+    view = in_a_thread(kind)
+
+    async def before(d):
+        d.client.add_view(view)
+        await stop_waiting(view)
+
+    async def after(d):
+        d.client.add_view(view)
+        waiting = asyncio.create_task(view.wait())
+        await settle()
+        assert not waiting.done()
+        view.stop()
+        assert await waiting is False
+        assert not view.is_dispatching() and not d.anything_stored()
+
+    in_two_event_loops(before, after)
+
+
+def test_closed_loop_a_view_can_be_stopped_after_it():
+    view = Clicks('ok')
+
+    async def before(d):
+        d.client.add_view(view)
+        await stop_waiting(view)
+
+    async def after(d):
+        view.stop()
+        assert view.is_finished() and not view.is_dispatching()
+        assert await view.wait() is False
+
+    in_two_event_loops(before, after)
+
+
+def test_closed_loop_a_view_times_out_in_the_next_one():
+    view = Clicks('ok', timeout=10)
+
+    async def before(d):
+        await d.send(view)
+        await stop_waiting(view)
+
+    async def after(d):
+        await d.send(view)
+        assert await view.wait() is True
+        await settle()
+        assert view.timed_out
+
+    in_two_event_loops(before, after)
+
+
+@pytest.mark.parametrize('action', ['stop', 'store'])
+def test_closed_loop_it_left_the_timer_behind(action):
+    """asyncio.run cancels all tasks before it closes its loop. A program that runs a loop by hand may not do that."""
+    view = Clicks('ok', timeout=10)
+    client = World().client
+
+    async def store():
+        client._connection.store_view(view, 1)
+        await asyncio.sleep(0)
+
+    loops = [asyncio.new_event_loop() for _ in range(2)]
+    loops[0].run_until_complete(store())
+    (timer,) = asyncio.all_tasks(loops[0])
+    loops[0].close()
+    if action == 'store':
+        loops[1].run_until_complete(store())
+        assert len(asyncio.all_tasks(loops[1])) == 1
+        loops[1].run_until_complete(asyncio.sleep(0, view.stop()))
+    else:
+        view.stop()
+    loops[1].close()
+    assert view.is_finished() and not view.is_dispatching()
+    timer._log_destroy_pending = False  # asyncio would write this to the log, rightly
+
+
+# FailedSubmit
+
+
+class Failing(Form):
+    """A form whose handlers are given by the test."""
+
+    def __init__(self, on_submit, on_error=None, allow=True, **kwargs):
+        super().__init__(**kwargs)
+        self.handlers = on_submit, on_error
+        self.allow = allow
+
+    async def interaction_check(self, interaction):
+        if self.allow == 'fails':
+            raise RuntimeError('on purpose')
+        return self.allow
+
+    async def on_submit(self, interaction):
+        await super().on_submit(interaction)
+        await self.handlers[0](interaction)
+
+    async def on_error(self, interaction, error):
+        if self.handlers[1] is not None:
+            await self.handlers[1](interaction)
+
+
+async def nothing(interaction):
+    pass
+
+
+async def fail(interaction):
+    raise RuntimeError('on purpose')
+
+
+async def cancelled(interaction):
+    raise asyncio.CancelledError
+
+
+async def answer(interaction):
+    await interaction.response.send_message('an answer')
+
+
+async def defer(interaction):
+    await interaction.response.defer(thinking=True)
+
+
+async def followed_by(interaction, *handlers):
+    for handler in handlers:
+        await handler(interaction)
+
+
+def both(*handlers):
+    return lambda interaction: followed_by(interaction, *handlers)
+
+
+@pytest.mark.parametrize(
+    ('on_submit', 'on_error'),
+    [
+        pytest.param(both(answer, fail), nothing, id='answer, then error'),
+        pytest.param(both(defer, fail), nothing, id='deferral, then error'),
+        pytest.param(both(answer, cancelled), nothing, id='answer, then cancelled'),
+        pytest.param(fail, answer, id='answer in on_error'),
+        pytest.param(fail, defer, id='deferral in on_error'),
+        pytest.param(fail, both(answer, fail), id='answer, then error in on_error'),
+        pytest.param(fail, both(answer, cancelled), id='answer, then cancelled in on_error'),
+    ],
+)
+@on_fake_clock
+async def test_failed_submit_an_answered_form_ends(d, on_submit, on_error):
+    form = Failing(on_submit, on_error)
+    await d.send_modal(form)
+    waiting = asyncio.create_task(form.wait())
+    await submit_and_ignore_errors(d)
+    assert waiting.done() and waiting.result() is False
+    assert not d.anything_stored()
+
+
+async def submit_and_ignore_errors(d, user_id=1):
+    """asyncio reports an error of on_error when the task is collected."""
+    asyncio.get_running_loop().set_exception_handler(lambda loop, context: None)
+    await d.submit(user_id)
+    gc.collect()
+
+
+@pytest.mark.parametrize('how', [*LOST, 'answered by another program', 'under way'])
+@on_fake_clock
+async def test_failed_submit_a_form_that_may_be_answered_ends(d, how):
+    """The reported case: Discord accepted the answer and closed the form, but the bot got an error."""
+    tasks = []
+
+    async def on_submit(interaction):
+        if how == 'answered by another program':
+            d.api.handle('POST', callback(interaction), {}, {'type': 5}, time.time)
+        if how == 'under way':
+            tasks.extend(await d.held(answer(interaction)))
+            raise RuntimeError('on purpose')
+        await answer(interaction)
+
+    form = Failing(on_submit)
+    await d.send_modal(form)
+    waiting = asyncio.create_task(form.wait())
+    d.rest.plans.extend(LOST.get(how, list)())
+    refused = how in ('server error, then refused', 'answered by another program')
+    if refused:
+        d.rest.expect(400)
+    await d.submit()
+    await asyncio.sleep(30)  # the library tries again after a second, and three more times
+    if refused:
+        d.api.assert_clean(40060)
+    if tasks:
+        tasks[1].set()
+        await tasks[0]
+    assert waiting.done() and waiting.result() is False
+    assert not d.anything_stored()
+
+
+def callback(interaction):
+    return f'/interactions/{interaction.id}/{interaction.token}/callback'
+
+
+async def refused(interaction):
+    """Discord refuses the answer, so the user gets none."""
+    with pytest.raises(discord.HTTPException):
+        await answer(interaction)
+    await fail(interaction)
+
+
+@pytest.mark.parametrize('made', ['in the loop', 'at import time'])
+@pytest.mark.parametrize(
+    ('first', 'on_error'),
+    [
+        pytest.param(fail, None, id='error'),
+        pytest.param(cancelled, None, id='cancelled'),
+        pytest.param(fail, fail, id='error in on_error'),
+        pytest.param(refused, None, id='refused answer'),
+    ],
+)
+@on_fake_clock
+async def test_failed_submit_the_user_submits_an_unanswered_form_again(d, first, on_error, made):
+    """Discord keeps the form open then, and says "Something went wrong. Try again."."""
+    handlers = [answer, first]
+    make = lambda: Failing(lambda interaction: handlers.pop()(interaction), on_error)  # noqa: E731
+    form = make() if made == 'in the loop' else in_a_thread(make)
+    await d.send_modal(form)
+    waiting = asyncio.create_task(form.wait())
+    await settle()
+    if first is refused:
+        d.rest.plans.append(Fault(400, only=CALLBACK))
+    await submit_and_ignore_errors(d)
+    assert not waiting.done() and not form.is_finished() and form.is_dispatching()
+    await d.submit()
+    assert form.submitted_by == [1, 1]
+    assert waiting.done() and waiting.result() is False
+    assert not d.anything_stored()
+
+
+@pytest.mark.parametrize('allow', [False, 'fails'])
+@on_fake_clock
+async def test_failed_submit_a_form_goes_on_if_its_check_refuses_the_submission(d, allow):
+    form = Failing(answer, allow=allow)
+    await d.send_modal(form)
+    await d.submit()
+    assert not form.is_finished() and form.is_dispatching()
+    form.allow = True
+    await d.submit()
+    assert form.is_finished() and form.submitted_by == [1]
+
+
+class Checked(Form):
+    """A form that answers every submission. Its check refuses user 2, and a bad text."""
+
+    def __init__(self, refuse):
+        super().__init__()
+        self.refuse = refuse
+
+    async def interaction_check(self, interaction):
+        if interaction.user.id != 2 and self.text.component.value != 'bad':
+            return True
+        if self.refuse == 'raises':
+            raise RuntimeError('on purpose')
+        await interaction.response.send_message('refused')
+        return False
+
+    async def on_error(self, interaction, error):
+        await interaction.response.send_message('refused')
+
+    async def on_submit(self, interaction):
+        await super().on_submit(interaction)
+        await interaction.response.send_message('an answer')
+
+
+@pytest.mark.parametrize('refuse', ['returns False', 'raises'])
+@on_fake_clock
+async def test_failed_submit_wait_does_not_return_a_refused_text(d, refuse):
+    """After `if await modal.wait(): return`, an app uses the text. It must not be one that the check refused.
+
+    So the modal goes on, although the answer closed it on the screen. This one ends when the user opens it again.
+    """
+    form = Checked(refuse)
+    await d.send_modal(form)
+    waiting = asyncio.create_task(form.wait())
+    await d.submit(text='bad')
+    assert not waiting.done() and form.is_dispatching() and form.submitted_by == []
+    await d.send_modal(form)
+    await d.submit(text='good')
+    assert waiting.done() and waiting.result() is False
+    assert form.text.component.value == 'good' and form.submitted_by == [1]
+
+
+@pytest.mark.parametrize('refuse', ['returns False', 'raises'])
+@pytest.mark.parametrize('how', ['sent to both', 'added for everyone'])
+@on_fake_clock
+async def test_failed_submit_a_refused_user_does_not_end_the_form_of_another(d, how, refuse):
+    """Somebody who isn't allowed to use a form must not be able to switch it off."""
+    form = in_a_thread(lambda: Checked(refuse))
+    forms = {}
+    if how == 'added for everyone':
+        d.client.add_view(form)
+        forms = {user: d.form_from_before_a_restart(form, user) for user in (1, 2)}
+    else:
+        for user in (1, 2):
+            await d.send_modal(form, user)
+    await d.submit(2, form=forms.get(2))
+    assert form.is_dispatching() and form.submitted_by == []
+    await d.submit(1, form=forms.get(1))
+    assert form.submitted_by == [1] and form.is_finished()
+
+
+@pytest.mark.parametrize('refused', ['both', 'the first'])
+@on_fake_clock
+async def test_failed_submit_two_answers_at_once_are_refused(d, refused):
+    """on_submit starts two answers, which the library sends one after the other. If Discord refuses both, nobody has
+    answered. If on_submit fails while the second one is on its way, the user may get it."""
+    asyncio.get_running_loop().set_exception_handler(lambda loop, context: None)
+    answers, ends = {}, '12' if refused == 'both' else '1'
+
+    async def on_submit(interaction):
+        if len(form.submitted_by) == 2:
+            return await answer(interaction)
+        for number in '12':
+            gate = asyncio.Event()
+            d.rest.plans.append(Fault(400 if number in ends else None, gate=gate, only=CALLBACK))
+            answers[number] = asyncio.create_task(answer(interaction)), gate
+            await settle()
+        for number in ends:
+            task, gate = answers[number]
+            gate.set()
+            await asyncio.wait([task])
+            assert isinstance(task.exception(), discord.HTTPException)
+        raise RuntimeError('on purpose')
+
+    form = Failing(on_submit)
+    await d.send_modal(form)
+    waiting = asyncio.create_task(form.wait())
+    await d.submit()
+    await asyncio.sleep(1)
+    if refused == 'both':
+        assert not waiting.done() and form.is_dispatching()
+        await d.submit()
+        assert form.submitted_by == [1, 1]
+    assert waiting.done() and waiting.result() is False
+    for task, gate in answers.values():
+        gate.set()
+        await asyncio.wait([task])
+    assert not d.anything_stored()
+
+
+@pytest.mark.parametrize('first_ends', ['during the second', 'after the second'])
+@on_fake_clock
+async def test_failed_submit_overlapping_submissions(d, first_ends):
+    """The first one takes so long that the user tries again. It fails without an answer, which changes nothing."""
+    gates = [asyncio.Event(), asyncio.Event()]
+
+    async def on_submit(interaction):
+        if len(form.submitted_by) == 1:
+            await gates[0].wait()
+            raise RuntimeError('on purpose')
+        await gates[1].wait()
+        await answer(interaction)
+
+    form = Failing(on_submit)
+    await d.send_modal(form)
+    waiting = asyncio.create_task(form.wait())
+    for _ in range(2):
+        await d.submit()
+    assert form.submitted_by == [1, 1]
+    if first_ends == 'during the second':
+        gates[0].set()
+        await settle()
+        assert not waiting.done() and form.is_dispatching()
+        gates[1].set()
+        await settle()
+    else:
+        gates[1].set()
+        await settle()
+        assert waiting.done() and not form.is_dispatching()
+        gates[0].set()
+        await settle()
+    assert waiting.done() and form.is_finished() and not form.is_dispatching()
+    assert not d.anything_stored()
+
+
+@pytest.mark.parametrize('order', ['1122', '1212', '1221'])
+@on_fake_clock
+async def test_failed_submit_two_submissions_end_like_those_of_the_model(d, order):
+    """Every pair of ends that ModalStore.tla has, in every order: `order` has the start and the end of each submission.
+
+    The form ends with the first submission that succeeds or that may be answered. Nothing else changes it.
+    """
+    ends = {
+        'FinishSubmit': both(answer),
+        'CheckRefuses': None,
+        'Fail, given': both(answer, fail),
+        'Fail, none': fail,
+        'Fail, unclear': both(lose_the_reply(d), fail),
+    }
+    asyncio.get_running_loop().set_exception_handler(lambda loop, context: None)
+    for pair in itertools.product(ends, repeat=2):
+        gates = {}
+
+        class Scripted(Form):
+            async def interaction_check(self, interaction):
+                number = str(len(gates) + 1)
+                gates[number] = asyncio.Event()
+                await gates[number].wait()
+                interaction.extras['end'] = ends[pair[int(number) - 1]]
+                return interaction.extras['end'] is not None
+
+            async def on_submit(self, interaction):
+                await interaction.extras['end'](interaction)
+
+        form = Scripted()
+        await d.send_modal(form)
+        waiting = asyncio.create_task(form.wait())
+        started, over = set(), False
+        for number in order:
+            if number not in started:
+                started.add(number)
+                if over:
+                    with pytest.raises(Invalid, match='The modal is closed'):
+                        await d.submit()
+                else:
+                    await d.submit()
+                    assert number in gates, (pair, number)
+            elif number in gates:
+                gates[number].set()
+                await settle()
+                over = over or pair[int(number) - 1] not in ('CheckRefuses', 'Fail, none')
+            assert (waiting.done(), form.is_finished(), form.is_dispatching()) == (over, over, not over), (pair, number)
+        form.stop()
+        assert await waiting is False
+        assert not d.anything_stored()
+
+
+def lose_the_reply(d):
+    async def lost(interaction):
+        d.rest.plans.append(Fault('drop', after=True, only=CALLBACK))
+        with pytest.raises(aiohttp.ClientError):
+            await answer(interaction)
+
+    return lost
+
+
 # Known limits, and behavior that looks like a bug
 
 
@@ -806,6 +1427,21 @@ async def test_two_edits_at_once_answered_in_reverse_order(d):
     await first
     await d.click(message.id, 'ok')  # The message shows `two`.
     assert (one.clicks, two.clicks) == (['ok'], [])
+
+
+@on_fake_clock
+async def test_two_forms_at_once_answered_in_reverse_order(d):
+    """One user runs two commands within moments. The text goes to the form whose answer came last, not to the one on top."""
+    one, two = Form(), Form()
+    commands = [await d.command() for _ in range(2)]
+    first, first_gate = await d.held(commands[0].response.send_modal(one))
+    second, second_gate = await d.held(commands[1].response.send_modal(two))
+    second_gate.set()
+    await second
+    first_gate.set()
+    await first
+    await d.submit()
+    assert (one.submitted_by, two.submitted_by) == ([1], [])
 
 
 @pytest.mark.parametrize('end', ['stop', 'timeout'])

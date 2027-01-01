@@ -133,7 +133,7 @@ class Reference:
             self.fill_cache()
         elif event == 'join':  # If the member is cached, the event is ignored except that the result has them
             self.left = False
-            self.result = dict(self.cached) if self.cached else self.new(event)
+            self.result = dict(self.cached) if self.cached else {**self.new(event), 'user': event}
             self.fill_cache()
         elif event == 'update':
             self.change(member=event, user=event)
