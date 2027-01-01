@@ -861,6 +861,10 @@ class Client:
             'shard_id': self.shard_id,
         }
         closing = self._closing
+        if self.ws is not None and not closing.started:
+            # An earlier connect() ended without close(). Changes that still wait go on with our connections
+            ws_params['presences'] = self.ws._presence_limiter
+            self.ws._presence_limiter.resume()
 
         def next_attempt(logged_in: bool, resume: bool) -> None:
             if self.ws is None:
@@ -2412,7 +2416,8 @@ class Client:
             If the ``activity`` parameter is not the proper type.
         ConnectionResetError
             The client isn't connected, or was closed before the change could be sent. Or it lost
-            its connection while it was closing, and doesn't connect again.
+            its connection while it was closing or after :meth:`connect` has ended, and doesn't
+            connect again.
         """
 
         if status is None:

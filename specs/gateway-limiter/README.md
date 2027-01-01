@@ -111,6 +111,7 @@ and `guild.me` showed a presence that nobody saw. `PresenceRatelimiter` in `disc
   good. From then on a call waits only as long as there is a connection that is logged in. `close()` waits for the cleanups of cogs and of the
   translator, and a cleanup can wait for a call, so a call that waits in vain would keep the client open forever. While the connection is there, the
   last presence of a cleanup is still sent. An attempt that was under way can still succeed, and then calls work again.
+  If `connect()` is called again and the client isn't closing, it goes on with the limiter, and calls wait for its next connection again.
 - `ShardInfo.disconnect()` closes the limiter of that shard, so calls fail until somebody connects it again. They could wait for that, but it may never
   happen, and a call for all shards would wait with them.
 - The limiter is closed just before the socket. A call in between raises an error, because nobody would end its wait.
@@ -169,6 +170,8 @@ the limiter and the socket are closed. Which calls a cleanup waits for isn't kno
 - The same holds if the connection is lost during the send. Discord may have that presence or not.
 - A call that is made while there is no connection raises an error at once, also if earlier calls still wait. Once there is a new socket, it waits
   until that is logged in, or raises the same error if the client closes.
+- In the model nobody connects again for good after the first step of the closing. So it can't see a second `connect()` after one that was
+  cancelled. `test_connect_is_called_again` in `tests/test_presence_cleanup.py` has that order.
 
 ## Messages in the background
 
