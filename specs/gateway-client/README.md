@@ -78,7 +78,7 @@ production. Every bug has a config with its own name, which fixes all the others
 | --- | --- | --- | --- | --- | --- | --- |
 | `DeadResumeUrl` | The client tries the same dead resume URL forever and never the default gateway. | `client.py:791`, `gateway.py:399` | The resume host refuses, hangs up, times out or answers 4xx. Only 5xx falls back. | `Connects` | high | `dead_resume_url` |
 | `ResumeUrlForgotten` | Every later RESUME of the session goes to the default gateway. Discord documents that this leads to more disconnects. | `gateway.py:401`, `413` | The resume URL answers 5xx, and the fallback is dropped before READY. | `ResumeUrlKept` | medium | `resume_url_forgotten` |
-| `BareFallbackUrl` | The fallback after a 5xx connects without version, encoding and compression, so nothing guarantees the format that the client decodes. A crash with `ZstdError` follows only if Discord compresses the payload, which nobody has observed: see [Assumptions](#assumptions-that-tlc-doesnt-check). | `gateway.py:400` | The resume URL answers 5xx. | `FormatRequested` | high | `fallback_without_query` |
+| `BareFallbackUrl` | The fallback after a 5xx connects without version, encoding and compression, so nothing guarantees the format that the client decodes. Discord then compresses READY with zlib, which a client that decodes zstd can't read: `ZstdError`. See [Assumptions](#assumptions-that-tlc-doesnt-check). | `gateway.py:400` | The resume URL answers 5xx. | `FormatRequested` | high | `fallback_without_query` |
 | `BackoffIgnoresClose` | `connect()` keeps sleeping after `close()`, for up to 1024 s, and the program doesn't exit. | `client.py:782` | `close()` during a pause between attempts. | `CloseEndsBackoff` | high | `close_during_backoff` |
 | `CancelledClose` | Cancelling one caller of `close()` cancels the closing itself. The socket stays open, `connect()` goes on, `is_closed()` is true, and every later `close()` raises `CancelledError`. | `client.py:802`, `818`, `359` | `wait_for(client.close(), ...)` runs out, for example while voice disconnects. | `CloseStopsConnect` | high | `cancelled_close`, `cancelled_close_hits_other_callers` |
 | `NoSocketYet` | `connect()` dies with `AttributeError: 'NoneType' object has no attribute 'sequence'`. | `client.py:735` | The very first connection is lost, or the client is closed, before HELLO. | `NoCrash` | high | `first_connection_dropped`, `close_while_waiting_for_hello` |
@@ -295,8 +295,9 @@ them and exits with 1. A case that doesn't end within 90 s is reported as an err
 - The model and `repro/` let Discord close the connection with 4002 after a RESUME without a session ID. The real Discord
   [answers with INVALID_SESSION at once](https://github.com/zacker150/discord.py/blob/master/specs/discord-behaviour.md#4-a-wrong-resume-gives-invalid_session-not-a-close-code).
   So the endless repetition in `ResumeWithoutSession` doesn't happen there, but the RESUME with a null session ID does.
-- **Assumed, never observed:** that Discord compresses payloads after an IDENTIFY with `compress: true` if the URL asked for
-  no transport compression. The `ZstdError` crash in `BareFallbackUrl` depends on it, the missing query string doesn't.
+- After an IDENTIFY with `compress: true`, Discord compresses READY and GUILD_CREATE with zlib if the URL asked for no
+  transport compression. That was [measured](../discord-behaviour.md#close-codes-and-payloads). The `ZstdError` crash in
+  `BareFallbackUrl` depends on it, the missing query string doesn't.
 - The server in the reproductions is a local fake. No real Discord was contacted.
 - Sending HELLO's heartbeat, IDENTIFY and RESUME doesn't suspend. It would only if 64 KiB were waiting to be written.
 

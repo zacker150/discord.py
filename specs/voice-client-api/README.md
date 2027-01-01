@@ -216,8 +216,6 @@ in the same order as before (`test_a_subclass_sees_every_call`). Other `VoicePro
 - Other `VoiceProtocol`s that are cancelled in `connect()` stay registered, as before.
 - Before Python 3.12, `DiscordVoiceWebSocket.poll_event` in `gateway.py` can still lose a cancellation, because it uses
   `asyncio.wait_for`.
-- `SocketReader`, the thread that reads voice packets, never ends if it's stopped while it still starts. That is
-  `StartupReset` in the socket reader's model ([#69](https://github.com/zacker150/discord.py/pull/69)).
 
 ## Properties
 
