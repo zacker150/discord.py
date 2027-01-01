@@ -537,6 +537,84 @@ def test_check_that_adds_to_a_deletion_of_unknown_messages():
     clock.run(main())
 
 
+# ClosedWait: wait_for() on a closed client. Client raised an AttributeError, and AutoShardedClient waited
+
+
+CLIENTS = pytest.mark.parametrize('options', [{}, {'shard_count': 1}], ids=['client', 'sharded'])
+
+
+def new_client(options):
+    return (discord.AutoShardedClient if options else discord.Client)(intents=discord.Intents.none(), **options)
+
+
+@CLIENTS
+def test_wait_on_a_closed_client(options):
+    async def main():
+        client = new_client(options)
+        async with client:
+            before = asyncio.create_task(client.wait_for('ping'))
+            await settle()
+        with pytest.raises(discord.ClientException, match='closed'):
+            client.wait_for('ping')
+        assert list(client._listeners) == ['ping'] and len(client._listeners['ping']) == 1
+
+        client.clear()
+        after = asyncio.create_task(client.wait_for('ping'))
+        await settle()
+        client.dispatch('ping', 1)
+        assert [await ends(task) for task in (before, after)] == [1, 1]
+
+    clock.run(main())
+
+
+@pytest.mark.parametrize('ending', [OSError, asyncio.CancelledError])
+@CLIENTS
+def test_wait_after_a_close_that_did_not_succeed(options, ending):
+    async def cut_short():
+        if ending is asyncio.CancelledError:
+            asyncio.current_task().cancel()
+            await asyncio.sleep(0)
+        raise OSError
+
+    async def main():
+        client = new_client(options)
+        await client._async_setup_hook()
+        client._connection.close = cut_short
+        with pytest.raises(ending):
+            await client.close()
+        with pytest.raises(discord.ClientException, match='closed'):
+            client.wait_for('ping')
+
+        client.clear()
+        waiting = asyncio.create_task(client.wait_for('ping'))
+        await settle()
+        client.dispatch('ping', 1)
+        assert await ends(waiting) == 1
+
+    clock.run(main())
+
+
+@CLIENTS
+def test_wait_while_the_client_closes(options):
+    """What the client cleans up can still wait for events."""
+
+    class Translator(discord.app_commands.Translator):
+        async def unload(self):
+            waiting = asyncio.create_task(client.wait_for('ping'))
+            await settle()
+            client.dispatch('ping', 1)
+            heard.append(await waiting)
+
+    async def main():
+        await discord.app_commands.CommandTree(client).set_translator(Translator())
+        async with client:
+            pass
+
+    client, heard = new_client(options), []
+    clock.run(main())
+    assert heard == [1]
+
+
 # ListenerSkipped: with asyncio.eager_task_factory a listener runs inside of dispatch(), and can change the listeners
 
 

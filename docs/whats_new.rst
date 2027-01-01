@@ -707,6 +707,9 @@ Waiting for events:
 - Take exactly the deleted messages out of the cache if a ``check`` changes
   :attr:`RawBulkMessageDeleteEvent.cached_messages`. Messages stayed in the cache, or
   :meth:`Client.start` ended with a :exc:`ValueError`.
+- Behavior change: :meth:`Client.wait_for` raises :exc:`ClientException` once the client is
+  closed, until :meth:`Client.clear` is called. :class:`Client` raised an
+  :exc:`AttributeError`, and :class:`AutoShardedClient` waited although no events come.
 
 Connecting, reconnecting and closing:
 
