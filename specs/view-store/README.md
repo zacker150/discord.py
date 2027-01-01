@@ -59,6 +59,7 @@ Line numbers are those of commit `42bdac57`, which has the ten fixes above.
 | Name | What happens | Where | Trigger | Property violated | Config |
 | --- | --- | --- | --- | --- | --- |
 | `NoMessageId` | A view that a webhook sends is stored without the ID of its message, like a persistent view. A newer view with the same `custom_id` takes its clicks. It also takes those of a persistent view, which gets none any more when the newer one has ended. | `webhook/async_.py:1975` | Send two views with the same fixed `custom_id` through a webhook of the bot, without `wait=True` | `ClickReachesView`, `ViewFollowsMessage`, `PersistentViewKept` | `NoMessageId*` |
+| `LostFormReply` | A user closes a form and opens another one with the same `custom_id`. Discord opens it, but `send_modal` raises, because the answer got lost. The text of the new form goes to the old modal. | `interactions.py:1334` | A lost connection, a server error or a cancelled task at that moment | `LostFormReachesModal` | `LostFormReply` |
 
 `NoMessageId` also happens if Discord's answer to a response has the message but not the field `response_message_id`. Discord
 documents the field as optional and doesn't say when it is missing. Only a fake Discord has done that so far.
@@ -67,6 +68,8 @@ documents the field as optional and doesn't say when it is missing. Only a fake 
 
 - `NoMessageId`: ask Discord to wait, and use the ID of the message in the answer, also in that of a response. The caller
   of `Webhook.send` still gets `None` without `wait=True`.
+- `LostFormReply`: store the modal also if `send_modal` raises, unless Discord certainly refused it. If it didn't open
+  either, that does no harm: the user did something else after the older form, so they can't have that open any more.
 - `CancelledWait`: await `asyncio.shield(future)`.
 - `MadeOutsideLoop`: remember the result in a field. Only `wait()` makes a future. A modal made while no event loop runs
   can be used again: `send_modal` and `Client.add_view` start it again, with a new future. It then also answers other
@@ -103,6 +106,7 @@ documents the field as optional and doesn't say when it is missing. Only a fake 
   modal is sent again. Today it never times out. The default is no timeout.
 - `Webhook.send` with buttons or menus returns when Discord has saved the message, and raises if it couldn't. Before, such
   a message got lost without an error, unless `wait=True` was given.
+- After a `send_modal` that raised, the modal listens and its timeout runs, unless Discord certainly refused it.
 - Views in replies to commands and clicks follow their messages again. That was so before 2.7.1.
 - After a failed `edit_original_response` or `followup.edit_message` with a view, the old view no longer follows updates.
   `Message.edit` already behaves like that. With overlapping edits, a failure of the last one to end has this effect too.
@@ -166,6 +170,7 @@ view would go on answering, which contradicts the documentation of `stop()`.
 | `SubmissionReachesModal` | A submitted form reaches its own modal, if that is still going. A modal made at import time is going again once it was sent again. |
 | `KeptWhileReachable` | The library keeps a modal alive exactly as long as it is going and a submission can find it. |
 | `WaitForThisSend` | `wait()` after a `send_modal` returns only if the modal ended after that send. |
+| `LostFormReachesModal` | The same after a `send_modal` that raised, if the form may have opened all the same. |
 | `OldFormReachesEveryone` | A form from before a restart reaches the modal that was added for everyone. |
 | `OnlyOwnUser` | A modal gets text only from users it was sent to, unless it was added for everyone. |
 | `SubmissionHandled` (liveness) | A submission is handled in the end, unless its modal ended. |
@@ -184,9 +189,9 @@ java -cp tla2tools.jar tlc2.TLC -config ViewStore.cfg ViewStore.tla   # one conf
 python run_all.py "java -cp tla2tools.jar tlc2.TLC -workers 4"        # all, compared with the expected results
 ```
 
-`run_all.py` runs them one after another, which takes over half an hour. With names of configs at the end, it runs only
-those. The times below are with 4 workers. State counts of failing configs vary between runs, because TLC stops at the
-first error.
+`run_all.py` runs them one after another, which took about 3 hours on a busy computer. With names of configs at
+the end, it runs only those. The times below are with 4 workers. State counts of failing configs vary between runs,
+because TLC stops at the first error.
 
 | Config | Model | Expected and actual result | Distinct states | Time |
 | --- | --- | --- | --- | --- |
@@ -197,19 +202,19 @@ first error.
 | `Deep` | `ViewStore` | no error | 4,484,716 | 3 min 21 s |
 | `MoreViews` | `ViewStore` | no error | 5,365,178 | 6 min 13 s |
 | `ViewLife` | `ViewLife` | no error | 53,466 | 23 s |
-| `ModalStore` | `ModalStore` | no error | 1,015,272 | 4 min 49 s |
-| `MoreModals` | `ModalStore` | no error | 6,793,961 | 5 min 53 s |
-| `ImportedModal` | `ModalStore` | no error | 922,091 | 3 min 25 s |
-| `ImportedModalWaits` | `ModalStore` | no error | 153,931 | 25 s |
-| `ImportedAndOwn` | `ModalStore` | no error | 3,311,182 | 2 min 54 s |
+| `ModalStore` | `ModalStore` | no error | 1,820,328 | 38 min 17 s |
+| `MoreModals` | `ModalStore` | no error | 9,859,279 | 13 min 21 s |
+| `ImportedModal` | `ModalStore` | no error | 1,737,478 | 1 h 18 min |
+| `ImportedModalWaits` | `ModalStore` | no error | 270,255 | 2 min 20 s |
+| `ImportedAndOwn` | `ModalStore` | no error | 5,742,306 | 3 min 17 s |
 | `AsWritten` | `ViewStore` | `DynamicClickAnswered` violated | 1,164 | 2 s |
 | `ViewLifeAsWritten` | `ViewLife` | `OverMeansGone` violated | 24 | 2 s |
-| `ModalStoreAsWritten` | `ModalStore` | `OldFormReachesEveryone` violated | 385 | 2 s |
+| `ModalStoreAsWritten` | `ModalStore` | `OldFormReachesEveryone` violated | 406 | 15 s |
 | `EndTakesOthers` | `ViewStore` | `ClickReachesView` violated | 68,719 | 5 s |
 | `EndTakesOthersUpdates` | `ViewStore` | `ViewFollowsMessage` violated | 22,863 | 4 s |
 | `EndTakesOthersPersistent` | `ViewStore` | `PersistentViewKept` violated | 5,683 | 2 s |
-| `EndTakesOthersModal` | `ModalStore` | `SubmissionReachesModal` violated | 16,805 | 3 s |
-| `EndTakesOthersModalLost` | `ModalStore` | `SubmissionHandled` violated | 470,270 | 1 min 8 s |
+| `EndTakesOthersModal` | `ModalStore` | `SubmissionReachesModal` violated | 5,341 | 7 s |
+| `EndTakesOthersModalLost` | `ModalStore` | `SubmissionHandled` violated | 54,857 | 2 min 1 s |
 | `OneMessageRemembered` | `ViewStore` | `NothingLeft` violated | 44,919 | 7 s |
 | `SharedDynamic` | `ViewStore` | `DynamicClickAnswered` violated | 1,455 | 2 s |
 | `UnguardedEdit` | `ViewStore` | `EditNotUndone` violated | 12,165 | 3 s |
@@ -219,31 +224,33 @@ first error.
 | `NoMessageId` | `ViewStore` | `ClickReachesView` violated | 15,701 | 31 s |
 | `NoMessageIdUpdates` | `ViewStore` | `ViewFollowsMessage` violated | 462 | 4 s |
 | `NoMessageIdPersistent` | `ViewStore` | `PersistentViewKept` violated | 2,203 | 15 s |
+| `LostFormReply` | `ModalStore` | `LostFormReachesModal` violated | 187 | 12 s |
 | `CancelledWait` | `ViewLife` | `ClickHandled` violated | 2,252 | 2 s |
 | `CancelledWaitOthers` | `ViewLife` | `WaitTellsTruth` violated | 1,125 | 2 s |
 | `CancelledWaitTimeout` | `ViewLife` | `TimesOut` violated | 66,208 | 5 s |
 | `MadeOutsideLoop` | `ViewLife` | `ClickHandled` violated | 553 | 2 s |
 | `MadeOutsideLoopStop` | `ViewLife` | `OverMeansGone` violated | 24 | 1 s |
 | `MadeOutsideLoopWait` | `ViewLife` | `WaitReturns` violated | 54,534 | 5 s |
-| `MadeOutsideLoopModal` | `ModalStore` | `WaitForThisSend` violated | 4,348 | 2 s |
-| `MadeOutsideLoopModalWait` | `ModalStore` | `WaitReturns` violated | 475 | 2 s |
+| `MadeOutsideLoopModal` | `ModalStore` | `WaitForThisSend` violated | 6,398 | 36 s |
+| `MadeOutsideLoopModalWait` | `ModalStore` | `WaitReturns` violated | 541 | 16 s |
 | `TimeoutChange` | `ViewLife` | `OnTime` violated | 6,667 | 2 s |
 | `TimeoutChangeNever` | `ViewLife` | `TimesOut` violated | 71,063 | 5 s |
-| `ModalCrossUser` | `ModalStore` | `OnlyOwnUser` violated | 1,911 | 2 s |
-| `ModalCrossUserEveryone` | `ModalStore` | `OldFormReachesEveryone` violated | 807 | 2 s |
+| `ModalCrossUser` | `ModalStore` | `OnlyOwnUser` violated | 1,420 | 15 s |
+| `ModalCrossUserEveryone` | `ModalStore` | `OldFormReachesEveryone` violated | 912 | 11 s |
 | `LimitDynamicOnly` | `ViewStore` | `LimitDynamicEnds` violated | 382 | 2 s |
 | `LimitFailedEdit` | `ViewStore` | `LimitFollowsAfterRefusal` violated | 7,720 | 3 s |
 | `LimitReverseAnswers` | `ViewStore` | `LimitAnyOrder` violated | 86,250 | 6 s |
+| `LimitTwoForms` | `ModalStore` | `SubmissionReachesModal` violated | 325 | 13 s |
 | `LimitLinkOnly` | `ViewLife` | `LimitLinksTimeOut` violated | 53,466 | 5 s |
 | `MutantNoRecheck` | `ViewLife` | `NotEarly` violated | 4,883 | 2 s |
 | `MutantKeepClass` | `ViewStore` | `ClassGoesWithLastView` violated | 542 | 2 s |
 | `MutantThreadCancels` | `ViewLife` | `TimesOut` violated | 39,654 | 5 s |
-| `MutantNoReuse` | `ModalStore` | `SubmissionReachesModal` violated | 230 | 2 s |
-| `MutantForgetUsers` | `ModalStore` | `SubmissionReachesModal` violated | 1,983 | 2 s |
-| `MutantNoFinishedCheck` | `ModalStore` | `NothingLeft` violated | 103 | 3 s |
-| `MutantDropTooEarly` | `ModalStore` | `SubmissionReachesModal` violated | 1,733 | 3 s |
-| `MutantKeepReplaced` | `ModalStore` | `KeptWhileReachable` violated | 100 | 2 s |
-| `MutantOneEntry` | `ModalStore` | `SubmissionReachesModal` violated | 6,732 | 5 s |
+| `MutantNoReuse` | `ModalStore` | `SubmissionReachesModal` violated | 284 | 11 s |
+| `MutantForgetUsers` | `ModalStore` | `SubmissionReachesModal` violated | 1,126 | 17 s |
+| `MutantNoFinishedCheck` | `ModalStore` | `NothingLeft` violated | 110 | 5 s |
+| `MutantDropTooEarly` | `ModalStore` | `SubmissionReachesModal` violated | 2,321 | 5 s |
+| `MutantKeepReplaced` | `ModalStore` | `KeptWhileReachable` violated | 104 | 48 s |
+| `MutantOneEntry` | `ModalStore` | `SubmissionReachesModal` violated | 3,766 | 5 s |
 
 `Limit*` shows a known limit in the fixed design. `Mutant*` is the fixed design with a mistake made on purpose, for
 properties that no bug here violates. In the configs that pass, every action is taken, with one exception:
@@ -279,6 +286,7 @@ These stay as they are. The last section of `tests/test_view_store.py` shows mos
 | Limit | Why no fix |
 | --- | --- |
 | Two edits of one message at once, answered in reverse order: clicks go to the view whose answer came last, not to the one that users see. | Edits with different views should take turns. |
+| One user runs two commands at once, and both answer with a form with the same `custom_id`. If Discord's answers change places, or one gets lost, the text can go to the form that isn't on the screen. | Discord wants a form within 3 seconds of the command, so the user has to run both within that time. A submission doesn't say which form it is of. Forms with a generated `custom_id`, the default, can't be mixed up. |
 | A modal made at import time that several users have open ends with the first submission. The others are answered again only after the next send. | As today. A modal is one form with one result, and `wait()` can't tell whose submission it was. |
 | A new timeout for a view that has none, set in another thread, never starts. | As today. Only the thread of the view's event loop can start a timer. |
 | Dynamic buttons on a message without ordinary buttons go on answering after their view has ended. | Existing bots may rely on it. It costs one table entry per dynamic class, not per view or message. |
@@ -305,7 +313,8 @@ These stay as they are. The last section of `tests/test_view_store.py` shows mos
 - A view's buttons aren't added or removed while a request with that view is under way. Their labels may change.
 - Another program doesn't edit a message while the bot is editing it. The update would be missed.
 - While a form is on a user's screen, that user doesn't click anything else. Discord delivers a user's events in order.
-- Users are slower than the reply to the request that shows a button or form.
+- Users are slower than the reply to the request that shows a button or form. After a server error that takes longer: the
+  library tries again after a second, and up to four more times.
 - Updates of replies to commands carry the deprecated field `interaction`. The real Discord did that in the check for
   `CommandReplyUntracked`. Replies to clicks didn't carry it, so their views were always found.
 - Everything runs on one event-loop thread, except that another thread may set `timeout`, with or without a loop of its own.

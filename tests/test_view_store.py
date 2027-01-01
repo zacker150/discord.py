@@ -854,6 +854,80 @@ async def test_no_message_id_a_finished_view_is_not_stored(d, end):
     assert not d.anything_stored()
 
 
+# LostFormReply
+
+
+CALLBACK = ('POST', '/interactions/.*/callback')
+LOST = {
+    'server error, then refused': lambda: [Fault(502, after=True, only=CALLBACK)],
+    'server errors': lambda: [Fault(502, after=n == 0, only=CALLBACK) for n in range(5)],
+    'lost connection': lambda: [Fault('drop', after=True, only=CALLBACK)],
+}
+
+
+@pytest.mark.parametrize('made', ['in the loop', 'at import time'])
+@pytest.mark.parametrize('how', [*LOST, 'cancelled'])
+@on_fake_clock
+async def test_lost_form_reply_the_new_form_gets_its_text(d, how, made):
+    """A user closes a form and opens another one with the same custom_id. The bot gets an error, but the form opens."""
+    old, new = Form(), Form() if made == 'in the loop' else in_a_thread(Form)
+    await d.send_modal(old)
+    interaction = await d.command()
+    if how == 'cancelled':
+        sending, _ = await d.held(interaction.response.send_modal(new))
+        sending.cancel()
+        await asyncio.wait([sending])
+    else:
+        d.rest.plans.extend(LOST[how]())
+        if how == 'server error, then refused':
+            d.rest.expect(400)
+        with pytest.raises((discord.HTTPException, aiohttp.ClientError)):
+            await interaction.response.send_modal(new)
+        if how == 'server error, then refused':
+            d.api.assert_clean(40060)  # the second try, because the first one had opened the form
+    await d.submit()
+    assert (old.submitted_by, new.submitted_by) == ([], [1])
+    assert new.is_finished() and not d.store._modals.keys() - {id(old)}
+
+
+@on_fake_clock
+async def test_lost_form_reply_the_form_times_out(d):
+    form = Form(timeout=10)
+    d.rest.plans.append(Fault('drop', after=True, only=CALLBACK))
+    with pytest.raises(aiohttp.ClientError):
+        await d.send_modal(form)
+    await asyncio.sleep(11)
+    assert form.timeouts == 1
+    assert not d.anything_stored()
+
+
+@on_fake_clock
+async def test_lost_form_reply_a_refused_form_changes_nothing(d):
+    """The older form may still be open on another device."""
+    old, new = Form(), Form(timeout=10)
+    await d.send_modal(old)
+    form = next(reversed(d.api.responses))
+    interaction = await d.command()
+    d.rest.plans.append(Fault(400, only=CALLBACK))
+    with pytest.raises(discord.HTTPException):
+        await interaction.response.send_modal(new)
+    assert not new.is_dispatching()
+    await d.submit(form=form)
+    await asyncio.sleep(11)
+    assert (old.submitted_by, new.submitted_by, new.timeouts) == ([1], [], 0)
+
+
+@on_fake_clock
+async def test_lost_form_reply_an_ended_form_is_not_stored(d):
+    """The app stops the modal while it is on its way."""
+    form = Form()
+    sending, gate = await d.held((await d.command()).response.send_modal(form))
+    form.stop()
+    sending.cancel()
+    await asyncio.wait([sending])
+    assert not d.anything_stored() and form.is_finished()
+
+
 # Known limits, and behavior that looks like a bug
 
 
@@ -883,6 +957,21 @@ async def test_two_edits_at_once_answered_in_reverse_order(d):
     await first
     await d.click(message.id, 'ok')  # The message shows `two`.
     assert (one.clicks, two.clicks) == (['ok'], [])
+
+
+@on_fake_clock
+async def test_two_forms_at_once_answered_in_reverse_order(d):
+    """One user runs two commands within moments. The text goes to the form whose answer came last, not to the one on top."""
+    one, two = Form(), Form()
+    commands = [await d.command() for _ in range(2)]
+    first, first_gate = await d.held(commands[0].response.send_modal(one))
+    second, second_gate = await d.held(commands[1].response.send_modal(two))
+    second_gate.set()
+    await second
+    first_gate.set()
+    await first
+    await d.submit()
+    assert (one.submitted_by, two.submitted_by) == ([1], [])
 
 
 @pytest.mark.parametrize('end', ['stop', 'timeout'])
