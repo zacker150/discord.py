@@ -837,6 +837,7 @@ Voice:
   that Discord ignores.
 - Come back to the right channel in a new gateway session if the last of several
   :meth:`VoiceClient.move_to` has failed and an earlier one still waits.
+- Show as speaking while playing if the client reconnects just before a frame is sent.
 
 Scheduled events:
 
