@@ -400,6 +400,10 @@ Extensions and cogs:
   for permissions. The removed check still runs for the uses whose checks had begun. The
   same is true for :meth:`Bot.check_once <.ext.commands.Bot.check_once>` and
   ``bot_check_once``, which run before the others and are a list of their own.
+- |commands| Behavior change: the same for the checks of a single command, if one is
+  removed with :meth:`Command.remove_check <.ext.commands.Command.remove_check>` while
+  they run. This includes slash commands, context menus and the checks of an
+  :func:`autocomplete <app_commands.autocomplete>` function.
 - |commands| Behavior change: add the slash commands of a
   :class:`.ext.commands.GroupCog` after :meth:`Cog.cog_load <.ext.commands.Cog.cog_load>`,
   like everything else of a cog. They could be used before the cog was ready, and without
