@@ -258,6 +258,7 @@ class Interaction(Generic[ClientT]):
             guild = self._state._get_or_create_unavailable_guild(self.guild_id, data=data.get('guild'))  # type: ignore
             if guild.me is None and self._client.user is not None:
                 guild._add_member(Member._from_client_user(user=self._client.user, guild=guild, state=self._state))
+                self._state._show_presence(guild)
 
         raw_channel = data.get('channel', {})
         channel_id = utils._get_as_snowflake(raw_channel, 'id')

@@ -339,6 +339,73 @@ async def test_shard_stops_for_good_while_another_one_connects():
             assert await finishes(w.task, 10)
 
 
+@pytest.mark.parametrize('first', ['works', 'is refused', 'fails later'])
+@pytest.mark.parametrize('waits', [False, True])
+@fake_clock
+async def test_connect_is_called_again(first, waits):
+    """connect() was cancelled and the client not closed. While the second one runs, changes wait for its next connection."""
+    async with World(1) as w:
+        await w.log_in()
+        await fill(w)
+        waiting = [await change(w, i) for i in range(3)] if waits else []
+        await interrupt(w)
+        old, logins = w.ws(), sum(w.seen.values())
+        if first == 'is refused':
+            w.next(refuse=500)  # The next one resumes the session
+        w.next(hold={'READY', 'RESUMED'})
+        w.task = asyncio.create_task(w.client.connect())
+        await w.until(lambda: w.server.wires[-1].held)
+        await old.close(4000)  # The thread of the heartbeats does that, as nobody has read this connection
+        await settle()
+        assert not any(c.done() for c in waiting)
+        if first == 'fails later':
+            await w.server.wires[-1].abort()
+        else:
+            await release(w)
+        await w.until(lambda: sum(w.seen.values()) > logins)
+        await w.log_in()
+        for c in waiting:
+            await c
+        if waits:
+            assert_shown(w, '2')
+        await fill(w, 4 if waits else 5)
+        sixth = await change(w, 'sixth')
+        await lose(w)
+        assert not sixth.done()
+        await sixth
+        assert_shown(w, 'sixth')
+        # And it ends like the first one
+        await asyncio.sleep(21)
+        await fill(w)
+        last = await change(w, 'last')
+        await interrupt(w)
+        await w.ws().close(4000)
+        await settle()
+        assert isinstance(last.exception(), ConnectionResetError)
+
+
+@both_clients
+@fake_clock
+async def test_cleanup_calls_connect(shards):
+    """That does nothing while the client closes."""
+    async with World(1, shards=shards, bot=True) as w:
+        await w.log_in()
+        bye = Goodbye(w)
+
+        async def cleanup():
+            await w.client.connect()
+            await bye()
+
+        await add_cleanup(w, 'translator', cleanup)
+        await fill(w)
+        closing = asyncio.create_task(w.client.close())
+        await asyncio.sleep(1)
+        assert bye.waits
+        await lose(w)
+        assert bye.error
+        await closes(w, closing)
+
+
 @fake_clock
 async def test_shard_is_connected_again_after_ctrl_c():
     """Nobody does that but the user. Calls work once it is logged in, and don't wait for that."""
