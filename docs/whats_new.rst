@@ -191,6 +191,11 @@ Limits and cooldowns of commands:
 - |commands| Let a :func:`~ext.commands.cooldown` above ``@command`` beat the one in the
   ``command_attrs`` of the cog, like one below it.
 
+The help command:
+
+- |commands| Answer everybody who uses the help command at the same time. If a check or
+  hook had to wait, both answers went to the user who asked last.
+
 Slash command parameters:
 
 - Raise a :exc:`ValueError` if two parameters of a slash command get the same name with
