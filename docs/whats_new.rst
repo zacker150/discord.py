@@ -170,8 +170,9 @@ HTTP requests:
 
 - Send a message again if the connection is lost before Discord's reply arrives, for example
   with :meth:`abc.Messageable.send` or :meth:`Message.reply`. These raised an error although
-  the message could be there. Discord recognises the message by its ``nonce`` and doesn't
-  post it twice. To repeat such a call yourself, pass the same ``nonce`` again.
+  the message could be there. Discord recognises the message by its ``nonce`` for a few
+  minutes, and doesn't post it again in that time. To repeat such a call yourself, pass the
+  same ``nonce`` again.
 - Behavior change: stop sending a message again 240 seconds after the first try that Discord
   may have handled, since Discord forgets the ``nonce`` after a few minutes. The call raises
   the error of that try, for example a :exc:`DiscordServerError`.
