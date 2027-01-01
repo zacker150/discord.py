@@ -403,7 +403,7 @@ def _extract_parameters_from_callback(func: Callable[..., Any], globalns: Dict[s
     except AttributeError:
         pass
     else:
-        _populate_renames(result, renames.copy())
+        _populate_renames(result, renames)
 
     try:
         choices = func.__discord_app_commands_param_choices__
@@ -2210,6 +2210,8 @@ def rename(**parameters: Union[str, locale_str]) -> Callable[[T], T]:
     This renames the parameter within the Discord UI. When referring to the parameter in other
     decorators, the parameter name used in the function is used instead of the renamed one.
 
+    To swap the names of two parameters, give both in the same call.
+
     Example:
 
     .. code-block:: python3
@@ -2228,7 +2230,8 @@ def rename(**parameters: Union[str, locale_str]) -> Callable[[T], T]:
     --------
     ValueError
         The new name is invalid or already used by another parameter,
-        or the parameter name is not found.
+        or the parameter name is not found. Below the command decorator,
+        that decorator raises it.
     """
 
     def decorator(inner: T) -> T:
@@ -2239,7 +2242,7 @@ def rename(**parameters: Union[str, locale_str]) -> Callable[[T], T]:
             try:
                 inner.__discord_app_commands_param_rename__.update(parameters)  # type: ignore # Runtime attribute access
             except AttributeError:
-                inner.__discord_app_commands_param_rename__ = parameters  # type: ignore # Runtime attribute assignment
+                inner.__discord_app_commands_param_rename__ = parameters.copy()  # type: ignore # Runtime attribute assignment
 
         return inner
 

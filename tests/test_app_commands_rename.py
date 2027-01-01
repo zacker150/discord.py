@@ -33,6 +33,10 @@ from discord.app_commands import locale_str
 from discord.ext import commands
 
 
+class Flags(commands.FlagConverter):
+    count: int = commands.flag(name='x')
+
+
 def make(below=None, above=None):
     """A command with the parameters a, b and c, renamed below and above the command decorator."""
 
@@ -110,6 +114,42 @@ def test_one_rename_decorator_works_on_several_commands():
     rename = app_commands.rename(a='x')
 
     assert [sent_names(rename(make())) for _ in range(2)] == [['x', 'b', 'c']] * 2
+
+
+def test_one_rename_decorator_works_on_several_functions():
+    rename = app_commands.rename(a='x')
+
+    async def first(interaction: discord.Interaction, a: int, b: int): ...
+
+    async def second(interaction: discord.Interaction, a: int, b: int, c: int): ...
+
+    first = app_commands.command()(app_commands.rename(b='y')(rename(first)))
+    second = app_commands.command()(app_commands.rename(c='y')(rename(second)))
+
+    assert sent_names(first) == ['x', 'y']
+    assert sent_names(second) == ['x', 'b', 'y']
+
+
+def test_a_swap_in_two_steps_is_refused_above_the_command_decorator():
+    command = make()
+
+    with pytest.raises(ValueError, match='are both named'):
+        app_commands.rename(b='a')(command)
+    assert sent_names(app_commands.rename(a='b', b='a')(command)) == ['b', 'a', 'c']
+
+
+def test_flag_with_the_name_of_a_parameter_is_refused():
+    async def same(ctx: commands.Context, x: int, *, flags: Flags): ...
+
+    async def renamed(ctx: commands.Context, a: int, *, flags: Flags): ...
+
+    with pytest.raises(ValueError, match="'count' are both named 'x'"):
+        commands.hybrid_command()(same)
+    with pytest.raises(ValueError, match="'count' are both named 'x'"):
+        commands.hybrid_command()(app_commands.rename(a='x')(renamed))
+
+    command = commands.hybrid_command()(app_commands.rename(a='y')(renamed))
+    assert [parameter.display_name for parameter in command.app_command.parameters] == ['y', 'x']
 
 
 def test_duplicate_names_of_a_hybrid_command_are_refused():
