@@ -295,6 +295,30 @@ async def test_post_after_a_reset(kind):
 
 
 @both
+@pytest.mark.parametrize('how', ['drop', 'reset', 'cut'])
+@pytest.mark.asyncio
+async def test_edit_is_repeated_after_a_lost_reply(kind, how):
+    """aiohttp itself doesn't send a PATCH twice, and requests repeats nothing."""
+
+    async def main():
+        async with aiohttp.ClientSession() as session:
+            webhook = discord.Webhook.partial(api.webhook_id, TOKEN, session=session)
+            await webhook.edit_message(int(message_id), content='new')
+
+    def sync_main():
+        with requests.Session() as session:
+            webhook = discord.SyncWebhook.partial(api.webhook_id, TOKEN, session=session)
+            webhook.edit_message(int(message_id), content='new')
+
+    async with running(api := WebhookAPI(limit=5)):
+        assert await send(kind, api, 'old') is None
+        (message_id,) = api.messages
+        api.plans.append(Fault(how, after=True))
+        assert await in_thread(sync_main if kind == 'sync' else lambda: asyncio.run(main())) is None
+    assert api.texts == ['new'] and len(api.requests) == 3
+
+
+@both
 @pytest.mark.parametrize('application', [None, '7'])
 @pytest.mark.asyncio
 async def test_edit_removes_the_view(kind, application):

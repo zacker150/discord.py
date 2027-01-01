@@ -222,11 +222,12 @@ class WebhookAdapter:
                         else:
                             raise HTTPException(response, data)
 
+                # See AsyncWebhookAdapter.request
                 except OSError as e:
-                    if attempt < 4 and e.errno in (54, 10054):
-                        time.sleep(1 + attempt * 2)
-                        continue
-                    raise
+                    is_repeated = e.errno in (54, 10054) or (method != 'POST' and _is_connection_lost(e))
+                    if attempt == 4 or not is_repeated:
+                        raise
+                    time.sleep(1 + attempt * 2)
 
             if response is not None:
                 if response.status_code >= 500:
@@ -382,6 +383,14 @@ class WebhookAdapter:
     ) -> WebhookPayload:
         route = Route('GET', '/webhooks/{webhook_id}/{webhook_token}', webhook_id=webhook_id, webhook_token=token)
         return self.request(route, session=session)
+
+
+def _is_connection_lost(error: BaseException) -> bool:
+    """Whether the connection ended after the request was sent, or while it was. The server may have handled the request."""
+    from urllib3.exceptions import ProtocolError
+
+    # A timeout and a failed connect have other errors in there
+    return bool(error.args) and isinstance(error.args[0], ProtocolError)
 
 
 class _WebhookContext(threading.local):

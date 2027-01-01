@@ -58,9 +58,11 @@ Webhooks:
   can use one :class:`Webhook`.
 - Raise :exc:`HTTPException` for a 429 without a usable ``retry_after``, for example from
   a proxy, instead of a :exc:`KeyError` or :exc:`TypeError`.
-- Retry fetches and deletions of a :class:`Webhook` on every platform if the connection
-  was reset. Discord may have handled other requests, so they aren't repeated in any new
-  case.
+- Behavior change: send fetches, edits and deletions of a :class:`Webhook` or
+  :class:`SyncWebhook`, and of its messages, again on every platform if the connection is
+  lost, up to 5 times in all. A deletion can then raise :exc:`NotFound`, because the first
+  try has deleted it already. :meth:`Webhook.send` isn't repeated in any new case, since
+  Discord can't recognise a message that a webhook sends again.
 - Accept any JSON body in :exc:`HTTPException`. :attr:`HTTPException.code` is 0 if the
   body has no integer there, and :attr:`HTTPException.text` is always a string.
 - Raise :exc:`HTTPException` when a :class:`SyncWebhook` gives up after five tries,

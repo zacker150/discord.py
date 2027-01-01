@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import gc
+import io
 import itertools
 import json
 import logging
@@ -24,7 +25,7 @@ import aiohttp
 import pytest
 import requests
 from aiohttp.client_reqrep import ConnectionKey
-from urllib3.exceptions import ProtocolError
+from urllib3.exceptions import MaxRetryError, ProtocolError, ReadTimeoutError
 
 import discord
 from discord import utils
@@ -914,13 +915,7 @@ def test_broken_body_after_the_headers(new_api, clock, status):
     api = new_api(limited(1, quota(0, 5)) if status == 429 else None, seconds=5)
     webhook = sync_webhook(api, clock)
     break_first_body(webhook)
-
-    def main():
-        with pytest.raises(requests.exceptions.ChunkedEncodingError):
-            webhook.fetch()
-        return webhook.fetch()
-
-    result = in_thread(main)
+    result = in_thread(webhook.fetch)
     assert isinstance(result, discord.SyncWebhook), repr(result)
     assert api.sent == [0, 5] and api.statuses == [status, 200]
 
@@ -1022,3 +1017,134 @@ async def test_unrelated_error_is_not_repeated(new_api):
         with pytest.raises(type(error)):
             await fetch(api)
         assert len(api.requests) == 1
+
+
+# -- Lost replies. See "A lost reply" in the README
+
+
+CALLS = {
+    'fetch': lambda webhook, message: webhook.fetch(),
+    'edit': lambda webhook, message: webhook.edit(name='new'),
+    'fetch_message': lambda webhook, message: webhook.fetch_message(message.id),
+    'edit_message': lambda webhook, message: webhook.edit_message(message.id, content='new'),
+    'delete_message': lambda webhook, message: webhook.delete_message(message.id),
+    'delete': lambda webhook, message: webhook.delete(),
+}
+both = pytest.mark.parametrize('kind', ['async', 'sync'])
+
+
+def lost(how, after=True):
+    """The connection is closed ('drop'), is reset, or ends in the middle of the reply ('cut', always handled).
+
+    104 is the number of Linux. After those of macOS and Windows, a Webhook repeats everything.
+    """
+    return Fault(how, after=after, errno=104)
+
+
+def play(kind, api, clock, call, *faults):
+    """Posts a message, then makes one call whose requests have these faults. Returns what it returns or raises."""
+
+    def sync_main():
+        webhook = sync_webhook(api, clock)
+        message = webhook.send('old', wait=True)
+        api.plans.extend(faults)
+        return call(webhook, message)
+
+    async def main():
+        webhook = webhook_of(api)
+        message = await webhook.send('old', wait=True)
+        api.plans.extend(faults)
+        return await call(webhook, message)
+
+    try:
+        return sync_main() if kind == 'sync' else fake_clock(main)()
+    except Exception as exc:
+        return exc
+
+
+@both
+@pytest.mark.parametrize('call', CALLS)
+@pytest.mark.parametrize('how', ['drop', 'reset'])
+def test_lost_requests_are_sent_again(new_api, clock, kind, call, how):
+    """Discord gets the fifth one. If that one is lost too, the caller gets the error."""
+    api = new_api()
+    result = play(kind, api, clock, CALLS[call], *[lost(how, after=False)] * 4)
+    assert not isinstance(result, Exception)
+    assert api.sent[1:] == [0, 1, 4, 9, 16]
+    api = new_api()
+    result = play(kind, api, clock, CALLS[call], *[lost(how, after=False)] * 5)
+    assert isinstance(result, (OSError, aiohttp.ServerDisconnectedError))
+    assert len(api.requests) == 6
+
+
+@both
+@pytest.mark.parametrize('call', CALLS)
+@pytest.mark.parametrize('how', ['drop', 'reset', 'cut'])
+def test_handled_requests_are_sent_again(new_api, clock, kind, call, how):
+    """Discord handles the first one. An edit that comes twice changes nothing more, and a deletion finds nothing."""
+    api = new_api()
+    result = play(kind, api, clock, CALLS[call], lost(how))
+    if 'delete' in call and how != 'cut':  # the reply to a deletion has no body
+        assert isinstance(result, discord.NotFound)
+        api.violations.clear()
+    else:
+        assert not isinstance(result, Exception)
+    assert len(api.requests) == 2 + (how != 'cut' or 'delete' not in call)
+    assert [message['content'] for message in api.messages.values()] == (
+        [] if call == 'delete_message' else ['new' if call == 'edit_message' else 'old']
+    )
+
+
+@both
+@pytest.mark.parametrize('how', ['drop', 'reset', 'cut'])
+def test_lost_message_is_not_sent_again(new_api, clock, kind, how):
+    """Discord would post it twice: a webhook's message has no nonce."""
+    api = new_api()
+    result = play(kind, api, clock, lambda webhook, _: webhook.send('new', wait=True), lost(how))
+    assert isinstance(result, (OSError, aiohttp.ServerDisconnectedError, aiohttp.ClientPayloadError))
+    assert [message['content'] for message in api.messages.values()] == ['old', 'new']
+
+
+@both
+def test_file_of_an_edit_is_sent_again(new_api, clock, kind):
+    api = new_api()
+    file = discord.File(io.BytesIO(b'content'), 'a.txt')
+    play(kind, api, clock, lambda webhook, message: webhook.edit_message(message.id, attachments=[file]), lost('drop'))
+    (message,) = api.messages.values()
+    assert [attachment['size'] for attachment in message['attachments']] == [len(b'content')]
+    assert [list(request.files.values()) for request in api.requests[1:]] == [[('a.txt', b'content')]] * 2
+
+
+@both
+def test_next_try_waits_for_the_limit(new_api, clock, kind):
+    """The headers of the lost reply said that no requests are left."""
+    api = new_api(limit=2, seconds=30)
+    play(kind, api, clock, CALLS['edit_message'], lost('cut'))
+    assert api.sent == [0, 0, 30] and api.statuses == [200] * 3
+
+
+SYNC_ERRORS = {
+    'silence': lambda: requests.ReadTimeout(ReadTimeoutError(mock.Mock(), '/', 'Read timed out.')),
+    'silence in the body': lambda: requests.ConnectionError(ReadTimeoutError(mock.Mock(), '/', 'Read timed out.')),
+    'no connection': lambda: requests.ConnectionError(MaxRetryError(mock.Mock(), '/', OSError('refused'))),
+    'no details': lambda: requests.ConnectionError(),
+}
+
+
+@pytest.mark.parametrize('error', SYNC_ERRORS)
+def test_other_errors_are_not_repeated(new_api, clock, error):
+    api = new_api()
+    error = SYNC_ERRORS[error]()
+    assert play('sync', api, clock, CALLS['edit_message'], Fault(error)) is error
+    assert len(api.requests) == 2
+
+
+@fake_clock
+async def test_lost_connection_of_an_edit_is_repeated(new_api):
+    """aiohttp puts the error of the system into different places."""
+    broken = aiohttp.ClientOSError(None, 'Can not write request body')
+    broken.__cause__ = BrokenPipeError(32, 'Broken pipe')
+    for error in (broken, ConnectionAbortedError(10053, 'aborted'), connection_reset(22)):
+        api = new_api(error)
+        await webhook_of(api).edit(name='new')
+        assert len(api.requests) == 2

@@ -46,7 +46,16 @@ from ..user import BaseUser, User
 from ..flags import MessageFlags
 from ..asset import Asset
 from ..partial_emoji import PartialEmoji
-from ..http import USER_AGENT, Route, handle_message_parameters, MultipartParameters, HTTPClient, json_or_text, _opening_of
+from ..http import (
+    USER_AGENT,
+    Route,
+    handle_message_parameters,
+    MultipartParameters,
+    HTTPClient,
+    json_or_text,
+    _is_connection_lost,
+    _opening_of,
+)
 from ..mixins import Hashable
 from ..channel import TextChannel, ForumChannel, PartialMessageable, ForumTag
 from ..file import File
@@ -262,15 +271,14 @@ class AsyncWebhookAdapter:
                 except HTTPException as e:
                     e._unclear = unclear
                     raise
-                except OSError as e:
-                    # The number differs by platform. Only repeat what is safe to repeat: the server
-                    # may have handled the request before the connection was reset.
-                    reset = isinstance(e, ConnectionResetError) or isinstance(e.__cause__, ConnectionResetError)
-                    if attempt < 4 and (e.errno in (54, 10054) or (reset and method in ('GET', 'DELETE'))):
-                        unclear = True
-                        await sleep(1 + attempt * 2)
-                        continue
-                    raise
+                # The reply is lost. Discord may have handled the request, and a POST would create something twice: unlike
+                # a channel message, that of a webhook has no nonce. See HTTPClient.request about the two numbers.
+                except (OSError, aiohttp.ServerDisconnectedError, aiohttp.ClientPayloadError) as e:
+                    is_repeated = getattr(e, 'errno', None) in (54, 10054) or (method != 'POST' and _is_connection_lost(e))
+                    if attempt == 4 or not is_repeated or (opening is not None and opening.is_closed):
+                        raise
+                    unclear = True
+                    await sleep(1 + attempt * 2)
 
             if response:
                 if response.status >= 500:
