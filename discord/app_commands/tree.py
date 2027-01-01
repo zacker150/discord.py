@@ -1067,10 +1067,15 @@ class CommandTree(Generic[ClientT]):
 
         Sets the translator to use for translating commands.
 
-        If a translator was previously set, it will be unloaded using its
-        :meth:`Translator.unload` method.
-
         When a translator is set, it will be loaded using its :meth:`Translator.load` method.
+        If that fails, nothing changes.
+
+        If a translator was previously set, it will be unloaded using its
+        :meth:`Translator.unload` method once the new one is in use. If that fails, the new one
+        stays set and the error is raised.
+
+        Setting the current translator again unloads it and then loads it. If one of them fails,
+        no translator is set anymore.
 
         Parameters
         ------------
@@ -1086,15 +1091,7 @@ class CommandTree(Generic[ClientT]):
         if translator is not None and not isinstance(translator, Translator):
             raise TypeError(f'expected None or Translator instance, received {translator.__class__.__name__} instead')
 
-        old_translator = self._state._translator
-        if old_translator is not None:
-            await old_translator.unload()
-
-        if translator is None:
-            self._state._translator = None
-        else:
-            await translator.load()
-            self._state._translator = translator
+        await self._state.set_translator(translator)
 
     async def sync(self, *, guild: Optional[Snowflake] = None) -> List[AppCommand]:
         """|coro|

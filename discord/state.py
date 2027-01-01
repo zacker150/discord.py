@@ -349,6 +349,18 @@ class ConnectionState(Generic[ClientT]):
 
         # Purposefully don't call `clear` because users rely on cache being available post-close
 
+    async def set_translator(self, translator: Optional[Translator]) -> None:
+        if translator is not None:
+            if translator is self._translator:
+                # It has to be unloaded before it can be loaded again, and nobody may use it meanwhile
+                self._translator = None
+                await translator.unload()
+            await translator.load()
+
+        unused, self._translator = self._translator, translator
+        if unused is not None:
+            await unused.unload()
+
     def clear(self, *, views: bool = True) -> None:
         self.user: Optional[ClientUser] = None
         self._users: weakref.WeakValueDictionary[int, User] = weakref.WeakValueDictionary()
