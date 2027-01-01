@@ -53,7 +53,7 @@ from .enums import (
 from .flags import AttachmentFlags
 from .colour import Colour
 from .file import File
-from .utils import get_slots, MISSING, _get_as_snowflake
+from .utils import get_slots, MISSING, _get_as_snowflake, _unique
 from .partial_emoji import PartialEmoji, _EmojiTag
 
 if TYPE_CHECKING:
@@ -490,7 +490,7 @@ class SelectMenu(Component):
         if self.options:
             payload['options'] = [op.to_dict() for op in self.options]
         if self.channel_types:
-            payload['channel_types'] = [t.value for t in self.channel_types]
+            payload['channel_types'] = _unique(t.value for t in self.channel_types)
         if self.default_values:
             payload['default_values'] = [v.to_dict() for v in self.default_values]
 

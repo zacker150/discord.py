@@ -25,6 +25,8 @@ DEALINGS IN THE SOFTWARE.
 from __future__ import annotations
 from typing import Union, Sequence, TYPE_CHECKING, Any
 
+from .utils import _unique
+
 # fmt: off
 __all__ = (
     'AllowedMentions',
@@ -123,12 +125,12 @@ class AllowedMentions:
         if self.users == True:
             parse.append('users')
         elif self.users != False:
-            data['users'] = [x.id for x in self.users]
+            data['users'] = _unique(x.id for x in self.users)
 
         if self.roles == True:
             parse.append('roles')
         elif self.roles != False:
-            data['roles'] = [x.id for x in self.roles]
+            data['roles'] = _unique(x.id for x in self.roles)
 
         if self.replied_user:
             data['replied_user'] = True
