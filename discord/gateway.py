@@ -100,39 +100,32 @@ class GatewayRatelimiter:
     def __init__(self, count: int = 110, per: float = 60.0) -> None:
         # The default is 110 to give room for at least 10 heartbeats per minute
         self.max: int = count
-        self.remaining: int = count
-        self.window: float = 0.0
         self.per: float = per
+        # When the last messages went out, oldest first. Not the start of a window and a number: a full window can end right
+        # before the next one begins, and then twice as many go out at once.
+        self.sent: Deque[float] = deque(maxlen=count)
         self.lock: asyncio.Lock = asyncio.Lock()
         self.shard_id: Optional[int] = None
 
     def is_ratelimited(self) -> bool:
-        current = time.time()
-        if current > self.window + self.per:
-            return False
-        return self.remaining == 0
+        return self.get_delay() > 0
 
     def get_delay(self) -> float:
-        current = time.time()
-
-        if current > self.window + self.per:
-            self.remaining = self.max
-
-        if self.remaining == self.max:
-            self.window = current
-
-        if self.remaining == 0:
-            return self.per - (current - self.window)
-
-        self.remaining -= 1
-        return 0.0
+        if len(self.sent) < self.max:
+            return 0.0
+        # The wall clock can be set, which would make this wait for hours
+        return max(0.0, self.sent[0] + self.per - time.monotonic())
 
     async def block(self) -> None:
         async with self.lock:
-            delta = self.get_delay()
-            if delta:
-                _log.warning('WebSocket in shard ID %s is ratelimited, waiting %.2f seconds', self.shard_id, delta)
-                await asyncio.sleep(delta)
+            delay = self.get_delay()
+            if delay:
+                _log.warning('WebSocket in shard ID %s is ratelimited, waiting %.2f seconds', self.shard_id, delay)
+            while delay:
+                # This can end a little too early
+                await asyncio.sleep(delay)
+                delay = self.get_delay()
+            self.sent.append(time.monotonic())
 
 
 class GatewayBackoff(ExponentialBackoff[Literal[False]]):

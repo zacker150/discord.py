@@ -1106,7 +1106,7 @@ class HTTPClient:
                 'Set Client.http.connector to a new one before logging in again.'
             )
 
-        self.__session = aiohttp.ClientSession(
+        self.__session = session = aiohttp.ClientSession(
             connector=self.connector,
             ws_response_class=DiscordClientWebSocketResponse,
             trace_configs=None if self.http_trace is None else [self.http_trace],
@@ -1126,7 +1126,9 @@ class HTTPClient:
         try:
             data = await self.request(Route('GET', '/users/@me'))
         except HTTPException as exc:
-            self.token = old_token
+            if self.__session is session:
+                # Otherwise the client was reopened since, and may have the token of its next login
+                self.token = old_token
             if exc.status == 401:
                 raise LoginFailure('Improper token has been passed.') from exc
             raise

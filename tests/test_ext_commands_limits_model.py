@@ -41,8 +41,7 @@ def test_every_step(walk):
         assert all('prep' in {*tour.model.states[a].pc, *tour.model.states[b].pc} for a, _, _, b in left)
     else:
         # What is left is about slash commands, or begins or ends where only those get
-        slash = {'errFree', 'errHold'}
-        assert all(slash & {*tour.model.states[a].pc, *tour.model.states[b].pc} for a, _, _, b in left)
+        assert all('errFree' in {*tour.model.states[a].pc, *tour.model.states[b].pc} for a, _, _, b in left)
     if isinstance(tour, ConcurrencyTour):
         # The changes that the model does not see were made too
         for change in ('nested invocations', 'forgotten', 'updates', 'key changed', 'key is gone', 'key stays'):

@@ -3,7 +3,8 @@
 (* How one discord.Client (no sharding) connects to the gateway, resumes,  *)
 (* reconnects and closes.                                                  *)
 (*                                                                         *)
-(* Client.connect / close / clear          discord/client.py               *)
+(* Client.login / connect / close / clear  discord/client.py               *)
+(* BotBase.close                           discord/ext/commands/bot.py     *)
 (* DiscordWebSocket, KeepAliveHandler      discord/gateway.py              *)
 (* HTTPClient.ws_connect / close / clear   discord/http.py                 *)
 (*                                                                         *)
@@ -21,7 +22,9 @@ CONSTANTS
     MaxFaults,  \* how many things may go wrong, in total
     W,          \* number of DiscordWebSocket objects that can exist at once
     Reopen,     \* TRUE: the user may call clear() and start() after close()
-    Reconnect   \* the argument `reconnect` of start() and connect()
+    Reconnect,  \* the argument `reconnect` of start() and connect()
+    Parts       \* What to model in detail: "login", the requests of login(), and "bot", the cleanup
+                \* before a commands.Bot closes. Without them, login() is one step and the client has no cogs.
 
 Fix(b) == b \in Fixed
 
@@ -50,10 +53,15 @@ VARIABLES
     host,       \* the resume URL's host: "ok", "5xx", "down", "drops"
     badSeq,     \* Discord refuses to RESUME this session at our sequence (4007)
     sessLive,   \* Discord still has the session
-    faults      \* how many things may still go wrong
+    faults,     \* how many things may still go wrong
+    tok,        \* whose token HTTPClient.token is: that of login() number 1 or 2, or 0 for None
+    unload      \* the opening in which a Bot.close() began that is still unloading cogs, or 0
 
 vars == <<ws, cws, pc, cur, par, exc, failed, bad, closing, closer, opening, ready,
-          loopAttr, loopAlive, http, host, badSeq, sessLive, faults>>
+          loopAttr, loopAlive, http, host, badSeq, sessLive, faults, tok, unload>>
+
+(* Only the steps of login() and of Bot.close() change these.              *)
+PartsOnly == <<tok, unload>>
 
 Blank == [
     sock   |-> "none",  \* none, open, closing (reader told to stop), closed, dead (connection lost)
@@ -151,7 +159,10 @@ NextPar(l, s, wantRes, setGw, ok) ==
 (* "open"   connect() raised for a fatal close code and closed nothing     *)
 (* "early"  connect() returned while the client was still closing          *)
 (* "misread" a fatal close code was taken for a lost connection            *)
-Bad == {"hot", "late", "redial", "twice", "open", "early", "misread"}
+(* "stale"  a login() of the first opening writes what it got, or runs     *)
+(*          setup_hook, in the second                                      *)
+(* "closes" a Bot.close() of the first opening closes the second           *)
+Bad == {"hot", "late", "redial", "twice", "open", "early", "misread", "stale", "closes"}
 Late(l) == IF opening # l THEN {"late"} ELSE {}
 
 (* connect() is about to return because the client is being closed. With   *)
@@ -250,12 +261,42 @@ Login(l) ==
     /\ IF l = 2 /\ ~Fix("ReopenClosedConnector")
        THEN /\ pc' = [pc EXCEPT ![l] = "loginFailed"]
             /\ UNCHANGED <<http, loopAttr>>
-       ELSE /\ pc' = [pc EXCEPT ![l] = "setup"]
+       ELSE /\ pc' = [pc EXCEPT ![l] = IF "login" \in Parts THEN "users" ELSE "setup"]
             /\ http' = "open"
             \* `if self.loop is _loop: await self._async_setup_hook()`. The fix does it once per opening
             /\ loopAttr' = IF loopAttr = "unset" \/ Fix("ReopenWithoutLoop") THEN "ok" ELSE loopAttr
+    /\ tok' = IF "login" \in Parts THEN l ELSE tok
     /\ UNCHANGED <<ws, cws, cur, par, exc, failed, bad, closing, closer, opening, ready, loopAlive,
-                   host, badSeq, sessLive, faults>>
+                   host, badSeq, sessLive, faults, unload>>
+
+(* login() waits for two replies: "users" is static_login, which gives     *)
+(* Client.user, and "info" is application_info, which gives                *)
+(* Client.application and its flags. HTTPClient.request sleeps before it   *)
+(* repeats a request, after an error 500 or a rate limit. In that time the *)
+(* client can be closed and reopened. The request then goes on with the    *)
+(* new HTTP session. Without such a pause, closing ends it: RequestFails.  *)
+Requesting(l) == pc[l] \in {"users", "info"}
+
+(* A reply. As written, login() goes on without a look at the client, and  *)
+(* looks only after setup_hook (SetupEnds).                                *)
+RequestEnds(l) ==
+    /\ Requesting(l) /\ http = "open"
+    /\ IF opening # l /\ Fix("OldLoginGoesOn")
+       THEN pc' = [pc EXCEPT ![l] = "done"] /\ UNCHANGED bad
+       ELSE /\ pc' = [pc EXCEPT ![l] = IF @ = "users" THEN "info" ELSE "setup"]
+            /\ bad' = IF opening # l THEN bad \union {"stale"} ELSE bad
+    /\ UNCHANGED <<ws, cws, cur, par, failed, faults>> /\ UNCHANGED Others /\ UNCHANGED PartsOnly
+
+(* The request raises, and with it login(): the HTTP session is closed, or *)
+(* Discord answers with an error. In the second case static_login puts the *)
+(* token back that was there before.                                       *)
+RequestFails(l) ==
+    /\ Requesting(l)
+    /\ \/ http # "open" /\ UNCHANGED <<faults, tok>>
+       \/ /\ http = "open" /\ Fault
+          /\ tok' = IF pc[l] = "users" /\ (opening = l \/ ~Fix("OldLoginTakesToken")) THEN 0 ELSE tok
+    /\ pc' = [pc EXCEPT ![l] = "done"]
+    /\ UNCHANGED <<ws, cws, cur, par, failed, bad, unload>> /\ UNCHANGED Others
 
 (* The user's setup_hook returns, and start() goes on to connect(). With   *)
 (* the fix, login() raises instead if clear() has reopened the client.     *)
@@ -547,6 +588,29 @@ UserCloses ==
     /\ StartClosing(pc)
     /\ UNCHANGED <<ws, cws, cur, par, exc, failed, bad, opening, ready, loopAttr, loopAlive, http, host, badSeq, sessLive, faults>>
 
+(* commands.Bot has a close() of its own. It unloads the extensions and    *)
+(* cogs first, and each can take its time. Only then it calls              *)
+(* Client.close(). A second call in the meantime finds nothing to unload,  *)
+(* so it closes the client at once: that is UserCloses.                    *)
+BotCloses ==
+    /\ "bot" \in Parts /\ unload = 0
+    /\ loopAlive /\ pc[opening] \notin {"idle", "loginFailed"} /\ ~closing[opening]
+    /\ unload' = opening
+    /\ UNCHANGED <<ws, cws, pc, cur, par, exc, failed, bad, closing, closer, opening, ready, loopAttr, loopAlive, http,
+                   host, badSeq, sessLive, faults, tok>>
+
+(* The cleanup is over. As written, the client is closed whatever happened *)
+(* to it since.                                                            *)
+UnloadEnds ==
+    LET late == opening # unload IN
+    /\ unload # 0 /\ loopAlive
+    /\ unload' = 0
+    /\ IF closing[opening] \/ (late /\ Fix("OldCloseGoesOn"))
+       THEN UNCHANGED <<pc, closing, closer, bad>>
+       ELSE StartClosing(pc) /\ bad' = IF late THEN bad \union {"closes"} ELSE bad
+    /\ UNCHANGED <<ws, cws, cur, par, exc, failed, opening, ready, loopAttr, loopAlive, http, host, badSeq, sessLive,
+                   faults, tok>>
+
 (* Discord closes with a code that a new attempt can't fix (4004, 4010-14).*)
 (* connect() closes the client and raises. As written, not for 4014.       *)
 FatalCode(l) ==
@@ -641,7 +705,7 @@ CloseCallerCancelled(o) ==
 
 (* The task running connect() is cancelled at an await.                    *)
 ConnectCancelled(l) ==
-    /\ pc[l] \in {"setup", "dial", "hello", "hook", "recv", "limiter", "shut", "backoff", "closing"} /\ Fault
+    /\ pc[l] \in {"users", "info", "setup", "dial", "hello", "hook", "recv", "limiter", "shut", "backoff", "closing"} /\ Fault
     /\ pc' = [pc EXCEPT ![l] = "done"]
     /\ Update(IF pc[l] \in {"dial", "hello", "hook"} THEN Abandon(l)
               \* receive() was cancelled after it was told to stop: whoever closes sends the frame
@@ -668,7 +732,7 @@ Finished(l) == pc[l] \in {"done", "crashed", "loginFailed"}
 
 LoopEnds ==
     /\ loopAlive /\ Finished(opening) /\ (opening = 2 => Finished(1))
-    /\ Closed(opening) /\ (opening = 2 => Closed(1))
+    /\ Closed(opening) /\ (opening = 2 => Closed(1)) /\ unload = 0
     /\ loopAlive' = FALSE
     /\ UNCHANGED <<ws, cws, pc, cur, par, exc, failed, bad, closing, closer, opening, ready, loopAttr, http, host, badSeq, sessLive, faults>>
 
@@ -739,21 +803,28 @@ Init ==
     /\ badSeq = FALSE
     /\ sessLive = FALSE
     /\ faults = MaxFaults
+    /\ tok = 0
+    /\ unload = 0
 
 (* What happens by itself, given time: replies from a working Discord,     *)
 (* timers that run out, tasks that are ready to run.                       *)
-Progress(l) ==
-    \/ Login(l) \/ SetupEnds(l) \/ Dial(l) \/ Connected(l) \/ FallBack(l) \/ DialFails(l) \/ Hello(l)
+LoginSteps(l) == Login(l) \/ RequestEnds(l) \/ (RequestFails(l) /\ faults' = faults)
+
+ConnectSteps(l) ==
+    \/ SetupEnds(l) \/ Dial(l) \/ Connected(l) \/ FallBack(l) \/ DialFails(l) \/ Hello(l)
     \/ (LostBeforeHello(l) /\ faults' = faults) \/ HookEnds(l)
     \/ Ready(l) \/ Resumed(l) \/ LoginRefused(l) \/ (InvalidSession(l) /\ faults' = faults)
     \/ LimiterOpens(l) \/ Notice(l) \/ SeesDead(l) \/ ShutEnds(l) \/ BackoffEnds(l) \/ FatalEnds(l)
     \/ ClosingSeen(l)
 
-CloserSteps(o) == CloseVoice(o) \/ CloseSocketEnds(o) \/ CloseEnds(o)
+Progress(l) == LoginSteps(l) \/ (ConnectSteps(l) /\ UNCHANGED PartsOnly)
 
-ThreadSteps(w) == ThreadStops(w) \/ ThreadGivesUp(w) \/ (ThreadSchedules(w) /\ faults' = faults)
+CloserSteps(o) == (CloseVoice(o) \/ CloseSocketEnds(o) \/ CloseEnds(o)) /\ UNCHANGED PartsOnly
 
-LoopCallbacks(w) == LoopSendsBeat(w) \/ LoopClosesSocket(w)
+ThreadSteps(w) ==
+    (ThreadStops(w) \/ ThreadGivesUp(w) \/ (ThreadSchedules(w) /\ faults' = faults)) /\ UNCHANGED PartsOnly
+
+LoopCallbacks(w) == (LoopSendsBeat(w) \/ LoopClosesSocket(w)) /\ UNCHANGED PartsOnly
 
 (* Things that go wrong. Each uses up one fault.                           *)
 Trouble(l) ==
@@ -766,17 +837,21 @@ Trouble(l) ==
 Done == ~loopAlive /\ UNCHANGED vars
 
 Next ==
-    \/ \E l \in Openings : Progress(l) \/ Trouble(l) \/ CloserSteps(l) \/ CloseVoiceRaises(l) \/ CloseCallerCancelled(l)
-                          \/ CleanupCallsClose(l)
-    \/ \E w \in Sockets : ThreadWakes(w) \/ ThreadStops(w) \/ ThreadSchedules(w) \/ LoopSendsBeat(w)
-                          \/ LoopClosesSocket(w) \/ ThreadGivesUp(w)
-    \/ UserCloses \/ Clear \/ LoopEnds \/ Done
+    \/ \E l \in Openings : Progress(l) \/ RequestFails(l) \/ CloserSteps(l)
+    \/ BotCloses \/ UnloadEnds
+    \/ /\ \/ \E l \in Openings : Trouble(l) \/ CloseVoiceRaises(l) \/ CloseCallerCancelled(l) \/ CleanupCallsClose(l)
+          \/ \E w \in Sockets : ThreadWakes(w) \/ ThreadStops(w) \/ ThreadSchedules(w) \/ LoopSendsBeat(w)
+                                \/ LoopClosesSocket(w) \/ ThreadGivesUp(w)
+          \/ UserCloses \/ Clear \/ LoopEnds
+       /\ UNCHANGED PartsOnly
+    \/ Done
 
 (* Fairness: every step that is only a matter of time happens. Nothing is  *)
 (* assumed about faults, close(), clear(), or when the heartbeat is due.   *)
 Fairness ==
     /\ \A l \in Openings : WF_vars(Progress(l)) /\ WF_vars(CloserSteps(l))
     /\ \A w \in Sockets : WF_vars(ThreadSteps(w)) /\ WF_vars(LoopCallbacks(w))
+    /\ WF_vars(UnloadEnds)
 
 Spec == Init /\ [][Next]_vars /\ Fairness
 
@@ -785,8 +860,8 @@ Spec == Init /\ [][Next]_vars /\ Fairness
 TypeOK ==
     /\ cws \in 0..W /\ cur \in [Openings -> 0..W] /\ faults \in 0..MaxFaults
     /\ pc \in [Openings -> {"idle", "loginFailed", "top", "dial", "hello", "hook", "recv", "limiter", "shut",
-                            "backoff", "fatal", "closing", "done", "crashed", "setup"}]
-    /\ bad \subseteq Bad
+                            "backoff", "fatal", "closing", "done", "crashed", "setup", "users", "info"}]
+    /\ bad \subseteq Bad /\ tok \in 0..2 /\ unload \in 0..2
     /\ closer \in [Openings -> {"none", "voice", "socket", "http", "done", "failed", "cancelled", "stuck"}]
     /\ \A w \in Sockets : /\ ws[w].sock \in {"none", "open", "closing", "closed", "dead"}
                           /\ ws[w].thr \in {"none", "wait", "woke", "beat", "close", "dead"}
@@ -840,6 +915,17 @@ OldLoopStops == \A w \in Sockets : ws[w].owner # 0 => ws[w].born = ws[w].owner
 (* Nor does it dispatch events or call close() there.                      *)
 OldLoopIsQuiet == "late" \notin bad
 
+(* A login() from before clear() changes nothing in the reopened client,   *)
+(* and doesn't run its setup_hook.                                         *)
+OldLoginIsQuiet == "stale" \notin bad
+
+(* A client that is logged in, or logs in, has the token of that login().  *)
+TokenKept ==
+    ("login" \in Parts /\ pc[opening] \notin {"idle", "done", "crashed", "loginFailed"}) => tok = opening
+
+(* A Bot.close() from before clear() doesn't close the reopened bot.       *)
+OldCloseIsQuiet == "closes" \notin bad
+
 (* A client that nobody closed keeps its HTTP session and event loop: the  *)
 (* closing of the opening before doesn't reach it.                         *)
 OpenClientWorks ==
@@ -864,7 +950,7 @@ FatalClosesClient == "open" \notin bad
 (* For Coverage.cfg: `bad` and `failed` only record what happened, and no  *)
 (* step depends on them, so states that differ only there count as one.    *)
 WithoutRecords == <<ws, cws, pc, cur, par, exc, closing, closer, opening, ready, loopAttr, loopAlive, http, host,
-                    badSeq, sessLive, faults>>
+                    badSeq, sessLive, faults, tok, unload>>
 
 (* The client gets logged in, unless it is closed or connect() ends.       *)
 Connects ==

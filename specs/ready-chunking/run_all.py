@@ -44,6 +44,7 @@ EXPECT = {
     'Phantom': 'CacheMatchesDiscord',
     'Closing': 'NotReadyWhenClosed',
     'ClosingReopened': 'ReadyIsNotEarly',
+    'QueuesKept': 'NoOldQueue',
     'QueryLeak': 'NoQueryLeft',
     'CacheIgnored': 'CacheIsHonored',
     'Fails_CallsEnd': 'CallsEnd',

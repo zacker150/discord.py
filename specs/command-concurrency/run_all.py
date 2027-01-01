@@ -39,6 +39,7 @@ EXPECT = {
     'UpdateHangs': (C, 'EveryInvocationEnds'),
     'UpdateEnds': (C, None),
     'OwnRelease': (C, 'LimitRespected'),
+    'AfterHookSkipped': (C, 'HandlerComesLast'),
     'KeyStack': (C, 'LimitRespected'),
     'PendingCancelReleases': (C, 'LimitRespected'),
     'SharedRecord': (C, 'SlotsAccounted'),

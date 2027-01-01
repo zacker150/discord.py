@@ -702,6 +702,12 @@ class Client:
 
     # login state management
 
+    def _check_opening(self, closing: _Closing) -> None:
+        if closing is not self._closing:
+            # The reopened client has a login of its own. This one must not change it, set it up a second time,
+            # or open a second connection for it.
+            raise ClientException('The client was closed and cleared before it finished logging in')
+
     async def login(self, token: str) -> None:
         """|coro|
 
@@ -739,8 +745,11 @@ class Client:
         token = token.strip()
 
         data = await self.http.static_login(token)
+        self._check_opening(closing)
         self._connection.user = ClientUser(state=self._connection, data=data)
-        self._application = await self.application_info()
+        application = await self.application_info()
+        self._check_opening(closing)
+        self._application = application
         if self._connection.application_id is None:
             self._connection.application_id = self._application.id
 
@@ -753,10 +762,7 @@ class Client:
             self._connection.application_flags = self._application.flags
 
         await self.setup_hook()
-
-        if closing is not self._closing:
-            # connect() would open a second connection for the reopened client
-            raise ClientException('The client was closed and cleared before it finished logging in')
+        self._check_opening(closing)
 
     async def connect(self, *, reconnect: bool = True) -> None:
         """|coro|

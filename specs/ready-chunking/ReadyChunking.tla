@@ -34,7 +34,7 @@ Interchangeable == Permutations(Callers)
 
 AllBugs == {"TaskRef", "GatherCancel", "LateGuild", "SendKillsReady", "SendKillsEvent", "WrongEvent", "Phantom",
             "ShardClear", "OwnedSend", "LostWakeup", "NoAnswer", "Evicted", "QueryLeak", "Closing", "CacheIgnored",
-            "SwallowedCancel"}
+            "SwallowedCancel", "QueuesKept"}
 ASSUME Fixed \subseteq AllBugs
 ASSUME Sharded \/ Cardinality(Shards) = 1
 
@@ -638,7 +638,7 @@ CloseStarts ==
 
 \* Its end: the sockets are closed. Only Client clears `_ready`.
 \* Fix "Closing": both clear it, forget and cancel the ready tasks and end all requests, in one step after the sockets are
-\* closed.
+\* closed. That leaves the queues, with the guilds that no task has taken yet. Fix "QueuesKept": forget those, too.
 CloseEnds ==
     /\ closing /\ ~closed
     /\ closed' = TRUE
@@ -650,7 +650,8 @@ CloseEnds ==
             /\ agg' = CancelAgg(agg, Idx)
             /\ ev' = EndEv(ev, Keys, "ok") /\ user' = EndUser(user, Keys, "ok")
             /\ req' = [k \in Keys |-> "none"]
-            /\ queue' = [n \in Idx |-> <<>>] /\ curq' = [s \in Shards |-> 0]
+            /\ IF Is("QueuesKept") THEN queue' = [n \in Idx |-> <<>>] /\ curq' = [s \in Shards |-> 0]
+               ELSE UNCHANGED <<queue, curq>>
             /\ rtasks' = [s \in Shards |-> 0] /\ rtask' = 0
        ELSE /\ ready' = (ready /\ Sharded)
             /\ UNCHANGED <<rt, agg, ev, user, req, queue, curq, rtasks, rtask>>
@@ -730,6 +731,8 @@ GuildEventsAreTrue == bad \cap {"wrong kind of guild event", "event for a remove
 ReadyIsNotEarly == "ready too early" \notin bad
 OneReadyTask == \A s \in Shards : Cardinality({n \in Idx : rt[n].shard = s /\ Unfinished(n) /\ ~rt[n].cancel}) <= 1
 NotReadyWhenClosed == (closed => ~ready) /\ "ready after close" \notin bad
+\* Nothing keeps the guilds of a client that was closed: a queue belongs to a READY of this opening.
+NoOldQueue == \A s \in Shards : curq[s] # 0 => ~closed /\ latest[s] # 0
 NoEventAfterClose == "event after close" \notin bad
 \* Nobody who passed cache=True waits for a request that doesn't cache its members.
 CacheIsHonored == \A c \in CacheCallers : Live(user[c].fut) => user[c].g \notin uncached
