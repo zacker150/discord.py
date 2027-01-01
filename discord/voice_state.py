@@ -1374,9 +1374,9 @@ class VoiceConnectionState:
         try:
             # A channel move starts a fresh connection.
             self._reset_dave_state()
-            self.ws = await self._connect_websocket(False)
-            # A lost UDP packet would otherwise hang the handshake.
+            # A voice server that doesn't answer, or a lost UDP packet, would otherwise hold us up.
             async with time_limit(self.timeout):
+                self.ws = await self._connect_websocket(False)
                 await self._handshake_websocket()
         except ConnectionClosed as exc:
             await self._wait_for_a_move(exc, self.timeout)

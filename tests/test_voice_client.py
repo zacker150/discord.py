@@ -2650,6 +2650,30 @@ async def test_a_move_that_is_done_outlasts_an_earlier_one_that_waits(arrives):
         assert isinstance(await first, ClientException)
 
 
+# --- opening --------------------------------------------------------------------
+
+
+@pytest.mark.parametrize('comes_back', ['that server', 'another one'])
+@fake_clock
+async def test_a_move_to_a_voice_server_that_does_not_open_the_websocket(comes_back):
+    """The timeout for connecting covers all of it, as in a join. aiohttp alone would wait for five minutes."""
+    async with Discord() as discord:
+        vc = await discord.a.connect(timeout=5)
+        discord.gates['open'].clear()
+        discord.move(B)
+        await quiet(discord)
+        await asyncio.sleep(4)
+        assert discord.ops == [A]
+        if comes_back == 'that server':
+            discord.gates['open'].set()
+            await soon(lambda: discord.served(vc), 0.5)
+            assert discord.ops == [A]
+        else:
+            await soon(lambda: discord.ops == [A, None, B], 3)
+            discord.gates['open'].set()
+        await works(discord, vc, B)
+
+
 # --- Other orders and errors ----------------------------------------------------
 
 

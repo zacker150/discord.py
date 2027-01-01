@@ -16,7 +16,7 @@ Behind a `VoiceClient` is a `VoiceConnectionState` (`discord/voice_state.py`). I
   second task, the *runner*, watches that websocket and reconnects when it closes.
 - The library allows one voice client per guild. The one it has is the *registered* client, and gets the events.
 
-This folder has a TLA+ model of that. It and the code show 33 bugs. The table says which are fixed. TLA+ is a
+This folder has a TLA+ model of that. It and the code show 33 bugs. All of them are fixed. TLA+ is a
 language for describing a system as steps. The program TLC then tries every order in which the steps can happen.
 
 ## Bugs
@@ -59,7 +59,7 @@ has the name of the bug. The section for `kept` and `persist` is "A new gateway 
 | `deadline` | `move_to()` waits for up to a minute longer than its timeout. The request then still goes out. | 1010 | `move_to()` with a timeout while the library may send nothing more this minute | `TimelyMove` | `No_deadline` | medium | yes |
 | `unsent` | The client asks to leave although it never asked to join. `connect()` and `disconnect()` return up to a minute late for that, or after the whole timeout, because nothing confirms such a leave. | 928, 1132 | `connect()` times out or is cancelled while its join waits for the send limit, or `disconnect()` comes right after `connect()` has begun | `NoPointlessLeave` | `No_unsent` | medium | yes |
 | `surviving` | The bot comes back in the wrong channel, and a `move_to()` without a timeout waits there forever. | 1001, 1016 | two `move_to()` calls, of which the later one fails and the earlier one still waits, and then a new gateway session | `RestsWhereWanted` | `No_surviving` | low | yes |
-| `opening` | The client is out of voice for 5 minutes. Its timeout for connecting, 30 s by default, doesn't count. | 1316 | the bot is moved to a voice server that accepts the connection and then doesn't answer | `Settles` | `No_opening` | low: rare | no |
+| `opening` | The client is out of voice for 5 minutes. Its timeout for connecting, 30 s by default, doesn't count. | 1316 | the bot is moved to a voice server that accepts the connection and then doesn't answer | `Settles` | `No_opening` | low: rare | yes |
 | `overtaken` | The bot goes back to the old channel, and `move_to()` raises `TimeoutError`. | 1096 | `move_to()` just before the client reconnects, for example while that waits for the send limit. The client leaves and joins again after the request of the move. | `RestsWhereMoved` | `No_overtaken` | low | yes |
 
 `codes` and `seqack` were found by comparing the library with Discord's documentation, `codes` in its
@@ -147,6 +147,7 @@ still wait, that a websocket opens or fails soon, and that no request is on its 
 - Reading the voice websocket no longer uses `asyncio.wait_for`, which can lose a cancellation before Python 3.12. If the
   client was moved while it joined, its old attempt went on. That did no harm until the line for the send limit gave it
   time to disturb the new attempt.
+- `opening`: following a move has one timeout, from opening the websocket to the end of the handshake.
 - `overtaken`: a client that leaves and joins again asks for the channel of the latest `move_to()` that still waits. The
   request of that call may have gone out just before the leave. If the client waits in line, that always happens: a later
   `move_to()` is right behind it, and the leave and the join follow at once. Only one join is for that call. If Discord
@@ -452,8 +453,8 @@ end.
 (`tests/fakes`): `Client`, `Guild` and everything in `voice_state.py` is the real code. Time passes by
 itself, so a timeout of 30 s takes no time.
 
-- 483 tests pass on Python 3.14, and one is skipped, because it's about `asyncio.wait_for` before 3.12. On 3.10, all
-  484 pass.
+- 485 tests pass on Python 3.14, and one is skipped, because it's about `asyncio.wait_for` before 3.12. On 3.10, all
+  486 pass.
 - With one piece of the fixes removed, some test fails, for each of 114 pieces in `discord/`. Two of them, which put
   `asyncio.wait_for` back, are only noticed before Python 3.12. The same goes for 63 pieces of the fixes for `kept` and
   `persist`, together with `tests/test_voice_new_session.py`.

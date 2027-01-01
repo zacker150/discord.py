@@ -843,6 +843,8 @@ Voice:
   channel is full, the client goes back after its timeout for connecting.
 - Join voice again after a new gateway session or a lost voice connection even if the client
   always sends as much as it may. The join now waits in line with everything else.
+- Apply the timeout for connecting also to a new voice server that doesn't answer after a move.
+  The client was out of voice for five minutes.
 
 Scheduled events:
 
