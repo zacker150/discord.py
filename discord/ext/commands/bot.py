@@ -1450,18 +1450,22 @@ class BotBase(GroupMixin[None]):
 
     @help_command.setter
     def help_command(self, value: Optional[HelpCommand]) -> None:
+        if value is not None and not isinstance(value, HelpCommand):
+            raise TypeError('help_command must be a subclass of HelpCommand')
+
+        old = self._help_command
+        # It makes room for the new one, but leaves its cog only when nothing can fail any more
+        was_registered = old is not None and old._unregister(self)
         if value is not None:
-            if not isinstance(value, HelpCommand):
-                raise TypeError('help_command must be a subclass of HelpCommand')
-            if self._help_command is not None:
-                self._help_command._remove_from_bot(self)
-            self._help_command = value
-            value._add_to_bot(self)
-        elif self._help_command is not None:
-            self._help_command._remove_from_bot(self)
-            self._help_command = None
-        else:
-            self._help_command = None
+            try:
+                value._add_to_bot(self)
+            except Exception:
+                if was_registered:
+                    self.add_command(old._command_impl)  # type: ignore # old is not None
+                raise
+        if old is not None:
+            old._command_impl._eject_cog()
+        self._help_command = value
 
     # application command interop
 

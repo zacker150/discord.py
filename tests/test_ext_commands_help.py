@@ -882,3 +882,79 @@ async def test_send_help_returns_what_it_did():
     assert await ctx.send_help('help') == 'help'
     assert await ctx.send_help('unknown') is None
     assert await ctx.send_help(object()) is None
+
+
+# OnlyOwnCommand
+
+
+@pytest.mark.parametrize('new', [None, commands.MinimalHelpCommand(command_attrs={'name': 'assist'})])
+@pytest.mark.asyncio
+async def test_own_command_named_help_stays(new):
+    bot = Bot()
+    bot.remove_command('help')
+    bot.add_command(mine := commands.Command(nothing, name='help'))
+    bot.help_command = new
+    assert bot.get_command('help') is mine
+    assert bot.help_command is new
+
+
+@pytest.mark.asyncio
+async def test_own_command_is_not_replaced():
+    bot = Bot()
+    bot.remove_command('help')
+    bot.add_command(mine := commands.Command(nothing, name='help'))
+    with pytest.raises(commands.CommandRegistrationError):
+        bot.help_command = commands.MinimalHelpCommand()
+    assert bot.get_command('help') is mine
+    bot.remove_command('help')
+    bot.help_command = new = commands.MinimalHelpCommand()
+    assert bot.get_command('help') is new._command_impl
+
+
+@pytest.mark.parametrize('conflict', ['name', 'alias'])
+@pytest.mark.parametrize('removed', [False, True])
+@pytest.mark.asyncio
+async def test_refused_help_command_changes_nothing(conflict, removed):
+    old = commands.DefaultHelpCommand(command_attrs={'aliases': ['h']})
+    bot, cog = Bot(old), Cog()
+    old.cog = cog
+    bot.add_command(taken := commands.Command(nothing, name='taken'))
+    if removed:
+        bot.remove_command('help')
+    before = bot.all_commands.copy()
+    attrs: Any = {'name': 'taken'} if conflict == 'name' else {'aliases': ['taken']}
+    with pytest.raises(commands.CommandRegistrationError):
+        bot.help_command = commands.MinimalHelpCommand(command_attrs=attrs)
+    assert bot.all_commands == before and bot.get_command('taken') is taken
+    assert bot.help_command is old and old.cog is cog
+    assert cog.get_commands() == [old._command_impl]
+
+
+@pytest.mark.asyncio
+async def test_help_command_can_take_the_name_of_the_old_one():
+    bot = Bot(old := commands.DefaultHelpCommand(command_attrs={'aliases': ['h', 'commands']}))
+    old.cog = Cog()
+    new = commands.MinimalHelpCommand(command_attrs={'name': 'h'})
+    bot.help_command = new
+    assert bot.all_commands == {'h': new._command_impl} and old.cog is None
+    bot.help_command = new
+    assert bot.all_commands == {'h': new._command_impl} and bot.help_command is new
+    bot.help_command = None
+    assert bot.all_commands == {} and bot.help_command is None
+
+
+@pytest.mark.asyncio
+async def test_renamed_help_command_is_removed():
+    bot = Bot()
+    bot.get_command('help').update(name='assist')  # type: ignore
+    bot.help_command = None
+    assert bot.all_commands == {}
+
+
+@pytest.mark.asyncio
+async def test_wrong_type_changes_nothing():
+    bot = Bot()
+    old = bot.help_command
+    with pytest.raises(TypeError):
+        bot.help_command = object()  # type: ignore
+    assert bot.help_command is old and bot.get_command('help')

@@ -36,6 +36,7 @@ LIBRARY: List[str] = [
     'DirectUse',
     'KeepsChecks',
     'SendCancel',
+    'OnlyOwnCommand',
 ]
 ALL = '{"prefix", "send", "direct", "again"}'
 TWO = {'Uses': '{1, 2}', 'Limit': 'FALSE', 'Cogs': '{1}', 'MaxMoves': '0', 'MaxFaults': '0'}
