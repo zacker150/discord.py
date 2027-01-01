@@ -689,7 +689,7 @@ class Interaction(Generic[ClientT]):
             The translated string, or ``None`` if a translator was not set.
         """
         translator = self._state._translator
-        if not translator:
+        if translator is None:
             return None
 
         if not isinstance(string, locale_str):
