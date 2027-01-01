@@ -57,7 +57,11 @@ if TYPE_CHECKING:
 
     from .bot import BotBase
     from .context import Context
+    from .cooldowns import CooldownMapping, MaxConcurrency
     from .core import Command
+
+    # Of app_commands.checks by check, and of the text and hybrid commands by callback
+    _Limits = Tuple[Dict[Any, Any], Dict[Any, List[Tuple[CooldownMapping[Any], Optional[MaxConcurrency]]]]]
 
 
 __all__ = (
@@ -411,6 +415,31 @@ class Cog(metaclass=CogMeta):
             self.__cog_app_commands_group__._children = mapping
 
         return self
+
+    def _commands_by_callback(self) -> Dict[Any, List[Command[Any, ..., Any]]]:
+        # Command.update can change their names, and __init__ can change their places. Several can have the same callback
+        commands: Dict[Any, List[Command[Any, ..., Any]]] = {}
+        for command in self.__cog_commands__:
+            commands.setdefault(command.callback, []).append(command)
+        return commands
+
+    def _get_limits(self) -> _Limits:
+        commands = {
+            callback: [(command._buckets, command._max_concurrency) for command in same]
+            for callback, same in self._commands_by_callback().items()
+        }
+        return self.__discord_app_commands_cooldowns__, commands
+
+    def _set_limits(self, limits: _Limits) -> None:
+        # For a new cog that replaces an old one of its class. Uses of the old one can still run, and have to count
+        cooldowns, commands = limits
+        self.__discord_app_commands_cooldowns__.update(cooldowns)
+        for callback, same in self._commands_by_callback().items():
+            before = commands.get(callback, [])
+            # If __init__ left out one of several with this callback, then nothing tells which one
+            if len(before) == len(same):
+                for command, (buckets, max_concurrency) in zip(same, before):
+                    command._buckets, command._max_concurrency = buckets, max_concurrency
 
     def get_commands(self) -> List[Command[Self, ..., Any]]:
         r"""Returns the commands that are defined inside this cog.

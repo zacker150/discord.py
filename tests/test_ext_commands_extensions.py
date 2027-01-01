@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gc
 import importlib
 import sys
@@ -13,6 +14,8 @@ import pytest
 from discord.ext import commands
 
 from extension_files import bot, cancel, ext, finish, gates, make_bot, names, outcome, registered  # noqa: F401
+from fakes.clock import settle, wall
+from limits_application import BOT, Application, World
 
 pytestmark = pytest.mark.asyncio
 
@@ -1690,3 +1693,331 @@ async def test_modules_and_cogs_are_collected(ext, gates, how):
         del task
     gc.collect()
     assert refs and [ref() for ref in refs] == [None] * len(refs)
+
+
+# ---- cooldowns and limits after a failed reload
+
+LIMITS = """
+from discord import app_commands
+async def body(ctx):
+    gates.log.append(ctx.author.id)
+    await gates.wait(f'use {ctx.author.id}')
+class Jobs(commands.Cog):
+    @commands.hybrid_command()
+    @commands.max_concurrency(1, wait=True)
+    async def one(self, ctx): await body(ctx)
+    @commands.hybrid_command()
+    @commands.cooldown(1, 60, commands.BucketType.user)
+    async def often(self, ctx): gates.log.append(ctx.author.id)
+    @commands.hybrid_group(fallback='show')
+    async def group(self, ctx): pass
+    @group.command()
+    @commands.max_concurrency(1, wait=True)
+    async def child(self, ctx): await body(ctx)
+    @app_commands.command()
+    @app_commands.checks.cooldown(1, 60)
+    async def slash(self, interaction): gates.log.append(interaction.user.id)
+class Later(commands.Cog):
+    async def cog_load(self):
+        if 'later' in gates.hold: await gates.wait('later')
+async def setup(bot):
+    await bot.add_cog(Jobs())
+    await bot.add_cog(Later())
+"""
+
+
+@contextlib.asynccontextmanager
+async def limited(ext, source=LIMITS):
+    """A bot with the extension, which gets messages and interactions."""
+    world = World()
+    app = Application(commands.Bot(**BOT), 900, world)
+    app.errors = errors = []
+
+    async def on_command_error(ctx, error):
+        errors.append(type(error).__name__)
+
+    async def on_error(interaction, error):
+        errors.append(type(error).__name__)
+
+    app.bot.on_command_error = on_command_error
+    app.bot.tree.on_error = on_error
+    with wall(world.local):
+        async with app.connected(memory=True):
+            ext('ext_a.py', source)
+            await app.bot.load_extension('ext_a')
+            app.register()
+            yield app
+
+
+async def reload_that_fails(app, ext, source='raise RuntimeError'):
+    before = app.bot.get_cog('Jobs')
+    ext('ext_a.py', source)
+    assert await outcome(app.bot.reload_extension('ext_a')) == 'ExtensionFailed'
+    after = app.bot.get_cog('Jobs')
+    assert after is not before and type(after) is type(before)
+
+
+@pytest.mark.parametrize('kind', ['text', 'slash'])
+@pytest.mark.parametrize('name', ['one', 'group child'])
+async def test_failed_reload_keeps_the_limit_of_running_uses(ext, gates, name, kind):
+    """One use runs and one waits. A third one has to wait for both, although it gets a new cog."""
+    async with limited(ext) as app:
+        for user in (1, 2):
+            app.invoke(kind, name, user)
+            await settle()
+        for _ in range(2):  # the second roll-back goes on with what the first one took over
+            await reload_that_fails(app, ext)
+        app.invoke(kind, name, 3)
+        await settle()
+        for user in (1, 2, 3):
+            assert gates.log[-1] == f'use {user}'
+            gates.release(f'use {user}')
+            await settle()
+        command = app.bot.get_command(name)
+        assert command._max_concurrency._mapping == {}
+        assert app.errors == []
+
+
+@pytest.mark.parametrize(('kind', 'name'), [('text', 'often'), ('slash', 'often'), ('slash', 'slash')])
+async def test_failed_reload_keeps_cooldowns(ext, gates, kind, name):
+    async with limited(ext) as app:
+        app.invoke(kind, name, 1)
+        await settle()
+        await reload_that_fails(app, ext)
+        app.invoke(kind, name, 1, at=30)
+        app.invoke(kind, name, 2, at=31)
+        await settle()
+        assert (gates.log, app.errors) == ([1, 2], ['CommandOnCooldown'])
+        app.invoke(kind, name, 1, at=61)
+        await settle()
+        assert gates.log == [1, 2, 1]
+
+
+async def test_limits_hold_while_a_roll_back_goes_on(ext, gates):
+    """The old setup adds the first cog, and waits in the second one. People can use the first one already."""
+    async with limited(ext) as app:
+        app.invoke('text', 'one', 1)
+        await settle()
+        ext('ext_a.py', 'raise RuntimeError')
+        gates.hold = {'later'}
+        reload = await gates.start(app.bot.reload_extension('ext_a'))
+        app.invoke('text', 'one', 2)
+        await settle()
+        assert gates.log == [1, 'use 1', 'later']
+        gates.release('later')
+        gates.release('use 1')
+        assert await outcome(reload) == 'ExtensionFailed'
+        await settle()
+        assert gates.log[-1] == 'use 2'
+        gates.release('use 2')
+
+
+async def test_failed_reload_keeps_the_limits_of_two_cogs_of_one_class_apart(ext, gates):
+    source = """
+    class Shop(commands.Cog):
+        def __init__(self, name):
+            self.__cog_name__ = name
+            self.buy.update(name=name)
+        @commands.command()
+        @commands.max_concurrency(1, wait=False)
+        async def buy(self, ctx):
+            gates.log.append(self.qualified_name)
+            await gates.wait(f'use {ctx.author.id}')
+    async def setup(bot):
+        await bot.add_cog(Shop('east'))
+        await bot.add_cog(Shop('west'))
+    """
+    async with limited(ext, source) as app:
+        app.invoke('text', 'east', 1)
+        await settle()
+        ext('ext_a.py', 'raise RuntimeError')
+        assert await outcome(app.bot.reload_extension('ext_a')) == 'ExtensionFailed'
+        app.invoke('text', 'east', 2)
+        await settle()
+        assert app.errors == ['MaxConcurrencyReached']
+        app.invoke('text', 'west', 3)
+        await settle()
+        assert (gates.log, len(app.errors)) == (['east', 'use 1', 'west', 'use 3'], 1)
+        for user in (1, 3):
+            gates.release(f'use {user}')
+
+
+CHANGING = """
+settings = set()
+class Jobs(commands.Cog):
+    def __init__(self):
+        self.__cog_commands__ = tuple(c for c in self.__cog_commands__ if c.name not in settings)
+    @commands.command()
+    @commands.cooldown(1, 600)
+    async def first(self, ctx): pass
+    @commands.command()
+    @commands.max_concurrency(1, wait=False)
+    async def second(self, ctx): pass
+    @commands.command()
+    async def third(self, ctx): pass
+    async def same(self, ctx): pass
+    fourth = commands.command(name='fourth')(commands.cooldown(1, 600)(same))
+    del same.__commands_cooldown__
+    fifth = commands.command(name='fifth')(commands.max_concurrency(2)(same))
+    del same.__commands_max_concurrency__
+async def setup(bot):
+    await bot.add_cog(Jobs())
+"""
+
+
+@pytest.mark.parametrize('left_out', [None, 'first', 'second', 'third', 'fourth', 'fifth'])
+async def test_failed_reload_gives_no_command_the_limits_of_another(bot, ext, left_out):
+    """A setting that changed while the bot ran lets __init__ leave out a command. Two others share a function."""
+    ext('ext_a.py', CHANGING)
+    await bot.load_extension('ext_a')
+    old = {command.name: command for command in bot.get_cog('Jobs').get_commands()}
+    assert old['fourth'].callback is old['fifth'].callback
+    assert (old['fourth']._buckets.valid, old['fifth']._buckets.valid) == (True, False)
+    old['third'].update(name='renamed')
+    sys.modules['ext_a'].settings.add(left_out)
+    ext('ext_a.py', 'raise RuntimeError')
+    assert await outcome(bot.reload_extension('ext_a')) == 'ExtensionFailed'
+    new = {command.name: command for command in bot.get_cog('Jobs').get_commands()}
+    assert new.keys() == {'first', 'second', 'third', 'fourth', 'fifth'} - {left_out}
+    for name, command in new.items():
+        before = old[name]
+        if left_out in ('fourth', 'fifth') and name in ('fourth', 'fifth'):  # nothing tells which of them is left
+            assert command._buckets is not before._buckets
+            assert (command._buckets.valid, command._max_concurrency is None) == (name == 'fourth', name == 'fourth')
+        else:
+            assert command._buckets is before._buckets
+            assert command._max_concurrency is before._max_concurrency
+
+
+@pytest.mark.parametrize('end', ['both go back', 'the first is cancelled', 'the first fails'])
+async def test_two_roll_backs_at_once_keep_their_limits(bot, ext, gates, end):
+    """Each keeps the limits of its own cogs until it is done, and no longer."""
+    source = """
+    class {0}(commands.Cog):
+        @commands.command(name='{0}')
+        @commands.max_concurrency(1)
+        async def run(self, ctx): pass
+    async def setup(bot):
+        if '{0}' in gates.hold: await gates.wait('{0}')
+        if '{0}' in gates.fail: raise RuntimeError
+        await bot.add_cog({0}())
+    """
+    for file, name in (('ext_a', 'A'), ('ext_b', 'B')):
+        ext(f'{file}.py', source.format(name))
+        await bot.load_extension(file)
+    limits = {name: bot.get_cog(name).run._max_concurrency for name in 'AB'}
+    classes = [type(bot.get_cog(name)) for name in 'AB']
+    for file in ('ext_a', 'ext_b'):
+        ext(f'{file}.py', 'raise RuntimeError')
+    gates.hold = {'A', 'B'}
+    first = await gates.start(bot.reload_extension('ext_a'))
+    second = await gates.start(bot.reload_extension('ext_b'))
+    if end == 'the first is cancelled':
+        await cancel(first)
+    else:
+        gates.fail = {'A'} if end == 'the first fails' else set()
+        gates.release('A')
+        assert await outcome(first) == ('RuntimeError' if gates.fail else 'ExtensionFailed')
+    gates.hold, gates.fail = set(), set()
+    gates.release('B')
+    assert await outcome(second) == 'ExtensionFailed'
+    assert bot.get_cog('B').run._max_concurrency is limits['B']
+    if end == 'both go back':
+        assert bot.get_cog('A').run._max_concurrency is limits['A']
+    else:
+        assert bot.get_cog('A') is None
+
+    for cls in classes:
+        await bot.remove_cog(cls.__name__)
+        await bot.add_cog(cls())
+        assert bot.get_cog(cls.__name__).run._max_concurrency is not limits[cls.__name__]
+
+
+@pytest.mark.parametrize(('which', 'shared'), [('same class', True), ('same name', False), ('no extension', False)])
+async def test_cog_that_something_else_adds_during_a_roll_back(bot, ext, gates, which, shared):
+    """It can have the old limits only if it could be the cog that comes back."""
+    source = """
+    class {0}(commands.Cog):
+        @commands.command(name='{0}')
+        @commands.max_concurrency(1)
+        async def run(self, ctx): pass
+    async def setup(bot):
+        if gates.hold: await gates.wait('setup')
+        await bot.add_cog({0}())
+    """
+    ext('ext_helper.py', source.format('Other'))
+    ext('ext_a.py', source.format('Jobs'))
+    other = importlib.import_module('ext_helper').Other
+    await bot.add_cog(other())
+    await bot.load_extension('ext_a')
+    jobs = type(bot.get_cog('Jobs'))
+    cls = {'same class': jobs, 'same name': type('Jobs', (jobs,), {}), 'no extension': other}[which]
+    old = bot.get_cog(cls.__name__).run._max_concurrency
+    ext('ext_a.py', 'raise RuntimeError')
+    gates.hold = {'setup'}
+    reload = await gates.start(bot.reload_extension('ext_a'))
+    await bot.remove_cog(cls.__name__)
+    await bot.add_cog(cls())
+    assert (bot.get_cog(cls.__name__).run._max_concurrency is old) == shared
+    gates.release('setup')
+    await outcome(reload)
+
+
+@pytest.mark.parametrize('how', ['reload', 'add again after a failed reload'])
+async def test_new_cogs_have_limits_of_their_own(ext, gates, how):
+    """Only a roll-back lets a cog go on with the limits of another one."""
+    async with limited(ext) as app:
+        bot = app.bot
+        if how == 'reload':
+            old = bot.get_cog('Jobs')
+            await bot.reload_extension('ext_a')
+        else:
+            await reload_that_fails(app, ext)
+            old = bot.get_cog('Jobs')
+            await bot.add_cog(type(old)(), override=True)
+        new = bot.get_cog('Jobs')
+        assert new is not old
+        for before, after in zip(old.walk_commands(), new.walk_commands()):
+            assert after._buckets is not before._buckets
+            assert after._max_concurrency is None or after._max_concurrency is not before._max_concurrency
+
+
+@pytest.mark.parametrize('end', ['goes back', 'goes back not', 'is cancelled'])
+async def test_failed_reload_keeps_no_old_cog_alive(bot, ext, gates, end):
+    """Not even as long as the program keeps the error, whose traceback holds the variables of the reload."""
+    source = """
+    class Jobs(commands.Cog):
+        async def cog_load(self):
+            if 'load' in gates.hold: await gates.wait('load')
+            if 'load' in gates.fail: raise RuntimeError
+        @commands.hybrid_command()
+        @commands.cooldown(1, 600)
+        @commands.max_concurrency(1)
+        async def run(self, ctx): pass
+    async def setup(bot):
+        await bot.add_cog(Jobs())
+    """
+    ext('ext_a.py', source)
+    await bot.load_extension('ext_a')
+    old = weakref.ref(bot.get_cog('Jobs'))
+    ext('ext_a.py', 'raise RuntimeError')
+    gates.hold = {'load'}
+    gates.fail = {'load'} if end == 'goes back not' else set()
+    reload = await gates.start(bot.reload_extension('ext_a'))
+    if end == 'is cancelled':
+        reload.cancel()
+    else:
+        gates.release('load')
+    error = None
+    try:
+        await reload
+    except BaseException as exc:
+        error = exc
+    assert type(error).__name__ == {
+        'goes back': 'ExtensionFailed',
+        'goes back not': 'RuntimeError',
+        'is cancelled': 'CancelledError',
+    }[end]
+    assert (bot.get_cog('Jobs') is not None) == (end == 'goes back')
+    gc.collect()
+    assert old() is None

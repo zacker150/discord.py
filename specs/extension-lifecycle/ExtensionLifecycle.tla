@@ -30,6 +30,7 @@ CONSTANTS
   Others,      \* what the main program does meanwhile:
                \*   "command": it gives a subcommand of an extension other aliases, and then removes it
                \*   "rename": it gives the one that setup added another name
+               \*   "uses": people use the command of cog c1, which allows one use at a time
   Hang,        \* a task whose hooks may never return, or 0
   HangIn       \* which hooks of it
 
@@ -67,6 +68,9 @@ vars == <<s, faults, cancels>>
 (*         setup adds "added". "names": the group knows under which names   *)
 (*         it has "own" (GroupMixin._added_names). "renamed": "added" has   *)
 (*         another name now, but the group still has it under the old one   *)
+(*   lim   the limiter of the command of cog c1, as <<identity, module      *)
+(*         object of the cog>>. Only with "uses"                            *)
+(*   held  the limiters whose slot a use has                                *)
 (*   t     what each task is doing; at says which hook it is suspended in   *)
 (* History, only read by the properties:                                    *)
 (*   want       what the last successful operation promised per extension   *)
@@ -77,7 +81,7 @@ vars == <<s, faults, cancels>>
 (*   otherCode  a module or a setup used a submodule of another version     *)
 
 Task0(o) == [op |-> o[1], e |-> "-", next |-> o[2], at |-> "start", stage |-> "-", j |-> 0, run |-> None,
-             lib |-> None, old |-> None, oldSub |-> None, todo |-> {}, snap |-> None, sweep |-> "ok", saved |-> {},
+             lib |-> None, old |-> None, oldSub |-> None, todo |-> {}, snap |-> None, kept |-> None, sweep |-> "ok", saved |-> {},
              err |-> "ok", queue |-> {}, result |-> "-"]
 Own(lib)  == {<<lib, "own">>, <<lib, "alias">>}
 Full(lib) == Own(lib) \cup {<<lib, "added">>}
@@ -90,6 +94,7 @@ Init ==
             lis |-> {<<e, 0, 1>> : e \in loaded},
             t |-> [p \in Tasks |-> Task0(ops[p])],
             want |-> lib, gone |-> {}, subs |-> UNION {Full(<<e, 0, 1>>) \cup {<< <<e, 0, 1>>, "names">>} : e \in loaded}, removed |-> {},
+            lim |-> <<lib["A"], lib["A"]>>, held |-> {},
             cancelled |-> [p \in Tasks |-> 0], otherCode |-> FALSE, imports |-> 0]
   /\ faults = MaxFaults /\ cancels = MaxCancels
 
@@ -130,6 +135,7 @@ SweepNext(S, p) ==
      ELSE Await([S EXCEPT !.cogs[c] = None, !.t[p].todo = left \ {c}], p, "cog_unload")
 SweepStart(S, p, stage) ==
   SweepNext([S EXCEPT !.t[p].stage = stage, !.t[p].sweep = "ok", !.t[p].snap = S.cogs,
+                      !.t[p].kept = IF stage = "swap" /\ "uses" \in Others /\ S.cogs["c1"] # None THEN S.lim[1] ELSE @,
                       !.t[p].todo = {c \in Cogs : S.cogs[c] # None /\ Under(S, S.t[p].e, Owner(S.cogs[c]))}], p)
 
 (* ---- setup: a listener, a subcommand for the group of the module, the    *)
@@ -253,10 +259,14 @@ Start(p) ==
 StopWaiting(p) ==                                          \* only with Design = "wait"
   In(p, "wait") /\ s.t[p].next \notin Busy(s) /\ Calm(LAMBDA S : Run(S, p, S.t[p].next))
 
+(* A cog makes its own limiters, or with RollbackLimits fixed, one that a   *)
+(* roll-back adds goes on with those of the old cog.                        *)
+Limiter(r) == IF r.stage = "back" /\ r.kept # None /\ F("RollbackLimits") THEN r.kept ELSE r.run
 Register(S, p) ==                                          \* the end of add_cog, after cog_load
   LET c == S.t[p].snap IN
   IF S.cogs[c] # None THEN SetupEnds(S, p, "err")          \* its commands are registered already
-  ELSE AddNext([S EXCEPT !.cogs[c] = <<S.t[p].run, c>>], p)
+  ELSE AddNext([S EXCEPT !.cogs[c] = <<S.t[p].run, c>>,
+                         !.lim = IF c = "c1" /\ "uses" \in Others THEN <<Limiter(S.t[p]), S.t[p].lib>> ELSE @], p)
 CogLoadReturns(p)   == In(p, "cog_load") /\ Calm(LAMBDA S : Register(S, p))
 CogLoadRaises(p)    == In(p, "cog_load") /\ Raise(LAMBDA S : SetupEnds(S, p, "err"))
 CogLoadCancelled(p) == In(p, "cog_load") /\ Cancel(p, LAMBDA S : SetupEnds(S, p, "cancel"))
@@ -301,11 +311,18 @@ RenameCommand ==                                           \* command.update(nam
        <<lib, "added">> \in s.subs /\ s' = [s EXCEPT !.subs = @ \cup {<<lib, "renamed">>}]
   /\ UNCHANGED <<faults, cancels>>
 
+UseCommand ==                                              \* a use of the command begins or ends
+  /\ "uses" \in Others
+  /\ \/ /\ s.cogs["c1"] # None /\ \A h \in s.held : h[1] # s.lim[1]
+        /\ s' = [s EXCEPT !.held = @ \cup {s.lim}]
+     \/ \E h \in s.held : s' = [s EXCEPT !.held = @ \ {h}]
+  /\ UNCHANGED <<faults, cancels>>
+
 Resume(p) ==
   \/ CogLoadReturns(p) \/ CogLoadRaises(p) \/ CogLoadCancelled(p) \/ ReplaceReturns(p) \/ ReplaceCancelled(p)
   \/ SetupReturns(p) \/ SetupRaises(p) \/ SetupCancelled(p) \/ CogUnloadReturns(p) \/ CogUnloadCancelled(p)
   \/ TeardownReturns(p) \/ TeardownCancelled(p) \/ CloseCogReturns(p) \/ CloseCogCancelled(p)
-Next == EditCommand \/ RenameCommand \/ \E p \in Tasks : Start(p) \/ StopWaiting(p) \/ Resume(p) \/ Interrupted(p)
+Next == EditCommand \/ RenameCommand \/ UseCommand \/ \E p \in Tasks : Start(p) \/ StopWaiting(p) \/ Resume(p) \/ Interrupted(p)
 (* A started task runs. Every hook ends, except those in HangIn of the task *)
 (* Hang. Nobody has to cancel anything.                                     *)
 MustEnd(p) == p # Hang \/ s.t[p].at \notin HangIn
@@ -337,6 +354,9 @@ GroupsIntact == \A e \in Exts : Idle(e) /\ s.ext[e] # None =>
   Full(s.ext[e]) \ (IF s.ext[e] \in s.removed THEN Own(s.ext[e]) ELSE {}) \subseteq s.subs
 (* A subcommand that was removed has no alias left.                         *)
 RemovedForGood == \A lib \in s.removed : Own(lib) \cap s.subs = {}
+(* One version of a command never has more uses at a time than it allows. A *)
+(* successful reload makes a new version, whose uses are counted anew.      *)
+LimitRespected == \A a, b \in s.held : a[2] = b[2] => a = b
 (* A task that was cancelled ends as cancelled.                             *)
 CancelIsRaised == \A p \in Tasks : s.t[p].at = "done" /\ s.cancelled[p] > 0 => s.t[p].result = "cancel"
 (* Nobody waits forever, not even if a hook of another task never returns.  *)
