@@ -503,9 +503,13 @@ class MessageStore:
         key = author['id'], str(nonce)
         if data.get('enforce_nonce') is True and key in self.nonces:
             sent_at, ident = self.nonces[key]
-            original = self.messages.get(ident)
-            if at - sent_at <= NONCE_SECONDS and original is not None:
-                check(original['channel_id'] == channel, 'Unknown Message', 10008, 404)
+            if at - sent_at <= NONCE_SECONDS:
+                # Replays still validate the incoming body. Use scratch IDs because
+                # neither the validation nor the replay creates a message or attachments.
+                validate_options = {**kwargs, 'new_id': Ids(), 'commit': False}
+                self.write(data, at, channel, author=author, **validate_options)
+                original = self.messages.get(ident)
+                check(original is not None and original['channel_id'] == channel, 'Unknown Message', 10008, 404)
                 return original, False
 
         message = self.write(data, at, channel, author=author, **kwargs)

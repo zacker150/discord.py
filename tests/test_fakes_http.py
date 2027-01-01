@@ -359,7 +359,7 @@ def test_validation():
             {'embeds': [{'description': 'x' * 3001}] * 2},
             {'embeds': [{'fields': [{'name': 'a', 'value': 'v'}] * 26}]},
             {'content': 'x', 'allowed_mentions': {'parse': ['roles'], 'roles': ['1']}},
-            {'content': 'x', 'allowed_mentions': {'users': ['1'] * 101}},
+            {'content': 'x', 'allowed_mentions': {'users': [str(i + 1) for i in range(101)]}},
         ]
         for body in errors:
             rest.expect(400)

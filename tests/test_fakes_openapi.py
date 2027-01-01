@@ -29,72 +29,92 @@ def api(request):
 
 def test_nonce_replay_is_bound_to_the_original_channel(api):
     fixture, send = api
-    data = dict(content='audit', nonce='one', enforce_nonce=True)
+    data = dict(content='audit', nonce=-31, enforce_nonce=True)
     status, original = send('POST', CHANNEL, data)
-    assert status == 200
-    assert send('POST', CHANNEL, data) == (200, original)
+    assert status == 200 and original['nonce'] == -31
     status, error = send('POST', '/channels/3/messages', data)
     assert (status, error['code']) == (404, 10008)
+    assert send('POST', CHANNEL, dict(data, nonce='-31')) == (200, original)
     assert list(fixture.messages) == [original['id']]
     assert len(fixture.store.events) == 1
 
 
+def test_nonce_validates_replay_and_keeps_deleted_binding(api):
+    fixture, send = api
+    data = dict(content='audit', nonce='reserved', enforce_nonce=True)
+    status, original = send('POST', CHANNEL, data)
+    assert status == 200
+    invalid = dict(data, embeds=[{'description': 'audit', 'color': -1}])
+    status, error = send('POST', CHANNEL, invalid)
+    assert (status, error['code']) == (400, 50035)
+    assert send('POST', CHANNEL, data) == (200, original)
+    assert [name for name, _ in fixture.store.events] == ['MESSAGE_CREATE']
+
+    assert send('DELETE', f'{CHANNEL}/{original["id"]}') == (204, None)
+    status, error = send('POST', CHANNEL, data)
+    assert (status, error['code']) == (404, 10008)
+    assert not fixture.messages
+    assert [name for name, _ in fixture.store.events] == ['MESSAGE_CREATE', 'MESSAGE_DELETE']
+
+
 def test_nonce_graph_replays_every_transition():
     graph = Path(__file__).resolve().parents[1] / 'specs/fakes-http/nonce-graph.json'
-    for (channel, seen), edges in json.loads(graph.read_bytes()):
-        for expired_by_delete in (False, True):
-            for op, expected in enumerate(edges, 1):
-                rest = Rest(limits=Limits())
-                now = NOW
+    expired = 301  # One second beyond the fake's reuse interval.
+    for (channel, binding), edges in json.loads(graph.read_bytes()):
+        for op, expected in enumerate(edges, 1):
+            rest = Rest(limits=Limits())
+            now = NOW
+            channels_by_id = {}
 
-                def handle(method, path, body=None):
-                    return rest.handle(method, path, {}, body, lambda: now, headers={'Authorization': 'Bot bot'})
+            def handle(method, path, body=None):
+                return rest.handle(method, path, {}, body, lambda: now, headers={'Authorization': 'Bot bot'})
 
-                def post(target, enforce):
-                    return handle(
-                        'POST',
-                        f'/channels/{target}/messages',
-                        {
-                            'content': 'audit',
-                            'nonce': 'n',
-                            'enforce_nonce': enforce,
-                        },
-                    )
+            def post(target, enforce, valid=True):
+                data = dict(content='audit', nonce='n', enforce_nonce=enforce)
+                if not valid:
+                    data['embeds'] = [{'description': 'audit', 'color': -1}]
+                result = handle('POST', f'/channels/{target}/messages', data)
+                if result[0] == 200:
+                    channels_by_id[result[2]['id']] = target
+                return result
 
-                def forget():
-                    (target,) = rest.messages.values()
-                    handle('DELETE', f'/channels/{target["channel_id"]}/messages/{target["id"]}')
+            def delete():
+                (target,) = rest.messages.values()
+                path = f'/channels/{target["channel_id"]}/messages/{target["id"]}'
+                assert handle('DELETE', path)[0] == 204
 
-                if channel:
-                    assert post(channel, False)[0] == 200
-                    if not seen:
-                        if expired_by_delete:
-                            forget()
-                        else:
-                            now += 301
-                before = set(rest.messages)
-                if op <= 4:
-                    status, _, body = post((op - 1) % 2 + 1, op <= 2)
-                    if status == 404:
-                        assert body['code'] == 10008 and rest.messages.keys() == before
-                        reply = 3
-                    else:
-                        assert status == 200
-                        reply = 2 if body['id'] in before else 1
+            if binding:
+                assert post(channel, False)[0] == 200
+                if binding == 2:
+                    delete()
+            before = set(rest.messages)
+            if op <= 4:
+                status, _, body = post((op - 1) % 2 + 1, op <= 2)
+                if status == 404:
+                    assert body['code'] == 10008 and rest.messages.keys() == before
+                    reply = 3
                 else:
-                    if op == 5:
-                        now += 301
-                    elif rest.messages:
-                        forget()
-                    reply = 0
-                binding = rest.store.nonces.get(('1', 'n'))
-                if binding is None:
-                    next_channel, next_seen = 0, False
-                else:
-                    sent_at, ident = binding
-                    next_channel = int(rest.messages[ident]['channel_id']) if ident in rest.messages else channel
-                    next_seen = now - sent_at <= 300 and ident in rest.messages
-                assert [reply, next_channel, next_seen] == expected
+                    assert status == 200
+                    reply = 2 if body['id'] in before else 1
+            elif op == 7:
+                status, _, body = post(1, True, valid=False)
+                assert (status, body['code']) == (400, 50035)
+                assert rest.messages.keys() == before
+                reply = 4
+            else:
+                if op == 5:
+                    now += expired
+                elif rest.messages:
+                    delete()
+                reply = 0
+            record = rest.store.nonces.get(('1', 'n'))
+            if record is None or now - record[0] >= expired:
+                next_channel, next_binding = 0, 0
+            else:
+                ident = record[1]
+                next_channel = channels_by_id[ident]
+                next_binding = 1 if ident in rest.messages else 2
+            assert [reply, next_channel, next_binding] == expected
 
 
 @pytest.mark.parametrize(
@@ -102,6 +122,8 @@ def test_nonce_graph_replays_every_transition():
     [
         ({'sticker_ids': ['0']}, 50081),
         ({'embeds': [{'title': 'x', 'color': -1}]}, 50035),
+        ({'embeds': [{'title': 'x', 'color': 0x1000000}]}, 50035),
+        ({'allowed_mentions': {'parse': ['users', 'users']}}, 50035),
         ({'allowed_mentions': {'users': ['2', '2']}}, 50035),
         ({'allowed_mentions': {'roles': ['2', '2']}}, 50035),
         ({'nonce': 2**63}, 50035),
@@ -113,6 +135,12 @@ def test_rejected_message_values_leave_the_store_empty(api, data, code):
     status, error = send('POST', CHANNEL, dict(content='audit', **data))
     assert (status, error['code']) == (400, code)
     assert not fixture.messages and not fixture.store.events
+
+
+def test_message_accepts_upper_color_and_lower_nonce_bounds(api):
+    _, send = api
+    status, message = send('POST', CHANNEL, {'nonce': -(2**63), 'embeds': [{'title': 'x', 'color': 0xFFFFFF}]})
+    assert status == 200 and message['nonce'] == -(2**63) and message['embeds'][0]['color'] == 0xFFFFFF
 
 
 def test_message_nulls_and_default_fields(api):
@@ -145,6 +173,8 @@ def test_message_nulls_and_default_fields(api):
         (1.5, 1),
         (1.9, 1),
         (0.5, None),
+        (768.9, 768),
+        (769, None),
         (None, 24),
         ('omitted', 24),
     ],
@@ -190,17 +220,49 @@ def test_guild_resource_defaults():
 
 def test_webhook_field_bounds_and_avatar_shape():
     rest = Rest(limits=Limits())
-    rest.webhook()
+    rest.webhook(avatar='configured')
     assert rest.handle('PATCH', WEBHOOK, {}, {'name': 'a' * 80}, lambda: NOW)[0] == 200
     for name in ('', 'a' * 81):
         assert rest.handle('PATCH', WEBHOOK, {}, {'name': name}, lambda: NOW)[0] == 400
     for extra in ({'username': 'a' * 81}, {'avatar_url': 'not-a-url'}):
         status, _, error = rest.handle('POST', WEBHOOK, {'wait': 'true'}, dict(content='x', **extra), lambda: NOW)
         assert (status, error['code']) == (400, 50035)
-    for url in ('', 'https://example.invalid/avatar.png'):
-        status, _, body = rest.handle('POST', WEBHOOK, {'wait': 'true'}, {'content': 'x', 'avatar_url': url}, lambda: NOW)
-        assert status == 200 and body['author']['avatar'] is None
+    variants = [
+        ({}, 'configured'),
+        ({'avatar_url': ''}, 'configured'),
+        ({'avatar_url': 'https://example.invalid/avatar.png'}, None),
+    ]
+    for fields, avatar in variants:
+        data = dict(content='x', flags=None, tts=None, **fields)
+        status, _, body = rest.handle('POST', WEBHOOK, {'wait': 'true'}, data, lambda: NOW)
+        assert status == 200 and body['author']['avatar'] == avatar
+        assert body['flags'] == 0 and body['tts'] is False
         assert body['author']['flags'] == body['author']['public_flags'] == 0 and body['author']['primary_guild'] is None
+
+
+def test_webhook_avatar_override_requires_http():
+    rest = Rest(limits=Limits())
+    rest.webhook()
+    data = dict(content='x', avatar_url='ftp://example.invalid/avatar.png')
+    status, _, error = rest.handle('POST', WEBHOOK, {'wait': 'true'}, data, lambda: NOW)
+    assert (status, error['code']) == (400, 50035)
+
+
+def test_interaction_message_creates_accept_null_flags_and_tts():
+    api = Interactions()
+    event = api.deliver(lambda: NOW)
+    token = event['token']
+    callback = f'/interactions/{event["id"]}/{token}/callback'
+    followup = f'/webhooks/{event["application_id"]}/{token}'
+    data = dict(content='audit', flags=None, tts=None)
+
+    status, _, response = api.handle('POST', callback, {'with_response': 'true'}, dict(type=4, data=data), lambda: NOW)
+    assert status == 200
+    original = response['resource']['message']
+    assert original['flags'] == 0 and original['tts'] is False
+
+    status, _, message = api.handle('POST', followup, {}, data, lambda: NOW)
+    assert status == 200 and message['flags'] == 0 and message['tts'] is False
 
 
 @pytest.mark.parametrize('field', ['contexts', 'integration_types'])

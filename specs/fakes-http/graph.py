@@ -42,6 +42,36 @@ def pack(path):
     print(len(nodes), 'states,', sum(map(len, edges.values())), 'transitions')
 
 
+def pack_nonce(path):
+    nodes = {}
+    edges = []
+    for line in path.read_text(encoding='utf-8').splitlines():
+        node = re.match(r'(-?\d+) \[label="([^"]+)"', line)
+        if node:
+            label = node[2]
+            nodes[node[1]] = tuple(
+                int(re.search(rf'{key} = (\d+)', label)[1]) for key in ('channel', 'binding', 'op', 'reply')
+            )
+        edge = re.match(r'(-?\d+) -> (-?\d+) \[label="(?:Send|Clear|InvalidSend)\(([^)]+)\)"', line)
+        if edge:
+            edges.append((edge[1], edge[2], int(edge[3].split(',')[-1])))
+
+    states = {}
+    for source, target, action in edges:
+        channel, binding, op, reply = nodes[target]
+        assert action == op
+        results = states.setdefault(nodes[source][:2], {})
+        result = [reply, channel, binding]
+        assert results.setdefault(action, result) == result
+    assert states.keys() == {node[:2] for node in nodes.values()}
+    rows = []
+    for state, results in sorted(states.items()):
+        assert sorted(results) == list(range(1, 8))
+        rows.append(json.dumps([state, [results[action] for action in sorted(results)]], separators=(',', ':')))
+    Path('nonce-graph.json').write_bytes(('[\n' + ',\n'.join(rows) + '\n]\n').encode())
+    print(f'{len(edges)} TLC edges project to {7 * len(rows)} request edges')
+
+
 def mutations(runner, folder):
     folder = folder.resolve()
     folder.mkdir(exist_ok=True, parents=True)
@@ -122,7 +152,9 @@ def mutations(runner, folder):
 
 
 if __name__ == '__main__':
-    if len(sys.argv) == 2:
+    if len(sys.argv) == 3 and sys.argv[1] == '--nonce':
+        pack_nonce(Path(sys.argv[2]))
+    elif len(sys.argv) == 2:
         pack(Path(sys.argv[1]))
     else:
         mutations(sys.argv[1], Path(sys.argv[2]))

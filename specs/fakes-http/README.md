@@ -81,11 +81,13 @@ The source key and section identify the short quotation in each row. The 48 rows
 
 ## January 1, 2027 REST comparison
 
-The [Discord OpenAPI snapshot](https://github.com/discord/discord-api-spec/tree/860a27080be053cf05dc1a7f810eec5e0631ef43/specs) provides v10 shapes. Live bot requests confirmed that nonce reuse from another channel gives 404 / 10008, unregistered sticker IDs give 400 / 50081, and null message flags, TTS and poll duration are accepted. The fixture uses empty flags, false TTS and the normal 24-hour poll default. A null or omitted poll duration expired after 24 hours. Discord discarded the fractional hour in 1.4, 1.5 and 1.9 hours and rejected 0.5 hours.
+The [Discord OpenAPI snapshot](https://github.com/discord/discord-api-spec/tree/860a27080be053cf05dc1a7f810eec5e0631ef43/specs) provides v10 shapes. Live requests accepted null flags, TTS and poll duration on channel messages. The fake uses empty flags, false TTS and the same 24-hour poll default as omission. Discord truncated 1.4, 1.5, 1.9 and 768.9 hours, and rejected 0.5 and 769 hours. It accepted embed colour 0xFFFFFF and rejected 0x1000000. A repeated allowed-mentions parse category or an integer nonce below -2^63 returned 400 / 50035. An unregistered sticker ID returned 400 / 50081.
 
-Live webhook writes rejected 81-character names and usernames and malformed avatar URLs. Valid and empty avatar URLs succeeded; the creation response had a null avatar. The fixture validates the URL shape and does not fetch it. Current-user and application REST replies and ordinary message authors include the observed fields tested by the OpenAPI regression cases. Partial gateway projections still use their own shapes.
+A valid request with `enforce_nonce: true` returns the original message in the same channel and gives 404 / 10008 in a different channel. The refusal preserves the original binding. String and integer forms of the same nonce replay the same message, and signed integers are accepted. An invalid embed on a replay was rejected before the original could be returned. Immediately after deletion, the same-channel replay gave 404 / 10008 in one live check. The fake keeps the nonce bound until its reuse interval ends and also returns 404 in another channel after deletion. The lifetime of a deleted message's nonce and the other-channel response after deletion are unmeasured.
 
-Nonce.tla covers one bot, one nonce and two channels. It separates fresh sends, same-channel replay and cross-channel refusal before a deletion or expiry. The graph replay checks both forgetting paths and preserves the prior binding across a refusal. The quota and webhook graphs have no nonce state.
+Live webhook edits rejected empty and 81-character names. Discord also rejected an empty name on webhook creation. The fake seeds webhooks as fixtures and has no creation endpoint. Executing a webhook rejected an 81-character username override and malformed or FTP avatar URLs, and accepted null flags and TTS. With a configured avatar hash, the send response used the hash when `avatar_url` was omitted or empty and used null for a nonempty HTTPS override. The fixture validates the URL shape without fetching it. Current-user and application REST replies, ordinary message authors and the same authors in `MESSAGE_CREATE` include the observed fields. Member, role and guild fixture builders include the sampled fields without adding guild routes.
+
+`Nonce.tla` covers one bot, one nonce and two channels. It distinguishes a live original, a deleted original with a reserved nonce, and an expired nonce. The graph replay checks these states, enforced and unenforced sends, and an invalid embed on replay. The quota and webhook graphs have no nonce state.
 
 ## Measured defaults
 
@@ -111,7 +113,7 @@ The source pages give examples of headers and errors. They do not fix every poli
 * `global_limit` defaults to 50 per second. `global_until` forces a global block through a Unix timestamp. `invalid_limit` and `invalid_seconds` default to 10000 and 600. The open-left rolling interval blocks subsequent requests until the count drops below the limit. A blocked request does not extend it. The restriction returns HTML with status 429. Discord gives no duration for the restriction.
 * `headers=False` omits bucket headers. `via` defaults to `1.1 google`, which the library uses to classify a limit. None omits it. None of the eight pages specifies Via. `code` optionally adds an integer to the JSON 429. `rounding` accepts Decimal rounding modes. Defaults round positive deltas and epoch timestamps up to the next millisecond. Versions 6 and 7 report whole seconds for both reset headers. The direction of rounding is a fixture choice. Every positive delta reports at least one millisecond even with floor rounding. Reset comparisons use the unrounded deadline. The default `grace=0` expires at equality. `grace=0.001` allows a request one millisecond early for compatibility with the legacy harness. It covers steps, windows and forced global blocks. It does not affect invalid-request expiry.
 * A measurement supplied on 2026-12-30 found HTTP 200 on GET /users/@me both without the comma and without DiscordBot. The default `agent='allow'` accepts both. `agent='strict'` chooses a 403 with 40333 on invalid agents. This status is a fixture choice. The six accepted boolean spellings come from the reference. Rejecting every other spelling is a fixture choice. Unversioned `/api` uses v6. Direct paths without the prefix use v10. Error payloads use the modern format throughout. The OAuth2 application alias is available to older clients. `bots` maps synthetic token strings to IDs. The default is bot → 1. A configured bot uses the same ID for its application. The gateway URL is fixed. The `shards` and `session_start` fixtures supply bot metadata. A loop clock below Discord's epoch gets `clock_epoch` seconds added for REST timestamps. By default this offset is 1700000000. Mounted handlers receive the original clock.
-* `bad_token_status=401` chooses the HTTP mapping for 50027. `require_thread=False` allows fetching a known thread message without its thread ID. `save_quiet=False` validates the message and simulates loss before storage for an ordinary quiet send. A file upload still forces a response. Seed existing threads in `api.threads` with a string parent_id and archived status. A missing or mismatched thread gives a validation error. The nonce interval includes 300 seconds. The measurements bound expiry between 300 and 420 seconds. `file_size` selects the built-in per-file allowance. Error wording, precedence between multiple bad fields and the inner validation code are illustrative. Use scripted replies for other combinations.
+* `bad_token_status=401` chooses the HTTP mapping for 50027. `require_thread=False` allows fetching a known thread message without its thread ID. `save_quiet=False` validates the message and simulates loss before storage for an ordinary quiet send. A file upload still forces a response. Seed existing threads in `api.threads` with a string parent_id and archived status. A missing or mismatched thread gives a validation error. The fake's nonce interval includes 300 seconds. The earlier measurements bound reuse for an existing message between 300 and 420 seconds. The lifetime after deletion remains unmeasured. `file_size` selects the built-in per-file allowance. Error wording, precedence between multiple bad fields and the inner validation code are illustrative. Use scripted replies for other combinations.
 * TLS failures, TCP timing, delays and response loss are transport scenarios. The docs do not specify the order or frequency of those faults. Only the explicitly selected plan applies. Scripted replies bypass normal validation and counting unless the underlying request runs first.
 
 ## Formal checks
@@ -233,7 +235,7 @@ Each property has a deterministic short profile of 12 examples and a long profil
 | quota_history | All seven quota inputs, repeated requests and ticks against an independent log | 200 |
 | webhook_history | All ten webhook inputs and targeted retries, edits and reads by ID against a separate message map | 200 |
 
-`mutate.py` runs the original test for each target, then loads one source change at a time into a fresh Python module. It checks the evidence for each implemented rule group. It leaves the source tree unchanged. All 154 selected mutations of the REST service, form parser and shared message rules were detected. None survived. They include admission at equality, denied spends, idle recovery, independent retry values, nonce retention, channel attachment replacement, both size boundaries, cross-webhook reads, duplicate bot identities, mutable handler inputs, timeouts, empty response delays, cancellation between sends, disconnects, a refunded 403 and stale reads after retries or repeated edits. The resource-type mutation uses a synthetic mounted route to exercise the namespace policy. An additional case tests ignoring a valid channel move separately from skipping validation of an invalid move. A killed mutant means the targeted check fails. The mutation count covers only these selected errors.
+`mutate.py` runs the original test for each target, then loads one source change at a time into a fresh Python module. It checks the evidence for each implemented rule group. It leaves the source tree unchanged. All 153 selected mutations of the REST service, form parser and shared message rules were detected. None survived. They include admission at equality, denied spends, idle recovery, independent retry values, nonce retention, channel attachment replacement, both size boundaries, cross-webhook reads, duplicate bot identities, mutable handler inputs, timeouts, empty response delays, cancellation between sends, disconnects, a refunded 403 and stale reads after retries or repeated edits. The resource-type mutation uses a synthetic mounted route to exercise the namespace policy. An additional case tests ignoring a valid channel move separately from skipping validation of an invalid move. A killed mutant means the targeted check fails. The mutation count covers only these selected errors.
 
 ## Client findings
 
@@ -264,6 +266,25 @@ python graph.py "$SCRATCH/rest.dot"
 python "$GUARD" python graph.py "$TLC_RUNNER" "$SCRATCH/mutants"
 git diff -- graph.json
 ```
+
+### Nonce graph
+
+From `specs/fakes-http`, run the shared TLC runner and project the graph to request outcomes. TLC is the model checker. The state graph lists each model state and the result of each possible next request. The Python replay uses the graph without running TLC.
+
+```sh
+python "$TLC_RUNNER" --heap 256m -noGenerateSpecTE -dump dot,actionlabels "$SCRATCH/nonce.dot" -config Nonce.cfg Nonce.tla
+python graph.py --nonce "$SCRATCH/nonce.dot"
+git diff --exit-code -- nonce-graph.json
+python "$TLC_RUNNER" --heap 256m --all "$SCRATCH/nonce-logs" NonceCrossChannel.cfg:Nonce.tla NonceDelete.cfg:Nonce.tla NonceRebind.cfg:Nonce.tla NonceValidation.cfg:Nonce.tla -- -noGenerateSpecTE
+```
+
+| Configuration | Expected result |
+|---|---|
+| `Nonce.cfg` | Passes with 22 distinct states and 35 projected request edges. |
+| `NonceCrossChannel.cfg` | `WrongChannel` fails in a three-state trace. The second send returns the first channel's message. |
+| `NonceDelete.cfg` | `DeleteKeepsBinding` fails when deleting the original releases its nonce. |
+| `NonceRebind.cfg` | `ReplayKeepsBinding` fails when a refusal moves the nonce to the refused channel. |
+| `NonceValidation.cfg` | `InvalidBody` fails when an invalid retry returns the original message. |
 
 ## Documentation snapshots
 

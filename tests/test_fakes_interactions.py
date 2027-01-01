@@ -622,7 +622,7 @@ def test_message_rules():
             dict(content='x', flags=32768),
             dict(content='x', nonce='x' * 26),
             dict(content='x', allowed_mentions=dict(parse=['roles'], roles=['1'])),
-            dict(content='x', allowed_mentions=dict(users=['1'] * 101)),
+            dict(content='x', allowed_mentions=dict(users=[str(i + 1) for i in range(101)])),
         ):
             send(api, 'POST', CHANNEL, bad, 400, 50035)
         text = '<@1> <@&2> @everyone'
