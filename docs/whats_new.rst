@@ -212,6 +212,9 @@ Translators of slash commands:
   old one stayed, and was unloaded again later.
 - Allow calling :meth:`app_commands.CommandTree.set_translator` in ``unload``. It ended in a
   :exc:`RecursionError`.
+- Use the translator of the newest call if several calls of
+  :meth:`app_commands.CommandTree.set_translator` overlap. It was the one that took longest
+  to load, also after the translator had been removed.
 
 Images and videos:
 

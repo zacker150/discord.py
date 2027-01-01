@@ -1077,6 +1077,9 @@ class CommandTree(Generic[ClientT]):
         Setting the current translator again unloads it and then loads it. If one of them fails,
         no translator is set anymore.
 
+        If this is called again before it is done, the newest call decides. A translator whose
+        :meth:`Translator.load` ends after that is unloaded at once.
+
         Parameters
         ------------
         translator: Optional[:class:`Translator`]
