@@ -393,6 +393,13 @@ Extensions and cogs:
   for permissions. The removed check still runs for the uses whose checks had begun. The
   same is true for :meth:`Bot.check_once <.ext.commands.Bot.check_once>` and
   ``bot_check_once``, which run before the others and are a list of their own.
+- |commands| Behavior change: add the slash commands of a
+  :class:`.ext.commands.GroupCog` after :meth:`Cog.cog_load <.ext.commands.Cog.cog_load>`,
+  like everything else of a cog. They could be used before the cog was ready, and without
+  its ``cog_before_invoke``. So ``cog_load`` doesn't find them in :attr:`Bot.tree
+  <.ext.commands.Bot.tree>`, and a :meth:`CommandTree.sync() <app_commands.CommandTree.sync>`
+  in it removes them from Discord until the next one. Sync after ``add_cog`` instead. A
+  name that is taken raises after ``cog_load``.
 
 The fork requires Python 3.10 or newer and validates CI on Python 3.14.
 Install the ``voice`` extra for DAVE support. Free-threaded Python is not yet
