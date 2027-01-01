@@ -201,6 +201,18 @@ Slash command parameters:
 - Allow one ``rename(...)`` decorator to be used on several commands. It mixed up their
   names, or did nothing from the second one on.
 
+Translators of slash commands:
+
+- Behavior change: :meth:`app_commands.CommandTree.set_translator` loads the new translator
+  before it unloads the old one. The order was the opposite, which matters to translators
+  that share something, such as a global variable that ``unload`` clears. If ``load`` fails
+  or is cancelled, the old translator stays in use. It was unloaded, but still used, and
+  unloaded again later.
+- Behavior change: if ``unload`` of the old translator raises, the new one is in use. The
+  old one stayed, and was unloaded again later.
+- Allow calling :meth:`app_commands.CommandTree.set_translator` in ``unload``. It ended in a
+  :exc:`RecursionError`.
+
 Images and videos:
 
 - Add :attr:`Attachment.placeholder`, :attr:`Attachment.placeholder_version` and
