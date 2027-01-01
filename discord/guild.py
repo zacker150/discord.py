@@ -2802,7 +2802,7 @@ class Guild(Hashable):
             raise TypeError(f'Expected int for ``days``, received {days.__class__.__name__} instead.')
 
         if roles:
-            role_ids = [str(role.id) for role in roles]
+            role_ids = utils._unique(str(role.id) for role in roles)
         else:
             role_ids = []
 
@@ -2901,7 +2901,7 @@ class Guild(Hashable):
             raise TypeError(f'Expected int for ``days``, received {days.__class__.__name__} instead.')
 
         if roles:
-            role_ids = [str(role.id) for role in roles]
+            role_ids = utils._unique(str(role.id) for role in roles)
         else:
             role_ids = []
 

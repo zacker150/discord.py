@@ -553,6 +553,7 @@ The standard and preview v10 documents at [Discord's December 22, 2026 OpenAPI s
 | Repeated role ID when editing a member | One occurrence returned 200. The repeat returned 400 / 50035 with `SET_TYPE_ALREADY_CONTAINS_VALUE` at the repeated entry in `roles`. |
 | Repeated role ID when creating a server emoji | One occurrence returned 201. The repeat returned 400 / 50035 with `SET_TYPE_ALREADY_CONTAINS_VALUE`. |
 | Repeated role ID when editing a server emoji | One occurrence returned 200. The repeat returned 400 / 50035 with `SET_TYPE_ALREADY_CONTAINS_VALUE`. |
+| Repeated role ID in a prune estimate | One occurrence in the `include_roles` query returned 200. The repeat returned 400 / 50035. The prune request sends the same field in its JSON body and was left untested because it removes members. |
 | Message reply and embed response | The reference includes type 0. An omitted field inline value returns false. Message authors have flags, public_flags and primary_guild. |
 | Current user/application, guild/member/role | Bot login includes account fields and private app metadata. The sampled member's avatar, banner, nick, premium time and communication deadline were present as null. All three sampled roles included icon and unicode_emoji. |
 | Single-ban deletion parameter | Discord validates delete_message_seconds in the query as well as JSON. 604801 was rejected and 0 passed parameter validation. No existing user was banned and message deletion was not tested. |

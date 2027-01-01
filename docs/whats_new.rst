@@ -34,6 +34,8 @@ Server moderation:
   send each exempt role or channel ID once.
 - Behavior change: :meth:`Member.edit`, :meth:`Guild.create_custom_emoji`,
   and :meth:`Emoji.edit` send each role ID once in first-seen order.
+- Behavior change: :meth:`Guild.estimate_pruned_members` and :meth:`Guild.prune_members`
+  send each role ID once in first-seen order.
 
 Webhooks:
 

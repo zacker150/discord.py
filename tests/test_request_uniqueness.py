@@ -272,6 +272,36 @@ async def test_member_and_emoji_roles_send_distinct_ids(operation):
     assert [role.id for role in original] == [8, 6, 8, 7, 6]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize('method', ['GET', 'POST'])
+async def test_prune_requests_send_distinct_role_ids(method):
+    roles = [discord.Object(ident) for ident in (8, 6, 8, 7, 6)]
+    path = '/guilds/2/prune'
+
+    class PruneReply:
+        def handle(self, method, path, query, body, now, *, files=None):
+            return 200, {}, {'pruned': 2}
+
+    with Rest() as fake:
+        fake.mount(PruneReply(), (method, path))
+        async with rest_client(fake) as client:
+            guild = client._connection._add_guild_from_data(payloads.guild(2))
+            prune = guild.estimate_pruned_members if method == 'GET' else guild.prune_members
+
+            assert await prune(days=7, roles=roles) == 2
+            request = fake.requests[-1]
+            fields = request.query if method == 'GET' else request.body
+            assert fields['include_roles'] == '8, 6, 7'
+
+            assert await prune(days=7, roles=[]) == 2
+            assert await prune(days=7) == 2
+            for request in fake.requests[-2:]:
+                fields = request.query if method == 'GET' else request.body
+                assert 'include_roles' not in fields
+
+    assert [role.id for role in roles] == [8, 6, 8, 7, 6]
+
+
 @pytest.mark.parametrize(
     ('method', 'path', 'field', 'success'),
     [
