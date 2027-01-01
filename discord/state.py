@@ -348,8 +348,8 @@ class ConnectionState(Generic[ClientT]):
                 # if an error happens during disconnects, disregard it.
                 pass
 
-        if self._translator:
-            await self._translator.unload()
+        # Older calls that are still loading theirs unload it, too
+        await self.set_translator(None)
 
         # Purposefully don't call `clear` because users rely on cache being available post-close
 

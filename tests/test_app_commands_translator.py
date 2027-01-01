@@ -227,3 +227,79 @@ async def test_translator_can_be_set_after_it_failed(hook):
     translator.hooks = {}
     await tree.set_translator(translator)
     assert tree.translator is translator and translator.loaded == 1
+
+
+# CloseKeepsIt
+
+
+async def opened(client):
+    """What login() does first. It makes the client ready for another close()."""
+    await client._async_setup_hook()
+
+
+@fake_clock
+async def test_reopened_client_has_no_unloaded_translator():
+    tree, first, second = make_tree(), Translator(), Translator()
+    await opened(tree.client)
+    await tree.set_translator(first)
+    await tree.client.close()
+    assert tree.translator is None and first.calls == ['load', 'unload']
+
+    tree.client.clear()
+    await opened(tree.client)
+    assert tree.translator is None
+    await tree.set_translator(second)
+    await tree.client.close()
+    assert first.calls == second.calls == ['load', 'unload']
+
+
+@pytest.mark.parametrize('reopen', [True, False])
+@fake_clock
+async def test_translator_that_loads_during_close_is_unloaded(reopen):
+    tree, gate = make_tree(), asyncio.Event()
+    old, new = Translator(), Translator(load=gate.wait)
+    await opened(tree.client)
+    await tree.set_translator(old)
+    task = await start(tree.set_translator(new))
+    # It doesn't wait for a load, which could be waiting for it
+    await asyncio.wait_for(tree.client.close(), 60)
+    if reopen:
+        tree.client.clear()
+
+    gate.set()
+    await task
+    assert tree.translator is None
+    assert old.calls == new.calls == ['load', 'unload']
+
+
+@pytest.mark.parametrize('hook', ['load', 'unload'])
+@fake_clock
+async def test_hook_can_close_the_client(hook):
+    tree = make_tree()
+    translator = Translator(**{hook: lambda: asyncio.wait_for(tree.client.close(), 60)})
+    await opened(tree.client)
+    await tree.set_translator(translator)
+    await tree.set_translator(None)
+    assert tree.translator is None and translator.calls == ['load', 'unload']
+
+
+@fake_clock
+async def test_unload_during_close_can_remove_the_translator():
+    """It called itself until Python ran out of stack."""
+    tree = make_tree()
+    translator = Translator(unload=lambda: tree.set_translator(None))
+    await opened(tree.client)
+    await tree.set_translator(translator)
+    await tree.client.close()
+    assert tree.translator is None and translator.calls == ['load', 'unload']
+
+
+@fake_clock
+async def test_close_unloads_an_empty_translator():
+    class Dictionary(Translator, dict):
+        pass
+
+    tree, translator = make_tree(), Dictionary()
+    await tree.set_translator(translator)
+    await tree.client.close()
+    assert translator.calls == ['load', 'unload']

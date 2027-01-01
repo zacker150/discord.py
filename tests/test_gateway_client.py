@@ -343,8 +343,9 @@ class Cleanup(app_commands.Translator):
 
 
 async def clean_up_with(client, run):
-    """Await run() while the client closes, before its connection is closed."""
-    await app_commands.CommandTree(client).set_translator(Cleanup(run))
+    """Await run() the next time the client closes, before its connection is closed."""
+    tree = client._connection._command_tree or app_commands.CommandTree(client)
+    await tree.set_translator(Cleanup(run))
 
 
 async def clear_at_once(client):
@@ -1354,14 +1355,7 @@ async def test_old_connect_does_not_wait_for_the_next_closing(world):
     world.delay = 1000.0
     world.server.hosts[DEFAULT] = Plan(refuse=0)
     connector = aiohttp.TCPConnector(limit=0)
-    client, gate, cleanups = world.client(connector=connector), world.gate(), []
-
-    async def hold_the_second_time():
-        cleanups.append(1)
-        if len(cleanups) == 2:
-            await gate()
-
-    await clean_up_with(client, hold_the_second_time)
+    client, gate = world.client(connector=connector), world.gate()
     old = world.start(client)
     await until(lambda: 'pause' in world.history, 'a pause')
     await connector.close()  # so that there is nothing left to wait for in close()
@@ -1371,6 +1365,7 @@ async def test_old_connect_does_not_wait_for_the_next_closing(world):
 
     async def clear_and_close():
         await clear_at_once(client)
+        await clean_up_with(client, gate)
         assert not old.done()
         await client.close()
 

@@ -1080,6 +1080,9 @@ class CommandTree(Generic[ClientT]):
         If this is called again before it is done, the newest call decides. A translator whose
         :meth:`Translator.load` ends after that is unloaded at once.
 
+        :meth:`discord.Client.close` removes the translator. Set it again if the client is
+        opened again.
+
         Parameters
         ------------
         translator: Optional[:class:`Translator`]
