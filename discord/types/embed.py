@@ -44,6 +44,8 @@ class EmbedMedia(TypedDict, total=False):
     height: int
     width: int
     flags: int
+    placeholder: str
+    placeholder_version: int
 
 
 class EmbedProvider(TypedDict, total=False):
