@@ -1152,7 +1152,12 @@ def test_other_errors_are_not_repeated(new_api, clock, error):
 
 @pytest.mark.parametrize(
     'error',
-    [RemoteDisconnected('closed'), ConnectionResetError(104, 'reset'), ConnectionAbortedError(10053, 'aborted')],
+    [
+        RemoteDisconnected('closed'),
+        ConnectionResetError(104, 'reset'),
+        ConnectionAbortedError(10053, 'aborted'),
+        BrokenPipeError(32, 'broken pipe'),
+    ],
     ids=repr,
 )
 def test_lost_connection_through_a_proxy_is_repeated(new_api, clock, error):
