@@ -114,7 +114,7 @@ for which it matters: folders in `specs/`, unless a model isn't merged yet.
 | Discord answers a RESUME whose session ID is null with INVALID_SESSION, not with close code 4002. | gateway-client, shard-supervisor | gateway.sessions | - |
 | Discord compresses payloads after an IDENTIFY with `compress: true` if the URL asks for no compression. | gateway-client | gateway.sessions | - |
 | Resuming elsewhere than at the resume URL leads to more disconnects. | gateway-client | - | Discord documents it without a number. It would take days with many sessions to measure. |
-| Discord closes a connection that sends more than 120 messages in 60 s. | gateway-client | - | Checking it means breaking the limit on purpose. |
+| Discord closes a connection that sends more than 120 messages in 60 s. | gateway-client, gateway-limiter | - | Checking it means breaking the limit on purpose. Tried once with 219 voice state updates: the connection was still open 5 s later. Whether these count isn't known. |
 | A bot may IDENTIFY once in 5 s (`max_concurrency` is 1), so the shards of one bot start one after the other. | shard-supervisor | shards.drops | - |
 | Discord answers a request for all members with chunks that arrive in order on one connection. | ready-chunking | members.chunking | The order only shows in a server with more than 1000 members. |
 | Discord allows one request for all members per server in 30 s. It answers another one with RATE_LIMITED. | ready-chunking | members.chunking | - |

@@ -6,7 +6,7 @@ tasks that send, the heartbeat and the clocks can act.
 The model finds three bugs in the library at commit `30d6a542`. Each was reproduced with the real library. With the fixes
 described [below](#fixes), TLC finds no error within the limits listed under [Results](#results).
 
-The library here still has all three.
+The library here has all of these fixes. `tests/test_gateway_limiter.py` compares it with the rules of the model.
 
 ## How it works
 
@@ -15,8 +15,10 @@ The library here still has all three.
   [didn't show that](#assumptions-that-tlc-doesnt-check).
 - Everything that the client sends, except heartbeats, first awaits `GatewayRatelimiter.block()`. That lets 110 messages through
   in 60 seconds. The other ten are for heartbeats, which don't wait.
-- The limiter counts the messages in a **window** of 60 seconds. The next window begins with the first message after the end of
-  the last one. If the window is full, the task sleeps until its end. It has a lock meanwhile, so all others wait behind it.
+- The limiter remembers when each of the last 110 messages went out. If the oldest of them is less than 60 seconds old, the task
+  sleeps until it isn't. It has a lock meanwhile, so all others wait behind it.
+- Before the [fixes](#fixes), the limiter counted the messages in a **window** of 60 seconds. The next window began with the first
+  message after the end of the last one. If the window was full, the task slept until its end.
 
 ## What is modeled
 
