@@ -7,8 +7,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import gc
 import random
 import time
+import weakref
 
 import pytest
 
@@ -1263,3 +1265,62 @@ async def test_bot_leaves_a_thread(how):
         w.events.clear()
         w.send('THREAD_MEMBERS_UPDATE', id=str(THREAD), guild_id=str(GUILD), member_count=1, removed_member_ids=[str(BOT)])
         assert known.me is None and known.members == [] and w.events == [('thread_remove', known)]
+
+
+# OldGuild: after a new session of a shard, messages have a partial channel and an author from the old server
+
+
+@fake_clock
+async def test_messages_after_a_new_session_of_a_shard():
+    async with world(sharded=True) as w:
+        w.create([BOT, 2, 3], channels=[text()])
+        mention = dict(p.user(3), member={k: v for k, v in member(3).items() if k != 'user'})
+        message = w.message(author=2, mentions=[mention])
+        assert type(message.author) is discord.Member
+        old = w.guild
+        w.ready()
+        assert w.guild is not old and w.state._messages[-1] is message and message.guild is w.guild
+        w.create([BOT, 2], count=3, channels=[text()])
+        assert message.guild is w.guild and message.channel is w.guild.get_channel(TEXT)
+        assert message.author is w.guild.get_member(2)
+        # The other one isn't loaded yet
+        assert [(m.id, m.guild) for m in message.mentions] == [(3, w.guild)] and message.mentions[0] is not old.get_member(3)
+        assert old.get_member(3).guild is old and not w.state._waiting_messages
+
+
+@fake_clock
+async def test_message_of_a_deleted_channel_after_a_new_session():
+    async with world(sharded=True) as w:
+        w.create(channels=[text()])
+        message = w.message()
+        w.ready()
+        w.ready()  # Another one before the guild arrives
+        w.create()
+        assert isinstance(message.channel, discord.PartialMessageable) and message.author is w.guild.me
+
+
+@fake_clock
+async def test_new_session_forgets_messages_of_guilds_that_are_gone():
+    async with world(sharded=True) as w:
+        w.create(channels=[text()])
+        w.message()
+        w.ready()
+        w.ready(guilds=[])
+        assert not w.state._messages and w.state._messages.maxlen == 1000 and not w.state._waiting_messages
+
+
+@fake_clock
+async def test_messages_do_not_wait_longer_than_they_are_cached():
+    """The guild stays unavailable after the new session."""
+    async with world(sharded=True, max_messages=2) as w:
+        w.create(channels=[text()])
+        kept = w.message()  # By the bot
+        dropped = weakref.ref(w.message())
+        w.ready()
+        for _ in range(2):
+            w.message()
+        w.events.clear()
+        gc.collect()
+        assert dropped() is None
+        w.create(channels=[text()])
+        assert kept.channel is w.guild.get_channel(TEXT) and kept.author is w.guild.me
