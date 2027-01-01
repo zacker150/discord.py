@@ -482,3 +482,90 @@ async def test_listener_that_changes_the_others(bot, eager):
         bot.dispatch('ping', number)
         await settle()
     assert heard == ['first', 'removed', 'first', 'added']
+
+
+# The same bugs in DiscordWebSocket.wait_for(), and BadResult: an error in the function that makes the result
+
+
+@pytest.mark.parametrize('bug', ['BadResult', 'OwnCancel', 'BadAnswer', 'CancelledAnswer', 'ends another', 'JoinsEvent'])
+@on_fake_clock
+async def test_socket(d, bug):
+    """Another wait of the socket gets its result, and the bot gets the messages after it."""
+
+    def wait(predicate=lambda data: True, result=lambda data: data['content']):
+        return d.client.ws.wait_for('MESSAGE_CREATE', predicate, result)
+
+    def predicate(data):
+        if bug == 'OwnCancel':
+            strange.cancel()
+        elif bug == 'BadAnswer':
+            return Array()
+        elif bug == 'CancelledAnswer':
+            raise_cancelled(data)
+        elif bug == 'ends another':
+            second.cancel()
+        elif bug == 'JoinsEvent' and not late:
+            late.append(wait())
+        return True
+
+    def result(data):
+        return 1 / 0 if bug == 'BadResult' else data['content']
+
+    handled, late = [], []
+
+    @d.client.event
+    async def on_message(message):
+        handled.append(message.content)
+
+    first, strange, second, last = wait(), wait(predicate, result), wait(), wait(lambda data: data['content'] == 'two')
+    for content in ('one', 'two'):
+        d.api.store.write({'content': content}, 0, str(CHANNEL), author=d.api.user)
+        await d.seen()
+    outcome = {'BadResult': ZeroDivisionError, 'BadAnswer': ValueError}.get(bug)
+    if outcome:
+        assert type(strange.exception()) is outcome
+    elif bug in ('OwnCancel', 'CancelledAnswer'):
+        assert strange.cancelled()
+    else:
+        assert strange.result() == 'one'
+    assert first.result() == 'one' and last.result() == 'two'
+    assert second.cancelled() if bug == 'ends another' else second.result() == 'one'
+    assert [future.result() for future in late] == (['two'] if bug == 'JoinsEvent' else [])
+    assert handled == ['one', 'two']
+
+
+@pytest.mark.parametrize('error', [KeyboardInterrupt, SystemExit])
+@on_fake_clock
+async def test_socket_function_that_ends_the_program(d, error):
+    def predicate(data):
+        raise error
+
+    future = d.client.ws.wait_for('NEVER', predicate)
+    with pytest.raises(error):
+        await d.client.ws.received_message('{"op": 0, "t": "NEVER", "d": {}}')
+    future.cancel()
+
+
+@on_fake_clock
+async def test_socket_asks_only_who_waits(d):
+    def predicate(data):
+        ended.cancel()
+        return True
+
+    asked = []
+    own = d.client.ws.wait_for('MESSAGE_CREATE', predicate)
+    ended = d.client.ws.wait_for('MESSAGE_CREATE', asked.append)
+    other = d.client.ws.wait_for('MESSAGE_DELETE', asked.append)
+    d.api.store.write({'content': 'one'}, 0, str(CHANNEL), author=d.api.user)
+    await d.seen()
+    assert own.result()['content'] == 'one'
+    assert asked == []
+    other.cancel()
+
+
+@on_fake_clock
+async def test_socket_forgets_waits(d):
+    future = d.client.ws.wait_for('NEVER', lambda data: True)
+    future.cancel()
+    await settle()
+    assert not d.client.ws._dispatch_listeners

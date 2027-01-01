@@ -94,7 +94,6 @@ class EventListener(NamedTuple):
     predicate: Callable[[Dict[str, Any]], bool]
     event: str
     result: Optional[Callable[[Dict[str, Any]], Any]]
-    future: asyncio.Future[Any]
 
 
 class GatewayRatelimiter:
@@ -378,7 +377,7 @@ class DiscordWebSocket:
         # an empty dispatcher to prevent crashes
         self._dispatch: Callable[..., Any] = lambda *args: None
         # generic event listeners
-        self._dispatch_listeners: List[EventListener] = []
+        self._dispatch_listeners: Dict[asyncio.Future[Any], EventListener] = {}
         # the keep alive
         self._keep_alive: Optional[KeepAliveHandler] = None
         self.thread_id: int = threading.get_ident()
@@ -526,8 +525,8 @@ class DiscordWebSocket:
         """
 
         future = self.loop.create_future()
-        entry = EventListener(event=event, predicate=predicate, result=result, future=future)
-        self._dispatch_listeners.append(entry)
+        self._dispatch_listeners[future] = EventListener(event=event, predicate=predicate, result=result)
+        future.add_done_callback(self._dispatch_listeners.pop)
         return future
 
     async def identify(self) -> None:
@@ -672,30 +671,20 @@ class DiscordWebSocket:
         else:
             func(data)
 
-        # remove the dispatched listeners
-        removed = []
-        for index, entry in enumerate(self._dispatch_listeners):
-            if entry.event != event:
-                continue
+        if self._dispatch_listeners:
+            for future, entry in tuple(self._dispatch_listeners.items()):
+                if entry.event != event or future.done():
+                    continue
 
-            future = entry.future
-            if future.cancelled():
-                removed.append(index)
-                continue
-
-            try:
-                valid = entry.predicate(data)
-            except Exception as exc:
-                future.set_exception(exc)
-                removed.append(index)
-            else:
-                if valid:
-                    ret = data if entry.result is None else entry.result(data)
-                    future.set_result(ret)
-                    removed.append(index)
-
-        for index in reversed(removed):
-            del self._dispatch_listeners[index]
+                try:
+                    if not entry.predicate(data):
+                        continue
+                    result = data if entry.result is None else entry.result(data)
+                except (Exception, asyncio.CancelledError) as exc:
+                    utils._fail_wait(future, exc)
+                else:
+                    if not future.done():  # The functions can have ended the wait
+                        future.set_result(result)
 
     @property
     def latency(self) -> float:
