@@ -242,6 +242,23 @@ over the reply a little later than it arrives, so the shortest of these times sa
 **What it means:** code that waits for the event of its own message has to start before it sends. A model or a fake should allow both
 orders, because Discord promises none.
 
+### The time of an edit
+
+**Documentation:** `edited_timestamp` is an ISO8601 timestamp, without a precision.
+
+**Discord**, measured on 2027-01-01 (UTC):
+
+| Where | `edited_timestamp` of one edit | Tries |
+|---|---|---|
+| MESSAGE_UPDATE | `2027-01-01T04:50:44.219214+00:00`, with microseconds | 42 of 42 |
+| GET of the message | `….219000+00:00`, cut off after the milliseconds | 42 of 42 |
+| Copy in a forwarded message (`message_snapshots`), in the reply and in MESSAGE_CREATE | `….219000+00:00` | 2 of 2 |
+
+The `timestamp` of a message has only milliseconds in the copy too, and its ID has the same ones (4 of 4).
+
+**What it means:** cut both times off after the milliseconds before comparing them. Rounding, or allowing a small difference, is
+wrong. **Fakes:** only MESSAGE_UPDATE has the microseconds. The reply to an edit was not measured and has milliseconds there.
+
 ### The order of messages
 
 **Documentation:** nothing about messages that are sent at the same moment.

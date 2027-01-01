@@ -197,6 +197,12 @@ Images and videos:
   an avatar or sticker that came from a webhook without a client. They raised an
   :exc:`AttributeError`.
 
+Forwarded messages:
+
+- Find the original of a forwarded message that was edited with
+  :attr:`MessageSnapshot.cached_message`. It was ``None``, because Discord sends the time of
+  an edit with microseconds in the event and only with milliseconds in the copy.
+
 Avatars and other images:
 
 - Behavior change: links of animated avatars, icons and banners are an animated ``webp``

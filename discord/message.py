@@ -582,11 +582,17 @@ class MessageSnapshot:
     def cached_message(self) -> Optional[Message]:
         """Optional[:class:`Message`]: Returns the cached message this snapshot points to, if any."""
         state = self._state
+
+        def milliseconds(time: Optional[datetime.datetime]) -> Optional[datetime.datetime]:
+            return time and time.replace(microsecond=time.microsecond // 1000 * 1000)
+
+        # The event of an edit has microseconds, but Discord cuts them off in a snapshot
+        edited_at = milliseconds(self.edited_at)
         return (
             utils.find(
                 lambda m: (
                     m.created_at == self.created_at
-                    and m.edited_at == self.edited_at
+                    and milliseconds(m.edited_at) == edited_at
                     and m.content == self.content
                     and m.embeds == self.embeds
                     and m.components == self.components
