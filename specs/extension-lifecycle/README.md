@@ -9,7 +9,8 @@ Code covered:
 - `discord/ext/commands/bot.py`: `load_extension`, `unload_extension`, `reload_extension`,
   `_load_from_module_spec`, `_remove_module_references`, `_call_module_finalizers`, `add_cog`, `remove_cog`, and `can_run`,
   which runs the checks for all commands.
-- `discord/ext/commands/cog.py`: `Cog._inject`, `Cog._eject`, and the hooks `cog_load` and `cog_unload`.
+- `discord/ext/commands/cog.py`: `Cog._inject`, `Cog._eject`, `Cog._get_limits`, `Cog._set_limits`, and the
+  hooks `cog_load` and `cog_unload`.
 - `discord/app_commands/tree.py`: `add_command`, `remove_command`, `_remove_with_module`.
 - `discord/ext/commands/core.py`: how a group forgets its subcommands.
 - `discord/ext/commands/hybrid.py`: how a hybrid command and its slash half belong together.
@@ -26,7 +27,8 @@ Code covered:
 
 The original library, commit 6a4a72e4, has 20 bugs here. All were reproduced with the real library. All of them are
 fixed. `RollbackNames` came later: in the original library an updated subcommand always
-left its old aliases behind, and since that was fixed, it still did after a failed reload.
+left its old aliases behind, and since that was fixed, it still did after a failed reload. `RollbackLimits` came with the
+change that gave each cog object its own cooldowns and limits. It is fixed too.
 
 ## What is modeled
 
@@ -47,9 +49,9 @@ returning.
   extension. A cog is only "registered" or "not registered". Each extension has a command group at module level. A
   decorator adds one subcommand with an alias to it, and `setup` adds another one. In `ExtOthers` the main program also
   gives the first one other aliases with `Command.update`, and then removes it, and gives the second one another name, all
-  at any moment. Extension `A` has two cogs. `B` replaces one of them with
-  `override=True`. `N` is nested: its module is a submodule of `A`. It leaves out the parts of a cog, and `add_cog` and
-  `remove_cog` calls from outside an extension, except those of `close`.
+  at any moment. In `ExtUses` people use a command of a cog in `A`, which allows one use at a time. Extension `A` has two
+  cogs. `B` replaces one of them with `override=True`. `N` is nested: its module is a submodule of `A`. It leaves out the
+  parts of a cog, cooldowns, and `add_cog` and `remove_cog` calls from outside an extension, except those of `close`.
 
 The constant `Fixed` lists the bugs that count as fixed. With an empty set the models describe the original library.
 
@@ -65,6 +67,7 @@ The constant `Fixed` lists the bugs that count as fixed. With an empty set the m
 | `LastSuccessWins` | Ext | An extension is what the last successful operation left. A failure changes nothing, unless a hook also fails in the roll-back. A cancelled reload leaves the extension unloaded |
 | `GroupsIntact` | Ext | The command groups of a loaded extension have their subcommands |
 | `RemovedForGood` | Ext | A subcommand that the main program removed has no alias left |
+| `LimitRespected` | Ext | One version of a command never has more uses at a time than it allows, also if a reload to the next version fails |
 | `OwnCode` | Ext | A module and its `setup` use the submodule of their own version |
 | `RegisteredChecksRun` | Cog | A use of a command gets past no check for all commands that the bot had all the time |
 | `RemovedChecksRun` | Cog | Nor past one that was removed after the first check of its list had begun |
@@ -100,6 +103,7 @@ without its fix. `CogGroupLeak` leaves out the fix of `EarlyGroup` too, which wo
 | `AddCogRace` | Both calls succeed. Listeners and checks of the first cog can never be removed | Two `add_cog` calls with one name overlap, and the cogs have no commands | `bot.py` 797-810 | medium | `AllOrNothing`, `SuccessLasts` | `CogAddCogRace` |
 | `RenamedKept` | The extension is lost, or a renamed subcommand still works after the unload in a group that outlives it | A subcommand with an alias was renamed with `Command.update`. Then a reload fails, and `setup` adds the subcommand to its group | `core.py` 1352-1356 | medium | `LastSuccessWins` | `ExtRenamedKept` |
 | `RollbackNames` | `remove_command` of a group leaves an alias behind, which still runs the removed subcommand | A failed reload, then `Command.update` gives the subcommand another name or other aliases, and then it is removed | not in the original library | low | `RemovedForGood` | `ExtRollbackNames` |
+| `RollbackLimits` | A command with `max_concurrency` runs too often at once, and a cooldown starts again | A reload fails while a command of a cog runs or has a cooldown | not in the original library | medium | `LimitRespected` | `ExtRollbackLimits` |
 | `RollbackRemnants` | Cogs of the old version stay, but the extension isn't listed | The old `setup` fails in the roll-back | `bot.py` 1148 | medium | `AllOrNothing` | `ExtRollbackRemnants` |
 | `SubmodulesKept` | The next load uses an old submodule, even after the file was corrected | The extension's module raises while it is imported | `bot.py` 962-970 | medium | `AllOrNothing` | `ExtSubmodulesKept` |
 | `NestedStrip` | `p.child` loses its cogs but is still listed as loaded | `p` is unloaded or reloaded while `p.child` is loaded as an extension | `bot.py` 911-954 | medium | `AllOrNothing` | `ExtNestedStrip` |
@@ -111,7 +115,7 @@ without its fix. `CogGroupLeak` leaves out the fix of `EarlyGroup` too, which wo
 
 ## Fixes
 
-Six mechanisms fix all of the bugs. The models check the library with all of them, and other designs that don't work.
+Seven mechanisms fix all of the bugs. The models check the library with all of them, and other designs that don't work.
 
 | Mechanism | What it does | Fixes |
 |---|---|---|
@@ -119,6 +123,7 @@ Six mechanisms fix all of the bugs. The models check the library with all of the
 | Clean-up runs to the end | Each step runs even if the one before it failed or was cancelled. Then the cancellation is raised, or else the first error. A second cancellation also ends the hooks that are left. If the old `setup` fails in a roll-back, its error is raised | `CancelLoad`, `CancelUnload`, `RollbackRemnants` |
 | Names have an owner | A name that is being worked on is refused to others. A module belongs to the nearest extension that contains it. A cog is removed only if it still has the name | `Overlap`, `AddCogRace`, `StaleSnapshot`, `NestedStrip` |
 | The old version stays usable | A failed load or reload restores `sys.modules`, and a roll-back does so before the old `setup` runs. After `setup`, the roll-back puts back the subcommands that `setup` didn't add, and the group learns their names again. An unload empties groups by the names that they have, not by those of the commands | `RollbackNewCode`, `SubmodulesKept`, `GroupEmptied`, `RollbackNames`, `RenamedKept` |
+| A cog that a roll-back adds goes on with the limits of the old one | `add_cog` gives it the cooldowns and limits of the old cog of the same class and name, before anybody can use it. The commands are matched by their callbacks | `RollbackLimits` |
 | A cog is added after `cog_load` | Nothing of a cog is in the bot before that. All of it is added then, without a wait in between | `EarlyGroup` |
 | A use has its own copy of each list of checks | It is made when the first check of that list begins | `LiveChecks` |
 
@@ -200,6 +205,8 @@ check of a cog and adds the one of the new version at the end of the list. A use
 - A cancelled load leaves nothing behind. A cancelled reload leaves the extension unloaded.
 - If a reload fails and the old `setup` fails too, then nothing of the extension is left. The error of the old `setup` is raised.
 - After a failed reload, the command groups of the old version have all their subcommands again.
+- After a failed reload, the cooldowns and limits of the old version go on. A new version, or a cog that is added again
+  later, starts without them. The cogs themselves are new objects, so what their attributes had collected is gone.
 - After a failed load, the next one reads all files of the extension again. Modules that were imported before that load
   stay as they were.
 - A `GroupCog` whose `cog_load` failed or was cancelled can be added again.
@@ -249,6 +256,10 @@ These stay with all fixes. "As before" means as in the original library.
 - A nested extension that stays loaded while its parent is unloaded runs the parent's file again when it imports from it.
 - If someone else calls `add_cog` with a cog of an extension while that extension unloads, the cog can stay.
 - If `setup` starts `add_cog` in a task of its own and fails, that task goes on after the clean-up.
+- If someone else calls `add_cog` during a roll-back, with a cog of the same class and name as an old one, then that cog also
+  gets the old limits.
+- The limits of a cog start again after a failed reload if `setup` makes a new class or another name for it each time. So do
+  those of commands that share one function, if `__init__` leaves out some of them.
 - A slash command that `override=True` replaced doesn't come back if a later slash command of the new cog can't be added.
 - While a cog with a check for all commands is reloaded, there is a time without that check: from the removal of the old cog to
   the end of `cog_load` of the new one. A command that is used then doesn't run it, as before.
@@ -263,12 +274,13 @@ other programs kept the computer busy.
 | `CogHang` | no error | 181,181 | 37 s |
 | `CogMoreFaults` | no error | 234,844 | 165 s |
 | `CogRegistration` | no error | 181,181 | 158 s |
-| `ExtHangSetup` | no error | 124,844 | 33 s |
-| `ExtHang` | no error | 124,844 | 26 s |
-| `ExtThreeTasks` | no error | 191,694 | 43 s |
-| `ExtWait` | no error | 63,854 | 12 s |
-| `ExtensionLifecycle` | no error | 190,810 | 33 s |
-| `ExtOthers` | no error | 1,061,971 | 174 s |
+| `ExtHangSetup` | no error | 124,858 | 270 s |
+| `ExtHang` | no error | 124,858 | 196 s |
+| `ExtThreeTasks` | no error | 191,694 | 145 s |
+| `ExtWait` | no error | 63,866 | 46 s |
+| `ExtensionLifecycle` | no error | 190,824 | 115 s |
+| `ExtOthers` | no error | 1,061,999 | 119 s |
+| `ExtUses` | no error | 25,485 | 8 s |
 | `CogUses` | no error | 255,591 | 57 s |
 | `CogAddCogRace` | `AllOrNothing` | 50,683 | 36 s |
 | `CogAsWritten` | `AllOrNothing` | 6,957 | 10 s |
@@ -300,6 +312,7 @@ other programs kept the computer busy.
 | `ExtNestedStrip` | `AllOrNothing` | 3,233 | 4 s |
 | `ExtOverlap` | `OwnCode` | 1,376 | 4 s |
 | `ExtRenamedKept` | `LastSuccessWins` | 19,712 | 7 s |
+| `ExtRollbackLimits` | `LimitRespected` | 3,216 | 5 s |
 | `ExtRollbackNames` | `RemovedForGood` | 32,437 | 7 s |
 | `ExtRollbackNewCode` | `OwnCode` | 3,411 | 4 s |
 | `ExtRollbackRemnants` | `AllOrNothing` | 6,861 | 4 s |
@@ -361,6 +374,7 @@ The tests cover these parts, which TLC doesn't:
   happens to the second list while the first one runs is in
   `test_each_list_of_checks_counts_from_its_first_check`.
 - `GuildArguments`.
+- Cooldowns after a failed reload. `LimitRespected` is only about uses at the same time.
 - The parts of a command group: nesting, aliases, slash halves, names that are used twice, and subcommands that belong to
   another extension, except when that extension is unloaded meanwhile (see "Known limits").
 - Other effects of `Command.update`: new names and aliases, and guild commands. They have a model of their own,

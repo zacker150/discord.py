@@ -84,6 +84,7 @@ if TYPE_CHECKING:
         ContextT,
         MaybeAwaitableFunc,
     )
+    from .cog import _Limits
     from .core import Command
     from .hybrid import CommandCallback, ContextT, P, _HybridCommandDecoratorKwargs, _HybridGroupDecoratorKwargs
     from discord.client import _ClientOptions
@@ -329,6 +330,8 @@ class BotBase(GroupMixin[None]):
         # The names that add_cog, or an extension operation, is busy with
         self.__busy_cogs: Set[str] = set()
         self.__busy_extensions: Set[str] = set()
+        # The limits of the cogs in extensions that are being rolled back, by class and name
+        self.__old_limits: Dict[Tuple[Type[Cog], str], _Limits] = {}
         self._checks: List[UserCheck] = []
         self._check_once: List[UserCheck] = []
         self._before_invoke: Optional[CoroFunc] = None
@@ -993,6 +996,10 @@ class BotBase(GroupMixin[None]):
             if existing is not None:
                 await self.remove_cog(cog_name, guild=guild, guilds=guilds)
 
+            limits = self.__old_limits.get((type(cog), cog_name))
+            if limits is not None:
+                cog._set_limits(limits)
+
             cog = await cog._inject(self, override=override, guild=guild, guilds=guilds)
             self.__cogs[cog_name] = cog
         finally:
@@ -1389,6 +1396,12 @@ class BotBase(GroupMixin[None]):
 
             # get the previous module states from sys modules
             modules = self._get_modules(lib.__name__)
+            # not the cogs, since an error that somebody keeps also keeps this
+            limits = {
+                (type(cog), cog_name): cog._get_limits()
+                for cog_name, cog in self.__cogs.items()
+                if self._owns_module(lib.__name__, cog.__module__)
+            }
 
             # Unload and then load the module...
             clean_up = _CleanUp()
@@ -1409,7 +1422,12 @@ class BotBase(GroupMixin[None]):
                 clean_up.finish()
             except Exception:
                 # if the old setup fails, then Python adds this error at the end of its context
-                await self._roll_back(lib, name, modules, subcommands)
+                self.__old_limits.update(limits)
+                try:
+                    await self._roll_back(lib, name, modules, subcommands)
+                finally:
+                    for key in limits:
+                        self.__old_limits.pop(key, None)
                 raise
             # no roll-back after a cancellation: the task has to end, but setup could take forever
 

@@ -49,6 +49,8 @@ When you make a change to the extension and want to reload the references, the l
 
 Once the extension reloads, any changes that we did will be applied. This is useful if we want to add or remove functionality without restarting our bot. If an error occurred during the reloading process, the bot will pretend as if the reload never happened.
 
+To bring the old version back, the bot calls its ``setup`` again. So its cogs are new objects, without what their attributes had collected. Their cooldowns and :func:`~.ext.commands.max_concurrency` limits go on.
+
 Cleaning Up
 -------------
 

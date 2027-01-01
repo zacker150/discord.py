@@ -372,6 +372,8 @@ Extensions and cogs:
   that decorators had added were missing.
 - |commands| Remove an updated subcommand with all names after a failed reload. An alias
   from before the update stayed in the group, and still ran the command.
+- |commands| Keep the cooldowns and ``max_concurrency`` limits of the cogs in an extension
+  when its reload fails. They started again, so too many uses could run at once.
 - |commands| Keep an extension whose reload fails if one of its subcommands was renamed
   while the bot ran. If ``setup`` adds the subcommand to its group, and it has an alias,
   then the extension was unloaded.
