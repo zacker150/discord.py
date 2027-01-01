@@ -1,6 +1,6 @@
 # The limit on sending to the gateway
 
-A TLA+ model of `GatewayRatelimiter` in `discord/gateway.py`. TLC, the TLA+ model checker, tries every order in which the
+A TLA+ model of `GatewayRatelimiter` in `discord/gateway.py`. A second module has the limit on [changes of the presence](#changes-of-the-presence). TLC, the TLA+ model checker, tries every order in which the
 tasks that send, the heartbeat and the clocks can act.
 
 The model finds three bugs in the library at commit `30d6a542`. Each was reproduced with the real library. With the fixes
@@ -90,6 +90,70 @@ The limit is 2 messages in 4 ticks with 3 senders, a heartbeat every 3 ticks, an
 Each run takes about 10 seconds. "(all)" means that TLC visited every state that the model can reach. A run that
 breaks a property stops there, so its number of states varies a little between runs. `Coverage.cfg` takes every
 action. Without the fixes there is no limit to what goes out at the very end of a window, so that config has a bound.
+
+## Changes of the presence
+
+Discord takes 5 changes of a bot's presence in 20 seconds from each session, and ignores more
+[without an error](../discord-behaviour.md#presence). Its 20 seconds begin with the first change. The library sent them all. So the last one could get lost,
+and `guild.me` showed a presence that nobody saw. `PresenceRatelimiter` in `discord/gateway.py` now keeps to that limit, and `PresenceLimiter.tla` is its model.
+
+- At most 5 changes go out in any 20.5 seconds. The half second is for the network: the sixth change can travel faster than the first.
+- A change waits until there is room. Only the last one that waits is sent. The calls before it return when that is done, or raise its error.
+- If the last call is cancelled before it is sent, the one before it is the last one again.
+- `GatewayRatelimiter` has a limit of its own, on all messages. Which change goes out is decided when that lets it go, so it is the last one also then.
+  A change counts from that moment.
+- Each connection passes the limiter on to the next one. A resumed session goes on counting, as at Discord, and a new one starts afresh.
+  Calls that wait when a connection is lost are sent on the next one, in their turn. They only fail if the client or the shard is closed.
+- The limiter is closed just before the socket. A call in between raises an error, because nobody would end its wait.
+  A client closes both after its voice clients and its translator are done, and until then calls work as usual.
+- A change counts even if its send fails, because Discord can have it.
+- With shards, a call goes from one to the next. Calls have numbers, so that one that comes late to a shard doesn't replace the presence of a later call.
+  It waits for the send of the later one, and returns or raises its error.
+
+| Bug | What happens | Trigger | Property | Severity |
+| --- | --- | --- | --- | --- |
+| `Unlimited` | Others see an old presence until the next change, and `guild.me` shows the new one. | More than 5 changes in 20 seconds, for example a counter that changes every 3 seconds. | `DoneMeansSeen`, `CacheIsRight` | medium |
+| `ByArrival` | One shard has the presence of an earlier call, and the others that of the last one. | `AutoShardedClient.change_presence()` is called again while the first call waits at a shard. | `NeverOlder` | low |
+
+| Property | In plain words |
+| --- | --- |
+| `DoneMeansSeen` | Once a call has returned, others see its presence or that of a later call, as soon as it has arrived. |
+| `NothingLost` | Discord ignores nothing of what reaches it. |
+| `NeverOlder` | Nobody sees the presence of an earlier call after that of a later one. |
+| `CacheIsRight` | `guild.me` shows what others see, once nothing is on its way. |
+| `NobodyWaitsForClosed` | Nobody waits for a client that is closed. |
+| `EverybodyReturns` (liveness) | Every call ends. |
+
+In the model 2 changes are allowed in 3 ticks, the library waits one tick longer, and a message takes up to one tick. Calls come in any order and
+at any time, also during the closing and after it. A closed shard can connect again with the same limiter, as `ShardInfo.connect()` does it. For a client
+closed is final: `clear()` and `start()` make a new limiter. The model lets such a shard also resume its session, which is more than what can happen.
+
+| Config | What is different | Result | Distinct states | Time |
+| --- | --- | --- | --- | --- |
+| `Presences.cfg` | all fixed, 3 calls that can be cancelled, the connection can be closed, and it is lost or opened again once | no error | 303,120 (all) | 127 s |
+| `PresencesLarger.cfg` | 5 calls, the connection is lost once but not closed, safety only | no error | 14,902,988 (all) | 6 min 47 s |
+| `PresencesCoverage.cfg` | only `OutlivesClient` and `CallAfterClose` fixed, checks only `TypeOK`, every action is taken | no error | 1,839,431 (all) | 49 s |
+| `PresencesUnlimited.cfg` | as it was | `DoneMeansSeen` fails | 2,113 | 3 s |
+| `PresencesUnlimitedCache.cfg` | as it was | `CacheIsRight` fails | 2,513 | 3 s |
+| `PresencesByArrival.cfg` | calls have no numbers | `NeverOlder` fails | 226 | 3 s |
+| `PresencesForgetsOnResume.cfg` | wrong fix where a resumed session starts a new count | `NothingLost` fails | 9,280 | 3 s |
+| `PresencesCountedEarly.cfg` | wrong fix that counts a change before `GatewayRatelimiter` lets it go | `NothingLost` fails | 32,362 | 4 s |
+| `PresencesReturnsEarly.cfg` | wrong fix where a call returns as soon as a later one waits | `DoneMeansSeen` fails | 13 | 2 s |
+| `PresencesForgetsFailure.cfg` | wrong fix where a call that comes late returns at once, although the later one can fail | `DoneMeansSeen` fails | 583 | 3 s |
+| `PresencesOutlivesClient.cfg` | wrong fix that goes on waiting after the client is closed | `NobodyWaitsForClosed` fails | 40 | 3 s |
+| `PresencesCallAfterClose.cfg` | wrong fix where a call waits that comes between the closing of the limiter and that of the socket | `NobodyWaitsForClosed` fails | 51 | 3 s |
+| `PresencesNoExtra.cfg` | wrong fix without the half second | `NothingLost` fails | 1,811 | 3 s |
+| `PresencesStuck.cfg` | `GatewayRatelimiter` never lets anybody through | `EverybodyReturns` fails | 309 | 4 s |
+
+`tests/test_presence_limit.py` checks `DoneMeansSeen`, `NeverOlder` and `CacheIsRight` on the real library with random calls, cancellations, pauses, lost connections and new sessions.
+
+**Known limits.**
+
+- On a slow network the first changes can arrive more than half a second later than the library sent them. Then the sixth can still be lost.
+- Nobody tells the library whether Discord got a presence if its call is cancelled during the send. `guild.me` keeps the old one then.
+- The same holds if the connection is lost during the send. Discord may have that presence or not.
+- A call that is made while there is no connection raises an error at once, also if earlier calls still wait. Once there is a new socket, it waits
+  until that is logged in.
 
 ## Assumptions that TLC doesn't check
 

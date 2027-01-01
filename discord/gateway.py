@@ -25,9 +25,11 @@ DEALINGS IN THE SOFTWARE.
 from __future__ import annotations
 
 import asyncio
+from bisect import insort
 from collections import deque
 import concurrent.futures
 from contextvars import ContextVar
+import itertools
 import logging
 import struct
 import sys
@@ -35,7 +37,22 @@ import time
 import threading
 import traceback
 
-from typing import Any, Callable, Coroutine, Deque, Dict, List, TYPE_CHECKING, Literal, NamedTuple, Optional, TypeVar, Tuple
+from typing import (
+    Any,
+    Callable,
+    Coroutine,
+    Deque,
+    Dict,
+    Iterator,
+    List,
+    TYPE_CHECKING,
+    Literal,
+    NamedTuple,
+    Optional,
+    Set,
+    TypeVar,
+    Tuple,
+)
 
 import aiohttp
 import yarl
@@ -53,6 +70,9 @@ except ImportError:
 
 _log = logging.getLogger(__name__)
 
+# What a send raises once the connection is over. aiohttp before 3.10.6 raises the other one
+ClientConnectionResetError = getattr(aiohttp, 'ClientConnectionResetError', ConnectionResetError)
+
 __all__ = (
     'DiscordWebSocket',
     'KeepAliveHandler',
@@ -62,8 +82,11 @@ __all__ = (
 )
 
 # A task can set this to hear when the rate limiter has let its message go. From then on Discord may have it,
-# although the send itself can take longer.
-before_write: ContextVar[Optional[Callable[[], None]]] = ContextVar('before_write', default=None)
+# although the send itself can take longer. It can return another message to send instead.
+before_write: ContextVar[Optional[Callable[[], Optional[str]]]] = ContextVar('before_write', default=None)
+
+# One for each call of change_presence(), so that the last call wins on every shard
+presence_numbers: Iterator[int] = itertools.count(1)
 
 if TYPE_CHECKING:
     from typing_extensions import Self
@@ -126,6 +149,206 @@ class GatewayRatelimiter:
                 await asyncio.sleep(delay)
                 delay = self.get_delay()
             self.sent.append(time.monotonic())
+
+
+class PresenceChange:
+    __slots__ = ('number', 'data', 'result')
+
+    def __init__(self, number: int, data: str) -> None:
+        self.number: int = number
+        self.data: str = data
+        # The number of the connection on which it was sent, or None once a later one was sent in its place
+        self.result: asyncio.Future[Optional[int]] = asyncio.get_running_loop().create_future()
+
+    def __lt__(self, other: PresenceChange) -> bool:
+        return self.number < other.number
+
+    async def wait(self) -> Optional[int]:
+        # If this is cancelled, others can still wait for the result
+        await asyncio.wait([self.result])
+        return self.result.result()
+
+
+class PresenceRatelimiter:
+    """Discord takes 5 changes of the presence in 20 seconds from each session, and ignores more without a word.
+
+    A change waits until there is room, also in the limit on all messages. Only the last one that waits is sent, and the ones
+    before it are over when that is done. If it is cancelled, the one before it is the last one again.
+
+    Each connection passes this on to the next one, also to one with a new session. So those that wait then are not lost.
+    """
+
+    def __init__(self, ws: DiscordWebSocket, count: int = 5, per: float = 20.5) -> None:
+        # Half a second more than Discord's 20, because a change can be faster on its way than the one that began them
+        self.per: float = per
+        # When the last changes of this session were written, oldest first. One whose send fails can have arrived, too
+        self.sent: Deque[float] = deque(maxlen=count)
+        # In the order in which change_presence() was called. A call for all shards can come late to some of them
+        self.waiting: List[PresenceChange] = []
+        # The last one that was written, and the number of the last one whose send is over
+        self.last: Optional[PresenceChange] = None
+        self.done: int = 0
+        # The last connection that was logged in, which one that is, and whether it still is logged in
+        self.ws: DiscordWebSocket = ws
+        self.connection: int = 0
+        self.ready: bool = True
+        self.closed: bool = False
+        self._timer: Optional[asyncio.TimerHandle] = None
+        # Sends the last one that waits, once GatewayRatelimiter lets it
+        self._sending: Optional[asyncio.Task[None]] = None
+        self._tasks: Set[asyncio.Task[None]] = set()  # The event loop forgets a task that nobody else knows
+
+    def get_delay(self) -> float:
+        if len(self.sent) != self.sent.maxlen:
+            return 0.0
+        return max(0.0, self.sent[0] + self.per - time.monotonic())
+
+    async def send(self, number: int, data: str) -> bool:
+        """Returns whether guild.me should show this change: no later one was sent meanwhile, and the connection is still the last one."""
+        if self.closed:
+            # Before the socket is. Nobody would end the wait
+            raise self._closed_error()
+
+        change = PresenceChange(number, data)
+        last = self.last
+        if last is not None and number < last.number:
+            # What becomes of the later one is what becomes of this one, as for those that wait
+            await last.wait()
+            return False
+
+        connection: Optional[int] = self.connection
+        if self.ready and not self.waiting and not self.get_delay() and self.ws._sends_at_once():
+            # Without a task, so that a call for hundreds of shards goes through them in one go
+            self.sent.append(time.monotonic())
+            self.last = change
+            error: Optional[Exception] = None
+            try:
+                await self.ws.send(data)
+            except Exception as exc:
+                error = exc
+                raise
+            finally:
+                self._end(change, connection, error)
+            return self._is_latest(number, connection)
+
+        insort(self.waiting, change)
+        self._wake()
+        try:
+            connection = await change.wait()
+        finally:
+            if change in self.waiting:  # Cancelled
+                self.waiting.remove(change)
+                if not self.waiting:
+                    self._interrupt()
+        return self._is_latest(number, connection)
+
+    def _is_latest(self, number: int, connection: Optional[int]) -> bool:
+        # A send can take long, and a later one can overtake it
+        if connection != self.connection or number < self.done:
+            return False
+        # Not the last one that was written: its send can still fail
+        self.done = number
+        return True
+
+    def new_session(self) -> None:
+        self.sent.clear()
+
+    def connected(self, ws: DiscordWebSocket) -> None:
+        if ws is not self.ws:  # A change can be sent on the first one before its READY
+            self.ws = ws
+            self.connection += 1
+        self.ready = True
+        self._wake()
+
+    def lost(self, ws: DiscordWebSocket) -> None:
+        """Changes that wait go on waiting, for the next connection."""
+        if ws is self.ws:
+            self.ready = False
+            self._interrupt()
+            self._wake()
+
+    def close(self) -> None:
+        """Nobody tries to connect again by themselves, so this ends the wait of everybody."""
+        self.closed, self.ready = True, False
+        self.connection += 1
+        self._interrupt()
+        self._wake()
+        over, self.waiting = self.waiting, []
+        for change in over:
+            self._end(change, None, self._closed_error())
+
+    def reopen(self) -> None:
+        """A shard connects again. Until it is logged in, changes wait."""
+        self.closed = False
+
+    def _closed_error(self) -> ConnectionResetError:
+        return ClientConnectionResetError('The connection was closed before the presence could be sent')
+
+    def _interrupt(self) -> None:
+        if self._sending is not None:
+            self._sending.cancel()
+            self._sending = None
+
+    def _wake(self) -> None:
+        # Gives the turn to the last one that waits, now or as soon as there is room
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+        if not self.ready or self._sending is not None or not self.waiting:
+            return
+        delay = self.get_delay()
+        if delay:
+            # This can end a little too early, and then it starts again
+            self._timer = asyncio.get_running_loop().call_later(delay, self._wake)
+            return
+        self._sending = task = asyncio.create_task(self._send(self.ws, self.connection))
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    async def _send(self, ws: DiscordWebSocket, connection: int) -> None:
+        # Cancelled only before written()
+        change = self.waiting[-1]
+        sent = False
+        over: List[PresenceChange] = []
+
+        def written() -> None:
+            nonlocal sent
+            sent = True
+            self.sent.append(time.monotonic())
+            self.last = change
+            over.extend(c for c in self.waiting if c < change)
+            self.waiting = [c for c in self.waiting if change < c]
+            self._sending = None
+            self._wake()
+
+        def write() -> Optional[str]:
+            nonlocal change
+            if sent:  # Somebody has replaced send() by one that starts a task
+                return None
+            # Others can have come while this waited for GatewayRatelimiter
+            change = self.waiting[-1]
+            written()
+            return change.data
+
+        error: Optional[Exception] = None
+        before_write.set(write)
+        try:
+            await ws.send(change.data)
+        except Exception as exc:
+            error = exc
+        if not sent:  # Somebody has replaced send()
+            written()
+        # The last one first, so that it is also the first one at the next shard
+        self._end(change, connection, error)
+        for other in reversed(over):
+            self._end(other, None, error)
+
+    def _end(self, change: PresenceChange, connection: Optional[int], error: Optional[Exception]) -> None:
+        if error is None:
+            change.result.set_result(connection)
+        else:
+            change.result.set_exception(error)
+            change.result.exception()  # No complaint if its task is cancelled right now
 
 
 class GatewayBackoff(ExponentialBackoff[Literal[False]]):
@@ -393,9 +616,9 @@ class DiscordWebSocket:
         self._login_time: Optional[float] = None
         self._identified: bool = False
         self._rate_limiter: GatewayRatelimiter = GatewayRatelimiter()
-        # How many presences there were to send, and the number of the last one whose send is over
-        self._presences: int = 0
-        self._last_presence: int = 0
+        self._presence_limiter: PresenceRatelimiter = PresenceRatelimiter(self)
+        # Whether the connection was closed or lost
+        self._over: bool = False
 
     @property
     def open(self) -> bool:
@@ -430,6 +653,7 @@ class DiscordWebSocket:
         resume: bool = False,
         encoding: str = 'json',
         compress: bool = True,
+        presences: Optional[PresenceRatelimiter] = None,
     ) -> Self:
         """Creates a main websocket for Discord from a :class:`Client`.
 
@@ -474,6 +698,8 @@ class DiscordWebSocket:
         ws.session_id = session
         ws.sequence = sequence
         ws._max_heartbeat_timeout = client._connection.heartbeat_timeout
+        if presences is not None:
+            ws._presence_limiter = presences
 
         if client._enable_debug_events:
             ws.send = ws.debug_send
@@ -565,6 +791,7 @@ class DiscordWebSocket:
 
         await self.call_hooks('before_identify', self.shard_id, initial=self._initial_identify)
         self._identified = True
+        self._presence_limiter.new_session()
         await self.send_as_json(payload)
         _log.debug('Shard ID %s has sent the IDENTIFY payload.', self.shard_id)
 
@@ -658,6 +885,7 @@ class DiscordWebSocket:
             self.gateway = yarl.URL(data['resume_gateway_url'])
             self._logged_in = True
             self._login_time = time.monotonic()
+            self._presence_limiter.connected(self)
             _log.info('Shard ID %s has connected to Gateway (Session ID: %s).', self.shard_id, self.session_id)
 
         elif event == 'RESUMED':
@@ -665,6 +893,7 @@ class DiscordWebSocket:
             data['__shard_id__'] = self.shard_id
             self._logged_in = True
             self._login_time = time.monotonic()
+            self._presence_limiter.connected(self)
             _log.info('Shard ID %s has successfully RESUMED session %s.', self.shard_id, self.session_id)
 
         try:
@@ -723,6 +952,7 @@ class DiscordWebSocket:
                 _log.debug('Received %s', msg)
                 raise WebSocketClosure
         except (asyncio.TimeoutError, WebSocketClosure) as e:
+            self._end_presences()
             # Ensure the keep alive handler is closed
             if self._keep_alive:
                 self._keep_alive.stop()
@@ -753,20 +983,24 @@ class DiscordWebSocket:
                 _log.debug('Websocket closed with %s, cannot reconnect.', code)
                 raise closed from None
 
-    async def _wait_to_send(self) -> None:
+    def _sends_at_once(self) -> bool:
+        return not self._rate_limiter.lock.locked() and not self._rate_limiter.is_ratelimited()
+
+    async def _wait_to_send(self, data: str) -> str:
         await self._rate_limiter.block()
         callback = before_write.get()
         if callback is not None:
             before_write.set(None)  # Tasks that start from here on, like those of an event, have a copy
-            callback()
+            data = callback() or data
+        return data
 
     async def debug_send(self, data: str, /) -> None:
-        await self._wait_to_send()
+        data = await self._wait_to_send(data)
         self._dispatch('socket_raw_send', data)
         await self.socket.send_str(data)
 
     async def send(self, data: str, /) -> None:
-        await self._wait_to_send()
+        data = await self._wait_to_send(data)
         await self.socket.send_str(data)
 
     async def send_as_json(self, data: Any) -> None:
@@ -790,8 +1024,15 @@ class DiscordWebSocket:
         activity: Optional[BaseActivity] = None,
         status: Optional[str] = None,
         since: float = 0.0,
+        number: Optional[int] = None,
     ) -> bool:
-        """Returns whether no later presence was sent meanwhile. A send can take long, and a later one can overtake it."""
+        """Returns whether this is still the last presence that was sent. If not, a later one is sent or was sent after it.
+
+        The number is from ``presence_numbers``. It tells which call came first.
+        """
+        if number is None:
+            number = next(presence_numbers)
+
         if activity is not None:
             if not isinstance(activity, BaseActivity):
                 raise TypeError('activity must derive from BaseActivity.')
@@ -814,14 +1055,10 @@ class DiscordWebSocket:
 
         sent = utils._to_json(payload)
         _log.debug('Sending "%s" to change status', sent)
-        # Messages go out in the order of their calls
-        number = self._presences = self._presences + 1
-        await self.send(sent)
-        if number < self._last_presence:
+        if self._over:
+            await self.send(sent)  # Raises, unless the connection is only just closing
             return False
-        # Not the last one that was written: its send can still fail
-        self._last_presence = number
-        return True
+        return await self._presence_limiter.send(number, sent)
 
     async def request_chunks(
         self,
@@ -873,7 +1110,12 @@ class DiscordWebSocket:
         _log.debug('Updating our voice state to %s.', payload)
         await self.send_as_json(payload)
 
+    def _end_presences(self) -> None:
+        self._over = True
+        self._presence_limiter.lost(self)
+
     async def close(self, code: int = 4000) -> None:
+        self._end_presences()
         if self._keep_alive:
             self._keep_alive.stop()
             self._keep_alive = None

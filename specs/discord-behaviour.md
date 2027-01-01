@@ -10,7 +10,8 @@ Discord, for authors of the test fakes in `tests/fakes`, and for the design of t
   [a client that goes quiet](#close-codes-and-payloads), [SPEAKING](#7-the-last-speaking-decides-which-audio-is-heard) and
   [a new session while the old one is in a call](#when-the-gateway-session-ends) on 2026-12-31, and
   [embed images, pictures and files in components](#rest) and
-  [edits and their events](#an-edit-and-its-reply) on 2027-01-01 (UTC). The scripts don't cover the last seven. API v10 and
+  [edits and their events](#an-edit-and-its-reply) and [the library's presences](#presence) on 2027-01-01 (UTC). The
+  scripts don't cover the last eight. API v10 and
   gateway v10 unless the text says otherwise. Limits can differ between bots and change at any time.
 - **Library** and **fakes** mean `discord/` and `tests/fakes` next to this file. [The fakes](#the-fakes) lists where the fakes do
   something else.
@@ -356,6 +357,14 @@ go back with an older one ([#31](https://github.com/zacker150/discord.py/pull/31
   first update and ends 20 s later. More updates in it are lost without an error, and Discord doesn't catch up on them. Five updates
   at 0 to 16 s and four more at 20.6 to 22.4 s all arrived. A window that rolls along would have lost three. Two other plans fit
   as well.
+- **With this library before it had a limit of its own** (once): of six calls of `Client.change_presence()` within 1.3 s, others saw the first
+  five, each after 0.07 to 0.10 s. They never saw the sixth, also not after the 20 s. The connection stayed open. A change 21 s after the first
+  one arrived after 0.07 s. Meanwhile `guild.me` had the sixth presence, and the others saw the fifth.
+- **Discord counts for the session, not for the connection** (once each, on 2027-01-01). Five updates in 1.2 s, then a lost connection and a RESUME: one
+  more update 3.1 s after the first was never seen. As a control, the same with two updates before the RESUME: the one after it was seen.
+  A new session starts afresh: five updates, a new login, and three more 12.1 to 12.8 s after the first: all seen.
+- **The presence in IDENTIFY doesn't count** (once). All five updates right after the login were seen.
+- **Of updates at the same instant, others may see only some** (once). Of four updates within a few milliseconds they saw the first and the last.
 - **Types aren't checked, but fields must be there.** `since` may be 0.0, 1.5 or a text, `afk` a text, and an unknown `status`
   counts as online. A missing `since`, `afk` or `status` closes with 4002 (once each). The docs have `since` as "?integer".
 - **The old field `game`** still works in place of `activities`, in IDENTIFY and in a presence update.
@@ -631,6 +640,10 @@ The voice fake closes with 4022 after a move or leave. A test that has somebody 
 - Does an interaction response accept null `content`? Does an optional text input accept an empty text?
 - Does GUILD_SCHEDULED_EVENT_USER_ADD or _REMOVE come for each user who joins or leaves the interested users?
 - Does a button work when its message is deleted in between? Do two quick clicks arrive in order?
+
+**Not tried yet**
+
+- Of [presences](#presence) sent at the same instant, do those that nobody sees count among the five in 20 seconds?
 
 **Can't be measured fairly**
 

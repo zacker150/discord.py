@@ -855,6 +855,7 @@ class Client:
                 resume=resume,
                 gateway=self.ws.gateway if logged_in else None,
                 resume_url=self.ws.gateway,
+                presences=self.ws._presence_limiter,
             )
 
         # Not is_closed(): clear() can run before we notice the closing, for example at the end of a pause
@@ -1001,8 +1002,11 @@ class Client:
             finally:
                 # Each of these can be cancelled, for example when asyncio.run() ends
                 try:
-                    if self.ws is not None and self.ws.open:
-                        await self.ws.close(code=1000)
+                    if self.ws is not None:
+                        # Also while there is no connection, because changes wait for the next one
+                        self.ws._presence_limiter.close()
+                        if self.ws.open:
+                            await self.ws.close(code=1000)
                 finally:
                     try:
                         await self.http.close()
@@ -2358,6 +2362,12 @@ class Client:
             game = discord.Game("with the API")
             await client.change_presence(status=discord.Status.idle, activity=game)
 
+        Discord shows at most 5 changes in 20 seconds. Further ones wait until there is room,
+        which can take about 20 seconds. It takes longer if the bot has sent too many other
+        messages, or if the connection is lost: then the change is sent on the next one. If this
+        is called again meanwhile, only the last change is sent, and the earlier calls return
+        together with the last one.
+
         .. versionchanged:: 2.0
             Removed the ``afk`` keyword-only parameter.
 
@@ -2377,6 +2387,8 @@ class Client:
         ------
         TypeError
             If the ``activity`` parameter is not the proper type.
+        ConnectionResetError
+            The client isn't connected, or was closed before the change could be sent.
         """
 
         if status is None:
@@ -2388,9 +2400,8 @@ class Client:
         else:
             status_str = str(status)
 
-        ws = self.ws
-        latest = await ws.change_presence(activity=activity, status=status_str)
-        if not latest or ws is not self.ws:
+        latest = await self.ws.change_presence(activity=activity, status=status_str)
+        if not latest:
             # The guilds show a later presence, or belong to a later connection
             return
 

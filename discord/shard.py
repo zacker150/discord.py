@@ -34,7 +34,7 @@ import yarl
 from .state import AutoShardedConnectionState
 from .client import Client
 from .gateway import *
-from .gateway import GatewayBackoff
+from .gateway import GatewayBackoff, presence_numbers
 from .errors import (
     ClientException,
     HTTPException,
@@ -136,6 +136,7 @@ class Shard:
             self._task.cancel()
 
     async def close(self) -> None:
+        self.ws._presence_limiter.close()
         self._cancel_task()
         # Goes on if the caller is cancelled, as nobody reads this connection any more
         await asyncio.shield(asyncio.create_task(self.ws.close(code=1000)))
@@ -229,6 +230,8 @@ class Shard:
         if self._closing.started:
             return
 
+        # If close() has closed it
+        self.ws._presence_limiter.reopen()
         params: Dict[str, Any] = {}
         if self.ws.session_id is not None:
             # Only Discord, or closing the connection ourselves, ends a session. A failed attempt doesn't,
@@ -243,7 +246,8 @@ class Shard:
             )
 
         try:
-            coro = DiscordWebSocket.from_client(self._client, shard_id=self.id, **params)
+            presences = self.ws._presence_limiter
+            coro = DiscordWebSocket.from_client(self._client, shard_id=self.id, presences=presences, **params)
             ws = await asyncio.wait_for(coro, timeout=60.0)
         except ReconnectWebSocket as e:
             self.ws._logged_in = False
@@ -708,6 +712,12 @@ class AutoShardedClient(Client):
             game = discord.Game("with the API")
             await client.change_presence(status=discord.Status.idle, activity=game)
 
+        Discord shows at most 5 changes in 20 seconds for each shard. Further ones wait until
+        there is room, which can take about 20 seconds. It takes longer if the bot has sent too
+        many other messages, or if the connection is lost: then the change is sent on the next
+        one. If this is called again meanwhile, only the last change is sent, and the earlier
+        calls return together with the last one.
+
         .. versionchanged:: 2.0
             Removed the ``afk`` keyword-only parameter.
 
@@ -731,6 +741,9 @@ class AutoShardedClient(Client):
         ------
         TypeError
             If the ``activity`` parameter is not of proper type.
+        ConnectionResetError
+            A shard isn't connected, or was closed before the change could be sent, also by
+            :meth:`ShardInfo.disconnect` or :meth:`ShardInfo.reconnect`.
         """
 
         if status is None:
@@ -756,10 +769,10 @@ class AutoShardedClient(Client):
             nonlocal guilds
             guilds = None
 
+        number = next(presence_numbers)
         for shard in shards:
-            ws = shard.ws
-            latest = await ws.change_presence(activity=activity, status=status_value)
-            if not latest or ws is not shard.ws or shard is not self.__shards.get(shard.id):
+            latest = await shard.ws.change_presence(activity=activity, status=status_value, number=number)
+            if not latest:
                 # The guilds show a later presence, or belong to a later connection
                 continue
 

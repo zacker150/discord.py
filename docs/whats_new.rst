@@ -877,6 +877,15 @@ Shards:
 - Keep the newest presence in :attr:`Guild.me` if calls of :meth:`Client.change_presence`
   overlap and the earlier one returns last. It also replaced the presence of a later
   connection.
+- Behavior change: send at most 5 changes of the presence in 20 seconds for each shard.
+  Discord ignored more of them without an error, and :attr:`Guild.me` showed a presence that
+  nobody saw. Now :meth:`Client.change_presence` waits, which can take about 20 seconds, or
+  longer if the limit on all messages is used up or the connection is lost. Only the last
+  one of the calls that wait is sent, and the others return together with it. If the client
+  or the shard is closed meanwhile, they raise :exc:`ConnectionResetError`.
+- Behavior change: if calls of :meth:`AutoShardedClient.change_presence` overlap, the last
+  call decides on every shard. An earlier one that took longer at the first shards could
+  replace its presence on the others.
 - Keep the number of shards of a reopened :class:`AutoShardedClient` if a
   :meth:`Client.start` from before :meth:`Client.clear` gets another one from Discord.
   The client could use the wrong shard for a guild, or none.

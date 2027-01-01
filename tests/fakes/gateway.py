@@ -397,6 +397,7 @@ class Session:
         self.threshold = d.get('large_threshold', 50)
         self.intents = d['intents']
         self.presence = d.get('presence')
+        self.status_times: deque = deque()  # Measured: a RESUME goes on counting
         self.voice = set()  # guilds in which it joined a voice channel
         self.alive = True
         self.disconnected: Optional[float] = None
@@ -520,7 +521,6 @@ class Connection:
         self.received: list[dict] = []
         self.out: list[Any] = []
         self.times: deque = deque()
-        self.status_times: deque = deque()
         self.client_code: Optional[int] = None
         self.buffered = False
         self.loopback = False
@@ -652,11 +652,12 @@ class Connection:
             d = self.normalize_presence(d)
             if not presence(d):
                 return self.reject(4002, 'presence')
-            if self.status_times and now >= self.status_times[0] + 20:
-                self.status_times.clear()
-            if len(self.status_times) >= 5:
+            times = self.session.status_times
+            if times and now >= times[0] + 20:
+                times.clear()
+            if len(times) >= 5:
                 return
-            self.status_times.append(now)
+            times.append(now)
             if d['status'] not in ('online', 'idle', 'dnd', 'offline', 'invisible'):
                 d = dict(d, status='online')
             self.session.presence = d

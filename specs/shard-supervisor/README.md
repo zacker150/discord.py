@@ -522,7 +522,8 @@ These happen with the fixes. Unless it says otherwise, they happen without them,
   raises the error, and `guild.me` shows the new presence only for the shards before it.
 - **`guild.me` can be wrong if the connection ends, or the caller is cancelled, while a presence is being sent.** Nobody tells the library then whether Discord got it.
   If aiohttp reports an error, or the call is cancelled, `guild.me` keeps the old presence. If aiohttp returns from the send without an error, it shows the new one.
-- **Discord drops changes of the presence beyond 5 in 20 seconds** and [says nothing](../discord-behaviour.md#presence). The model takes each one as arrived.
+- Discord drops changes of the presence beyond 5 in 20 seconds. The model takes each one as arrived, because the library
+  [keeps to that limit](../gateway-limiter/README.md#changes-of-the-presence).
 
 ## Left out
 
