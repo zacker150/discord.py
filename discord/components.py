@@ -37,6 +37,8 @@ from typing import (
     Union,
 )
 
+import yarl
+
 from .asset import AssetMixin
 from .enums import (
     try_enum,
@@ -1263,9 +1265,14 @@ class FileComponent(Component):
         return ComponentType.file
 
     def to_dict(self) -> FileComponentPayload:
+        url = self.media.url
+        if self.media.attachment_id is not None and not url.startswith('attachment://'):
+            # Discord sends the link of the attachment, but accepts only a reference to it
+            url = f'attachment://{yarl.URL(url).name}'
+
         payload: FileComponentPayload = {
             'type': self.type.value,
-            'file': self.media.to_dict(),  # type: ignore
+            'file': {'url': url},  # type: ignore
             'spoiler': self.spoiler,
         }
         if self.id is not None:

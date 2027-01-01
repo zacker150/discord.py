@@ -363,14 +363,22 @@ async def test_a_call_comes_back_again_and_again(world):
     world.errors[:] = [error for error in world.errors if 'Retrying in' not in error]
 
 
-@pytest.mark.parametrize('mute, deaf', [(True, False), (False, True)])
+MUTED = pytest.mark.parametrize('mute, deaf', [(True, False), (False, True)], ids=['muted', 'deafened'])
+
+
+async def mutes(world, voice, mute, deaf):
+    """The bot mutes or deafens itself during the call."""
+    await voice.guild.change_voice_state(channel=voice.channel, self_mute=mute, self_deaf=deaf)
+    await until(lambda: (world.place().state['self_mute'], world.place().state['self_deaf']) == (mute, deaf), 'the change')
+    await world.connection().seen()
+
+
+@MUTED
 @pytest.mark.asyncio
 async def test_a_call_comes_back_muted_as_it_was(world, mute, deaf):
     client = world.client()
     voice = await world.joined(client, cls=VoiceClient)
-    await voice.guild.change_voice_state(channel=voice.channel, self_mute=mute, self_deaf=deaf)
-    await until(lambda: (world.place().state['self_mute'], world.place().state['self_deaf']) == (mute, deaf), 'the change')
-    await world.connection().seen()
+    await mutes(world, voice, mute, deaf)
     for _ in range(2):
         await world.new_session()
         await world.back(voice)
@@ -686,13 +694,14 @@ async def test_a_first_join_that_waits_for_the_send_limit_times_out(world):
 
 
 async def left(world, client):
-    """The voice connection of a call fails. Its leave is the last that the client may send in this minute. Returns the limiter."""
+    """The voice connection fails. The leave is the last that the client may send in this minute. Returns the limiter."""
     limiter = client._get_websocket(GUILD)._rate_limiter
     limiter.remaining, limiter.window = 1, time.time()
+    before = len(world.ops)
     world.links[-1].end(4006)
-    await until(lambda: len(world.ops) == 2, 'the leave')
+    await until(lambda: len(world.ops) > before, 'the leave')
     await settle()
-    assert limiter.is_ratelimited() and [op[1] for op in world.ops] == [A, None]
+    assert limiter.is_ratelimited() and [op[1] for op in world.ops[before:]] == [None]
     assert len(world.errors) == 1 and 'Disconnected from voice... Reconnecting.' in world.errors[0]
     world.errors.clear()
     return limiter
@@ -712,6 +721,41 @@ async def test_a_reconnecting_call_waits_for_the_send_limit_outside_of_its_timeo
     assert [op[1] for op in world.ops] == [A, None, A]  # After a timeout, it would leave once more.
 
 
+@MUTED
+@pytest.mark.asyncio
+async def test_a_reconnecting_call_that_waits_for_the_send_limit_stays_deafened(world, mute, deaf):
+    """By the time it may join, Discord has confirmed the leave, and the guild no longer knows how the bot was."""
+    client = world.client()
+    voice = await world.joined(client, cls=VoiceClient)
+    await mutes(world, voice, mute, deaf)
+    limiter = await left(world, client)
+    await world.connection().seen()
+    assert voice.guild.me.voice is None
+    limiter.remaining = limiter.max
+    await world.back(voice)
+    assert world.ops[-1] == (GUILD, A, mute, deaf)
+
+
+@MUTED
+@pytest.mark.asyncio
+async def test_a_reconnecting_call_that_tries_again_stays_deafened(world, mute, deaf):
+    """Discord doesn't answer the first two joins."""
+    client = world.client()
+    voice = await world.joined(client, cls=VoiceClient)
+    await mutes(world, voice, mute, deaf)
+    joins = len(world.ops)
+    world.answers = False
+    world.links[-1].end(4006)
+    for tries in (1, 2):
+        await until(lambda: len([op for op in world.ops[joins:] if op[1] == A]) == tries, 'the next join')
+        await settle()
+        clock.skip(30)
+    world.answers = True
+    await world.back(voice)
+    assert [op for op in world.ops[joins:] if op[1] == A] == [(GUILD, A, mute, deaf)] * 3
+    world.errors.clear()
+
+
 @pytest.mark.asyncio
 async def test_a_new_session_while_a_reconnecting_call_waits_for_the_send_limit(world):
     client = world.client()
@@ -724,7 +768,7 @@ async def test_a_new_session_while_a_reconnecting_call_waits_for_the_send_limit(
 
 @pytest.mark.asyncio
 async def test_a_reconnecting_call_whose_leave_could_not_be_sent_leaves_again(world):
-    """The gateway connection breaks, too, and the session goes on. Joining the same channel again would bring no voice server."""
+    """The gateway connection breaks, too, and the session goes on. Another join alone would bring no voice server."""
     client = world.client()
     voice = await world.joined(client, cls=VoiceClient, timeout=5)
     ws = client.ws

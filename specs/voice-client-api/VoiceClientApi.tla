@@ -450,7 +450,8 @@ NewServer(c) ==
        \/ /\ s.k[c].st \notin {"gotV", "both", "disc"} /\ Quiet(s) /\ ~Outlasts(c)
           /\ s' = OwnDisconnect(s, c, "ok")
 
-\* The runner sleeps, then leaves and joins again. Before the join it waits until it may send (hold).
+\* The runner sleeps, then leaves and joins again. The model has no send limit. hold keeps this join from failing while the
+\* gateway is away. The code tries it and fails, then leaves again.
 Reconnects(c) ==
     /\ s.k[c].drv = "lost" /\ s.gw # "away"
     /\ LET now == Leave(s, c, TRUE)

@@ -785,6 +785,13 @@ class VoiceConnectionState:
         if not self._runner:
             self._runner = self.voice_client.loop.create_task(self._poll_voice_ws(reconnect), name='Voice websocket poller')
 
+    def _remember_flags(self) -> None:
+        """Keep how we're muted and deafened. The guild only knows it until it hears that we left."""
+        voice_state = self.self_voice_state
+        if voice_state is not None:
+            self.self_deaf = voice_state.self_deaf
+            self.self_mute = voice_state.self_mute
+
     def session_lost(self) -> None:
         """The gateway session was replaced, and Discord took us out of voice with the old one."""
         self._out_of_voice = self._awaits_guild = True
@@ -798,10 +805,7 @@ class VoiceConnectionState:
             self._wake_waiters()
             return
 
-        voice_state = self.self_voice_state  # Our channel still belongs to the guild of the old session.
-        if voice_state is not None:
-            self.self_deaf = voice_state.self_deaf
-            self.self_mute = voice_state.self_mute
+        self._remember_flags()  # Our channel still belongs to the guild of the old session.
 
         previous = [task for task in (self._connector, self._runner) if task is not None and not task.done()]
         ws = self._let_go(ConnectionFlowState.disconnected)
@@ -917,8 +921,8 @@ class VoiceConnectionState:
                 self.ip = MISSING
                 self.port = MISSING
 
-                # Skip this part if the client isn't registered anymore, because then it won't be told. Discord only confirms a
-                # leave if we're in voice.
+                # Skip this part if the client isn't registered anymore, because then it won't be told. Discord only
+                # confirms a leave if we're in voice.
                 if (
                     wait
                     and not self._out_of_voice
@@ -1109,8 +1113,8 @@ class VoiceConnectionState:
             if self._awaits_guild:
                 await self._wait_until(lambda: self._closed or not self._awaits_guild)
             elif self._gateway_is_away() or self.voice_client._state._is_gateway_ratelimited(self.guild.id):
-                # Nothing tells us when it's back. If we send too much, a join has to wait. With many calls, that can be longer
-                # than the timeout for connecting, and trying again sends even more.
+                # Nothing tells us when it's back. If we send too much, a join has to wait. With many calls, that can be
+                # longer than the timeout for connecting, and trying again sends even more.
                 await asyncio.sleep(0.5)
             else:
                 return
@@ -1242,10 +1246,11 @@ class VoiceConnectionState:
             _log.info('Reconnecting to voice in %.2fs.', retry)
             await asyncio.sleep(retry)
             await self._wait_for_gateway()
+            self._remember_flags()
             await self.disconnect(cleanup=False)
             if not self._gateway_is_away():
-                # The leave may have been the last that we may send for now. But if the gateway is gone, the leave may be lost. The
-                # join fails as well then, and we try both again. A join alone would bring no voice server.
+                # The leave may have been the last that we may send for now. But if the gateway is gone, the leave may be
+                # lost. The join fails as well then, and we try both again. A join alone would bring no voice server.
                 await self._wait_for_gateway()
             try:
                 await self._connect(
