@@ -583,7 +583,8 @@ class Guild(Hashable):
             # if we're here then we're getting added into the cache
             after = VoiceState(data=data, channel=channel)
             before = VoiceState(data=data, channel=None)
-            self._voice_states[user_id] = after
+            if channel is not None:
+                self._voice_states[user_id] = after
 
         member = self.get_member(user_id)
         if member is None:
