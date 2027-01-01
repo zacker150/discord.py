@@ -55,7 +55,7 @@ from .utils import MISSING, _get_as_snowflake
 from .errors import ClientException, ConnectionClosed
 from .object import Object
 from .backoff import ExponentialBackoff
-from .gateway import DiscordVoiceWebSocket
+from .gateway import DiscordVoiceWebSocket, before_write
 
 if TYPE_CHECKING:
     from . import abc
@@ -319,6 +319,8 @@ class VoiceConnectionState:
     _connected_at: float = 0.0
     # The gateway session was replaced, and we haven't asked to join again yet.
     _out_of_voice: bool = False
+    # Discord may have got a request to join from us in this gateway session. Otherwise it ignores a leave.
+    _asked_to_join: bool = False
     # Until new_session(), which follows session_lost() once Discord has sent the guild.
     _awaits_guild: bool = False
     # A connect() is waiting for the connection.
@@ -799,6 +801,7 @@ class VoiceConnectionState:
     def session_lost(self) -> None:
         """The gateway session was replaced, and Discord took us out of voice with the old one."""
         self._out_of_voice = self._awaits_guild = True
+        self._asked_to_join = False
         # What Discord still owed us in the old session won't come any more. Without a session ID, the next join counts the
         # events anew.
         self.session_id = None
@@ -916,7 +919,7 @@ class VoiceConnectionState:
                 # confirms a leave if we're in voice.
                 if (
                     wait
-                    and not self._out_of_voice
+                    and self._asked_to_join
                     and self._can_wait_for_events()
                     and self.guild.voice_client is self.voice_client
                 ):
@@ -1021,7 +1024,8 @@ class VoiceConnectionState:
                 self._update_voice_channel(channel.id)
             else:
                 # Discord answers as it does when somebody else moves us, so that's how we follow. Until then we stay
-                # connected.
+                # connected. If our own join still waits for its turn to be sent, this comes after it, and would join for us.
+                self._asked_to_join = True
                 try:
                     # If we send too much, the request waits for up to a minute before it goes out.
                     async with time_limit(timeout):
@@ -1113,11 +1117,20 @@ class VoiceConnectionState:
         self._out_of_voice = False
         self.state = ConnectionFlowState.set_guild_voice_state
         channel = self.voice_client.channel
+
+        def written() -> None:
+            self._asked_to_join = True
+
+        # If we send too much, it can take a minute until it goes out, and the timeout for connecting can come first.
+        before_write.set(written)
         try:
             await channel.guild.change_voice_state(channel=channel, self_deaf=self_deaf, self_mute=self_mute)
         except Exception:
             self._events.join_failed()
             raise
+        finally:
+            before_write.set(None)
+        written()  # In case something else has sent it.
 
     def _gateway_is_away(self) -> bool:
         return self.voice_client._state._is_gateway_away(self.guild.id)
@@ -1148,7 +1161,7 @@ class VoiceConnectionState:
         self.state = ConnectionFlowState.disconnected
         # Discord has handled our earlier moves by the time it handles the next join.
         self._requested_channel_id = None
-        if self._out_of_voice:
+        if not self._asked_to_join:
             return  # Discord ignores a leave by a session that didn't join.
         # The answer can arrive before sending this returns.
         self._events.ask_to_leave()

@@ -2379,6 +2379,83 @@ async def test_a_move_with_enough_time_waits_for_the_send_limit(timeout):
         await works(discord, vc, B)
 
 
+# --- unsent ---------------------------------------------------------------------
+
+
+@pytest.mark.parametrize('end', ['times out', 'is cancelled', 'is disconnected', 'is disconnected at once'])
+@fake_clock
+async def test_a_join_that_was_never_sent_needs_no_leave(end):
+    """The leave would have to wait for the send limit as well, and nothing would confirm it."""
+    async with Discord() as discord:
+        loop = asyncio.get_running_loop()
+        if end != 'is disconnected at once':
+            discord.use_up_rate_limit()
+        started = loop.time()
+        joining = asyncio.ensure_future(outcome(discord.a.connect(timeout=5)))
+        if end == 'is disconnected at once':
+            await asyncio.sleep(0)  # It's registered, and its task hasn't started.
+        else:
+            await asyncio.sleep(1)
+        if end == 'is cancelled':
+            joining.cancel()
+        elif end.startswith('is disconnected'):
+            await discord.registered.disconnect()
+        error = await joining
+        expected = {'times out': asyncio.TimeoutError, 'is cancelled': asyncio.CancelledError}.get(end, ClientException)
+        assert isinstance(error, expected)
+        assert loop.time() - started == pytest.approx({'times out': 5, 'is disconnected at once': 0}.get(end, 1), abs=0.05)
+        await nothing_left(discord)
+        await asyncio.sleep(120)
+        assert discord.ops == []
+        assert discord.served(await discord.a.connect(timeout=5))
+
+
+@pytest.mark.parametrize('end', ['times out', 'is cancelled', 'is disconnected'])
+@fake_clock
+async def test_a_join_that_is_being_sent_needs_a_leave(end):
+    """Discord may have it already, although sending it hasn't returned yet."""
+    async with Discord() as discord:
+        discord.gates['sent'].clear()
+        joining = asyncio.ensure_future(outcome(discord.a.connect(timeout=5)))
+        await soon(lambda: discord.ops == [A])
+        vc = discord.registered
+        if end == 'times out':
+            await asyncio.sleep(5)
+        elif end == 'is cancelled':
+            joining.cancel()
+        leaving = asyncio.ensure_future(vc.disconnect())
+        await settle()
+        discord.gates['sent'].set()
+        assert await joining is not None
+        await leaving
+        assert discord.ops == [A, None]
+        await nothing_left(discord)
+
+
+@fake_clock
+async def test_a_join_past_the_send_limit_needs_a_leave():
+    """A program can replace what sends it, and then nothing tells the client when its turn has come."""
+    async with Discord() as discord:
+        discord._wait_to_send = AsyncMock(side_effect=lambda data: data)
+        vc = await discord.a.connect(timeout=5)
+        await vc.disconnect()
+        assert discord.ops == [A, None]
+
+
+@fake_clock
+async def test_a_move_behind_a_join_that_was_never_sent_needs_a_leave():
+    """Discord takes the move for a join if it gets nothing before it."""
+    async with Discord() as discord:
+        discord.use_up_rate_limit()
+        joining = asyncio.ensure_future(outcome(discord.a.connect(timeout=5)))
+        await asyncio.sleep(1)
+        moving = asyncio.ensure_future(outcome(discord.registered.move_to(discord.b, timeout=100)))
+        assert isinstance(await joining, asyncio.TimeoutError) and isinstance(await moving, ClientException)
+        await asyncio.sleep(120)
+        assert discord.ops[-1:] in ([None], [])
+        await nothing_left(discord)
+
+
 # --- Other orders and errors ----------------------------------------------------
 
 
