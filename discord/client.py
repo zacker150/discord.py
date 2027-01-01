@@ -342,7 +342,9 @@ class Client:
     max_ratelimit_timeout: Optional[:class:`float`]
         The maximum number of seconds to wait when a non-global rate limit is encountered.
         If a request requires sleeping for more than the seconds passed in, then
-        :exc:`~discord.RateLimited` will be raised. By default, there is no timeout limit.
+        :exc:`~discord.RateLimited` will be raised. If the connection was lost in an
+        earlier try of the same request, that error is raised instead, since Discord may have
+        carried it out. By default, there is no timeout limit.
         In order to prevent misuse and unnecessary bans, the minimum value this can be
         set to is ``30.0`` seconds.
 

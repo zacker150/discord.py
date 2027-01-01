@@ -30,6 +30,7 @@ import itertools
 import logging
 import math
 import sys
+import time
 import weakref
 from typing import (
     Any,
@@ -140,8 +141,9 @@ async def json_or_text(response: aiohttp.ClientResponse) -> Union[Dict[str, Any]
     return text
 
 
-# How long a message that lost its reply can be sent again with the same nonce. Discord remembers a nonce for "the past few
-# minutes". That was measured: it did after 300 seconds, and no longer after 420. A minute is for the way to Discord.
+# How long after its first try a message can be sent again with the same nonce. A try that isn't done by then is given up.
+# Discord remembers a nonce for "the past few minutes". That was measured: it did after 300 seconds, and no longer after 420.
+# The difference is for what is still on its way to Discord when the try is given up.
 NONCE_SECONDS: float = 240.0
 
 
@@ -729,7 +731,7 @@ def _opening_of(session: aiohttp.ClientSession) -> Optional[_Opening]:
 class _RatelimitToken:
     """What one request holds while it uses a :class:`Ratelimit`."""
 
-    __slots__ = ('_ratelimit', '_opening', '_place', '_is_held', 'sent', 'is_unused', 'doubt', 'doubt_since')
+    __slots__ = ('_ratelimit', '_opening', '_place', '_is_held', 'sent', 'sent_at', 'is_unused', 'doubt', '_doubt_since')
 
     _numbers: ClassVar[Iterator[int]] = itertools.count()
 
@@ -740,15 +742,21 @@ class _RatelimitToken:
         self._place: Tuple[int, int] = (0, next(self._numbers))
         self._is_held: bool = False
         self.sent: float = 0.0
+        self.sent_at: float = 0.0  # the same as the time of day
         self.is_unused: bool = False
         # The first error that leaves open whether Discord handled the request, and when that one was sent. Whoever can't
         # wait for another try gets this error, since RateLimited would mean that nothing was sent.
         self.doubt: Optional[Exception] = None
-        self.doubt_since: float = 0.0
+        self._doubt_since: Tuple[float, float] = (0.0, 0.0)
 
     def doubts(self, error: Exception) -> None:
         if self.doubt is None:
-            self.doubt, self.doubt_since = error, self.sent
+            self.doubt, self._doubt_since = error, (self.sent, self.sent_at)
+
+    def seconds_in_doubt(self) -> float:
+        # On Linux and macOS the clock of the event loop stands still while the computer sleeps. The time of day can be set back.
+        sent, sent_at = self._doubt_since
+        return max(self.ratelimit._loop.time() - sent, time.time() - sent_at)
 
     @property
     def ratelimit(self) -> Ratelimit:
@@ -997,9 +1005,18 @@ class HTTPClient:
                 # It can have been closed since the last wait ended
                 opening.check()
 
-                if has_key and token.doubt is not None and loop.time() - token.doubt_since > NONCE_SECONDS:
-                    # Discord may have forgotten the key by now, and would post the message again
-                    raise token.doubt
+                if has_key and token.doubt is not None:
+                    # Discord forgets the key after a while, and would post the message again. This try has to end before that.
+                    seconds_left = NONCE_SECONDS - token.seconds_in_doubt()
+                    if seconds_left <= 0:
+                        raise token.doubt
+                    usual = self.__session.timeout
+                    kwargs['timeout'] = aiohttp.ClientTimeout(
+                        total=seconds_left,
+                        connect=usual.connect,
+                        sock_read=usual.sock_read,
+                        sock_connect=usual.sock_connect,
+                    )
 
                 if files:
                     for f in files:
@@ -1012,7 +1029,7 @@ class HTTPClient:
                         form_data.add_field(**params)
                     kwargs['data'] = form_data
 
-                token.sent, token.is_unused = loop.time(), False
+                token.sent, token.sent_at, token.is_unused = loop.time(), time.time(), False
                 try:
                     async with self.__session.request(method, url, **kwargs) as response:
                         _log.debug('%s %s with %s has returned %s', method, url, kwargs.get('data'), response.status)
@@ -1172,6 +1189,11 @@ class HTTPClient:
                             raise DiscordServerError(response, data)
                         else:
                             raise HTTPException(response, data)
+
+                except asyncio.TimeoutError:
+                    if has_key and token.doubt is not None:
+                        raise token.doubt
+                    raise
 
                 # The reply is lost. Discord may have handled the request, so only repeat it if that does no harm. These two
                 # numbers are the exception: a connection reset on macOS, and on Windows with a SelectorEventLoop.
