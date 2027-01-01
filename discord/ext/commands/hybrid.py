@@ -554,6 +554,14 @@ class HybridAppCommand(discord.app_commands.Command[CogT, P, T]):
         return value
 
 
+def _get_running(
+    command: Union[HybridCommand[Any, ..., Any], HybridGroup[Any, ..., Any]], ctx: Context[Any]
+) -> Optional[HybridAppCommand[Any, ..., Any]]:
+    """The app command that somebody used to run this command. Command.update can have taken it away from the command."""
+    running = ctx.interaction and ctx.interaction.command
+    return running if isinstance(running, HybridAppCommand) and running.wrapped is command else None
+
+
 class HybridCommand(Command[CogT, P, T]):
     r"""A class that is both an application command and a regular text command.
 
@@ -619,17 +627,19 @@ class HybridCommand(Command[CogT, P, T]):
         if not self.enabled:
             raise DisabledCommand(f'{self.name} command is disabled')
 
-        if ctx.interaction is not None and self.app_command:
-            return await self.app_command._check_can_run(ctx.interaction)
+        app_command = _get_running(self, ctx) or self.app_command
+        if ctx.interaction is not None and app_command:
+            return await app_command._check_can_run(ctx.interaction)
         else:
             return await super().can_run(ctx)
 
     async def _parse_arguments(self, ctx: Context[BotT]) -> None:
         interaction = ctx.interaction
+        app_command = _get_running(self, ctx) or self.app_command
         if interaction is None:
             return await super()._parse_arguments(ctx)
-        elif self.app_command:
-            ctx.kwargs = await self.app_command._transform_arguments(interaction, interaction.namespace)
+        elif app_command:
+            ctx.kwargs = await app_command._transform_arguments(interaction, interaction.namespace)
 
     def _apply_update(self, kwargs: Mapping[str, Any]) -> None:
         old = self.app_command
@@ -802,7 +812,7 @@ class HybridGroup(Group[CogT, P, T]):
             fallback.binding = value
 
     async def can_run(self, ctx: Context[BotT], /) -> bool:
-        fallback = self._fallback_command
+        fallback = _get_running(self, ctx) or self._fallback_command
         if ctx.interaction is not None and fallback:
             return await fallback._check_can_run(ctx.interaction)
         else:
@@ -810,7 +820,7 @@ class HybridGroup(Group[CogT, P, T]):
 
     async def _parse_arguments(self, ctx: Context[BotT]) -> None:
         interaction = ctx.interaction
-        fallback = self._fallback_command
+        fallback = _get_running(self, ctx) or self._fallback_command
         if interaction is not None and fallback:
             ctx.kwargs = await fallback._transform_arguments(interaction, interaction.namespace)
         else:

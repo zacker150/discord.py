@@ -250,3 +250,75 @@ async def test_slash_command_keeps_its_checks_and_arguments(kind):
             await discord.replied('hello')
             await use(discord, 2)
             await discord.replied('CheckFailure 2')
+
+
+@pytest.mark.parametrize(
+    'kind, change, during_a_use',
+    [
+        ('command', {'with_app_command': False}, False),
+        ('command', {'with_app_command': False}, True),
+        ('command', {'description': 'new'}, False),
+        ('command', {'description': 'new'}, True),
+        ('group', {'fallback': None}, True),
+        ('group', {'with_app_command': False}, False),
+        ('group', {'with_app_command': False}, True),
+    ],
+)
+@pytest.mark.asyncio
+async def test_slash_use_of_an_updated_command(kind, change, during_a_use):
+    """Discord has the slash command until the next sync, so people can still use it."""
+    users = []
+    bot = Bot()
+
+    def slash_check(interaction):
+        users.append(interaction.user.id)
+        return interaction.user.id == 1
+
+    def text_check(ctx):
+        if during_a_use:
+            command.update(**change)
+        return True
+
+    async def callback(ctx, text: str = 'nothing'):
+        await ctx.send(text)
+
+    if kind == 'group':
+        command = bot.hybrid_group(name='work', fallback='get')(callback)
+        slash = command.app_command.get_command('get')
+    else:
+        command = bot.hybrid_command(name='work')(callback)
+        slash = command.app_command
+    slash.add_check(slash_check)
+    command.add_check(text_check)
+    async with discord_with(bot) as (discord,):
+        if not during_a_use:
+            command.update(**change)
+        discord.slash(slash.qualified_name, 1, text='hello')
+        await discord.replied('hello')
+        if not during_a_use:
+            discord.slash(slash.qualified_name, 2, text='hello')
+            await discord.replied('CheckFailure 2')
+            assert users == [1, 2]
+
+
+@pytest.mark.parametrize('kind', ['command', 'group'])
+@pytest.mark.asyncio
+async def test_checks_of_another_command_during_a_slash_use(kind):
+    """A help command asks which other commands the user can run. That must not run the checks of the running one."""
+    bot = Bot()
+
+    async def callback(ctx):
+        ...
+
+    other = (bot.hybrid_group if kind == 'group' else bot.hybrid_command)(name='other')(callback)
+    other.add_check(lambda ctx: False)
+    other.update(with_app_command=False)
+
+    @bot.hybrid_command()
+    async def work(ctx):
+        await ctx.send(f'{await work.can_run(ctx)} {await other.can_run(ctx)}')
+
+    async with discord_with(bot) as (discord,):
+        for kind in ('text', 'slash'):
+            discord.invoke(kind, 'work', 1)
+            await discord.replied('True False')
