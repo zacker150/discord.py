@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+
 import pytest
 
 import discord
@@ -9,6 +11,8 @@ from discord import app_commands
 from discord.ext import commands
 
 from extension_files import GUILD, bot, cancel, ext, gates, make_bot, names, outcome, registered, slash_command  # noqa: F401
+from fakes.clock import settle, wall
+from limits_application import BOT, Application, World
 
 pytestmark = pytest.mark.asyncio
 
@@ -712,3 +716,119 @@ async def test_add_cog_and_remove_cog_with_the_same_guild_arguments(bot):
             await bot.add_cog(cls(), **kwargs)
             await bot.remove_cog(cls.__cog_name__, **kwargs)
             assert registered(bot) == {} and not bot.tree.get_commands(guild=other)
+
+
+# ---- uses of commands while a cog is added or removed
+
+
+@contextlib.asynccontextmanager
+async def connected():
+    """A bot that gets messages and interactions."""
+    world = World()
+    app = Application(commands.Bot(**BOT), 900, world)
+    with wall(world.local):
+        async with app.connected(memory=True):
+            yield app
+
+
+def checking_cog(name, log, gates, once):
+    """A cog with a check for all commands of the bot. The check waits if the test holds it."""
+
+    class Checks(commands.Cog, name=name):
+        pass
+
+    async def check(self, ctx):
+        log.append(name)
+        if name in gates.hold:
+            await gates.wait(name)
+        return True
+
+    setattr(Checks, 'bot_check_once' if once else 'bot_check', check)
+    return Checks()
+
+
+@pytest.mark.parametrize('once', [False, True], ids=['bot_check', 'bot_check_once'])
+@pytest.mark.parametrize('kind', ['text', 'slash'])
+@pytest.mark.parametrize('gone', ['first', 'second', 'replaced'])
+async def test_removing_a_check_skips_no_check_of_a_running_use(gates, gone, kind, once):
+    """The first check began when all three were there, so this use needs them all. Later uses need those that are left."""
+    async with connected() as app:
+        bot, log = app.bot, []
+        gates.hold = {'first'}
+        for name in ('first', 'second', 'third'):
+            await bot.add_cog(checking_cog(name, log, gates, once))
+
+        @bot.hybrid_command()
+        async def echo(ctx):
+            log.append('echo')
+
+        app.register()
+        app.invoke(kind, 'echo', 1)
+        await gates.until('first')
+        if gone == 'replaced':
+            await bot.add_cog(checking_cog('second', log, gates, once), override=True)
+        else:
+            await bot.remove_cog(gone)
+        gates.release('first')
+        await settle()
+        assert log == ['first', 'second', 'third', 'echo']
+
+        log.clear()
+        app.invoke(kind, 'echo', 1)
+        await settle()
+        left = [name for name in ('first', 'second', 'third') if name != gone]
+        assert log == (['first', 'third', 'second'] if gone == 'replaced' else left) + ['echo']
+
+
+@pytest.mark.parametrize('kind', ['text', 'slash'])
+async def test_each_list_of_checks_counts_from_its_first_check(gates, kind):
+    """Checks that run once are a list of their own. A cog that goes while they run takes its check in the other list along."""
+    async with connected() as app:
+        bot, log = app.bot, []
+        gates.hold = {'once', 'second'}
+        for name, once in (('once', True), ('first', False), ('second', False), ('third', False)):
+            await bot.add_cog(checking_cog(name, log, gates, once))
+
+        @bot.hybrid_command()
+        async def echo(ctx):
+            log.append('echo')
+
+        app.register()
+        app.invoke(kind, 'echo', 1)
+        await gates.until('once')
+        await bot.remove_cog('first')
+        gates.release('once')
+        await gates.until('second')
+        await bot.remove_cog('third')
+        gates.release('second')
+        await settle()
+        assert log == ['once', 'second', 'third', 'echo']
+
+
+async def test_removing_a_check_of_the_bot_skips_no_check(gates):
+    """A check can also remove itself."""
+    async with connected() as app:
+        bot, log = app.bot, []
+
+        @bot.check
+        def once(ctx):
+            log.append('once')
+            bot.remove_check(once)
+            return True
+
+        @bot.check
+        def refuses(ctx):
+            log.append('refuses')
+            return False
+
+        @bot.command()
+        async def echo(ctx):
+            log.append('echo')
+
+        @bot.event
+        async def on_command_error(ctx, error):
+            log.append(type(error).__name__)
+
+        app.invoke('text', 'echo', 1)
+        await settle()
+        assert log == ['once', 'refuses', 'CheckFailure']

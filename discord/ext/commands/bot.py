@@ -609,6 +609,9 @@ class BotBase(GroupMixin[None]):
         This function is idempotent and will not raise an exception
         if the function is not in the global checks.
 
+        If a use of a command is going through these checks at the moment, then
+        the removed one can still run for it.
+
         .. versionchanged:: 2.0
 
             ``func`` parameter is now positional-only.
@@ -676,7 +679,8 @@ class BotBase(GroupMixin[None]):
         if len(data) == 0:
             return True
 
-        return await discord.utils.async_all(f(ctx) for f in data)  # type: ignore
+        # A check can be removed while another one runs, for example with its cog, and none may be skipped because of that
+        return await discord.utils.async_all(f(ctx) for f in tuple(data))  # type: ignore
 
     async def is_owner(self, user: User, /) -> bool:
         """|coro|

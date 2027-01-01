@@ -7,7 +7,8 @@ This folder checks that machinery with TLA+ and its model checker TLC, which tri
 Code covered:
 
 - `discord/ext/commands/bot.py`: `load_extension`, `unload_extension`, `reload_extension`,
-  `_load_from_module_spec`, `_remove_module_references`, `_call_module_finalizers`, `add_cog`, `remove_cog`.
+  `_load_from_module_spec`, `_remove_module_references`, `_call_module_finalizers`, `add_cog`, `remove_cog`, and `can_run`,
+  which runs the checks for all commands.
 - `discord/ext/commands/cog.py`: `Cog._inject`, `Cog._eject`, and the hooks `cog_load` and `cog_unload`.
 - `discord/app_commands/tree.py`: `add_command`, `remove_command`, `_remove_with_module`.
 - `discord/ext/commands/hybrid.py`: how a hybrid command and its slash half belong together.
@@ -22,7 +23,7 @@ Code covered:
 
 ## Result
 
-The original library, commit 6a4a72e4, has 17 bugs here. All were reproduced with the real library. All of them are
+The original library, commit 6a4a72e4, has 18 bugs here. All were reproduced with the real library. All of them are
 fixed.
 
 ## What is modeled
@@ -37,7 +38,9 @@ returning.
   command, slash commands (global, for one guild, and the group of a `GroupCog`), listener and bot-wide check. The main
   program may own a slash command with a clashing name, and may turn the slash half of the hybrid command off with
   `update(with_app_command=False)`. Then the command has none, but the bot keeps the one that was registered. Any other
-  `Command.update` changes that one in place. The model leaves out extensions and modules.
+  `Command.update` changes that one in place. In the configs about uses, somebody uses a command of the main program
+  meanwhile: each check for all commands runs, one after the other, and then the callback. Each of them may wait. The model
+  leaves out extensions and modules.
 - `ExtensionLifecycle.tla`: load, unload, reload and `close`, with `bot.extensions`, `sys.modules` and one submodule per
   extension. A cog is only "registered" or "not registered". Each extension has a command group at module level. A
   decorator adds one subcommand to it, and `setup` adds another one. Extension `A` has two cogs. `B` replaces one of them with
@@ -58,13 +61,16 @@ The constant `Fixed` lists the bugs that count as fixed. With an empty set the m
 | `LastSuccessWins` | Ext | An extension is what the last successful operation left. A failure changes nothing, unless a hook also fails in the roll-back. A cancelled reload leaves the extension unloaded |
 | `GroupsIntact` | Ext | The command groups of a loaded extension have their subcommands |
 | `OwnCode` | Ext | A module and its `setup` use the submodule of their own version |
+| `RegisteredChecksRun` | Cog | A use of a command gets past no check for all commands that the bot had all the time |
+| `RemovedChecksRun` | Cog | Nor past one that was removed after the first check of its list had begun |
 | `CancelIsRaised` | both | A task that was cancelled ends as cancelled |
 | `EveryoneFinishes` | both | Every operation ends, even if a hook of another task never returns |
+| `UsesEnd` | Cog | Every use of a command ends |
 | `CancelEnds` | Ext | A cancelled operation ends, if only `setup` and `cog_load` can hang |
 | `SecondCancelEnds` | Ext | An operation that was cancelled twice ends, no matter which hooks hang |
 
-The last three are liveness properties. They assume that a started task gets to run, and that every hook ends in the end,
-except those of the task named by `Hang`. `HangIn` says which of its hooks may never return.
+The last four are liveness properties. They assume that a started task gets to run, and that every hook, check and callback
+ends in the end, except the hooks of the task named by `Hang`. `HangIn` says which of its hooks may never return.
 
 
 ## Bugs
@@ -78,6 +84,7 @@ without its fix.
 | `RollbackNewCode` | The roll-back runs the old `setup` with the new, broken submodule. The extension is lost | A failed reload, if `setup` itself imports a submodule | `bot.py` 1148-1152 | high | `OwnCode` | `ExtRollbackNewCode` |
 | `InjectNoUndo` | Commands, listeners and the bot-wide check of a failed cog stay. The check can block every command | A slash command of the cog has a name that is taken | `cog.py` 709-751, `bot.py` 262 | high | `AllOrNothing`, `HooksPaired` | `CogInjectNoUndo` |
 | `RemoveByName` | Cleaning up a hybrid command deletes a slash command of another cog | A hybrid command fails to load because its name or alias is taken | `bot.py` 273-287 | high | `OthersUntouched` | `CogRemoveByName` |
+| `LiveChecks` | A use of a command skips a check that the bot still has, often one for permissions | A check for all commands is removed while it or an earlier one runs, for example with its cog. Or it removes itself | `bot.py` 500 | high | `RegisteredChecksRun` | `CogLiveChecks` |
 | `GroupNotRemoved` | `remove_cog` looks for the slash group under the cog's name. The group stays, and a command with the cog's name is deleted | The group's name differs from the cog's, which is the default, or the group is for a guild | `bot.py` 892-898 | medium | `AllOrNothing` | `CogGroupNotRemoved` |
 | `GroupEmptied` | Command groups of the extension come back without their subcommands, as text and as slash commands | A failed reload, if decorators at module level add the subcommands | `bot.py` 922 | medium | `GroupsIntact` | `ExtGroupEmptied` |
 | `CancelLoad` | Cogs, listeners and the module stay, but the extension isn't listed | A load or reload is cancelled in `setup` or `cog_load`, for example by a timeout | `bot.py` 974 | medium | `AllOrNothing` | `ExtCancelLoad` |
@@ -94,7 +101,7 @@ without its fix.
 
 ## Fixes
 
-Four mechanisms fix all of the bugs. The models check the library with all of them, and other designs that don't work.
+Five mechanisms fix all of the bugs. The models check the library with all of them, and other designs that don't work.
 
 | Mechanism | What it does | Fixes |
 |---|---|---|
@@ -102,6 +109,7 @@ Four mechanisms fix all of the bugs. The models check the library with all of th
 | Clean-up runs to the end | Each step runs even if the one before it failed or was cancelled. Then the cancellation is raised, or else the first error. A second cancellation also ends the hooks that are left. If the old `setup` fails in a roll-back, its error is raised | `CancelLoad`, `CancelUnload`, `RollbackRemnants` |
 | Names have an owner | A name that is being worked on is refused to others. A module belongs to the nearest extension that contains it. A cog is removed only if it still has the name | `Overlap`, `AddCogRace`, `StaleSnapshot`, `NestedStrip` |
 | The old version stays usable | A failed load or reload restores `sys.modules`, and a roll-back does so before the old `setup` runs. After `setup`, the roll-back puts back the subcommands that `setup` didn't add | `RollbackNewCode`, `SubmodulesKept`, `GroupEmptied` |
+| A use has its own copy of each list of checks | It is made when the first check of that list begins | `LiveChecks` |
 
 `Command.update` changes the slash half of a hybrid command in place. Only `with_app_command=False` takes it away from the
 command, and then the bot still has it. If it is turned on again, the command gets a new one, which the bot doesn't have.
@@ -129,8 +137,17 @@ But `setup` doesn't bring back what decorators had added. So the roll-back remem
 - If `setup` used the name of a subcommand for a new object, the new one stays, and the old one doesn't come back.
 - If putting back raises, the roll-back has failed, and the extension is unloaded.
 
+`can_run` goes through a copy of a list of checks, as `dispatch` does with the listeners. A check that is removed while a use
+of a command is in its checks still runs for that use. `CogSkippedCheck.cfg` shows why it isn't skipped: a reload removes the
+check of a cog and adds the one of the new version at the end of the list. A use that began before that would run neither.
+
 ## What users notice
 
+- The bot has two lists of checks for all commands. Those of `check_once` and `bot_check_once` run first, and then those of
+  `check` and `bot_check`. A use of a command runs all checks that a list had when the first one of that list began, also
+  those that are removed meanwhile, for example with their cog. So a check can run after `cog_unload` of its cog was called.
+  A check that is added meanwhile counts for the next use. But if a check of the second list is removed while the first list
+  runs, then it doesn't run.
 - A slash command that somebody else registered stays if a cog or hybrid command with the same name fails to load or is removed.
 - A command that was renamed while it was registered, by `Command.update` or by setting `name`, is removed with its cog or
   extension. Before, it stayed under its old name. An overridden `remove_command` is called with each name that it is
@@ -215,7 +232,8 @@ These stay with all fixes. "As before" means as in the original library.
 - If someone else calls `add_cog` with a cog of an extension while that extension unloads, the cog can stay.
 - If `setup` starts `add_cog` in a task of its own and fails, that task goes on after the clean-up.
 - A slash command that `override=True` replaced doesn't come back if the new cog fails to load.
-
+- While a cog with a check for all commands is reloaded, there is a time without that check: from the removal of the old cog to
+  the end of `cog_load` of the new one. A command that is used then doesn't run it, as before.
 
 ## Configs
 
@@ -223,26 +241,29 @@ These stay with all fixes. "As before" means as in the original library.
 
 | Config | Expected | Distinct states | Time |
 |---|---|---|---|
-| `CogHang` | no error | 135,797 | 15 s |
-| `CogMoreFaults` | no error | 177,156 | 26 s |
-| `CogRegistration` | no error | 135,797 | 19 s |
+| `CogHang` | no error | 137,213 | 23 s |
+| `CogMoreFaults` | no error | 178,572 | 35 s |
+| `CogRegistration` | no error | 137,213 | 31 s |
 | `ExtHangSetup` | no error | 124,844 | 33 s |
 | `ExtHang` | no error | 124,844 | 26 s |
 | `ExtThreeTasks` | no error | 191,694 | 43 s |
 | `ExtWait` | no error | 63,854 | 12 s |
 | `ExtensionLifecycle` | no error | 190,810 | 33 s |
-| `CogAddCogRace` | `AllOrNothing` | 40,521 | 8 s |
-| `CogAsWritten` | `AllOrNothing` | 5,589 | 3 s |
-| `CogGroupLeak` | `AllOrNothing` | 5,599 | 4 s |
-| `CogGroupNotRemoved` | `AllOrNothing` | 18,540 | 7 s |
-| `CogHangWait` | `EveryoneFinishes` | 17,758 | 5 s |
-| `CogHooksPaired` | `HooksPaired` | 11,981 | 5 s |
-| `CogInjectNoUndo` | `AllOrNothing` | 12,022 | 5 s |
-| `CogRemoveByName` | `OthersUntouched` | 8,831 | 4 s |
-| `CogStickyGuild` | `AllOrNothing` | 18,627 | 7 s |
-| `CogSuccessLasts` | `SuccessLasts` | 40,521 | 9 s |
-| `CogSwallowedCancel` | `CancelIsRaised` | 18,336 | 6 s |
-| `CogUpdate` | `AllOrNothing` | 42,808 | 9 s |
+| `CogUses` | no error | 348,030 | 38 s |
+| `CogAddCogRace` | `AllOrNothing` | 40,548 | 9 s |
+| `CogAsWritten` | `AllOrNothing` | 5,589 | 4 s |
+| `CogGroupLeak` | `AllOrNothing` | 5,595 | 4 s |
+| `CogGroupNotRemoved` | `AllOrNothing` | 18,607 | 5 s |
+| `CogHangWait` | `EveryoneFinishes` | 9,361 | 7 s |
+| `CogHooksPaired` | `HooksPaired` | 12,088 | 10 s |
+| `CogInjectNoUndo` | `AllOrNothing` | 12,062 | 7 s |
+| `CogLiveChecks` | `RegisteredChecksRun` | 222,405 | 7 s |
+| `CogRemoveByName` | `OthersUntouched` | 8,831 | 6 s |
+| `CogSkippedCheck` | `RemovedChecksRun` | 221,696 | 14 s |
+| `CogStickyGuild` | `AllOrNothing` | 18,662 | 8 s |
+| `CogSuccessLasts` | `SuccessLasts` | 40,522 | 10 s |
+| `CogSwallowedCancel` | `CancelIsRaised` | 18,429 | 6 s |
+| `CogUpdate` | `AllOrNothing` | 42,882 | 8 s |
 | `ExtAsWritten` | `AllOrNothing` | 413 | 3 s |
 | `ExtCancelIsRaised` | `CancelIsRaised` | 2,937 | 4 s |
 | `ExtCancelLoad` | `AllOrNothing` | 1,380 | 3 s |
@@ -268,7 +289,9 @@ little from run to run, and a lot for those that stop at `EveryoneFinishes`, `Ca
 `setup` and `cog_load` hang. `ExtHangOneCancel`, `ExtHangRollback` and `ExtHangFinish` show the limit and two designs that
 were rejected. `ExtGroupKept` shows a third one: there a reload whose new version fails loses the extension, although no hook
 fails in the roll-back. `CogUpdate` shows a fourth one: there the slash half of a hybrid command outlives its cog, if it was
-turned off before.
+turned off before. `CogSkippedCheck` shows a fifth one: there a use runs neither the old nor the new version of a check.
+
+A use of a command changes nothing that others read, so one use stands for any number of them.
 
 Each task does one operation. No bug in the table needs more than two that overlap. More were compared: three tasks on one
 extension (`ExtThreeTasks`), and in the cog model three tasks with two faults and two cancellations (`CogMoreFaults`).
@@ -309,6 +332,9 @@ The tests cover these parts, which TLC doesn't:
   those during the operation.
 - Modules that were imported before their extension was loaded. A failed load puts them back. The model has none, so there the
   fix only removes submodules.
+- That the bot has two lists of checks for all commands. The model has one, which stands for each of them alone. What
+  happens to the second list while the first one runs is in
+  `test_each_list_of_checks_counts_from_its_first_check`.
 - `GuildArguments`.
 - The parts of a command group: nesting, aliases, slash halves, names that are used twice, and subcommands that belong to
   another extension, except when that extension is unloaded meanwhile (see "Known limits").
