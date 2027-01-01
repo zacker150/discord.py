@@ -480,6 +480,10 @@ Waiting for events:
 - Forget a :meth:`Client.wait_for` when it is over. After a timeout or a cancellation,
   the client kept it, with its ``check`` and everything that the ``check`` refers to,
   until the same event came again.
+- Dispatch events to everybody if an earlier event loop of the client was closed while
+  a task still waited for the event. The first such event raised :exc:`RuntimeError`,
+  and later ones could raise :exc:`asyncio.InvalidStateError`, so the other waiting
+  tasks and the event handlers missed them.
 
 Connecting, reconnecting and closing:
 

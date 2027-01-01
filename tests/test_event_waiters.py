@@ -368,3 +368,64 @@ async def test_wait_across_a_reopening(bot):
     async with bot:
         bot.dispatch('ping', 1)
         assert await ends(waiting) == 1
+
+
+# ClosedLoop, ClosedKept: a wait belongs to an event loop that was closed. asyncio.run() cancels such tasks, loop.close() does not
+
+
+@pytest.mark.parametrize('answer', ['yes', 'error'])
+@pytest.mark.parametrize('closed', ['before', 'after'])
+def test_wait_of_a_closed_loop(closed, answer, caplog):
+    """The loop is closed before or after the client is set up in another one."""
+    bot, asked = Bot(), []
+
+    def check(number):
+        asked.append(number)
+        return 1 / 0 if answer == 'error' else True
+
+    async def first():
+        await bot._async_setup_hook()
+        task = bot.wait(check)
+        await asyncio.sleep(0)
+        return task
+
+    async def second():
+        await bot._async_setup_hook()
+        loop.close()
+        waiting = bot.wait()
+        bot.dispatch('ping', 1)
+        bot.dispatch('ping', 2)
+        assert await ends(waiting) == 1
+
+    loop = asyncio.new_event_loop()
+    old = loop.run_until_complete(first())
+    if closed == 'before':
+        loop.close()
+    asyncio.run(second())
+    assert bot.handled == [1, 2]
+    assert asked == ([] if closed == 'before' else [1])
+    assert not bot._listeners
+    assert not [record for record in caplog.records if record.exc_info]  # Nobody waits for the error either
+    assert not old.done()
+    old._log_destroy_pending = False  # type: ignore # asyncio would log it
+
+
+def test_wait_of_another_open_loop():
+    """It gets its event, as before."""
+    bot = Bot()
+
+    async def first():
+        await bot._async_setup_hook()
+        task = bot.wait()
+        await asyncio.sleep(0)
+        return task
+
+    async def second():
+        await bot._async_setup_hook()
+        bot.dispatch('ping', 1)
+
+    loop = asyncio.new_event_loop()
+    task = loop.run_until_complete(first())
+    asyncio.run(second())
+    assert loop.run_until_complete(ends(task)) == 1
+    loop.close()
