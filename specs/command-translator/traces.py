@@ -71,12 +71,22 @@ def what_happened(old, new):
     if new['client'] != old['client']:
         if new['client'] == 'rest':
             return None
-        return [{'voice': 'close', 'closed': 'close ends', 'open': 'reopen'}[new['client']]]
+        waited = old['waits']
+        steps = {
+            'begun': 'close' if old['client'] == 'open' else 'waiting close again' if waited else 'close again',
+            'voice': 'closing begins',
+            'cancelled': 'closing never runs',
+            'closed': 'close ends',
+            'open': 'reopen',
+        }
+        return [steps[new['client']]]
     for c, (a, b) in enumerate(zip(old['call'], new['call']), 1):
         if b['forClose'] and not a['forClose']:
             return ['await close', c]
         if a['pc'] != b['pc']:
-            return ['hook fails' if fault else 'hook returns', c]
+            if not fault:
+                return ['hook returns', c]
+            return ['hook is cancelled' if b['what'] == 'close' and new['cut'] else 'hook fails', c]
     if new['changes'] > old['changes']:
         return ['group changes']
     for y, (a, b) in enumerate(zip(old['sync'], new['sync']), 1):
@@ -102,7 +112,7 @@ def convert(text):
         if old == new:
             continue
         step = what_happened(old, new)
-        now = view(new, seen, step[1] if step and step[0] == 'hook fails' else None)
+        now = view(new, seen, step[1] if step and step[0] in ('hook fails', 'hook is cancelled') else None)
         # null: no longer there
         changed = {key: now.get(key) for key in {**seen, **now} if seen.get(key) != now.get(key)}
         assert step or not changed, (old, new)

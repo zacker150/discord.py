@@ -724,9 +724,17 @@ Connecting, reconnecting and closing:
 - Finish closing the client if a task that waits for :meth:`Client.close` is cancelled,
   for example by :func:`asyncio.wait_for`. A cleanup that runs while the client closes
   can call :meth:`Client.close`, which returns at once there.
+- Close the client in a :meth:`Client.close` that follows a cancelled one or waits for it. It
+  only raised :exc:`asyncio.CancelledError` again. If everything was cancelled right after
+  the first call, for example at the end of :func:`asyncio.run`, the client stayed
+  connected.
 - Close the client only once if such a cleanup calls :meth:`Client.close` while
   :func:`asyncio.eager_task_factory` is in use. :meth:`Client.is_closed` is ``True`` in it
   there, too.
+- Let the cleanups of :meth:`Client.close` wait for events and dispatch them if the closing
+  follows a cancelled one, or if the event loop of the client is closed, for example in a
+  second :func:`asyncio.run`. These calls raised an :exc:`AttributeError` or a
+  :exc:`RuntimeError`.
 - Finish closing the client if a cleanup raises, for example
   :meth:`Translator.unload() <.app_commands.Translator.unload>`. :meth:`Client.close`
   still raises the error.

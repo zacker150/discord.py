@@ -654,11 +654,8 @@ class AutoShardedClient(Client):
 
         Closes the connection to Discord.
         """
-        if self._closing_task:
-            if self._closing_task is asyncio.current_task():
-                # Called by a cleanup that the closing itself runs, so it can't wait for the end
-                return
-            return await asyncio.shield(self._closing_task)
+        if not await self._must_close():
+            return
 
         async def _close():
             # With asyncio.eager_task_factory the cleanups run before create_task() returns
@@ -682,7 +679,7 @@ class AutoShardedClient(Client):
                         if self.__queue is not MISSING:
                             self.__queue.put_nowait(EventItem(EventType.clean_close, None, None))
 
-        self._closing.start()
+        self._start_closing()
         self._closing_task = asyncio.create_task(_close())
         if self.__locking is not None:
             self.__locking.cancel()
