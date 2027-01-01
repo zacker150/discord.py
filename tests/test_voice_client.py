@@ -2674,6 +2674,30 @@ async def test_a_move_to_a_voice_server_that_does_not_open_the_websocket(comes_b
         await works(discord, vc, B)
 
 
+# --- blocking -------------------------------------------------------------------
+
+
+@fake_clock
+async def test_the_reader_only_gets_sockets_that_do_not_block(monkeypatch):
+    """It may be just about to read from the previous one, and reads from whichever is there. A new one has no packets yet."""
+    timeouts = []
+
+    def publish(connection, sock):
+        connection.__dict__['socket'] = sock
+        if sock:
+            timeouts.append(sock.gettimeout())
+
+    monkeypatch.setattr(
+        VoiceConnectionState, 'socket', property(lambda self: self.__dict__['socket'], publish), raising=False
+    )
+    async with Discord() as discord:
+        vc = await discord.a.connect(timeout=5)
+        await vc.move_to(discord.b, timeout=5)
+        discord.link.end(4006)
+        await soon(lambda: len(discord.links) == 3 and discord.served(vc), 5)
+    assert len(timeouts) >= 2 and set(timeouts) == {0.0}
+
+
 # --- Other orders and errors ----------------------------------------------------
 
 

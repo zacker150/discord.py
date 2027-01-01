@@ -18,6 +18,7 @@ With `Fixed = {}` the model describes the library at commit `6a4a72e4`, which ha
 ## Bugs
 
 All were reproduced on the library at `6a4a72e4`. Line numbers are those of that commit.
+`Blocking` was found later. It was reproduced on Linux with the reader of commit `42bdac57`, which was held up between its two steps.
 
 | Name | What goes wrong | Where | Trigger | Property broken | Config | Severity |
 |---|---|---|---|---|---|---|
@@ -27,6 +28,7 @@ All were reproduced on the library at `6a4a72e4`. Line numbers are those of that
 | `StaleAnswer` | After a move, a second answer of the old voice server is taken for the new server's. The bot may then tell the new server a wrong port. | `voice_state.py:167-175`, `gateway.py:1272` | the first question took over a second to answer, so it was asked twice. The second answer waits in the socket until the next discovery. | `OwnAnswer` | `StaleAnswer` | low: it matters only if the router gives each destination its own port |
 | `StartupReset` | `run()` resets what the first calls already set. A `stop()` before it is lost: the thread never ends. A `resume()` before it is lost: IP discovery gets no answer. | `voice_state.py:136-139` `run` | the new thread gets its first turn only after the connection has failed, or has its socket | `ReaderEnds`, `DiscoveryFinishes` | `StartupReset_Stop`, `StartupReset_Resume` | low: rare |
 | `StopUndone` | After `stop()`, removing the last listener or pausing takes back its wakeup. The thread then waits forever. | `voice_state.py:104-118`, `149-153` | the reader is between two lines while `disconnect()` runs and the extension cleans up | `ReaderEnds` | `StopUndone` | low: a very short moment |
+| `Blocking` | The reader waits in a read from a new socket. The first packet ends that, and isn't lost. If the socket is closed before it gets one, for example because the handshake fails, the thread never ends. Not modeled. | `voice_state.py:1170` `_create_socket` (commit 42bdac57) | on Linux, the reader has a packet waiting in the old socket, and the socket is replaced before it reads. The new one still blocks for a moment. | none | none | low: a few bytecodes wide |
 
 A thread that never ends also keeps its voice client and everything it refers to in memory.
 
@@ -48,6 +50,7 @@ This is what each name in `Fixed` stands for.
 | `StaleAnswer` | Drop a packet whose sender is not the server that the socket is connected to now. |
 | `StartupReset` | Set the first values in `__init__`, not in `run()`. |
 | `StopUndone` | Once stopped, `pause()` and `unregister()` no longer clear `_running`. |
+| `Blocking` | Make the socket nonblocking before the reader can see it. |
 
 **Why not compare the SSRC.** The answer to IP discovery repeats a number from the question, the SSRC, and comparing it
 would also tell old answers from new ones. But nothing in the library has ever relied on it. If a server sent anything
@@ -77,6 +80,7 @@ a real `VoiceClient` against a fake voice server.
 | `StaleAnswer` | `test_socket_reader.py`: `test_a_packet_of_the_previous_server_is_dropped`, `test_only_host_and_port_tell_servers_apart`. `test_voice_receive.py`: `test_a_moved_bot_tells_the_new_server_its_own_answer` |
 | `StartupReset` | `test_socket_reader.py`: `test_a_stop_before_the_thread_runs_ends_it`, `test_a_resume_before_the_thread_runs_is_kept`. `test_voice_receive.py`: `test_a_failed_join_leaves_no_thread_behind`, `test_a_bot_joins_although_the_thread_is_late` |
 | `StopUndone` | `test_socket_reader.py`: `test_nothing_takes_back_a_stop`, `test_everything_works_after_threads_came_and_went` |
+| `Blocking` | `test_voice_client.py`: `test_the_reader_only_gets_sockets_that_do_not_block` |
 
 ### Behavior that differs from `6a4a72e4`
 
