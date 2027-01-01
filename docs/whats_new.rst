@@ -466,6 +466,14 @@ Starting up and loading members:
 - Cache the members if ``Guild.chunk(cache=True)`` is called while a call without
   ``cache`` runs.
 
+Waiting for events:
+
+- Keep an error in the ``check`` of one :meth:`Client.wait_for` away from everybody
+  else. If the check cancelled its own task and then returned true or raised an error,
+  raised :exc:`asyncio.CancelledError`, or returned something without a truth value,
+  such as a NumPy array, the other waiting tasks and the event handlers missed the
+  event, and the bot could stop.
+
 Connecting, reconnecting and closing:
 
 - Tell Discord that the session is over when the client closes. The bot could look

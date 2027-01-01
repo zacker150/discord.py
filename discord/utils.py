@@ -764,6 +764,20 @@ async def sane_wait_for(futures: Iterable[Awaitable[T]], *, timeout: Optional[fl
     return done
 
 
+def _fail_wait(future: asyncio.Future[Any], error: BaseException) -> None:
+    """Give an error in a function of somebody who waits for an event to them, and only to them."""
+    if isinstance(error, asyncio.CancelledError):
+        # For example from the result() of a cancelled task
+        future.cancel()
+    elif future.done():  # The function has also ended the wait, so nobody else sees this error
+        logging.getLogger(__name__).error('Ignoring exception of somebody who waited for an event', exc_info=error)
+    else:
+        if isinstance(error, StopIteration):  # No future can have this one
+            stop, error = error, RuntimeError('check raised StopIteration')
+            error.__cause__ = stop
+        future.set_exception(error)
+
+
 def get_slots(cls: Type[Any]) -> Iterator[str]:
     for mro in reversed(cls.__mro__):
         try:
