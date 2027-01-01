@@ -272,6 +272,35 @@ never holds an object that was merged: `_share_ratelimit` changes each key that 
 The queue is a heap. The place of a request in it is the number of its 429s, and then the number of its call. So two queues
 can become one without a request losing its place.
 
+### Merged while a request sleeps
+
+With steps, a refused request sleeps beside the queue until the next step, and then takes its token without asking. Its object can be
+merged meanwhile. `HttpBuckets.tla` has merges but no time, and `HttpRatelimit.tla` has time but one object. `MergedRetry.tla` has
+both: replies that take time, windows, steps, the global limit, lost replies, cancellations, and a merge of any two objects at
+any reply. At the start, another program may have used up the bucket. The model leaves out wrong times and `max_ratelimit_timeout`, and the client knows from the start whether there are steps.
+
+Nobody waits forever, because whoever is in a queue always has somebody who will wake it (`NobodyIsStranded`):
+
+- The timer of the object that stays isn't touched by a merge. The timer of the other one ends, and its queue is woken as far as
+  there are tokens.
+- If the object that stays has no timer and no token left, then requests that hold its tokens are on their way, and the last one
+  of them opens the next window.
+- The sleeper follows `merged_into` when it wakes up, so its token is counted in the object that stays. `_is_retrying` stays with the object
+  that it had. So after a merge two requests can sleep for one object. Both take a token, the count goes below zero, and the
+  next step or window evens it out.
+
+An edit that holds its turn (`_edit_turn` in `discord/utils.py`) while its request waits needs nothing else from the limiter, so it ends with
+its request (`EveryRequestEnds`).
+
+| Property | In plain words | Kind |
+|---|---|---|
+| `NobodyIsStranded` | Whoever waits in a queue has a timer, or a request that holds a token or is about to take one. | safety |
+| `TokensAreReturned` | `outgoing` is the number of requests that hold a token, also after a merge. | safety |
+| `FlagHasOwner` | `_is_retrying` is only set while a request sleeps. | safety |
+| `EveryRequestEnds` | Nobody waits forever. | liveness |
+
+`test_merge_while_a_refused_request_sleeps` in `tests/test_http_ratelimit.py` does the same with random traffic on the real code.
+
 ### Others who use the bucket
 
 Two processes with one token count the same bucket, each on its own. So do two routes of one client if no reply names a hash.
@@ -676,6 +705,22 @@ These use `HttpReopen.tla`, with 3 requests on a bucket of 2 tokens, and 2 openi
 | `CarelessLateOpening.cfg` | `Turns`, and a request belongs to the opening in which its call stops waiting | fails: `OwnOpening` | about 280 |
 | `CarelessSkipCheck.cfg` | a request whose wait has just ended doesn't look again | fails: `HasSession` | about 900 |
 | `CarelessLeaveEntry.cfg` | another program has used up the bucket, and a request that is refused just after the close stays in the queue | fails: `NoIdleTokens` | about 52,000 |
+
+These use `MergedRetry.tla`, with 3 requests, 2 objects, 2 tries, and a bucket of 2 tokens with steps, if nothing else is said. Those that must fail have 3 tries:
+
+| Config | Setup | Expected result | Distinct states |
+|---|---|---|---|
+| `MergedRetry.cfg` | 1 cancellation, 1 global limit | no error | 5,335,706 (6 min) |
+| `MergedRetryFaults.cfg` | 1 lost reply or 5xx, 1 global limit | no error | 17,881,951 (31 min) |
+| `MergedRetryTries.cfg` | 3 tries, 1 cancellation | no error | 1,045,375 |
+| `MergedRetryThree.cfg` | 3 objects, 1 cancellation | no error | 7,745,632 (23 min) |
+| `MergedRetryWindow.cfg` | a fixed window, 1 cancellation, 1 global limit | no error | 3,237,476 |
+| `MergedRetryLive.cfg` | 1 cancellation, `EveryRequestEnds` | no error | 918,821 (41 min) |
+| `MergedRetryLiveGlobal.cfg` | 1 global limit, `EveryRequestEnds` | no error | 2,627,898 (79 min) |
+| `MergedRetryReached.cfg` | shows that a request sleeps while its object is merged, others wait and the global limit is on | fails: `NeverMergedWhileAsleep` | about 10,000 |
+| `CarelessWakeNobody.cfg` | a merge wakes nobody | fails: `NobodyIsStranded` | about 420,000 |
+| `CarelessSleeperStays.cfg` | the sleeper takes its token from the object that it had | fails: `TokensAreReturned` | about 4,700 |
+| `CarelessKeepFlag.cfg` | a sleeper that is cancelled leaves `_is_retrying` set | fails: `FlagHasOwner` | about 180 |
 
 A failing run stops at the first error, so its count changes a little from run to run. The
 times are from a busy machine, with 4 workers for each run.

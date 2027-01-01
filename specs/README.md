@@ -164,7 +164,7 @@ run DaveSession *.cfg
 |---|---|
 | audio-player | `run FFmpegSource FFmpeg*.cfg`, `run AudioPlayer $(grep -l Players *.cfg)` |
 | extension-lifecycle | `run CogRegistration Cog*.cfg`, `run ExtensionLifecycle Ext*.cfg` |
-| http-ratelimit | `run HttpReopen $(grep -l Openings *.cfg)`, `run HttpRatelimit $(grep -l Kinds $(grep -L Openings *.cfg))`, `run HttpBuckets $(grep -l Routes *.cfg)`, `run TwoLimiters $(grep -L -e Kinds -e Routes *.cfg)` |
+| http-ratelimit | `run HttpReopen $(grep -l Openings *.cfg)`, `run HttpRatelimit $(grep -l Kinds $(grep -L Openings *.cfg))`, `run HttpBuckets $(grep -l Routes *.cfg)`, `run MergedRetry $(grep -l "Limiters =" *.cfg)`, `run TwoLimiters $(grep -L -e Kinds -e Routes -e "Limiters =" *.cfg)` |
 | webhook-ratelimit | `run WebhookReopen $(grep -l Others *.cfg)`, `run WebhookRatelimit $(grep -L Others *.cfg)` |
 | All others, with the fakes | One module: `run MODULE *.cfg` |
 
