@@ -406,6 +406,9 @@ Cache of servers:
 - Keep the channel and :class:`Thread` objects when a :class:`Guild` is available again, when
   the bot is added to a thread, and when Discord sends the list of threads again. Messages and
   views had the old ones, which no longer changed.
+- Set :attr:`Thread.me` to ``None`` and take the bot out of :attr:`Thread.members` when it
+  leaves a thread or is removed from it. Set :attr:`Thread.me` when Discord sends the list
+  of threads.
 
 Extensions and cogs:
 

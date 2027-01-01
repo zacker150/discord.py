@@ -1303,7 +1303,8 @@ class ConnectionState(Generic[ClientT]):
             except KeyError:
                 continue
             else:
-                thread._add_member(ThreadMember(thread, member))
+                thread.me = ThreadMember(thread, member)  # They are all about the bot
+                thread._add_member(thread.me)
 
         for thread in threads.values():
             old = previous_threads.pop(thread.id, None)
@@ -1361,6 +1362,8 @@ class ConnectionState(Generic[ClientT]):
                 if member is not None:
                     self.dispatch('thread_member_remove', member)
             else:
+                thread.me = None
+                thread._pop_member(member_id)
                 self.dispatch('thread_remove', thread)
 
     def parse_guild_member_add(self, data: gw.GuildMemberAddEvent) -> None:
