@@ -333,39 +333,42 @@ class _HelpCommandImpl(Command):
         await self._get_use(ctx).help_command.on_help_command_error(ctx, error)
 
     def _inject_into_cog(self, cog: Cog) -> None:
+        injected: Optional[List[Command[Any, ..., Any]]] = getattr(cog, '_injected_help_commands', None)
+        if injected is None:
+            injected = self._wrap_listing(cog)
+        injected.append(self)
+        self.cog = cog
+
+    @staticmethod
+    def _wrap_listing(cog: Cog) -> List[Command[Any, ..., Any]]:
         # Warning: hacky
 
-        # Make the cog think that get_commands returns this command
-        # as well if we inject it without modifying __cog_commands__
-        # since that's used for the injection and ejection of cogs.
-        def wrapped_get_commands(
-            *, _original: Callable[[], List[Command[Any, ..., Any]]] = cog.get_commands
-        ) -> List[Command[Any, ..., Any]]:
-            ret = _original()
-            ret.append(self)
-            return ret
+        # Make the cog think that get_commands returns the injected commands
+        # as well, without modifying __cog_commands__ since that's used for
+        # the injection and ejection of cogs. This is done once for each cog,
+        # since several help commands can come and go in any order.
+        injected: List[Command[Any, ..., Any]] = []
+        get_commands, walk_commands = cog.get_commands, cog.walk_commands
 
-        # Ditto here
-        def wrapped_walk_commands(
-            *, _original: Callable[[], Generator[Command[Any, ..., Any], None, None]] = cog.walk_commands
-        ):
-            yield from _original()
-            yield self
+        @functools.wraps(get_commands)
+        def wrapped_get_commands() -> List[Command[Any, ..., Any]]:
+            return [*get_commands(), *injected]
 
-        functools.update_wrapper(wrapped_get_commands, cog.get_commands)
-        functools.update_wrapper(wrapped_walk_commands, cog.walk_commands)
+        @functools.wraps(walk_commands)
+        def wrapped_walk_commands() -> Generator[Command[Any, ..., Any], None, None]:
+            yield from walk_commands()
+            yield from injected
+
         cog.get_commands = wrapped_get_commands
         cog.walk_commands = wrapped_walk_commands
-        self.cog = cog
+        cog._injected_help_commands = injected  # type: ignore
+        return injected
 
     def _eject_cog(self) -> None:
         if self.cog is None:
             return
 
-        # revert back into their original methods
-        cog = self.cog
-        cog.get_commands = cog.get_commands.__wrapped__
-        cog.walk_commands = cog.walk_commands.__wrapped__
+        self.cog._injected_help_commands.remove(self)
         self.cog = None
 
 

@@ -958,3 +958,34 @@ async def test_wrong_type_changes_nothing():
     with pytest.raises(TypeError):
         bot.help_command = object()  # type: ignore
     assert bot.help_command is old and bot.get_command('help')
+
+
+# OwnListing
+
+
+def listed(cog: commands.Cog) -> List[Any]:
+    assert cog.get_commands() == list(cog.walk_commands())
+    return cog.get_commands()
+
+
+@pytest.mark.parametrize('remove_all', [False, True])
+def test_cog_lists_the_help_commands_that_are_in_it(remove_all):
+    class WithCommand(commands.Cog):
+        @commands.command()
+        async def mine(self, ctx): ...
+
+    cog = WithCommand()
+    mine = cog.get_commands()
+    old, new = commands.DefaultHelpCommand(), commands.MinimalHelpCommand()
+    bot = Bot(old)
+    old.cog = cog
+    assert listed(cog) == [*mine, old._command_impl]
+    new.cog = cog
+    bot.help_command = new
+    assert listed(cog) == [*mine, new._command_impl]
+    old.cog = cog
+    new.cog = None
+    assert listed(cog) == [*mine, old._command_impl]
+    if remove_all:
+        old.cog = None
+        assert listed(cog) == mine
