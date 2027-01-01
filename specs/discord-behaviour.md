@@ -8,8 +8,8 @@ Discord, for authors of the test fakes in `tests/fakes`, and for the design of t
   [voice session IDs](#session-id-token-and-endpoint) and [the end of a session in a call](#when-the-gateway-session-ends) came later
   the same day, [the order of messages](#the-order-of-messages), [`compress: true`](#close-codes-and-payloads), what happens to
   [a client that goes quiet](#close-codes-and-payloads) and [SPEAKING](#7-the-last-speaking-decides-which-audio-is-heard) on
-  2026-12-31. The scripts don't cover the last two. API v10 and gateway v10 unless the text says otherwise. Limits can differ
-  between bots and change at any time.
+  2026-12-31, and [embed images and pictures in components](#rest) on 2027-01-01 (UTC). The scripts don't cover the last four. API
+  v10 and gateway v10 unless the text says otherwise. Limits can differ between bots and change at any time.
 - **Library** and **fakes** mean `discord/` and `tests/fakes` next to this file. [The fakes](#the-fakes) lists where the fakes do
   something else.
 - **Documentation** as of 2026-12-30, from [docs.discord.com](https://docs.discord.com/developers/intro).
@@ -414,6 +414,9 @@ without DAVE.
 | `User-Agent` | "must provide a valid User Agent", others "may be blocked" | Every one works: without a comma, `Python/3.14 aiohttp/3.14`, a word, an empty one | once each, earlier too |
 | Server commands with `integration_types: null` or `contexts: null` | Lists, not nullable, for global commands only | Accepted. Real values are accepted and dropped. Text gives 400. | once each, earlier too |
 | `enforce_nonce` | "in the past few minutes" | Remembered for 300 s, forgotten after 420 s | 6 and 2 tries |
+| `placeholder`, `placeholder_version` and `width` that a bot sets for an embed image | Nothing says that they are ignored ([Embed Image Structure](https://docs.discord.com/developers/resources/message#embed-object-embed-image-structure)) | Ignored without an error. The embed has the real values of the image. | 2 of 2 |
+| Embed with an image that Discord hasn't loaded yet | `width`, `height` and `placeholder` are optional | In the response and in MESSAGE_CREATE, both sizes are 0 and the placeholder and its version are missing. A GET one second later has all four. The next embed with the same URL has them at once. | 2 of 2 |
+| Picture in a component with a link to Discord's CDN, as when a received view is sent back | All fields but `url` are "provided by the API as part of the response" ([Unfurled Media Item](https://docs.discord.com/developers/components/reference#unfurled-media-item)). There is no `loading_state`. | In the response, `loading_state` is 1 (loading), and size and placeholder are missing. A GET one second later has `loading_state` 2 (loaded), the size, and the placeholder with version 1. | 3 edits with 2 pictures each. `loading_state` and the GET: one of them |
 
 - **`owner`** is there in the application object for both bots. The docs call it optional, so this is no contradiction.
 - **Undocumented fields are common.** `fields.py` finds 29 in the application, 13 in a server, 23 in GUILD_CREATE and 10 in READY. No
@@ -471,6 +474,7 @@ The defaults of the fakes in `tests/fakes` follow these measurements where they 
 | Gateway | A request for an empty list of IDs brings an empty `not_found`. | No `not_found` |
 | HTTP | All limits in [1](#1-many-limits-count-by-steps-not-by-windows) | Those for sending, editing and getting messages, reactions, webhooks with a token, server commands and GET gateway/bot. A test adds others with `Limits.bind`. |
 | HTTP | The limits in [3](#3-one-route-can-have-several-limits) that no header names | Only if a test adds them with `shared=` |
+| HTTP | Embed images and pictures in components have their size and placeholder once Discord has loaded them. | Never |
 | Voice | A wrong token closes with 4006. | 4004 |
 | Voice | Nothing happens after an unknown opcode. | 4001 |
 | Voice | Text that isn't JSON closes with 4002. | 4020 |

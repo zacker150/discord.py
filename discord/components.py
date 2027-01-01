@@ -24,8 +24,11 @@ DEALINGS IN THE SOFTWARE.
 
 from __future__ import annotations
 
+import copy
 from typing import (
+    Any,
     ClassVar,
+    Dict,
     List,
     Literal,
     Optional,
@@ -994,7 +997,12 @@ class UnfurledMediaItem(AssetMixin):
     content_type: Optional[:class:`str`]
         The media item's `media type <https://en.wikipedia.org/wiki/Media_type>`_
     placeholder: Optional[:class:`str`]
-        The media item's placeholder.
+        A `thumbhash <https://evanw.github.io/thumbhash/>`_ of the media item,
+        encoded in base64. Only applicable to images and videos.
+    placeholder_version: Optional[:class:`int`]
+        The version of the placeholder. Only applicable to images and videos.
+
+        .. versionadded:: 2.8
     loading_state: Optional[:class:`MediaItemLoadingState`]
         The loading state of this media item.
     attachment_id: Optional[:class:`int`]
@@ -1010,6 +1018,7 @@ class UnfurledMediaItem(AssetMixin):
         'content_type',
         '_flags',
         'placeholder',
+        'placeholder_version',
         'loading_state',
         'attachment_id',
         '_state',
@@ -1024,6 +1033,7 @@ class UnfurledMediaItem(AssetMixin):
         self.content_type: Optional[str] = None
         self._flags: int = 0
         self.placeholder: Optional[str] = None
+        self.placeholder_version: Optional[int] = None
         self.loading_state: Optional[MediaItemLoadingState] = None
         self.attachment_id: Optional[int] = None
         self._state: Optional[ConnectionState] = None
@@ -1046,6 +1056,7 @@ class UnfurledMediaItem(AssetMixin):
         self.content_type = data.get('content_type')
         self._flags = data.get('flags', 0)
         self.placeholder = data.get('placeholder')
+        self.placeholder_version = data.get('placeholder_version')
 
         loading_state = data.get('loading_state')
         if loading_state is not None:
@@ -1055,6 +1066,18 @@ class UnfurledMediaItem(AssetMixin):
 
     def __repr__(self) -> str:
         return f'<UnfurledMediaItem url={self.url}>'
+
+    def __deepcopy__(self, memo: Dict[int, Any]) -> Self:
+        # ui.Item.copy gets here. The state can't be copied, and a copy of an enum member is not that member.
+        for shared in (self._state, self.loading_state):
+            memo[id(shared)] = shared
+
+        new = copy.copy(self)
+        memo[id(self)] = new
+        for name in (*get_slots(type(self)), *getattr(self, '__dict__', ())):
+            if hasattr(self, name):
+                setattr(new, name, copy.deepcopy(getattr(self, name), memo))
+        return new
 
     def to_dict(self):
         return {
@@ -1084,7 +1107,6 @@ class MediaGalleryItem:
         '_media',
         'description',
         'spoiler',
-        '_state',
     )
 
     def __init__(
@@ -1104,7 +1126,6 @@ class MediaGalleryItem:
 
         self.description: Optional[str] = None if description is MISSING else description
         self.spoiler: bool = bool(spoiler)
-        self._state: Optional[ConnectionState] = None
 
     def __repr__(self) -> str:
         return f'<MediaGalleryItem media={self.media!r}>'
@@ -1128,13 +1149,11 @@ class MediaGalleryItem:
     @classmethod
     def _from_data(cls, data: MediaGalleryItemPayload, state: Optional[ConnectionState]) -> MediaGalleryItem:
         media = data['media']
-        self = cls(
+        return cls(
             media=UnfurledMediaItem._from_data(media, state),
             description=data.get('description'),
             spoiler=data.get('spoiler', False),
         )
-        self._state = state
-        return self
 
     @classmethod
     def _from_gallery(

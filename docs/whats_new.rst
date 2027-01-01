@@ -176,6 +176,27 @@ Slash command parameters:
 - Allow one ``rename(...)`` decorator to be used on several commands. It mixed up their
   names, or did nothing from the second one on.
 
+Images and videos:
+
+- Add :attr:`Attachment.placeholder`, :attr:`Attachment.placeholder_version` and
+  :attr:`UnfurledMediaItem.placeholder_version`. A placeholder is a tiny blurred preview
+  to show while the image or video loads. Document both attributes for the image,
+  thumbnail and video of an :class:`Embed`, where they could be read already.
+- Behavior change: :meth:`ui.LayoutView.from_message` keeps everything that Discord sent
+  about the picture of a :class:`ui.Thumbnail`, like that of a :class:`ui.MediaGallery`.
+  Everything but the URL was lost. The view shares this :class:`UnfurledMediaItem` with the
+  message, so a change of its ``url`` is seen in both. ``from_component`` passes it to
+  ``__init__`` instead of a :class:`str`, which a subclass of :class:`ui.Thumbnail` has to
+  accept.
+- Download the pictures and files in the components of a received message with ``read``,
+  ``save`` and ``to_file`` of :class:`UnfurledMediaItem`. They raised a
+  :exc:`DiscordException`, except in forwarded messages.
+- Allow copying the components of a forwarded message that have pictures or files. It
+  raised a :exc:`TypeError`.
+- Raise :exc:`DiscordException`, as documented, from ``read``, ``save`` and ``to_file`` of
+  an avatar or sticker that came from a webhook without a client. They raised an
+  :exc:`AttributeError`.
+
 Avatars and other images:
 
 - Behavior change: links of animated avatars, icons and banners are an animated ``webp``
