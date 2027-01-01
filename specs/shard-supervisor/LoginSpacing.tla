@@ -148,7 +148,8 @@ LoginsApart == ~refused
 
 \* Whoever waits for its turn has the lock.
 OneWaits ==
-    Is("NoTurns") => \A c \in Callers : pc[c] = "wait" => Head(line[Opening[c]]) = c
+    Is("NoTurns") => \A c \in Callers : pc[c] = "wait" =>
+        line[Opening[c]] # <<>> /\ Head(line[Opening[c]]) = c
 
 \* Nobody waits for longer than until the last login is 5.5 seconds ago.
 NoNeedlessWait == \A c \in Callers : pc[c] = "wait" => left[c] <= Space + Extra - age
