@@ -149,11 +149,14 @@ class ChunkRequest:
         self.callers: List[asyncio.Future[List[Member]]] = []
 
     def start_over(self, ws: DiscordWebSocket) -> None:
+        self.forget_answer()
+        self.ws = ws
+        self.unsent = False
+
+    def forget_answer(self) -> None:
         self.nonce = os.urandom(16).hex()
         self.buffer = {}
         self.left = set()
-        self.ws = ws
-        self.unsent = False
 
     def enable_cache(self) -> None:
         if not self.cache:
@@ -1636,9 +1639,15 @@ class ConnectionState(Generic[ClientT]):
 
         request = self._chunk_requests.get(guild.id)
         if request is not None:
-            # The guild was unavailable, and that may have swallowed the request
+            # The guild was unavailable, and that may have swallowed the request. If an answer was made before that,
+            # then it doesn't know who left meanwhile.
+            request.forget_answer()
             request.background = was_sent and all(future.done() for future in request.waiters)
             self._send_chunk_request(request)
+        if was_sent:
+            for query in self._member_queries.values():
+                if query.guild_id == guild.id:
+                    query.cache = False  # The same for query_members. Only its caller gets the answer.
 
         if self._add_ready_state(guild):
             return  # We're waiting for the ready event, put the rest on hold
