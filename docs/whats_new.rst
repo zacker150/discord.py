@@ -207,6 +207,9 @@ Limits and cooldowns of commands:
   share it within an instance, and those with one limiter in a group within its copy.
 - Keep the state of :func:`app_commands.checks.cooldown` in the cog instance. A new
   instance of the cog starts without cooldowns.
+- |commands| Keep that state if :meth:`Command.update <.ext.commands.Command.update>` turns
+  ``with_app_command`` or the ``fallback`` of a hybrid command off and on again. The
+  cooldown started over, and then all instances of the cog shared it.
 - |commands| Keep the cooldown and the ``max_concurrency`` limit of a command in
   :meth:`Command.update <.ext.commands.Command.update>`, with their state, unless it
   gets new ones. Hybrid commands also keep the checks of their app command, and hybrid
