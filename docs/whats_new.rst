@@ -224,6 +224,8 @@ The help command:
   :exc:`CommandRegistrationError <.ext.commands.CommandRegistrationError>` if it removed the
   one of the library and then sets a :attr:`Bot.help_command <.ext.commands.Bot.help_command>`
   with that name. Its own command was replaced without a word. Remove it first.
+- |commands| List the right help command in :meth:`Cog.get_commands <.ext.commands.Cog.get_commands>`
+  if a new one enters the cog before the old one leaves it.
 
 Slash command parameters:
 
