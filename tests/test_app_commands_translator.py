@@ -128,3 +128,46 @@ async def test_unload_can_set_the_translator(remove):
     await tree.set_translator(old)
     await tree.set_translator(None)
     assert tree.translator is other and old.calls == ['load', 'unload']
+
+
+# LateLoadWins
+
+
+@pytest.mark.parametrize('remove', [True, False])
+@pytest.mark.parametrize('before', [True, False])
+@fake_clock
+async def test_newest_call_decides(before, remove):
+    tree, gate = make_tree(), asyncio.Event()
+    old, slow, new = Translator(), Translator(load=gate.wait), None if remove else Translator()
+    if before:
+        await tree.set_translator(old)
+    task = await start(tree.set_translator(slow))
+    await tree.set_translator(new)
+    assert tree.translator is new
+
+    gate.set()
+    await task
+    assert tree.translator is new
+    assert old.calls == ['load', 'unload'] * before and slow.calls == ['load', 'unload']
+    assert remove or new.calls == ['load']
+
+
+@fake_clock
+async def test_older_call_counts_if_the_newer_one_fails():
+    tree, gate = make_tree(), asyncio.Event()
+    slow = Translator(load=gate.wait)
+    task = await start(tree.set_translator(slow))
+    with pytest.raises(ValueError):
+        await tree.set_translator(Translator(load=fail))
+    gate.set()
+    await task
+    assert tree.translator is slow and slow.calls == ['load']
+
+
+@fake_clock
+async def test_load_can_set_another_translator():
+    """The call inside of load is the newer one."""
+    tree, other = make_tree(), Translator()
+    outer = Translator(load=lambda: tree.set_translator(other))
+    await asyncio.wait_for(tree.set_translator(outer), 60)
+    assert tree.translator is other and other.calls == ['load'] and outer.calls == ['load', 'unload']
