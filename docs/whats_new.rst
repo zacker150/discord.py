@@ -164,13 +164,20 @@ HTTP requests:
 
 - Send a message again if the connection is lost before Discord's reply arrives, for example
   with :meth:`abc.Messageable.send` or :meth:`Message.reply`. These raised an error although
-  the message could be there. Discord recognises the message by its ``nonce``, so it is there
-  once. To repeat such a call yourself, pass the same ``nonce`` again.
+  the message could be there. Discord recognises the message by its ``nonce`` and doesn't
+  post it twice. To repeat such a call yourself, pass the same ``nonce`` again.
+- Behavior change: stop sending a message again 240 seconds after the first try that Discord
+  may have handled, since Discord forgets the ``nonce`` after a few minutes. The call raises
+  the error of that try, for example a :exc:`DiscordServerError`.
 - Behavior change: send fetches, edits and deletions again on every platform if the
   connection is lost, up to 5 times in all. A deletion can then raise :exc:`NotFound`,
-  because the first try has deleted it already. Requests that create something else, for
-  example a thread or a channel, aren't repeated in any new case, since a second try could
-  create another one.
+  because the first try has deleted it already. An edit that is sent again can overwrite one
+  that was made in between. Requests that create something else, for example a thread or a
+  channel, aren't repeated in any new case, since a second try could create another one.
+- Behavior change: raise the error of the lost connection and not :exc:`RateLimited` if the
+  next try would have to wait for longer than ``max_ratelimit_timeout``, since Discord may
+  have carried out the first one. For a message, this also holds after a
+  :exc:`DiscordServerError`.
 - Raise :exc:`HTTPException` for a 429 without a usable ``retry_after``, instead of
   waiting forever or raising a :exc:`KeyError`. Ignore times in the rate limit headers
   that are not finite numbers.

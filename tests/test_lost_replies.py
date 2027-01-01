@@ -7,8 +7,11 @@ Like the real one, it makes one message of two with the same nonce, as long as i
 from __future__ import annotations
 
 import asyncio
+import copy
 import io
 import itertools
+import time
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import Any, List, Optional
 
@@ -163,7 +166,7 @@ LOST = {
     'without a cause': lambda: ConnectionResetError('Cannot write to closing transport'),
 }
 OTHERS = {
-    'refused': lambda: aiohttp.ClientOSError(111, 'refused'),
+    'refused': lambda: reset(111, ConnectionRefusedError),
     'the file can not be read': lambda: reset(5, OSError),
     'an unrelated error': lambda: FileNotFoundError(2, 'certificate file unavailable'),
     'no reply in time': asyncio.TimeoutError,
@@ -342,7 +345,7 @@ async def test_message_that_was_deleted_before_the_next_try(d):
 
 @pytest.mark.parametrize('kind, error', [('drop', 'ServerDisconnectedError'), (502, 'DiscordServerError')])
 @pytest.mark.parametrize('limit', ['its own', 'global'])
-@pytest.mark.parametrize('wait, is_late', [(200, False), (290, True), (1000, True)])
+@pytest.mark.parametrize('wait, is_late', [(238, False), (240, True), (1000, True)])
 @clock.fake_clock
 async def test_next_try_is_too_late(kind, error, limit, wait, is_late):
     """The second try gets a 429 that lasts for long. When it is over, Discord may not know the nonce any more."""
@@ -351,6 +354,97 @@ async def test_next_try_is_too_late(kind, error, limit, wait, is_late):
     d.rest.plans.extend([Fault(kind, after=True), Fault((429, {'Via': '1.1 google'}, body))])
     assert await outcome(d.send()) == (error if is_late else 'ok')
     assert len(d.rest.messages) == 1 and len(d.rest.requests) == (2 if is_late else 3)
+
+
+@clock.fake_clock
+async def test_global_limit_of_another_request_makes_it_too_late():
+    """It begins during the pause, so the next try has to wait for it before it is sent."""
+    d = Discord()
+    d.rest.plans.append(Fault('drop', after=True))
+    sending = asyncio.create_task(outcome(d.send()))
+    await asyncio.sleep(0.5)
+    d.rest.plans.append(Fault((429, {'Via': '1.1 google'}, {'retry_after': 290, 'global': True})))
+    await d.thread()
+    assert await sending == 'ServerDisconnectedError'
+    assert len(d.rest.messages) == 1 and len(d.threads.made) == 1 and len(d.rest.requests) == 3
+
+
+class SlowSession(FakeSession):
+    """The n-th request needs so many seconds to get to Discord, like a big file on a bad line."""
+
+    def __init__(self, rest, delays):
+        super().__init__(rest, now=asyncio.get_running_loop().time)
+        self.delays = iter(delays)
+
+    @asynccontextmanager
+    async def request(self, method, url, **kwargs):
+        timeout = kwargs.get('timeout')
+        await self._during(asyncio.sleep(next(self.delays, 0)), timeout and timeout.total)
+        async with super().request(method, url, **kwargs) as response:
+            yield response
+
+
+SLOW = {
+    'after a 429': ([0, 0, 70], [Fault((429, {'Via': '1.1 google'}, {'retry_after': 236}))]),
+    'after two 504s': ([0, 0, 0, 95], [Fault(504, delay=100), Fault(504, delay=100)]),
+}
+
+
+@pytest.mark.parametrize('kind, error', [('drop', 'ServerDisconnectedError'), (502, 'DiscordServerError')])
+@pytest.mark.parametrize('delays, faults', SLOW.values(), ids=SLOW)
+@clock.fake_clock
+async def test_slow_try_ends_in_time(delays, faults, kind, error):
+    """The last try begins soon enough, but it would get to Discord more than 300 seconds after the first one."""
+    d = Discord()
+    d.http._HTTPClient__session = SlowSession(d.rest, delays)
+    d.rest.plans.extend([Fault(kind, after=True), *copy.deepcopy(faults)])
+    began = asyncio.get_running_loop().time()
+    assert await outcome(d.send()) == error
+    assert asyncio.get_running_loop().time() - began == 240
+    assert len(d.rest.messages) == 1 and len(d.rest.requests) == len(delays) - 1
+
+
+@pytest.mark.asyncio
+async def test_real_try_ends_in_time(monkeypatch):
+    monkeypatch.setattr(discord.http, 'NONCE_SECONDS', 1.5)
+    async with aiohttp.ClientSession() as session:
+        d = Discord(session)
+        async with server(d.rest):
+            d.rest.plans.extend([Fault('drop', after=True), Fault('hang')])
+            assert await asyncio.wait_for(outcome(d.send()), 30) == 'ServerDisconnectedError'
+    assert len(d.rest.messages) == 1 and len(d.rest.requests) == 2
+
+
+@clock.fake_clock
+async def test_time_limit_is_only_for_a_message_that_may_be_there():
+    d = Discord()
+    d.http._HTTPClient__session = SlowSession(d.rest, [250, 1, 250, 250])
+    message = await d.send()  # the first try can take as long as it needs
+    d.rest.plans.append(Fault('drop', after=True))
+    await d.edit(message)
+    assert d.files() == ['b.txt', 'new.txt'] and len(d.rest.requests) == 3
+
+
+@pytest.mark.parametrize('ahead, is_late', [(200, False), (600, True), (-600, False)])
+@clock.fake_clock(patch_time=False)
+async def test_computer_sleeps(monkeypatch, ahead, is_late):
+    """On Linux and macOS the clock of the event loop stands still meanwhile, and the time of day doesn't. That one can also be
+    set back."""
+    loop = asyncio.get_running_loop()
+    d = Discord()
+    monkeypatch.setattr(time, 'time', lambda: 1e9 + loop.time() + (ahead if d.rest.messages else 0))
+    d.rest.plans.append(Fault('drop', after=True))
+    assert await outcome(d.send()) == ('ServerDisconnectedError' if is_late else 'ok')
+    assert len(d.rest.messages) == 1 and len(d.rest.requests) == (1 if is_late else 2)
+
+
+@clock.fake_clock
+async def test_thread_is_never_too_late():
+    """A 5xx is repeated for everything, as before, also if Discord can't recognise the second request."""
+    d = Discord()
+    d.rest.plans.extend([Fault(502), Fault((429, {'Via': '1.1 google'}, {'retry_after': 1000}))])
+    await d.thread()
+    assert len(d.threads.made) == 1 and len(d.rest.requests) == 3
 
 
 @clock.fake_clock
@@ -440,8 +534,32 @@ async def test_maximum(trips):
     http = limited_client(LimitedServer(), trips, maximum=30)
     assert await outcome(edit(http)) == 'RateLimited'
     http = limited_client(LimitedServer(), [Trip(reply=aiohttp.ServerDisconnectedError()), *trips], maximum=30)
+    began = asyncio.get_running_loop().time()
     assert await outcome(edit(http)) == 'ServerDisconnectedError'
+    assert asyncio.get_running_loop().time() - began == pytest.approx(1)  # it doesn't wait for a try that never comes
     assert http._buckets.popitem()[1].outgoing == 0
+
+
+@pytest.mark.parametrize(
+    'kind, first, error',
+    [
+        ('message', 502, 'DiscordServerError'),
+        ('edit', 502, 'RateLimited'),
+        ('thread', 502, 'RateLimited'),
+        ('thread', 54, 'ClientOSError'),
+    ],
+)
+@clock.fake_clock
+async def test_maximum_after_a_first_fault(kind, first, error):
+    """A 5xx is a doubt only for a message. After a lost connection everything is in doubt."""
+    d = Discord()
+    message = await d.send()
+    d.http._buckets.clear()
+    d.http.max_ratelimit_timeout = 30
+    fault = Fault(first) if first == 502 else Fault(reset(first))
+    d.rest.plans.extend([fault, Fault((429, {'Via': '1.1 google'}, {'retry_after': 50}))])
+    call = {'message': lambda: d.send(nonce=8), 'edit': lambda: d.edit(message), 'thread': d.thread}[kind]
+    assert await outcome(call()) == error
 
 
 @clock.fake_clock(patch_time=False)
