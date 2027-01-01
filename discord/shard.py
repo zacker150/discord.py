@@ -53,6 +53,7 @@ if TYPE_CHECKING:
     from .gateway import DiscordWebSocket
     from .activity import BaseActivity
     from .flags import Intents
+    from .guild import Guild
     from .types.gateway import SessionStartLimit
     from .client import _ClientOptions
 
@@ -568,7 +569,11 @@ class AutoShardedClient(Client):
 
         if self.shard_count is None:
             self.shard_count: int
-            self.shard_count, gateway_url, _session_start_limit = await self.http.get_bot_gateway()
+            shard_count, gateway_url, _session_start_limit = await self.http.get_bot_gateway()
+            if closing.started:
+                # clear() can have reopened the client since, and that may have another number of shards
+                return
+            self.shard_count = shard_count
             gateway = yarl.URL(gateway_url)
         else:
             gateway = DiscordWebSocket.DEFAULT_GATEWAY
@@ -746,21 +751,32 @@ class AutoShardedClient(Client):
             shards = [self.__shards[shard_id]]
 
         activities = () if activity is None else (activity,)
-        sent = set()
-        try:
-            for shard in shards:
-                await shard.ws.change_presence(activity=activity, status=status_value)
-                sent.add(shard.id)
-        finally:
-            # Also if one of them fails, because the shards before it have the new presence
-            for guild in self._connection.guilds:
-                me = guild.me
-                if me is None or guild.shard_id not in sent:
-                    continue
+        guilds: Optional[Dict[int, List[Guild]]] = None
 
-                # Member.activities is typehinted as Tuple[ActivityType, ...], we may be setting it as Tuple[BaseActivity, ...]
-                me.activities = activities  # type: ignore
-                me.status = status_enum
+        def forget() -> None:
+            nonlocal guilds
+            guilds = None
+
+        for shard in shards:
+            await shard.ws.change_presence(activity=activity, status=status_value)
+            # Right away. While the next shard waits for its send limit, this one can get another presence or a new session,
+            # and the client can be closed and reopened.
+            if guilds is None:
+                # By shard, as a look at every guild for each shard would block a big bot for seconds. Guilds can only come, go or
+                # be replaced while this task waits, and then forget() runs before it goes on.
+                asyncio.get_running_loop().call_soon(forget)
+                guilds = {}
+                count = self.shard_count or 1
+                for guild in self._connection.guilds:
+                    # The same as Guild.shard_id, which would be slow for every guild
+                    guilds.setdefault((guild.id >> 22) % count, []).append(guild)
+
+            for guild in guilds.get(shard.id, ()):
+                me = guild.me
+                if me is not None:
+                    # Member.activities is typehinted as Tuple[ActivityType, ...], we may be setting it as Tuple[BaseActivity, ...]
+                    me.activities = activities  # type: ignore
+                    me.status = status_enum
 
     def is_ws_ratelimited(self) -> bool:
         """:class:`bool`: Whether the websocket is currently rate limited.

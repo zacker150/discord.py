@@ -1,0 +1,177 @@
+# The translator of a command tree
+
+A `Translator` turns the names and descriptions of slash commands into other languages. `CommandTree.set_translator` calls
+its `load()`, installs it and calls `unload()` of the one before it. `CommandTree.sync` asks the installed translator for
+every string and uploads the commands to Discord. `Client.close` calls `unload()` of the installed one.
+
+`load()`, `unload()` and `translate()` are code of the bot. They can take any time, raise, be cancelled, and call the
+library again. This folder holds a TLA+ model of what can happen meanwhile, and the 8 bugs that it shows in the library at
+69436263, called the original library here. A pull request of its own fixes each bug.
+
+| File | Content |
+|---|---|
+| `CommandTranslator.tla` | The model. `Fixed` lists the bugs treated as fixed, so one model covers the original and the fixed library. |
+| `*.cfg` | One setup per check, see "Configs". |
+| `run_all.py` | Runs the configs and compares the results with the expected ones. |
+| `traces.txt` | 160 random behaviors of the fixed model, which a test replays with the library. |
+| `traces.py`, `Traces.cfg` | Write `traces.txt`. |
+| `../../tests/test_app_commands_translator.py` | Has a section for each bug, whose tests fail without its fix. |
+| `../../tests/test_app_commands_translator_model.py` | Replays `traces.txt`, see "The model and the library". |
+
+## What is modeled
+
+- `set_translator` with each translator, with `None` and with the translator that is installed, several calls at once.
+- `load()` and `unload()` that take any time, raise or are cancelled. They can also call `set_translator` or `Client.close`
+  and wait for it.
+- `Client.close` in its steps: voice, the translator, the sockets. A cancel can hit it in each step that the translator
+  depends on. `Client.clear` opens the client again.
+- `CommandTree.sync`, one string after another, several at once, with the order in which the uploads reach Discord.
+- A command group that changes while a sync reads it.
+
+Everything runs on one event-loop thread. Code between two awaits is therefore one step.
+
+## Properties
+
+| Property | In plain words |
+|---|---|
+| InstalledIsLoaded | The installed translator is loaded, and its `load()` or `unload()` doesn't run. |
+| UnloadedOnce | `unload()` is called at most once for each `load()` that succeeded. |
+| LoadedOnce | A translator that is loaded is not loaded again. |
+| NothingLost | A translator that is loaded and not installed doesn't stay so: its `unload()` begins in the same step. |
+| OneHook | Only one `load()` or `unload()` of a translator runs at a time. |
+| NewestDecides | The result is the same as if the calls had run one after another, in the order in which they began. |
+| CloseLeavesNothing | After `close()`, nothing is installed that a call from before its end has set. |
+| SyncIsWhole | All translations of an upload come from one translator that stayed loaded meanwhile. |
+| SyncNeverBreaks | A sync doesn't end with an undocumented error. |
+| SyncKeepsTranslations | A sync that begins while the client closes, after the translator was removed, uploads nothing. |
+| CloseReturns, CallsReturn, SyncReturns | `close()`, `set_translator()` and `sync()` end. |
+
+The last line says that something does happen (liveness). It assumes that `load()`, `unload()` and `translate()` end
+once what they wait for has ended. A `close()` whose `unload()` never ends doesn't end either.
+
+InstalledIsLoaded and NothingLost together say that each `load()` that succeeded gets exactly one `unload()`, at the latest in
+`close()`. One that raises or is cancelled counts, because it was called.
+
+## Bugs
+
+Lines are those of the original library. All were reproduced with the real library.
+
+| Name | What goes wrong | Trigger | Where | Severity | Fix | Property |
+|---|---|---|---|---|---|---|
+| UnloadedStays | The unloaded translator stays installed. Commands use it, and it is unloaded a second time. `unload()` that calls `set_translator()` ends in a `RecursionError` | `load()` of the next one takes time, raises or is cancelled, or `unload()` does | `tree.py` 1089-1097 | medium | load the new one first, then swap, then unload the old one | InstalledIsLoaded, UnloadedOnce |
+| LateLoadWins | An older call replaces the translator of a newer one, or installs one after `set_translator(None)` or `close()` | `load()` of the older one takes longer | `tree.py` 1096 | medium | number the calls, and unload a translator whose `load()` ends after a newer call has decided | NewestDecides, CloseLeavesNothing |
+| SameTwice | One translator is loaded twice, or is unloaded while it is installed | two calls with the same translator at once | `tree.py` 1089-1097 | low | refuse the second call with a `ClientException` | InstalledIsLoaded, OneHook |
+| CloseKeepsIt | The client that is opened again has an unloaded translator, and the next `close()` unloads it again | `close()`, `clear()`, `start()` | `state.py` 344-345 | medium | `close()` removes the translator, like `set_translator(None)` | CloseLeavesNothing, UnloadedOnce |
+| SetWhileClosing | A translator is loaded and never unloaded | `set_translator()` while the client closes, after the translator's step | `tree.py` 1096 | low | don't load it | CloseLeavesNothing |
+| CancelledClose | The translator is never unloaded | the closing is cancelled while it disconnects from voice, for example at the end of `asyncio.run()` | `state.py` 337-345 | low | a `finally` | CloseLeavesNothing |
+| SyncMixes | Some commands are uploaded without translations, and `sync()` reports success | the translator is replaced while `sync()` translates | `tree.py` 1141-1145 | medium | translate again with the new one, or raise `TranslationError` if there is none, also if the sync begins while the client closes | SyncIsWhole, SyncKeepsTranslations |
+| GroupChanges | `sync()` raises `RuntimeError: dictionary changed size during iteration` | a command is added to a group or removed while `sync()` translates it | `commands.py` 1751 | low | go through a copy of the list | SyncNeverBreaks |
+
+In the original library UnloadedStays and LateLoadWins together also lose a translator: it is loaded, and nothing ever unloads
+it (`OverlapLeaks.cfg`). One more bug has nothing to do with order and is not in the model: a translator that is empty,
+such as a subclass of `dict`, was treated as none.
+
+## Decisions
+
+The documentation doesn't say these things. With every fix, the library does this:
+
+- **A failed `load()` changes nothing.** The translator from before stays installed and loaded. Nothing is lost that way. To
+  make that possible the new translator is loaded before the old one is unloaded. The original order was the opposite. It
+  matters to translators that share something, such as a global variable that `unload()` clears.
+- **A failed `unload()` of the old translator is raised, and the new one is installed.** `unload()` is not called again.
+- **Setting the installed translator again reloads it**, as the documentation implies. No other order than `unload()`, `load()`
+  is possible then, so no translator is installed meanwhile, or afterwards if one of them fails.
+- **No call waits for another one.** A lock would be simpler, but `load()` or `unload()` that calls `set_translator()` would
+  wait for itself forever (`MutantLock.cfg`), and `close()` with it (`MutantLockClose.cfg`). An overtaken call returns
+  normally, as if its translator had been installed and replaced.
+- **`close()` doesn't wait for a `load()` that another call runs.** That translator is unloaded as soon as it is loaded.
+- **`sync()` doesn't wait either.** If the translator is removed meanwhile, or the client closes, it raises `TranslationError`
+  and uploads nothing.
+
+## The model and the library
+
+TLC picks random behaviors of the fixed model. The test does the same things to the real library, one step after another:
+it lets a certain `load()` raise, cancels the closing, or answers an upload. After each step it compares what can be seen:
+
+- the installed translator, and which ones are loaded
+- for each call, whether its `load()` or `unload()` runs and of which translator, or how the call ended
+- for each sync, which translator it asks for which string, whose translations it uploads, or how it ended
+- how far the closing is
+
+The model and the library have to agree in every step. `UnloadStepEnds` is the only step that the test leaves out, because the
+library does it together with the one before it. The test doesn't show that the library can do nothing else: it covers
+only the behaviors in the file. 2,000 more, with more calls, were replayed once without a difference.
+
+## Known limits
+
+Each has a config that shows it.
+
+- Two syncs at once can reach Discord in any order, and the last one to arrive stays. The documentation promises no order
+  (`LimitNewestSync.cfg`).
+- `translate()` can still be called after `unload()`, by a sync, `Interaction.translate` or an autocomplete that has begun
+  before (`LimitAskedAfterUnload.cfg`). A sync throws the result away. An interaction can get no translation or an
+  error, once. To prevent this, `unload()` would have to wait for `translate()`, which can call `set_translator()` or never end.
+- After `close()` there is no translator. `Interaction.translate` returns `None` then, and a client that is opened again
+  needs `set_translator` before its next `sync()`, which otherwise uploads the commands without translations.
+- If the closing is cancelled, `unload()` still runs. If it never ends, or waits for a task that `asyncio.run()` has just
+  cancelled, the program doesn't exit. That is the assumption above that `unload()` ends.
+- If a reload of the installed translator fails, none is installed (`LimitFailedReload.cfg`).
+- A sync that begins while the installed translator is being reloaded uploads the commands without translations
+  (`LimitSyncDuringReload.cfg`).
+
+Outside the model: a `translate()` that always sets a translator makes `sync()` start again forever. One translator in two clients is loaded by both, each `unload()` included. A `load()` or `unload()` that waits
+for another task is covered only if that task does nothing but call `set_translator` or `close`.
+
+## Configs
+
+TLC with 4 workers. State counts of failing runs vary a little, because TLC stops at the first error.
+
+| Config | Setup | Result | Distinct states |
+|---|---|---|---|
+| CommandTranslator | every bug fixed; 2 translators, 3 calls, one `close()`, 1 fault | no error | 138,033 |
+| Reopen | the same with two `close()` and 2 calls | no error | 52,802 |
+| Sync | one sync, 2 calls, one `close()`, a group that changes once | no error | 190,180 |
+| TwoSyncs | the same with two syncs, only safety | no error | 5,639,759 |
+| MoreCalls | 4 calls, one `close()`, only safety | no error | 1,800,802 |
+| MoreTranslators | 3 translators | no error | 492,858 |
+| MoreFaults | 3 faults | no error | 193,471 |
+| AsWritten | none of the fixes | InstalledIsLoaded violated | 17 |
+| UnloadedStays | every other bug fixed | InstalledIsLoaded violated | 202 |
+| UnloadedStaysTwice | every other bug fixed | UnloadedOnce violated | 91 |
+| LateLoadWins | every other bug fixed | NewestDecides violated | 254 |
+| LateLoadWinsClosed | every other bug fixed | CloseLeavesNothing violated | 21,517 |
+| OverlapLeaks | without the fixes of UnloadedStays and LateLoadWins | NothingLost violated | 2,702 |
+| SameTwice | every other bug fixed | InstalledIsLoaded violated | 153 |
+| SameTwiceHooks | every other bug fixed | OneHook violated | 24 |
+| LoadedTwice | without the fixes of UnloadedStays and SameTwice | LoadedOnce violated | 1,081 |
+| CloseKeepsIt | every other bug fixed | CloseLeavesNothing violated | 12,165 |
+| CloseKeepsItTwice | every other bug fixed | UnloadedOnce violated | 860 |
+| SetWhileClosing | every other bug fixed | CloseLeavesNothing violated | 49,902 |
+| CancelledClose | every other bug fixed | CloseLeavesNothing violated | 2,911 |
+| SyncMixes | every other bug fixed | SyncIsWhole violated | 3,048 |
+| SyncAfterClose | every other bug fixed | SyncKeepsTranslations violated | 974 |
+| GroupChanges | every other bug fixed | SyncNeverBreaks violated | 442 |
+| MutantLock | a lock around the whole call | CallsReturn violated | 12,314 |
+| MutantLockClose | the same | CloseReturns violated | 14,964 |
+| MutantSyncWaits | a sync that waits for the next translator | SyncReturns violated | 24,120 |
+| LimitNewestSync | every bug fixed | LimitNewestSync violated | 338 |
+| LimitAskedAfterUnload | every bug fixed | LimitAskedAfterUnload violated | 3,078 |
+| LimitFailedReload | every bug fixed | LimitFailedReload violated | 978 |
+| LimitSyncDuringReload | every bug fixed | LimitSyncDuringReload violated | 121 |
+
+In the configs without an error every action is taken, except those that the config rules out: syncs in the ones without
+syncs, `GetLock` and `SyncWakes`, which belong to the mutants, and `Reopen` in those with one `close()`.
+
+`Calls` in a config counts the `set_translator` calls plus one for the step of each `close()`. `MoreCalls` has one more than
+the main config and finds nothing else.
+
+## How to run
+
+```
+python run_all.py "java -cp /path/to/tla2tools.jar tlc2.TLC -workers 4"
+python traces.py "java -cp /path/to/tla2tools.jar tlc2.TLC" --count 160
+python -m pytest ../../tests/test_app_commands_translator.py ../../tests/test_app_commands_translator_model.py
+```
+
+To replay other behaviors than those in the repository, write them with `traces.py --seed 2 --out FILE` and set the environment
+variable `TRANSLATOR_TRACES` to the file.

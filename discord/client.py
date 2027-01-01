@@ -28,6 +28,7 @@ import asyncio
 import datetime
 import logging
 import random
+import weakref
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -157,6 +158,42 @@ Coro = Coroutine[Any, Any, T]
 CoroT = TypeVar('CoroT', bound=Callable[..., Coro[Any]])
 
 _log = logging.getLogger(__name__)
+
+
+class _Waiter(weakref.ref[Any]):
+    """A call of Client.wait_for(), as a reference to the coroutine that it returned.
+
+    One object has all of it, because a bot can have thousands of these.
+    """
+
+    __slots__ = ('future', 'check', 'event', 'waiters')
+
+    future: asyncio.Future[Any]
+    check: Callable[..., bool]
+    event: str
+    waiters: Dict[str, Dict[asyncio.Future[Any], _Waiter]]  # Client._listeners
+
+    def end(self, result: Any, error: Optional[BaseException] = None) -> None:
+        if self.future.get_loop().is_closed():
+            # Its task never goes on, and telling the future would raise an error
+            self.forget()
+        elif error is not None:
+            utils._fail_wait(self.future, error)
+        elif not self.future.done():  # The check can have ended the wait
+            self.future.set_result(result)
+
+    def forget(self, _: Optional[asyncio.Future[Any]] = None) -> None:
+        waiters = self.waiters.get(self.event, {})
+        waiters.pop(self.future, None)
+        if not waiters:
+            self.waiters.pop(self.event, None)
+
+    def abandon(self) -> None:
+        """Called when nobody can await the future any more, maybe by the garbage collector and in any thread."""
+        try:
+            self.future.get_loop().call_soon_threadsafe(self.future.cancel)
+        except RuntimeError:
+            pass  # The loop is closed
 
 
 class _LoopSentinel:
@@ -322,7 +359,7 @@ class Client:
         self.loop: asyncio.AbstractEventLoop = _loop
         # self.ws is set in the connect method
         self.ws: DiscordWebSocket = None  # type: ignore
-        self._listeners: Dict[str, List[Tuple[asyncio.Future, Callable[..., bool]]]] = {}
+        self._listeners: Dict[str, Dict[asyncio.Future[Any], _Waiter]] = {}  # By event
         self.shard_id: Optional[int] = options.get('shard_id')
         self.shard_count: Optional[int] = options.get('shard_count')
 
@@ -556,34 +593,20 @@ class Client:
         _log.debug('Dispatching event %s', event)
         method = 'on_' + event
 
-        listeners = self._listeners.get(event)
-        if listeners:
-            removed = []
-            for i, (future, condition) in enumerate(listeners):
-                if future.cancelled():
-                    removed.append(i)
+        if event in self._listeners:
+            result = args[0] if len(args) == 1 else args or None
+            # A check can call wait_for(), which is for the next event, and dispatch this event again
+            for waiter in tuple(self._listeners[event].values()):
+                if waiter.future.done():
                     continue
 
                 try:
-                    result = condition(*args)
-                except Exception as exc:
-                    future.set_exception(exc)
-                    removed.append(i)
+                    if not waiter.check(*args):
+                        continue
+                except (Exception, asyncio.CancelledError) as exc:
+                    waiter.end(None, exc)
                 else:
-                    if result:
-                        if len(args) == 0:
-                            future.set_result(None)
-                        elif len(args) == 1:
-                            future.set_result(args[0])
-                        else:
-                            future.set_result(args)
-                        removed.append(i)
-
-            if len(removed) == len(listeners):
-                self._listeners.pop(event)
-            else:
-                for idx in reversed(removed):
-                    del listeners[idx]
+                    waiter.end(result)
 
         try:
             coro = getattr(self, method)
@@ -645,6 +668,11 @@ class Client:
             # Otherwise the client was reopened, and somebody may be waiting for this already
             self._ready = asyncio.Event()
 
+        for waiters in tuple(self._listeners.values()):
+            for waiter in tuple(waiters.values()):
+                if waiter.future.get_loop().is_closed():  # Nobody can wait for it any more
+                    waiter.forget()
+
         self.loop = loop
         self.http.loop = loop
         self._connection.loop = loop
@@ -673,6 +701,12 @@ class Client:
         pass
 
     # login state management
+
+    def _check_opening(self, closing: _Closing) -> None:
+        if closing is not self._closing:
+            # The reopened client has a login of its own. This one must not change it, set it up a second time,
+            # or open a second connection for it.
+            raise ClientException('The client was closed and cleared before it finished logging in')
 
     async def login(self, token: str) -> None:
         """|coro|
@@ -711,8 +745,11 @@ class Client:
         token = token.strip()
 
         data = await self.http.static_login(token)
+        self._check_opening(closing)
         self._connection.user = ClientUser(state=self._connection, data=data)
-        self._application = await self.application_info()
+        application = await self.application_info()
+        self._check_opening(closing)
+        self._application = application
         if self._connection.application_id is None:
             self._connection.application_id = self._application.id
 
@@ -725,10 +762,7 @@ class Client:
             self._connection.application_flags = self._application.flags
 
         await self.setup_hook()
-
-        if closing is not self._closing:
-            # connect() would open a second connection for the reopened client
-            raise ClientException('The client was closed and cleared before it finished logging in')
+        self._check_opening(closing)
 
     async def connect(self, *, reconnect: bool = True) -> None:
         """|coro|
@@ -1059,6 +1093,9 @@ class Client:
     def is_closed(self) -> bool:
         """:class:`bool`: Indicates if the websocket connection is closed."""
         return self._closing_task is not None
+
+    def _is_closing(self) -> bool:
+        return self._closing_task is not None and not self._closing_task.done()
 
     @property
     def activity(self) -> Optional[ActivityTypes]:
@@ -2103,6 +2140,8 @@ class Client:
         parameters.
 
         This function returns the **first event that meets the requirements**.
+        If it is called inside of a ``check``, the event that is being checked
+        doesn't count, only those after it.
 
         Examples
         ---------
@@ -2178,14 +2217,13 @@ class Client:
             check = _check
 
         ev = event.lower()
-        try:
-            listeners = self._listeners[ev]
-        except KeyError:
-            listeners = []
-            self._listeners[ev] = listeners
-
-        listeners.append((future, check))
-        return asyncio.wait_for(future, timeout)
+        waiting = asyncio.wait_for(future, timeout)
+        # If its task is cancelled before the first step, or nobody awaits it, the coroutine never cancels the future
+        waiter = _Waiter(waiting, _Waiter.abandon)
+        waiter.future, waiter.check, waiter.event, waiter.waiters = future, check, ev, self._listeners
+        future.add_done_callback(waiter.forget)
+        self._listeners.setdefault(ev, {})[future] = waiter
+        return waiting
 
     # event registration
 

@@ -25,6 +25,8 @@ CONSTANTS
     MaxSock,      \* Socket ids per shard. Ids are reused.
     MaxWork,      \* Worker task slots per shard. Slots are reused.
     MaxDepth,     \* Launch retries before Python's recursion limit.
+    Auto,         \* TRUE: no shard_count is given, so the client asks Discord.
+    Changers,     \* Tasks that each call change_presence() once.
     Fixed         \* The names of the bugs that are fixed.
 
 VARIABLES
@@ -41,10 +43,20 @@ VARIABLES
     lock,         \* The lock of each shard, which is a fix: is it held?
     closing,      \* For each opening, AutoShardedClient._closing_task
     closer,       \* Is a user task waiting in close()?
-    cancelled     \* The opening whose connect() was cancelled, or 0.
+    cancelled,    \* The opening whose connect() was cancelled, or 0.
+    count,        \* AutoShardedClient.shard_count, or 0 for None.
+    told,         \* For each opening, how many shards its connect() launches.
+    changer,      \* The tasks in change_presence().
+    shown,        \* The last presence that Discord got from each shard.
+    cached        \* The one that guild.me has in the guilds of each shard.
+
+\* What only change_presence(), a new session and clear() change.
+presence == <<changer, shown, cached>>
+\* Everything that launching, reconnecting and closing leave alone.
+extra == <<count, told, presence>>
 
 vars == <<cur, sup, ws, sock, conn, task, work, queue, want, user, lock,
-          closing, closer, cancelled>>
+          closing, closer, cancelled, extra>>
 
 Is(bug) == bug \in Fixed
 
@@ -104,6 +116,10 @@ SupDone(why) == [SupNone EXCEPT !.pc = "done", !.why = why]
 SupLaunch(o, net) == [SupNone EXCEPT !.pc = "launch", !.shard = o, !.net = net]
 SupGets == [SupNone EXCEPT !.pc = "get", !.net = cur]
 
+SupAsks(net) == [SupNone EXCEPT !.pc = "discover", !.net = net]
+\* What launch_shards() does first.
+SupStarts(g, known) == IF known = 0 THEN SupAsks(g) ELSE SupLaunch(First(g), g)
+
 UserNone == [pc |-> "idle", op |-> "", shard |-> 0, net |-> 0, then |-> ""]
 UserDone == [UserNone EXCEPT !.pc = "done"]
 
@@ -135,7 +151,12 @@ ShardSees(o) == IF Is("OldShardSurvives") THEN closing[Gen(o)] # "no" ELSE Clien
 
 Init ==
     /\ cur = 1
-    /\ sup = [g \in Gens |-> IF g = 1 THEN SupLaunch(1, 1) ELSE SupNone]
+    /\ count = IF Auto THEN 0 ELSE N
+    /\ told = [g \in Gens |-> IF g = 1 THEN count ELSE 0]
+    /\ sup = [g \in Gens |-> IF g = 1 THEN SupStarts(1, count) ELSE SupNone]
+    /\ changer = [c \in Changers |-> [pc |-> "idle", todo |-> <<>>, sent |-> {}]]
+    /\ shown = [i \in 1..N |-> "first"]
+    /\ cached = [i \in 1..N |-> "first"]
     /\ ws = [o \in Objs |-> 0]
     /\ sock = [o \in Objs |-> [i \in Socks |-> "closed"]]
     /\ conn = [o \in Objs |-> NewConn("identify")]
@@ -229,9 +250,31 @@ Return(a, o) ==
 -----------------------------------------------------------------------------
 (* AutoShardedClient.launch_shards() and launch_shard() *)
 
+\* Discord says how many shards to use. As in login(), HTTPClient.request may
+\* have slept before it repeated the request, so the reply can come in a later
+\* opening. As written, the number is stored before the look at the closing.
+\* clear() doesn't forget the number, so a later opening doesn't ask again.
+Discovered(g, number) ==
+    LET over == SupSees(g) /\ Is("LaunchIgnoresClose")
+    IN  /\ sup[g].pc = "discover"
+        /\ ~HttpClosed(cur)
+        /\ IF over /\ Is("OldDiscoveryCounts")
+           THEN UNCHANGED <<count, told>>
+           ELSE count' = number /\ told' = [told EXCEPT ![g] = number]
+        /\ sup' = [sup EXCEPT ![g] = IF over THEN SupReturns(g) ELSE SupLaunch(First(g), cur)]
+        /\ UNCHANGED <<cur, ws, sock, conn, task, work, queue, want, user, lock,
+                       closing, closer, cancelled, presence>>
+
+\* GatewayNotFound, or what aiohttp raises once the HTTP session is closed. connect() raises it, also while the client closes.
+DiscoveryFails(g) ==
+    /\ sup[g].pc = "discover"
+    /\ sup' = [sup EXCEPT ![g] = SupDone("refused")]
+    /\ UNCHANGED <<cur, ws, sock, conn, task, work, queue, want, user, lock,
+                   closing, closer, cancelled, extra>>
+
 LaunchNext(g) ==
     LET o == sup[g].shard
-    IN  IF o = Last(g) \/ (SupSees(g) /\ Is("LaunchIgnoresClose")) THEN SupContinue(g)
+    IN  IF o = First(g) + told[g] - 1 \/ (SupSees(g) /\ Is("LaunchIgnoresClose")) THEN SupContinue(g)
         ELSE sup' = [sup EXCEPT ![g] = SupLaunch(o + 1, cur)]
 
 \* DiscordWebSocket.from_client() returned: store it and start the worker.
@@ -403,8 +446,12 @@ LogsIn(o) ==
     /\ \E w \in Slots : work[o][w] = Reading(ws[o])
     /\ conn' = [conn EXCEPT ![o] = [logged |-> TRUE, session |-> TRUE,
                                     gate |-> IF conn[o].session THEN conn[o].gate ELSE "url"]]
+    \* A new session has new Member objects and the presence of its IDENTIFY.
+    /\ IF conn[o].session \/ Gen(o) # cur THEN UNCHANGED <<shown, cached>>
+       ELSE /\ shown' = [shown EXCEPT ![Id(o)] = "first"]
+            /\ cached' = [cached EXCEPT ![Id(o)] = "first"]
     /\ UNCHANGED <<cur, sup, ws, sock, task, work, queue, want, user, lock,
-                   closing, closer, cancelled>>
+                   closing, closer, cancelled, count, told, changer>>
 
 (***************************************************************************)
 (* The connection fails: poll_event() raises.                              *)
@@ -810,12 +857,59 @@ Reopens ==
         /\ Is("ClearDuringClose") => ~CloseRunning
         /\ cur < Openings
         /\ cur' = cur + 1
-        /\ sup' = [sup EXCEPT ![cur + 1] = SupLaunch(First(cur + 1), cur + 1),
+        /\ told' = [told EXCEPT ![cur + 1] = count]
+        /\ shown' = [i \in 1..N |-> "first"]
+        /\ cached' = [i \in 1..N |-> "first"]
+        /\ sup' = [sup EXCEPT ![cur + 1] = SupStarts(cur + 1, count),
                               ![cur] = IF over THEN SupDone("closed") ELSE @]
         /\ queue' = IF over THEN [queue EXCEPT ![cur] = <<>>] ELSE queue
         /\ conn' = IF over THEN [o \in Objs |-> NewConn("identify")] ELSE conn
         /\ UNCHANGED <<ws, sock, task, work, want, user, lock, closing, closer,
-                       cancelled>>
+                       cancelled, count, changer>>
+
+-----------------------------------------------------------------------------
+(* AutoShardedClient.change_presence() *)
+
+\* `list(self.__shards.values())`. Each send can take a minute, because of the
+\* limit on sending.
+ChangeStarts(c) ==
+    /\ changer[c].pc = "idle"
+    /\ \/ \E o \in Objs : Gen(o) = cur /\ ws[o] # 0
+                          /\ changer' = [changer EXCEPT ![c].pc = "send", ![c].todo = <<o>>]
+       \/ /\ \E o \in Objs : Gen(o) = cur /\ ws[o] # 0
+          /\ changer' = [changer EXCEPT ![c].pc = "send",
+                            ![c].todo = SelectSeq([i \in 1..N |-> First(cur) + i - 1], LAMBDA o : ws[o] # 0)]
+    /\ UNCHANGED <<cur, sup, ws, sock, conn, task, work, queue, want, user, lock,
+                   closing, closer, cancelled, count, told, shown, cached>>
+
+\* `guild.me` in the guilds of these shards. As written, in one go at the end.
+Caches(c, ids) == cached' = [i \in 1..N |-> IF i \in ids THEN c ELSE cached[i]]
+ChangeOver(c) == changer' = [changer EXCEPT ![c] = [pc |-> "done", todo |-> <<>>, sent |-> {}]]
+
+\* Discord got the presence of the next shard.
+ChangeSent(c) ==
+    LET o == Head(changer[c].todo)
+        sent == changer[c].sent \cup {Id(o)}
+        last == Len(changer[c].todo) = 1
+    IN  /\ changer[c].pc = "send"
+        /\ sock[o][ws[o]] = "open" /\ conn[o].logged
+        /\ shown' = [shown EXCEPT ![Id(o)] = c]
+        /\ IF Is("LatePresence") THEN Caches(c, {Id(o)})
+           ELSE IF last THEN Caches(c, sent) ELSE UNCHANGED cached
+        /\ IF last THEN ChangeOver(c)
+           ELSE changer' = [changer EXCEPT ![c].todo = Tail(@),
+                                           ![c].sent = IF Is("LatePresence") THEN @ ELSE sent]
+        /\ UNCHANGED <<cur, sup, ws, sock, conn, task, work, queue, want, user, lock,
+                       closing, closer, cancelled, count, told>>
+
+\* The shard is down, or the caller is cancelled. As written, the shards before
+\* it are still written down, whatever happened to the client meanwhile.
+ChangeStops(c) ==
+    /\ changer[c].pc = "send"
+    /\ IF Is("LatePresence") THEN UNCHANGED cached ELSE Caches(c, changer[c].sent)
+    /\ ChangeOver(c)
+    /\ UNCHANGED <<cur, sup, ws, sock, conn, task, work, queue, want, user, lock,
+                   closing, closer, cancelled, count, told, shown>>
 
 -----------------------------------------------------------------------------
 Attempts(a, o) ==
@@ -826,30 +920,39 @@ Attempts(a, o) ==
     \/ AttemptBackoffEnds(a, o)
 
 SupStep(g) ==
-    \/ LaunchOk(g) \/ LaunchRetries(g) \/ \E asked \in BOOLEAN : LaunchFails(g, asked)
-    \/ SupTakesEvent(g) \/ SupStopsWaiting(g) \/ SupClosed(g) \/ SupWaited(g)
-    \/ \E o \in Objs : Attempts(<<"sup", g>>, o)
+    \/ (\E number \in 1..N : Discovered(g, number)) \/ DiscoveryFails(g)
+    \/ /\ \/ LaunchOk(g) \/ LaunchRetries(g) \/ \E asked \in BOOLEAN : LaunchFails(g, asked)
+          \/ SupTakesEvent(g) \/ SupStopsWaiting(g) \/ SupClosed(g) \/ SupWaited(g)
+          \/ \E o \in Objs : Attempts(<<"sup", g>>, o)
+       /\ UNCHANGED extra
 UserStep(u) ==
-    \/ UserShuts(u) \/ UserDisconnected(u)
-    \/ \E o \in Objs : Attempts(<<"user", u>>, o)
+    /\ \/ UserShuts(u) \/ UserDisconnected(u)
+       \/ \E o \in Objs : Attempts(<<"user", u>>, o)
+    /\ UNCHANGED extra
 CloseStep ==
-    \/ \E g \in Gens : CloseShards(g) \/ CloseHttp(g)
-    \/ CloseRaises \/ CloseWaitsForItself \/ CloseEnds
+    /\ \/ \E g \in Gens : CloseShards(g) \/ CloseHttp(g)
+       \/ CloseRaises \/ CloseWaitsForItself \/ CloseEnds
+    /\ UNCHANGED extra
 
 Failures == {"lost", "asked", "invalid", "error", "fatal"}
 
 Next ==
-    \/ \E g \in Gens : SupStep(g) \/ SupLocks(g) \/ CancelConnect(g)
-    \/ \E u \in Users :
-          \/ UserStep(u) \/ UserLocks(u) \/ UserCancelled(u)
-          \/ \E o \in Objs, op \in {"disconnect", "connect", "reconnect"} :
-                UserCalls(u, op, o)
+    \/ \E g \in Gens : SupStep(g)
+    \/ \E u \in Users : UserStep(u)
     \/ \E o \in Objs : LogsIn(o)
-    \/ \E o \in Objs, w \in Slots :
-          \/ \E type \in Failures, left \in BOOLEAN : SocketFails(o, w, type, left)
-          \/ SocketGone(o, w) \/ WorkerLoops(o, w) \/ BackoffEnds(o, w)
-    \/ \E o \in Objs, i \in Socks : HeartbeatTimeout(o, i)
-    \/ UserCloses \/ ExitCloses \/ CloseStep \/ CancelClose \/ Reopens
+    \/ \E c \in Changers : ChangeStarts(c) \/ ChangeSent(c) \/ ChangeStops(c)
+    \/ CloseStep \/ Reopens
+    \/ /\ \/ \E g \in Gens : SupLocks(g) \/ CancelConnect(g)
+          \/ \E u \in Users :
+                \/ UserLocks(u) \/ UserCancelled(u)
+                \/ \E o \in Objs, op \in {"disconnect", "connect", "reconnect"} :
+                      UserCalls(u, op, o)
+          \/ \E o \in Objs, w \in Slots :
+                \/ \E type \in Failures, left \in BOOLEAN : SocketFails(o, w, type, left)
+                \/ SocketGone(o, w) \/ WorkerLoops(o, w) \/ BackoffEnds(o, w)
+          \/ \E o \in Objs, i \in Socks : HeartbeatTimeout(o, i)
+          \/ UserCloses \/ ExitCloses \/ CancelClose
+       /\ UNCHANGED extra
 
 (***************************************************************************)
 (* Fairness: what has to happen sooner or later.                           *)
@@ -864,15 +967,15 @@ Next ==
 (***************************************************************************)
 TasksRun ==
     /\ \A g \in Gens : WF_vars(SupStep(g))
-    /\ \A o \in Objs : /\ WF_vars(\E w \in Slots : SocketGone(o, w) \/ BackoffEnds(o, w))
+    /\ \A o \in Objs : /\ WF_vars((\E w \in Slots : SocketGone(o, w) \/ BackoffEnds(o, w)) /\ UNCHANGED extra)
                        /\ Id(o) \in Healthy =>
-                            /\ SF_vars(\E a \in Callers : AttemptOk(a, o))
+                            /\ SF_vars((\E a \in Callers : AttemptOk(a, o)) /\ UNCHANGED extra)
                             /\ SF_vars(LogsIn(o))
-    /\ WF_vars(ExitCloses \/ CloseStep)
+    /\ WF_vars((ExitCloses /\ UNCHANGED extra) \/ CloseStep)
 UserCallsRun == \A u \in Users : WF_vars(UserStep(u))
-LocksInTurn == /\ \A g \in Gens : SF_vars(SupLocks(g))
-               /\ \A u \in Users : SF_vars(UserLocks(u))
-LaunchSucceeds == \A g \in Gens : SF_vars(LaunchOk(g))
+LocksInTurn == /\ \A g \in Gens : SF_vars(SupLocks(g) /\ UNCHANGED extra)
+               /\ \A u \in Users : SF_vars(UserLocks(u) /\ UNCHANGED extra)
+LaunchSucceeds == \A g \in Gens : SF_vars(LaunchOk(g) /\ UNCHANGED extra)
 Fairness == TasksRun /\ UserCallsRun /\ LocksInTurn /\ LaunchSucceeds
 
 Spec == Init /\ [][Next]_vars /\ Fairness
@@ -898,7 +1001,7 @@ Up(o) == /\ IsOpen(o)
 
 \* What a record can hold, field by field. An action that writes a misspelled
 \* value breaks this, also where nothing else would notice.
-SupTypes == [pc    : {"none", "launch", "launch_sleep", "get", "lock", "attempt",
+SupTypes == [pc    : {"none", "discover", "launch", "launch_sleep", "get", "lock", "attempt",
                       "backoff", "close", "wait", "done"},
              shard : {0} \cup Objs,
              kind  : {"", "reconnect", "reidentify", "resume", "identify"},
@@ -908,7 +1011,7 @@ SupTypes == [pc    : {"none", "launch", "launch_sleep", "get", "lock", "attempt"
              depth : 0..MaxDepth,
              then  : {"", "reconnect", "resume", "twice"},
              why   : {"", "closed", "cancelled", "fatal", "lost", "hidden",
-                      "internal", "unwanted", "cut"}]
+                      "internal", "unwanted", "cut", "refused"}]
 UserTypes == [pc    : {"idle", "lock", "shut", "disconnect", "attempt", "backoff", "done"},
               op    : {"", "disconnect", "connect", "reconnect"},
               shard : {0} \cup Objs,
@@ -939,6 +1042,11 @@ TypeOK ==
     /\ closing \in [Gens -> {"no", "voice", "shards", "http", "done", "late", "broken", "stuck"}]
     /\ closer \in BOOLEAN
     /\ cancelled \in {0} \cup Gens
+    /\ count \in 0..N
+    /\ told \in [Gens -> 0..N]
+    /\ \A c \in Changers : changer[c].pc \in {"idle", "send", "done"} /\ changer[c].sent \subseteq 1..N
+    /\ shown \in [1..N -> {"first"} \cup Changers]
+    /\ cached \in [1..N -> {"first"} \cup Changers]
 
 \* The bounds never get in the way: there is always a free id and slot.
 BoundsAreEnough == \A o \in Objs : FreeSocks(o) # {} /\ FreeSlots(o) # {}
@@ -1007,6 +1115,16 @@ OldShardIsQuiet ==
 \* A client that nobody closed keeps its HTTP session, and close() is the only
 \* one to touch its shards: the closing of the opening before is over.
 OpenClientWorks == closing[cur] = "no" => ~HttpClosed(cur)
+
+\* The client finds the shard of a guild with its shard_count. So that has to be
+\* the number of shards that were launched.
+CountIsLaunched == told[cur] # 0 => count = told[cur]
+\* Only Discovered changes the number. So once Discord has said one and no
+\* connect() waits for another, it stays. Discovery.cfg stops there.
+CountCanChange == count = 0 \/ \E g \in Gens : sup[g].pc = "discover"
+
+\* Once nobody is changing the presence, `guild.me` shows what Discord has.
+PresenceIsCurrent == (\A c \in Changers : changer[c].pc # "send") => cached = shown
 
 Quiet(g) == /\ sup[g].pc = "done"
             /\ \A u \in Users : user[u].pc \in {"idle", "done"}

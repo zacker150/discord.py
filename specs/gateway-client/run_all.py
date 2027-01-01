@@ -46,7 +46,12 @@ EXPECTED = {
     'OldLoopSurvivesClear': 'OldLoopStops',
     'OldLoopDisturbsNew': 'OldLoopIsQuiet',
     'ClearDuringClose': 'OpenClientWorks',
+    'OldLoginGoesOn': 'OldLoginIsQuiet',
+    'OldLoginTakesToken': 'TokenKept',
+    'OldCloseGoesOn': 'OldCloseIsQuiet',
     # These take the longest
+    'LoginsSafety': None,
+    'Logins': None,
     'MoreFaults': None,
     'ReopenNoReconnect': None,
     'Reopen': None,

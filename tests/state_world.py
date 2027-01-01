@@ -117,7 +117,7 @@ class World:
     def use_up_rate_limit(self, shard=0):
         """The next send waits about 60 seconds, as after 110 sends in a minute."""
         limiter = self.ws(shard)._rate_limiter
-        limiter.remaining, limiter.window = 0, time.time()
+        limiter.sent.extend([time.monotonic()] * limiter.max)
 
     async def flush(self):
         """Send what is queued. The client has handled it afterwards."""

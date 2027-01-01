@@ -201,6 +201,41 @@ Slash command parameters:
 - Allow one ``rename(...)`` decorator to be used on several commands. It mixed up their
   names, or did nothing from the second one on.
 
+Translators of slash commands:
+
+- Behavior change: :meth:`app_commands.CommandTree.set_translator` loads the new translator
+  before it unloads the old one. The order was the opposite, which matters to translators
+  that share something, such as a global variable that ``unload`` clears. If ``load`` fails
+  or is cancelled, the old translator stays in use. It was unloaded, but still used, and
+  unloaded again later.
+- Behavior change: if ``unload`` of the old translator raises, the new one is in use. The
+  old one stayed, and was unloaded again later.
+- Allow calling :meth:`app_commands.CommandTree.set_translator` in ``unload``. It ended in a
+  :exc:`RecursionError`.
+- Use the translator of the newest call if several calls of
+  :meth:`app_commands.CommandTree.set_translator` overlap. It was the one that took longest
+  to load, also after the translator had been removed.
+- Behavior change: :meth:`app_commands.CommandTree.set_translator` raises
+  :exc:`ClientException` if another call is still loading or unloading the same translator.
+  It was loaded twice, or unloaded while it was in use.
+- Behavior change: :meth:`Client.close` removes the translator after it has unloaded it, also
+  one that is still being loaded. Set it again if you open the client again with
+  :meth:`Client.clear`, for example in :meth:`Client.setup_hook`. Otherwise
+  :meth:`app_commands.CommandTree.sync` uploads the commands without translations, and
+  :meth:`Interaction.translate` returns ``None``, as it also does after ``close``. The reopened
+  client used the unloaded one, and unloaded it a second time.
+- Behavior change: :meth:`app_commands.CommandTree.set_translator` ignores a translator while
+  the client closes. It was loaded, and never unloaded if the closing had got past that.
+- Behavior change: unload the translator if the closing is cancelled while it disconnects from
+  voice, for example because the program ends. The program then waits for ``unload``.
+- Behavior change: :meth:`app_commands.CommandTree.sync` starts the translations again if the
+  translator is replaced meanwhile, and raises :exc:`app_commands.TranslationError` if it is
+  removed, or if the closing of the client has just removed it. It uploaded what the unloaded
+  translator returned, usually without translations.
+- Allow adding commands to a group and removing them while
+  :meth:`app_commands.CommandTree.sync` translates it. ``sync`` ended in a :exc:`RuntimeError`.
+- Use a translator that is empty, such as a subclass of :class:`dict`. It was treated as none.
+
 Images and videos:
 
 - Add :attr:`Attachment.placeholder`, :attr:`Attachment.placeholder_version` and
@@ -508,8 +543,36 @@ Starting up and loading members:
 - Don't call :func:`on_ready` early and twice on Python 3.11 and older if the client
   gets a new session while guilds or members arrive.
 - Free the memory of :meth:`Guild.query_members` calls that failed.
+- Free the memory of guilds that were still loading when the client was closed.
 - Cache the members if ``Guild.chunk(cache=True)`` is called while a call without
   ``cache`` runs.
+
+Waiting for events:
+
+- Keep an error in the ``check`` of one :meth:`Client.wait_for` away from everybody
+  else. If the check cancelled its own task and then returned true or raised an error,
+  raised :exc:`asyncio.CancelledError`, or returned something without a truth value,
+  such as a NumPy array, the other waiting tasks and the event handlers missed the
+  event, and the bot could stop.
+- Let a ``check`` dispatch the event that it is checking. Other waiting tasks could be
+  forgotten, and the event handlers missed the event.
+- Behavior change: if a ``check`` calls :meth:`Client.wait_for`, the new call waits for
+  the next event. It returned the event that was being checked, from before the call.
+- Forget a :meth:`Client.wait_for` when it is over. After a timeout or a cancellation,
+  the client kept it, with its ``check`` and everything that the ``check`` refers to,
+  until the same event came again.
+- Dispatch events to everybody if an earlier event loop of the client was closed while
+  a task still waited for the event. The first such event raised :exc:`RuntimeError`,
+  and later ones could raise :exc:`asyncio.InvalidStateError`, so the other waiting
+  tasks and the event handlers missed them.
+- |commands| Call every listener with :func:`asyncio.eager_task_factory`, also if one
+  removes itself. The listener after it missed the event. As without eager tasks, an
+  event is for those who were listeners when it was dispatched: a listener that another
+  one adds meanwhile no longer gets it, and one that another one removes still does.
+- Keep errors in the functions of ``DiscordWebSocket.wait_for()`` away from the
+  connection and from each other, and forget a call when its future is done. An error in
+  ``result`` ended the connection. Behavior change: if a ``predicate`` calls
+  ``DiscordWebSocket.wait_for()``, the new call waits for the next event.
 
 Connecting, reconnecting and closing:
 
@@ -574,6 +637,20 @@ Connecting, reconnecting and closing:
   :exc:`ClientException`.
 - Don't call :func:`on_disconnect` of a reopened client because of a
   :meth:`Client.start` from before :meth:`Client.clear`.
+- Behavior change: end a :meth:`Client.login` from before :meth:`Client.clear` at its next
+  reply from Discord, with a :exc:`ClientException`. It ran :meth:`Client.setup_hook` a
+  second time, and could replace :attr:`Client.user` and :attr:`Client.application` of the
+  reopened client.
+- Keep the token of a reopened client if a :meth:`Client.login` from before
+  :meth:`Client.clear` fails. All requests of the client failed after that.
+- |commands| Behavior change: end a :meth:`Bot.close() <.ext.commands.Bot.close>` from
+  before :meth:`Client.clear` once the client is reopened. If a cog took long to unload,
+  it removed cogs of the reopened bot and closed it.
+- Behavior change: send at most 110 messages to the gateway in any 60 seconds. Up to 220
+  could go out at once, and Discord documents a limit of 120. A client that sends a lot can
+  wait longer now.
+- Keep sending to the gateway when the clock of the computer is set back. The client could
+  wait until the clock had caught up.
 - Let a client start again after :meth:`Client.close` and :meth:`Client.clear`. It
   raised "Session is closed". If you gave the client a connector, set a new one first.
 
@@ -639,6 +716,12 @@ Shards:
 - Don't raise :exc:`RuntimeError` from :meth:`AutoShardedClient.change_presence` if a
   shard is launched meanwhile. :attr:`Guild.me` shows the new presence only in the
   guilds of the shards that got it.
+- Behavior change: show a new presence in :attr:`Guild.me` as soon as the shard of the guild
+  has sent it. :meth:`AutoShardedClient.change_presence` waited for all shards first, and
+  could then replace a newer presence.
+- Keep the number of shards of a reopened :class:`AutoShardedClient` if a
+  :meth:`Client.start` from before :meth:`Client.clear` gets another one from Discord.
+  The client could use the wrong shard for a guild, or none.
 
 .. _vp2p7p1:
 

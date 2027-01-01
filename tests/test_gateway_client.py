@@ -21,6 +21,7 @@ import yarl
 import discord
 from discord import app_commands
 from discord.backoff import ExponentialBackoff
+from discord.ext import commands
 from discord.gateway import KeepAliveHandler
 from fakes import clock, http, payloads
 from fakes.clock import settle
@@ -157,8 +158,8 @@ class World:
         logger, handler = logging.getLogger('discord'), Errors(self.errors)
         logger.addHandler(handler)
         try:
-            with http.Rest(gateways=[self.gateway]) as rest, self._serving:
-                async with http.server(rest), self.server:
+            with http.Rest(gateways=[self.gateway]) as self.rest, self._serving:
+                async with http.server(self.rest), self.server:
                     try:
                         yield self
                     finally:
@@ -343,8 +344,9 @@ class Cleanup(app_commands.Translator):
 
 
 async def clean_up_with(client, run):
-    """Await run() while the client closes, before its connection is closed."""
-    await app_commands.CommandTree(client).set_translator(Cleanup(run))
+    """Await run() the next time the client closes, before its connection is closed."""
+    tree = client._connection._command_tree or app_commands.CommandTree(client)
+    await tree.set_translator(Cleanup(run))
 
 
 async def clear_at_once(client):
@@ -1354,14 +1356,7 @@ async def test_old_connect_does_not_wait_for_the_next_closing(world):
     world.delay = 1000.0
     world.server.hosts[DEFAULT] = Plan(refuse=0)
     connector = aiohttp.TCPConnector(limit=0)
-    client, gate, cleanups = world.client(connector=connector), world.gate(), []
-
-    async def hold_the_second_time():
-        cleanups.append(1)
-        if len(cleanups) == 2:
-            await gate()
-
-    await clean_up_with(client, hold_the_second_time)
+    client, gate = world.client(connector=connector), world.gate()
     old = world.start(client)
     await until(lambda: 'pause' in world.history, 'a pause')
     await connector.close()  # so that there is nothing left to wait for in close()
@@ -1371,6 +1366,7 @@ async def test_old_connect_does_not_wait_for_the_next_closing(world):
 
     async def clear_and_close():
         await clear_at_once(client)
+        await clean_up_with(client, gate)
         assert not old.done()
         await client.close()
 
@@ -1405,6 +1401,217 @@ async def test_connect_from_before_clear_ends(world):
         await ended(old, 'the old start() to end')
         assert world.history == [DEFAULT, DEFAULT]
         assert len(world.live) == 1
+
+
+# OldLoginGoesOn: an old login() writes what it gets into the reopened client, and runs setup_hook there
+
+
+class CountsSetups(Client):
+    """Remembers which tasks ran setup_hook, and can hold the reply to its first application_info()."""
+
+    def __init__(self, **options):
+        super().__init__(**options)
+        self.setups = []
+        self.hold = None
+
+    async def setup_hook(self):
+        self.setups.append(asyncio.current_task())
+
+    async def application_info(self):
+        application = await super().application_info()
+        if self.hold is not None:
+            gate, self.hold = self.hold, None
+            await gate()
+        return application
+
+
+USER, APPLICATION = '/users/@me', '/oauth2/applications/@me'
+
+
+@contextlib.asynccontextmanager
+async def reopened_while_repeating(world, client, path, failures=1):
+    """Discord answers the old login with 500, so that repeats this request after a pause. Meanwhile, the client is reopened.
+
+    Gives the old start() and the new one. That may have to wait until the old one has its reply.
+    """
+    world.rest.plans.extend(http.Fault(500, only=('GET', path)) for _ in range(failures))
+    async with client:
+        old = world.start(client)
+        await until(lambda: len(world.rest.plans) < failures, 'the error 500')
+        await close(client)
+    client.clear()
+    async with client:
+        new = world.start(client)
+        yield old, new
+        await closed(client, new)
+
+
+@pytest.mark.parametrize('path', [USER, APPLICATION])
+@pytest.mark.asyncio
+async def test_login_that_repeats_a_request_stops_after_clear(world, path):
+    client = world.client(CountsSetups)
+    async with reopened_while_repeating(world, client, path) as (old, new):
+        clock.skip(1)
+        with pytest.raises(discord.ClientException, match='closed and cleared'):
+            await ended(old, 'the old start() to end')
+        await world.ready(client, new)
+        assert client.setups == [new]
+        assert len(world.live) == 1
+
+
+@pytest.mark.parametrize('reply', ['user', 'application'])
+@pytest.mark.asyncio
+async def test_login_from_before_clear_changes_nothing(world, reply):
+    client, gate = world.client(CountsSetups), world.gate()
+    if reply == 'application':
+        client.hold = gate
+    else:
+        static_login = client.http.static_login
+
+        async def log_in_slowly(token):
+            client.http.static_login = static_login
+            user = await static_login(token)
+            await gate()
+            return user
+
+        client.http.static_login = log_in_slowly
+    async with client:
+        old = world.start(client)
+        await gate.reached()
+        await close(client)
+    client.clear()
+    async with client:
+        new, _ = await world.connected(client)
+        before = client.user, client.application, client.http.token
+        gate.open()
+        with pytest.raises(discord.ClientException, match='closed and cleared'):
+            await ended(old, 'the old start() to end')
+        assert all(a is b for a, b in zip(before, (client.user, client.application, client.http.token)))
+        assert client.setups == [new]
+        await closed(client, new)
+
+
+# OldLoginTakesToken: an old login() that fails takes the token away from the reopened client
+
+
+@pytest.mark.asyncio
+async def test_failed_login_from_before_clear_leaves_the_token(world):
+    client = world.client()
+    async with reopened_while_repeating(world, client, USER, failures=5) as (old, new):
+        end = time.monotonic() + LIMIT
+        while not old.done():
+            assert time.monotonic() < end, 'the old start() goes on'
+            clock.skip(1)
+            await asyncio.sleep(0.01)
+        with pytest.raises(discord.DiscordServerError):
+            old.result()
+        await world.ready(client, new)
+        assert client.http.token == world.gateway.token
+
+
+@pytest.mark.asyncio
+async def test_failed_login_puts_the_old_token_back(world):
+    client = world.client()
+    async with client:
+        await client.login(world.gateway.token)
+        world.rest.expect(401)
+        with pytest.raises(discord.LoginFailure):
+            await client.login('wrong')
+        assert client.http.token == world.gateway.token
+
+
+# OldCloseGoesOn: a close() of a bot that still unloads a cog ends the reopened bot
+
+
+class Bot(Waits, commands.Bot):
+    def __init__(self, **options):
+        super().__init__('!', help_command=None, **options)
+
+
+class SlowCog(commands.Cog):
+    def __init__(self, gate):
+        self.gate = gate
+
+    async def cog_unload(self):
+        await self.gate()
+
+
+class OtherCog(commands.Cog):
+    pass
+
+
+@pytest.mark.parametrize('last', [False, True])
+@pytest.mark.asyncio
+async def test_bot_close_from_before_clear_leaves_the_reopened_bot(world, last):
+    """The slow cog is the first one to be unloaded, or the last one."""
+    bot, gate = world.client(Bot), world.gate()
+    for cog in (OtherCog(), SlowCog(gate)) if last else (SlowCog(gate), OtherCog()):
+        await bot.add_cog(cog)
+    old, _ = await world.connected(bot)
+    first = asyncio.create_task(bot.close())
+    await gate.reached()
+    await closed(bot, old)
+    bot.clear()
+
+    new, _ = await world.connected(bot)
+    await bot.add_cog(OtherCog())
+    gate.open()
+    await ended(first, 'the first close()')
+    assert not bot.is_closed()
+    assert list(bot.cogs) == ['OtherCog']
+    assert len(world.live) == 1
+    await closed(bot, new)
+    assert not bot.cogs
+
+
+@pytest.mark.asyncio
+async def test_bot_close_from_before_clear_leaves_new_extensions(world, tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(tmp_path))
+    for name, teardown in ('ext_slow', 'await bot.gate()'), ('ext_other', 'pass'):
+        (tmp_path / f'{name}.py').write_text(f'async def setup(bot): pass\nasync def teardown(bot): {teardown}\n')
+    bot = world.client(Bot)
+    gate = bot.gate = world.gate()
+    await bot.load_extension('ext_slow')
+    await bot.load_extension('ext_other')
+    old, _ = await world.connected(bot)
+    first = asyncio.create_task(bot.close())
+    await gate.reached()
+    await closed(bot, old)
+    bot.clear()
+
+    new, _ = await world.connected(bot)
+    await bot.load_extension('ext_other')
+    gate.open()
+    await ended(first, 'the first close()')
+    assert not bot.is_closed()
+    assert list(bot.extensions) == ['ext_other']
+    await closed(bot, new)
+    assert not bot.extensions
+
+
+@pytest.mark.asyncio
+async def test_bot_close_waits_for_the_closing_of_another_call(world):
+    bot, gate, held = world.client(Bot), world.gate(), world.gate()
+    await bot.add_cog(SlowCog(gate))
+    task, _ = await world.connected(bot)
+    close_http = bot.http.close
+
+    async def close_slowly():
+        await held()
+        await close_http()
+
+    bot.http.close = close_slowly
+    first = asyncio.create_task(bot.close())
+    await gate.reached()
+    second = asyncio.create_task(bot.close())
+    await held.reached()
+    gate.open()
+    await settle()
+    assert not first.done()
+    held.open()
+    await ended(first, 'the first close()')
+    assert second.done() and bot.http._HTTPClient__session.closed
+    await ended(task, 'start() to end')
 
 
 # OldLoopDisturbsNew: the old connect() dispatches `disconnect` to the reopened client, or closes it
