@@ -368,6 +368,12 @@ go back with an older one ([#31](https://github.com/zacker150/discord.py/pull/31
 - **Types aren't checked, but fields must be there.** `since` may be 0.0, 1.5 or a text, `afk` a text, and an unknown `status`
   counts as online. A missing `since`, `afk` or `status` closes with 4002 (once each). The docs have `since` as "?integer".
 - **The old field `game`** still works in place of `activities`, in IDENTIFY and in a presence update.
+- **Discord tells a bot hardly anything about its own presence** (12 logins on 2027-01-01, two of them with the presences intent). The bot logged
+  in with or without a presence, and mostly changed it right after READY. Without the intent GUILD_CREATE never had a presence of the bot. With
+  it, it had the one of the login both times, once although the change was sent before GUILD_CREATE came. No PRESENCE_UPDATE about the bot came
+  in any of them until 2 s after the client was ready. With the intent the bot then also asked for itself with Request Guild Members and
+  `presences: true`: both answers had no presence. Not measured: what comes later than that, or in the GUILD_CREATE of a server that the bot
+  joins or whose outage ends. The library [remembers the presence](gateway-limiter/README.md#changes-of-the-presence) for `guild.me`.
 
 ### Requests for members
 
