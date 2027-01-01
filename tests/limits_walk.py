@@ -292,8 +292,9 @@ class Move(NamedTuple):
     give_up: bool = False  # the override of prepare turns a cancellation into a CommandError
 
 
-# What the model leaves out, for each task: its route, and whether its callback has started
-Hidden = Tuple[Tuple[Optional[str], bool], ...]
+# What the model leaves out, for each task: its route, whether its callback has started, and, in the after hook of a slash
+# command, whether the error handler is next
+Hidden = Tuple[Tuple[Optional[str], bool, bool], ...]
 
 
 class Plan(NamedTuple):
@@ -329,7 +330,7 @@ def moves(state, hidden: Hidden, uses, routes) -> List[Move]:
     waits can be cancelled, one that is ready can run, and an idle one can get another command.
     """
     result = []
-    for who, (pc, (route, started)) in enumerate(zip(state.pc, hidden)):
+    for who, (pc, (_, started, _)) in enumerate(zip(state.pc, hidden)):
         if pc == 'idle':
             result += [Move('arrive', who, use, route) for use in uses for route in routes]
         elif pc == 'waiting':
@@ -339,7 +340,7 @@ def moves(state, hidden: Hidden, uses, routes) -> List[Move]:
         else:
             outcomes = {'checks': AT_CHECKS, 'prep': AT_PREP}.get(pc, AT_CODE)
             result += [Move('run' if pc == 'woken' else outcome, who) for outcome in (['ok'] if pc == 'woken' else outcomes)]
-            if pc in ('body', 'errHold') and not state.freed[who]:
+            if pc == 'body' and not state.freed[who]:
                 result.append(Move('release', who))
             inside_prepare = pc in ('checks', 'prep', 'woken') or pc == 'body' and not started
             result += [Move('cancel', who, give_up=give_up) for give_up in ((False, True) if inside_prepare else (False,))]
@@ -353,7 +354,7 @@ def plan(state, hidden: Hidden, move: Move, full: bool) -> Plan:
     """
     who, kind = move.who, move.kind
     pc = state.pc[who]
-    route, started = hidden[who]
+    route, started, failing = hidden[who]
     text = (move.route or route) == 'text'
 
     def failed(action, error, *, handled=True):
@@ -361,8 +362,7 @@ def plan(state, hidden: Hidden, move: Move, full: bool) -> Plan:
         # Otherwise it goes through the state that the model has for the handler without stopping there.
         if text:
             return Plan(((action, who, 'idle'),), error)
-        stop = 'errHold' if action == 'SlashBodyFails' else 'errFree'
-        steps = ((action, who, stop),)
+        steps = ((action, who, 'errFree'),)
         return Plan(steps if handled else (*steps, ('ErrorHandled', who, 'idle')), error)
 
     if kind == 'arrive':
@@ -401,14 +401,12 @@ def plan(state, hidden: Hidden, move: Move, full: bool) -> Plan:
             return failed('OverrideFails', **cancelled)
         return failed('OverrideFails', AT_CODE[kind], handled=kind == 'error')
     if pc == 'body':
-        if kind == 'ok' or text:
-            return Plan((('BodyEnds', who, 'after'),), None)
-        if kind == 'cancel':
-            return failed('SlashBodyFails', None, handled=False)
-        return failed('SlashBodyFails', SLASH_CRASHED if kind == 'crash' else commands.CommandError)
+        return Plan((('BodyEnds', who, 'after'),), None)
     if pc == 'after':
-        return Plan((('AfterDone', who, 'idle'),), None)
-    assert pc in ('errHold', 'errFree')
+        # Only a CommandError gets to the error handler, and one of the hook replaces the one of the callback
+        handled = not text and (kind == 'error' or kind == 'ok' and failing)
+        return Plan((('AfterDone', who, 'errFree' if handled else 'idle'),), None)
+    assert pc == 'errFree'
     return Plan((('ErrorHandled', who, 'idle'),), None)
 
 
@@ -828,19 +826,18 @@ class Limits:
                     return
                 gates.errors[WHO.get()].append(describe(error))
                 who = WHO.get()
-                if not walk._holds(who, 'handler') or ctx.interaction is None:
-                    when = 'with a slot given back'
-                    if isinstance(error, commands.MaxConcurrencyReached):
-                        when = 'after a refusal'
-                    elif who in walk.queued:
-                        when = 'after waiting'
-                    elif walk.before[who] in walk.own_code:
-                        when = 'after a failed override'
-                    elif walk.before[who] == 'checks':
-                        when = 'after a failed global check' if walk.globally[who] else 'after failed checks'
-                    await release_nothing(ctx, when)
+                when = 'with a slot given back'
+                if isinstance(error, commands.MaxConcurrencyReached):
+                    when = 'after a refusal'
+                elif who in walk.queued:
+                    when = 'after waiting'
+                elif walk.before[who] in walk.own_code:
+                    when = 'after a failed override'
+                elif walk.before[who] == 'checks':
+                    when = 'after a failed global check' if walk.globally[who] else 'after failed checks'
+                await release_nothing(ctx, when)
                 if ctx.interaction is not None:
-                    act(await pause('handler', ctx))
+                    act(await stop('handler'))
 
         return Limited
 
@@ -942,7 +939,7 @@ class Limits:
         """Whether an invocation should have a slot, by where its user code is. This does not ask the library."""
         if who in self.freed:
             return False
-        return gate == 'prep' or gate in self.own_code or gate == 'handler' and self.before[who] == 'callback'
+        return gate == 'prep' or gate in self.own_code
 
     def project(self):
         """The state of the library as a state of the model, and which tasks are inside of their callback."""
@@ -978,7 +975,7 @@ class Limits:
                     if sem is None:
                         raise Mismatch(f'task {who} has a slot of {use}, which has no entry')
                 if pc == 'handler':
-                    pc = 'errHold' if self.before[who] == 'callback' else 'errFree'
+                    pc = 'errFree'
             started.append(pc == 'callback')
             pcs.append('body' if pc in ('override', 'callback') or self.direct and pc == 'prep' else pc)
             uses.append(use)
@@ -996,7 +993,7 @@ class Limits:
             name: sem and (sem.value, tuple(owners.get(id(future)) for future in sem._waiters))
             for name, sem in objects.items()
         }
-        freed = tuple(who in self.freed and pc in ('body', 'errHold') for who, pc in enumerate(pcs))
+        freed = tuple(who in self.freed and pc == 'body' for who, pc in enumerate(pcs))
         named = graph.number_semaphores(sems, mapping, contents)
         state = graph.Concurrency(self.limit, self.wait, tuple(pcs), tuple(uses), *named, freed)
         return state, tuple(started)
@@ -1042,7 +1039,7 @@ class ConcurrencyTour:
         self.model, self.every_place = model, every_place
         start = model.states[initial]
         self.world = Limits(len(start.pc), *self._sizes(model), start.limit, start.wait, **options)
-        nobody: Hidden = ((None, False),) * len(start.pc)
+        nobody: Hidden = ((None, False, False),) * len(start.pc)
         self.place = (initial, nobody)
         self.known: Dict[Any, List[Tuple[Move, Tuple[int, ...], Any]]] = {}
         self.left: Dict[Any, List[int]] = {}  # place -> numbers of the moves that may still have to be made
@@ -1098,8 +1095,11 @@ class ConcurrencyTour:
                 steps = self.plan(place, move).steps
                 way = self.follow(number, steps, move.use)
                 pc = self.model.states[way[-1]].pc[move.who]
-                route, started = hidden[move.who]
-                mine = (None, False) if pc == 'idle' else (move.route or route, pc == 'body' and (started or not steps))
+                route, started, _ = hidden[move.who]
+                failing = pc == 'after' and route == 'slash' and move.kind in ('error', 'crash')
+                mine = (move.route or route, pc == 'body' and (started or not steps), failing)
+                if pc == 'idle':
+                    mine = (None, False, False)
                 after = hidden[: move.who] + (mine,) + hidden[move.who + 1 :]
                 found.append(
                     (
@@ -1116,17 +1116,15 @@ class ConcurrencyTour:
         """Every step of the model in this state is one of the moves, or needs another route or place in the code."""
         reached = {edges[0] for _, edges, _ in found if edges}
         for (action, who), targets in self.model.steps[number].items():
-            route, started = hidden[who]
+            route, started, _ = hidden[who]
             for target in targets:
                 goal = self.model.states[target].pc[who]
                 other_route = (
-                    goal in ('errFree', 'errHold')
+                    goal == 'errFree'
                     and route == 'text'
                     or (route == 'slash' and goal == 'idle' and action not in ('ErrorHandled', 'AfterDone'))
                 )
-                other_code = (
-                    started if action == 'OverrideFails' else not started and action in ('BodyEnds', 'SlashBodyFails')
-                )
+                other_code = action == ('OverrideFails' if started else 'BodyEnds')
                 if (number, action, who, target) not in reached and not (other_route or other_code):
                     raise Mismatch(f'nothing does {action}({who}) in {self.model.states[number]}')
 
@@ -1201,7 +1199,7 @@ class ConcurrencyTour:
         state, started = self.world.project()
         if not exactly(state, self.model.states[number]):
             raise Mismatch(f'after {what}\nlibrary {state}\nmodel   {self.model.states[number]}')
-        if started != tuple(callback for _, callback in hidden):
+        if started != tuple(callback for _, callback, _ in hidden):
             raise Mismatch(f'after {what}, these are in their callback: {started}')
         self.world.check_idle(state)
 
@@ -1254,12 +1252,13 @@ class ConcurrencyTour:
 
     def _reports(self, move, pc, place, plan):
         """The error that the user hears about. One of a callback comes after the hooks, unless a hook fails too."""
-        text, started = place[1][move.who][0] == 'text', place[1][move.who][1]
+        route, started, _ = place[1][move.who]
         if move.kind == 'release':
             return None
-        if pc == 'body' and started and text:
-            self.due[move.who] = CRASHED if move.kind == 'crash' else AT_CODE.get(move.kind)
-        if pc in ('after', 'errFree', 'errHold') and move.kind != 'cancel':
+        if pc == 'body' and started:
+            crashed = CRASHED if route == 'text' else SLASH_CRASHED
+            self.due[move.who] = crashed if move.kind == 'crash' else AT_CODE.get(move.kind)
+        if pc in ('after', 'errFree') and move.kind != 'cancel':
             due = self.due.pop(move.who, None)
             # The library wraps errors of an error handler like those of a callback, and those of a hook not at all
             return CRASHED if move.kind == 'crash' and pc != 'after' else AT_CODE[move.kind] or due

@@ -92,32 +92,31 @@ MUTATIONS = {
         ('an override of prepare that fails keeps the slot', C, {}, [
             ('Commit(RecordRelease(Leave(Now, t, f), t, k, TRUE))', 'Commit(Leave(Now, t, f))')],
          'RefusedOnlyWhenFull'),
-        ('releasing the slot in an error handler gives it back twice', C, {}, [
+        ('releasing the slot in the callback gives it back twice', C, {}, [
             ('Nothing(t) == sem[t] = 0 /\\ ~(t \\in freed /\\ "OwnRelease" \\notin Fixed)',
-             'Nothing(t) == sem[t] = 0 /\\ ~(t \\in freed /\\ pc[t] = "errHold")')], 'LimitRespected'),
+             'Nothing(t) == sem[t] = 0 /\\ ~(t \\in freed /\\ pc[t] = "body")')], 'LimitRespected'),
         ('releasing no slot gives back that of somebody else', C, {}, [
             ('/\\ sem[t] # 0 \\/ "OwnRelease" \\notin Fixed\n', '/\\ sem[t] # 0 \\/ pc[t] = "errFree"\n')], 'LimitRespected'),
         ('releasing the slot oneself does nothing', C, {}, [
             ('         Commit(McRelease([Now EXCEPT !.sem[t] = 0,\n', '         Commit(([Now EXCEPT !.sem[t] = 0,\n'),
             ('THEN @ \\cup {t} ELSE @], t, k, FALSE))', 'THEN @ \\cup {t} ELSE @]))')], 'RefusedOnlyWhenFull'),
-        # BodyEnds, SlashBodyFails, ErrorHandled and AfterDone
+        # BodyEnds, ErrorHandled and AfterDone
         ('the slot is never given back', C, {}, [
             ('Commit(RecordRelease(Leave(Now, t, "after"), t, k, Recorded(r)))', 'Commit(Leave(Now, t, "after"))')],
          'EveryInvocationEnds'),
         ('the slot is given back after the after hooks', C, {}, [
             ('Commit(RecordRelease(Leave(Now, t, "after"), t, k, Recorded(r)))', 'Commit([Now EXCEPT !.pc[t] = "after"])'),
-            ('/\\ pc[t] = "after"\n    /\\ Commit(Leave(Now, t, "idle"))',
-             '/\\ pc[t] = "after"\n    /\\ Commit(RecordRelease(Leave(Now, t, "idle"), t, key[t], TRUE))')],
+            ('/\\ pc[t] = "after"\n    /\\ \\/ Commit(Leave(Now, t, "idle"))',
+             '/\\ pc[t] = "after"\n    /\\ \\/ Commit(RecordRelease(Leave(Now, t, "idle"), t, key[t], TRUE))')],
          'RefusedOnlyWhenFull'),
         ('the after hooks give the slot back again', C, {}, [
-            ('/\\ pc[t] = "after"\n    /\\ Commit(Leave(Now, t, "idle"))',
-             '/\\ pc[t] = "after"\n    /\\ Commit(RecordRelease(Leave(Now, t, "idle"), t, key[t], FALSE))')], 'LimitRespected'),
-        ('the slot is given back before the error handler', C, {}, [
-            ('/\\ Commit([Now EXCEPT !.pc[t] = "errHold"])',
-             '/\\ Commit(McRelease([Now EXCEPT !.pc[t] = "errHold"], t, key[t], TRUE))')], 'LimitRespected'),
-        ('the slot is not given back after the error handler', C, {}, [
-            ('THEN Commit(Leave(Now, t, "idle"))\n       ELSE \\E', 'THEN Commit(Leave(Now, t, "idle"))\n       ELSE IF pc[t] = "errHold" THEN Commit(Leave(Now, t, "idle"))\n       ELSE \\E')],
-         'EveryInvocationEnds'),
+            ('/\\ pc[t] = "after"\n    /\\ \\/ Commit(Leave(Now, t, "idle"))',
+             '/\\ pc[t] = "after"\n    /\\ \\/ Commit(RecordRelease(Leave(Now, t, "idle"), t, key[t], FALSE))')], 'LimitRespected'),
+        ('the error handler of a slash command runs before the slot is given back', C, {}, [
+            ('/\\ ~({"AfterHookSkipped", "OverrideLeaks"} \\subseteq Fixed)\n', '')], 'HandlerComesLast'),
+        ('the slot is given back again after the error handler', C, {}, [
+            ('THEN Commit(Leave(Now, t, "idle"))\n       ELSE \\E', 'THEN Commit(McRelease(Leave(Now, t, "idle"), t, key[t], FALSE))\n       ELSE \\E')],
+         'LimitRespected'),
         # Release and wake-up
         ('the last holder gives the slot back twice', C, {}, [
             (RELEASED, 'IF M.val[s] = limit - 1 /\\ M.wtr[s] = <<>> THEN SemRelease(SemRelease(M, s), s) ELSE ' + RELEASED)],

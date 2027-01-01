@@ -283,6 +283,51 @@ The fork requires Python 3.10 or newer and validates CI on Python 3.14.
 Install the ``voice`` extra for DAVE support. Free-threaded Python is not yet
 validated for DAVE and emits a warning at import.
 
+Changing commands:
+
+- |commands| Keep the checks, hooks and parent of a command in
+  :meth:`Command.update <.ext.commands.Command.update>`.
+- |commands| Keep the subcommands when a :class:`Group <.ext.commands.Group>` is updated.
+  Making it case insensitive raises
+  :exc:`CommandRegistrationError <.ext.commands.CommandRegistrationError>` if two names
+  become the same.
+- |commands| Keep the slash subcommands when a
+  :class:`HybridGroup <.ext.commands.HybridGroup>` is updated, and update the slash group
+  that is in the command tree. If the group gets a new name, both its text and its slash
+  command keep the old one until the group is removed and added again. The same goes for
+  the guilds of the slash command if it gets new ``guild_ids``.
+- |commands| Change nothing if :meth:`Command.update <.ext.commands.Command.update>`
+  raises an error.
+- |commands| Remove all names of a command in ``remove_command``. If it had got other aliases
+  after it was added, the old ones stayed and still ran it. After
+  :meth:`Command.update <.ext.commands.Command.update>`, both the old and the new name of the
+  command remove all of them.
+- |commands| Give a slash use of a hybrid command its arguments, and run the checks of the slash
+  command, also after :meth:`Command.update <.ext.commands.Command.update>` has taken the slash
+  command away. Discord still has it until the next sync.
+- |commands| Keep what earlier calls of :meth:`Command.update <.ext.commands.Command.update>` have
+  changed. Each call went back to the arguments that the command was created with, except for its
+  own. Copies of the command, and so new instances of a cog, now have the changes too.
+- |commands| Keep :attr:`Command.enabled <.ext.commands.Command.enabled>` and
+  :attr:`Command.extras <.ext.commands.Command.extras>` in
+  :meth:`Command.update <.ext.commands.Command.update>` if they were changed on the command. A
+  command that had been turned off with ``command.enabled = False`` was on again.
+- |commands| Update the slash command that is in the command tree when a
+  :class:`HybridCommand <.ext.commands.HybridCommand>` is updated, as for hybrid groups. The
+  command got a new one, and the bot kept sending the old one to Discord, with the old
+  description. A new name waits until the command is removed and added again.
+- |commands| Run the :meth:`after_invoke <.ext.commands.Command.after_invoke>` hooks of a hybrid
+  command also when it is used as a slash command and its callback raises an error or is
+  cancelled, as documented and as for text commands. They run before the error handler, and
+  ``max_concurrency`` has the slot back before both. Before, the error handler ran with the slot.
+- |commands| Refuse the slash command of a :class:`HybridGroup <.ext.commands.HybridGroup>` that
+  is turned off with ``enabled=False``, as its text command does. The fallback still ran.
+- |commands| Run the checks of a command in the order of their decorators also in a cog.
+  Each new instance of the cog reversed them, and a check that was added to the command of
+  one instance was added to all.
+
+Voice:
+
 - A1: Add voice opcode constants and a binary websocket hook, including frames
   received before the DAVE session exists.
 - A2: Handle JSON transitions and epochs without requiring an existing session;
