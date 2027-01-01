@@ -131,6 +131,11 @@ class Shard:
         self._event = EventItem(etype, self, error)
         self._queue_put(self._event)
 
+    def _stop(self, etype: int, error: Exception) -> None:
+        # The client closes because of this. That can take a while, as it may be connecting another shard
+        self.ws._presence_limiter.finish()
+        self._queue_put(EventItem(etype, self, error))
+
     def _cancel_task(self) -> None:
         if self._task is not None and not self._task.done():
             self._task.cancel()
@@ -184,7 +189,7 @@ class Shard:
             return
 
         if not self._reconnect:
-            self._queue_put(EventItem(EventType.close, self, e))
+            self._stop(EventType.close, e)
             return
 
         if isinstance(e, OSError) and e.errno in (54, 10054):
@@ -194,10 +199,10 @@ class Shard:
 
         if isinstance(e, ConnectionClosed):
             if e.code == 4014:
-                self._queue_put(EventItem(EventType.terminate, self, PrivilegedIntentsRequired(self.id)))
+                self._stop(EventType.terminate, PrivilegedIntentsRequired(self.id))
                 return
             if e.code != 1000:
-                self._queue_put(EventItem(EventType.close, self, e))
+                self._stop(EventType.close, e)
                 return
 
         retry = self._backoff.lost(self.ws)
@@ -221,7 +226,7 @@ class Shard:
             except asyncio.CancelledError:
                 break
             except Exception as e:
-                self._queue_put(EventItem(EventType.terminate, self, e))
+                self._stop(EventType.terminate, e)
                 break
 
     async def reconnect(self) -> None:
@@ -256,7 +261,7 @@ class Shard:
             self.ws._logged_in = False
             retry = self._handle_disconnect(e)
         except Exception as e:
-            self._queue_put(EventItem(EventType.terminate, self, e))
+            self._stop(EventType.terminate, e)
             return
         else:
             if self._closing.started:
@@ -547,7 +552,7 @@ class AutoShardedClient(Client):
 
                 error = exc.lost if isinstance(exc, ReconnectWebSocket) else exc
                 if error is not None and not self._reconnect:
-                    await self.close()
+                    await self._close_after_loss()
                     if isinstance(error, ConnectionClosed) and error.code == 1000:
                         return
                     raise error from None
@@ -609,7 +614,11 @@ class AutoShardedClient(Client):
             raise
         return not locking.cancelled()
 
-    async def connect(self, *, reconnect: bool = True) -> None:
+    def _end_gateway(self) -> None:
+        for shard in self.__shards.values():
+            shard.ws._presence_limiter.finish()
+
+    async def _run_gateway(self, *, reconnect: bool) -> None:
         self._reconnect = reconnect
         closing = self._closing
         await self.launch_shards()
@@ -619,7 +628,7 @@ class AutoShardedClient(Client):
             if closing.started:
                 break
             if item.type == EventType.close:
-                await self.close()
+                await self._close_after_loss()
                 if isinstance(item.error, ConnectionClosed):
                     if item.error.code == 4014:
                         raise PrivilegedIntentsRequired(item.shard.id) from None
@@ -627,7 +636,7 @@ class AutoShardedClient(Client):
                         return
                 raise item.error
             elif item.type == EventType.terminate:
-                await self.close()
+                await self._close_after_loss()
                 raise item.error
 
             if not await self._lock_shard(item.shard):
@@ -684,6 +693,7 @@ class AutoShardedClient(Client):
                             self.__queue.put_nowait(EventItem(EventType.clean_close, None, None))
 
         self._start_closing()
+        self._end_gateway()
         self._closing_task = asyncio.create_task(_close())
         if self.__locking is not None:
             self.__locking.cancel()
@@ -743,7 +753,8 @@ class AutoShardedClient(Client):
             If the ``activity`` parameter is not of proper type.
         ConnectionResetError
             A shard isn't connected, or was closed before the change could be sent, also by
-            :meth:`ShardInfo.disconnect` or :meth:`ShardInfo.reconnect`.
+            :meth:`ShardInfo.disconnect` or :meth:`ShardInfo.reconnect`. Or it lost its connection
+            while the client was closing, and doesn't connect again.
         """
 
         if status is None:

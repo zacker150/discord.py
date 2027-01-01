@@ -836,6 +836,25 @@ class Client:
             The websocket connection has been terminated.
         """
 
+        closing = self._closing
+        try:
+            await self._run_gateway(reconnect=reconnect)
+        finally:
+            # Cancelled by run() on Ctrl+C, for example. The cleanups come after that
+            if not closing.started:
+                self._end_gateway()
+
+    def _end_gateway(self) -> None:
+        # Nobody opens another connection. The closing waits for the cleanups, and they can wait for a change of the presence
+        if self.ws is not None:
+            self.ws._presence_limiter.finish()
+
+    async def _close_after_loss(self) -> None:
+        # Bot.close() runs the cleanups of cogs before the client counts as closed
+        self._end_gateway()
+        await self.close()
+
+    async def _run_gateway(self, *, reconnect: bool) -> None:
         backoff = GatewayBackoff()
         ws_params = {
             'initial': True,
@@ -865,6 +884,9 @@ class Client:
                 coro = DiscordWebSocket.from_client(self, **ws_params)
                 ws = self.ws = await asyncio.wait_for(coro, timeout=60.0)
                 ws_params['initial'] = False
+                if closing.started:
+                    # close() didn't know this one if it is the first
+                    ws._presence_limiter.finish()
                 while True:
                     await ws.poll_event()
             except ReconnectWebSocket as e:
@@ -877,7 +899,7 @@ class Client:
                 if closing.started:
                     break
                 if e.lost is not None and not reconnect:
-                    await self.close()
+                    await self._close_after_loss()
                     if e.lost.code == 1000:
                         return
                     raise e.lost from None
@@ -911,7 +933,7 @@ class Client:
                     break
                 logged_in = ws is not None and ws._logged_in
                 if not reconnect:
-                    await self.close()
+                    await self._close_after_loss()
                     if isinstance(exc, ConnectionClosed) and exc.code == 1000:
                         # clean close, don't re-raise this
                         return
@@ -933,7 +955,7 @@ class Client:
                 # regardless and rely on is_closed instead
                 if isinstance(exc, ConnectionClosed):
                     if exc.code != 1000:
-                        await self.close()
+                        await self._close_after_loss()
                         if exc.code == 4014:
                             raise PrivilegedIntentsRequired(exc.shard_id) from None
                         raise
@@ -1018,6 +1040,7 @@ class Client:
                         self.loop = MISSING
 
         self._start_closing()
+        self._end_gateway()
         self._closing_task = asyncio.create_task(_close())
         await asyncio.shield(self._closing_task)
 
@@ -2388,7 +2411,8 @@ class Client:
         TypeError
             If the ``activity`` parameter is not the proper type.
         ConnectionResetError
-            The client isn't connected, or was closed before the change could be sent.
+            The client isn't connected, or was closed before the change could be sent. Or it lost
+            its connection while it was closing, and doesn't connect again.
         """
 
         if status is None:

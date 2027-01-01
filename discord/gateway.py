@@ -176,6 +176,7 @@ class PresenceRatelimiter:
     before it are over when that is done. If it is cancelled, the one before it is the last one again.
 
     Each connection passes this on to the next one, also to one with a new session. So those that wait then are not lost.
+    Once nobody opens another connection, they wait only as long as there is one.
     """
 
     def __init__(self, ws: DiscordWebSocket, count: int = 5, per: float = 20.5) -> None:
@@ -193,6 +194,8 @@ class PresenceRatelimiter:
         self.connection: int = 0
         self.ready: bool = True
         self.closed: bool = False
+        # Nobody waits if this is set and ready is not
+        self.final: bool = False
         self._timer: Optional[asyncio.TimerHandle] = None
         # Sends the last one that waits, once GatewayRatelimiter lets it
         self._sending: Optional[asyncio.Task[None]] = None
@@ -205,8 +208,8 @@ class PresenceRatelimiter:
 
     async def send(self, number: int, data: str) -> bool:
         """Returns whether guild.me should show this change: no later one was sent meanwhile, and the connection is still the last one."""
-        if self.closed:
-            # Before the socket is. Nobody would end the wait
+        if self.closed or (self.final and not self.ready):
+            # Nobody would end the wait. The socket can still be open, or a new one not logged in yet
             raise self._closed_error()
 
         change = PresenceChange(number, data)
@@ -261,11 +264,19 @@ class PresenceRatelimiter:
         self._wake()
 
     def lost(self, ws: DiscordWebSocket) -> None:
-        """Changes that wait go on waiting, for the next connection."""
+        """Changes that wait go on waiting for the next connection, if there can be one."""
         if ws is self.ws:
             self.ready = False
             self._interrupt()
             self._wake()
+            if self.final:
+                self._fail()
+
+    def finish(self) -> None:
+        """Nobody opens another connection. As long as there is one, changes still wait for room, so that a cleanup can send a last one."""
+        self.final = True
+        if not self.ready:
+            self._fail()
 
     def close(self) -> None:
         """Nobody tries to connect again by themselves, so this ends the wait of everybody."""
@@ -273,6 +284,9 @@ class PresenceRatelimiter:
         self.connection += 1
         self._interrupt()
         self._wake()
+        self._fail()
+
+    def _fail(self) -> None:
         over, self.waiting = self.waiting, []
         for change in over:
             self._end(change, None, self._closed_error())

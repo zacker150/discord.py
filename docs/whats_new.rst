@@ -882,7 +882,8 @@ Shards:
   nobody saw. Now :meth:`Client.change_presence` waits, which can take about 20 seconds, or
   longer if the limit on all messages is used up or the connection is lost. Only the last
   one of the calls that wait is sent, and the others return together with it. If the client
-  or the shard is closed meanwhile, they raise :exc:`ConnectionResetError`.
+  or the shard is closed meanwhile, they raise :exc:`ConnectionResetError`. They also do if
+  the connection is lost while the client closes, because it doesn't connect again.
 - Behavior change: if calls of :meth:`AutoShardedClient.change_presence` overlap, the last
   call decides on every shard. An earlier one that took longer at the first shards could
   replace its presence on the others.

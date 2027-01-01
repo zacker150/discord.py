@@ -103,7 +103,14 @@ and `guild.me` showed a presence that nobody saw. `PresenceRatelimiter` in `disc
 - `GatewayRatelimiter` has a limit of its own, on all messages. Which change goes out is decided when that lets it go, so it is the last one also then.
   A change counts from that moment.
 - Each connection passes the limiter on to the next one. A resumed session goes on counting, as at Discord, and a new one starts afresh.
-  Calls that wait when a connection is lost are sent on the next one, in their turn. They only fail if the client or the shard is closed.
+  Calls that wait when a connection is lost are sent on the next one, in their turn. They fail if the client or the shard is closed, or if no
+  next one comes.
+- Nobody opens another connection once the client has begun to close, or `connect()` is over, for example after Ctrl+C, or a shard has stopped for
+  good. From then on a call waits only as long as there is a connection that is logged in. `close()` waits for the cleanups of cogs and of the
+  translator, and a cleanup can wait for a call, so a call that waits in vain would keep the client open forever. While the connection is there, the
+  last presence of a cleanup is still sent. An attempt that was under way can still succeed, and then calls work again.
+- `ShardInfo.disconnect()` closes the limiter of that shard, so calls fail until somebody connects it again. They could wait for that, but it may never
+  happen, and a call for all shards would wait with them.
 - The limiter is closed just before the socket. A call in between raises an error, because nobody would end its wait.
   A client closes both after its voice clients and its translator are done, and until then calls work as usual.
 - A change counts even if its send fails, because Discord can have it.
@@ -123,29 +130,35 @@ and `guild.me` showed a presence that nobody saw. `PresenceRatelimiter` in `disc
 | `CacheIsRight` | `guild.me` shows what others see, once nothing is on its way. |
 | `NobodyWaitsForClosed` | Nobody waits for a client that is closed. |
 | `EverybodyReturns` (liveness) | Every call ends. |
+| `ClosingEnds` (liveness) | `close()` ends, although a cleanup waits for a call and the connection is lost. |
 
 In the model 2 changes are allowed in 3 ticks, the library waits one tick longer, and a message takes up to one tick. Calls come in any order and
 at any time, also during the closing and after it. A closed shard can connect again with the same limiter, as `ShardInfo.connect()` does it. For a client
 closed is final: `clear()` and `start()` make a new limiter. The model lets such a shard also resume its session, which is more than what can happen.
+The closing of a client has two steps. First nobody opens another connection, which is also so after Ctrl+C. Then the cleanups run, and only after them
+the limiter and the socket are closed. Which calls a cleanup waits for isn't known, so in the model the second step waits for all of them.
 
 | Config | What is different | Result | Distinct states | Time |
 | --- | --- | --- | --- | --- |
-| `Presences.cfg` | all fixed, 3 calls that can be cancelled, the connection can be closed, and it is lost or opened again once | no error | 303,120 (all) | 127 s |
-| `PresencesLarger.cfg` | 5 calls, the connection is lost once but not closed, safety only | no error | 14,902,988 (all) | 6 min 47 s |
-| `PresencesCoverage.cfg` | only `OutlivesClient` and `CallAfterClose` fixed, checks only `TypeOK`, every action is taken | no error | 1,839,431 (all) | 49 s |
-| `PresencesUnlimited.cfg` | as it was | `DoneMeansSeen` fails | 2,113 | 3 s |
-| `PresencesUnlimitedCache.cfg` | as it was | `CacheIsRight` fails | 2,513 | 3 s |
-| `PresencesByArrival.cfg` | calls have no numbers | `NeverOlder` fails | 226 | 3 s |
-| `PresencesForgetsOnResume.cfg` | wrong fix where a resumed session starts a new count | `NothingLost` fails | 9,280 | 3 s |
-| `PresencesCountedEarly.cfg` | wrong fix that counts a change before `GatewayRatelimiter` lets it go | `NothingLost` fails | 32,362 | 4 s |
-| `PresencesReturnsEarly.cfg` | wrong fix where a call returns as soon as a later one waits | `DoneMeansSeen` fails | 13 | 2 s |
-| `PresencesForgetsFailure.cfg` | wrong fix where a call that comes late returns at once, although the later one can fail | `DoneMeansSeen` fails | 583 | 3 s |
-| `PresencesOutlivesClient.cfg` | wrong fix that goes on waiting after the client is closed | `NobodyWaitsForClosed` fails | 40 | 3 s |
-| `PresencesCallAfterClose.cfg` | wrong fix where a call waits that comes between the closing of the limiter and that of the socket | `NobodyWaitsForClosed` fails | 51 | 3 s |
-| `PresencesNoExtra.cfg` | wrong fix without the half second | `NothingLost` fails | 1,811 | 3 s |
+| `Presences.cfg` | all fixed, 3 calls that can be cancelled, the connection can be closed, and it is lost or opened again once | no error | 603,726 (all) | 105 s |
+| `PresencesLarger.cfg` | 5 calls, the connection is lost once but not closed, safety only | no error | 14,902,988 (all) | 2 min 19 s |
+| `PresencesCoverage.cfg` | only `OutlivesClient` and `CallAfterClose` fixed, checks only `TypeOK`, every action is taken | no error | 3,678,862 (all) | 63 s |
+| `PresencesUnlimited.cfg` | as it was | `DoneMeansSeen` fails | 2,149 | 3 s |
+| `PresencesUnlimitedCache.cfg` | as it was | `CacheIsRight` fails | 2,516 | 3 s |
+| `PresencesByArrival.cfg` | calls have no numbers | `NeverOlder` fails | 202 | 3 s |
+| `PresencesForgetsOnResume.cfg` | wrong fix where a resumed session starts a new count | `NothingLost` fails | 9,741 | 3 s |
+| `PresencesCountedEarly.cfg` | wrong fix that counts a change before `GatewayRatelimiter` lets it go | `NothingLost` fails | 32,813 | 4 s |
+| `PresencesReturnsEarly.cfg` | wrong fix where a call returns as soon as a later one waits | `DoneMeansSeen` fails | 10 | 2 s |
+| `PresencesForgetsFailure.cfg` | wrong fix where a call that comes late returns at once, although the later one can fail | `DoneMeansSeen` fails | 740 | 3 s |
+| `PresencesOutlivesClient.cfg` | wrong fix that goes on waiting after the client is closed | `NobodyWaitsForClosed` fails | 61 | 3 s |
+| `PresencesCallAfterClose.cfg` | wrong fix where a call waits that comes between the closing of the limiter and that of the socket | `NobodyWaitsForClosed` fails | 95 | 3 s |
+| `PresencesLostInClosing.cfg` | wrong fix where a call waits for the next connection if this one is lost while the client closes | `ClosingEnds` fails | 15,989 | 4 s |
+| `PresencesClosingWhileLost.cfg` | wrong fix where a call goes on waiting if the client closes while it has no connection | `ClosingEnds` fails | 16,028 | 4 s |
+| `PresencesNoExtra.cfg` | wrong fix without the half second | `NothingLost` fails | 1,812 | 3 s |
 | `PresencesStuck.cfg` | `GatewayRatelimiter` never lets anybody through | `EverybodyReturns` fails | 309 | 4 s |
 
 `tests/test_presence_limit.py` checks `DoneMeansSeen`, `NeverOlder` and `CacheIsRight` on the real library with random calls, cancellations, pauses, lost connections and new sessions.
+`tests/test_presence_cleanup.py` checks `ClosingEnds` with Ctrl+C, lost connections, `close()` and calls in random orders.
 
 **Known limits.**
 
@@ -153,7 +166,7 @@ closed is final: `clear()` and `start()` make a new limiter. The model lets such
 - Nobody tells the library whether Discord got a presence if its call is cancelled during the send. `guild.me` keeps the old one then.
 - The same holds if the connection is lost during the send. Discord may have that presence or not.
 - A call that is made while there is no connection raises an error at once, also if earlier calls still wait. Once there is a new socket, it waits
-  until that is logged in.
+  until that is logged in, or raises the same error if the client closes.
 
 ## Assumptions that TLC doesn't check
 
