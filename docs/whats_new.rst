@@ -279,6 +279,11 @@ Cached messages, threads and events:
 - Don't put a cached :class:`Thread` back to an older state when a message that started it
   is fetched, for example with :meth:`abc.Messageable.history`. Its name, tags, or whether
   it is archived stayed wrong until the next change.
+- Keep the tags of earlier calls in :meth:`Thread.add_tags`, :meth:`Thread.remove_tags`
+  and :meth:`ForumChannel.create_tag`. Two calls in a row could undo each other, because
+  Discord's update of the first one hadn't arrived yet.
+- Behavior change: these methods fetch the current tags first, which is one more request.
+  Calls for the same thread or forum wait for each other.
 
 Images and videos:
 

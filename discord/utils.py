@@ -74,6 +74,7 @@ import sys
 import types
 import typing
 import warnings
+import weakref
 import logging
 
 import yarl
@@ -617,6 +618,23 @@ def get(iterable: _Iter[T], /, **attrs: Any) -> Union[Optional[T], Coro[Optional
 
 def _unique(iterable: Iterable[T]) -> List[T]:
     return [x for x in dict.fromkeys(iterable)]
+
+
+# A lock exists while somebody has it or waits for it
+_edit_locks: weakref.WeakValueDictionary[Tuple[asyncio.AbstractEventLoop, int], asyncio.Lock] = weakref.WeakValueDictionary()
+
+
+def _edit_turn(id: int) -> asyncio.Lock:
+    """Gives turns to edits that replace a list of the resource with this ID.
+
+    Discord has no request to add or remove one entry of these lists. So the library reads the list, and sends all of it
+    with the change. That would undo an edit which comes in between.
+    """
+    key = (asyncio.get_running_loop(), id)
+    lock = _edit_locks.get(key)
+    if lock is None:
+        lock = _edit_locks[key] = asyncio.Lock()
+    return lock
 
 
 def _get_as_snowflake(data: Any, key: str) -> Optional[int]:
