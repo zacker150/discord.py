@@ -396,7 +396,10 @@ async def test_closed_between_two_connections(shards):
         await w.wire().abort()
         await w.until(lambda: len(w.server.wires) > wires)
         assert not waiting.done()
+        attempts = [t for t in asyncio.all_tasks() if t.get_coro().__name__ == 'from_client']
         await w.client.close()
+        # Before Python 3.12 wait_for() runs the attempt in a task, and nobody reads its exception if close() comes first
+        await asyncio.gather(*attempts, return_exceptions=True)
         with pytest.raises(ConnectionResetError):
             await waiting
 

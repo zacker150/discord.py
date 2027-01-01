@@ -871,6 +871,10 @@ class Client:
             'shard_id': self.shard_id,
         }
         closing = self._closing
+        if self.ws is not None and not closing.started:
+            # An earlier connect() ended without close(). Changes that still wait go on with our connections
+            ws_params['presences'] = self.ws._presence_limiter
+            self.ws._presence_limiter.resume()
 
         def next_attempt(logged_in: bool, resume: bool) -> None:
             if self.ws is None:
@@ -1223,6 +1227,7 @@ class Client:
             self._connection._activity = value.to_dict()  # type: ignore
         else:
             raise TypeError('activity must derive from BaseActivity.')
+        self._connection._given_activity = value
 
     @property
     def status(self) -> Status:
@@ -1243,6 +1248,7 @@ class Client:
             self._connection._status = str(value)
         else:
             raise TypeError('status must derive from Status.')
+        self._connection._given_status = value
 
     @property
     def allowed_mentions(self) -> Optional[AllowedMentions]:
@@ -2422,19 +2428,14 @@ class Client:
             If the ``activity`` parameter is not the proper type.
         ConnectionResetError
             The client isn't connected, or was closed before the change could be sent. Or it lost
-            its connection while it was closing, and doesn't connect again.
+            its connection while it was closing or after :meth:`connect` has ended, and doesn't
+            connect again.
         """
 
         if status is None:
-            status_str = 'online'
             status = Status.online
-        elif status is Status.offline:
-            status_str = 'invisible'
-            status = Status.offline
-        else:
-            status_str = str(status)
 
-        latest = await self.ws.change_presence(activity=activity, status=status_str)
+        latest = await self.ws.change_presence(activity=activity, status=str(status))
         if not latest:
             # The guilds show a later presence, or belong to a later connection
             return
