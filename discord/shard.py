@@ -125,6 +125,9 @@ class Shard:
     def _start_task(self, coro: Coroutine[Any, Any, None]) -> None:
         self._task = asyncio.create_task(coro)
 
+    def is_read(self) -> bool:
+        return self.ws.open and self._task is not None and not self._task.done()
+
     def launch(self) -> None:
         self._start_task(self.worker())
 
@@ -213,11 +216,20 @@ class Shard:
         await asyncio.sleep(retry)
         self._request(EventType.reconnect, e)
 
+    async def _poll_event(self) -> None:
+        try:
+            await self.ws.poll_event()
+        except Exception:
+            if self._client._gateway_ended:
+                # Nobody will connect the shard again. Before the pause, because the closing can wait for these
+                self._client._connection.clear_chunk_requests(self.id)
+            raise
+
     async def worker(self) -> None:
         resuming = self.ws.session_id is not None
         while True:  # Until close() cancels it
             try:
-                await self.ws.poll_event()
+                await self._poll_event()
             except ReconnectWebSocket as e:
                 await self._handle_reconnect(e, resuming=resuming)
                 break
@@ -617,8 +629,16 @@ class AutoShardedClient(Client):
         return not locking.cancelled()
 
     def _end_gateway(self) -> None:
+        self._gateway_ended = True
         for shard in self.__shards.values():
             shard.ws._presence_limiter.finish()
+            # The other shards are still read, until they lose their connection
+            if not shard.is_read():
+                self._connection.clear_chunk_requests(shard.id)
+
+    def _ignores_answers(self, shard_id: int) -> bool:
+        shard = self.__shards.get(shard_id)
+        return shard is not None and shard.ws.open and (self._closing.started or not shard.is_read())
 
     async def _run_gateway(self, *, reconnect: bool) -> None:
         self._reconnect = reconnect
@@ -696,6 +716,8 @@ class AutoShardedClient(Client):
 
         self._start_closing()
         self._end_gateway()
+        # Cleanups can wait for these, and the closing waits for the cleanups
+        self._connection.clear_chunk_requests(None)
         self._closing_task = asyncio.create_task(_close())
         if self.__locking is not None:
             self.__locking.cancel()

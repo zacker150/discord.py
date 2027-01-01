@@ -763,6 +763,17 @@ Starting up and loading members:
 - Don't call :func:`on_ready` early if the client gets three sessions in a row.
 - Don't call :func:`on_ready` early and twice on Python 3.11 and older if the client
   gets a new session while guilds or members arrive.
+- Close the client even if a cleanup waits for :meth:`Guild.chunk`, for example
+  :meth:`Cog.cog_unload <.ext.commands.Cog.cog_unload>` after Ctrl+C or a fatal close
+  code, or :meth:`Translator.unload <.app_commands.Translator.unload>`. Both waited for
+  each other forever.
+- Behavior change: :meth:`Client.close` ends each :meth:`Guild.chunk` when it starts, not
+  at its end. Until the connection is closed, new calls return an empty list at once, and
+  :meth:`Guild.query_members` raises :exc:`asyncio.TimeoutError`. An answer that came while
+  the client closed still counted before. The same goes for a connection that nobody reads
+  any more because :meth:`Client.connect` was cancelled or has failed. A
+  :class:`~.ext.commands.Cog` that is unloaded by :meth:`Bot.close <.ext.commands.Bot.close>`
+  while the client is connected still gets all members.
 - Free the memory of :meth:`Guild.query_members` calls that failed.
 - Free the memory of guilds that were still loading when the client was closed.
 - Cache the members if ``Guild.chunk(cache=True)`` is called while a call without
