@@ -423,7 +423,8 @@ class Interaction(Generic[ClientT]):
             'type': 3,
             'token': self.token,
         }
-        return Webhook.from_state(data=payload, state=self._state)
+        # The client may have been closed since the interaction arrived
+        return Webhook.from_state(data=payload, state=self._state, session=self._session)
 
     @property
     def created_at(self) -> datetime.datetime:

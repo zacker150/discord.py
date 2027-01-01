@@ -30,6 +30,7 @@ import itertools
 import logging
 import math
 import sys
+import weakref
 from typing import (
     Any,
     Callable,
@@ -697,6 +698,18 @@ class _Opening:
             timer.cancel()
 
 
+# The HTTP session of a client -> the opening that it belongs to. Webhooks and interactions only know the session.
+_openings: weakref.WeakKeyDictionary[aiohttp.ClientSession, _Opening] = weakref.WeakKeyDictionary()
+
+
+def _opening_of(session: aiohttp.ClientSession) -> Optional[_Opening]:
+    """Gives ``None`` for a session of the user, which closing a client doesn't end."""
+    try:
+        return _openings.get(session)
+    except TypeError:
+        return None  # The user's own kind of session, without weak references or a hash
+
+
 class _RatelimitToken:
     """What one request holds while it uses a :class:`Ratelimit`."""
 
@@ -1187,6 +1200,7 @@ class HTTPClient:
         if self._opening.is_closed:
             self._opening.has_next = True
             self._opening = _Opening()
+        _openings[session] = self._opening
 
         loop = asyncio.get_running_loop()
         if self._ratelimit_loop is not loop:

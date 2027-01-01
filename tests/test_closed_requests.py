@@ -13,19 +13,22 @@ import io
 import logging
 import sys
 import time
+from contextlib import asynccontextmanager
 from typing import Any, Iterable
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
+import aiohttp
 import pytest
 
 import discord
 from discord.ext import commands, tasks
-from discord.http import _Opening
+from discord.http import _Opening, _openings
+from discord.webhook.async_ import AsyncWebhookAdapter, async_context
 from cached_edits_world import World as EditedWorld
 from fakes import clock
 from fakes.http import Fault, Rest
 
-from fake_views import CHANNEL, COMMAND, GUILD, Clicks, Form, World, on_fake_clock, settle
+from fake_views import APP, CHANNEL, COMMAND, GUILD, Clicks, Form, World, on_fake_clock, settle
 from test_http_ratelimit import (
     EPOCH,
     Server,
@@ -960,3 +963,213 @@ def test_own_error_handler_of_a_bot_that_is_closed(begin):
     with log() as levels:
         clock.run(main(), patch_datetime=True)
     assert [str(error)[: len(CLOSED)] for error in got] == [CLOSED] and not levels
+
+
+# -- webhooks and interactions, which use the HTTP session of the client
+
+
+PAUSES = {
+    'a rate limit': (429, {'Via': 'fake'}, {'retry_after': 15}),
+    'an error of Discord': (502, {}, {}),
+    'a connection reset': ConnectionResetError(54, 'Connection reset by peer'),
+}
+
+
+@pytest.mark.parametrize('reopened', [False, True])
+@pytest.mark.parametrize('kind', ['response', 'follow-up', 'webhook'])
+@pytest.mark.parametrize('pause', PAUSES.values(), ids=PAUSES)
+@on_fake_clock
+async def test_webhook_call_of_a_closed_client(d, pause, kind, reopened):
+    forget_limits()
+    interaction = await d.command()
+    if kind == 'response':
+        request, path = interaction.response.send_message('x'), '/interactions/.*/callback'
+    elif kind == 'follow-up':
+        await interaction.response.defer()
+        request, path = interaction.followup.send('x'), f'/webhooks/{APP}/.*'
+    else:
+        request, path = (await own_webhook(d)).send('x'), '/webhooks/1/.*'
+    d.rest.plans.append(Fault(pause, only=('POST', path)))
+    before = len(d.rest.requests)
+    sending = asyncio.create_task(request)
+    await settle()
+    assert not d.rest.plans and not sending.done()
+    if reopened:
+        await start_again(d)
+    else:
+        await d.client.close()
+    await ends_at_once(sending)
+    await asyncio.sleep(100)
+    assert [request.method for request in d.rest.requests[before:]].count('POST') == 1
+
+
+def forget_limits() -> None:
+    """Those of an earlier test, whose clock was another one."""
+    async_context.set(AsyncWebhookAdapter())
+
+
+async def own_webhook(d: Any) -> discord.Webhook:
+    if '1' not in d.rest.hooks:
+        d.rest.webhook(1, 'hook', channel=CHANNEL)
+    return await d.client.fetch_webhook(1)
+
+
+@on_fake_clock
+async def test_queue_of_a_webhook(d):
+    """All calls of the closed client end. Those of the next start wait for the limit and for nothing else."""
+    forget_limits()
+    hook = await own_webhook(d)
+    tell_to_wait(d.rest, 50, 'POST', '/webhooks/1/.*')
+    waiting = [asyncio.create_task(hook.send(f'old {n}')) for n in range(4)]
+    await settle()
+    told = time.monotonic()
+    await d.client.close()
+    for task in waiting:
+        await ends_at_once(task)
+    with pytest.raises(RuntimeError, match=CLOSED):
+        await hook.send('on a closed client')
+    assert time.monotonic() == told
+
+    await start_again(d)
+    hook = await own_webhook(d)
+    await asyncio.gather(*(hook.send('new') for _ in range(2)))
+    assert time.monotonic() - told == pytest.approx(50, abs=0.1)
+    sent = [r.body['content'] for r in d.rest.requests if r.method == 'POST' and r.path.startswith('/webhooks/1')]
+    assert sent == ['old 0', 'new', 'new']
+
+
+@on_fake_clock
+async def test_queue_of_a_webhook_without_a_limit(d):
+    """The call that gets its turn has nothing to wait for. It looks anyway."""
+    forget_limits()
+    hook = await own_webhook(d)
+    d.rest.plans.append(Fault(502, only=('POST', '/webhooks/1/.*')))
+    waiting = [asyncio.create_task(hook.send('x')) for _ in range(3)]
+    await settle()
+    await d.client.close()
+    for task in waiting:
+        await ends_at_once(task)
+
+
+@on_fake_clock
+async def test_webhook_with_a_session_of_the_user(d):
+    """It has nothing to do with the client, and goes on."""
+    forget_limits()
+    hook = await own_webhook(d)
+    async with aiohttp.ClientSession() as session:
+        own = discord.Webhook.partial(hook.id, hook.token, session=session)
+        tell_to_wait(d.rest, 50, 'POST', '/webhooks/1/.*')
+        sending = asyncio.create_task(own.send('x'))
+        await settle()
+        await d.client.close()
+        await sending
+
+
+class StandIn:
+    """What a user can give as a session: nothing says that it can have weak references."""
+
+    __slots__ = ('headers', 'sent')
+
+    def __init__(self) -> None:
+        self.headers, self.sent = {}, 0
+
+    @asynccontextmanager
+    async def request(self, *args: Any, **kwargs: Any) -> Any:
+        self.sent += 1
+        yield Mock(status=204, headers={}, text=AsyncMock(return_value=''))
+
+
+class WithoutHash(StandIn):
+    __slots__ = ('__weakref__',)
+    __hash__ = None  # type: ignore
+
+
+@pytest.mark.parametrize('kind', [StandIn, WithoutHash])
+@fake_clock
+async def test_webhook_with_any_object_as_its_session(kind):
+    session = kind()
+    await discord.Webhook.partial(1, 'hook', session=session).send('x')
+    assert session.sent == 1
+
+
+@on_fake_clock
+async def test_webhook_for_a_closed_client(d):
+    """The error is the same after clear(), when the client has no session any more."""
+    url = f'https://discord.com/api/webhooks/{"1" * 18}/{"a" * 68}'
+    await d.client.close()
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match=CLOSED):
+            await discord.Webhook.partial(1, 'hook', client=d.client).send('x')
+        with pytest.raises(RuntimeError, match=CLOSED):
+            await discord.Webhook.from_url(url, client=d.client).send('x')
+        d.client.clear()
+    new = discord.Client(intents=discord.Intents.none())
+    with pytest.raises(TypeError):
+        discord.Webhook.partial(1, 'hook', client=new)
+    with pytest.raises(ValueError, match='must be logged in'):
+        discord.Webhook.from_url(url, client=new)
+
+
+@pytest.mark.parametrize('then', ['nothing', 'clear', 'start'])
+@pytest.mark.parametrize('kind', ['response', 'follow-up', 'webhook'])
+@on_fake_clock
+async def test_webhook_or_interaction_from_before_the_close(d, kind, then):
+    """It is never used with the session of the next start, and the error says why it doesn't work any more."""
+    forget_limits()
+    interaction = await d.command()
+    hook = await own_webhook(d)
+    if then == 'start':
+        await start_again(d)
+    else:
+        await d.client.close()
+        if then == 'clear':
+            d.client.clear()
+    sent = len(d.rest.requests)
+    with pytest.raises(RuntimeError, match=CLOSED + ' after this webhook or interaction was created'):
+        if kind == 'response':
+            await interaction.response.send_message('x')
+        elif kind == 'follow-up':
+            await interaction.followup.send('x')
+        else:
+            await hook.send('x')
+    assert len(d.rest.requests) == sent
+
+
+@pytest.mark.parametrize('kind', ['response', 'webhook'])
+@on_fake_clock
+async def test_later_parts_of_a_webhook_call(d, kind):
+    """They keep the session of their client, so the next start sends neither queued edits nor late deletions."""
+    forget_limits()
+    if kind == 'response':
+        interaction = await d.command()
+        await interaction.response.send_message('x', delete_after=30)
+        message, path = await interaction.original_response(), f'/webhooks/{APP}/.*'
+    else:
+        message, path = await (await own_webhook(d)).send('x', wait=True), '/webhooks/1/.*'
+        await message.delete(delay=30)
+    tell_to_wait(d.rest, 15, 'GET', path)
+    edits = [asyncio.create_task(message.add_files(NEW_FILE())) for _ in range(8)]
+    await settle()
+    sent = len(d.rest.requests)
+    await start_again(d)
+    for edit in edits:
+        await ends_at_once(edit)
+    await asyncio.sleep(100)
+    assert not [request for request in d.rest.requests[sent:] if 'webhooks' in request.path]
+
+
+def test_sessions_are_not_kept():
+    """Otherwise a client that is started again and again would leave one each time."""
+
+    async def main():
+        server = Server()
+        http = await connected(server)
+        assert len(_openings) == before + 1
+        await http.close()
+        await log_in(http, server)
+        gc.collect()
+        assert len(_openings) == before + 1
+
+    gc.collect()
+    before = len(_openings)
+    clock.run(main(), patch_time=False)

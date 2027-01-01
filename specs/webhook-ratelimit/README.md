@@ -223,6 +223,30 @@ The tests also cover what the model leaves out:
   `retry_after`.
 - `Webhook` repeats a GET or DELETE after a connection reset on every platform.
 
+### A client that is closed
+
+Interactions, and webhooks that a client has fetched or made, use the HTTP session of that client. `Client.close` closes it
+after all cleanup. In this section, "before" means commit `42bdac57`, which has all fixes above.
+
+A call that waits at that moment can't be sent any more. Before, it found out only after its wait, for example for the rate limit:
+then `aiohttp` raised `RuntimeError: Session is closed`. Now it raises a `RuntimeError` with that text as soon as the session is
+closed. It was never sent by the next start of the client, because a call keeps the session that it was given.
+`Interaction.followup` was an exception: its first use took the session that the client had then. Now it has that of the interaction.
+
+`discord/http.py` has a table from each session of a client to its opening (`_openings`), see
+[A client that is closed](../http-ratelimit/README.md#a-client-that-is-closed). A session that is not in it belongs to the user.
+Calls with such a session go on when a client is closed, and so does `SyncWebhook`.
+
+`WebhookReopen.tla` adds closing to `WebhookRatelimit.tla`. All properties above still hold, and these two:
+
+| Property | In plain words | Kind |
+|---|---|---|
+| `EndsWithClient` | No limit passes while somebody waits for a call of a closed client. | safety |
+| `SentByOwnClient` | A call on a closed session sends nothing. | safety |
+
+`Others` has the calls that use another session. `Slips` is `{}` for the library as it is here, and `{"LookAgain"}` for the code
+before. `tests/test_closed_requests.py` checks the same on the real code.
+
 ## Configs
 
 | Config | `Fixed` | Expected result | Distinct states |
@@ -255,6 +279,16 @@ The tests also cover what the model leaves out:
 | `CarelessNoLock.cfg` | all, but without the lock, async | fails: `OneSenderPerLoop` | 14 |
 | `CarelessLateDeadline.cfg` | all, but `retry_after` is stored after logging, sync | fails: `NoStaleDelay` | about 6,800 |
 | `CarelessUnguardedLog.cfg` | all, without the logging flag, sync | fails: `NoLogRecursion` | about 49,000 |
+
+These use `WebhookReopen.tla`, with all fixes, async code, 1 event loop, 3 calls, 2 tries and 1 cancellation:
+
+| Config | Setup | Expected result | Distinct states |
+|---|---|---|---|
+| `Reopen.cfg` | all calls use the session that is closed | no error | 1,800 |
+| `ReopenNext.cfg` | the last call uses the session of the next start | no error | 1,792 |
+| `ReopenOthers.cfg` | the first call uses a session of the user | no error, but `EndsWithClient` is left out | 2,046 |
+| `ReopenWaitsOn.cfg` | the code before | fails: `EndsWithClient` | 291 |
+| `KnownLimitOthers.cfg` | like `ReopenOthers.cfg` | fails: `EndsWithClient`, see [Known limits](#known-limits) | 347 |
 
 A failing run stops at the first error, so its count depends on the number of workers and changes from run to run.
 `LeakedLockSync.cfg` also leaves out the `SelfDeadlock` fix, because the `RLock` hides the sync leak.
@@ -327,6 +361,9 @@ These remain with all fixes. Removing them would cost more than it gives.
 
   With 5 requests per 2 seconds and 100 ms, all 20 threads get through. To send a lot to one webhook, use one event loop
   or one thread.
+- **A call of a closed client can wait behind a call with another session.** Both are for the same webhook, and the other one has
+  the lock. The call of the closed client gets its error when it is its turn. It sends nothing. `KnownLimitOthers.cfg` shows this.
+  It takes one webhook that is used with the client's session and with one of the user's.
 - **A POST can be sent twice after a connection reset**, if the errno is 54 or 10054. The
   fixes don't change this. See [above](#what-happens-to-a-post-when-the-connection-is-reset).
 - **A finite but absurd time is taken at its word.** After `retry_after: 1e12` every request to that webhook waits that
