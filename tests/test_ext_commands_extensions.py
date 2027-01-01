@@ -999,6 +999,46 @@ async def setup(bot):
     assert (after['kick'], after['mute']) == (before['kick'], before['mute'])
 
 
+@pytest.mark.parametrize('reloads', [0, 1, 2])
+@pytest.mark.parametrize('kind', ['', 'hybrid_'])
+@pytest.mark.parametrize('changes', [{'aliases': ['new']}, {'name': 'new'}, {'name': 'new', 'aliases': []}], ids=str)
+@pytest.mark.parametrize('remove', ['item', 'child'])
+async def test_removal_from_a_group_after_a_roll_back_and_an_update(bot, ext, reloads, kind, changes, remove):
+    """A failed reload changes nothing: an updated command is removed with all names that it was added with."""
+    source = f"""
+@commands.{kind}group()
+async def outer(ctx): pass
+@outer.group()
+async def inner(ctx): pass
+@outer.command(aliases=['a', 'b'])
+async def item(ctx): pass
+@inner.command(aliases=['c'])
+async def child(ctx): pass
+async def setup(bot): bot.add_command(outer)
+"""
+    ext('ext_a.py', source)
+    await bot.load_extension('ext_a')
+    ext('ext_a.py', 'raise RuntimeError')
+    for _ in range(reloads):
+        assert await outcome(bot.reload_extension('ext_a')) == 'ExtensionFailed'
+    outer = bot.get_command('outer')
+    inner = outer.get_command('inner')
+    outer.get_command('item').update(**changes)
+    inner.get_command('child').update(**changes)
+    assert (sorted(outer.all_commands), sorted(inner.all_commands)) == (['a', 'b', 'inner', 'item'], ['c', 'child'])
+    if remove == 'item':
+        outer.remove_command('item')
+        left = ['inner'], ['c', 'child']
+    else:
+        inner.remove_command('child')
+        left = ['a', 'b', 'inner', 'item'], []
+    assert (sorted(outer.all_commands), sorted(inner.all_commands)) == left
+    if kind:
+        # Each text command has one slash command, whatever its aliases are
+        slash = [sorted(set(names) - {'a', 'b', 'c'}) for names in left]
+        assert [sorted(group.app_command._children) for group in (outer, inner)] == slash
+
+
 async def test_roll_back_restores_groups_that_setup_updates(bot, ext, gates):
     """Command.update can give a group new dictionaries for its subcommands."""
     source = GROUPS.replace(

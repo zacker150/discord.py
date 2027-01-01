@@ -24,7 +24,8 @@ Code covered:
 ## Result
 
 The original library, commit 6a4a72e4, has 19 bugs here. All were reproduced with the real library. All of them are
-fixed.
+fixed. `RollbackNames` came later: in the original library an updated subcommand always
+left its old aliases behind, and since that was fixed, it still did after a failed reload.
 
 ## What is modeled
 
@@ -43,7 +44,8 @@ returning.
   other, and then the callback. Each of them may wait. The model leaves out extensions and modules.
 - `ExtensionLifecycle.tla`: load, unload, reload and `close`, with `bot.extensions`, `sys.modules` and one submodule per
   extension. A cog is only "registered" or "not registered". Each extension has a command group at module level. A
-  decorator adds one subcommand to it, and `setup` adds another one. Extension `A` has two cogs. `B` replaces one of them with
+  decorator adds one subcommand with an alias to it, and `setup` adds another one. In `ExtOthers` the main program also
+  gives the first one other aliases with `Command.update`, and then removes it, at any moment. Extension `A` has two cogs. `B` replaces one of them with
   `override=True`. `N` is nested: its module is a submodule of `A`. It leaves out the parts of a cog, and `add_cog` and
   `remove_cog` calls from outside an extension, except those of `close`.
 
@@ -60,6 +62,7 @@ The constant `Fixed` lists the bugs that count as fixed. With an empty set the m
 | `OthersUntouched` | Cog | The main program's slash command survives until `override=True` replaces it |
 | `LastSuccessWins` | Ext | An extension is what the last successful operation left. A failure changes nothing, unless a hook also fails in the roll-back. A cancelled reload leaves the extension unloaded |
 | `GroupsIntact` | Ext | The command groups of a loaded extension have their subcommands |
+| `RemovedForGood` | Ext | A subcommand that the main program removed has no alias left |
 | `OwnCode` | Ext | A module and its `setup` use the submodule of their own version |
 | `RegisteredChecksRun` | Cog | A use of a command gets past no check for all commands that the bot had all the time |
 | `RemovedChecksRun` | Cog | Nor past one that was removed after the first check of its list had begun |
@@ -93,6 +96,7 @@ without its fix. `CogGroupLeak` leaves out the fix of `EarlyGroup` too, which wo
 | `CancelLoad` | Cogs, listeners and the module stay, but the extension isn't listed | A load or reload is cancelled in `setup` or `cog_load`, for example by a timeout | `bot.py` 974 | medium | `AllOrNothing` | `ExtCancelLoad` |
 | `CancelUnload` | Half of the extension stays | An unload or reload is cancelled in `cog_unload` | `bot.py` 911, 1041 | medium | `AllOrNothing` | `ExtCancelUnload` |
 | `AddCogRace` | Both calls succeed. Listeners and checks of the first cog can never be removed | Two `add_cog` calls with one name overlap, and the cogs have no commands | `bot.py` 797-810 | medium | `AllOrNothing`, `SuccessLasts` | `CogAddCogRace` |
+| `RollbackNames` | `remove_command` of a group leaves an alias behind, which still runs the removed subcommand | A failed reload, then `Command.update` gives the subcommand another name or other aliases, and then it is removed | not in the original library | low | `RemovedForGood` | `ExtRollbackNames` |
 | `RollbackRemnants` | Cogs of the old version stay, but the extension isn't listed | The old `setup` fails in the roll-back | `bot.py` 1148 | medium | `AllOrNothing` | `ExtRollbackRemnants` |
 | `SubmodulesKept` | The next load uses an old submodule, even after the file was corrected | The extension's module raises while it is imported | `bot.py` 962-970 | medium | `AllOrNothing` | `ExtSubmodulesKept` |
 | `NestedStrip` | `p.child` loses its cogs but is still listed as loaded | `p` is unloaded or reloaded while `p.child` is loaded as an extension | `bot.py` 911-954 | medium | `AllOrNothing` | `ExtNestedStrip` |
@@ -111,7 +115,7 @@ Six mechanisms fix all of the bugs. The models check the library with all of the
 | One undo for a cog | `Cog._inject` and `Cog._eject` share one function that removes what the cog added, by object and not by name. The slash half of a hybrid command is found by the command it was made for, so it is also removed after `update(with_app_command=False)`, when the command doesn't have it any more. A hybrid command that fails to register removes its own text half. Wrong arguments are refused before anything changes | `GroupLeak`, `GroupNotRemoved`, `InjectNoUndo`, `RemoveByName`, `StickyGuild`, `SwallowedCancel`, `GuildArguments` |
 | Clean-up runs to the end | Each step runs even if the one before it failed or was cancelled. Then the cancellation is raised, or else the first error. A second cancellation also ends the hooks that are left. If the old `setup` fails in a roll-back, its error is raised | `CancelLoad`, `CancelUnload`, `RollbackRemnants` |
 | Names have an owner | A name that is being worked on is refused to others. A module belongs to the nearest extension that contains it. A cog is removed only if it still has the name | `Overlap`, `AddCogRace`, `StaleSnapshot`, `NestedStrip` |
-| The old version stays usable | A failed load or reload restores `sys.modules`, and a roll-back does so before the old `setup` runs. After `setup`, the roll-back puts back the subcommands that `setup` didn't add | `RollbackNewCode`, `SubmodulesKept`, `GroupEmptied` |
+| The old version stays usable | A failed load or reload restores `sys.modules`, and a roll-back does so before the old `setup` runs. After `setup`, the roll-back puts back the subcommands that `setup` didn't add, and the group learns their names again | `RollbackNewCode`, `SubmodulesKept`, `GroupEmptied`, `RollbackNames` |
 | A cog is added after `cog_load` | Nothing of a cog is in the bot before that. All of it is added then, without a wait in between | `EarlyGroup` |
 | A use has its own copy of each list of checks | It is made when the first check of that list begins | `LiveChecks` |
 
@@ -259,6 +263,7 @@ other programs kept the computer busy.
 | `ExtThreeTasks` | no error | 191,694 | 43 s |
 | `ExtWait` | no error | 63,854 | 12 s |
 | `ExtensionLifecycle` | no error | 190,810 | 33 s |
+| `ExtOthers` | no error | 332,567 | 30 s |
 | `CogUses` | no error | 255,591 | 57 s |
 | `CogAddCogRace` | `AllOrNothing` | 50,683 | 36 s |
 | `CogAsWritten` | `AllOrNothing` | 6,957 | 10 s |
@@ -289,6 +294,7 @@ other programs kept the computer busy.
 | `ExtLastSuccessWins` | `LastSuccessWins` | 14,792 | 6 s |
 | `ExtNestedStrip` | `AllOrNothing` | 3,233 | 4 s |
 | `ExtOverlap` | `OwnCode` | 1,376 | 4 s |
+| `ExtRollbackNames` | `RemovedForGood` | 32,437 | 7 s |
 | `ExtRollbackNewCode` | `OwnCode` | 3,411 | 4 s |
 | `ExtRollbackRemnants` | `AllOrNothing` | 6,861 | 4 s |
 | `ExtStaleSnapshot` | `AllOrNothing` | 22,294 | 7 s |
