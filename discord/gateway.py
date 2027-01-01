@@ -52,6 +52,7 @@ from typing import (
     Set,
     TypeVar,
     Tuple,
+    Type,
 )
 
 import aiohttp
@@ -61,7 +62,7 @@ from . import utils
 from .activity import BaseActivity
 from .backoff import LOGIN_INTERVAL, ExponentialBackoff
 from .enums import SpeakingState
-from .errors import ConnectionClosed
+from .errors import ConnectionClosed, GatewayNotFound, HTTPException
 
 try:
     import davey  # type: ignore
@@ -105,6 +106,18 @@ class ReconnectWebSocket(Exception):
         # Set if the connection was lost, and None if Discord asked for a reconnect
         self.lost: Optional[ConnectionClosed] = lost
         self.op: str = 'RESUME' if resume else 'IDENTIFY'
+
+
+# What an attempt to connect can end with if nothing is wrong with the code
+CONNECTION_ERRORS: Tuple[Type[Exception], ...] = (
+    ReconnectWebSocket,
+    ConnectionClosed,
+    GatewayNotFound,
+    HTTPException,
+    OSError,
+    aiohttp.ClientError,
+    asyncio.TimeoutError,
+)
 
 
 class WebSocketClosure(Exception):
@@ -724,6 +737,7 @@ class DiscordWebSocket:
         return ws
 
     async def abandon(self) -> None:
+        """Close a connection that nobody reads, such as one that nobody gets to see. Otherwise use close()."""
         # Say goodbye, but don't wait for the answer: this may be a cancellation
         closing = asyncio.create_task(self.close())
         try:

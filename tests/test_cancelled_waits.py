@@ -7,25 +7,30 @@ after that task has ended, and it can drop the error of that task.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gc
+import sys
 from unittest import mock
 
 import pytest
 
+import discord
 from discord import utils
 from discord.gateway import DiscordWebSocket
 from fakes.clock import fake_clock, settle
-from state_world import World, finishes, member
+from state_world import World, finishes, member, turns
 
 both_clients = pytest.mark.parametrize('shards', [None, 1])
 
 
-def cancel_as_it_connects(task, error=None):
-    """Cancel task() in the moment after the next attempt to connect has ended, maybe with an error."""
+@contextlib.contextmanager
+def cancel_as_it_connects(task, error=None, later=False):
+    """Cancel task() in the moment after the next attempt to connect has ended, maybe with an error, or one step later."""
     from_client = DiscordWebSocket.from_client
 
     async def connect(*args, **options):
         patch.stop()
+        loop = asyncio.get_running_loop()
         try:
             ws = await from_client(*args, **options)
             if error is not None:
@@ -33,10 +38,17 @@ def cancel_as_it_connects(task, error=None):
                 raise error
             return ws
         finally:
-            asyncio.get_running_loop().call_soon(task().cancel)
+            if later:
+                loop.call_soon(lambda: loop.call_soon(task().cancel))
+            else:
+                loop.call_soon(task().cancel)
 
     patch = mock.patch.object(DiscordWebSocket, 'from_client', connect)
     patch.start()
+    try:
+        yield
+    finally:
+        patch.stop()  # If there was no attempt
 
 
 def open_wires(w):
@@ -47,9 +59,10 @@ def open_wires(w):
     'error', [None, OSError('no network'), TypeError('a bug in a hook')], ids=['connects', 'fails', 'bug']
 )
 @pytest.mark.parametrize('launch', [True, False])
+@pytest.mark.parametrize('later', [False, True])
 @both_clients
 @fake_clock
-async def test_start_is_cancelled_as_it_connects(shards, launch, error):
+async def test_start_is_cancelled_as_it_connects(shards, later, launch, error, caplog):
     """As run() does on Ctrl+C. The client went on, and nothing but another Ctrl+C ended it."""
     with pytest.raises((asyncio.CancelledError, TypeError) if isinstance(error, TypeError) else asyncio.CancelledError):
         async with World(1, shards=shards) as w:
@@ -59,14 +72,21 @@ async def test_start_is_cancelled_as_it_connects(shards, launch, error):
                 await w.task
                 w.client.clear()
                 await asyncio.sleep(6)
-            cancel_as_it_connects(lambda: w.task, error)
-            if launch:
-                w.task = asyncio.create_task(w.client.start(w.gateway.token))
-            else:
-                await w.wire().abort()
-            assert await finishes(w.task, 20)
+            with cancel_as_it_connects(lambda: w.task, error, later):
+                if launch:
+                    w.task = asyncio.create_task(w.client.start(w.gateway.token))
+                else:
+                    await w.wire().abort()
+                assert await finishes(w.task, 20)
             await w.client.close()
             assert not open_wires(w)
+            logged = [record.exc_info[1] for record in caplog.records if record.exc_info]
+            if isinstance(error, TypeError):
+                # The caller gets the bug, or it is in the log. Since Python 3.12 the cancellation can come as the client already
+                # closes because of it, and then nobody hears of it
+                assert error in logged or sys.version_info >= (3, 12) if w.task.cancelled() else w.task.exception() is error
+            else:
+                assert w.task.cancelled() and not [record for record in caplog.records if record.name == 'discord.utils']
             await w.task
 
 
@@ -83,16 +103,16 @@ async def test_connect_of_a_shard_is_cancelled_as_it_connects():
             await shard.connect()
             await asyncio.sleep(1)
 
-        cancel_as_it_connects(lambda: task)
-        task = asyncio.create_task(call())
-        assert await finishes(task, 50) and task.cancelled()
+        with cancel_as_it_connects(lambda: task):
+            task = asyncio.create_task(call())
+            assert await finishes(task, 50) and task.cancelled()
         await asyncio.sleep(50)
         assert not shard.is_closed() and len(open_wires(w)) == 1
 
 
 @both_clients
 @fake_clock
-async def test_client_is_closed_while_it_connects(shards):
+async def test_client_is_closed_while_it_connects(shards, caplog):
     """The connection has no first message yet. asyncio logged that nobody had asked for the error of the attempt."""
     async with World(1, shards=shards) as w:
         await w.log_in()
@@ -101,6 +121,7 @@ async def test_client_is_closed_while_it_connects(shards):
         await w.wire().abort()
         await w.until(lambda: len(w.server.wires) > wires)
         await w.client.close()
+    assert not [record for record in caplog.records if record.name == 'discord.utils']
 
 
 @pytest.mark.parametrize('result', ['event', 'error'])
@@ -192,6 +213,75 @@ async def test_what_is_waited_for_ends_on_a_cancellation(cancellations):
     await asyncio.sleep(2)
     gc.collect()
     assert ended and not logged
+
+
+@fake_clock
+async def test_result_during_the_cleanup_after_the_time_limit():
+    """Before Python 3.12, a cancellation in that time lost the connection that an attempt still returned."""
+    ended, got = [], []
+
+    async def work():
+        try:
+            await asyncio.sleep(100)
+        except asyncio.CancelledError:
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.sleep(1)
+            await asyncio.sleep(1)
+            ended.append(True)
+            return 'a connection'
+
+    async def discard(result):
+        got.append(result)
+
+    async def call():
+        got.append(await utils._wait_for(work(), 5, discard))
+
+    task = asyncio.create_task(call())
+    await asyncio.sleep(5.5)
+    task.cancel()
+    await asyncio.wait([task])
+    assert ended and got == ['a connection']
+
+
+@pytest.mark.skipif(sys.version_info >= (3, 12), reason='asyncio.wait_for() is used as it is')
+@pytest.mark.parametrize('expected', [False, True])
+@fake_clock
+async def test_error_that_comes_with_a_cancellation(expected, caplog):
+    """Nobody gets it, so it is logged, also if a second cancellation ends the wait first."""
+    for cancellations in range(3):
+        caplog.clear()
+        error = OSError(cancellations)
+
+        async def work():
+            try:
+                await asyncio.sleep(0 if cancellations == 0 else 100)
+            finally:
+                try:
+                    await asyncio.sleep(0)
+                finally:
+                    raise error
+
+        future = asyncio.ensure_future(work())
+        task = asyncio.create_task(utils._wait_for(future, 60, None, (OSError,) if expected else ()))
+        if cancellations == 0:
+            future.add_done_callback(lambda _: task.cancel())
+        await settle()
+        for _ in range(cancellations):
+            task.cancel()
+            await turns(1)
+        await asyncio.wait([task])
+        await settle()
+        logged = [record.exc_info[1] for record in caplog.records]
+        assert logged == ([error] if task.cancelled() and not expected else []), cancellations
+
+
+@pytest.mark.asyncio
+async def test_wait_for_that_is_never_awaited():
+    client = discord.Client(intents=discord.Intents.none())
+    await client._async_setup_hook()
+    with pytest.warns(RuntimeWarning, match="coroutine 'wait_for' was never awaited"):
+        client.wait_for('thing', timeout=5)
+        gc.collect()
 
 
 @pytest.mark.parametrize('timeout', [-1, 0])

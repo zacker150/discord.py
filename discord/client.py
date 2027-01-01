@@ -67,7 +67,7 @@ from .errors import *
 from .enums import Status
 from .flags import ApplicationFlags, Intents
 from .gateway import *
-from .gateway import GatewayBackoff
+from .gateway import CONNECTION_ERRORS, GatewayBackoff
 from .activity import ActivityTypes, BaseActivity, create_activity
 from .voice_client import VoiceClient
 from .http import HTTPClient
@@ -863,7 +863,7 @@ class Client:
             ws = None
             try:
                 coro = DiscordWebSocket.from_client(self, **ws_params)
-                ws = self.ws = await utils._wait_for(coro, 60.0, DiscordWebSocket.abandon)
+                ws = self.ws = await utils._wait_for(coro, 60.0, DiscordWebSocket.abandon, CONNECTION_ERRORS)
                 ws_params['initial'] = False
                 while True:
                     await ws.poll_event()
