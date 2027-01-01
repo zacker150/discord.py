@@ -592,6 +592,9 @@ Guilds
     Called when a guild becomes available or unavailable. The guild must have
     existed in the :attr:`Client.guilds` cache.
 
+    If the guild was available before, its members may still be loading. :attr:`Guild.chunked`
+    is ``True`` once they are there.
+
     This requires :attr:`Intents.guilds` to be enabled.
 
     :param guild: The :class:`Guild` that has changed availability.

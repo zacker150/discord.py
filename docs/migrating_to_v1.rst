@@ -80,7 +80,7 @@ A list of changes is as follows:
 +-------------------------------+----------------------------------+
 | ``VoiceClient.server``        | :attr:`VoiceClient.guild`        |
 +-------------------------------+----------------------------------+
-| ``Client.create_server``      | :meth:`Client.create_guild`      |
+| ``Client.create_server``      | ``Client.create_guild``          |
 +-------------------------------+----------------------------------+
 
 .. _migrating_1_0_model_state:

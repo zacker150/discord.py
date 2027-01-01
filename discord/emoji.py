@@ -26,7 +26,7 @@ from __future__ import annotations
 from typing import Any, Collection, Iterator, List, Optional, TYPE_CHECKING, Tuple
 
 from .asset import Asset, AssetMixin
-from .utils import SnowflakeList, snowflake_time, MISSING
+from .utils import SnowflakeList, snowflake_time, MISSING, _unique
 from .partial_emoji import _EmojiTag, PartialEmoji
 from .user import User
 from .errors import MissingApplicationID
@@ -276,7 +276,7 @@ class Emoji(_EmojiTag, AssetMixin):
         if name is not MISSING:
             payload['name'] = name
         if roles is not MISSING:
-            payload['roles'] = [role.id for role in roles]
+            payload['roles'] = _unique(role.id for role in roles)
 
         if self.is_application_owned():
             application_id = self._state.application_id
