@@ -142,6 +142,7 @@ class ChunkRequest:
         # The rest is only used by chunk_guild, whose requests are sent again if the answer may be lost.
         self.sending: Optional[asyncio.Task[None]] = None
         self.ws: Optional[DiscordWebSocket] = None  # What it was last sent on
+        self.number: int = 0  # Which of all sends was the last one of this request
         self.unsent: bool = False  # It could not be sent, and waits for a RESUMED
         self.due: float = 0.0  # When Discord takes it again, in the time of the event loop
         self.needed: bool = False  # by the library itself, and not only by the callers of Guild.chunk
@@ -273,6 +274,7 @@ class ConnectionState(Generic[ClientT]):
         self.allowed_mentions: Optional[AllowedMentions] = allowed_mentions
         self._chunk_requests: Dict[int, ChunkRequest] = {}  # By guild, for all of its members
         self._member_queries: Dict[str, ChunkRequest] = {}  # By nonce, for query_members
+        self._last_request: int = 0  # How many requests for all members of a guild were sent
         # By shard. After a mass outage only one request at a time waits for the rate limit.
         self._background_turns: Dict[int, asyncio.Lock] = {}
         self._voice_clients: Dict[int, VoiceProtocol] = {}
@@ -456,6 +458,11 @@ class ConnectionState(Generic[ClientT]):
         received = request.buffer.get(user_id) if request is not None else None
         return received if received is not cached else None
 
+    def _update_user(self, member: Member, user: UserPayload) -> Optional[Tuple[User, User]]:
+        """For an event with the whole user. The answers to requests that were sent before it may be older."""
+        member._user._heard = self._last_request
+        return member._update_inner_user(user)
+
     def clear_chunk_requests(self, shard_id: int | None) -> None:
         if shard_id is None:
             self._background_turns = {}  # The next ones may be in another event loop
@@ -470,6 +477,8 @@ class ConnectionState(Generic[ClientT]):
         def written() -> None:
             # Discord takes one request for all members of a guild every 30 seconds
             request.due = self.loop.time() + 30.0
+            # Not before: the send can wait for the rate limit for a minute, and the answer is newer than the events until then
+            request.number = self._last_request = self._last_request + 1
             if request.background and request.ws is not None:
                 request.ws.count_background()
 
@@ -1097,6 +1106,8 @@ class ConnectionState(Generic[ClientT]):
         else:
             old_member = Member._copy(member)
             user_update = member._presence_update(raw=raw, user=data['user'])
+            if len(data['user']) > 1:  # Most have only the ID
+                member._user._heard = self._last_request
 
         if received is not None:
             received_update = received._presence_update(raw=raw, user=data['user'])
@@ -1367,6 +1378,8 @@ class ConnectionState(Generic[ClientT]):
             return
 
         member = Member(guild=guild, data=data, state=self)
+        # A message may have kept the user alive, with an old name
+        user_update = self._update_user(member, data['user'])
         if request is not None:
             # The answer may have been made before that, or the member left after it was
             request.member_joined(member)
@@ -1376,6 +1389,8 @@ class ConnectionState(Generic[ClientT]):
         if guild._member_count is not None:
             guild._member_count += 1
 
+        if user_update:
+            self.dispatch('user_update', user_update[0], user_update[1])
         self.dispatch('member_join', member)
 
     def parse_guild_member_remove(self, data: gw.GuildMemberRemoveEvent) -> None:
@@ -1418,13 +1433,13 @@ class ConnectionState(Generic[ClientT]):
                 guild._unconfirmed.remove(user_id)
                 member.joined_at = utils.parse_time(data.get('joined_at')) or member.joined_at
             member._update(data)
-            user_update = member._update_inner_user(user)
+            user_update = self._update_user(member, user)
         else:
             if self.member_cache_flags.joined:
                 member = Member(data=data, guild=guild, state=self)  # type: ignore # the data is not complete, contains a delta of values
 
                 # Force an update on the inner user if necessary
-                user_update = member._update_inner_user(user)
+                user_update = self._update_user(member, user)
                 guild._add_member(member)
             _log.debug('GUILD_MEMBER_UPDATE referencing an unknown member ID: %s. Discarding.', user_id)
 
@@ -1777,7 +1792,8 @@ class ConnectionState(Generic[ClientT]):
         if guild is None:
             return
 
-        members = [Member(guild=guild, data=member, state=self) for member in data.get('members', [])]
+        payloads = data.get('members', [])
+        members = [Member(guild=guild, data=member, state=self) for member in payloads]
         _log.debug('Processed a chunk for %s members in guild ID %s.', len(members), guild_id)
 
         if presences:
@@ -1794,7 +1810,7 @@ class ConnectionState(Generic[ClientT]):
         complete = data.get('chunk_index', 0) + 1 == data.get('chunk_count')
         request = self._chunk_requests.get(guild_id)
         if request is not None and request.nonce == data.get('nonce'):  # It's the one for all members
-            guild._confirm_members(members, complete=complete)
+            guild._confirm_members(members, payloads, request=request.number, complete=complete)
         self.process_chunk_requests(guild_id, data.get('nonce'), members, complete)
 
     def parse_rate_limited(self, data: gw.RateLimitedEvent) -> None:

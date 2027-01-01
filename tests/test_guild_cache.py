@@ -814,3 +814,108 @@ async def test_old_answer_to_a_query_brings_nobody_back():
         w.answer([4])
         await task
         assert ids(w) == {BOT, 3, 4}
+
+
+# StaleUser: a user that is known already keeps the old name
+
+
+@fake_clock
+async def test_join_brings_the_current_name():
+    async with world() as w:
+        w.create([BOT, 2], channels=[text()])
+        message = w.message(author=2)
+        w.send('GUILD_MEMBER_REMOVE', guild_id=str(GUILD), user=p.user(2, username='user 2'))
+        w.events.clear()
+        w.send('GUILD_MEMBER_ADD', guild_id=str(GUILD), **member(2, 'renamed'))
+        assert w.guild.get_member(2).name == message.author.name == w.client.get_user(2).name == 'renamed'
+        assert w.names() == ['user_update', 'member_join']
+        assert [user.name for user in w.events[0][1:]] == ['user 2', 'renamed']
+
+
+@fake_clock
+async def test_outage_brings_current_names():
+    async with world() as w:
+        w.create([BOT, 2, 3])
+        user = w.client.get_user(2)
+        w.outage()
+        w.create([BOT, member(2, 'renamed')], count=3)
+        assert w.client.get_user(2) is user and user.name == w.guild.get_member(2).name == 'renamed'
+        await w.chunk([BOT, member(2, 'renamed'), member(3, 'renamed too')])
+        assert w.client.get_user(3).name == w.guild.get_member(3).name == 'renamed too'
+
+
+@fake_clock
+async def test_answer_does_not_undo_a_newer_name():
+    async with world() as w:
+        w.create([BOT, 2, 3])
+        w.outage()
+        w.create([BOT], count=3)
+        task = await w.request()
+        w.send('PRESENCE_UPDATE', **presence(2, p.user(2, username='newest')))
+        w.send('PRESENCE_UPDATE', **presence(2))
+        w.answer([BOT, member(2, 'older'), member(3, 'renamed')])
+        await task
+        assert w.guild.get_member(3).name == 'renamed'
+        assert w.guild.get_member(2).name == 'newest' and w.guild.get_member(2).status is discord.Status.online
+
+
+@pytest.mark.parametrize('how', ['presence', 'update', 'join', 'snapshot'])
+@fake_clock
+async def test_answer_does_not_undo_what_another_guild_has_said(how):
+    """Members share their user. The answer is from before the event, which comes first."""
+    here = {'guild_id': '11'}
+    old = dict(global_name='Old', public_flags=64, avatar='a' * 32, avatar_decoration_data={'asset': 'b', 'sku_id': '5'})
+    new = dict(global_name='New', avatar='c' * 32) if how == 'presence' else dict(avatar='c' * 32)
+    new = p.user(2, username='newest', **new)
+    if how != 'presence':  # Then a field that isn't there has no value
+        new = {key: new[key] for key in ('id', 'username', 'discriminator', 'avatar', 'global_name')}
+    async with world() as w:
+        others = [member(BOT)] if how == 'join' else [member(BOT), p.member(2, user=p.user(2, **old))]
+        w.create([BOT, p.member(2, user=p.user(2, **old)), 3])
+        w.send('GUILD_CREATE', **p.guild(11, members=others, member_count=len(others)))
+        w.outage()
+        w.create([BOT], count=3)
+        task = await w.request()
+        if how == 'presence':
+            w.send('PRESENCE_UPDATE', **presence(2, new, **here))
+        elif how == 'snapshot':
+            w.send('GUILD_DELETE', id='11', unavailable=True)
+            w.send('GUILD_CREATE', **p.guild(11, members=[member(BOT), {**member(2), 'user': new}], member_count=2))
+        elif how == 'join':
+            w.send('GUILD_MEMBER_ADD', **{**member(2), 'user': new, **here})
+        else:
+            w.send('GUILD_MEMBER_UPDATE', **{**member(2), 'user': new, 'avatar': None, 'banner': None, **here})
+        user = w.client.get_user(2)
+        fields = 'name discriminator global_name _avatar _public_flags _avatar_decoration_data _primary_guild'.split()
+        now = [getattr(user, field) for field in fields]
+        assert user.name == 'newest' and user.global_name == ('New' if how == 'presence' else None)
+        w.answer([BOT, p.member(2, user=p.user(2, username='older', **old)), 3])
+        await task
+        assert w.guild.chunked and w.guild.get_member(2)._user is w.client.get_guild(11).get_member(2)._user is user
+        assert [getattr(user, field) for field in fields] == now
+
+
+@fake_clock
+async def test_answer_is_newer_than_an_event_from_before_the_send():
+    """The send can wait for the rate limit. Discord makes the answer after that."""
+    async with world() as w:
+        w.create([BOT, member(2, 'old'), 3])
+        w.send('GUILD_CREATE', **p.guild(11, members=[member(BOT), member(2, 'old')], member_count=2))
+        w.outage()
+        w.create([BOT], count=3)
+        limit, request_chunks = asyncio.Event(), w.request_chunks
+
+        async def limited(*args, **kwargs):
+            await limit.wait()
+            await request_chunks(*args, **kwargs)
+
+        w.request_chunks = limited
+        task = await w.request()
+        w.send('GUILD_MEMBER_UPDATE', **{**member(2, 'old'), 'avatar': None, 'banner': None, 'guild_id': '11'})
+        assert w.nonces == []
+        limit.set()
+        await settle()
+        # The bot has heard nothing of the new name
+        w.answer([BOT, member(2, 'new'), 3])
+        await task
+        assert w.guild.chunked and w.client.get_user(2).name == 'new'

@@ -120,6 +120,7 @@ if TYPE_CHECKING:
     from .types.threads import (
         Thread as ThreadPayload,
     )
+    from .types.member import MemberWithUser as MemberWithUserPayload
     from .types.voice import GuildVoiceState
     from .permissions import Permissions
     from .channel import VoiceChannel, StageChannel, TextChannel, ForumChannel, CategoryChannel
@@ -498,12 +499,21 @@ class Guild(Hashable):
         self._members.pop(member.id, None)
         self._unconfirmed.discard(member.id)
 
-    def _confirm_members(self, members: List[Member], *, complete: bool) -> None:
+    def _confirm_members(
+        self, members: List[Member], data: List[MemberWithUserPayload], *, request: int, complete: bool
+    ) -> None:
         # They are in an answer that Discord made after the guild was available again
-        for member in members:
+        if not self._unconfirmed:
+            return
+        for member, payload in zip(members, data):
             if member.id in self._unconfirmed:
                 self._unconfirmed.remove(member.id)
-                self._members[member.id]._update_from_member(member)
+                cached = self._members[member.id]
+                cached._update_from_member(member)
+                # Discord may have made the answer before an event that came first. Members share their user, so it can be one
+                # about another guild.
+                if cached._user._heard < request:
+                    cached._update_inner_user(payload['user'])
         if complete:
             for user_id in self._unconfirmed:
                 del self._members[user_id]
@@ -605,7 +615,7 @@ class Guild(Hashable):
         if 'members' in data:
             self._members = {}
             self._unconfirmed = set()
-        self._from_data(data, known)
+        self._from_data(data, known, snapshot=True)
         if 'members' not in data:
             return
 
@@ -626,7 +636,7 @@ class Guild(Hashable):
             not self._state.member_cache_flags._voice_only or user_id in self._voice_states or user_id == self._state.self_id
         )
 
-    def _from_data(self, guild: GuildPayload, known: Collection[int] = ()) -> None:
+    def _from_data(self, guild: GuildPayload, known: Collection[int] = (), *, snapshot: bool = False) -> None:
         try:
             self._member_count = guild['member_count']  # pyright: ignore[reportTypedDictNotRequiredAccess]
         except KeyError:
@@ -710,6 +720,9 @@ class Guild(Hashable):
                 or (member.id in known and self._keeps_member(member.id))
             ):
                 self._add_member(member)
+                if snapshot:
+                    # The user may have been known already, with an old name
+                    self._state._update_user(member, mdata['user'])  # type: ignore # See above
 
         empty_tuple = ()
         for presence in guild.get('presences', []):
