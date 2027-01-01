@@ -13,7 +13,9 @@ from urllib.parse import quote, unquote
 
 from fakes import payloads
 
-EPHEMERAL, LOADING, SILENT, VOICE, V2 = 64, 128, 4096, 8192, 32768
+EPHEMERAL, LOADING, SILENT, VOICE, FORWARD, V2 = 64, 128, 4096, 8192, 16384, 32768
+# The fields of a forwarded message that its copy has
+COPIED = 'type content embeds attachments timestamp edited_timestamp flags mentions mention_roles components sticker_items'
 SELECTS = (3, 5, 6, 7, 8)
 LAYOUT = (1, 9, 10, 12, 13, 14)
 ALL_MENTIONS = ('users', 'roles', 'everyone')
@@ -528,7 +530,9 @@ class MessageStore:
             if 'flags' in data:
                 msg['flags'] = (msg['flags'] & ~4) | (flags & (4 | V2))
             msg['flags'] &= ~LOADING
-            msg['edited_timestamp'] = timestamp(at).isoformat()
+            # Only the event has the microseconds
+            edited = timestamp(at)
+            msg['edited_timestamp'] = edited.replace(microsecond=edited.microsecond // 1000 * 1000).isoformat()
         else:
             msg = payloads.message(
                 new_id(at),
@@ -540,9 +544,15 @@ class MessageStore:
             msg.update(deepcopy(fields or {}))
             if 'message_reference' in data:
                 ref = data['message_reference']
-                check(ref.get('type', 0) == 0, 'Forwarding is not modelled')
                 target = self.messages.get(str(ref['message_id']))
-                if target and target['channel_id'] == channel and not target['flags'] & EPHEMERAL:
+                if ref.get('type', 0) == 1:
+                    check(target and not target['flags'] & EPHEMERAL, 'Unknown message', 10008, 404)
+                    check(target['type'] in (0, 19, 20, 23) and 'poll' not in target, 'Cannot forward this message')
+                    copy = {key: deepcopy(target[key]) for key in COPIED.split() if key in target}
+                    msg['message_reference'] = dict(type=1, channel_id=target['channel_id'], message_id=target['id'])
+                    msg['message_snapshots'] = [dict(message=copy)]
+                    msg['flags'] |= FORWARD
+                elif target and target['channel_id'] == channel and not target['flags'] & EPHEMERAL:
                     check(target['type'] in (0, 19, 20, 21, 23, 46), 'Cannot reply to a system message')
                     msg.update(type=19, message_reference=dict(channel_id=channel, message_id=target['id']))
                 else:
@@ -599,7 +609,9 @@ class MessageStore:
         link_files(msg['components'], uploads)
         check(interactive or not controls, 'Interactive components require an application')
         check(
-            loading or any(msg.get(k) for k in (*other, 'components', 'attachments')), 'Cannot send an empty message', 50006
+            loading or any(msg.get(k) for k in (*other, 'components', 'attachments', 'message_snapshots')),
+            'Cannot send an empty message',
+            50006,
         )
         reply_author = None
         if msg['type'] == 19:
@@ -617,5 +629,8 @@ class MessageStore:
         self.sources[msg['id']] = Source(deepcopy(context or {}), defaults, rich, uploads)
         self.messages[msg['id']] = msg
         if not msg['flags'] & EPHEMERAL:
-            self.emit('MESSAGE_UPDATE' if previous else 'MESSAGE_CREATE', deepcopy(msg))
+            event = deepcopy(msg)
+            if previous:
+                event['edited_timestamp'] = edited.isoformat()
+            self.emit('MESSAGE_UPDATE' if previous else 'MESSAGE_CREATE', event)
         return msg

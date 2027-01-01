@@ -314,6 +314,33 @@ def test_channel_lifecycle():
         assert call(rest, path)[2]['code'] == 10008
 
 
+def test_time_of_an_edit():
+    """The event of an edit has microseconds. They are cut off in a GET and in the copies of a forwarded message."""
+    with Rest(limits=Limits()) as rest:
+        sent = call(rest, CHANNEL, 'POST', {'content': 'a'}, at=1798779044.1239)[2]
+        path = CHANNEL + '/' + sent['id']
+        call(rest, path, 'PATCH', {'content': 'b'}, at=1798779044.219999)
+        name, event = rest.store.events[-1]
+        assert (name, event['edited_timestamp']) == ('MESSAGE_UPDATE', '2027-01-01T04:50:44.219999+00:00')
+        found = call(rest, path)[2]
+        assert found['edited_timestamp'] == '2027-01-01T04:50:44.219000+00:00'
+
+        reference = {'type': 1, 'channel_id': 2, 'message_id': sent['id']}
+        copy = call(rest, '/channels/3/messages', 'POST', {'message_reference': reference})[2]
+        assert rest.store.events[-1] == ('MESSAGE_CREATE', copy)
+        payloads.validate('message_create', copy)
+        assert copy['message_reference'] == {'type': 1, 'channel_id': '2', 'message_id': sent['id']}
+        assert copy['content'] == '' and copy['flags'] == 1 << 14
+        (snapshot,) = [item['message'] for item in copy['message_snapshots']]
+        assert snapshot == {key: found[key] for key in snapshot} and not {'id', 'author'} & snapshot.keys()
+        assert snapshot['timestamp'] == '2027-01-01T04:50:44.123000+00:00'
+
+        call(rest, path, 'DELETE')
+        assert call(rest, '/channels/3/messages/' + copy['id'])[2] == copy
+        rest.expect(404)
+        assert call(rest, CHANNEL, 'POST', {'message_reference': reference})[2]['code'] == 10008
+
+
 def test_validation():
     with Rest(limits=Limits()) as rest:
         errors = [
