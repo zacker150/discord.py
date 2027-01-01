@@ -62,7 +62,7 @@ from .errors import (
 )
 from .installs import AppCommandContext, AppInstallationType
 from .translator import TranslationContext, TranslationContextLocation, Translator, locale_str
-from ..errors import ClientException, HTTPException
+from ..errors import ClientException, HTTPException, _log_level, _quiet_if_closed
 from ..enums import AppCommandType, InteractionType
 from ..object import Object
 from ..utils import MISSING, _get_as_snowflake, _iscoroutinefunction, _shorten
@@ -850,9 +850,9 @@ class CommandTree(Generic[ClientT]):
             if command._has_any_error_handlers():
                 return
 
-            _log.error('Ignoring exception in command %r', command.name, exc_info=error)
+            _log.log(_log_level(error), 'Ignoring exception in command %r', command.name, exc_info=error)
         else:
-            _log.error('Ignoring exception in command tree', exc_info=error)
+            _log.log(_log_level(error), 'Ignoring exception in command tree', exc_info=error)
 
     def error(self, coro: ErrorFunc[ClientT]) -> ErrorFunc[ClientT]:
         """A decorator that registers a coroutine as a local error handler.
@@ -1208,7 +1208,7 @@ class CommandTree(Generic[ClientT]):
                     raise  # by an error handler, so the handlers ran already
                 await self._dispatch_error(interaction, e)
 
-        self.client.loop.create_task(wrapper(), name='CommandTree-invoker')
+        self.client.loop.create_task(_quiet_if_closed(wrapper(), _log), name='CommandTree-invoker')
 
     def _get_context_menu(self, data: ApplicationCommandInteractionData) -> Optional[ContextMenu]:
         name = data['name']
@@ -1364,13 +1364,15 @@ class CommandTree(Generic[ClientT]):
 
             try:
                 await command._invoke_autocomplete(interaction, focused, namespace)
-            except Exception:
+            except Exception as e:
                 # Suppress exception since it can't be handled anyway.
-                _log.exception(
+                _log.log(
+                    _log_level(e),
                     'Ignoring exception in autocomplete for %r (Guild: %s, User: %s)',
                     command.qualified_name,
                     interaction.guild_id,
                     interaction.user.id,
+                    exc_info=e,
                 )
 
             return

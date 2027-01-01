@@ -31,6 +31,7 @@ import weakref
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any, Dict, Optional, Sequence, ClassVar, List
 
+from ..errors import _log_level, _quiet_if_closed
 from ..utils import MISSING, find
 from .._types import ClientT
 from .item import Item
@@ -182,7 +183,7 @@ class Modal(BaseView):
         error: :class:`Exception`
             The exception that was raised.
         """
-        _log.error('Ignoring exception in modal %r:', self, exc_info=error)
+        _log.log(_log_level(error), 'Ignoring exception in modal %r:', self, exc_info=error)
 
     def _refresh(
         self,
@@ -270,7 +271,8 @@ class Modal(BaseView):
             namespace = {}
 
         return asyncio.create_task(
-            self._scheduled_task(interaction, components, namespace), name=f'discord-ui-modal-dispatch-{self.id}'
+            _quiet_if_closed(self._scheduled_task(interaction, components, namespace), _log),
+            name=f'discord-ui-modal-dispatch-{self.id}',
         )
 
     def to_dict(self) -> Dict[str, Any]:

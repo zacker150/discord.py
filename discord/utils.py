@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import array
 import asyncio
+import contextlib
 import inspect
 from textwrap import TextWrapper
 from typing import (
@@ -165,6 +166,7 @@ if TYPE_CHECKING:
 
     from .permissions import Permissions
     from .abc import Snowflake
+    from .http import _Opening
     from .invite import Invite
     from .template import Template
 
@@ -624,17 +626,24 @@ def _unique(iterable: Iterable[T]) -> List[T]:
 _edit_locks: weakref.WeakValueDictionary[Tuple[asyncio.AbstractEventLoop, int], asyncio.Lock] = weakref.WeakValueDictionary()
 
 
-def _edit_turn(id: int) -> asyncio.Lock:
+@contextlib.asynccontextmanager
+async def _edit_turn(id: int, opening: Optional[_Opening] = None) -> AsyncIterator[None]:
     """Gives turns to edits that replace a list of the resource with this ID.
 
     Discord has no request to add or remove one entry of these lists. So the library reads the list, and sends all of it
     with the change. That would undo an edit which comes in between.
+
+    ``opening`` is that of the client when the edit was called. If the client is closed before the edit gets its turn,
+    then it isn't sent.
     """
     key = (asyncio.get_running_loop(), id)
     lock = _edit_locks.get(key)
     if lock is None:
         lock = _edit_locks[key] = asyncio.Lock()
-    return lock
+    async with lock:
+        if opening is not None:
+            opening.check()
+        yield
 
 
 def _get_as_snowflake(data: Any, key: str) -> Optional[int]:

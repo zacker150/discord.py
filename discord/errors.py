@@ -25,7 +25,8 @@ DEALINGS IN THE SOFTWARE.
 from __future__ import annotations
 
 import copyreg
-from typing import Dict, List, Optional, TYPE_CHECKING, Any, Tuple, Union
+import logging
+from typing import Coroutine, Dict, List, Optional, TYPE_CHECKING, Any, Tuple, Union
 
 if TYPE_CHECKING:
     from aiohttp import ClientResponse, ClientWebSocketResponse
@@ -33,6 +34,7 @@ if TYPE_CHECKING:
 
     _ResponseType = Union[ClientResponse, Response]
 
+    from .http import _Opening
     from .interactions import Interaction
 
 __all__ = (
@@ -75,6 +77,41 @@ class ClientException(DiscordException):
     """
 
     pass
+
+
+class _ClientClosed(ClientException, RuntimeError):
+    """A request ends because the client was closed. aiohttp raises :exc:`RuntimeError` for one on a closed session."""
+
+    def __init__(
+        self,
+        opening: _Opening,
+        message: str = 'Session is closed. The client was closed before this request was finished',
+    ) -> None:
+        self._opening: _Opening = opening
+        super().__init__(message)
+
+
+def _log_level(error: Optional[BaseException]) -> int:
+    """The level at which the library logs an error of the bot's own code that the bot doesn't handle.
+
+    Each handler that waits for a request while the client is closed gets an error. That is no fault of the bot.
+    """
+    while isinstance(error, DiscordException):
+        if isinstance(error, _ClientClosed):
+            return logging.ERROR if error._opening.has_next else logging.DEBUG
+        # Such as CommandInvokeError, which is raised from the error of the command
+        error = error.__cause__
+    return logging.ERROR
+
+
+async def _quiet_if_closed(coro: Coroutine[Any, Any, None], logger: logging.Logger) -> None:
+    """For a task that runs a handler of the bot. asyncio logs the errors of those."""
+    try:
+        await coro
+    except Exception as exc:
+        if _log_level(exc) == logging.ERROR:
+            raise
+        logger.debug('Ignoring exception in %r', coro, exc_info=exc)
 
 
 class _VoiceNotConnected(ClientException):

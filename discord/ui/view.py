@@ -68,6 +68,7 @@ from ..components import (
     Container as ContainerComponent,
     LabelComponent,
 )
+from ..errors import _log_level, _quiet_if_closed
 from ..utils import get as _utils_get, find as _utils_find
 
 # fmt: off
@@ -582,7 +583,7 @@ class BaseView:
         item: :class:`Item`
             The item that failed the dispatch.
         """
-        _log.error('Ignoring exception in view %r for item %r', self, item, exc_info=error)
+        _log.log(_log_level(error), 'Ignoring exception in view %r for item %r', self, item, exc_info=error)
 
     async def _scheduled_task(self, item: Item[Any], interaction: Interaction[ClientT]):
         try:
@@ -638,13 +639,15 @@ class BaseView:
             self.__store = None
 
         self.__finish(True)
-        asyncio.create_task(self.on_timeout(), name=f'discord-ui-view-timeout-{self.id}')
+        asyncio.create_task(_quiet_if_closed(self.on_timeout(), _log), name=f'discord-ui-view-timeout-{self.id}')
 
     def _dispatch_item(self, item: Item[Any], interaction: Interaction[ClientT]) -> Optional[asyncio.Task[None]]:
         if self.__result is not None:
             return None
 
-        return asyncio.create_task(self._scheduled_task(item, interaction), name=f'discord-ui-view-dispatch-{self.id}')
+        return asyncio.create_task(
+            _quiet_if_closed(self._scheduled_task(item, interaction), _log), name=f'discord-ui-view-dispatch-{self.id}'
+        )
 
     def _refresh(self, components: List[Component]) -> None:
         # fmt: off
@@ -1073,8 +1076,8 @@ class ViewStore:
 
         try:
             item = await factory.from_custom_id(interaction, base_item, match)
-        except Exception:
-            _log.exception('Ignoring exception in dynamic item creation for %r', factory)
+        except Exception as e:
+            _log.log(_log_level(e), 'Ignoring exception in dynamic item creation for %r', factory, exc_info=e)
             return
 
         # Swap the item in the view or parent with our new dynamic item
@@ -1100,8 +1103,8 @@ class ViewStore:
 
         try:
             await item.callback(interaction)
-        except Exception:
-            _log.exception('Ignoring exception in dynamic item callback for %r', item)
+        except Exception as e:
+            _log.log(_log_level(e), 'Ignoring exception in dynamic item callback for %r', item, exc_info=e)
 
     def dispatch_dynamic_items(self, component_type: int, custom_id: str, interaction: Interaction[ClientT]) -> None:
         for pattern, item in tuple(self._dynamic_items.items()):

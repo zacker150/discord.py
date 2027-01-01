@@ -283,6 +283,7 @@ class PollAnswer:
         if not self._message or not self._state:  # Make type checker happy
             raise ClientException('You cannot fetch users to a poll not sent with a message')
 
+        opening = self._state.http._opening
         while limit is None or limit > 0:
             retrieve = 100 if limit is None else min(limit, 100)
 
@@ -291,6 +292,7 @@ class PollAnswer:
             state = self._state
             after_id = after.id if after else None
 
+            opening.check()
             data = await state.http.get_poll_answer_voters(
                 message.channel.id, message.id, self.id, after=after_id, limit=retrieve
             )

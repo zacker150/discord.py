@@ -2466,7 +2466,7 @@ class Guild(Hashable):
             await http.edit_incident_actions(self.id, payload=incident_actions_payload)
 
         if features:
-            async with utils._edit_turn(self.id):
+            async with utils._edit_turn(self.id, http._opening):
                 # The cached features don't have the last edit until its event arrives
                 current = await http.get_guild(self.id, with_counts=False)
                 kept = [feature for feature in current['features'] if feature not in features]
@@ -2587,6 +2587,7 @@ class Guild(Hashable):
         if not self._state._intents.members:
             raise ClientException('Intents.members must be enabled to use this.')
 
+        opening = self._state.http._opening
         while True:
             retrieve = 1000 if limit is None else min(limit, 1000)
             if retrieve < 1:
@@ -2599,6 +2600,7 @@ class Guild(Hashable):
             after_id = after.id if after else None
             state = self._state
 
+            opening.check()
             data = await state.http.get_members(self.id, retrieve, after_id)
             if not data:
                 return
@@ -2815,11 +2817,13 @@ class Guild(Hashable):
         else:
             strategy, state = _after_strategy, after
 
+        opening = self._state.http._opening
         while True:
             retrieve = 1000 if limit is None else min(limit, 1000)
             if retrieve < 1:
                 return
 
+            opening.check()
             data, state, limit = await strategy(retrieve, state, limit)
 
             # Terminate loop on next iteration; there's no data left after this
@@ -4402,11 +4406,13 @@ class Guild(Hashable):
         from .app_commands import AppCommand
         from .webhook import Webhook
 
+        opening = self._state.http._opening
         while True:
             retrieve = 100 if limit is None else min(limit, 100)
             if retrieve < 1:
                 return
 
+            opening.check()
             data, raw_entries, state, limit = await strategy(retrieve, state, limit)
 
             if predicate:

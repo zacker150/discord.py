@@ -504,6 +504,24 @@ def test_await_pins():
     assert found == [thread_id(i, 120) for i in range(120)]
 
 
+@pytest.mark.parametrize('name', ITERATORS)
+def test_rest_of_a_list_after_the_client_was_closed(name):
+    """The next start of the client doesn't ask for it."""
+
+    async def ask(bot):
+        items = aiter(ITERATORS[name].call(bot, limit=None))
+        await anext(items)
+        await bot.client.close()
+        bot.client.clear()
+        await bot.client.login('bot')
+        with pytest.raises(RuntimeError, match='Session is closed. The client was closed'):
+            async for _ in items:
+                pass
+
+    _, lists = use(2 * ITERATORS[name].page, ask)
+    assert lists.requests == 1
+
+
 @pytest.mark.parametrize('number', [0, 1, 2, 3, 4, 5, 6, 7])
 @pytest.mark.parametrize('size', [1, 2, 3, 7, 8])
 @fake_clock
@@ -535,5 +553,6 @@ def test_all_iterators():
         'Messageable.pins',
         '_achunk',  # as_chunks()
         'as_chunks',
+        '_edit_turn',  # a context manager
     }
     assert found - helpers == {name.split()[0] for name in ITERATORS} - helpers

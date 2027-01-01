@@ -68,6 +68,9 @@ two kinds are the same there.
 one token, and for two routes whose replies name no hash. It counts the tries of each request. It has both kinds of buckets, but
 only the proposed design.
 
+`HttpReopen.tla` puts a client around `HttpRatelimit.tla` that is closed and started again while requests wait. See
+[A client that is closed](#a-client-that-is-closed).
+
 The constant `Fixed` holds the names of the bugs to treat as fixed. `{}` is the code as it is. `Careless` holds mistakes
 that a fix could make.
 
@@ -380,6 +383,82 @@ time, because their timers and times belong to that loop. The second loop starts
 get one 429 for a bucket that is still in use. It never waits for the first loop. A second login in the same loop keeps
 everything. **The model does not cover this**, `repro/test_reopen.py` does.
 
+### A client that is closed
+
+An *opening* of the client lasts from a login until `Client.close` has run all cleanup and closes the HTTP session. In this section,
+"before" means commit `42bdac57`, which has all fixes above.
+
+Before, closing didn't end the wait of a request: in the queue, for the global limit, or before the next try. Each try took the
+session that was there at that moment. So what happened after the wait depended on luck:
+
+| State of the client when the wait ends | Before | Now |
+|---|---|---|
+| closed | `RuntimeError: Session is closed` after the whole wait | a `RuntimeError` at once, when the client is closed |
+| closed and cleared | `AttributeError: '_MissingSentinel' object has no attribute 'request'` after the whole wait | the same `RuntimeError` at once |
+| started again in the same event loop | The request is sent, for example a message from before the restart. | the same `RuntimeError` at once, and nothing is sent |
+
+Now a request belongs to the opening in which it was made (`_Opening` in `discord/http.py`). Closing ends all its waits, and it looks
+once more before each try. It gives its token back, like a cancelled request. The limiters stay, so the next start
+knows what is used up. There is one exception: Discord has counted the requests that were on their way, but their replies are lost.
+So the next start can get a 429, as after any lost reply. The error is also a `ClientException`, which `Client.login` documents.
+
+What the cleanup of `Client.close` sends goes on as before, even if it has to wait for a rate limit: `cog_unload`, `teardown`,
+`Translator.unload`, and code in an overridden `close`. So does a request that was under way when `close` was called.
+
+#### Calls that wait before their request
+
+`HTTPClient.request` can't know how long ago the library was called. So a call that waits *before* it makes a request has to remember
+the opening itself, and looks after the wait. Otherwise the next start would go on with it:
+
+| What waits | For what | When the client is closed |
+|---|---|---|
+| `Message.add_files`, `Message.remove_attachments`, `Thread.add_tags`, `Thread.remove_tags`, `Thread.edit`, `ForumChannel.create_tag`, `ForumChannel.edit`, `Guild.edit` | the edits of the same list that came before (`_edit_turn`) | The error comes when those end, which is at once. |
+| `delete_after`, `Message.delete(delay=...)` | the delay | The background task ends. Nobody waits for it, so there is no error. The message stays. |
+| `Messageable.history`, `pins`, `archived_threads`, `fetch_guilds`, `entitlements`, `fetch_members`, `bans`, `audit_logs`, `PollAnswer.voters`, `Reaction.users`, `ScheduledEvent.users`, `SKU.subscriptions` | the bot, until it wants the next page | The next page raises the error. Items that are there already still come. |
+| `purge` | a second after each 100 messages | The error comes at once. |
+| `async with channel.typing()` | 5 seconds between two requests | The background task ends. The bot's own code in the block goes on. |
+| methods that make one request after another, for example `Guild.edit`, `Member.edit`, `User.send` without a channel | nothing between the requests | A reply that arrives just when the client is closed raises the error, so that the method doesn't go on. |
+
+These need nothing of that kind:
+
+- `CommandTree.sync` with a translator: closing the client removes the translator, and then the call raises a `TranslationError`.
+- Interactions and webhooks keep the HTTP session that they were given, so a later start never sends their calls. That
+  includes their `delete_after` and `add_files`. See [webhook-ratelimit](../webhook-ratelimit/README.md).
+- Requests to the gateway, such as the members of a guild, don't use HTTP.
+- Waits in the bot's own code, such as a `tasks.loop`. The bot calls the library after the wait, so this is a new call.
+
+#### The model
+
+`HttpReopen.tla` checks this together with all invariants of `HttpRatelimit.tla`:
+
+| Property | In plain words | Kind |
+|---|---|---|
+| `OwnOpening` | A request is sent only in the opening in which the library was called. | safety |
+| `HasSession` | No request is tried while there is no session. | safety |
+| `EndsWithClient` | No time passes while somebody waits for a request of an opening that is over. | safety |
+| `CleanupWorks` | The library ends no request before the session is closed. | safety |
+| `NoForeseeable429`, `NoIdleTokens` | The next start knows the limits, and old requests don't hold it up. | safety |
+| `TokensAreReturned` | An old request leaves no token behind. | safety |
+| `EveryRequestEnds`, `EveryCallEnds` | Nobody waits forever, also if the client stays closed. | liveness |
+
+The constant `Slips` is `{}` for the library as it is here, `{"LookAgain"}` for the code before, and otherwise a mistake that the fix
+could make. With `Turns`, a call waits for any time before it makes its request. `tests/test_closed_requests.py` checks the same on the
+real code, and `tests/test_paging.py` has the iterators.
+
+Discord may have carried out a request that raises this error. A reply can arrive just when the client is closed: aiohttp has it, but
+the library handles it only after the close. Then a request that worked raises too, so that its caller doesn't go on. One that
+was refused handles the reply as always and would go back to the queue. It doesn't wait there any more, so it must not leave an
+entry in it: the next start keeps the queue, and each such entry would use up the token of a request that waits
+(`LateReply` in the model, `test_refusal_that_arrives_after_the_client_was_closed`).
+
+Each handler of the bot that waits for a request at the close ends with this error. While the client is closed, the library's own
+error handlers log it only at debug level: those for events, commands, views, modals, dynamic items, `tasks.loop` and `cog_unload`.
+The same goes for the log of asyncio about a task that runs such a handler. The bot's own error handlers get the error as always.
+If the client was started again meanwhile, then it is logged as an error.
+
+The model has one event loop. A request that is made while the client is closed isn't in it: it raises before it touches a
+limiter. A bot that catches the error and calls again after the restart makes a new request, which is sent.
+
 ### What users would notice
 
 - A call returns as soon as its reply is there. Today the call that uses the last token returns only when the window ends.
@@ -574,6 +653,29 @@ These use `TwoLimiters.tla`:
 | `TwoLimitersStepsLive.cfg` | 2 requests on each object, a bucket with steps, `EveryRequestEnds` | no error | 4,093 |
 | `CarelessEveryStep.cfg` | like `TwoLimitersSteps.cfg`, but after a 429 every object goes on using each step | fails: `NoCallFails` | 10,351 |
 | `CarelessNoHeadStart.cfg` | like `TwoLimitersUneven.cfg`, but new requests get no later start | fails: `NoCallFails` | 440 |
+
+These use `HttpReopen.tla`, with 3 requests on a bucket of 2 tokens, and 2 openings if nothing else is said:
+
+| Config | Setup | Expected result | Distinct states |
+|---|---|---|---|
+| `Reopen.cfg` | 1 cancellation, 1 odd or lost reply, 1 global limit | no error | 26,850,549 (54 min) |
+| `ReopenSteps.cfg` | a bucket with steps, 1 cancellation, 1 global limit | no error | 15,748,008 (34 min) |
+| `ReopenThree.cfg` | 3 openings, 1 odd or lost reply | no error | 14,750,122 (30 min) |
+| `ReopenLive.cfg` | the limit is known at first, and another program may have used it up, no faults, `EveryRequestEnds` | no error | 1,740,603 (46 min) |
+| `ReopenLiveFaults.cfg` | the limit is known at first, 2 requests, 1 cancellation, 1 odd or lost reply, 1 global limit | no error | 1,483,780 (40 min) |
+| `ReopenStepsLive.cfg` | a bucket with steps that is known or used up at first, 2 requests, 1 odd or lost reply, 1 global limit, `EveryRequestEnds` | no error | 6,523,480 (63 min) |
+| `ReopenTurns.cfg` | `Turns`, the limit is known at first, 1 global limit | no error | 354,197 |
+| `ReopenTurnsLive.cfg` | `Turns`, 2 requests, 1 odd or lost reply, 1 global limit, `EveryCallEnds` | no error | 938,322 (15 min) |
+| `ReopenSentLater.cfg` | the code before | fails: `OwnOpening` | about 1,400 |
+| `ReopenNoSession.cfg` | the code before | fails: `HasSession` | about 900 |
+| `ReopenWaitsOn.cfg` | the code before | fails: `EndsWithClient` | about 2,500 |
+| `CarelessCheckOnly.cfg` | a request looks before each try, but closing ends no wait | fails: `EndsWithClient` | about 2,000 |
+| `CarelessEndAtOnce.cfg` | the waits end when `close` is called, before the cleanup | fails: `CleanupWorks` | about 190 |
+| `CarelessHoldToken.cfg` | a request whose wait ends keeps its token | fails: `TokensAreReturned` | about 400 |
+| `CarelessForgetLimits.cfg` | the next start has new limiters | fails: `NoForeseeable429` | about 2,500 |
+| `CarelessLateOpening.cfg` | `Turns`, and a request belongs to the opening in which its call stops waiting | fails: `OwnOpening` | about 280 |
+| `CarelessSkipCheck.cfg` | a request whose wait has just ended doesn't look again | fails: `HasSession` | about 900 |
+| `CarelessLeaveEntry.cfg` | another program has used up the bucket, and a request that is refused just after the close stays in the queue | fails: `NoIdleTokens` | about 52,000 |
 
 A failing run stops at the first error, so its count changes a little from run to run. The
 times are from a busy machine, with 4 workers for each run.

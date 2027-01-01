@@ -58,6 +58,7 @@ from typing import (
 
 import discord
 from discord import app_commands
+from discord.errors import _log_level
 from discord.utils import MISSING, _iscoroutinefunction, _is_submodule
 
 from .core import GroupMixin
@@ -544,7 +545,7 @@ class BotBase(GroupMixin[None]):
         if cog and cog.has_error_handler():
             return
 
-        _log.error('Ignoring exception in command %s', command, exc_info=exception)
+        _log.log(_log_level(exception), 'Ignoring exception in command %s', command, exc_info=exception)
 
     # global check registration
 

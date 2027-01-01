@@ -47,6 +47,7 @@ import inspect
 
 from collections.abc import Sequence
 from discord.backoff import ExponentialBackoff
+from discord.errors import _log_level
 from discord.utils import MISSING, _iscoroutinefunction
 
 _log = logging.getLogger(__name__)
@@ -197,6 +198,13 @@ class Loop(Generic[LF]):
         else:
             await coro(*args, **kwargs)
 
+    async def _call_error_handler(self, exc: Exception) -> None:
+        if _log_level(exc) != logging.ERROR:
+            # Otherwise asyncio logs it once more, as nobody waits for the task
+            task: asyncio.Task[None] = asyncio.current_task()  # type: ignore
+            task.add_done_callback(lambda task: task.cancelled() or task.exception())
+        await self._call_loop_function('error', exc)
+
     async def _try_sleep_until(self, dt: datetime.datetime) -> None:
         self._handle = handle = SleepHandle(dt=dt, loop=asyncio.get_running_loop())
         try:
@@ -265,16 +273,18 @@ class Loop(Generic[LF]):
                 try:
                     await self.coro(*args, **kwargs)
                     self._last_iteration_failed = False
-                except self._valid_exception:
+                except self._valid_exception as exc:
                     self._last_iteration_failed = True
                     if not self.reconnect:
                         raise
 
                     retry_after = backoff.delay()
-                    _log.exception(
+                    _log.log(
+                        _log_level(exc),
                         'Handling exception in internal background task %s. Retrying in %.2fs',
                         self.coro.__qualname__,
                         retry_after,
+                        exc_info=exc,
                     )
                     await asyncio.sleep(retry_after)
                 else:
@@ -295,7 +305,7 @@ class Loop(Generic[LF]):
         except Exception as exc:
             self._has_failed = True
             try:
-                await self._call_loop_function('error', exc)
+                await self._call_error_handler(exc)
             except asyncio.CancelledError:
                 self._is_being_cancelled = True
                 raise
@@ -305,7 +315,7 @@ class Loop(Generic[LF]):
                 await self._call_loop_function('after_loop')
             except Exception as exc:
                 self._has_failed = True
-                await self._call_loop_function('error', exc)
+                await self._call_error_handler(exc)
                 raise
             finally:
                 self._is_being_cancelled = False
@@ -612,7 +622,12 @@ class Loop(Generic[LF]):
 
     async def _error(self, *args: Any) -> None:
         exception: Exception = args[-1]
-        _log.error('Unhandled exception in internal background task %r.', self.coro.__name__, exc_info=exception)
+        _log.log(
+            _log_level(exception),
+            'Unhandled exception in internal background task %r.',
+            self.coro.__name__,
+            exc_info=exception,
+        )
 
     def before_loop(self, coro: FT) -> FT:
         """A decorator that registers a coroutine to be called before the loop starts running.

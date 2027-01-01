@@ -45,6 +45,7 @@ from typing import (
     Optional,
     overload,
     Sequence,
+    Set,
     Tuple,
     TYPE_CHECKING,
     Type,
@@ -56,7 +57,16 @@ import datetime
 
 import aiohttp
 
-from .errors import HTTPException, RateLimited, Forbidden, NotFound, LoginFailure, DiscordServerError, GatewayNotFound
+from .errors import (
+    HTTPException,
+    RateLimited,
+    Forbidden,
+    NotFound,
+    LoginFailure,
+    DiscordServerError,
+    GatewayNotFound,
+    _ClientClosed,
+)
 from .gateway import DiscordClientWebSocketResponse
 from .file import File
 from .mentions import AllowedMentions
@@ -644,15 +654,59 @@ class Ratelimit:
             self.reset()
 
 
+class _Opening:
+    """The time from a login until the client is closed.
+
+    A request belongs to the opening in which it was made. It isn't sent in a later one, so closing ends its waits.
+    :meth:`HTTPClient.request` sees to that. A call that waits before its request has to remember its opening itself.
+    """
+
+    def __init__(self) -> None:
+        self.is_closed: bool = False
+        self.has_next: bool = False  # the client has logged in again
+        self._waiters: Set[asyncio.Future[Any]] = set()
+
+    def close(self) -> None:
+        self.is_closed = True
+        for waiter in self._waiters:
+            # Nobody waits any more in an event loop that ended without closing the client
+            if not waiter.done() and not waiter.get_loop().is_closed():
+                waiter.set_result(None)
+
+    def check(self) -> None:
+        if self.is_closed:
+            raise _ClientClosed(self)
+
+    async def wait(self, future: asyncio.Future[Any]) -> None:
+        """Waits for the future, and raises if the client is closed first."""
+        self.check()
+        self._waiters.add(future)
+        try:
+            await future
+        finally:
+            self._waiters.discard(future)
+        self.check()
+
+    async def sleep(self, delay: float) -> None:
+        loop = asyncio.get_running_loop()
+        future = loop.create_future()
+        timer = loop.call_later(delay, lambda: future.done() or future.set_result(None))
+        try:
+            await self.wait(future)
+        finally:
+            timer.cancel()
+
+
 class _RatelimitToken:
     """What one request holds while it uses a :class:`Ratelimit`."""
 
-    __slots__ = ('_ratelimit', '_place', '_is_held', 'sent', 'is_unused')
+    __slots__ = ('_ratelimit', '_opening', '_place', '_is_held', 'sent', 'is_unused')
 
     _numbers: ClassVar[Iterator[int]] = itertools.count()
 
-    def __init__(self, ratelimit: Ratelimit) -> None:
+    def __init__(self, ratelimit: Ratelimit, opening: Optional[_Opening] = None) -> None:
         self._ratelimit: Ratelimit = ratelimit
+        self._opening: _Opening = opening or _Opening()
         # The lowest place is next: whoever was refused most often, and then whoever has waited longest
         self._place: Tuple[int, int] = (0, next(self._numbers))
         self._is_held: bool = False
@@ -675,9 +729,14 @@ class _RatelimitToken:
             future = self.ratelimit._loop.create_future()
             heapq.heappush(self.ratelimit._pending_requests, (self._place, future))
             try:
-                await future
+                await self._opening.wait(future)
             except:
-                if not future.cancelled():
+                if not future.done():
+                    # Nobody waits for it, for example because the client was closed before. In the queue it would use up a token.
+                    queue = self.ratelimit._pending_requests
+                    queue.remove((self._place, future))
+                    heapq.heapify(queue)
+                elif not future.cancelled():
                     # It was woken, so somebody else can have its token
                     self.ratelimit._wake()
                 raise
@@ -710,7 +769,7 @@ class _RatelimitToken:
             # until all requests are free, like the rest.
             ratelimit._is_retrying = True
             try:
-                await asyncio.sleep(retry_after)
+                await self._opening.sleep(retry_after)
             finally:
                 ratelimit._is_retrying = False
             self._take()
@@ -721,8 +780,12 @@ class _RatelimitToken:
         await self.acquire()
         return self
 
-    async def __aexit__(self, type: Type[BE], value: BE, traceback: TracebackType) -> None:
+    async def __aexit__(self, type: Optional[Type[BE]], value: Optional[BE], traceback: Optional[TracebackType]) -> None:
         self.release()
+        if type is None or issubclass(type, HTTPException):
+            # The reply can arrive just when the client is closed. Then the caller must not go on: many methods make
+            # another request next, and that would belong to the next opening.
+            self._opening.check()
 
 
 # For some reason, the Discord voice websocket expects this header to be
@@ -748,6 +811,7 @@ class HTTPClient:
         self.connector: aiohttp.BaseConnector = connector or MISSING
         self.__own_connector: aiohttp.BaseConnector = MISSING  # the one that static_login made, if any
         self.__session: aiohttp.ClientSession = MISSING  # filled in static_login
+        self._opening: _Opening = _Opening()
         # Route key -> Bucket hash
         self._bucket_hashes: Dict[str, str] = {}
         # Bucket Hash + Major Parameters -> Rate limit
@@ -829,6 +893,9 @@ class HTTPClient:
         form: Optional[Iterable[Dict[str, Any]]] = None,
         **kwargs: Any,
     ) -> Any:
+        opening = self._opening
+        opening.check()
+
         method = route.method
         url = route.url
         route_key = route.key
@@ -874,11 +941,14 @@ class HTTPClient:
         loop = asyncio.get_running_loop()
         response: Optional[aiohttp.ClientResponse] = None
         data: Optional[Union[Dict[str, Any], str]] = None
-        async with _RatelimitToken(ratelimit) as token:
+        async with _RatelimitToken(ratelimit, opening) as token:
             for tries in range(5):
                 # The global rate limit can be extended while we wait for it
                 while self._global_until > loop.time():
-                    await asyncio.sleep(self._global_until - loop.time())
+                    await opening.sleep(self._global_until - loop.time())
+
+                # It can have been closed since the last wait ended
+                opening.check()
 
                 if files:
                     for f in files:
@@ -1017,7 +1087,7 @@ class HTTPClient:
                             window = utils._parse_ratelimit_header(response, use_clock=self.use_clock)
                             has_steps = False
                             if not is_refused or retry_after > window + 0.01:
-                                await asyncio.sleep(delay)
+                                await opening.sleep(delay)
                             else:
                                 has_steps = token.ratelimit.refuse(retry_after, window)
                             if is_refused:
@@ -1025,7 +1095,7 @@ class HTTPClient:
                                 # If the limiter has followed another bucket of this route meanwhile, then this is too early
                                 early = token.sent + retry_after - loop.time()
                                 if early > 0:
-                                    await asyncio.sleep(early)
+                                    await opening.sleep(early)
                             _log.debug('Done sleeping for the rate limit. Retrying...')
 
                             continue
@@ -1035,7 +1105,7 @@ class HTTPClient:
                             delay = max(1 + tries * 2, reset_after)
                             if token.ratelimit.is_too_long(delay):
                                 raise RateLimited(delay)
-                            await asyncio.sleep(delay)
+                            await opening.sleep(delay)
                             continue
 
                         # the usual error cases
@@ -1054,7 +1124,7 @@ class HTTPClient:
                     # repeat: the server may have handled the request before the connection was reset.
                     reset = isinstance(e, ConnectionResetError) or isinstance(e.__cause__, ConnectionResetError)
                     if tries < 4 and (e.errno in (54, 10054) or (reset and method in ('GET', 'DELETE'))):
-                        await asyncio.sleep(1 + tries * 2)
+                        await opening.sleep(1 + tries * 2)
                         continue
                     raise
 
@@ -1068,6 +1138,7 @@ class HTTPClient:
             raise RuntimeError('Unreachable code in HTTP handling')
 
     async def get_from_cdn(self, url: str) -> bytes:
+        self._opening.check()
         kwargs = {}
 
         # Proxy support
@@ -1091,6 +1162,7 @@ class HTTPClient:
     # state management
 
     async def close(self) -> None:
+        self._opening.close()
         if self.__session:
             await self.__session.close()
 
@@ -1112,6 +1184,9 @@ class HTTPClient:
             trace_configs=None if self.http_trace is None else [self.http_trace],
             cookie_jar=aiohttp.DummyCookieJar(),
         )
+        if self._opening.is_closed:
+            self._opening.has_next = True
+            self._opening = _Opening()
 
         loop = asyncio.get_running_loop()
         if self._ratelimit_loop is not loop:

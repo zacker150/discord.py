@@ -182,6 +182,7 @@ async def _purge_helper(
     if check is MISSING:
         check = lambda m: True
 
+    opening = channel._state.http._opening
     iterator = channel.history(limit=limit, before=before, after=after, oldest_first=oldest_first, around=around)
     ret: List[Message] = []
     count = 0
@@ -194,7 +195,7 @@ async def _purge_helper(
             to_delete = ret[-100:]
             await strategy(to_delete, reason=reason)
             count = 0
-            await asyncio.sleep(1)
+            await opening.sleep(1)
 
         if not message.type.is_deletable():
             continue
@@ -1780,6 +1781,7 @@ class Messageable:
         before: Optional[SnowflakeTime] = None,
         oldest_first: bool = False,
     ) -> AsyncIterator[PinnedMessage]:
+        opening = self._state.http._opening
         channel = await self._get_channel()
         state = self._state
         max_limit: int = 50
@@ -1793,6 +1795,7 @@ class Messageable:
             if retrieve < 1:
                 break
 
+            opening.check()
             data = await self._state.http.pins_from(
                 channel_id=channel.id,
                 limit=retrieve,
@@ -2045,6 +2048,7 @@ class Messageable:
             if after and after != OLDEST_OBJECT:
                 predicate = lambda m: int(m['id']) > after.id
 
+        opening = self._state.http._opening
         channel = await self._get_channel()
 
         while True:
@@ -2052,6 +2056,7 @@ class Messageable:
             if retrieve < 1:
                 return
 
+            opening.check()
             data, state, limit = await strategy(retrieve, state, limit)
 
             if reverse:
