@@ -67,7 +67,7 @@ from .errors import *
 from .enums import Status
 from .flags import ApplicationFlags, Intents
 from .gateway import *
-from .gateway import GatewayBackoff
+from .gateway import CONNECTION_ERRORS, GatewayBackoff
 from .activity import ActivityTypes, BaseActivity, create_activity
 from .voice_client import VoiceClient
 from .http import HTTPClient
@@ -886,7 +886,7 @@ class Client:
             ws = None
             try:
                 coro = DiscordWebSocket.from_client(self, **ws_params)
-                ws = self.ws = await asyncio.wait_for(coro, timeout=60.0)
+                ws = self.ws = await utils._wait_for(coro, 60.0, DiscordWebSocket.abandon, CONNECTION_ERRORS)
                 ws_params['initial'] = False
                 if closing.started:
                     # close() didn't know this one if it is the first
@@ -2330,7 +2330,7 @@ class Client:
             check = _check
 
         ev = event.lower()
-        waiting = asyncio.wait_for(future, timeout)
+        waiting = utils._wait_for(future, timeout)
         # If its task is cancelled before the first step, or nobody awaits it, the coroutine never cancels the future
         waiter = _Waiter(waiting, _Waiter.abandon)
         waiter.future, waiter.check, waiter.event, waiter.waiters = future, check, ev, self._listeners

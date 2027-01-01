@@ -31,10 +31,11 @@ import random
 import aiohttp
 import yarl
 
+from . import utils
 from .state import AutoShardedConnectionState
 from .client import Client
 from .gateway import *
-from .gateway import GatewayBackoff, presence_numbers
+from .gateway import CONNECTION_ERRORS, GatewayBackoff, presence_numbers
 from .errors import (
     ClientException,
     HTTPException,
@@ -253,7 +254,7 @@ class Shard:
         try:
             presences = self.ws._presence_limiter
             coro = DiscordWebSocket.from_client(self._client, shard_id=self.id, presences=presences, **params)
-            ws = await asyncio.wait_for(coro, timeout=60.0)
+            ws = await utils._wait_for(coro, 60.0, DiscordWebSocket.abandon, CONNECTION_ERRORS)
         except ReconnectWebSocket as e:
             self.ws._logged_in = False
             retry = self._handle_reconnect(e, resuming=bool(params))
@@ -545,7 +546,8 @@ class AutoShardedClient(Client):
         while not closing.started:
             try:
                 coro = DiscordWebSocket.from_client(self, initial=initial, gateway=gateway, shard_id=shard_id)
-                ws = await asyncio.wait_for(coro, timeout=self.shard_connect_timeout)
+                timeout = self.shard_connect_timeout
+                ws = await utils._wait_for(coro, timeout, DiscordWebSocket.abandon, CONNECTION_ERRORS)
             except Exception as exc:
                 if closing.started:
                     return
