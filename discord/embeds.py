@@ -94,6 +94,8 @@ if TYPE_CHECKING:
         height: Optional[int]
         width: Optional[int]
         flags: AttachmentFlags
+        placeholder: Optional[str]
+        placeholder_version: Optional[int]
 
     class _EmbedProviderProxy(Protocol):
         name: Optional[str]
@@ -424,6 +426,8 @@ class Embed:
         - ``width`` for the image width.
         - ``height`` for the image height.
         - ``flags`` for the image's attachment flags.
+        - ``placeholder`` for a `thumbhash <https://evanw.github.io/thumbhash/>`__ of the image, encoded in base64.
+        - ``placeholder_version`` for the version of the image's placeholder.
 
         If the attribute has no value then ``None`` is returned.
         """
@@ -467,6 +471,8 @@ class Embed:
         - ``width`` for the thumbnail width.
         - ``height`` for the thumbnail height.
         - ``flags`` for the thumbnail's attachment flags.
+        - ``placeholder`` for a `thumbhash <https://evanw.github.io/thumbhash/>`__ of the thumbnail, encoded in base64.
+        - ``placeholder_version`` for the version of the thumbnail's placeholder.
 
         If the attribute has no value then ``None`` is returned.
         """
@@ -510,6 +516,8 @@ class Embed:
         - ``height`` for the video height.
         - ``width`` for the video width.
         - ``flags`` for the video's attachment flags.
+        - ``placeholder`` for a `thumbhash <https://evanw.github.io/thumbhash/>`__ of the video, encoded in base64.
+        - ``placeholder_version`` for the version of the video's placeholder.
 
         If the attribute has no value then ``None`` is returned.
         """

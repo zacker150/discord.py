@@ -877,7 +877,8 @@ def test_mention_defaults_and_serialization():
         for mentions in (dict(users=['bad']), dict(roles=['-1']), dict(parse=['bad']), dict(replied_user=1)):
             send(api, 'POST', CHANNEL, dict(components=[ROW], allowed_mentions=mentions), 400, 50035)
             send(api, 'PATCH', CHANNEL + '/' + m['id'], dict(allowed_mentions=mentions), 400, 50035)
-        rich = dict(title='secret', provider={}, video={}, image=dict(url='x', width=10, height=20, proxy_url='y'))
+        image = dict(url='x', width=10, height=20, proxy_url='y', placeholder='AAAA', placeholder_version=1)
+        rich = dict(title='secret', provider={}, video={}, image=image)
         msg = send(api, 'POST', CHANNEL, dict(flags=4, embeds=[rich]))
         assert msg['embeds'] == [] and api.events[-1] == ('MESSAGE_CREATE', msg) and api.messages[msg['id']] == msg
         path = CHANNEL + '/' + msg['id']
