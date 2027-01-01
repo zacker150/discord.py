@@ -522,7 +522,9 @@ The voice fake closes with 4022 after a move or leave. A test that has somebody 
 
 **Can't be measured fairly**
 
-- The global limit, the ban after 10,000 invalid requests, 4008 after 120 messages and 1000 logins: only by breaking them.
+- The global limit, the ban after 10,000 invalid requests, 4008 after 120 messages and 1000 logins: only by breaking them. Once, 219
+  voice state updates went out in two bursts, two seconds apart, and the connection was still open five seconds later. Whether these
+  messages count isn't known.
 - 4009 for a session that timed out: an old session gave opcode 9, and nothing else is known that causes 4009.
 - Limits of big bots, a login that Discord refuses because it needs shards, more than one chunk of members: they need thousands of
   servers or members.

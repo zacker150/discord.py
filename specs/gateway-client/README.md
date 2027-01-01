@@ -6,7 +6,9 @@ checker, tries every order in which the tasks, the heartbeat thread, Discord and
 The model finds 27 bugs in the library at commit `6a4a72e4`. Each was reproduced with the real library. With the fixes
 described [below](#fixes), TLC finds no error within the limits listed under [Results](#results).
 
-The library here has all of these fixes.
+Three more, in what an old login or close does to a client that was reopened, came up [later](#found-later).
+
+The library here has all of these fixes except those for `OldLoginGoesOn`, `OldLoginTakesToken` and `OldCloseGoesOn`.
 
 ## How it works
 
@@ -26,12 +28,16 @@ The library here has all of these fixes.
 | `OnReconnect`, `OnError`, `NextPar`, `BackoffEnds`, `FatalClose`, `ClosingSeen` | the `except` branches of `Client.connect` |
 | `UserCloses`, `CloseVoice`, `CleanupCallsClose`, `CloseSocketEnds`, `CloseEnds`, `CloseCallerCancelled` | `Client.close`, `HTTPClient.close` |
 | `Clear`, `Login`, `SetupEnds` | `Client.clear`, `HTTPClient.clear`, `HTTPClient.static_login`, `Client.start` around `setup_hook` |
+| `RequestEnds`, `RequestFails` | the two requests of `Client.login`: `HTTPClient.static_login` and `application_info` |
+| `BotCloses`, `UnloadEnds` | `BotBase.close` in `ext/commands/bot.py`, which unloads the extensions and cogs first |
 | `Thread...`, `Loop...` | `KeepAliveHandler.run` and what it schedules on the event loop |
 | `HeartbeatRequested`, `LimiterOpens`, `ReplyFails` | the reply to a heartbeat request, through `GatewayRatelimiter` |
 
 An action runs from one `await` that really suspends to the next. The heartbeat thread's steps can fall between any two
 of them. The constant `Fixed` names the bugs that are treated as fixed: `{}` is the library at commit `6a4a72e4`, and all of
 them is the library with the fixes. The constant `Reconnect` is the argument `reconnect` of `start()`.
+The constant `Parts` switches on the requests of `login()` and the cleanup of a `commands.Bot`. Without them, logging in is one
+step up to `setup_hook`, and the client has no cogs.
 
 ## Properties
 
@@ -52,6 +58,9 @@ them is the library with the fixes. The constant `Reconnect` is the argument `re
 | `LoggedInMeansReady` | A client that is logged in has received READY since it was opened, so its cache is filled. |
 | `OldLoopStops` | A `connect()` from before `clear()` opens no connection after it. |
 | `OldLoopIsQuiet` | Nor does it dispatch events or call `close()` there. |
+| `OldLoginIsQuiet` | A `login()` from before `clear()` writes nothing into the reopened client, and doesn't run its `setup_hook`. |
+| `TokenKept` | A client that logs in or is logged in has the token of that `login()`. |
+| `OldCloseIsQuiet` | A `Bot.close()` from before `clear()` doesn't close the reopened bot. |
 | `OpenClientWorks` | A client that nobody closed keeps its HTTP session and event loop. |
 | `ReconnectFalseHolds` | With `reconnect=False`, a lost connection isn't dialled again. |
 | `CloseCalledOnce` | `connect()` doesn't call `close()` on a client that is already being closed. |
@@ -112,6 +121,17 @@ next one goes to the default gateway.
 wait for itself forever. Without the shield that is a `RuntimeError` that leaves the socket open, one way to get
 `CloseStepRaises` (`cleanup_calls_close`). It has a config, a fix and tests like the others.
 
+### Found later
+
+These need a client that is closed, cleared and started again while an old call still waits. They have configs and tests like
+the others, and no case in `repro`. `tests/test_gateway_client.py` shows each one in the real library.
+
+| Bug | What happens | Where | Trigger | Property | Severity |
+| --- | --- | --- | --- | --- | --- |
+| `OldLoginGoesOn` | The old `login()` goes on in the reopened client. It writes `user` and `application` there and runs `setup_hook`, so that runs twice: a bot loads its extensions and syncs its commands again. | `Client.login` | The old login repeats a request, after an error 500 or a rate limit. The library sleeps before it repeats one, and then uses the new HTTP session. | `OldLoginIsQuiet` | low |
+| `OldLoginTakesToken` | The reopened client has no token any more, so each of its requests fails with 401. | `HTTPClient.static_login` | As above, and the old login fails in the end. It puts back the token from before itself, which is `None`. | `TokenKept` | low |
+| `OldCloseGoesOn` | The reopened bot loses cogs, and is closed. | `BotBase.close` | A `cog_unload` or an extension's `teardown` takes long, and something else closes the bot meanwhile. The second `close()` finds nothing left to unload, so it ends first. | `OldCloseIsQuiet` | low |
+
 ## Fixes
 
 The model's `Fix(...)` branches describe exactly these.
@@ -138,6 +158,9 @@ The model's `Fix(...)` branches describe exactly these.
 | `ReopenWithoutLoop` | `login()` sets up the asyncio objects once per opening, not once per client. `clear()` gives the client the loop that its state still has, so `wait_for()` works before `start()`, too. The model doesn't have this line. |
 | `ReopenResumesOldSession` | `Client.clear` sets `self.ws` to None. |
 | `OldLoopSurvivesClear` | One "closing has started" token per opening. `clear()` makes a new one. `connect()` keeps the one it began with, and `login()` raises `ClientException` if the token has changed by the time `setup_hook` returns. |
+| `OldLoginGoesOn` | `login()` compares the token after each request, too, before it uses the reply. |
+| `OldLoginTakesToken` | `static_login` puts the old token back only if the HTTP session is still the one that it made. |
+| `OldCloseGoesOn` | `BotBase.close()` keeps the token that it began with. Once the client has another one, it stops. |
 | `OldLoopDisturbsNew` | `connect()` returns quietly if its token isn't the client's current one. |
 | `ClearDuringClose` | `clear()` raises `ClientException` while the closing runs, and changes nothing. |
 | `ReturnsWhileClosing` | `connect()` waits for the closing task before it returns. Cancelling `connect()` ends the wait at once, and an error in the closing goes to the caller of `close()`. A closing that is already over isn't waited for, because its task may belong to an event loop that is closed. |
@@ -235,6 +258,8 @@ a way that is neither the bug nor the correct behavior. The exit code is 0 only 
 | `GatewayClient.cfg` | all fixed, one opening, 2 faults | no error | 21,393 (all) | 1 min 35 s |
 | `NoReconnect.cfg` | the same with `reconnect=False` | no error | 15,564 (all) | 1 min 30 s |
 | `MoreFaults.cfg` | all fixed, one opening, 3 faults, 4 sockets | no error | 270,127 (all) | 34 min 8 s |
+| `LoginsSafety.cfg` | all fixed, with the parts `login` and `bot`, close, clear and start again, 2 faults, safety only | no error | 2,894,634 (all) | 4 min 30 s |
+| `Logins.cfg` | the same with 1 fault, and liveness | no error | 260,776 (all) | 9 min 58 s |
 | `Reopen.cfg` | all fixed, close, clear and start again, 2 faults | no error | 904,770 (all) | 2 h 12 min |
 | `ReopenNoReconnect.cfg` | the same with `reconnect=False` | no error | 753,264 (all) | 1 h 58 min |
 | `AsWritten.cfg` | nothing fixed | `ReturnMeansClosed` fails | 42 | 6 s |
@@ -267,12 +292,15 @@ a way that is neither the bug nor the correct behavior. The exit code is 0 only 
 | `OldLoopSurvivesClear.cfg` | all but this one, with reopening | `OldLoopStops` fails | 203 | 6 s |
 | `OldLoopDisturbsNew.cfg` | all but this one, with reopening | `OldLoopIsQuiet` fails | 863 | 11 s |
 | `ClearDuringClose.cfg` | all but this one, with reopening | `OpenClientWorks` fails | 141 | 6 s |
+| `OldLoginGoesOn.cfg` | all but this one, with reopening and both parts | `OldLoginIsQuiet` fails | 398 | 8 s |
+| `OldLoginTakesToken.cfg` | all but this one, with reopening and both parts | `TokenKept` fails | 650 | 9 s |
+| `OldCloseGoesOn.cfg` | all but this one, with reopening and both parts | `OldCloseIsQuiet` fails | 280 | 7 s |
 
 "(all)" means that TLC visited every state the model can reach. A run that breaks an invariant stops there, so its number of
 states varies a little between runs. Liveness is checked at the end. The times are with four workers on a busy PC.
 
 **Every action is taken.** `Coverage.cfg` takes all of them except `ThreadGivesUp` and `ClosingSeen`, which only exist as
-fixes and are taken in `GatewayClient.cfg`. It counts states that differ only in the model's records of what happened as
+fixes and are taken in `GatewayClient.cfg`, and the four of `Parts`, which are taken in `LoginsSafety.cfg`. It counts states that differ only in the model's records of what happened as
 one. With everything fixed, `SeesDead` and `LimiterOpens` can't happen: they are parts of `OldLoopSurvivesClear` and
 `HeartbeatReplyQueued`.
 
@@ -312,8 +340,6 @@ them and exits with 1. A case that doesn't end within 90 s is reported as an err
   expected. With aiohttp 3.14 `connect()` finishes first, so it doesn't happen
   (`dispatch_after_close_while_polling`). The model allows both orders.
 - **The thread and the reader both close the socket.** The second close does nothing.
-- **`GatewayRatelimiter.block` doesn't count a message that had to wait.** That is one message per wait, and the limit of 110
-  leaves room for ten below Discord's 120.
 - **After a 503 fallback, an IDENTIFY that is dropped before READY is followed by a RESUME of the old session**
   (`fallback_dropped_before_ready`). This is deliberate: the client always tries the session it has first, and Discord
   invalidates the session if it is gone.
@@ -333,10 +359,15 @@ These happen with and without the fixes. `repro/limits.py` shows those without a
   `start()` waits for the closing. Without the fixes that hangs only while the client is connected.
 - **An overridden `close()` can still run twice** if the connection is lost with `reconnect=False` while the override does
   its own work, before it calls `super().close()`. Until then the library can't know that the client is closing.
+- **`async with client:` from before `clear()` closes the reopened client** when its block ends. Leaving the block closes the
+  client, whatever happened inside.
+- **`login()` on a client that is closed but not cleared** logs in all the same and runs `setup_hook`. Nobody closes the HTTP
+  session that it opens.
 - With `reconnect=False`, close code 4014 raises `ConnectionClosed`, not `PrivilegedIntentsRequired`, as before.
 
 ## Left out
 
+- The [limit on sending](../gateway-limiter/README.md), which has a model of its own.
 - Sharding (`shard.py`), READY and member chunking (`state.py`), and voice. `_ready` is set at READY here.
 - Real time. A pause is a state that ends some time later, so TLC can't tell 5 s from 1024 s.
 - Python before 3.12, where `wait_for` runs `from_client` in a task of its own. The tests cover it: `connect()` hears of the
