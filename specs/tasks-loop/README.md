@@ -13,7 +13,7 @@ in `tests/test_ext_tasks_loop.py`.
 | `../../tests/test_ext_tasks_loop.py` | Tests for each fixed bug, and for behavior that looked like a bug but has to stay. |
 | `../../tests/fakes/clock.py` | An event loop whose clock jumps to the next timer, for these tests. Only the clock is fake. |
 | `../../tests/test_ext_tasks_end_to_end.py` | Loops in cogs of a real `Bot` that is connected to the fake Discord of `tests/fakes`. |
-| `combinations.py` | 2304 combinations of two method calls. Too slow for every run of the test suite, so pytest does not collect it. |
+| `combinations.py` | 4608 combinations of two method calls, half of them with eager tasks. Too slow for every run of the test suite, so pytest does not collect it. |
 
 ## What is modeled
 
@@ -109,6 +109,7 @@ counts as a bug here because the new interval never had those iterations, and th
 - Errors in `after_loop` reach the error handler too. It is called twice in one run if both the body and `after_loop` fail.
 - `is_being_cancelled()` is True in `after_loop`, also if the error handler was interrupted.
 - `after_loop` always runs once `before_loop` has finished.
+- With eager tasks, the methods work in `before_loop` as they do without.
 
 ## Known limits
 
@@ -188,8 +189,8 @@ From the root of the repository:
     python -m pytest tests/test_ext_tasks_end_to_end.py
     python -m pytest specs/tasks-loop/combinations.py
 
-In the last one, each hook calls each method before or after an await, in both kinds of loop, while other code calls a second
-method up to 5 steps later. It takes about half a minute. Its 8 parts are independent, `-k` selects some of them.
+In the last one, without and with eager tasks, each hook calls each method before or after an await, in both kinds of loop, while other code calls a second
+method up to 5 steps later. It takes about ten seconds. Its 16 parts are independent, `-k` selects some of them.
 
 ## What TLC does not check
 
