@@ -87,7 +87,7 @@ async def test_original_of_a_forwarded_message_that_was_edited(micros):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('first, second', [(219999, 220001), (219214, 220000)])
+@pytest.mark.parametrize('first, second', [(219999, 220001), (219214, 220000), (218900, 219214)])
 async def test_copy_of_an_earlier_edit(first, second):
     """Both edits have the same text and are less than a millisecond apart, but they aren't the same."""
     async with connect() as w:
