@@ -488,6 +488,10 @@ Waiting for events:
   removes itself. The listener after it missed the event. As without eager tasks, an
   event is for those who were listeners when it was dispatched: a listener that another
   one adds meanwhile no longer gets it, and one that another one removes still does.
+- Keep errors in the functions of ``DiscordWebSocket.wait_for()`` away from the
+  connection and from each other, and forget a call when its future is done. An error in
+  ``result`` ended the connection. Behavior change: if a ``predicate`` calls
+  ``DiscordWebSocket.wait_for()``, the new call waits for the next event.
 
 Connecting, reconnecting and closing:
 
