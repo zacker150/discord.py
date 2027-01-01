@@ -224,3 +224,19 @@ async def test_fetched_guild_leaves_the_cache_alone():
         assert [e.id for e in fetched.emojis] == [EMOJI, 81] and [s.id for s in fetched.stickers] == [STICKER, 91]
         assert cached is not None and w.client.get_emoji(EMOJI) is w.guild.emojis[0]
         assert [e.id for e in w.client.emojis] == [EMOJI] and [s.id for s in w.client.stickers] == [STICKER]
+
+
+# SecondGuild: the bot is removed and joins again, without hearing of the first. Then there are two Guild objects.
+
+
+@fake_clock
+async def test_join_keeps_a_guild_that_is_cached():
+    async with world() as w:
+        w.create(channels=[text()], emojis=[emoji()])
+        guild, message = w.guild, w.message()
+        w.outage()
+        data = p.guild(GUILD, channels=[text()], members=[member(BOT)])
+        del data['unavailable']
+        w.send('GUILD_CREATE', **data)
+        assert w.guild is guild is message.guild and not guild.unavailable
+        assert w.client.get_emoji(EMOJI) is None

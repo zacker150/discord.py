@@ -1489,19 +1489,15 @@ class ConnectionState(Generic[ClientT]):
         self.dispatch('automod_action', execution)
 
     def _get_create_guild(self, data: gw.GuildCreateEvent) -> Guild:
-        if data.get('unavailable') is False:
-            # GUILD_CREATE with unavailable in the response
-            # usually means that the guild has become available
-            # and is therefore in the cache
-            guild = self._get_guild(int(data['id']))
-            if guild is not None:
-                guild.unavailable = False
-                self._remove_expressions(guild)
-                guild._from_snapshot(data)
-                self._add_expressions(guild)
-                return guild
+        guild = self._get_guild(int(data['id']))
+        if guild is None:
+            return self._add_guild_from_data(data)
 
-        return self._add_guild_from_data(data)
+        # It was unavailable. Without that field the bot has just joined, but may not have heard that it was removed before.
+        self._remove_expressions(guild)
+        guild._from_snapshot(data)
+        self._add_expressions(guild)
+        return guild
 
     def is_guild_evicted(self, guild: Guild) -> bool:
         return guild.id not in self._guilds
