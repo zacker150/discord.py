@@ -33,7 +33,7 @@ from typing import Any, Callable, List, Optional, TYPE_CHECKING, Tuple, Union
 
 from . import opus
 from .gateway import *
-from .errors import ClientException
+from .errors import ClientException, _VoiceNotConnected
 from .player import AudioPlayer, AudioSource
 from .utils import MISSING
 from .voice_state import VoiceConnectionState, has_dave
@@ -794,6 +794,9 @@ class VoiceClient(VoiceProtocol):
         opus.OpusError
             Encoding the data failed.
         """
+
+        if not self.is_connected():
+            raise _VoiceNotConnected('Not connected to voice.')
 
         self.checked_add('sequence', 1, 65535)
         if encode:

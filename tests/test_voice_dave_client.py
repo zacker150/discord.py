@@ -5,7 +5,9 @@ from unittest.mock import Mock
 
 import pytest
 
+from discord import ClientException
 from discord.voice_client import VoiceClient
+from discord.voice_state import ConnectionFlowState
 from test_voice_dave import harness, ScriptedDaveSession
 from test_voice_dave_state import available_to_worker
 
@@ -74,6 +76,22 @@ def test_drops_count_and_log_once_per_gap_then_resume(client, encode, caplog):
     assert len(caplog.records) == 2
     assert client.timestamp == 5 * 960
     assert client._connection.send_packet.call_count == 1
+
+
+@pytest.mark.parametrize('encode', [False, True])
+@pytest.mark.parametrize('version', [0, 1])
+def test_sending_while_not_connected_raises_and_changes_nothing(client, version, encode):
+    session_for(client, version == 1)
+    client._connection.dave_protocol_version = version
+    client._connection._state = ConnectionFlowState.disconnected
+    counters = 'sequence', 'timestamp', '_incr_nonce', '_dave_frames_dropped', '_dave_waiting_for_ready'
+    client.sequence, client.timestamp, client._incr_nonce = 7, 960, 3
+    before = [getattr(client, name) for name in counters]
+    with pytest.raises(ClientException):
+        client.send_audio_packet(b'audio', encode=encode)
+    assert [getattr(client, name) for name in counters] == before
+    client.encoder.encode.assert_not_called()
+    client._connection.send_packet.assert_not_called()
 
 
 def test_native_encryption_error_never_falls_back_to_plaintext(client):

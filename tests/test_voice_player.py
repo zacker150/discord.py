@@ -430,6 +430,43 @@ def test_playback_survives_a_connection_that_is_lost_again_at_once(rig):
     assert rig.is_sending(player), f'playback ended although the bot is still reconnecting: {rig.ended}'
 
 
+def test_playback_survives_a_connection_that_is_lost_just_before_a_frame(rig):
+    """send_audio_packet() raises then, which is for other callers."""
+    player = rig.play(Source())
+    given(until(lambda: rig.sent))
+    real, armed = rig.vc.is_connected, [True]
+
+    def is_connected():
+        connected = real()
+        if connected and armed and threading.current_thread() is player:
+            armed.clear()
+            rig.lose_connection()  # Right after the player saw that it is connected.
+        return connected
+
+    rig.vc.is_connected = is_connected
+    given(until(lambda: not armed))
+    given(until(lambda: rig.ended or rig.waits_for_connection()))
+    rig.connect()
+    assert rig.is_sending(player), f'playback ended although the bot is reconnecting: {rig.ended}'
+    rig.vc.stop()
+    assert until(lambda: rig.ended, HANG)
+    assert rig.ended == [('audio', None)], 'the dropped frame is no error'
+
+
+def test_an_error_of_an_overridden_send_ends_the_audio(rig):
+    """Also one of the class that send_audio_packet() raises while not connected."""
+    error = discord.ClientException('mine')
+
+    class Client(VoiceClient):
+        def send_audio_packet(self, data, *, encode=True):
+            raise error
+
+    rig.vc.__class__ = Client
+    rig.play(Source())
+    assert until(lambda: rig.ended, HANG), 'the player goes on without sending anything'
+    assert rig.ended == [('audio', error)]
+
+
 # AbortedStillPlaying: the connection doesn't come back.
 
 

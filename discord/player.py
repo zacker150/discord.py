@@ -41,7 +41,7 @@ import weakref
 from typing import Any, Callable, Generic, IO, Optional, TYPE_CHECKING, Tuple, TypeVar, Union
 
 from .enums import SpeakingState
-from .errors import ClientException, FFmpegProcessError
+from .errors import ClientException, FFmpegProcessError, _VoiceNotConnected
 from .opus import Encoder as OpusEncoder, OPUS_SILENCE
 from .oggparse import OggStream
 from .utils import MISSING
@@ -880,7 +880,11 @@ class AudioPlayer(threading.Thread):
             with client._send_lock:
                 if self._end.is_set():
                     break
-                play_audio(data, encode=encode)
+                try:
+                    play_audio(data, encode=encode)
+                except _VoiceNotConnected:
+                    # The connection was lost since we looked. Drop the frame, and wait for the connection before the next
+                    _log.debug('Dropping a voice frame while not connected')
             if self._pace_from > self._start:
                 self._reset_pace(self._pace_from)
             self.loops += 1
