@@ -81,6 +81,9 @@ Views and modals:
 - Forget all messages of a view when it ends, not only the last one.
 - Keep dynamic items when a view with them ends, if another view has them or they were
   added with :meth:`Client.add_dynamic_items`. They stopped working.
+- Keep the bot running with :func:`asyncio.eager_task_factory` if the callback of a
+  :class:`ui.DynamicItem` adds or removes dynamic items. A click on it ended
+  :meth:`Client.start` with a :exc:`RuntimeError`.
 - Behavior change: setting :attr:`~ui.View.timeout` on a view that was sent counts from
   that moment, and 0 means no timeout. A new timeout could come too late, or never.
   In a thread other than the one of the view's event loop, it still counts when the old
