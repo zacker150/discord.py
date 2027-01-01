@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import io
 import os
+from urllib.parse import urlsplit
 from typing import Any, Literal, Optional, TYPE_CHECKING, Tuple, Union
 from .errors import DiscordException
 from . import utils
@@ -198,6 +199,10 @@ class Asset(AssetMixin):
         .. describe:: hash(x)
 
             Returns the hash of the asset.
+
+    .. versionchanged:: 2.8
+        Animated avatars, icons and banners are ``webp`` instead of ``gif``.
+        Use :meth:`with_format` to get a ``gif``.
     """
 
     __slots__: Tuple[str, ...] = (
@@ -227,10 +232,10 @@ class Asset(AssetMixin):
     @classmethod
     def _from_avatar(cls, state: _State, user_id: int, avatar: str) -> Self:
         animated = avatar.startswith('a_')
-        format = 'gif' if animated else 'png'
+        end = 'webp?size=1024&animated=true' if animated else 'png?size=1024'
         return cls(
             state,
-            url=f'{cls.BASE}/avatars/{user_id}/{avatar}.{format}?size=1024',
+            url=f'{cls.BASE}/avatars/{user_id}/{avatar}.{end}',
             key=avatar,
             animated=animated,
         )
@@ -238,10 +243,10 @@ class Asset(AssetMixin):
     @classmethod
     def _from_guild_avatar(cls, state: _State, guild_id: int, member_id: int, avatar: str) -> Self:
         animated = avatar.startswith('a_')
-        format = 'gif' if animated else 'png'
+        end = 'webp?size=1024&animated=true' if animated else 'png?size=1024'
         return cls(
             state,
-            url=f'{cls.BASE}/guilds/{guild_id}/users/{member_id}/avatars/{avatar}.{format}?size=1024',
+            url=f'{cls.BASE}/guilds/{guild_id}/users/{member_id}/avatars/{avatar}.{end}',
             key=avatar,
             animated=animated,
         )
@@ -249,10 +254,10 @@ class Asset(AssetMixin):
     @classmethod
     def _from_guild_banner(cls, state: _State, guild_id: int, member_id: int, banner: str) -> Self:
         animated = banner.startswith('a_')
-        format = 'gif' if animated else 'png'
+        end = 'webp?size=1024&animated=true' if animated else 'png?size=1024'
         return cls(
             state,
-            url=f'{cls.BASE}/guilds/{guild_id}/users/{member_id}/banners/{banner}.{format}?size=1024',
+            url=f'{cls.BASE}/guilds/{guild_id}/users/{member_id}/banners/{banner}.{end}',
             key=banner,
             animated=animated,
         )
@@ -276,26 +281,6 @@ class Asset(AssetMixin):
         )
 
     @classmethod
-    def _from_app_icon(
-        cls, state: _State, object_id: int, icon_hash: str, asset_type: Literal['icon', 'cover_image']
-    ) -> Self:
-        return cls(
-            state,
-            url=f'{cls.BASE}/app-icons/{object_id}/{asset_type}.png?size=1024',
-            key=icon_hash,
-            animated=False,
-        )
-
-    @classmethod
-    def _from_cover_image(cls, state: _State, object_id: int, cover_image_hash: str) -> Self:
-        return cls(
-            state,
-            url=f'{cls.BASE}/app-assets/{object_id}/store/{cover_image_hash}.png?size=1024',
-            key=cover_image_hash,
-            animated=False,
-        )
-
-    @classmethod
     def _from_scheduled_event_cover_image(cls, state: _State, scheduled_event_id: int, cover_image_hash: str) -> Self:
         return cls(
             state,
@@ -307,10 +292,10 @@ class Asset(AssetMixin):
     @classmethod
     def _from_guild_image(cls, state: _State, guild_id: int, image: str, path: str) -> Self:
         animated = image.startswith('a_')
-        format = 'gif' if animated else 'png'
+        end = 'webp?size=1024&animated=true' if animated else 'png?size=1024'
         return cls(
             state,
-            url=f'{cls.BASE}/{path}/{guild_id}/{image}.{format}?size=1024',
+            url=f'{cls.BASE}/{path}/{guild_id}/{image}.{end}',
             key=image,
             animated=animated,
         )
@@ -318,10 +303,10 @@ class Asset(AssetMixin):
     @classmethod
     def _from_guild_icon(cls, state: _State, guild_id: int, icon_hash: str) -> Self:
         animated = icon_hash.startswith('a_')
-        format = 'gif' if animated else 'png'
+        end = 'webp?size=1024&animated=true' if animated else 'png?size=1024'
         return cls(
             state,
-            url=f'{cls.BASE}/icons/{guild_id}/{icon_hash}.{format}?size=1024',
+            url=f'{cls.BASE}/icons/{guild_id}/{icon_hash}.{end}',
             key=icon_hash,
             animated=animated,
         )
@@ -338,10 +323,10 @@ class Asset(AssetMixin):
     @classmethod
     def _from_user_banner(cls, state: _State, user_id: int, banner_hash: str) -> Self:
         animated = banner_hash.startswith('a_')
-        format = 'gif' if animated else 'png'
+        end = 'webp?size=512&animated=true' if animated else 'png?size=512'
         return cls(
             state,
-            url=f'{cls.BASE}/banners/{user_id}/{banner_hash}.{format}?size=512',
+            url=f'{cls.BASE}/banners/{user_id}/{banner_hash}.{end}',
             key=banner_hash,
             animated=animated,
         )
@@ -391,9 +376,64 @@ class Asset(AssetMixin):
         """:class:`str`: Returns the identifying key of the asset."""
         return self._key
 
+    @property
+    def format(self) -> str:
+        """:class:`str`: Returns the format of the asset, which is the file extension in its URL.
+
+        This is ``webp`` for animated avatars, icons and banners, ``webm`` for
+        :attr:`Collectible.animated`, and ``png`` for everything else, unless it was changed
+        with :meth:`with_format`, :meth:`with_static_format` or :meth:`replace`.
+
+        .. versionadded:: 2.8
+        """
+        return os.path.splitext(yarl.URL(self._url).path)[1][1:]
+
+    @property
+    def size(self) -> Optional[int]:
+        """Optional[:class:`int`]: Returns the size that the URL of the asset asks for.
+        This is ``None`` if it has no size, or one that isn't a whole number.
+
+        It can be changed with :meth:`with_size` or :meth:`replace`. The image is smaller if
+        the original is.
+
+        .. versionadded:: 2.8
+        """
+        size = yarl.URL(self._url).query.get('size')
+        return int(size) if size is not None and size.isascii() and size.isdigit() else None
+
     def is_animated(self) -> bool:
         """:class:`bool`: Returns whether the asset is animated."""
         return self._animated
+
+    def _with(self, *, size: int = MISSING, format: str = MISSING) -> Self:
+        # Users make assets with links of their own, so this only changes what it has to
+        link = self._url
+        if format is not MISSING:
+            url = yarl.URL(link)
+            path, query = url.raw_path, url.raw_query_string
+            if os.path.splitext(url.path)[1]:
+                path = path[: path.rindex('.')]
+
+            # Discord sends a still image for a webp without animated=true
+            if self._animated and not (format == 'webp' and 'true' in url.query.getall('animated', ())):
+                params = [param for param in query.split('&') if param.partition('=')[0] != 'animated']
+                if format == 'webp':
+                    if params and not params[-1]:
+                        params.pop()
+                    params.append('animated=true')
+                query = '&'.join(params)
+
+            # yarl would encode the query a second time
+            link = urlsplit(str(url))._replace(path=f'{path}.{format}', query=query).geturl()
+
+        if size is not MISSING:
+            url = yarl.URL(link)
+            params = {'size': str(size)}
+            if 'true' in url.query.getall('animated', ()):
+                params['animated'] = 'true'
+            link = str(url.with_query(params))
+
+        return self.__class__(state=self._state, url=link, key=self._key, animated=self._animated)
 
     def replace(
         self,
@@ -413,6 +453,10 @@ class Asset(AssetMixin):
             This function will now raise :exc:`ValueError` instead of
             ``InvalidArgument``.
 
+        .. versionchanged:: 2.8
+            A new format no longer removes the size and the rest of the query, and ``webp`` is
+            animated if the asset is.
+
         Parameters
         -----------
         size: :class:`int`
@@ -420,6 +464,7 @@ class Asset(AssetMixin):
         format: :class:`str`
             The new format to change it to. Must be either
             'webp', 'jpeg', 'jpg', 'png', or 'gif' if it's animated.
+            See :meth:`with_format` for which of them are animated.
         static_format: :class:`str`
             The new format to change it to if the asset isn't animated.
             Must be either 'webp', 'jpeg', 'jpg', or 'png'.
@@ -434,9 +479,6 @@ class Asset(AssetMixin):
         :class:`Asset`
             The newly updated asset.
         """
-        url = yarl.URL(self._url)
-        path, _ = os.path.splitext(url.path)
-
         if format is not MISSING:
             if self._animated:
                 if format not in VALID_ASSET_FORMATS:
@@ -444,22 +486,17 @@ class Asset(AssetMixin):
             else:
                 if static_format is MISSING and format not in VALID_STATIC_FORMATS:
                     raise ValueError(f'format must be one of {VALID_STATIC_FORMATS}')
-            url = url.with_path(f'{path}.{format}')
 
         if static_format is not MISSING and not self._animated:
             if static_format not in VALID_STATIC_FORMATS:
                 raise ValueError(f'static_format must be one of {VALID_STATIC_FORMATS}')
-            url = url.with_path(f'{path}.{static_format}')
+            format = static_format
 
         if size is not MISSING:
             if not utils.valid_icon_size(size):
                 raise ValueError('size must be a power of 2 between 16 and 4096')
-            url = url.with_query(size=size)
-        else:
-            url = url.with_query(url.raw_query_string)
 
-        url = str(url)
-        return self.__class__(state=self._state, url=url, key=self._key, animated=self._animated)
+        return self._with(size=size, format=format)
 
     def with_size(self, size: int, /) -> Self:
         """Returns a new asset with the specified size.
@@ -486,8 +523,7 @@ class Asset(AssetMixin):
         if not utils.valid_icon_size(size):
             raise ValueError('size must be a power of 2 between 16 and 4096')
 
-        url = str(yarl.URL(self._url).with_query(size=size))
-        return self.__class__(state=self._state, url=url, key=self._key, animated=self._animated)
+        return self._with(size=size)
 
     def with_format(self, format: ValidAssetFormatTypes, /) -> Self:
         """Returns a new asset with the specified format.
@@ -496,10 +532,18 @@ class Asset(AssetMixin):
             This function will now raise :exc:`ValueError` instead of
             ``InvalidArgument``.
 
+        .. versionchanged:: 2.8
+            ``webp`` is animated if the asset is. It was a still image before.
+
         Parameters
         ------------
         format: :class:`str`
-            The new format of the asset.
+            The new format of the asset. Must be either 'webp', 'jpeg', 'jpg', 'png',
+            or 'gif' if it's animated.
+
+            If the asset is animated, then so are ``webp`` and ``gif``. The others are a still
+            image. An avatar decoration is also animated as ``png``, and doesn't exist as ``gif``.
+            The assets of a :class:`Collectible` only exist in the format that they have.
 
         Raises
         -------
@@ -519,10 +563,7 @@ class Asset(AssetMixin):
             if format not in VALID_STATIC_FORMATS:
                 raise ValueError(f'format must be one of {VALID_STATIC_FORMATS}')
 
-        url = yarl.URL(self._url)
-        path, _ = os.path.splitext(url.path)
-        url = str(url.with_path(f'{path}.{format}').with_query(url.raw_query_string))
-        return self.__class__(state=self._state, url=url, key=self._key, animated=self._animated)
+        return self._with(format=format)
 
     def with_static_format(self, format: ValidStaticFormatTypes, /) -> Self:
         """Returns a new asset with the specified static format.
