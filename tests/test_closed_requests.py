@@ -471,7 +471,8 @@ async def test_deletion_after_a_delay(d, how):
         await message.edit(content='y', delete_after=30)
     elif how == 'delete':
         await message.delete(delay=30)
-    (waiting,) = asyncio.all_tasks() - before
+    # Before Python 3.12, the wait_for of the gateway's fake also makes tasks
+    (waiting,) = (task for task in asyncio.all_tasks() - before if 'PartialMessage.delete' in task.get_coro().__qualname__)
     await settle()
     await start_again(d)
     assert waiting.done() and waiting.exception() is None
