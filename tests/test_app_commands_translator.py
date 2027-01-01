@@ -303,3 +303,44 @@ async def test_close_unloads_an_empty_translator():
     await tree.set_translator(translator)
     await tree.client.close()
     assert translator.calls == ['load', 'unload']
+
+
+# SetWhileClosing
+
+
+@pytest.mark.parametrize('when', ['before the unload', 'in the unload', 'after the unload'])
+@fake_clock
+async def test_translator_is_ignored_while_the_client_closes(when):
+    tree, new = make_tree(), Translator()
+    old = Translator(unload=lambda: tree.set_translator(new)) if when == 'in the unload' else Translator()
+    await opened(tree.client)
+    await tree.set_translator(old)
+
+    gate = asyncio.Event()
+    if when == 'before the unload':
+        voice = discord.VoiceProtocol(tree.client, None)
+        voice.disconnect = lambda *, force: gate.wait()
+        tree.client._connection._voice_clients[1] = voice
+    elif when == 'after the unload':
+        close = tree.client.http.close
+
+        async def slow():
+            await gate.wait()
+            await close()
+
+        tree.client.http.close = slow
+
+    task = await start(tree.client.close())
+    if when != 'in the unload':
+        assert not task.done()
+        await tree.set_translator(new)
+        await tree.set_translator(None)
+        assert tree.translator is None and old.calls == ['load', 'unload']
+        gate.set()
+    await task
+    assert tree.translator is None
+    assert old.calls == ['load', 'unload'] and new.calls == []
+
+    # For the next opening
+    await tree.set_translator(new)
+    assert tree.translator is new and new.calls == ['load']
