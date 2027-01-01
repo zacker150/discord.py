@@ -21,6 +21,7 @@ import yarl
 import discord
 from discord import app_commands
 from discord.backoff import ExponentialBackoff
+from discord.ext import commands
 from discord.gateway import KeepAliveHandler
 from fakes import clock, http, payloads
 from fakes.clock import settle
@@ -1522,6 +1523,100 @@ async def test_failed_login_puts_the_old_token_back(world):
         with pytest.raises(discord.LoginFailure):
             await client.login('wrong')
         assert client.http.token == world.gateway.token
+
+
+# OldCloseGoesOn: a close() of a bot that still unloads a cog ends the reopened bot
+
+
+class Bot(Waits, commands.Bot):
+    def __init__(self, **options):
+        super().__init__('!', help_command=None, **options)
+
+
+class SlowCog(commands.Cog):
+    def __init__(self, gate):
+        self.gate = gate
+
+    async def cog_unload(self):
+        await self.gate()
+
+
+class OtherCog(commands.Cog):
+    pass
+
+
+@pytest.mark.parametrize('last', [False, True])
+@pytest.mark.asyncio
+async def test_bot_close_from_before_clear_leaves_the_reopened_bot(world, last):
+    """The slow cog is the first one to be unloaded, or the last one."""
+    bot, gate = world.client(Bot), world.gate()
+    for cog in (OtherCog(), SlowCog(gate)) if last else (SlowCog(gate), OtherCog()):
+        await bot.add_cog(cog)
+    old, _ = await world.connected(bot)
+    first = asyncio.create_task(bot.close())
+    await gate.reached()
+    await closed(bot, old)
+    bot.clear()
+
+    new, _ = await world.connected(bot)
+    await bot.add_cog(OtherCog())
+    gate.open()
+    await ended(first, 'the first close()')
+    assert not bot.is_closed()
+    assert list(bot.cogs) == ['OtherCog']
+    assert len(world.live) == 1
+    await closed(bot, new)
+    assert not bot.cogs
+
+
+@pytest.mark.asyncio
+async def test_bot_close_from_before_clear_leaves_new_extensions(world, tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(tmp_path))
+    for name, teardown in ('ext_slow', 'await bot.gate()'), ('ext_other', 'pass'):
+        (tmp_path / f'{name}.py').write_text(f'async def setup(bot): pass\nasync def teardown(bot): {teardown}\n')
+    bot = world.client(Bot)
+    gate = bot.gate = world.gate()
+    await bot.load_extension('ext_slow')
+    await bot.load_extension('ext_other')
+    old, _ = await world.connected(bot)
+    first = asyncio.create_task(bot.close())
+    await gate.reached()
+    await closed(bot, old)
+    bot.clear()
+
+    new, _ = await world.connected(bot)
+    await bot.load_extension('ext_other')
+    gate.open()
+    await ended(first, 'the first close()')
+    assert not bot.is_closed()
+    assert list(bot.extensions) == ['ext_other']
+    await closed(bot, new)
+    assert not bot.extensions
+
+
+@pytest.mark.asyncio
+async def test_bot_close_waits_for_the_closing_of_another_call(world):
+    bot, gate, held = world.client(Bot), world.gate(), world.gate()
+    await bot.add_cog(SlowCog(gate))
+    task, _ = await world.connected(bot)
+    close_http = bot.http.close
+
+    async def close_slowly():
+        await held()
+        await close_http()
+
+    bot.http.close = close_slowly
+    first = asyncio.create_task(bot.close())
+    await gate.reached()
+    second = asyncio.create_task(bot.close())
+    await held.reached()
+    gate.open()
+    await settle()
+    assert not first.done()
+    held.open()
+    await ended(first, 'the first close()')
+    assert second.done() and bot.http._HTTPClient__session.closed
+    await ended(task, 'start() to end')
 
 
 # OldLoopDisturbsNew: the old connect() dispatches `disconnect` to the reopened client, or closes it
