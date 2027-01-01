@@ -1,10 +1,12 @@
 """FFmpeg sources, with a Python program in place of ffmpeg. The names are those of specs/audio-player."""
 
+import asyncio
 import contextlib
 import gc
 import random
 import shlex
 import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -340,3 +342,87 @@ def test_a_failure_is_reported_through_a_volume_transformer(rig):
     source._process.wait()
     error = after_playing(rig, discord.PCMVolumeTransformer(source))
     assert isinstance(error, discord.FFmpegProcessError), f'the child failed, but after got {error!r}'
+
+
+# FFmpegOpusAudio.probe() asks ffprobe or the given function about the file, and after an error ffmpeg. All run in a thread.
+
+
+@pytest.fixture
+def probes(monkeypatch):
+    """The processes that probe() starts. They hang, as with a dead network stream, and the time limit is half a second."""
+    started = []
+
+    class Hanging(subprocess.Popen):
+        def __init__(self, args, **kwargs):
+            self.program = args[0]
+            self.limits = []  # The timeout of each communicate(). After a kill there is one without a limit.
+            super().__init__([sys.executable, '-S', '-c', 'import time;time.sleep(60)'], **kwargs)
+            started.append(self)
+
+        def communicate(self, input=None, timeout=None):
+            self.limits.append(timeout)
+            return super().communicate(input, 0.5 if len(self.limits) == 1 else timeout)
+
+    monkeypatch.setattr(subprocess, 'Popen', Hanging)
+    yield started
+    for process in started:
+        process.kill()
+        process.wait()
+
+
+@pytest.mark.parametrize('method, programs', [('native', ['ffprobe', 'ffmpeg']), ('fallback', ['ffmpeg'])])
+def test_a_probe_that_times_out_leaves_no_process(probes, method, programs):
+    assert asyncio.run(discord.FFmpegOpusAudio.probe('audio.mp3', method=method)) == (None, None)
+    assert [process.program for process in probes] == programs
+    assert [process.limits[0] for process in probes] == [20] * len(programs)
+    assert [process.returncode is not None for process in probes] == [True] * len(programs), 'a process was left behind'
+
+
+@pytest.mark.parametrize('during', ['probe', 'fallback'])
+@pytest.mark.parametrize('call', ['probe', 'from_probe'])
+def test_a_cancelled_probe_ends(monkeypatch, during, call):
+    """It raises CancelledError at once, and doesn't try the fallback."""
+    entered, release, calls = threading.Event(), threading.Event(), []
+
+    def work(name):
+        calls.append(name)
+        if name != during:
+            raise OSError('no ffprobe')
+        entered.set()
+        release.wait(PATIENCE)
+        return 'aac', 192
+
+    async def main():
+        task = asyncio.create_task(getattr(discord.FFmpegOpusAudio, call)('audio.mp3', method=lambda *_: work('probe')))
+        given(await asyncio.to_thread(entered.wait, PATIENCE))
+        task.cancel()
+        try:
+            await asyncio.wait([task], timeout=HANG)
+            return task.cancelled(), list(calls)
+        finally:
+            release.set()
+
+    monkeypatch.setattr(discord.FFmpegOpusAudio, '_probe_codec_fallback', lambda *_: work('fallback'))
+    monkeypatch.setattr(discord.FFmpegOpusAudio, '__init__', lambda *_, **options: pytest.fail('the audio was made'))
+    monkeypatch.setattr(discord.FFmpegOpusAudio, '__del__', lambda _: None)
+    assert asyncio.run(main()) == (True, ['probe', 'fallback'][: 1 + (during == 'fallback')])
+
+
+def test_a_timeout_around_a_probe_is_noticed(probes):
+    """asyncio.wait_for() cancels the probe. That started the fallback instead, and the timeout was forgotten."""
+
+    async def main():
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(discord.FFmpegOpusAudio.probe('audio.mp3'), 0.1)
+
+    asyncio.run(main())
+    assert [process.program for process in probes] == ['ffprobe']
+
+
+@pytest.mark.skipif(not shutil.which('ffmpeg') or not shutil.which('ffprobe'), reason='needs ffmpeg')
+@pytest.mark.parametrize('method', ['native', 'fallback'])
+def test_probe_with_real_ffmpeg(tmp_path, method):
+    file = tmp_path / 'audio.wav'
+    subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'anullsrc', '-t', '0.1', file], check=True)
+    codec, bitrate = asyncio.run(discord.FFmpegOpusAudio.probe(str(file), method=method))
+    assert codec == 'pcm_s16le' and bitrate
