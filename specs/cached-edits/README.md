@@ -1,0 +1,139 @@
+# What the library remembers about things that the bot edits
+
+The library keeps copies of messages, threads and scheduled events. The bot edits the real ones at Discord over HTTP.
+Discord answers each request with a *reply* on that connection, and tells every bot about each change with an *event* on
+another one, the gateway. Nothing says which of the two comes first, and neither has a version number. Other people change
+the same things at the same time.
+
+Two things can go wrong. A late reply can write an old value over a newer one. And an edit that is built from an old copy
+can undo another edit at Discord.
+
+## What the library can promise
+
+| | Promise | Not promised |
+| --- | --- | --- |
+| One value with updates, like `Message.pinned` | When all replies and events have arrived, the cached value is right. After `await message.pin()` it shows the pin, if nobody else changes it and the events of earlier changes have arrived. | That the value never goes back for a moment. An old event can arrive after the reply, until the next one corrects it. |
+| One value without updates, on a message that was fetched or sent | It shows the bot's own last call, if the calls don't overlap. | Changes by others. |
+| A list that can only be replaced, like tags and files | `add` and `remove` undo no earlier call of this bot, and nothing that others did before the call. | What others do between the library's read and its edit, usually a fraction of a second. Discord has no "replace only if unchanged". |
+| The number of votes, and of interested users | The final result of a poll is exact and stays. Interested users are counted exactly once Discord has told a number. | Votes while the poll runs are approximate. |
+
+## The models
+
+| Model | What it covers | Code |
+| --- | --- | --- |
+| `OneValue.tla` | A yes/no value, and two kinds of calls: one that sets it, and one that reads it | `pin`, `unpin` and the `thread` of a fetched message in `message.py`; `parse_message_update` and `parse_thread_update` in `state.py` |
+| `ListEdit.tla` | A list that is replaced as a whole. Five ways to get the rest of the list | `add_tags`, `remove_tags`, `create_tag`, `add_files`, `remove_attachments`; `edit` with tags |
+| `PollCount.tla` | Votes, the end of a poll, and the two events with its result | `poll.py`, and the parsers in `state.py` |
+| `Interested.tla` | The number of users who are interested in a scheduled event | `scheduled_event.py`, and the parsers in `state.py` |
+
+The constant `Fixed` lists the bugs that are treated as fixed. The configs ending in `AsWritten` have none of the fixes.
+
+## Bugs
+
+"Before" is commit `426b4a3f`. The tests are in `tests/test_cached_edits.py` and `tests/test_attachment_edits.py`.
+
+| Name | What happened before | Config |
+| --- | --- | --- |
+| `LatePinReply` | The bot pins a message and somebody unpins it. If the reply to the pin comes after both events, `message.pinned` is `True` for good. | `LatePinReply` |
+| `ThreadRewound` | The bot fetches a message that started a thread, and the thread changes meanwhile. The state from before the change is written over the cached thread. | `ThreadRewound` |
+| `StaleList` | `add_tags(a)` and then `add_tags(b)`: the second call doesn't know of `a` yet, and removes it. The same for `remove_tags`, `create_tag`, `add_files` and `remove_attachments`. The objects that `create_thread()`, `send()` and `original_response()` return get no events at all, so there a second call always undid the first. | `StaleList`, `StaleListOthers` |
+| `FinalIgnored` | The update of a message with the final result of its poll is ignored. | `FinalIgnored`, `FinalIgnoredForGood` |
+| `LateEndReply` | The reply to `Poll.end()` comes after the final result, and puts the earlier count back. | `LateEndReply` |
+| `UncachedVoter` | A vote of a user who isn't cached isn't counted. | `UncachedVoter` |
+| `MissingIsZero` | An update of a scheduled event without the number of interested users sets it to 0. | `MissingIsZero` |
+| `StepsIgnored` | Users who join or leave don't change the number. | `StepsIgnored` |
+
+## Rules of the fixes, and why not simpler ones
+
+| Rule | Simpler rule | What TLC finds with that |
+| --- | --- | --- |
+| The reply to a pin is ignored if the library knew the value when the call began, or an update has told it since | Ignore the reply after any update | `CarelessAnyEventCounts`: an update from before the pin makes the message look unpinned |
+| | Ignore the reply if an update has *changed* the value since | `CarelessChangesCount`: with two overlapping calls, the first reply undoes the second call |
+| | Never write the value, and wait for the update | `CarelessNeverWrites`: not pinned after `await pin()`. `CarelessNeverWritesNoEvents`: for good, if the message gets no updates |
+| `add` and `remove` read the list first, and calls for one list take turns | Take the list from the last reply | `CarelessAdoptInTurn`: an old event puts the old list back before the next call |
+| | Read, but don't take turns | `CarelessNoTurns`: two calls read the same list |
+| A poll that is final stays final | Take every update | `CarelessOldUpdateAfterTheEnd` |
+| No votes count after the final result | Count every vote | `CarelessVotesAfterTheEnd` |
+| An answer that the result doesn't list has no votes | Keep its count | `CarelessUnlistedKept` |
+| The number of interested users changes only if it was told once | Count from 0 | `CarelessGuessUnknown` |
+
+## Known limits
+
+| Config | What can still happen |
+| --- | --- |
+| `LimitOldEventShown` | An old event hides for a moment what a reply has told. |
+| `LimitShownAfterTwoCalls` | `unpin()` and then `pin()` while an event from before both is late: `pinned` can be `False` after the second call, until its event arrives. The same events come if somebody else unpins it again, so the library can't tell. |
+| `LimitShownAfterCall` | The same, if somebody else changes it. |
+| `LimitNoEventsOverlap` | Two overlapping `pin()` and `unpin()` calls on a message without updates: the last reply wins. |
+| `LimitOthersDuringCall` | What others change between the read and the edit of a list is undone. |
+| `LimitAbandoned` | A call that is cancelled during its request gives up its turn, but Discord can still carry out the request later. |
+| `LimitSetsDontWait` | A call that replaces the whole list takes turns with `add` and `remove` for tags. `Message.edit(attachments=...)` doesn't, so it can be undone by an `add_files` at the same moment. |
+| `LimitRunningCount` | Votes of a running poll are miscounted if votes and updates of the message change places. The final result corrects it. |
+
+A bot that may not read the message history can still add files to its own message. The library can't read the list then,
+and uses the one of the message object, as before. Calls on a `SyncWebhookMessage` from several threads don't take turns.
+
+## Assumptions
+
+| Assumption | If it is wrong | Checked with the real Discord |
+| --- | --- | --- |
+| The events of one message or thread keep the order of the changes | `AssumptionEventOrder`: the cache can stay wrong. No rule without versions could help | Not yet |
+| No event gets lost while the bot is connected | `AssumptionNoLoss` | No. After a lost connection Discord repeats the missed events |
+| A read right after the reply to an edit has that edit | `AssumptionFreshReads`: the next `add` can undo it | Not yet |
+| The final result of a poll comes as an update of its message | `FinalIgnoredForGood`: the count stays approximate | Not yet |
+
+## The same pattern elsewhere
+
+Left as it is:
+
+| Place | Why |
+| --- | --- |
+| `Guild.edit` with `invites_disabled`, `raid_alerts_disabled`, `discoverable` or `community` | It has the bug `StaleList`: two edits in a row undo each other. Not fixed yet |
+| `Guild.edit_role_positions`, `clone`, and the methods that create channels, emojis and stickers | They write a reply into the cache. This belongs to the copy of the server as a whole |
+| `Member.add_roles` and `remove_roles` | By default they send one request per role. With `atomic=False` they use the cached roles, as documented |
+| `Thread.edit(pinned=...)`, `ForumChannel.edit(require_tag=...)`, `Member.edit(bypass_verification=...)`, `Message.edit(suppress=...)` | They send all flags, but this is the only one that the library can change back and forth |
+| `move` of channels | It sends the position of every channel. A position only means something relative to the others |
+| `AutoModRule.edit`, `Guild.edit_onboarding`, `Thread.edit(applied_tags=...)` | The caller gives the whole list |
+| Reactions of a message | Only events change them |
+
+## Properties
+
+| Property | Meaning |
+| --- | --- |
+| `Settles`, `Converges` (liveness) | When everything has arrived, the cached value is right, and it gets there. |
+| `ShownAfterCall` | After a call that changed the value, the cache shows the new one. |
+| `OwnEditsKept` | An edit changes nothing that the bot did before and that the edit doesn't mention. |
+| `OthersKept` | The same for what others had done when the call began. |
+| `CacheSettles` | When everything has arrived, the cached list is right. |
+| `EveryCallEnds` (liveness) | No call waits forever for its turn. |
+| `FinalResult`, `GetsResult` (liveness) | The cached poll has the exact result and the winner once all has arrived, and it gets there. |
+| `StaysFinal` | A finished poll doesn't change. |
+| `RunningCount` | While a poll runs, the count is right when all has arrived and the events kept their order. |
+| `RightNumber` | A number of interested users that was told once is right when all has arrived. |
+| `UnknownIsZero` | Otherwise it is 0. |
+
+Each one is violated in at least one config.
+
+`tests/test_cached_edits_orders.py` takes the same steps with the real library, in every order, for small cases.
+
+## Configs
+
+```
+python run_all.py "java -cp tla2tools.jar tlc2.TLC -workers 4"   # all, compared with the expected results
+```
+
+With names of configs at the end, it runs only those. These must find no error. The others must find the violation that
+`run_all.py` lists, and take a few seconds each.
+
+| Config | Distinct states | Time |
+| --- | --- | --- |
+| `OneValue` | 37,886 | 5 s |
+| `OneValueAlone` | 209 | 2 s |
+| `OneValueLarge` | 11,698,716 | 2 min 56 s |
+| `OneValueNoEvents` | 232 | 1 s |
+| `ListEdit` | 42,473 | 18 s |
+| `ListEditReplace` | 44,235 | 18 s |
+| `ListEditLarge` | 1,366,895 | 15 s |
+| `PollCount` | 15,368 | 4 s |
+| `PollCountInOrder` | 113,943 | 4 s |
+| `Interested` | 23,832 | 3 s |
