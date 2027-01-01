@@ -312,6 +312,10 @@ Changing commands:
   :attr:`Command.extras <.ext.commands.Command.extras>` in
   :meth:`Command.update <.ext.commands.Command.update>` if they were changed on the command. A
   command that had been turned off with ``command.enabled = False`` was on again.
+- |commands| Update the slash command that is in the command tree when a
+  :class:`HybridCommand <.ext.commands.HybridCommand>` is updated, as for hybrid groups. The
+  command got a new one, and the bot kept sending the old one to Discord, with the old
+  description. A new name waits until the command is removed and added again.
 - |commands| Run the checks of a command in the order of their decorators also in a cog.
   Each new instance of the cog reversed them, and a check that was added to the command of
   one instance was added to all.

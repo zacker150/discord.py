@@ -578,7 +578,51 @@ def _get_running(
     return running if isinstance(running, HybridAppCommand) and running.wrapped is command else None
 
 
-class HybridCommand(Command[CogT, P, T]):
+class _KeepsAppCommand:
+    """Command.update makes a new app command. HybridCommand and HybridGroup keep the one that others have, and change it."""
+
+    _was_added: bool = False
+    _new_name_waits: bool = False  # Then app_command still has the old name
+    _new_guild_ids: Any = MISSING  # What app_command gets when the group is added, unless MISSING
+
+    if TYPE_CHECKING:
+        name: str
+        app_command: Any
+        _locale_name: Optional[app_commands.locale_str]
+
+    def _keep_app_command(self, old: Any) -> None:
+        # The command tree, the parent and the cog have the old one. But they know it by its name and its guilds. New ones
+        # have to wait until the command is added again, like the name of the text command.
+        new, old_name = self.app_command, (old.name, old._locale_name)
+        _copy_texts(new, old)
+        if old.name != old_name[0]:
+            old.name, old._locale_name = old_name
+            self._new_name_waits = True
+        self.app_command = old
+
+    def _on_added(self) -> None:
+        self._was_added = True
+        self._use_new_place()
+
+    def _use_new_place(self) -> None:
+        old = self.app_command
+        # A GroupCog still has the group when the bot gets the text command
+        waits = self._new_name_waits or self._new_guild_ids is not MISSING
+        if not waits or (old.parent and old.parent.get_command(old.name) is old):
+            return
+        # The tree can still have the old one for some guild, so that has to keep its name
+        self.app_command = new = shallow_copy(old)
+        if self._new_name_waits:
+            new.name, new._locale_name = _get_slash_name(self)
+        if self._new_guild_ids is not MISSING:
+            new._guild_ids = self._new_guild_ids
+        for child in getattr(new, '_children', {}).values():
+            child.parent = new
+        self._new_name_waits = False
+        self._new_guild_ids = MISSING
+
+
+class HybridCommand(_KeepsAppCommand, Command[CogT, P, T]):
     r"""A class that is both an application command and a regular text command.
 
     This has the same parameters and attributes as a regular :class:`~discord.ext.commands.Command`.
@@ -660,10 +704,12 @@ class HybridCommand(Command[CogT, P, T]):
     def _apply_update(self, kwargs: Mapping[str, Any]) -> None:
         old = self.app_command
         super()._apply_update(kwargs)
+        # Nothing can fail from here on
+        self._new_name_waits = False
         if old is not None and self.app_command is not None:
-            # Decorators above the command and add_check can have changed these
-            self.app_command.checks = old.checks
-            self.app_command._cooldowns = old._cooldowns
+            self._keep_app_command(old)
+        if not self._was_added:
+            self._use_new_place()
 
     def _ensure_assignment_on_copy(self, other: Self) -> Self:
         copy = super()._ensure_assignment_on_copy(other)
@@ -672,6 +718,8 @@ class HybridCommand(Command[CogT, P, T]):
         else:
             copy.app_command = self.app_command.copy()
             copy.app_command.wrapped = copy
+            if self._new_name_waits:
+                copy.app_command.name, copy.app_command._locale_name = _get_slash_name(copy)
         return copy
 
     def autocomplete(
@@ -705,7 +753,7 @@ class HybridCommand(Command[CogT, P, T]):
         return self.app_command.autocomplete(name)
 
 
-class HybridGroup(Group[CogT, P, T]):
+class HybridGroup(_KeepsAppCommand, Group[CogT, P, T]):
     r"""A class that is both an application command group and a regular text group.
 
     This has the same parameters and attributes as a regular :class:`~discord.ext.commands.Group`.
@@ -732,9 +780,6 @@ class HybridGroup(Group[CogT, P, T]):
     """
 
     __commands_is_hybrid__: ClassVar[bool] = True
-    _was_added: bool = False
-    _new_name_waits: bool = False  # Then app_command still has the old name
-    _new_guild_ids: Any = MISSING  # What app_command gets when the group is added, unless MISSING
 
     def __init__(
         self,
@@ -888,16 +933,9 @@ class HybridGroup(Group[CogT, P, T]):
             _copy_texts(fallback, old_fallback)
             children[fallback.name] = old_fallback
         if group:
-            # The command tree, the parent and the cog have this group, so keep it. But they know it by its name and its
-            # guilds. New ones have to wait until the group is added again, like the name of the text command.
-            old_name = group.name, group._locale_name
-            _copy_texts(updated, group)
-            if group.name != old_name[0]:
-                group.name, group._locale_name = old_name
-                self._new_name_waits = True
+            self._keep_app_command(group)
             if 'guild_ids' in kwargs:
                 self._new_guild_ids = MISSING if updated._guild_ids == group._guild_ids else updated._guild_ids
-            self.app_command = group
         else:
             updated.parent = (isinstance(self.parent, HybridGroup) and self.parent.app_command) or None
         # In place, since _use_new_place shares it
@@ -907,27 +945,6 @@ class HybridGroup(Group[CogT, P, T]):
             child.parent = self.app_command
         if not self._was_added:
             self._use_new_place()
-
-    def _on_added(self) -> None:
-        self._was_added = True
-        self._use_new_place()
-
-    def _use_new_place(self) -> None:
-        old = self.app_command
-        # A GroupCog still has the group when the bot gets the text command
-        waits = self._new_name_waits or self._new_guild_ids is not MISSING
-        if not waits or (old.parent and old.parent.get_command(old.name) is old):
-            return
-        # The tree can still have the old one for some guild, so that has to keep its name
-        self.app_command = new = shallow_copy(old)
-        if self._new_name_waits:
-            new.name, new._locale_name = _get_slash_name(self)
-        if self._new_guild_ids is not MISSING:
-            new._guild_ids = self._new_guild_ids
-        for child in new._children.values():
-            child.parent = new
-        self._new_name_waits = False
-        self._new_guild_ids = MISSING
 
     def _update_copy(self, kwargs: Dict[str, Any]) -> Self:
         copy = super()._update_copy(kwargs)

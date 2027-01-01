@@ -49,9 +49,9 @@ RUNS = {
     'SlashWithoutArguments': Run('Switch', 'SlashUseHasArguments', 'SlashArguments'),
     'Forgets': Run('Names', 'NothingLost', 'Forgets'),
     'DropsEnabled': Run('Settings', 'NothingLost', 'enabled', {'Settings': '{"enabled"}'}),
+    'HybridHalf': Run('Names', 'DiscordGetsIt', 'HybridHalf'),
     'NoPutBack': Run('Aliases', 'OthersUntouched', 'OldAliases', {'Wrong': '{"NoPutBack"}'}),
     # Known limits, which are not fixed. The other configs overlook them
-    'HybridHalf': Run('Names', 'DiscordGetsIt', 'HybridHalf'),
     'GroupCogKeeps': Run('Names', 'KnownAsAdded', 'GroupCogKeeps'),
     # and would be gone with these fixes
     'AllFixedNames': Run('Names', changes=ALL_FIXED),
