@@ -420,6 +420,7 @@ Cache of servers:
   they stayed until the next change.
 - Call :func:`on_presence_update` and :func:`on_user_update` if Discord sends only those
   details of the user that changed. It raised a :exc:`KeyError`.
+- Keep :attr:`Guild.large` up to date when members join and leave.
 
 Extensions and cogs:
 

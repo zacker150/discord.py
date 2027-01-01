@@ -780,8 +780,8 @@ class ConnectionState(Generic[ClientT]):
         return guild
 
     def _guild_needs_chunking(self, guild: Guild) -> bool:
-        # If presences are enabled then we get back the old guild.large behaviour
-        return self._chunk_guilds and not guild.chunked and not (self._intents.presences and not guild.large)
+        # If Discord has sent everybody, then those who aren't cached aren't meant to be
+        return self._chunk_guilds and guild._members_missing and not guild.chunked
 
     def _get_guild_channel(
         self, data: PartialMessagePayload, guild_id: Optional[int] = None

@@ -1137,3 +1137,52 @@ async def test_answers_against_events_in_random_order(seed, caplog):
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+
+
+# StuckLarge: Guild.large stays as it was in the snapshot
+
+
+@fake_clock
+async def test_large_follows_the_number_of_members():
+    async with world() as w:
+        w.create([BOT], count=249)
+        assert not w.guild.large
+        w.send('GUILD_MEMBER_ADD', guild_id=str(GUILD), **member(2))
+        assert w.guild.large
+        w.send('GUILD_MEMBER_REMOVE', guild_id=str(GUILD), user=p.user(2))
+        assert not w.guild.large
+
+
+@pytest.mark.parametrize('leaves', [False, True])
+@pytest.mark.parametrize('when', ['login', 'outage'])
+@fake_clock
+async def test_incomplete_guild_that_is_no_longer_large_is_loaded(leaves, when):
+    """GUILD_CREATE had only some of 250 members, and then one leaves before the library looks."""
+    async with world(chunk_guilds_at_startup=True) as w:
+        if when == 'outage':
+            w.create([BOT])
+            await asyncio.sleep(10)
+            w.outage()
+        w.create([BOT, 2], count=250)
+        if leaves:
+            w.send('GUILD_MEMBER_REMOVE', guild_id=str(GUILD), user=p.user(3))
+        await settle()
+        assert len(w.nonces) == 1
+
+
+@fake_clock
+async def test_guild_is_not_loaded_if_the_missing_member_leaves():
+    async with world(chunk_guilds_at_startup=True) as w:
+        w.create([BOT, 2], count=3)
+        w.send('GUILD_MEMBER_REMOVE', guild_id=str(GUILD), user=p.user(3))
+        await settle()
+        assert w.nonces == [] and w.guild.chunked
+
+
+@fake_clock
+async def test_complete_guild_is_not_loaded():
+    """Not even if the library is told to cache nobody."""
+    async with world(chunk_guilds_at_startup=True, member_cache_flags=discord.MemberCacheFlags.none()) as w:
+        w.create([BOT, 2, 3])
+        await asyncio.sleep(10)
+        assert w.nonces == [] and w.names()[-1] == 'ready' and not w.guild.chunked
