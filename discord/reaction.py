@@ -246,11 +246,8 @@ class Reaction:
         else:
             emoji = self.emoji
 
-        if limit is None:
-            limit = self.count
-
-        while limit > 0:
-            retrieve = min(limit, 100)
+        while limit is None or limit > 0:
+            retrieve = 100 if limit is None else min(limit, 100)
 
             message = self.message
             guild = message.guild
@@ -266,12 +263,14 @@ class Reaction:
                 type=type.value if type is not None else None,
             )
 
-            if data:
-                limit -= len(data)
-                after = Object(id=int(data[-1]['id']))
-            else:
-                # Terminate loop if we received no data
+            # Terminate loop on next iteration; there's no data left after this
+            if len(data) < 100:
                 limit = 0
+            elif limit is not None:
+                limit -= len(data)
+
+            if data:
+                after = Object(id=int(data[-1]['id']))
 
             if guild is None or isinstance(guild, Object):
                 for raw_user in reversed(data):

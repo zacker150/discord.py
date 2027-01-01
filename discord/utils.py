@@ -408,6 +408,13 @@ def snowflake_time(id: int, /) -> datetime.datetime:
     return datetime.datetime.fromtimestamp(timestamp, tz=datetime.timezone.utc)
 
 
+def _before_timestamp(before: Union[Snowflake, datetime.datetime], /) -> str:
+    """The form of a datetime, or of a snowflake's creation time, that Discord takes to list what came before it."""
+    dt = before if isinstance(before, datetime.datetime) else snowflake_time(before.id)
+    # A naive datetime is local time, but Discord would take it for UTC
+    return dt.astimezone(datetime.timezone.utc).isoformat()
+
+
 def time_snowflake(dt: datetime.datetime, /, *, high: bool = False) -> int:
     """Returns a numeric snowflake pretending to be created at the given date.
 

@@ -2516,6 +2516,9 @@ class Guild(Hashable):
             if not data:
                 return
 
+            if limit is not None:
+                limit -= len(data)
+
             # Terminate loop on next iteration; there's no data left after this
             if len(data) < 1000:
                 limit = 0
@@ -4291,9 +4294,11 @@ class Guild(Hashable):
         if isinstance(after, datetime.datetime):
             after = Object(id=utils.time_snowflake(after, high=True))
 
-        if oldest_first:
-            if after is MISSING:
-                after = OLDEST_OBJECT
+        if oldest_first is MISSING:
+            oldest_first = bool(after)
+
+        if oldest_first and not after:
+            after = OLDEST_OBJECT
 
         predicate = None
 

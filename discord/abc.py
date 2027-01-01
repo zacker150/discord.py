@@ -109,6 +109,7 @@ if TYPE_CHECKING:
     from .types.guild import (
         ChannelPositionUpdate,
     )
+    from .types.message import MessagePin as MessagePinPayload
     from .types.snowflake import (
         SnowflakeList,
     )
@@ -1783,11 +1784,9 @@ class Messageable:
         state = self._state
         max_limit: int = 50
 
-        time: Optional[str] = (
-            (before if isinstance(before, datetime) else utils.snowflake_time(before.id)).isoformat()
-            if before is not None
-            else None
-        )
+        time: Optional[str] = utils._before_timestamp(before) if before is not None else None
+        # The pages go from the newest pin to the oldest one
+        collected: List[MessagePinPayload] = []
 
         while True:
             retrieve = max_limit if limit is None else min(limit, max_limit)
@@ -1812,16 +1811,19 @@ class Messageable:
                 limit = 0
 
             if oldest_first:
-                items = reversed(items)
+                collected.extend(items)
+                continue
 
-            count = 0
-            for count, m in enumerate(items, start=1):
-                message: Message = state.create_message(channel=channel, data=m['message'])
-                message._pinned_at = utils.parse_time(m['pinned_at'])
-                yield message  # pyright: ignore[reportReturnType]
+            for m in items:
+                yield self.__create_pin(channel, m)
 
-            if count < max_limit:
-                break
+        for m in reversed(collected):
+            yield self.__create_pin(channel, m)
+
+    def __create_pin(self, channel: MessageableChannel, data: MessagePinPayload) -> PinnedMessage:
+        message: Message = self._state.create_message(channel=channel, data=data['message'])
+        message._pinned_at = utils.parse_time(data['pinned_at'])
+        return message  # pyright: ignore[reportReturnType]
 
     def pins(
         self,
@@ -1882,6 +1884,9 @@ class Messageable:
         oldest_first: :class:`bool`
             If set to ``True``, return messages in oldest pin->newest pin order.
             Defaults to ``False``.
+
+            A ``limit`` still chooses the newest pins. Discord lists the newest pins
+            first, so the first message only comes once all of them are retrieved.
 
             .. versionadded:: 2.6
 
