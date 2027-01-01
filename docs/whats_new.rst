@@ -202,6 +202,8 @@ The help command:
 - |commands| Behavior change: each use of the help command gets its own copy of what was
   passed to its constructor, as documented. Uses shared it, so a custom ``paginator``
   could mix the lines of two answers.
+- |commands| Keep the help command in its cog while arguments are converted. Meanwhile
+  others could use it without the check of the cog, and a removed cog came back.
 
 Slash command parameters:
 

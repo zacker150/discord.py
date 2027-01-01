@@ -306,14 +306,12 @@ class _HelpCommandImpl(Command):
             ctx._help_use = previous
 
     async def _parse_arguments(self, ctx: Context[BotT]) -> None:
-        # Make the parser think we don't have a cog so it doesn't
-        # inject the parameter into `ctx.args`.
-        original_cog = self.cog
-        self.cog = None
         try:
             await super()._parse_arguments(ctx)
         finally:
-            self.cog = original_cog
+            # The callback doesn't take the cog. Others can use the command meanwhile, so it has to stay in the cog
+            if ctx.args[0] is not ctx:
+                del ctx.args[0]
 
     async def _on_help_command_error(self, *args: Any) -> None:
         # The cog comes first if there is one. That can change during a use
