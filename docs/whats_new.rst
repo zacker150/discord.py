@@ -81,7 +81,9 @@ Webhooks:
 - Behavior change: raise this error also for the first use of :attr:`Interaction.followup`
   if the client was closed since the interaction arrived. It raised an
   :exc:`AttributeError` after :meth:`Client.clear`, and worked after the next start. The
-  response of such an interaction raised an error already.
+  response of such an interaction raised an error already. Use :meth:`Webhook.partial` with
+  the :attr:`~Interaction.application_id` and :attr:`~Interaction.token` of the interaction
+  and the ``client`` to send one after the next login.
 
 Answering interactions:
 

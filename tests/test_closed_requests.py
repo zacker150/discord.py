@@ -796,10 +796,12 @@ async def test_webhook_for_a_closed_client(d):
     """The error is the same after clear(), when the client has no session any more."""
     url = f'https://discord.com/api/webhooks/{"1" * 18}/{"a" * 68}'
     await d.client.close()
-    for _ in range(2):
-        with pytest.raises(RuntimeError, match=CLOSED):
+    for cleared in (False, True):
+        # What these make before clear() raises when it is used
+        text = CLOSED + (' and is not logged in' if cleared else ', and this webhook or interaction cannot be used')
+        with pytest.raises(RuntimeError, match=text):
             await discord.Webhook.partial(1, 'hook', client=d.client).send('x')
-        with pytest.raises(RuntimeError, match=CLOSED):
+        with pytest.raises(RuntimeError, match=text):
             await discord.Webhook.from_url(url, client=d.client).send('x')
         d.client.clear()
     new = discord.Client(intents=discord.Intents.none())
@@ -824,7 +826,7 @@ async def test_webhook_or_interaction_from_before_the_close(d, kind, then):
         if then == 'clear':
             d.client.clear()
     sent = len(d.rest.requests)
-    with pytest.raises(RuntimeError, match=CLOSED + ' after this webhook or interaction was created'):
+    with pytest.raises(RuntimeError, match=CLOSED + ', and this webhook or interaction cannot be used after that'):
         if kind == 'response':
             await interaction.response.send_message('x')
         elif kind == 'follow-up':
@@ -832,6 +834,17 @@ async def test_webhook_or_interaction_from_before_the_close(d, kind, then):
         else:
             await hook.send('x')
     assert len(d.rest.requests) == sent
+
+
+@on_fake_clock
+async def test_follow_up_after_the_next_start(d):
+    """The way that the documentation of Interaction.followup names."""
+    forget_limits()
+    interaction = await d.command()
+    await interaction.response.defer()
+    await start_again(d)
+    hook = discord.Webhook.partial(interaction.application_id, interaction.token, client=d.client)
+    assert (await hook.send('x', wait=True)).content == 'x'
 
 
 @pytest.mark.parametrize('kind', ['response', 'webhook'])

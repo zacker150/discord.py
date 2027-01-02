@@ -287,8 +287,8 @@ These use `WebhookReopen.tla`, with all fixes, async code, 1 event loop, 3 calls
 | `Reopen.cfg` | all calls use the session that is closed | no error | 1,800 |
 | `ReopenNext.cfg` | the last call uses the session of the next start | no error | 1,792 |
 | `ReopenOthers.cfg` | the first call uses a session of the user | no error, but `EndsWithClient` is left out | 2,046 |
-| `ReopenWaitsOn.cfg` | the code before | fails: `EndsWithClient` | 291 |
-| `KnownLimitOthers.cfg` | like `ReopenOthers.cfg` | fails: `EndsWithClient`, see [Known limits](#known-limits) | 347 |
+| `ReopenWaitsOn.cfg` | the code before | fails: `EndsWithClient` | about 300 |
+| `KnownLimitOthers.cfg` | like `ReopenOthers.cfg` | fails: `EndsWithClient`, see [Known limits](#known-limits) | about 360 |
 
 A failing run stops at the first error, so its count depends on the number of workers and changes from run to run.
 `LeakedLockSync.cfg` also leaves out the `SelfDeadlock` fix, because the `RLock` hides the sync leak.
