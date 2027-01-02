@@ -70,6 +70,7 @@ test = [
     "pytest-asyncio",
     "pytest-cov",
     "pytest-mock",
+    "pytest-xdist",
     "requests",
     "typing-extensions>=4.3,<5",
     "tzdata; sys_platform == 'win32'",
