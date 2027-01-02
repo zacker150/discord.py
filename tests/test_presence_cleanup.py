@@ -401,6 +401,27 @@ async def test_change_between_two_connections_that_are_both_open():
         assert (seen(w), w.client.get_guild(1).me.activity) == (None, None)
 
 
+@fake_clock
+async def test_sixth_change_between_two_connections_that_are_both_open():
+    """Discord would ignore it in the old session. It waits, and is the first one of the new session."""
+    async with World(1) as w:
+        await w.log_in()
+        await fill(w)
+        await interrupt(w)
+        w.next(hold={'READY'})
+        logins = w.seen['connect']
+        w.task = asyncio.create_task(w.client.connect())
+        await w.until(lambda: w.server.wires[-1].held)
+        sixth = asyncio.create_task(w.client.change_presence(activity=discord.Game('sixth')))
+        await settle()
+        assert not sixth.done()
+        await release(w)
+        await w.until(lambda: w.seen['connect'] > logins)
+        await w.up(1)
+        await sixth
+        assert seen(w) == w.client.get_guild(1).me.activity.name == 'sixth'
+
+
 @both_clients
 @fake_clock
 async def test_cleanup_calls_connect(shards):
