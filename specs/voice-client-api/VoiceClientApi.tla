@@ -118,6 +118,8 @@ IsLeave(e) == e > 10
           got_voice_state_update, "gotV" got_voice_server_update, "both"
           got_both_voice_updates, "ws" every later one, "conn" connected
    chan   VoiceClient.channel
+   conf   the channel that Discord last told it of, or that of its connect(). With the "own" fix, chan is the same. This is
+          for checking that, see Unwanted, and it's 0 without that fix
    drv    what the task that runs the connection is doing; see Drivers
    role   that task is the _connector or the _runner
    res    how the _connector ended: "none" (it hasn't), "ok", "error", "timeout"
@@ -154,7 +156,7 @@ IsLeave(e) == e > 10
    hs     event handlers waiting for a websocket to close: "restart" the
           connection, "setV" the state, or "clean" up *)
 Client(ch) ==
-    [st |-> "disc", chan |-> ch, drv |-> "join", role |-> "conn", res |-> "none",
+    [st |-> "disc", chan |-> ch, conf |-> IF Fix("own") THEN ch ELSE 0, drv |-> "join", role |-> "conn", res |-> "none",
      ws |-> "none", due |-> FALSE, told |-> FALSE, heard |-> FALSE,
      req |-> 0, at |-> 0, bal |-> 0, srv |-> 0, old |-> 0, pre |-> <<>>,
      mis |-> FALSE, ban |-> FALSE, out |-> FALSE, lost |-> FALSE, hold |-> FALSE, asked |-> FALSE, to |-> 0, fol |-> 0, goal |-> 0, over |-> FALSE, gone |-> FALSE, hs |-> {}]
@@ -360,7 +362,8 @@ Join(c) ==
         ch == IF follows THEN asks ELSE k.chan
         before == Say(Say(Say(Say(Say(s, k.lost, "early"), k.over \/ s.reg # c, "zombie"),
                               s.owner = c /\ s.place # ch, "wrong"),
-                          k.st = "disc" /\ k.req \notin {0, ch} /\ ~follows /\ (Fix("own") => asks = k.req), "older"),
+                          IF Fix("own") THEN k.st = "disc" /\ asks \notin {0, ch} /\ Last(Line(s, c)) # k.fol
+                          ELSE k.st = "disc" /\ k.req \notin {0, ch} /\ ~follows, "older"),
                       k.ban, "again")
         \* With the "wiped" fix, the count starts anew if all that came was for an earlier client.
         anew == ~k.heard
@@ -537,15 +540,16 @@ OwnCloses(c) ==
 (* voice_state_update and voice_server_update, for the registered client *)
 
 (* With the "older" fix, a client that is out of voice ignores the channel of an event
-   if a move_to() has chosen one since it left. *)
+   if a move_to() has chosen one since it left. With the "own" fix, move_to() doesn't change the client's own channel, so the
+   event does count. *)
 StateArrives(z, c, ch) ==
     LET k == z.k[c]
-        old == Fix("older") /\ k.st = "disc" /\ k.req = k.chan
+        old == Fix("older") /\ ~Fix("own") /\ k.st = "disc" /\ k.req = k.chan
         moved == ch # k.chan /\ ~old
         told == IF Fix("halves") /\ ch # k.at
                 THEN [k EXCEPT !.at = ch, !.bal = @ - 1,
                                         !.pre = [i \in DOMAIN @ |-> [n \in DOMAIN @[i] |-> @[i][n] - 1]]] ELSE k
-        there == [told EXCEPT !.heard = TRUE, !.chan = IF old THEN @ ELSE ch]
+        there == [told EXCEPT !.heard = TRUE, !.chan = IF old THEN @ ELSE ch, !.conf = IF Fix("own") THEN ch ELSE @]
         first == Fix("halves") /\ there.bal >= 0  \* The new server's event came first.
     IN
     CASE k.st = "guild" -> K(z, c, [there EXCEPT !.st = "gotS"])
@@ -742,7 +746,8 @@ MoveTo(t, c, ch, tmo) ==
         calm == k.st = "conn" /\ k.req \in {0, k.chan} /\ ch # k.chan
         now == [Called EXCEPT !.swap = IF @ # 0 /\ s.ev # <<>> THEN 2
                                        ELSE IF @ = 2 /\ calm THEN 1 ELSE @]
-        r == [k EXCEPT !.st = IF Fix("movestate") THEN @ ELSE "guild", !.req = ch,
+        r == [k EXCEPT !.st = IF Fix("movestate") THEN @ ELSE "guild",
+                       !.req = IF Fix("own") /\ k.st = "disc" THEN @ ELSE ch,  \* Then it sends nothing.
                        !.fol = IF @ = t THEN 0 ELSE @, !.goal = IF @ = t THEN 0 ELSE @,  \* This is another call.
                        !.asked = @ \/ k.st # "disc",  \* Also if it only waits in the send queue; see "zombie" at Leave
                        !.srv = IF Fix("halves") /\ calm THEN Max(k.bal, 0) ELSE @,
@@ -783,7 +788,7 @@ Unwanted(z, t) ==
         withdrawn == Fix("own") /\ ((k.st = "disc" /\ k.drv # "none") \/ k.drv = "queued") /\ s.reg = u.c /\ ~s.crossed IN
     IF z.asked # t THEN z
     ELSE IF ~withdrawn THEN [z EXCEPT !.want = 0]
-    ELSE IF left = <<>> \/ Last(left) = k.fol THEN [z EXCEPT !.want = k.chan, !.asked = 0]
+    ELSE IF left = <<>> \/ Last(left) = k.fol THEN [z EXCEPT !.want = k.conf, !.asked = 0]
     ELSE [z EXCEPT !.want = s.u[Last(left)].ch, !.asked = Last(left)]
 \* move_to() raises before its request has gone out, or so that nobody knows whether it has.
 MoveRaises(z, t) == Unwanted(Return([z EXCEPT !.k[z.u[t].c].req = Unsure], t), t)
@@ -1031,7 +1036,7 @@ TypeOK ==
     /\ \A c \in Clients :
         /\ s.k[c].st \in {"disc", "guild", "gotS", "gotV", "both", "ws", "conn"}
         /\ s.k[c].drv \in Drivers /\ s.k[c].ws \in {"none", "open", "c14", "c06"}
-        /\ s.k[c].chan \in Channels /\ s.k[c].req \in {0, Unsure} \cup Channels
+        /\ s.k[c].chan \in Channels /\ s.k[c].conf \in 0..2 /\ s.k[c].req \in {0, Unsure} \cup Channels
         /\ s.k[c].at \in 0..2 /\ s.k[c].srv \in Nat /\ s.k[c].bal \in Int
         /\ s.k[c].old \in Int /\ s.k[c].pre \in Seq(Seq(Int)) /\ {s.k[c].mis, s.k[c].ban} \subseteq BOOLEAN
         /\ s.k[c].hs \subseteq {"restart", "setV", "clean"}

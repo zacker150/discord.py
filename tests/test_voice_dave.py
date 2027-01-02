@@ -146,6 +146,7 @@ def harness(monkeypatch):
     state.dave_known_user_ids = set()
     state.dave_external_sender = None
     state._state = ConnectionFlowState.connected
+    state._moves = {}
 
     ws = DiscordVoiceWebSocket(None, None)  # type: ignore
     ws._connection = state  # type: ignore
