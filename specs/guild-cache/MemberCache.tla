@@ -62,7 +62,7 @@ Init ==
     /\ in = {Bot} \cup Users /\ role = [u \in Users |-> 0] /\ name = [u \in Users |-> 0]
     /\ online = {Bot} /\ voice = {} /\ net = "live"
     /\ has = IF Joined THEN Users ELSE {Bot}  \* They have all been loaded
-    /\ crole = role /\ cname = name /\ con = (IF Presences THEN {Bot} ELSE {}) /\ open = {} /\ named = {} /\ ghosts = {}
+    /\ crole = role /\ cname = name /\ con = {Bot} /\ open = {} /\ named = {} /\ ghosts = {}
     /\ count = Size(Users) /\ large = (Size(Users) >= Large)
     /\ req = NoReq /\ part = FALSE /\ look = FALSE /\ missed = FALSE /\ raised = FALSE
     /\ changes = 0 /\ gaps = 0 /\ asks = 0 /\ ev = "Init"
@@ -127,10 +127,11 @@ NewName(u) ==
     /\ UNCHANGED <<in, role, online, voice, req, marks>>
 
 (* parse_presence_update, whose user may have only the ID and what changed. A new name of somebody who isn't cached is *)
-(* dropped. If the answer that brings them is already made, it has the old one: a limit of ../ready-chunking. *)
+(* dropped. If the answer that brings them is already made, it has the old one: a limit of ../ready-chunking. None came *)
+(* about the bot itself. The library shows the presence that it has sent, see ../gateway-limiter. Here it is online.   *)
 Presence(u, renamed) ==
     /\ ~(renamed /\ u \notin has /\ req.made)
-    /\ Presences /\ "online" \in Kinds /\ u \in in /\ Change(IF renamed THEN "PresenceWithName" ELSE "Presence")
+    /\ Presences /\ "online" \in Kinds /\ u \in in \ {Bot} /\ Change(IF renamed THEN "PresenceWithName" ELSE "Presence")
     /\ online' = (online \ {u}) \cup ({u} \ online)
     /\ name' = IF renamed THEN [name EXCEPT ![u] = 1 - @] ELSE name
     /\ IF Live /\ u \in has
@@ -192,7 +193,7 @@ Snapshot(old, oldOpen, oldCon) ==
     IN  /\ has' = fresh \cup kept
         /\ open' = IF Fix("Ghosts") /\ Mutant # "NotOpen" THEN kept \ {Bot} ELSE {}
         /\ crole' = [u \in Users |-> IF u \in fresh THEN role[u] ELSE crole[u]]
-        /\ con' = (fresh \cap (IF Presences THEN online ELSE {})) \cup (IF Fix("Ghosts") THEN {} ELSE (oldCon \cap old) \ fresh)
+        /\ con' = (fresh \cap (IF Presences THEN online ELSE {Bot})) \cup (IF Fix("Ghosts") THEN {} ELSE (oldCon \cap old) \ fresh)
         /\ cname' = [u \in Users |-> IF u \in fresh /\ (Fix("StaleUser") \/ u \notin old) THEN name[u] ELSE cname[u]]
         /\ named' = {} /\ ghosts' = (ghosts \cap kept) \ fresh
         /\ count' = Size(in) /\ large' = IsLarge(Size(in)) /\ part' = ~all
@@ -288,6 +289,7 @@ RolesAreRight  == Live => \A u \in (has \cap in) \ open : crole[u] = role[u]
 NamesAreRight  == Live => \A u \in (has \cap in) \ open : cname[u] = name[u]
 ListIsLoaded   == Live /\ Chunk /\ Joined /\ ~look /\ ~req.on => Chunked  \* If not, nothing would ever load it
 NobodyFalselyOnline == Live /\ Presences => con \subseteq online    \* Member.status
+BotIsOnline == Bot \in con                                          \* Guild.me.status
 
 (* The library never drops somebody who is there, except with a new session, or for leaving voice if only members in *)
 (* voice are cached. *)

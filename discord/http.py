@@ -681,7 +681,6 @@ class _Opening:
 
     def __init__(self) -> None:
         self.is_closed: bool = False
-        self.has_next: bool = False  # the client has logged in again
         self._waiters: Set[asyncio.Future[Any]] = set()
 
     def close(self) -> None:
@@ -693,7 +692,7 @@ class _Opening:
 
     def check(self) -> None:
         if self.is_closed:
-            raise _ClientClosed(self)
+            raise _ClientClosed()
 
     async def wait(self, future: asyncio.Future[Any]) -> None:
         """Waits for the future, and raises if the client is closed first."""
@@ -880,16 +879,11 @@ class HTTPClient:
                 self.connector = self.__own_connector = MISSING
 
     async def ws_connect(self, url: str, *, compress: int = 0) -> aiohttp.ClientWebSocketResponse:
-        try:
-            timeout: Any = aiohttp.ClientWSTimeout(ws_close=30.0)  # pyright: ignore[reportCallIssue]
-        except (AttributeError, TypeError):
-            timeout = 30.0
-
         kwargs = {
             'proxy_auth': self.proxy_auth,
             'proxy': self.proxy,
             'max_msg_size': 0,
-            'timeout': timeout,
+            'timeout': aiohttp.ClientWSTimeout(ws_close=30.0),  # pyright: ignore[reportCallIssue]
             'autoclose': False,
             'headers': {
                 'User-Agent': self.user_agent,
@@ -1257,7 +1251,6 @@ class HTTPClient:
             cookie_jar=aiohttp.DummyCookieJar(),
         )
         if self._opening.is_closed:
-            self._opening.has_next = True
             self._opening = _Opening()
         _openings[session] = self._opening
 

@@ -1249,7 +1249,7 @@ async def reach_the_limit(client):
     for _ in range(200):
         if client.is_ws_ratelimited():
             return
-        await client.change_presence()
+        await client.ws.voice_state(1, None)  # The bot isn't in this guild, so nothing happens
     raise AssertionError('200 messages, and the client is not rate limited')
 
 

@@ -20,6 +20,7 @@ CONSTANTS
     MaxMoves,    \* How many times the help command is put in a cog, taken out of it, or replaced.
     MaxFaults,   \* How many waits end with an error or a cancel.
     Limit,       \* TRUE: max_concurrency(1, wait=True)
+    Hearing,     \* The sets of cogs that can have a cog_command_error. Each run has one of them.
     Fixed,       \* Names of the bugs treated as fixed.
     Wrong        \* Mistakes made on purpose, to see a property fail.
 
@@ -31,12 +32,13 @@ vars == <<sh, use, moves, faults>>
 NoHandler == [shape |-> "none", by |-> 0]
 
 Init ==
-    /\ \E c \in {0} \cup Cogs, o \in BOOLEAN :
+    /\ \E c \in {0} \cup Cogs, o \in BOOLEAN, h \in Hearing :
         sh = [cog |-> c,                \* `_HelpCommandImpl.cog`
               want |-> c,               \* the cog that the bot's owner put it in
               copy |-> 0,               \* `_injected`, whose command_callback is `callback`
               handler |-> NoHandler,    \* `on_error`. "plain" takes (ctx, error), "cogged" takes (cog, ctx, error)
               overridden |-> o,         \* the class overrides on_help_command_error
+              hear |-> h,               \* the cogs that have a cog_command_error
               flipped |-> FALSE,        \* the order of the checks that decorate command_callback
               holders |-> {},           \* who has the max_concurrency slot
               pages |-> [i \in {0} \cup Uses |-> {}],  \* whose lines are in the paginator of a copy, 0: the one passed to __init__
@@ -54,7 +56,7 @@ Init ==
               before |-> 0, after |-> 0, ended |-> FALSE,  \* whose cog hooks ran, and whether the after hooks were due
               failed |-> FALSE,
               handled |-> {},   \* whose copies got the error in on_help_command_error
-              logged |-> FALSE, \* the command had no error handler at the end, so that the bot logs the error
+              logged |-> FALSE, \* neither the command nor the cog had an error handler at the end, so that the bot logs the error
               errcog |-> 0,     \* whose cog_command_error is due or got the error
               cancelled |-> FALSE,
               out |-> "none"]]  \* "ok", "raised", "cancelled", "crash" (an error of the library itself)
@@ -91,18 +93,24 @@ Release(i, x) == IF "LeaksSlot" \in Wrong /\ x.u.failed THEN x ELSE [x EXCEPT !.
 \* A use belongs to a cog from prepare on
 CogOf(x) == IF Fix("CogHooks") /\ x.u.pc # "once" THEN x.u.pinned ELSE x.s.cog
 
-\* Command.dispatch_error, and then the default Bot.on_command_error
-Finish(x) == End([x EXCEPT !.u.logged = IF Fix("OwnHandler") THEN ~x.s.overridden ELSE x.s.handler.shape = "none"], "raised")
+\* Command.dispatch_error, and then the default Bot.on_command_error. That one looks at Context.cog
+Finish(x) ==
+    LET own == IF Fix("OwnHandler") THEN x.s.overridden ELSE x.s.handler.shape # "none"
+        cog == IF Fix("LoggedCog") THEN CogOf(x) ELSE x.s.cog
+    IN End([x EXCEPT !.u.logged = ~own /\ cog \notin x.s.hear], "raised")
 CogError(x) == IF x.u.errcog # 0 THEN Go(x, "cogerror") ELSE Finish(x)
+Heard(x) == IF CogOf(x) \in x.s.hear THEN CogOf(x) ELSE 0
 Handled(x, h) ==
-    LET y == [x EXCEPT !.u.failed = TRUE, !.u.errcog = CogOf(x)]
+    LET y == [x EXCEPT !.u.failed = TRUE, !.u.errcog = Heard(x)]
     IN IF x.s.overridden THEN Go([y EXCEPT !.u.handled = h], "handler") ELSE CogError(y)
-Report(i, x) ==
-    LET h == x.s.handler
+Report(i, x0) ==
+    LET \* A use that was refused before prepare belongs to a cog from here on
+        x == IF Fix("LoggedCog") /\ x0.u.pc = "once" THEN [x0 EXCEPT !.u.pinned = x0.s.cog] ELSE x0
+        h == x.s.handler
         \* A use that was refused before prepare has no copy yet
         y == IF x.u.pc = "once" /\ x.s.overridden THEN Fresh(x) ELSE x
     IN IF Fix("OwnHandler") THEN Handled(y, {i})
-       ELSE CASE h.shape = "none" -> CogError([x EXCEPT !.u.failed = TRUE, !.u.errcog = CogOf(x)])
+       ELSE CASE h.shape = "none" -> CogError([x EXCEPT !.u.failed = TRUE, !.u.errcog = Heard(x)])
               [] h.shape = "cogged" /\ CogOf(x) # 0 -> Handled(x, {x.s.copy})
               [] h.shape = "plain" /\ CogOf(x) = 0 -> Handled(x, {h.by})
               [] OTHER -> End([x EXCEPT !.u.failed = TRUE], "crash")  \* TypeError: wrong number of arguments
@@ -236,11 +244,14 @@ Spec == Init /\ [][Next]_vars /\ \A i \in Uses : WF_vars(Step(i))
 AnswersItsOwnUser == \A i \in Uses : use[i].entered => use[i].by = i
 \* An answer has the lines of its own use only
 OwnLines == \A i \in Uses : use[i].pages \subseteq {i}
-\* An error goes to on_help_command_error of the use's own copy. Without one it is logged
+\* An error goes to on_help_command_error of the use's own copy
 ErrorsReachOwnHandler ==
     \A i \in Uses : LET u == use[i] IN
-        u.kind = "prefix" /\ u.out \in {"raised", "crash"}
-            => IF sh.overridden THEN u.handled = {i} ELSE u.handled = {} /\ u.logged
+        u.kind = "prefix" /\ u.out \in {"raised", "crash"} => u.handled = IF sh.overridden THEN {i} ELSE {}
+\* An error that no handler got is logged, and no other one is
+ErrorsAreSeen ==
+    \A i \in Uses : LET u == use[i] IN
+        u.kind = "prefix" /\ u.out = "raised" => u.logged = (u.handled = {} /\ u.errcog = 0)
 \* No use ends with a TypeError or AttributeError of the library
 NoCrash == \A i \in Uses : use[i].out # "crash"
 \* A use belongs to the cog that the help command was in when it began: the cog's check runs before the callback does
