@@ -3081,7 +3081,7 @@ async def test_the_old_channel_is_gone_after_a_move_has_given_up():
 @pytest.mark.parametrize('older', [False, True], ids=['', 'an older call waits'])
 @fake_clock
 async def test_the_old_channel_is_gone_and_a_move_gives_up_before_the_join(end, older):
-    """As above, but the guild has arrived already, and the join waits for the send limit."""
+    """There is no channel to come back to, so its channel is ours already. An older call that still waits goes first."""
     async with Discord() as discord:
         vc = await discord.a.connect(timeout=5)
         third = copy.copy(discord.b)
@@ -3098,21 +3098,17 @@ async def test_the_old_channel_is_gone_and_a_move_gives_up_before_the_join(end, 
         discord.use_up_rate_limit(20)
         discord.create(channels=[B, 102])
         await settle()
-        assert vc.channel.id == A and vc.guild is discord.guild
+        assert vc.channel is discord.b and vc.guild is discord.guild
         await give_up(moving, end)
-        if older:
-            await soon(lambda: discord.served(vc), 40)
-            assert vc.channel is discord.guild.get_channel(102) and discord.ops[sent:] == [102]
-            assert await calls[0] is None
-            return
-        await soon(lambda: discord.registered is None, 40)
-        await quiet(discord)
-        assert vc._connection._closed and len(discord.ops) == sent
+        await soon(lambda: discord.served(vc), 40)
+        channel_id = 102 if older else B
+        assert vc.channel is discord.guild.get_channel(channel_id) and discord.ops[sent:] == [channel_id]
+        assert [await call for call in calls] == [None] * older
 
 
 @fake_clock
 async def test_the_old_channel_is_gone_and_so_is_that_of_the_latest_move():
-    """Then the one before counts."""
+    """Then that of the one before is ours. The latest still gets its join, because its channel may be too new to be known."""
     async with Discord() as discord:
         vc = await discord.a.connect(timeout=5)
         third = copy.copy(discord.b)
@@ -3123,90 +3119,64 @@ async def test_the_old_channel_is_gone_and_so_is_that_of_the_latest_move():
         await end_session(discord)
         discord.ready()
         discord.ignores = False
+        bar(discord, 102)
         sent = len(discord.ops)
         discord.create(channels=[B])
         await soon(moves[0].done, 20)
         assert moves[0].result() is None and discord.served(vc) and discord.channel == B
-        assert discord.ops[sent:] == [B] and not moves[1].done()
+        assert discord.ops[sent:] == [102, None, B] and not moves[1].done()
         await vc.disconnect()
         await moves[1]
 
 
 @fake_clock
-async def test_the_old_channel_is_gone_at_the_send_limit():
-    """There is nothing to send, so the call ends at once."""
+async def test_the_old_channel_is_gone_and_the_guild_becomes_unavailable():
+    """Before the client has looked at the new guild. It still sees then that there is no old channel to join."""
+    async with Discord() as discord:
+        vc = await discord.a.connect(timeout=5)
+        discord.ignores = True
+        moving = asyncio.ensure_future(outcome(vc.move_to(discord.b, timeout=60)))
+        await asyncio.sleep(0)
+        await end_session(discord)
+        discord.ready()
+        discord.ignores = False
+        discord.create(channels=[B])
+        discord.client._connection.parse_guild_delete({'id': discord.place.guild, 'unavailable': True})
+        await soon(moving.done, 20)
+        assert moving.result() is None and discord.served(vc) and discord.ops == [A, B, B]
+
+
+@fake_clock
+async def test_the_channel_is_gone_and_the_guild_becomes_unavailable():
+    """As above, but nothing waits."""
     async with Discord() as discord:
         await discord.a.connect(timeout=5)
         await end_session(discord)
         discord.ready()
-        discord.use_up_rate_limit()
         discord.create(channels=[B])
+        discord.client._connection.parse_guild_delete({'id': discord.place.guild, 'unavailable': True})
         await soon(lambda: discord.registered is None, 1)
         assert discord.ops == [A]
 
 
-@pytest.mark.parametrize('logins', [1, 2])
 @fake_clock
-async def test_the_old_channel_is_gone_and_the_guild_becomes_unavailable(logins):
-    """Before the client has looked at the new guild. It still knows then that there is no channel to join."""
+async def test_the_old_channel_was_gone_and_a_new_move_goes_there():
+    """The bot may not have been allowed to see it for a while. It's an ordinary channel after that."""
     async with Discord() as discord:
         vc = await discord.a.connect(timeout=5)
-        discord.ignores = True
-        moving = asyncio.ensure_future(outcome(vc.move_to(discord.b, timeout=4)))
-        await asyncio.sleep(0)
-        for _ in range(logins):
-            await settle()
-            await end_session(discord)
-            discord.ready()
-            discord.use_up_rate_limit(10)
-            discord.create(channels=[B])
-        discord.client._connection.parse_guild_delete({'id': discord.place.guild, 'unavailable': True})
-        await asyncio.sleep(1)
-        discord.create(channels=[B])
-        assert isinstance(await moving, asyncio.TimeoutError)
-        await soon(lambda: discord.registered is None, 20)
-        assert A not in discord.ops[1:]
-        await nothing_left(discord)
-
-
-@fake_clock
-async def test_the_old_channel_is_gone_in_one_session_only():
-    """The bot may not have been allowed to see it for a while. The client comes back to it."""
-    async with Discord() as discord:
-        vc = await discord.a.connect(timeout=5)
-        discord.ignores = True
-        moving = asyncio.ensure_future(outcome(vc.move_to(discord.b, timeout=4)))
-        await asyncio.sleep(0)
-        for channels in ([B], [A, B]):
-            await settle()
-            await end_session(discord)
-            discord.ready()
-            discord.use_up_rate_limit(10)
-            discord.create(channels=channels)
-        assert isinstance(await moving, asyncio.TimeoutError)
-        discord.ignores = False
-        await soon(lambda: discord.served(vc), 20)
-        assert discord.ops == [A, B, A]
-        assert vc.channel is discord.a and discord.channel == A
-
-
-@fake_clock
-async def test_the_old_channel_is_gone_while_connect_waits():
-    """It ends as soon as the move has given up, not only after its timeout."""
-    async with Discord() as discord:
-        discord.ignores = True
-        joining = asyncio.ensure_future(outcome(discord.a.connect(timeout=60)))
-        await asyncio.sleep(1)
+        bar(discord, B)
+        moving = asyncio.ensure_future(outcome(vc.move_to(discord.b, timeout=3)))
+        await settle()
         await end_session(discord)
-        moving = asyncio.ensure_future(outcome(discord.registered.move_to(discord.b, timeout=5)))
         discord.ready()
-        sent = len(discord.ops)
-        discord.use_up_rate_limit(10)
+        discord.use_up_rate_limit(6)
         discord.create(channels=[B])
-        await soon(joining.done, 15)
-        assert isinstance(joining.result(), ClientException) and isinstance(await moving, asyncio.TimeoutError)
-        assert len(discord.ops) == sent
-        await nothing_left(discord)
+        assert isinstance(await moving, asyncio.TimeoutError)
+        discord.create()
+        await vc.move_to(discord.a, timeout=12)
+        discord.link.end(4006)
+        await soon(lambda: discord.ops[2:] == [A, None, A] and discord.served(vc), 5)
+        assert vc.channel is discord.a and discord.channel == A
 
 
 def fetch_from(discord):
@@ -3279,7 +3249,7 @@ async def test_a_move_to_a_channel_whose_event_is_late(first):
 @pytest.mark.parametrize('end', ['the client may enter', 'the move gives up'])
 @fake_clock
 async def test_the_old_channel_is_gone_and_the_new_one_is_ignored(end):
-    """There is no channel to come back to, so the client tries the new one as long as the move waits."""
+    """There is no channel to come back to, so the client tries the new one until it gets in, also after the move."""
     async with Discord() as discord:
         vc = await discord.a.connect(timeout=5)
         admit = bar(discord, B)
@@ -3290,25 +3260,41 @@ async def test_the_old_channel_is_gone_and_the_new_one_is_ignored(end):
         sent = len(discord.ops)
         discord.create(channels=[B, 102])
         await soon(lambda: discord.ops[sent:].count(B) == 2, 30)
-        assert vc.channel.id == A
-        if end == 'the client may enter':
-            admit()
-            await soon(moving.done, 60)
-            assert moving.result() is None and discord.served(vc) and vc.channel.id == B
-            # That's our own channel now, and the next move that Discord ignores ends there.
-            third = copy.copy(discord.b)
-            third.id = 102
-            bar(discord, 102)
-            moving = await move_and_reconnect(discord, vc, third, None, False)
-            await soon(lambda: discord.served(vc), 15)
-            assert vc.channel.id == discord.channel == B
-            await vc.disconnect()
-            await moving
-            return
-        assert isinstance(await moving, asyncio.TimeoutError)
-        await soon(lambda: discord.registered is None, 200)  # The pauses between two joins get longer.
+        if end == 'the move gives up':
+            assert isinstance(await moving, asyncio.TimeoutError)
         admit()
-        await nothing_left(discord)
+        await soon(lambda: discord.served(vc), 200)  # The pauses between two joins get longer.
+        assert await moving is None or end == 'the move gives up'
+        # The next move that Discord ignores ends there.
+        third = copy.copy(discord.b)
+        third.id = 102
+        bar(discord, 102)
+        moving = await move_and_reconnect(discord, vc, third, None, False)
+        await soon(lambda: discord.served(vc), 15)
+        assert vc.channel.id == discord.channel == B
+        await vc.disconnect()
+        await moving
+
+
+@pytest.mark.parametrize('older', [3, 30], ids=['gives up', 'waits'])
+@fake_clock
+async def test_the_old_channel_is_gone_and_the_event_of_the_new_one_is_late(older):
+    """The guild that Discord has sent can't know a channel that the program has made since then."""
+    async with Discord() as discord:
+        vc = await discord.a.connect(timeout=5)
+        bar(discord, B)
+        earlier = asyncio.ensure_future(outcome(vc.move_to(discord.b, timeout=older)))
+        await settle()
+        await end_session(discord)
+        discord.ready()
+        discord.use_up_rate_limit(6)
+        discord.create(channels=[B])
+        await asyncio.sleep(5)
+        fetch_from(discord)
+        await vc.move_to(await discord.client.fetch_channel(102), timeout=12)
+        assert discord.ops == [A, B, 102] and discord.served(vc) and discord.channel == 102
+        await vc.disconnect()
+        await earlier
 
 
 # --- surviving ------------------------------------------------------------------

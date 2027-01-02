@@ -514,11 +514,13 @@ class VoiceClient(VoiceProtocol):
         Moves you to a different voice channel.
 
         If this times out or is cancelled, the move can still happen if Discord already has
-        the request. Otherwise it is withdrawn, and this call doesn't move you later.
+        the request. Otherwise it is withdrawn, and this call doesn't move you later, unless
+        the old channel has been deleted.
 
-        If the channel is full and you can't exceed its user limit, Discord disconnects you
-        from voice. If you aren't allowed to connect to it, you stay in the old channel and
-        this times out.
+        If you aren't allowed to connect to the channel, you stay in the old one, and this waits
+        until the timeout. If the channel is full and you can't exceed its user limit, Discord
+        disconnects you from voice. If you aren't in voice at that moment, for example because
+        the client is reconnecting, it's as if you weren't allowed to connect.
 
         Parameters
         -----------

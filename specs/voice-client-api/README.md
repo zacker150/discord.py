@@ -125,8 +125,7 @@ The fixes rest on eight rules. Each covers several bugs.
 8. **A new gateway session starts every client over** (`session_lost`, `new_session`). READY keeps the clients. Nothing
    that the old session still owed a client can come any more, so it forgets what it asked for and what it was told, and
    counts the events anew. It joins once Discord has sent the guild, and ends if the channel is gone, unless a
-   `move_to()` to one that is still there waits. It never asks to
-   leave before that, because Discord ignores a leave by a session that didn't join. (`kept`) It asks for the channel of
+   `move_to()` to one that is still there waits. It never asks to leave before that, because Discord ignores a leave by a session that didn't join. (`kept`) It asks for the channel of
    the latest `move_to()` that still waits, and otherwise for the last one it heard of. A waiting `connect()`,
    `move_to()` or `disconnect()` goes on in the new session. While the gateway is away, only a `connect()` runs out of
    time: there can be no news for the others. **A connection that fails ends the client only if a `connect()` waits for
@@ -160,10 +159,10 @@ still wait, that a websocket opens or fails soon, and that no request is on its 
   earlier one that has had its join already only gets another if a different call had one in between, or in a new
   session. **A `move_to()` that times out or is cancelled is withdrawn, unless its request has already been sent.**
   After the error, the program can do something else, and a late move would get in its way.
-- If the client's own channel is missing from the guild that Discord sends in a new session, it was deleted. The client
-  then joins for the latest waiting call whose channel is still there, as often as it takes, and ends when there is none.
-  A new session is the only moment at which a missing channel shows that. At other times, its event can be late, or the
-  channel object of the program belongs to the guild of an earlier session.
+- If the client's own channel is missing from the guild that Discord sends in a new session, it counts as deleted. There
+  is nothing to come back to, so the channel of the latest waiting call that is in the guild becomes the client's own. If
+  there is none, the client ends. A new session is the only moment at which a missing channel shows that. At other times,
+  its event can be late, or the channel object of the program belongs to the guild of an earlier session.
 
 `seqack` needs no rule: a new session starts without a sequence number, and only a resumed one keeps it. The library
 never resumes a voice session by itself.
@@ -320,14 +319,15 @@ in the same order as before (`test_a_subclass_sees_every_call`). Other `VoicePro
   doesn't notice. It asks for that channel again and again, until the program calls `disconnect()` or `move_to()`, or
   until a new session. Discord ignores those joins, and sends nothing that would end the call. The same goes for a
   channel that is deleted during a reconnect.
-- **A `move_to()` to a full channel ends the client**, unless the bot can exceed the limit. Discord takes the bot out of
-  voice then, and the client can't tell that from a kick. So it doesn't join again.
+- **If the client's channel is deleted before a new session, a `move_to()` that gives up isn't withdrawn.** Its channel is
+  the client's own by then, because there is no other. So the bot still goes there, and asks for it again and again if it
+  can't enter. An earlier call that still waits gets its join first. `disconnect()` or another `move_to()` ends that.
+- **A `move_to()` to a full channel ends a client that is in voice**, unless the bot can exceed the limit. Discord takes
+  the bot out of voice then, and the client can't tell that from a kick. So it doesn't join again. If the bot isn't in
+  voice, for example during a reconnect, Discord ignores the request, as for a channel that the bot can't enter.
 - **After `connect(timeout=None)`, a join that Discord ignores is never repeated.** The client waits for the answer,
   without an end. So it doesn't come back to the old channel, also after the `move_to()` has given up, and doesn't
   notice that the channel was deleted. Only a new session, `disconnect()` or another `move_to()` ends that.
-- **Two leaves can follow each other.** If our own channel is gone and the last `move_to()` gives up while Discord
-  hasn't answered the join for it, the client leaves before it tries again, and once more when it ends. Discord ignores
-  the second one, but it takes one of the 110 places per minute.
 - **While `connect()` itself waits, nothing brings the client back to the old channel.** If a new session comes before
   `connect()` has returned, and a `move_to()` for a channel that the bot can't enter waits, the one join goes there.
   `connect()` raises `TimeoutError` then.
@@ -499,7 +499,7 @@ itself, so a timeout of 30 s takes no time.
 - With one piece of the fixes removed, some test fails, for each of 113 pieces in `discord/`. Two of them, which put
   `asyncio.wait_for` back, are only noticed before Python 3.12. The same goes for 63 pieces of the fixes for `kept` and
   `persist`, together with `tests/test_voice_new_session.py`.
-- The same goes for 59 pieces of the fixes for the last eight bugs, for the place in the line of the send limit, and for
+- The same goes for 54 pieces of the fixes for the last eight bugs, for the place in the line of the send limit, and for
   the socket that must not block, together with `tests/test_gateway_limiter.py`.
 
 ## What the model covers

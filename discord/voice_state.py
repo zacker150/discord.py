@@ -318,8 +318,6 @@ class VoiceConnectionState:
     _asked_to_join: bool = False
     # Until new_session(), which follows session_lost() once Discord has sent the guild.
     _awaits_guild: bool = False
-    # Our channel was deleted between two sessions. Until Discord tells us of another one, we can only join for a move_to().
-    _channel_is_gone: bool = False
     # A connect() is waiting for the connection.
     _connecting: bool = False
     # When connecting times out, on the clock of the event loop. It is missing until connect() is called.
@@ -834,13 +832,10 @@ class VoiceConnectionState:
         elif not guild.unavailable or guild.member_count is not None:
             # Discord has sent it, though it may have become unavailable since then.
             channel = guild.get_channel(channel.id)
-            if channel is not None:
-                self._channel_is_gone = False
-            elif any(guild.get_channel(channel_id) for channel_id in self._moves.values()):
-                # We're about to leave it. But that move_to() can still give up, so its channel isn't ours yet.
-                self._channel_is_gone = True
-                channel = copy.copy(self.voice_client.channel)
-                channel.guild = guild
+            if channel is None:
+                # There's nothing to come back to, so the channel of the latest move_to() that still waits is ours from now on.
+                moves = reversed(list(self._moves.values()))
+                channel = next(filter(None, map(guild.get_channel, moves)), None)
         if channel is None:
             _log.info('The voice channel is gone, disconnecting from voice.')
             await self.disconnect()
@@ -1118,14 +1113,7 @@ class VoiceConnectionState:
             # We were moved, so we're in voice already. Joining again could undo another move that is on its way.
             return
         guild, channel = self.guild, self.voice_client.channel
-        moves = list(self._moves)
-        if self._channel_is_gone:
-            moves = [move for move in moves if guild.get_channel(self._moves[move])]
-            if not moves:
-                _log.info('The voice channel is gone, disconnecting from voice.')
-                await self.disconnect()
-                return
-        move = moves[-1] if moves else None
+        move = list(self._moves)[-1] if self._moves else None
         # Discord may still have us in voice in the old session. A join is enough then: it brings a voice server, also in the
         # same channel. Discord ignores a leave by the new session.
         if self.session_id is None:
@@ -1135,10 +1123,10 @@ class VoiceConnectionState:
         self._events.ask_to_join()
         self._out_of_voice = False
         self.state = ConnectionFlowState.set_guild_voice_state
-        if move is not None and (move is not self._followed or self._channel_is_gone):
+        if move is not None and move is not self._followed:
             # Our leave may have gone out after the request of a move_to() that still waits, and this join would undo that.
             # But only once: Discord ignores it if we can't enter the channel, and we would stay out of voice. If Discord has
-            # answered, that's our own channel by now. Without a channel of our own, there's nowhere else to go.
+            # answered, that's our own channel by now.
             channel = Object(self._moves[move])
 
         def written() -> None:
@@ -1411,5 +1399,4 @@ class VoiceConnectionState:
             channel = copy.copy(self.voice_client.channel)
             channel.id = channel_id
         self.voice_client.channel = channel  # type: ignore
-        self._channel_is_gone = False
         self._wake_waiters()
