@@ -1458,12 +1458,14 @@ class Cooldowns:
 
     With api 'ext' the cooldown is one of ext.commands, and messages and slash commands take turns. With 'app' it is one
     of app_commands.checks. If `per` is None, the decorator is the one for dynamic cooldowns, and the factory returns
-    what the walk chose for the message. `above` puts the decorator of ext.commands above the command decorator.
+    what the walk chose for the message. `above` puts the decorator of ext.commands above the command decorator. With
+    `hybrid` the command of app_commands is the slash half of a hybrid command, and an update builds a new half.
     With `everybody`, all users of ext.commands share a cooldown. The library does not keep that one in the cache.
     """
 
-    def __init__(self, api, instances, keys, rate, per, *, above=False, everybody=False, tick=20.0):
+    def __init__(self, api, instances, keys, rate, per, *, above=False, everybody=False, hybrid=False, tick=20.0):
         self.tick = tick  # seconds
+        self.hybrid = hybrid
         self.api, self.rate, self.per, self.above = api, rate, per, above
         self.type = commands.BucketType.default if everybody else commands.BucketType.user
         self.uses = tuple(itertools.product(range(instances), range(keys)))
@@ -1505,6 +1507,8 @@ class Cooldowns:
         return app
 
     def _failed(self, error):
+        if isinstance(error, commands.HybridCommandError):
+            error = error.original
         if isinstance(error, (commands.CommandOnCooldown, app_commands.CommandOnCooldown)):
             self._decide(Decision(False, describe(error)))
         else:
@@ -1567,6 +1571,8 @@ class Cooldowns:
 
             def decorate(work):
                 work = limiter(app_commands.check(lambda interaction: stop('sent', interaction))(work))
+                if self.hybrid:
+                    return commands.hybrid_command(name='work')(work)
                 return app_commands.command(name='work', description='...')(work)
 
         class Limited(commands.Cog):
@@ -1685,6 +1691,15 @@ class Cooldowns:
         if self.api == 'ext':
             for command in self.commands:
                 command.update(help='new')
+        elif self.hybrid:
+            for bot in self.bots:
+                # The tree gets a new slash half together with the cog
+                cog = finish(bot.remove_cog('Limited'))
+                [command] = cog.get_commands()
+                command.update(with_app_command=False)
+                command.update(with_app_command=True)
+                finish(bot.add_cog(cog))
+            self.commands = [bot.tree.get_command('work') for bot in self.bots]
 
     # What the library's state is
 
@@ -1698,7 +1713,7 @@ class Cooldowns:
         # A decorator has state of its own too, for commands outside of cogs
         cells = dict(zip(predicate.__code__.co_freevars, predicate.__closure__))
         shared = cells['get_bucket'].cell_contents.__kwdefaults__['mapping']
-        mine = command._cooldowns.get(predicate, {})
+        mine = (command._cooldowns or {}).get(predicate, {})
         if mine and shared:
             raise Mismatch('the cooldown is in two places')
         return mine or shared
@@ -1954,7 +1969,8 @@ class CooldownTour:
         """The errors that the user hears about, other than that of a cooldown."""
         if ask.kind == 'error':
             return [(app_commands.AppCommandError if self.world.api == 'app' else commands.CommandError,)]
-        return FAILED_CHECKS[self.world.api, ask.kind] if ask.kind in ('false', 'crash') else []
+        api = 'ext' if self.world.hybrid else self.world.api
+        return FAILED_CHECKS[api, ask.kind] if ask.kind in ('false', 'crash') else []
 
     def arrive(self, number):
         """What is done once in each state."""
@@ -2066,5 +2082,5 @@ def small_walks() -> List[Walk]:
     walks += [Walk('cooldown-fixed', part, fixed if part == 3 else {}) for part in range(4)]
     walks.append(Walk('cooldown-fixed', 1, {'fixed': True}))
     walks += [Walk('cooldown-keys', 0, {}), Walk('cooldown-dynamic', 0, {}), Walk('cooldown-dynamic', 1, {'above': True})]
-    walks.append(Walk('cooldown-three', 0, {}))
+    walks += [Walk('cooldown-three', 0, {}), Walk('cooldown-fixed', 0, {'hybrid': True})]
     return walks

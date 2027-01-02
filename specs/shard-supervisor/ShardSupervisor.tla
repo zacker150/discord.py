@@ -29,6 +29,8 @@ CONSTANTS
     Changers,     \* Tasks that each call change_presence() once.
     Fixed         \* The names of the bugs that are fixed.
 
+ASSUME Cardinality(Changers) <= 2     \* For Arrives.
+
 VARIABLES
     cur,          \* The current opening of the client. clear() starts the next.
     sup,          \* For each opening, the task running connect().
@@ -48,10 +50,11 @@ VARIABLES
     told,         \* For each opening, how many shards its connect() launches.
     changer,      \* The tasks in change_presence().
     shown,        \* The last presence that Discord got from each shard.
-    cached        \* The one that guild.me has in the guilds of each shard.
+    cached,       \* The one that guild.me has in the guilds of each shard.
+    newest        \* The last task in change_presence() that wrote to each shard.
 
 \* What only change_presence(), a new session and clear() change.
-presence == <<changer, shown, cached>>
+presence == <<changer, shown, cached, newest>>
 \* Everything that launching, reconnecting and closing leave alone.
 extra == <<count, told, presence>>
 
@@ -149,14 +152,20 @@ CloseRunning == Closes(cur)
 SupSees(g) == IF Is("OldOpeningSurvives") THEN closing[g] # "no" ELSE ClientClosed
 ShardSees(o) == IF Is("OldShardSurvives") THEN closing[Gen(o)] # "no" ELSE ClientClosed
 
+\* `at` is where the presence is that was written to the socket `sid`.
+ChangeNone == [pc |-> "idle", todo |-> <<>>, sent |-> {}, at |-> "", sid |-> 0]
+ChangeDone == [ChangeNone EXCEPT !.pc = "done"]
+WroteTo(c, o) == changer[c].pc = "sent" /\ Head(changer[c].todo) = o
+
 Init ==
     /\ cur = 1
     /\ count = IF Auto THEN 0 ELSE N
     /\ told = [g \in Gens |-> IF g = 1 THEN count ELSE 0]
     /\ sup = [g \in Gens |-> IF g = 1 THEN SupStarts(1, count) ELSE SupNone]
-    /\ changer = [c \in Changers |-> [pc |-> "idle", todo |-> <<>>, sent |-> {}]]
+    /\ changer = [c \in Changers |-> ChangeNone]
     /\ shown = [i \in 1..N |-> "first"]
     /\ cached = [i \in 1..N |-> "first"]
+    /\ newest = [o \in Objs |-> "first"]
     /\ ws = [o \in Objs |-> 0]
     /\ sock = [o \in Objs |-> [i \in Socks |-> "closed"]]
     /\ conn = [o \in Objs |-> NewConn("identify")]
@@ -181,7 +190,8 @@ FreeSocks(o) == {i \in Socks : /\ sock[o][i] = "closed"
                                /\ \A w \in Slots : work[o][w].sid # i
                                /\ \A g \in Gens : \A q \in 1..Len(queue[g]) :
                                      queue[g][q].shard = o => queue[g][q].sid # i
-                               /\ \A g \in Gens : ~(sup[g].shard = o /\ sup[g].sid = i)}
+                               /\ \A g \in Gens : ~(sup[g].shard = o /\ sup[g].sid = i)
+                               /\ \A c \in Changers : WroteTo(c, o) => changer[c].sid # i}
 FreeSlots(o) == {w \in Slots : work[o][w].pc = "none"}
 Min(S) == CHOOSE x \in S : \A y \in S : x <= y
 
@@ -330,11 +340,16 @@ LaunchRetries(g) ==
 
 InAttempt(a, o) == CallerPc(a) = "attempt" /\ CallerShard(a) = o
 
+\* A send that Discord has got returns within a round of the event loop. A new
+\* connection takes longer than that.
+SendsReturned(o) == \A c \in Changers : WroteTo(c, o) => changer[c].at # "arrived"
+
 \* The socket is open, and `self.ws` is replaced whatever it was.
 AttemptOk(a, o) ==
     LET i == Min(FreeSocks(o))
         w == Min(FreeSlots(o))
     IN  /\ InAttempt(a, o)
+        /\ SendsReturned(o)
         /\ ~HttpClosed(CallerNet(a))
         /\ ~(Dial(a) = "url" /\ Id(o) \in DeadHosts)
         /\ IF ShardSees(o) /\ Is("SocketOpenedDuringClose")
@@ -451,7 +466,7 @@ LogsIn(o) ==
        ELSE /\ shown' = [shown EXCEPT ![Id(o)] = "first"]
             /\ cached' = [cached EXCEPT ![Id(o)] = "first"]
     /\ UNCHANGED <<cur, sup, ws, sock, task, work, queue, want, user, lock,
-                   closing, closer, cancelled, count, told, changer>>
+                   closing, closer, cancelled, count, told, changer, newest>>
 
 (***************************************************************************)
 (* The connection fails: poll_event() raises.                              *)
@@ -856,6 +871,7 @@ Reopens ==
     IN  /\ closing[cur] # "no"
         /\ Is("ClearDuringClose") => ~CloseRunning
         /\ cur < Openings
+        /\ \A o \in Objs : SendsReturned(o)
         /\ cur' = cur + 1
         /\ told' = [told EXCEPT ![cur + 1] = count]
         /\ shown' = [i \in 1..N |-> "first"]
@@ -865,7 +881,7 @@ Reopens ==
         /\ queue' = IF over THEN [queue EXCEPT ![cur] = <<>>] ELSE queue
         /\ conn' = IF over THEN [o \in Objs |-> NewConn("identify")] ELSE conn
         /\ UNCHANGED <<ws, sock, task, work, want, user, lock, closing, closer,
-                       cancelled, count, changer>>
+                       cancelled, count, changer, newest>>
 
 -----------------------------------------------------------------------------
 (* AutoShardedClient.change_presence() *)
@@ -880,34 +896,76 @@ ChangeStarts(c) ==
           /\ changer' = [changer EXCEPT ![c].pc = "send",
                             ![c].todo = SelectSeq([i \in 1..N |-> First(cur) + i - 1], LAMBDA o : ws[o] # 0)]
     /\ UNCHANGED <<cur, sup, ws, sock, conn, task, work, queue, want, user, lock,
-                   closing, closer, cancelled, count, told, shown, cached>>
+                   closing, closer, cancelled, count, told, shown, cached, newest>>
 
 \* `guild.me` in the guilds of these shards. As written, in one go at the end.
 Caches(c, ids) == cached' = [i \in 1..N |-> IF i \in ids THEN c ELSE cached[i]]
-ChangeOver(c) == changer' = [changer EXCEPT ![c] = [pc |-> "done", todo |-> <<>>, sent |-> {}]]
+\* Nobody asks for it any more. Forgetting it saves TLC a lot of states.
+Forgotten(c, o) == newest' = [newest EXCEPT ![o] = IF \E d \in Changers \ {c} : WroteTo(d, o) THEN @ ELSE "first"]
+\* The send failed, so the one before it is the last one again.
+Failed(c, o) == newest' = [newest EXCEPT ![o] = IF @ = c /\ \E d \in Changers \ {c} : WroteTo(d, o)
+                                               THEN CHOOSE d \in Changers \ {c} : WroteTo(d, o) ELSE @]
+ChangeOver(c) == changer' = [changer EXCEPT ![c] = ChangeDone]
 
-\* Discord got the presence of the next shard.
-ChangeSent(c) ==
+\* The send has its turn: the presence of the next shard goes to the socket.
+\* Either Discord gets it at once, or it is "stuck" behind others because the
+\* network is slow.
+ChangeWrites(c, at) ==
     LET o == Head(changer[c].todo)
-        sent == changer[c].sent \cup {Id(o)}
-        last == Len(changer[c].todo) = 1
     IN  /\ changer[c].pc = "send"
         /\ sock[o][ws[o]] = "open" /\ conn[o].logged
+        /\ at = "arrived" => \A d \in Changers : WroteTo(d, o) /\ changer[d].sid = ws[o] => changer[d].at # "stuck"
+        /\ changer' = [changer EXCEPT ![c].pc = "sent", ![c].at = at, ![c].sid = ws[o]]
+        /\ newest' = [newest EXCEPT ![o] = c]
+        /\ shown' = IF at = "arrived" THEN [shown EXCEPT ![Id(o)] = c] ELSE shown
+        /\ UNCHANGED <<cur, sup, ws, sock, conn, task, work, queue, want, user, lock,
+                       closing, closer, cancelled, count, told, cached>>
+
+\* Discord gets it later, in the order of writing.
+Arrives(c) ==
+    LET o == Head(changer[c].todo)
+    IN  /\ changer[c].pc = "sent" /\ changer[c].at = "stuck"
+        /\ sock[o][changer[c].sid] = "open"
+        /\ newest[o] = c => \A d \in Changers \ {c} :
+                             WroteTo(d, o) /\ changer[d].sid = changer[c].sid => changer[d].at # "stuck"
+        /\ changer' = [changer EXCEPT ![c].at = "arrived"]
         /\ shown' = [shown EXCEPT ![Id(o)] = c]
-        /\ IF Is("LatePresence") THEN Caches(c, {Id(o)})
+        /\ UNCHANGED <<cur, sup, ws, sock, conn, task, work, queue, want, user, lock,
+                       closing, closer, cancelled, count, told, cached, newest>>
+
+\* `await socket.send_str()` came back. aiohttp waits there now and then until
+\* its buffer is empty, and a later send need not do so. If the connection was
+\* closed meanwhile, it can come back without an error, long after that.
+ChangeReturns(c) ==
+    LET o == Head(changer[c].todo)
+        mine == ws[o] = changer[c].sid /\ Gen(o) = cur
+        sent == changer[c].sent \cup {Id(o)}
+        last == Len(changer[c].todo) = 1
+        \* A later one that is still being sent can fail, and then this is the last one.
+        skip == \/ Is("OvertakenPresence") /\ mine /\ newest[o] # c /\ ~WroteTo(newest[o], o)
+                \/ Is("PresenceOfOldConnection") /\ ~mine
+    IN  /\ changer[c].pc = "sent"
+        /\ changer[c].at = "arrived" \/ ~mine
+        /\ IF Is("LatePresence") THEN IF skip THEN UNCHANGED cached ELSE Caches(c, {Id(o)})
            ELSE IF last THEN Caches(c, sent) ELSE UNCHANGED cached
         /\ IF last THEN ChangeOver(c)
-           ELSE changer' = [changer EXCEPT ![c].todo = Tail(@),
-                                           ![c].sent = IF Is("LatePresence") THEN @ ELSE sent]
+           ELSE changer' = [changer EXCEPT ![c] = [ChangeNone EXCEPT !.pc = "send", !.todo = Tail(changer[c].todo),
+                                                     !.sent = IF Is("LatePresence") THEN @ ELSE sent]]
+        /\ Forgotten(c, o)
         /\ UNCHANGED <<cur, sup, ws, sock, conn, task, work, queue, want, user, lock,
-                       closing, closer, cancelled, count, told>>
+                       closing, closer, cancelled, count, told, shown>>
 
-\* The shard is down, or the caller is cancelled. As written, the shards before
-\* it are still written down, whatever happened to the client meanwhile.
+\* The shard is down, or the caller is cancelled before the presence is written.
+\* As written, the shards before it are still written down, whatever happened to
+\* the client meanwhile.
 ChangeStops(c) ==
-    /\ changer[c].pc = "send"
+    /\ \/ changer[c].pc = "send"
+       \/ changer[c].pc = "sent" /\ changer[c].at = "stuck"
+          /\ sock[Head(changer[c].todo)][changer[c].sid] # "open"
     /\ IF Is("LatePresence") THEN UNCHANGED cached ELSE Caches(c, changer[c].sent)
     /\ ChangeOver(c)
+    /\ LET o == Head(changer[c].todo) IN
+       IF changer[c].pc = "sent" /\ \E d \in Changers \ {c} : WroteTo(d, o) THEN Failed(c, o) ELSE Forgotten(c, o)
     /\ UNCHANGED <<cur, sup, ws, sock, conn, task, work, queue, want, user, lock,
                    closing, closer, cancelled, count, told, shown>>
 
@@ -940,7 +998,9 @@ Next ==
     \/ \E g \in Gens : SupStep(g)
     \/ \E u \in Users : UserStep(u)
     \/ \E o \in Objs : LogsIn(o)
-    \/ \E c \in Changers : ChangeStarts(c) \/ ChangeSent(c) \/ ChangeStops(c)
+    \/ \E c \in Changers :
+          \/ ChangeStarts(c) \/ ChangeWrites(c, "arrived") \/ ChangeWrites(c, "stuck") \/ Arrives(c)
+          \/ ChangeReturns(c) \/ ChangeStops(c)
     \/ CloseStep \/ Reopens
     \/ /\ \/ \E g \in Gens : SupLocks(g) \/ CancelConnect(g)
           \/ \E u \in Users :
@@ -1044,9 +1104,13 @@ TypeOK ==
     /\ cancelled \in {0} \cup Gens
     /\ count \in 0..N
     /\ told \in [Gens -> 0..N]
-    /\ \A c \in Changers : changer[c].pc \in {"idle", "send", "done"} /\ changer[c].sent \subseteq 1..N
+    /\ \A c \in Changers : /\ changer[c].pc \in {"idle", "send", "sent", "done"}
+                            /\ changer[c].sent \subseteq 1..N
+                            /\ changer[c].at \in {"", "arrived", "stuck"}
+                            /\ changer[c].sid \in {0} \cup Socks
     /\ shown \in [1..N -> {"first"} \cup Changers]
     /\ cached \in [1..N -> {"first"} \cup Changers]
+    /\ newest \in [Objs -> {"first"} \cup Changers]
 
 \* The bounds never get in the way: there is always a free id and slot.
 BoundsAreEnough == \A o \in Objs : FreeSocks(o) # {} /\ FreeSlots(o) # {}
@@ -1124,7 +1188,7 @@ CountIsLaunched == told[cur] # 0 => count = told[cur]
 CountCanChange == count = 0 \/ \E g \in Gens : sup[g].pc = "discover"
 
 \* Once nobody is changing the presence, `guild.me` shows what Discord has.
-PresenceIsCurrent == (\A c \in Changers : changer[c].pc # "send") => cached = shown
+PresenceIsCurrent == (\A c \in Changers : changer[c].pc \in {"idle", "done"}) => cached = shown
 
 Quiet(g) == /\ sup[g].pc = "done"
             /\ \A u \in Users : user[u].pc \in {"idle", "done"}

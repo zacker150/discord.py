@@ -3495,6 +3495,91 @@ async def test_updated_hybrid_group_that_is_added_again_keeps_the_cooldown_of_it
     assert bot.order == [1]
 
 
+@pytest.mark.parametrize(
+    'name, off, on',
+    [
+        ('hybrid', {'with_app_command': False}, {'with_app_command': True}),
+        ('bridge main', {'with_app_command': False}, {'with_app_command': True}),
+        ('bridge main', {'fallback': None}, {'fallback': 'main'}),
+    ],
+)
+@pytest.mark.asyncio
+async def test_new_slash_half_has_the_cooldown_of_its_cog(name, off, on):
+    """Command.update can take the slash half of a hybrid command away, and build a new one."""
+
+    async def add(cog):
+        bot = await FakeBot.create()
+        command = getattr(cog, name.split()[0])
+        command.update(**off)
+        command.update(**on)
+        await bot.add_cog(cog)
+        return bot
+
+    cog = AppLimited()
+    bot = await FakeBot.create()
+    await bot.add_cog(cog)
+    await invoke(bot, 'slash', name, 1)
+    await bot.remove_cog('AppLimited')
+    # The cog remembers who used the command
+    again = await add(cog)
+    await invoke(again, 'slash', name, 1)
+    await invoke(again, 'slash', name, 2)
+    assert bot.order == again.order == [name]
+    # Another cog has nothing to do with that, and neither have commands without a cog
+    other = await add(AppLimited())
+    await invoke(other, 'slash', name, 1)
+    await invoke(other, 'slash', name, 1)
+    assert other.order == [name]
+
+
+@pytest.mark.parametrize('name', ['hybrid', 'bridge main'])
+@pytest.mark.asyncio
+async def test_new_slash_half_has_the_cooldown_of_its_cog_while_the_cog_stays(name):
+    bot = await FakeBot.create()
+    await bot.add_cog(cog := AppLimited())
+    command = getattr(cog, name.split()[0])
+    await invoke(bot, 'slash', name, 1)
+    bot.remove_command(command.name)
+    command.update(with_app_command=False)
+    command.update(with_app_command=True)
+    bot.add_command(command)
+    for user in (1, 2, 2):
+        await invoke(bot, 'slash', name, user)
+    assert bot.order == [name, name]
+
+
+@pytest.mark.asyncio
+async def test_new_fallback_has_the_cooldown_of_its_cog():
+    class Cog(commands.Cog):
+        @commands.hybrid_group()
+        @app_commands.checks.cooldown(1, 60)
+        async def work(self, ctx):
+            await use(ctx.interaction)
+
+    bots = [await FakeBot.create() for _ in range(2)]
+    for bot in bots:
+        cog = Cog()
+        cog.work.update(fallback='run')
+        await bot.add_cog(cog)
+        for user in (1, 1):
+            await invoke(bot, 'slash', 'work run', user)
+    assert [bot.order for bot in bots] == [['work run']] * 2
+
+
+def test_hybrid_command_that_gets_another_cog_has_its_cooldowns():
+    @commands.hybrid_command()
+    @limited
+    async def work(ctx): ...
+
+    assert work.app_command._cooldowns is None
+    for cog in (commands.Cog(), commands.Cog()):
+        work.cog = cog
+        assert work.app_command.binding is cog
+        assert work.app_command._cooldowns is cog.__discord_app_commands_cooldowns__
+    work.cog = None
+    assert work.app_command._cooldowns is None
+
+
 @pytest.mark.asyncio
 async def test_app_command_cooldown_is_shared_outside_of_cogs():
     bot = await FakeBot.create()

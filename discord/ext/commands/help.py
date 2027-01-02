@@ -28,6 +28,7 @@ import itertools
 import copy
 import functools
 import re
+import weakref
 
 from typing import (
     TYPE_CHECKING,
@@ -46,6 +47,8 @@ from typing import (
 )
 
 import discord.utils
+from discord.app_commands import AppCommandError
+from discord.app_commands.checks import _ignore_cooldowns
 
 from .core import Group, Command, get_signature_parameters
 from .errors import CommandError
@@ -252,15 +255,24 @@ def _not_overridden(f: FuncT) -> FuncT:
 class _HelpUse:
     """What belongs to one use of a help command. Uses can overlap, and share the command."""
 
-    __slots__ = ('command', 'ctx', 'cog', 'help_command')
+    __slots__ = ('command', 'ctx', 'cog', '_help_command')
 
     def __init__(self, command: _HelpCommandImpl, ctx: Context[Any]) -> None:
         self.command: _HelpCommandImpl = command
-        self.ctx: Context[Any] = ctx
+        # The context has this object
+        self.ctx: weakref.ref[Context[Any]] = weakref.ref(ctx)
         # The help command can enter and leave cogs during a use
         self.cog: Optional[Cog] = command.cog
-        self.help_command: HelpCommand = command._original.copy()
-        self.help_command.context = ctx
+        self._help_command: Optional[HelpCommand] = None
+
+    @property
+    def help_command(self) -> HelpCommand:
+        # Made when it is needed first, since a use that is refused mostly needs none. This runs code of the user
+        if self._help_command is None:
+            help_command = self.command._original.copy()
+            help_command.context = self.ctx()  # type: ignore # whoever asks for this has the context
+            self._help_command = help_command
+        return self._help_command
 
 
 class _HelpCommandImpl(Command):
@@ -292,7 +304,7 @@ class _HelpCommandImpl(Command):
     def _find_use(self, ctx: Context[Any]) -> Optional[_HelpUse]:
         use = ctx._help_use
         # It is for another context if this one was copied
-        return use if use is not None and use.command is self and use.ctx is ctx else None
+        return use if use is not None and use.command is self and use.ctx() is ctx else None
 
     def _get_use(self, ctx: Context[Any]) -> _HelpUse:
         return self._find_use(ctx) or self._start_use(ctx)
@@ -326,6 +338,11 @@ class _HelpCommandImpl(Command):
             # The callback doesn't take the cog. Others can use the command meanwhile, so it has to stay in the cog
             if ctx.args[0] is not ctx:
                 del ctx.args[0]
+
+    async def dispatch_error(self, ctx: Context[BotT], error: CommandError, /) -> None:
+        # A use that was refused before prepare belongs to a cog from here on, also for the handler of the bot
+        self._get_use(ctx)
+        await super().dispatch_error(ctx, error)
 
     async def _on_help_command_error(self, *args: Any) -> None:
         # The cog comes first if there is one. That can change during a use
@@ -463,15 +480,14 @@ class HelpCommand:
         self._checks_of_attrs = new
         bot.add_command(self._command_impl)
 
-    def _unregister(self, bot: BotBase) -> bool:
-        """Returns whether the bot had the command. Somebody can have removed it, and given its name to another one."""
+    def _unregister(self, bot: BotBase) -> List[str]:
+        """Returns the names that the bot had the command under. Somebody can have removed it, and given its name to another one."""
         command = self._command_impl
         # Not command.name, which Command.update can have changed. The name comes before the aliases
-        name = next((name for name, other in bot.all_commands.items() if other is command), None)
-        if name is None:
-            return False
-        bot.remove_command(name)
-        return True
+        names = [name for name, other in bot.all_commands.items() if other is command]
+        if names:
+            bot.remove_command(names[0])
+        return names
 
     def add_check(self, func: UserCheck[Context[Any]], /) -> None:
         """
@@ -698,7 +714,7 @@ class HelpCommand:
         Returns a filtered list of commands and optionally sorts them.
 
         This takes into account the :attr:`verify_checks` and :attr:`show_hidden`
-        attributes.
+        attributes. Cooldowns don't matter, and this doesn't use them up.
 
         .. versionchanged:: 2.0
 
@@ -737,9 +753,11 @@ class HelpCommand:
 
         # if we're here then we need to check every command if it can run
         async def predicate(cmd: Command[Any, ..., Any]) -> bool:
+            # With a slash command, the checks are also those of app_commands. Cooldowns are among them, unlike in ext.commands
             try:
-                return await cmd.can_run(self.context)
-            except CommandError:
+                with _ignore_cooldowns():
+                    return await cmd.can_run(self.context)
+            except (CommandError, AppCommandError):
                 return False
 
         ret = []

@@ -149,7 +149,7 @@ class AsyncWebhookAdapter:
         sleep = asyncio.sleep if opening is None else opening.sleep
         if opening is not None and opening.is_closed:
             raise _ClientClosed(
-                opening, 'Session is closed. The client was closed after this webhook or interaction was created'
+                'Session is closed. The client was closed, and this webhook or interaction cannot be used after that'
             )
 
         headers: Dict[str, str] = {}
@@ -1260,8 +1260,9 @@ class Webhook(BaseWebhook):
     @staticmethod
     def _session_of(client: Client) -> aiohttp.ClientSession:
         session = client.http._HTTPClient__session  # type: ignore
-        if session is MISSING:
-            client.http._opening.check()  # After Client.close and Client.clear
+        if session is MISSING and client.http._opening.is_closed:
+            # After Client.close and Client.clear
+            raise _ClientClosed('Session is closed. The client was closed and is not logged in')
         return session
 
     @classmethod

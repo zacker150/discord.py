@@ -13,6 +13,7 @@ import io
 import logging
 import sys
 import time
+import weakref
 from contextlib import asynccontextmanager
 from typing import Any, Iterable
 from unittest.mock import AsyncMock, Mock, patch
@@ -21,14 +22,14 @@ import aiohttp
 import pytest
 
 import discord
-from discord.ext import commands, tasks
+from discord.ext import commands
 from discord.http import _Opening, _openings
 from discord.webhook.async_ import AsyncWebhookAdapter, async_context
 from cached_edits_world import World as EditedWorld
 from fakes import clock
 from fakes.http import Fault, Rest
 
-from fake_views import APP, CHANNEL, COMMAND, GUILD, Clicks, Form, World, on_fake_clock, settle
+from fake_views import APP, CHANNEL, Clicks, World, on_fake_clock, settle
 from test_http_ratelimit import (
     EPOCH,
     Server,
@@ -633,337 +634,35 @@ async def test_request_that_is_on_its_way_when_the_client_is_closed(d):
     assert not isinstance(error.value, asyncio.TimeoutError)
 
 
-# -- what the log says about the bot's own handlers, which the bot doesn't handle itself
+# -- the bot's own handlers
 
 
-class HandlersBot(commands.Bot):
-    """Each of its handlers calls `work`."""
-
-    def __init__(self) -> None:
-        super().__init__('!', intents=discord.Intents(guilds=True, guild_messages=True), guild_ready_timeout=0)
-        self.work: Any = None
-
-        @self.event
-        async def on_something():
-            await self.work()
-
-        @self.command()
-        async def text(ctx):
-            await self.work()
-
-        @self.command()
-        async def convert(ctx, x: WorkConverter): ...
-
-        @self.hybrid_command(name='x', description='x')
-        async def hybrid(ctx):
-            await self.work()
-
-
-class WorkConverter(commands.Converter):
-    async def convert(self, ctx, argument):
-        await ctx.bot.work()
-
-
-class WorkView(discord.ui.View):
-    @discord.ui.button(custom_id='ok')
-    async def ok(self, interaction, button):
-        await interaction.client.work()
-
-
-class WorkModal(Form):
-    async def on_submit(self, interaction):
-        await interaction.client.work()
-
-
-class WorkItem(discord.ui.DynamicItem[discord.ui.Button], template='work'):
-    def __init__(self, item):
-        super().__init__(item)
-
-    @classmethod
-    async def from_custom_id(cls, interaction, item, match):
-        return cls(item)
-
-    async def callback(self, interaction):
-        await interaction.client.work()
-
-
-class SlowWorkItem(WorkItem, template='slow'):
-    @classmethod
-    async def from_custom_id(cls, interaction, item, match):
-        await interaction.client.work()
-
-
-async def event(d):
-    d.client.dispatch('something')
-
-
-def text_command(name):
-    async def begin(d):
-        message = await d.channel.send(name)
-        message.author = discord.Object(1)  # a bot ignores its own commands
-        context = await d.client.get_context(message)
-        d.invoking = asyncio.create_task(d.client.invoke(context))
-
-    return begin
-
-
-async def hybrid_command(d):
-    await d.command()
-
-
-async def slash_command_alone(d):
-    d.client.tree.clear_commands(guild=None)
-
-    @d.client.tree.command(name='x', description='x')
-    async def slash(interaction):
-        await d.client.work()
-
-    await d.command()
-
-
-async def autocomplete(d):
-    d.client.tree.clear_commands(guild=None)
-
-    @d.client.tree.command(name='x', description='x')
-    async def slash(interaction, text: str): ...
-
-    @slash.autocomplete('text')
-    async def complete(interaction, current):
-        await d.client.work()
-
-    data = {**COMMAND, 'options': [{'name': 'text', 'type': 3, 'value': 'a', 'focused': True}]}
-    await d.interact(d.api.deliver(time.time, kind=4, data=data, guild_id=GUILD, channel_id=CHANNEL))
-
-
-async def cog_unload(d):
-    class Leaving(commands.Cog):
-        async def cog_unload(self):
-            await d.client.work()
-
-    await d.client.add_cog(Leaving())
-    d.removing = asyncio.create_task(d.client.remove_cog('Leaving'))
-
-
-async def error_handler_of_the_tree(d):
-    async def on_error(interaction, error):
-        await d.client.work()
-
-    d.client.tree.clear_commands(guild=None)
-    d.client.tree.error(on_error)
-    await d.command()
-
-
-async def check_of_the_tree(d):
-    async def check(interaction):
-        try:
-            await d.client.work()
-        except (RuntimeError, ValueError) as error:
-            raise discord.app_commands.AppCommandError from error
-
-    d.client.tree.clear_commands(guild=None)
-    d.client.tree.interaction_check = check
-    await d.command()
-
-
-async def button(d):
-    message = await d.send(WorkView())
-    await d.click(message.id)
-
-
-async def modal(d):
-    d.client.tree.clear_commands(guild=None)
-    d.client.tree.command(name='x', description='x')(slash_command)  # the test answers it with the modal
-    await d.send_modal(WorkModal())
-    await d.submit()
-
-
-async def error_handler_of_a_view(d):
-    async def on_error(interaction, error, item):
-        await d.client.work()
-
-    view = WorkView()
-    view.ok.callback = None
-    view.on_error = on_error
-    message = await d.send(view)
-    await d.click(message.id)
-
-
-async def error_handler_of_a_modal(d):
-    async def on_error(interaction, error):
-        await d.client.work()
-
-    d.client.tree.clear_commands(guild=None)
-    d.client.tree.command(name='x', description='x')(slash_command)
-    modal = WorkModal()
-    modal.on_submit = None
-    modal.on_error = on_error
-    await d.send_modal(modal)
-    await d.submit()
-
-
-def dynamic_item(cls, custom_id):
-    async def begin(d):
-        d.client.add_dynamic_items(cls)
-        view = discord.ui.View(timeout=None)
-        view.add_item(discord.ui.Button(label='x', custom_id=custom_id))
-        message = await d.send(view)
-        view.stop()
-        await d.click(message.id, custom_id)
-
-    return begin
-
-
-async def view_timeout(d):
-    view = Clicks('ok', timeout=1)
-    view.on_timeout = d.client.work
-    await d.send(view)
-    await asyncio.sleep(1.1)
-
-
-async def loop(d):
-    @tasks.loop(seconds=1)
-    async def looping():
-        await d.client.work()
-
-    looping.start()
-
-
-async def loop_that_retries(d):
-    @tasks.loop(seconds=1)
-    async def looping():
-        await d.client.work()
-
-    looping.add_exception_type(RuntimeError, ValueError)
-    looping.start()
-
-
-HANDLERS = {
-    'event': event,
-    'text command': text_command('!text'),
-    'converter': text_command('!convert x'),
-    'hybrid command': hybrid_command,
-    'slash command': slash_command_alone,
-    'error handler of the tree': error_handler_of_the_tree,
-    'check of the tree': check_of_the_tree,
-    'autocomplete': autocomplete,
-    'cog_unload': cog_unload,
-    'button': button,
-    'error handler of a view': error_handler_of_a_view,
-    'modal': modal,
-    'error handler of a modal': error_handler_of_a_modal,
-    'dynamic item': dynamic_item(WorkItem, 'work'),
-    'dynamic item that is not ready': dynamic_item(SlowWorkItem, 'slow'),
-    'timeout of a view': view_timeout,
-    'tasks.loop': loop,
-    'tasks.loop that tries again': loop_that_retries,
-}
-
-
-@contextlib.contextmanager
-def log():
-    """What the library and asyncio log about errors: the levels."""
-    levels = []
-    handler = logging.Handler(logging.DEBUG)
-    handler.emit = lambda record: levels.append(record.levelname) if record.exc_info else None
-    loggers = logging.getLogger('discord'), logging.getLogger('asyncio')
-    before = [logger.level for logger in loggers]
-    gc.collect()
-    for logger in loggers:
-        logger.addHandler(handler)
-        logger.setLevel(logging.DEBUG)
-    try:
-        yield levels
-        gc.collect()  # asyncio logs the error of a task when it is freed
-    finally:
-        for logger, level in zip(loggers, before):
-            logger.removeHandler(handler)
-            logger.setLevel(level)
-
-
-LEVELS = {'the client is closed': 'DEBUG', 'the client was started again': 'ERROR', 'the error is another one': 'ERROR'}
-
-
-@pytest.mark.parametrize('case, level', LEVELS.items(), ids=LEVELS)
-@pytest.mark.parametrize('begin', HANDLERS.values(), ids=HANDLERS)
-def test_log_about_a_handler(begin, case, level):
-    """Every handler that waits for a request while the client is closed gets an error, which is not worth a line."""
-
-    async def main():
-        bot = HandlersBot()
-        async with World(bot).running() as d:
-            waits, restarted = asyncio.Event(), asyncio.Event()
-
-            async def work():
-                waits.set()
-                if case == 'the error is another one':
-                    raise ValueError
-                tell_to_wait(d.rest, 50, *MESSAGES)
-                try:
-                    await d.channel.send('x')
-                finally:
-                    if case == 'the client was started again':
-                        await restarted.wait()
-
-            bot.work = work
-            before = asyncio.all_tasks()
-            await begin(d)
-            await asyncio.wait_for(waits.wait(), 1000)
-            await settle()
-            if case == 'the client is closed':
-                await bot.close()
-            elif case == 'the client was started again':
-                await start_again(d)
-                restarted.set()
-            await settle()
-            for task in asyncio.all_tasks() - before:
-                if task.get_coro().__qualname__ == 'Loop._loop':
-                    task.cancel()  # the one that tries again
-            await settle()
-
-    with log() as levels:
-        try:
-            clock.run(main(), patch_datetime=True)
-        except AssertionError as error:
-            # The loop of the fakes raises what asyncio would log
-            assert 'never retrieved' in str(error)
-            levels.append('ERROR')
-    assert set(levels) == {level}
-
-
-@pytest.mark.parametrize('begin', [event, text_command('!text'), slash_command_alone], ids=['event', 'text', 'slash'])
-def test_own_error_handler_of_a_bot_that_is_closed(begin):
-    """It gets the error as always."""
+@pytest.mark.parametrize('handled', [False, True])
+def test_event_that_waits_while_the_client_is_closed(handled, caplog):
+    """The error gets to the error handler of the bot. Without one, the library logs it once."""
     got = []
 
-    class OwnBot(HandlersBot):
+    class Bot(discord.Client):
+        async def on_something(self, channel):
+            await channel.send('x')
+
+    class HandlingBot(Bot):
         async def on_error(self, event_method, *args, **kwargs):
             got.append(sys.exc_info()[1])
 
-        async def on_command_error(self, context, exception):
-            got.append(exception.__cause__)
-
     async def main():
-        bot = OwnBot()
-
-        async def on_error(interaction, error):
-            got.append(error.__cause__)
-
-        bot.tree.error(on_error)
+        intents = discord.Intents(guilds=True, guild_messages=True)
+        bot = (HandlingBot if handled else Bot)(intents=intents, guild_ready_timeout=0)
         async with World(bot).running() as d:
-
-            async def work():
-                tell_to_wait(d.rest, 50, *MESSAGES)
-                await d.channel.send('x')
-
-            bot.work = work
-            await begin(d)
+            tell_to_wait(d.rest, 50, *MESSAGES)
+            bot.dispatch('something', d.channel)
             await settle()
             await bot.close()
-            await settle()
 
-    with log() as levels:
-        clock.run(main(), patch_datetime=True)
-    assert [str(error)[: len(CLOSED)] for error in got] == [CLOSED] and not levels
+    clock.run(main(), patch_datetime=True)
+    logged = [record.exc_info[1] for record in caplog.records if record.levelno >= logging.ERROR]
+    (error,) = got if handled else logged
+    assert str(error).startswith(CLOSED) and len(got + logged) == 1
 
 
 # -- webhooks and interactions, which use the HTTP session of the client
@@ -1098,10 +797,12 @@ async def test_webhook_for_a_closed_client(d):
     """The error is the same after clear(), when the client has no session any more."""
     url = f'https://discord.com/api/webhooks/{"1" * 18}/{"a" * 68}'
     await d.client.close()
-    for _ in range(2):
-        with pytest.raises(RuntimeError, match=CLOSED):
+    for cleared in (False, True):
+        # What these make before clear() raises when it is used
+        text = CLOSED + (' and is not logged in' if cleared else ', and this webhook or interaction cannot be used')
+        with pytest.raises(RuntimeError, match=text):
             await discord.Webhook.partial(1, 'hook', client=d.client).send('x')
-        with pytest.raises(RuntimeError, match=CLOSED):
+        with pytest.raises(RuntimeError, match=text):
             await discord.Webhook.from_url(url, client=d.client).send('x')
         d.client.clear()
     new = discord.Client(intents=discord.Intents.none())
@@ -1126,7 +827,7 @@ async def test_webhook_or_interaction_from_before_the_close(d, kind, then):
         if then == 'clear':
             d.client.clear()
     sent = len(d.rest.requests)
-    with pytest.raises(RuntimeError, match=CLOSED + ' after this webhook or interaction was created'):
+    with pytest.raises(RuntimeError, match=CLOSED + ', and this webhook or interaction cannot be used after that'):
         if kind == 'response':
             await interaction.response.send_message('x')
         elif kind == 'follow-up':
@@ -1134,6 +835,17 @@ async def test_webhook_or_interaction_from_before_the_close(d, kind, then):
         else:
             await hook.send('x')
     assert len(d.rest.requests) == sent
+
+
+@on_fake_clock
+async def test_follow_up_after_the_next_start(d):
+    """The way that the documentation of Interaction.followup names."""
+    forget_limits()
+    interaction = await d.command()
+    await interaction.response.defer()
+    await start_again(d)
+    hook = discord.Webhook.partial(interaction.application_id, interaction.token, client=d.client)
+    assert (await hook.send('x', wait=True)).content == 'x'
 
 
 @pytest.mark.parametrize('kind', ['response', 'webhook'])
@@ -1165,12 +877,12 @@ def test_sessions_are_not_kept():
     async def main():
         server = Server()
         http = await connected(server)
-        assert len(_openings) == before + 1
+        old = weakref.ref(http._HTTPClient__session)
+        assert old() in _openings
         await http.close()
         await log_in(http, server)
         gc.collect()
-        assert len(_openings) == before + 1
+        assert old() is None
+        assert http._HTTPClient__session in _openings
 
-    gc.collect()
-    before = len(_openings)
     clock.run(main(), patch_time=False)

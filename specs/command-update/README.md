@@ -21,8 +21,8 @@ This folder has a TLA+ model of that. TLC, the model checker, tries all calls in
 ## What is modeled
 
 One command, and maybe another one that has a name which the first would like to have. The command is a text command, a group,
-a hybrid command or a hybrid group. It gets added to a bot, to a group, or with a GroupCog, and removed and added again. In
-between, in any order and any number of times:
+a hybrid command or a hybrid group. It gets added to a bot, to a group, or with a GroupCog, where it can be in
+a hybrid group, and removed and added again. In between, in any order and any number of times:
 
 - `update` with every combination of the arguments that a config has: name, description, alias, fallback, guilds (the
   servers that have the slash command), slash command on or off, and one *setting*
@@ -60,6 +60,7 @@ and knows whether they are the same object (`same`). Most of the bugs are that t
 | `RefusedChangesNothing` | If `update` raises an error, the command stays as it was |
 | `AfterHookRuns` | If the before hook of a use ran, then its after hook runs too |
 | `SlashUseHasArguments` | A slash use gets its arguments |
+| `SlashUseHasCog` | A slash use of a hybrid command in a GroupCog runs with the cog, and asks the checks of the cog |
 
 A decorator below `@command` beats the argument of `update` for the same thing. That is how the library was built, so
 `NothingLost` allows it.
@@ -83,6 +84,11 @@ every bug fixed except this one.
 | `OldAliases` | The command got new aliases while the bot had it. After `remove_command()`, the old aliases still run it | `RemovesItsNames` | `OldAliasStays` | `GroupMixin.remove_command` |
 | `SlashArguments` | After `update(with_app_command=False)`, or `update(fallback=None)` during a use, a slash use gets no arguments. It fails, or runs with the default values. The checks of the slash command don't run either | `SlashUseHasArguments` | `SlashWithoutArguments` | `_get_running` in `hybrid.py` |
 | `Forgets` | Each `update` starts from the arguments that the command was created with. So a second one undoes the first one | `NothingLost` | `Forgets` | `Command.update` |
+| `Unbound` | A subcommand in a hybrid group of a GroupCog. The slash half that the bot gets has no cog until the cog is added. If `update(with_app_command=False)` takes it away from the command before that, in `__init__` or `cog_load`, then it never gets one. A slash use skips `interaction_check` and `cog_check`, then it fails, and no error handler of the cog is called | `SlashUseHasCog` | `NoCog` | `Cog.__new__` |
+
+`Unbound` came from `Cog.__new__`, which looked for the slash half of each subcommand by its full name. In a GroupCog, this name
+begins with the group of the cog, and that of the text command doesn't. Now each command of a cog copies its own slash half, and
+puts it into that of its group. Groups go first. So nothing is looked up by name.
 
 The model found `OldAliases` and `SlashArguments`.
 
@@ -94,6 +100,7 @@ These are not fixed. The model has a fix for the first one, and with it no prope
 |---|---|---|
 | `GroupCogKeeps` | A GroupCog knows its slash commands from its creation. A hybrid command or group never gets its new name there, not even when the cog is added again | `GroupCogKeeps` |
 | - | Turning the slash command off or on has no effect for the bot until the command is added again, and none at all in a GroupCog | left out of `Switch.cfg` |
+| - | A slash command without a text command in a hybrid group, made with `@group.app_command.command()`, is gone if a subclass of the cog replaces the group. It belongs to the old slash group. Commands in an `app_commands.Group` that is replaced are gone, too | not in the model |
 
 ## Does the library do what the model does?
 
@@ -125,13 +132,17 @@ What the comparison does not cover:
 - `guild_only`, autocomplete and other things that are set on the slash half itself. Direct tests have them.
 - Calls that are refused, except for `update`: for example `add_command` with a name that is taken.
 - Subcommands inside of subcommands, and the limit of 25. Direct tests have them.
+- The fallback command of a hybrid group in a GroupCog, as to whether it has the cog. `SlashUseHasCog` is only about
+  hybrid commands. Direct tests have the error handlers, autocomplete and cooldowns of the subcommand.
+- How a cog class gets its commands. A class can replace the hybrid group of its base class, which is the same for the model.
+  The test takes the commands of such a class through the steps of `Cogs`, too. Direct tests have the other replacements.
 - `bot.tree.copy_global_to()`, which puts copies into the command tree.
 - What other threads do. The library is not made for that.
 - A name that changes while Discord still has the old one. People see that until the next sync, with or without `update`.
 
 ## Configs
 
-`run_all.py` runs these five, and variants of them that leave out one fix each. None should find an error.
+`run_all.py` runs these six, and variants of them that leave out one fix each. None should find an error.
 
 | Config | What changes | Distinct states |
 |---|---|---|
@@ -140,6 +151,7 @@ What the comparison does not cover:
 | `SlashGroups` | fallback and guilds of a hybrid group | 4,080 |
 | `Settings` | checks, hooks, limits and `enabled`, while the command is used | 36,016 |
 | `Switch` | the slash half is turned off and on, while the command is used | 5,719 |
+| `Cogs` | the same for a hybrid command in a GroupCog, and for one in a hybrid group there | 66 |
 
 ## Commands
 

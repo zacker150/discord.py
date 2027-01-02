@@ -483,10 +483,9 @@ was refused handles the reply as always and would go back to the queue. It doesn
 entry in it: the next start keeps the queue, and each such entry would use up the token of a request that waits
 (`LateReply` in the model, `test_refusal_that_arrives_after_the_client_was_closed`).
 
-Each handler of the bot that waits for a request at the close ends with this error. While the client is closed, the library's own
-error handlers log it only at debug level: those for events, commands, views, modals, dynamic items, `tasks.loop` and `cog_unload`.
-The same goes for the log of asyncio about a task that runs such a handler. The bot's own error handlers get the error as always.
-If the client was started again meanwhile, then it is logged as an error.
+Each handler of the bot that waits for a request at the close ends with this error. The bot's own error handlers get it like any
+other, and the library logs it if there is none. A `tasks.loop` that waits for a request ends too. The next login doesn't start it
+again: the bot has to do that, for example in `setup_hook`.
 
 The model has one event loop. A request that is made while the client is closed isn't in it: it raises before it touches a
 limiter. A bot that catches the error and calls again after the restart makes a new request, which is sent.

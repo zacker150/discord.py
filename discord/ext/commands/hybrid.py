@@ -424,6 +424,11 @@ class HybridAppCommand(discord.app_commands.Command[CogT, P, T]):
         )
         self.module = wrapped.module
 
+    def _bind(self, cog: Optional[CogT]) -> None:
+        self.binding = cog
+        # Each cog has the cooldowns of its slash commands. See Command._cooldowns
+        self._cooldowns = getattr(cog, '__discord_app_commands_cooldowns__', None)
+
     def _copy_with(self, **kwargs) -> Self:
         copy: Self = super()._copy_with(**kwargs)  # type: ignore
         copy.wrapped = self.wrapped
@@ -685,7 +690,7 @@ class HybridCommand(_KeepsAppCommand, Command[CogT, P, T]):
     def cog(self, value: CogT) -> None:
         self._cog = value
         if self.app_command is not None:
-            self.app_command.binding = value
+            self.app_command._bind(value)
 
     async def can_run(self, ctx: Context[BotT], /) -> bool:
         if not self.enabled:
@@ -874,7 +879,7 @@ class HybridGroup(_KeepsAppCommand, Group[CogT, P, T]):
         self._cog = value
         fallback = self._fallback_command
         if fallback:
-            fallback.binding = value
+            fallback._bind(value)
 
     async def can_run(self, ctx: Context[BotT], /) -> bool:
         if not self.enabled:
