@@ -557,7 +557,7 @@ These are repeated, and the second time has an effect that can be seen:
 
 `LostReply.tla` checks this together with the bucket, the clock and most invariants of `HttpRatelimit.tla`. There are three kinds of
 requests: `Keyed` (a message), `Safe` (GET, PUT, PATCH, DELETE), and all others. Discord handles the request or doesn't before the
-connection ends.
+connection ends. The body of any reply can be lost too, also that of a 429 or a 5xx. The client has used the headers by then.
 
 | Property | In plain words | Kind |
 |---|---|---|
@@ -568,6 +568,7 @@ connection ends.
 | `LostReplyIsRepaired` | The bot gets no error for a message or a safe request while there are tries left. | safety |
 | `ClosedSendsNothing` | Nothing is sent after the client was closed. | safety |
 | `NoForeseeable429`, `TokensAreReturned` | Each try has a token of its own, and gives it back. | safety |
+| `QueueIsInLine` | Whoever was refused most often is next, and then whoever was called first. A request that lost its reply keeps its place. | safety |
 | `EveryRequestEnds` | Nobody waits forever. | liveness |
 
 The constant `Slips` is `{}` for the library as it is here, `{"GiveUp"}` for the code before, and otherwise a mistake that the fix could
@@ -816,27 +817,27 @@ remembers a nonce for 3 ticks, and the client sends a message again for 2. Those
 
 | Config | Setup | Expected result | Distinct states |
 |---|---|---|---|
-| `LostReply.cfg` | a request without a key, lost replies or 5xx, 1 cancellation | no error, but `OthersNeverTwo` is left out, and `ReturnedMadeOne` is checked for the message only | 2,008,731 |
-| `LostReplyKinds.cfg` | a safe request, 1 cancellation, 1 global limit | no error | 17,941,575 (15 min) |
-| `LostReplyOthers.cfg` | a request without a key, 1 cancellation, 1 global limit | no error | 4,185,932 (4 min) |
-| `LostReplySteps.cfg` | the same with a bucket with steps | no error | 6,471,847 (9 min) |
-| `LostReplyThree.cfg` | one request of each kind, 2 tries, 1 lost reply, 1 cancellation, 1 global limit | no error | 24,027,695 (19 min) |
-| `LostReplySameKey.cfg` | the bot makes the call twice with one nonce, while Discord remembers it | no error | 10,627,020 (9 min) |
-| `LostReplyLive.cfg` | `EveryRequestEnds` | no error | 3,169,999 (20 min) |
-| `LostReplyGivesUp.cfg` | the code before | fails: `LostReplyIsRepaired` | 25 |
+| `LostReply.cfg` | a request without a key, lost replies or 5xx, 1 cancellation | no error, but `OthersNeverTwo` is left out, and `ReturnedMadeOne` is checked for the message only | 2,076,254 (2 min) |
+| `LostReplyKinds.cfg` | a safe request, 1 cancellation, 1 global limit | no error | 22,340,068 (20 min) |
+| `LostReplyOthers.cfg` | a request without a key, 1 cancellation, 1 global limit | no error | 5,069,883 (4 min) |
+| `LostReplySteps.cfg` | the same with a bucket with steps | no error | 7,583,568 (7 min) |
+| `LostReplyThree.cfg` | one request of each kind, 2 tries, 1 lost reply, 1 cancellation, 1 global limit | no error | 26,765,186 (41 min) |
+| `LostReplySameKey.cfg` | the bot makes the call twice with one nonce, while Discord remembers it | no error | 11,543,410 (12 min) |
+| `LostReplyLive.cfg` | `EveryRequestEnds` | no error | 3,908,488 (64 min) |
+| `LostReplyGivesUp.cfg` | the code before | fails: `LostReplyIsRepaired` | 23 |
 | `CarelessRepeatAll.cfg` | every request is repeated | fails: `OthersNeverTwo` | about 140 |
 | `CarelessNewKey.cfg` | each try has its own nonce | fails: `KeyedNeverTwo` | about 180 |
-| `CarelessNewKeyReturned.cfg` | the same | fails: `ReturnedMadeOne` | about 230 |
-| `CarelessNoDeadline.cfg` | a message is sent again, however late | fails: `KeyedNeverTwo` | about 2,000 |
-| `CarelessSlowTry.cfg` | 2 requests, and the last try of a message can take as long as it needs | fails: `KeyedNeverTwo` | about 15,000 |
-| `CarelessOneToken.cfg` | 2 requests, and the next try uses the token of the lost one | fails: `NoForeseeable429` | about 5,200 |
+| `CarelessNewKeyReturned.cfg` | the same | fails: `ReturnedMadeOne` | about 290 |
+| `CarelessNoDeadline.cfg` | a message is sent again, however late | fails: `KeyedNeverTwo` | about 2,200 |
+| `CarelessSlowTry.cfg` | 2 requests, and the last try of a message can take as long as it needs | fails: `KeyedNeverTwo` | about 23,000 |
+| `CarelessOneToken.cfg` | 2 requests, and the next try uses the token of the lost one | fails: `NoForeseeable429` | about 4,600 |
 | `CarelessLostToken.cfg` | the token of the lost try isn't given back | fails: `TokensAreReturned` | 23 |
-| `CarelessSendClosed.cfg` | the pause goes on after the client is closed | fails: `ClosedSendsNothing` | about 130 |
+| `CarelessSendClosed.cfg` | the pause goes on after the client is closed | fails: `ClosedSendsNothing` | about 120 |
 | `KnownLimitErrno.cfg` | a request without a key is repeated after errno 54 and 10054 | fails: `OthersNeverTwo` | about 210 |
 | `KnownLimit5xx.cfg` | a request without a key is repeated after a 5xx | fails: `OthersNeverTwo` | about 210 |
-| `LostReplyReached.cfg` | shows that a call is repaired | fails: `NeverRepaired` | about 240 |
-| `LostReplyReachedLate.cfg` | shows that it can be too late for the next try | fails: `NeverTooLate` | about 300 |
-| `LostReplyReachedTwice.cfg` | shows that a safe request can be applied twice | fails: `NeverAppliedTwice` | about 240 |
+| `LostReplyReached.cfg` | shows that a call is repaired | fails: `NeverRepaired` | about 200 |
+| `LostReplyReachedLate.cfg` | shows that it can be too late for the next try | fails: `NeverTooLate` | about 380 |
+| `LostReplyReachedTwice.cfg` | shows that a safe request can be applied twice | fails: `NeverAppliedTwice` | about 200 |
 
 A failing run stops at the first error, so its count changes a little from run to run. The
 times are from a busy machine, with 4 workers for each run.
@@ -903,6 +904,8 @@ None of these can hide a problem that was found, but they are not checked:
   it wasn't sent again.
 - In `HttpRatelimit.tla` and `HttpReopen.tla`, a request keeps its token during the pause after a connection reset. The code gives it
   back. `LostReply.tla` does that too.
+- In `HttpRatelimit.tla`, requests that were refused equally often are in the order in which they joined the queue. In the code they
+  are in the order of their calls. `LostReply.tla`, `HttpBuckets.tla` and `MergedRetry.tla` do that too.
 - The code learns steps from the body of a 429 even if its headers were about a window that is over. The length of a step belongs to
   the bucket and not to a window. The model does the same, but there both parts are never from different kinds of buckets.
 - In `HttpRatelimit.tla`, a `retry_after` is never shorter than a tick, and the check that it is at most a step isn't needed.
