@@ -379,9 +379,6 @@ class VoiceConnectionState:
         self._moves: Dict[object, int] = {}
         # The one of them that our last join was for. If Discord ignores that join, the next one is for our own channel again.
         self._followed: Optional[object] = None
-        # The ID of the channel that our next join is for because of a move_to() while we weren't in voice. It doesn't
-        # matter whether that call still waits. Our own channel stays the last one that Discord has told us of.
-        self._owed: Optional[int] = None
         self._socket_reader = SocketReader(self)
         self._socket_reader.start()
 
@@ -816,8 +813,7 @@ class VoiceConnectionState:
 
         previous = [task for task in (self._connector, self._runner) if task is not None and not task.done()]
         ws = self._let_go(ConnectionFlowState.disconnected)
-        if self._moves:
-            self._owed = list(self._moves.values())[-1]  # The request may be lost.
+        self._followed = None  # A move_to() that still waits gets another try.
         if self._deadline is MISSING:
             return  # Nobody has called connect() yet.
 
@@ -835,8 +831,8 @@ class VoiceConnectionState:
             channel = None
         elif not guild.unavailable:
             channel = guild.get_channel(channel.id)
-            if channel is None and self._owed is not None:  # But we're about to leave it.
-                channel = guild.get_channel(self._owed)
+            if channel is None and self._moves:  # But we're about to leave it.
+                channel = guild.get_channel(list(self._moves.values())[-1])
         if channel is None:
             _log.info('The voice channel is gone, disconnecting from voice.')
             await self.disconnect()
@@ -1023,10 +1019,7 @@ class VoiceConnectionState:
         move = object()
         self._moves[move] = channel.id
         try:
-            if self.state is ConnectionFlowState.disconnected or self._owed is not None:
-                self._owed = channel.id
-            # If we aren't in voice, the next join takes us there. If we went ahead of it, it would change nothing and get no
-            # server.
+            # Otherwise the next join takes us there. If we went ahead of it, it would change nothing and get no server.
             if self.state is not ConnectionFlowState.disconnected:
                 # Discord answers as it does when somebody else moves us, so that's how we follow. Until then we stay
                 # connected. If our own join still waits for its turn to be sent, this comes after it, and would join for us.
@@ -1038,7 +1031,6 @@ class VoiceConnectionState:
                 except BaseException:
                     self._requested_channel_id = 0
                     raise
-                self._owed = None
             left = None if deadline is None else deadline - loop.time()
             await self._wait_until(lambda: self._closed or self._connected_to(channel), timeout=left)
             if move in self._moves:
@@ -1128,9 +1120,7 @@ class VoiceConnectionState:
         self.state = ConnectionFlowState.set_guild_voice_state
         guild, channel = self.guild, self.voice_client.channel
         move = list(self._moves)[-1] if self._moves else None
-        if self._owed is not None:
-            channel = Object(self._owed)
-        elif move is not None and move is not self._followed:
+        if move is not None and move is not self._followed:
             # Our leave may have gone out after the request of a move_to() that still waits, and this join would undo that.
             # But only once: Discord ignores it if the channel is full, and we would stay out of voice. If Discord has
             # answered, that's our own channel by now.
@@ -1139,7 +1129,6 @@ class VoiceConnectionState:
         def written() -> None:
             self._asked_to_join = True
             self._followed = move
-            self._owed = None
 
         # If we send too much, it can take a minute until it goes out, and the timeout for connecting can come first.
         before_write.set(written)

@@ -513,6 +513,9 @@ class VoiceClient(VoiceProtocol):
 
         Moves you to a different voice channel.
 
+        If this times out or is cancelled, the move can still happen if Discord already has
+        the request. Otherwise it is withdrawn, and you stay in the old channel.
+
         Parameters
         -----------
         channel: Optional[:class:`abc.Snowflake`]
@@ -525,7 +528,7 @@ class VoiceClient(VoiceProtocol):
         Raises
         -------
         asyncio.TimeoutError
-            The move did not complete in time, but may still be ongoing.
+            The move did not complete in time. It may still happen if Discord already has the request.
         ~discord.ClientException
             The client isn't connected to voice anymore.
         """
