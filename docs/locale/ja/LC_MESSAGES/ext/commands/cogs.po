@@ -10,11 +10,6 @@ msgstr ""
 "Content-Type: text/plain; charset=UTF-8\n"
 "Content-Transfer-Encoding: 8bit\n"
 "Plural-Forms: nplurals=1; plural=0;\n"
-"X-Crowdin-Project: discordpy\n"
-"X-Crowdin-Project-ID: 362783\n"
-"X-Crowdin-Language: ja\n"
-"X-Crowdin-File: /ext/commands/cogs.pot\n"
-"X-Crowdin-File-ID: 60\n"
 "Language: ja_JP\n"
 
 #: ../../ext/commands/cogs.rst:6
