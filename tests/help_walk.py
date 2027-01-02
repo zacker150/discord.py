@@ -350,7 +350,7 @@ async def take_all(name: str, model: Graph, tour: Tour, real: Real) -> None:
                     if waiting and real.has_slot(who):
                         found[1][who - 1][0] = 'slot'
                 if found != expected:
-                    await real.end()  # the library can swallow one cancellation, and then closing the event loop would hang
+                    await real.end()  # without `HidesCancel` the library swallows a cancellation, and closing the event loop would hang
                     raise Mismatch(
                         f'{name}, overridden={overridden}, hearing={hearing}: {path}\nmodel   {expected}\nlibrary {found}'
                     )

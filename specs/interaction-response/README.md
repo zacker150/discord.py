@@ -54,7 +54,7 @@ For each bug that is fixed, tests show it with the real library, see [Tests](#te
 | `InFlight` | A second call does not notice that a first is under way. It raises `HTTPException` instead of the documented `InteractionResponded`. | `:892`, `:1085` | Two tasks respond at once, and a message wins | `RightException` | `MissingInFlight` |
 | `HandlerTwice` | An error handler that raises an `AppCommandError`, usually by re-raising the one it got, runs a second time. The user sees the error message twice. The same happens to `CommandTree.on_error`. | `tree.py:1139`, `:1240`, `:1303` | `raise error` at the end of an error handler | `HandlersRunOnce` | `MissingHandlerTwice` |
 | `OnErrorSkipped` | If the command's own error handler fails, the global handler (`CommandTree.on_error`, or `on_command_error` for hybrids) is never called. | `tree.py:1242`, `:1305`; `core.py:672` | The handler's own answer fails | `GlobalHandlerHears` | `MissingOnErrorSkipped` |
-| `FailedFlag` | `Interaction.command_failed` stays `False` for a failed context menu command, and for a hybrid whose error handler raises. | `tree.py:1240`; `hybrid.py:540` | Any failing context menu; a hybrid's handler that fails | `FlagIsRight` | `MissingFailedFlag`, `MissingFailedFlagMenu` |
+| `FailedFlag` | `Interaction.command_failed` stays `False` for a failed context menu command, and for a hybrid whose error handler raises. The error handlers of both read `False`, too. | `tree.py:1240`; `hybrid.py:540` | Any failing context menu; a hybrid's handler that fails or reads it | `FlagIsRight`, `HandlersSeeFlag` | `MissingFailedFlag`, `MissingFailedFlagMenu`, `MissingFailedFlagHandlers` |
 | `DeleteNoise` | `delete_after` promises that a failed deletion is silently ignored. Only `HTTPException` is. Any other failure ends the task with an unhandled exception in the log. | `:1113`, `:1259`, `:1649`; `webhook/async_.py:976`; the same line in `message.py:1303` | The connection drops, a reply is not valid JSON, or `RateLimited` is raised (`max_ratelimit_timeout`) | `DeleteIsQuiet` | `MissingDeleteNoise` |
 
 ## Fixes
@@ -287,7 +287,8 @@ The tests also cover what the model leaves out: files and cancelled error handle
 | `HandlersRunOnce` | One error runs the command's handler and the global handler at most once each. |
 | `MenuHandlerHearsMenu` | A context menu's own handler never hears an error of `interaction_check`. |
 | `GlobalHandlerHears` | If a command failed, the global handler was called. |
-| `FlagIsRight` | `Interaction.command_failed` is true exactly if the command failed. |
+| `FlagIsRight` | At the end, `Interaction.command_failed` is true exactly if the command failed. |
+| `HandlersSeeFlag` | It is true already when the first error handler starts, so every handler can read it. |
 | `DeleteIsQuiet` | A failed `delete_after` never becomes an unhandled exception. |
 | `EveryCallReturns` | Liveness: every library call ends. |
 | `CommandEnds`, `DeleteEnds` | Liveness: the command task and the deletion task end. |
@@ -327,6 +328,7 @@ several configs running at once.
 | `MissingOnErrorSkipped` | all but `OnErrorSkipped` | fails `GlobalHandlerHears` | 3,935 | 05s |
 | `MissingFailedFlag` | all but `FailedFlag` | fails `FlagIsRight` | 9,706 | 04s |
 | `MissingFailedFlagMenu` | all but `FailedFlag` | fails `FlagIsRight` | 9,619 | 05s |
+| `MissingFailedFlagHandlers` | all but `FailedFlag` | fails `HandlersSeeFlag` | 44 | 03s |
 | `MissingDeleteNoise` | all but `DeleteNoise` | fails `DeleteIsQuiet` | 16,304 | 04s |
 | `LimitUserCodeAnswerLost` | every bug fixed; a limit of the design | fails `UserGetsAnswerAnyway` | 68,691 | 18s |
 | `LimitShownTwice` | every bug fixed; a limit of the design | fails `NeverTwice` | 11,186 | 04s |

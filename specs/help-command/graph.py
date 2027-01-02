@@ -36,6 +36,7 @@ LIBRARY: List[str] = [
     'DirectUse',
     'KeepsChecks',
     'SendCancel',
+    'HidesCancel',
     'OnlyOwnCommand',
     'OwnListing',
     'LoggedCog',

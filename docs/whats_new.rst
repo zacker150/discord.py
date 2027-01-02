@@ -703,6 +703,29 @@ Changing commands:
 - |commands| Behavior change: :meth:`Command.add_check <.ext.commands.Command.add_check>` adds
   the check only to the command of that instance of a cog. It was added to all.
 
+Cancelled commands:
+
+- |commands| Behavior change: raise :exc:`asyncio.CancelledError` from
+  :meth:`Bot.invoke <.ext.commands.Bot.invoke>` and
+  :meth:`Bot.process_commands <.ext.commands.Bot.process_commands>` if their task is cancelled
+  while the callback of a command or an error handler runs, after the ``after_invoke`` hooks. They
+  returned, so a :func:`~.ext.tasks.loop` that runs commands went on after
+  :meth:`Loop.cancel <.ext.tasks.Loop.cancel>`, and :func:`asyncio.wait_for` reported no timeout.
+  The same goes for a callback that awaits another task which is cancelled. A
+  :func:`~.ext.tasks.loop` that runs such a command then ends, without a log entry. It went on.
+  Catch :exc:`asyncio.CancelledError` in the command to keep it running. Commands that are run by
+  messages still end without a log entry, but what an :func:`.on_message` does after
+  ``process_commands`` doesn't run then.
+- |commands| Behavior change: don't call :func:`.on_command_completion` for a command that is
+  cancelled, as for slash commands, and don't run the subcommand of a cancelled
+  :class:`Group <.ext.commands.Group>`. It could also begin while the program ends, which then
+  waited for it.
+- |commands| Behavior change: don't run
+  :meth:`Cog.cog_command_error <.ext.commands.Cog.cog_command_error>` after the error handler of a
+  command was cancelled. :func:`.on_command_error` is still called.
+- |commands| Log an error in the ``after_invoke`` hook of a cancelled command instead of raising it or
+  passing it to :func:`.on_command_error`.
+
 Voice:
 
 - A1: Add voice opcode constants and a binary websocket hook, including frames

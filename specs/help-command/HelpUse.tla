@@ -143,6 +143,9 @@ Start(i, kind, x0) ==
                             ELSE Body(i, Callback(i, x), Fresh(x))
       [] kind = "again" -> Parse(Fresh(x))
 
+\* A use that was cancelled in its callback, and whose after hooks run
+Ending(x) == x.u.cancelled /\ Fix("HidesCancel")
+
 \* The wait ends well
 Next_(i, x) ==
     CASE x.u.pc = "once" -> Go(Bind(i, x), "global")
@@ -161,14 +164,15 @@ Next_(i, x) ==
                 y == [x EXCEPT !.s.pages[b] = @ \cup {i}]
             IN Go([y EXCEPT !.u.pages = y.s.pages[b]], "send")
       [] x.u.pc = "send" -> IF x.u.kind = "prefix" THEN Hooks(Release(i, x)) ELSE End(x, "ok")
-      [] x.u.pc = "after" -> IF x.u.failed THEN Report(i, x) ELSE End(x, "ok")
+      [] x.u.pc = "after" -> IF Ending(x) THEN End(x, "cancelled") ELSE IF x.u.failed THEN Report(i, x) ELSE End(x, "ok")
       [] x.u.pc = "handler" -> IF x.u.kind = "send" THEN End(x, "raised") ELSE CogError(x)
       [] x.u.pc = "cogerror" -> Finish(x)
 
 \* The wait ends with an error
 Fail(i, x) ==
     LET y == [x EXCEPT !.u.failed = TRUE] IN
-    CASE x.u.pc \in {"once", "global", "cog", "own1", "own2", "after"} -> Report(i, y)
+    CASE x.u.pc = "after" /\ Ending(x) -> End(x, "cancelled")           \* the error is logged
+      [] x.u.pc \in {"once", "global", "cog", "own1", "own2", "after"} -> Report(i, y)
       [] x.u.pc = "parse" /\ x.u.kind = "again" -> End(Parsed(y), "raised")
       [] x.u.pc = "parse" -> Report(i, Release(i, Parsed(y)))
       [] x.u.pc = "before" -> Report(i, Release(i, y))
@@ -179,10 +183,13 @@ Fail(i, x) ==
 \* The task is cancelled while it waits
 Cancel(i, x) ==
     LET y == [x EXCEPT !.u.cancelled = TRUE] IN
-    CASE x.u.pc \in {"body", "send"} /\ x.u.kind = "prefix" -> Hooks(Release(i, y))   \* hooked_wrapped_callback ends quietly
+    CASE x.u.pc \in {"body", "send"} /\ x.u.kind = "prefix" -> Hooks(Release(i, y))   \* hooked_wrapped_callback. It ended quietly
       [] x.u.pc \in {"body", "send"} /\ x.u.kind = "send" /\ ~Fix("SendCancel") -> End(y, "ok")  \* wrap_callback does too
       [] x.u.pc = "parse" -> End(Release(i, Parsed(y)), "cancelled")
-      [] x.u.pc \in {"handler", "cogerror"} /\ x.u.kind = "prefix" -> Next_(i, y)        \* as in dispatch_error
+      [] x.u.pc \in {"handler", "cogerror"} /\ x.u.kind = "prefix" ->
+            IF ~Fix("HidesCancel") THEN Next_(i, y)        \* wrap_callback in dispatch_error hides it, too
+            \* The bot learns of the error, but no other handler does
+            ELSE End([Finish(y) EXCEPT !.u.errcog = IF x.u.pc = "handler" THEN 0 ELSE @], "cancelled")
       [] OTHER -> End(Release(i, y), "cancelled")
 
 Apply(i, x) == sh' = x.s /\ use' = [use EXCEPT ![i] = x.u]
@@ -263,8 +270,8 @@ StaysInCog == sh.cog = sh.want
 StaysInCogAtRest == (\A i \in Uses : use[i].pc # "parse") => sh.cog = sh.want
 \* The after hook of a cog runs if and only if its before hook ran
 HooksPaired == \A i \in Uses : use[i].ended => use[i].before = use[i].after
-\* A cancelled send_help does not let its caller go on
-CancelReachesCaller == \A i \in Uses : use[i].kind # "prefix" /\ use[i].cancelled => use[i].out = "cancelled"
+\* Who runs a use that is cancelled learns of it, and a cancelled send_help does not let its caller go on
+CancelReachesCaller == \A i \in Uses : use[i].cancelled /\ use[i].pc = "done" => use[i].out = "cancelled"
 LimitHolds == Limit => Cardinality({i \in Uses : use[i].kind = "prefix" /\ use[i].pc \in {"parse", "before", "body", "send"}}) <= 1
 \* Nobody waits forever, also not for the slot
 UsesEnd == \A i \in Uses : (use[i].pc # "idle") ~> (use[i].pc = "done")

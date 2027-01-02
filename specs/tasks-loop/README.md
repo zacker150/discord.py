@@ -6,6 +6,8 @@ that it has in `discord/ext/tasks/__init__.py` at c9cd76e6, called the original 
 A pull request of its own fixes each bug, except where one covers two. The library has the fix of each bug that has a section
 in `tests/test_ext_tasks_loop.py`.
 
+One more bug, `CommandSwallows`, is not in that file but in the commands that a loop can run.
+
 | File | Content |
 |---|---|
 | `TasksLoop.tla` | The model. `Fixed` lists the bugs treated as fixed, so one model covers the original and the fixed library. |
@@ -81,6 +83,7 @@ Lines are those of the original library. Each bug has a config of the same name.
 | BeforeErrorHidden | No error handler call, no log, `failed()` is False | `before_loop` raises | 210 | medium | report it like an error in the body | ErrorsReported |
 | AfterErrorHidden | No error handler call, no log, `failed()` is False | `after_loop` raises | 281 | medium | report it like an error in the body | ErrorsReported |
 | CancelInError | `after_loop` is told that nothing was cancelled. If it calls `restart()`, the cancel is lost | `cancel()` while the error handler waits | 278 | medium | set the flag there too | AfterLoopSeesCancel |
+| CommandSwallows | `cancel()` and `restart()` are lost: the body goes on, the command runs again in the next iteration, and `is_running()` stays true. A cog that is unloaded leaves such a loop behind | the body awaits `bot.process_commands(message)` or `bot.invoke(ctx)`, and the callback of the command waits when the loop is cancelled | `ext/commands/core.py:368` at 96ee1972 | high, but few loops run commands | the command raises the `CancelledError` after its clean-up, see [command-concurrency](../command-concurrency/README.md) | NoBodyAfterCancel, CancelEnds, RestartHappens |
 | YieldOutsideTry | `after_loop` is skipped, though it runs for a `time=` loop | `before_loop` cancels its own `seconds=` loop, or a cancel arrives right after it | 216 | low | move that `sleep(0)` into the `try` (it was there in 1.x) | AfterLoopRuns |
 | EagerStart | `stop()` and `cancel()` do nothing and the body runs. `start()` launches a second task, which nothing can end any more, instead of raising. `restart()` is lost. | `asyncio.eager_task_factory`, and `before_loop` calls one of these before its first `await` | 414 | medium, and only with eager tasks | remember the task in its first step, before `before_loop` | StopIsFinal, CancelEnds, OneTask |
 
@@ -153,6 +156,9 @@ are from a busy machine.
 | BeforeErrorHidden | every other bug fixed | ErrorsReported violated | 141 | 2s |
 | AfterErrorHidden | every other bug fixed | ErrorsReported violated | 1,661 | 5s |
 | CancelInError | every other bug fixed | AfterLoopSeesCancel violated | 13,408 | 7s |
+| CommandSwallows | every other bug fixed | NoBodyAfterCancel violated | 26,459 | 12s |
+| CommandSwallowsEnd | the same | CancelEnds violated | 330,992 | 36s |
+| CommandSwallowsRestart | the same | RestartHappens violated | 330,992 | 58s |
 | YieldOutsideTry | every other bug fixed | AfterLoopRuns violated | 1,065 | 2s |
 | CheckOneTask | mistake: a restart ignores the check in `start()`; also without the fix `DoubleRestart` | OneTask violated | 1,451 | 4s |
 | CheckNoBodyAfterCancel | mistake: no `sleep(0)` after `before_loop` | NoBodyAfterCancel violated | 554 | 2s |
@@ -196,7 +202,9 @@ method up to 5 steps later. It takes about ten seconds. Its 16 parts are indepen
 
 - Real durations, time zones, daylight saving and the choice of the next `time=` value.
 - How many iterations a loop catches up on.
-- User code that swallows `CancelledError`, and calls from other threads.
+- User code that swallows `CancelledError`, and calls from other threads. That commands of the library don't do that is checked
+  in [command-concurrency](../command-concurrency/README.md) (`CallerHears`), and with a loop in
+  `tests/test_ext_commands_cancelled.py`.
 - `add_exception_type`, `remove_exception_type`, `clear_exception_types` and `reconnect=False`. The last one behaves like an
   unhandled error in the body.
 - That the Python code matches the model. The tests cover that for each bug and for the combinations above.

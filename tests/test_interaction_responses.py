@@ -683,11 +683,26 @@ async def test_command_failed_is_set_before_the_handlers_of_a_hybrid_command(whe
 
         @w.bot.event
         async def on_command_error(ctx, error):
-            pass
+            seen.append(('bot', ctx.interaction.command_failed))
 
         await w.bot.add_cog(Cog())
         await dispatch(w.bot, w.interaction())
-        assert seen == [('command', True)] * (where == 'command') + [('cog', True)]
+        assert seen == [('command', True)] * (where == 'command') + [('cog', True), ('bot', True)]
+
+
+@pytest.mark.parametrize('kind', ['command', 'menu'])
+@fake_clock
+async def test_command_failed_is_set_before_the_handlers_of_a_command(kind):
+    """Guard for slash commands."""
+    seen = []
+
+    async def look(error):
+        seen.append(failing.interaction.command_failed)
+
+    async with World() as w:
+        failing = Failing(w, kind, look, look)
+        await failing.run()
+        assert seen == [True, True]
 
 
 @pytest.mark.parametrize('where', ['command', 'after_invoke'])

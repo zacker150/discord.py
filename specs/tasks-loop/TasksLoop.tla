@@ -110,7 +110,7 @@ BodyStart(t) ==
   IF Fix("StopExtraRun") /\ t.stopF /\ ~t.lastFail
   THEN ExitStopped(t)
   ELSE LET a == Flag(t, "extra", t.want = "stop" /\ ~t.lastFail)
-       IN User(Flag(a, "cancelbody", t.creq), "body")
+       IN User(Flag(a, "cancelbody", t.creq \/ (t.dlv /\ t.want = "cancel")), "body")
 
 (* _get_next_sleep_time. A loop that catches up may still be behind afterwards. *)
 Next1(t) == {[t EXCEPT !.nextNew = TRUE, !.behind = b] :
@@ -153,6 +153,10 @@ BodyOk(t) ==
      ELSE IF t.mode = "rel" THEN {Sleep(u, "postsleep")}
      ELSE CountStep(u)
 
+(* (CommandSwallows): the body waits in Bot.invoke. The command ends, and the
+   body goes on as if nothing had happened. *)
+Swallowed(t) == [t EXCEPT !.creq = FALSE, !.dlv = TRUE, !.cpu = "last"]
+
 (* CancelledError is thrown at the await where the task is suspended. *)
 Deliver(t) ==
   LET u == [t EXCEPT !.creq = FALSE, !.dlv = TRUE, !.fired = FALSE]
@@ -176,7 +180,8 @@ DeliverCancel ==
   /\ \/ s.pc = "new"
      \/ s.pc \in UserPcs /\ s.cpu = "wait"
      \/ s.pc \in SleepPcs
-  /\ s' = Deliver(s)
+  /\ \/ s' = Deliver(s)
+     \/ ~Fix("CommandSwallows") /\ s.pc = "body" /\ s' = Swallowed(s)
 
 UserAwait ==    \* user code awaits something that really suspends
   /\ s.pc \in UserPcs /\ s.cpu = "fresh"

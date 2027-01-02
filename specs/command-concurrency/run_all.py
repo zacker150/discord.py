@@ -68,6 +68,10 @@ EXPECT = {
     'UseOnlyKnown': (G, 'FindsAddedOnes'),
     'UseGroupFirst': (G, 'KeepsItsVersion'),
     'UseWaitsForReload': (G, 'UseEnds'),
+    'UseAfterCancel': (G, 'NothingAfterCancel'),
+    'UseCompletes': (G, 'CompletionIsTrue'),
+    'UseHidesCancel': (G, 'CallerHears'),
+    'UseReportsCancel': (G, 'CancelIsNoError'),
 }
 
 

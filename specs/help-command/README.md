@@ -7,7 +7,7 @@ to one use. So each use makes a copy of the object, and the documentation promis
 The bot only knows one command, though: `_HelpCommandImpl` in `discord/ext/commands/help.py`. It has the limits and the
 checks that all uses share. In commit `69436263` it also holds what belongs to the use that came last.
 
-Two models in TLA+ describe this. TLC, their checker, tries every possible order of events. They found eleven bugs in that
+Two models in TLA+ describe this. TLC, their checker, tries every possible order of events. They found twelve bugs in that
 commit. "As written" in this folder means that commit. Two more, `LoggedCog` and `OldName`, came with the fixes of the others.
 
 ## Terms
@@ -58,7 +58,7 @@ Not modeled:
 | `StaysInCog` | `help_command.cog` is what the bot has set |
 | `StaysInCogAtRest` | The same, but only while no use parses its arguments |
 | `HooksPaired` | If the before hook of a cog ran, then the after hook of the same cog runs, and the other way around |
-| `CancelReachesCaller` | If a task is cancelled during `send_help`, it does not go on |
+| `CancelReachesCaller` | If a task is cancelled during `send_help`, it does not go on. Whoever awaits `bot.invoke` for a cancelled `!help` gets the `CancelledError` |
 | `LimitHolds` | One use at a time has the slot of `max_concurrency` |
 | `SlotComesBack` | Nobody has the slot when no use runs |
 | `UsesEnd` | Every use ends, if the code that it waits for does (liveness) |
@@ -89,6 +89,7 @@ The line numbers of `LoggedCog` and `OldName` are those of commit `42bdac57`.
 | `DirectUse` | `TypeError`: the callback gets the cog as an argument | `core.py:734` | `ctx.invoke(bot.get_command('help'))`, and the help command is in a cog | `NoCrash` | `DirectUseInCog` |
 | `CheckOrder` | One of two checks runs twice, and the other one never | `core.py:563` | Two checks above `command_callback`, and another use starts while the first one waits | `OwnChecksRun` | `CheckSkipped` |
 | `SendCancel` | A command that was cancelled during `send_help` goes on. A time limit around `send_help` is ignored. | `core.py:263` by way of `context.py:608` | The task is cancelled | `CancelReachesCaller` | `CancelSwallowed` |
+| `HidesCancel` | The same for whoever runs a use of `!help` itself, for example a loop. [command-concurrency](../command-concurrency/README.md#a-cancelled-use) has this bug for every command. | `core.py:263`, `:367` | The task is cancelled in the callback or an error handler | `CancelReachesCaller` | `CancelHidden` |
 | `KeepsChecks` | A check from `add_check` is gone, so everybody can use the help command | `:328`, `:410` | `add_check` before the help command is given to the bot, or `update` afterwards | `ChecksStay` | `ChecksDropped` |
 | `OnlyOwnCommand` | The bot's own command `help` is removed | `:414` | The bot replaced the help command by a command of its own, and then sets `help_command = None` | `OwnCommandsStay` | `OthersRemoved` |
 | `OnlyOwnCommand` | The bot has no help command at all, and `bot.help_command` says it has | `bot.py:1447` | The name of the new one is taken | `RefusedChangesNothing` | `RefusedHalfway` |
@@ -107,9 +108,9 @@ models can happen ("never taken: -"), and that each property can fail.
 
 | Config | States |
 | --- | --- |
-| `Kinds`: two uses of any kind, one change of the cog, two errors | 329,106 |
-| `Moves`: two uses, two cogs, two changes, one error | 1,178,718 |
-| `Limited`: three uses that share a slot, one error | 62,186 |
+| `Kinds`: two uses of any kind, one change of the cog, two errors | 307,294 |
+| `Moves`: two uses, two cogs, two changes, one error | 1,129,560 |
+| `Limited`: three uses that share a slot, one error | 59,520 |
 | `Registration`: two help commands with one name, six calls | 16,733 |
 | `RegistrationOtherName`: the same with two names | 16,750 |
 

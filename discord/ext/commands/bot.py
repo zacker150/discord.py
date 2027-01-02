@@ -1900,6 +1900,11 @@ class BotBase(GroupMixin[None]):
         Invokes the command given under the invocation context and
         handles all the internal event dispatch mechanisms.
 
+        An error of the command goes to :func:`.on_command_error` and is not raised here.
+        If the command is cancelled, or waits for something else that is cancelled and
+        doesn't handle that, this raises :exc:`asyncio.CancelledError` after the
+        ``after_invoke`` hooks.
+
         .. versionchanged:: 2.0
 
             ``ctx`` parameter is now positional-only.
@@ -1942,6 +1947,9 @@ class BotBase(GroupMixin[None]):
 
         This also checks if the message's author is a bot and doesn't
         call :meth:`~.Bot.get_context` or :meth:`~.Bot.invoke` if so.
+
+        If the command is cancelled, this raises :exc:`asyncio.CancelledError`,
+        like :meth:`~.Bot.invoke`.
 
         .. versionchanged:: 2.0
 

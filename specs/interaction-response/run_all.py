@@ -39,6 +39,7 @@ EXPECTED = {
     'MissingOnErrorSkipped': 'GlobalHandlerHears',
     'MissingFailedFlag': 'FlagIsRight',
     'MissingFailedFlagMenu': 'FlagIsRight',
+    'MissingFailedFlagHandlers': 'HandlersSeeFlag',
     'MissingDeleteNoise': 'DeleteIsQuiet',
     'LimitUserCodeAnswerLost': 'UserGetsAnswerAnyway',
     'LimitShownTwice': 'NeverTwice',
