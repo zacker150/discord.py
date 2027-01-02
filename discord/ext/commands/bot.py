@@ -32,6 +32,7 @@ import contextlib
 import contextvars
 import inspect
 import importlib.util
+import itertools
 import sys
 import logging
 import types
@@ -85,6 +86,7 @@ if TYPE_CHECKING:
         MaybeAwaitableFunc,
     )
     from .cog import _Limits
+    from .cooldowns import CooldownMapping, MaxConcurrency
     from .core import Command
     from .hybrid import CommandCallback, ContextT, P, _HybridCommandDecoratorKwargs, _HybridGroupDecoratorKwargs
     from discord.client import _ClientOptions
@@ -128,6 +130,10 @@ _reloading: contextvars.ContextVar[Optional[Tuple[Any, str]]] = contextvars.Cont
 _cancelled_before: contextvars.ContextVar[Tuple[Any, int]] = contextvars.ContextVar(
     'discord_ext_commands_cancelled_before', default=(None, 0)
 )
+
+
+# What BotBase.__busy_extensions has for the load or reload that this code runs in. Tasks that setup has started have a copy
+_operation: contextvars.ContextVar[Any] = contextvars.ContextVar('discord_ext_commands_operation', default=None)
 
 
 @contextlib.contextmanager
@@ -242,6 +248,28 @@ class _CleanUp:
             _raise(self.error)
 
 
+class _HelpEntry:
+    """Somebody has set the help command of a bot, which can also be None. See BotBase._help_record."""
+
+    __slots__ = ('help_command', 'extension', 'owners', 'away', 'hidden', 'number', 'names', 'home')
+
+    def __init__(self, help_command: Optional[HelpCommand], extension: Optional[str], number: int) -> None:
+        self.help_command: Optional[HelpCommand] = help_command
+        # Whose load or reload has set it, unless that was the main program
+        self.extension: Optional[str] = extension
+        # The extensions that it goes with: that one, and those that had its class at that time
+        self.owners: Set[str] = set() if extension is None else {extension}
+        # Those of them whose version from then is unloaded by a reload, which can still fail and bring it back
+        self.away: Set[str] = set()
+        # From when such an old version has lost its cogs and commands
+        self.hidden: bool = False
+        self.number: int = number
+        # Where the help command was when another one replaced it: the names that the bot had it under, and its cog.
+        # The cog by name if the bot has it, since a roll-back adds a new one
+        self.names: List[str] = []
+        self.home: Union[Cog, str, None] = None
+
+
 def when_mentioned(bot: _Bot, msg: Message, /) -> List[str]:
     """A callable that implements a command prefix equivalent to being mentioned.
 
@@ -329,9 +357,23 @@ class BotBase(GroupMixin[None]):
         self.__places: _Places = {}
         # The names that add_cog, or an extension operation, is busy with
         self.__busy_cogs: Set[str] = set()
-        self.__busy_extensions: Set[str] = set()
+        self.__busy_extensions: Dict[str, object] = {}
         # The limits of the cogs in extensions that are being rolled back, by class and name
         self.__old_limits: Dict[Tuple[Type[Cog], str], _Limits] = {}
+        # Those of their help commands, by extension and class
+        self.__old_help_limits: Dict[
+            Tuple[Optional[str], Type[HelpCommand]], Tuple[CooldownMapping[Any], Optional[MaxConcurrency]]
+        ] = {}
+        # The bot has the help command that was set last, of those whose extensions are all still there. And a roll-back counts
+        # as if the extension had never been away: what the old setup sets has the number that setup had the first time.
+        # Which extensions these are is decided when it is set. A class that the main program has imported and used before its
+        # extension was loaded is from another copy of the module, and stays
+        self._help_record: List[_HelpEntry] = []
+        self._help_numbers: Iterator[int] = itertools.count(1)
+        # Those numbers by extension: when its setup has last set one, or else when it began
+        self.__help_turns: Dict[str, int] = {}
+        # What a reload is doing with the old version of an extension, if that is running: 'unload' or 'roll-back'
+        self.__reload_steps: Dict[str, str] = {}
         self._checks: List[UserCheck] = []
         self._check_once: List[UserCheck] = []
         self._before_invoke: Optional[CoroFunc] = None
@@ -1100,7 +1142,7 @@ class BotBase(GroupMixin[None]):
     # extensions
 
     @contextlib.contextmanager
-    def _reserve_extension(self, name: str, error: Type[errors.ExtensionError]) -> Iterator[None]:
+    def _reserve_extension(self, name: str, error: Type[errors.ExtensionError], *, can_fail: bool = False) -> Iterator[None]:
         # Two operations on one extension would undo each other's work. The second one is refused, since
         # waiting for the first can take forever: it runs user code, which can even be what called us.
         if name in self.__busy_extensions:
@@ -1109,11 +1151,14 @@ class BotBase(GroupMixin[None]):
             errors.ExtensionError.__init__(exc, message, name=name)
             raise exc
 
-        self.__busy_extensions.add(name)
+        operation = self.__busy_extensions[name] = object()
         try:
-            yield
+            # A help command that the operation sets goes away if it fails. But one from an unload is there to stay
+            with _set_variable(_operation, operation if can_fail else _operation.get()):
+                yield
         finally:
-            self.__busy_extensions.discard(name)
+            self.__busy_extensions.pop(name, None)
+            self._forget_help_entries(name)
 
     def _owns_module(self, name: str, module: Optional[str]) -> bool:
         # An extension owns its submodules, except those that belong to an extension nested in it
@@ -1156,6 +1201,8 @@ class BotBase(GroupMixin[None]):
         # remove all the commands from the module
         subcommands: _Subcommands = []
         owned = {cmd: None for cmd in self.all_commands.values() if self._owns_module(name, cmd.module)}
+        if self._help_command is not None:
+            owned.pop(self._help_command._command_impl, None)
         with clean_up.step():
             self._remove_commands(owned)
         for cmd in owned:
@@ -1164,6 +1211,10 @@ class BotBase(GroupMixin[None]):
                 with clean_up.step():
                     subcommands.extend(_copy_subcommands(cmd))
                     cmd.recursively_remove_all_commands()
+
+        # The help command comes after the commands, since one of them can have the name of the one that comes back
+        with clean_up.step():
+            self._remove_help_entries(name)
 
         # remove all the listeners from the module
         for event_list in self.extra_events.copy().values():
@@ -1178,6 +1229,123 @@ class BotBase(GroupMixin[None]):
         # remove all relevant application commands from the tree
         self.__tree._remove_with_module(lambda module: self._owns_module(name, module))
         return subcommands
+
+    def _add_help_entry(self, help_command: Optional[HelpCommand], extension: Optional[str]) -> None:
+        entry = _HelpEntry(help_command, extension, next(self._help_numbers))
+        # Only the class counts, and not the callback, which can be from a base class in the library or in another extension
+        module = type(help_command).__module__
+        for name in (*self.__extensions, *self.__busy_extensions):
+            if self._owns_module(name, module):
+                (entry.away if self.__reload_steps.get(name) == 'unload' else entry.owners).add(name)
+        if extension is not None:
+            self.__help_turns[extension] = entry.number
+            if self.__reload_steps.get(extension) == 'roll-back':
+                # The old setup runs again. What it sets now replaces what it had set before
+                self._help_record = [e for e in self._help_record if e.extension != extension or extension not in e.away]
+        self._help_record.append(entry)
+        self._tidy_help_record()
+
+    def _tidy_help_record(self) -> None:
+        # Keeps only those that the bot can still need. An entry is never the last one again if a later one stays as long,
+        # and isn't hidden before it. One from a roll-back isn't later in the end
+        record: List[_HelpEntry] = []
+        for entry in reversed(sorted(self._help_record, key=lambda e: e.number)):
+            for later in record:
+                if later.owners <= entry.owners and later.away <= entry.away and later.hidden <= entry.hidden:
+                    if later.extension is None or self.__reload_steps.get(later.extension) != 'roll-back':
+                        break
+            else:
+                record.append(entry)
+        self._help_record = record[::-1]
+
+    def _remove_help_entries(self, name: str) -> None:
+        self._remember_help_place(*self._get_help_place())
+        if self.__reload_steps.get(name) == 'unload':
+            # What the extension sets meanwhile is for the time after that, so it stays
+            for entry in self._help_record:
+                entry.hidden = entry.hidden or name in entry.away
+        else:
+            self._help_record = [entry for entry in self._help_record if name not in entry.owners]
+        for entry in self._help_record:
+            if isinstance(entry.home, Cog) and self._owns_module(name, entry.home.__module__):
+                entry.home = None
+        self._use_last_help_entry()
+
+    def _forget_help_entries(self, name: str) -> None:
+        # An operation on this extension has ended. Nothing brings a version from before it back any more
+        loaded = name in self.__extensions
+        if not loaded:
+            self.__help_turns.pop(name, None)
+        if any(name in entry.away or not loaded and name in entry.owners for entry in self._help_record):
+            self._help_record = [entry for entry in self._help_record if name not in entry.away]
+            if loaded:
+                self._use_last_help_entry()
+            else:
+                self._remove_help_entries(name)
+
+    def _send_help_entries_away(self, name: str) -> Dict[_HelpEntry, str]:
+        # Before a reload. Returns the name of the cog that the help command is in, if that is one of the extension
+        last, (_, home) = self._get_last_help_entry(), self._get_help_place()
+        for entry in self._help_record:
+            if name in entry.owners:
+                entry.owners.remove(name)
+                entry.away.add(name)
+        if last is not None and isinstance(home, str) and self._owns_module(name, self.__cogs[home].__module__):
+            return {last: home}
+        return {}
+
+    def _put_back_help_entries(self, name: str, turn: int) -> None:
+        # The old setup has run again, so its extension counts as if it had never been away
+        self._remember_help_place(*self._get_help_place())
+        self.__help_turns[name] = turn
+        for entry in self._help_record:
+            if name in entry.away:
+                entry.away.remove(name)
+                entry.owners.add(name)
+                entry.hidden = bool(entry.away)
+            elif entry.extension == name:
+                entry.number = turn
+        self._tidy_help_record()
+        self._use_last_help_entry()
+
+    def _get_last_help_entry(self) -> Optional[_HelpEntry]:
+        return next((entry for entry in reversed(self._help_record) if not entry.hidden), None)
+
+    def _get_help_place(self) -> Tuple[List[str], Union[Cog, str, None]]:
+        if self._help_command is None:
+            return [], None
+        command, cog = self._help_command._command_impl, self._help_command.cog
+        names = [name for name, other in self.all_commands.items() if other is command]
+        return names, cog.qualified_name if cog is not None and self.__cogs.get(cog.qualified_name) is cog else cog
+
+    def _remember_help_place(self, names: List[str], home: Union[Cog, str, None]) -> None:
+        # For when the help command comes back. The same one can have several entries: an extension can have set it again,
+        # and then it has left the cog of the first one
+        for entry in self._help_record:
+            if entry.help_command is self._help_command:
+                entry.names, entry.home = names, entry.home if home is None else home
+
+    def _use_last_help_entry(self) -> None:
+        entry = self._get_last_help_entry()
+        if entry is None:
+            # A subclass has a property of its own, and never calls ours
+            return
+        old, new = self._help_command, entry.help_command
+        try:
+            if old is not None and old is not new:
+                old._command_impl._eject_cog()
+                self._remove_commands([old._command_impl])
+        finally:
+            self._help_command = new
+            if new is not None:
+                if old is not new:
+                    for name in entry.names:
+                        if name not in self.all_commands:
+                            self._add_name(name, new._command_impl)
+                # It can also have stayed in the bot, and lost its cog
+                if new.cog is None and entry.home is not None:
+                    new.cog = self.__cogs.get(entry.home) if isinstance(entry.home, str) else entry.home
+                entry.home = None
 
     async def _call_module_finalizers(self, lib: types.ModuleType, key: str, clean_up: _CleanUp) -> None:
         try:
@@ -1200,6 +1368,7 @@ class BotBase(GroupMixin[None]):
 
     async def _load_from_module_spec(self, spec: importlib.machinery.ModuleSpec, key: str) -> None:
         # precondition: key not in self.__extensions
+        self.__help_turns[key] = next(self._help_numbers)
         modules = self._get_modules(key)
         attributes = {name: set(vars(module)) for name, module in modules.items() if isinstance(module, types.ModuleType)}
         lib = importlib.util.module_from_spec(spec)
@@ -1283,7 +1452,7 @@ class BotBase(GroupMixin[None]):
             with _set_variable(_reloading, None):
                 await self._find_and_load(name)
         else:
-            with self._reserve_extension(name, errors.ExtensionAlreadyLoaded):
+            with self._reserve_extension(name, errors.ExtensionAlreadyLoaded, can_fail=True):
                 await self._find_and_load(name)
 
     async def _find_and_load(self, name: str) -> None:
@@ -1303,6 +1472,11 @@ class BotBase(GroupMixin[None]):
 
         When the extension is unloaded, all commands, listeners, and cogs are
         removed from the bot and the module is un-imported.
+
+        If the extension has set :attr:`help_command` in its ``setup``, or if that was set while the
+        extension was loaded and has a class of it, then the bot has the help command from before
+        that again. If it should have another one, set that in ``teardown``, with a class that
+        isn't from the extension.
 
         This includes the submodules of the extension, except for those that were loaded as
         extensions themselves. Unload these separately, for example in ``teardown``.
@@ -1361,6 +1535,10 @@ class BotBase(GroupMixin[None]):
         If the reload is cancelled, for example by a timeout, then there is no roll-back since that
         would run ``setup`` again. The extension is unloaded in this case.
 
+        If :attr:`help_command` has a class of the extension, but something else than its ``setup``
+        has set it while the extension was loaded, then a reload that worked removes it, like an
+        unload. Set a new one then. After a roll-back the bot has the old one again.
+
         Parameters
         ------------
         name: :class:`str`
@@ -1389,7 +1567,7 @@ class BotBase(GroupMixin[None]):
         """
 
         name = self._resolve_name(name, package)
-        with self._reserve_extension(name, errors.ExtensionNotLoaded):
+        with self._reserve_extension(name, errors.ExtensionNotLoaded, can_fail=True):
             lib = self.__extensions.get(name)
             if lib is None:
                 raise errors.ExtensionNotLoaded(name)
@@ -1402,10 +1580,26 @@ class BotBase(GroupMixin[None]):
                 for cog_name, cog in self.__cogs.items()
                 if self._owns_module(lib.__name__, cog.__module__)
             }
+            help_limits: Dict[Tuple[Optional[str], Type[HelpCommand]], Any] = {
+                (name, type(entry.help_command)): (
+                    entry.help_command._command_impl._buckets,
+                    entry.help_command._command_impl._max_concurrency,
+                )
+                for entry in self._help_record
+                if entry.help_command is not None and name in entry.owners
+            }
+            help_turn = self.__help_turns.get(name, 0)
 
             # Unload and then load the module...
             clean_up = _CleanUp()
-            subcommands = await self._unload_module(lib, name, clean_up)
+            help_homes = self._send_help_entries_away(name)
+            self.__reload_steps[name] = 'unload'
+            try:
+                subcommands = await self._unload_module(lib, name, clean_up)
+                with clean_up.step():
+                    self._remove_help_entries(name)
+            finally:
+                del self.__reload_steps[name]
             if clean_up.error is None:
                 with _set_variable(_reloading, (self, name)):
                     await clean_up.run(self.load_extension, name)
@@ -1417,22 +1611,39 @@ class BotBase(GroupMixin[None]):
             loaded = self.__extensions.get(name)
             if loaded is not None:
                 await self._unload_module(loaded, name, clean_up)
+            # The old version can also have set one while it was unloaded
+            with clean_up.step():
+                self._remove_help_entries(name)
 
             try:
                 clean_up.finish()
             except Exception:
                 # if the old setup fails, then Python adds this error at the end of its context
                 self.__old_limits.update(limits)
+                self.__old_help_limits.update(help_limits)
+                self.__reload_steps[name] = 'roll-back'
                 try:
-                    await self._roll_back(lib, name, modules, subcommands)
+                    await self._roll_back(lib, name, modules, subcommands, help_homes, help_turn)
                 finally:
+                    del self.__reload_steps[name]
                     for key in limits:
                         self.__old_limits.pop(key, None)
+                    for key in help_limits:
+                        self.__old_help_limits.pop(key, None)
                 raise
+            finally:
+                # An error that somebody keeps also keeps this
+                help_homes.clear()
             # no roll-back after a cancellation: the task has to end, but setup could take forever
 
     async def _roll_back(
-        self, lib: types.ModuleType, name: str, modules: Dict[str, types.ModuleType], subcommands: _Subcommands
+        self,
+        lib: types.ModuleType,
+        name: str,
+        modules: Dict[str, types.ModuleType],
+        subcommands: _Subcommands,
+        help_homes: Dict[_HelpEntry, str],
+        help_turn: int,
     ) -> None:
         # let's load it from our old compiled library.
         # its modules have to be back before that, since setup can import them
@@ -1440,6 +1651,9 @@ class BotBase(GroupMixin[None]):
 
         async def setup() -> None:
             await lib.setup(self)
+            for entry, home in help_homes.items():
+                entry.home = entry.home or home
+            self._put_back_help_entries(name, help_turn)
             # put back the subcommands that decorators had added, unless setup used their name for another one
             for group, copies in subcommands:
                 # if setup has updated the group, then the group around it still has the old slash half
@@ -1479,19 +1693,29 @@ class BotBase(GroupMixin[None]):
         if value is not None and not isinstance(value, HelpCommand):
             raise TypeError('help_command must be a subclass of HelpCommand')
 
-        old = self._help_command
+        old, place = self._help_command, self._get_help_place()
+        operation = _operation.get()
+        extension = next((name for name, other in self.__busy_extensions.items() if other is operation), None)
         # It makes room for the new one, but leaves its cog only when nothing can fail any more
-        was_registered = old is not None and old._unregister(self)
+        names = [] if old is None else old._unregister(self)
         if value is not None:
             try:
                 value._add_to_bot(self)
             except Exception:
-                if was_registered:
-                    self.add_command(old._command_impl)  # type: ignore # old is not None
+                # Not with add_command, which would use the name that Command.update gave it since.
+                # In the same order, since remove_command takes the first one for the name and the others for aliases
+                for name in names:
+                    self._add_name(name, old._command_impl)  # type: ignore # old is not None
                 raise
+            limits = self.__old_help_limits.get((extension, type(value)))
+            if limits is not None:
+                # setup makes the old one again, in a roll-back. Its uses count on, as in Cog._set_limits
+                value._command_impl._buckets, value._command_impl._max_concurrency = limits
         if old is not None:
             old._command_impl._eject_cog()
+        self._remember_help_place(*place)
         self._help_command = value
+        self._add_help_entry(value, extension)
 
     # application command interop
 

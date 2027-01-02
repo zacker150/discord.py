@@ -14,7 +14,7 @@ OBJECTS = [
 MEMBERS = ['Ghosts', 'OldAnswer', 'StaleUser', 'PartialUser', 'StuckLarge']
 INV = {
     'GuildCache': 'TypeOK CacheMatchesServer GlobalMatchesGuild OnlyVoiceHasEntry ThreadSelfIsTrue StageLinkIsTrue MessageFollows MessageGuildIsCached AuthorGuildIsCached',
-    'MemberCache': 'TypeOK GhostsAreKnown ChunkedIsTrue CountIsRight LargeIsRight JoinIsHeard NothingRaises BotIsCached RolesAreRight NamesAreRight NobodyFalselyOnline ListIsLoaded',
+    'MemberCache': 'TypeOK GhostsAreKnown ChunkedIsTrue CountIsRight LargeIsRight JoinIsHeard NothingRaises BotIsCached RolesAreRight NamesAreRight NobodyFalselyOnline BotIsOnline ListIsLoaded',
 }
 PROP = {'GuildCache': 'NothingValidLost EventuallyRight BackOnline', 'MemberCache': 'ValidMembersStay MembersSettle'}
 ACTION = {'GuildCache': 'NothingValidLost', 'MemberCache': 'ValidMembersStay'}

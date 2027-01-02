@@ -27,7 +27,7 @@ class Run(NamedTuple):
 ALL_FIXED = {
     'Accepted': '{}',
     'Fixed': '{"checks", "limits", "hooks", "enabled", "Subcommands", "SlashGroup", "Parent", "Refused", "OldAliases", '
-    '"SlashArguments", "Forgets", "HybridHalf", "GroupCogKeeps"}',
+    '"SlashArguments", "Forgets", "HybridHalf", "Unbound", "GroupCogKeeps"}',
 }
 RUNS = {
     'Names': Run('Names'),
@@ -35,6 +35,7 @@ RUNS = {
     'SlashGroups': Run('SlashGroups'),
     'Settings': Run('Settings'),
     'Switch': Run('Switch'),
+    'Cogs': Run('Cogs'),
     # Each fix is needed
     'DropsChecks': Run('Settings', 'NothingLost', 'checks', {'Settings': '{"checks"}'}),
     'DropsLimits': Run('Settings', 'NothingLost', 'limits', {'Settings': '{"limits"}'}),
@@ -50,6 +51,7 @@ RUNS = {
     'Forgets': Run('Names', 'NothingLost', 'Forgets'),
     'DropsEnabled': Run('Settings', 'NothingLost', 'enabled', {'Settings': '{"enabled"}'}),
     'HybridHalf': Run('Names', 'DiscordGetsIt', 'HybridHalf'),
+    'NoCog': Run('Cogs', 'SlashUseHasCog', 'Unbound'),
     'NoPutBack': Run('Aliases', 'OthersUntouched', 'OldAliases', {'Wrong': '{"NoPutBack"}'}),
     # Known limits, which are not fixed. The other configs overlook them
     'GroupCogKeeps': Run('Names', 'KnownAsAdded', 'GroupCogKeeps'),

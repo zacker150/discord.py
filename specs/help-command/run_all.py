@@ -43,6 +43,7 @@ RUNS = {
     'SharedCopyReinvoke': Run('Kinds', 'NoCrash', 'OwnCopy'),
     'SharedHandler': Run('Kinds', 'ErrorsReachOwnHandler', 'OwnHandler'),
     'SharedHandlerCog': Run('Moves', 'NoCrash', 'OwnHandler'),
+    'UnseenError': Run('Moves', 'ErrorsAreSeen', 'LoggedCog'),
     'SharedPages': Run('Kinds', 'OwnLines', 'OwnPages'),
     'HiddenCog': Run('Moves', 'StaysInCog', 'CogStays'),
     'HiddenCogSkipsCheck': Run('Moves', 'CogCheckRuns', 'CogStays'),
@@ -54,6 +55,7 @@ RUNS = {
     'ChecksDropped': Run('Registration', 'ChecksStay', 'KeepsChecks'),
     'OthersRemoved': Run('Registration', 'OwnCommandsStay', 'OnlyOwnCommand'),
     'RefusedHalfway': Run('Registration', 'RefusedChangesNothing', 'OnlyOwnCommand', OTHER),
+    'RefusedRenamed': Run('Registration', 'RefusedChangesNothing', 'OldName', OTHER),
     'OthersListing': Run('Registration', 'CogListsItsHelp', 'OwnListing'),
     # Mistakes in a fix that the other properties would not notice
     'OwnLimiter': Run('Limited', 'LimitHolds', changes={'Wrong': '{"OwnLimiter"}'}),

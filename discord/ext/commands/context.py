@@ -445,11 +445,15 @@ class Context(discord.abc.Messageable, Generic[BotT]):
 
     @property
     def cog(self) -> Optional[Cog]:
-        """Optional[:class:`.Cog`]: Returns the cog associated with this context's command. None if it does not exist."""
+        """Optional[:class:`.Cog`]: Returns the cog associated with this context's command. None if it does not exist.
+
+        For a use of the help command this is the cog where the use began.
+        """
 
         if self.command is None:
             return None
-        return self.command.cog
+        # A help command can have left its cog, or be in another one, since this use began
+        return self.command._get_cog(self)
 
     @property
     def filesize_limit(self) -> int:

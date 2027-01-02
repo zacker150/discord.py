@@ -381,13 +381,10 @@ class Member(discord.abc.Messageable, _UserTag):
     @classmethod
     def _try_upgrade(cls, *, data: UserWithMemberPayload, guild: Guild, state: ConnectionState) -> Union[User, Self]:
         # A User object with a 'member' key
-        try:
-            member_data = data.pop('member')
-        except KeyError:
+        if 'member' not in data:
             return state.create_user(data)
-        else:
-            member_data['user'] = data  # type: ignore
-            return cls(data=member_data, guild=guild, state=state)  # type: ignore
+        # The data stays as it is. That of an edit is for the new message, the cached one and on_raw_message_edit
+        return cls(data={**data['member'], 'user': data}, guild=guild, state=state)  # type: ignore
 
     @classmethod
     def _copy(cls, member: Self) -> Self:
