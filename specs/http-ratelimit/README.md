@@ -498,7 +498,7 @@ section, "before" means the library without these repeats.
 
 | Request | Before | Now |
 |---|---|---|
-| A channel message: `send`, `reply`, `forward` | The bot gets an error, although the message may be there. If the bot sends it again, it is there twice. | It is sent again with the same nonce and files. It is there once, and the call returns it. |
+| A channel message: `send`, `reply`, `forward` | The bot gets an error, although the message may be there. If the bot sends it again, it is there twice. | It is sent again with the same nonce and files. The call returns the message, and it is there once. There is one exception, see [Known limits](#known-limits). |
 | GET, DELETE | repeated after a connection reset, but not if the connection was closed in an orderly way or in the middle of the reply | repeated in all these cases |
 | PUT, PATCH | error | repeated |
 | A POST that creates something else, for example a thread | error | error |
@@ -513,15 +513,22 @@ before.
 **The nonce is a key.** Each message of `Messageable.send` has a nonce, either the bot's own or a random one, and `enforce_nonce`.
 For such a message, Discord answers a repeated nonce with the message that is there already. Its documentation says that it
 remembers a nonce for "the past few minutes". It was measured to do so after 300 seconds, and no longer after 420. So the library
-sends a message again only within 240 seconds after the first try that Discord may have handled (`NONCE_SECONDS`). It takes a long
-rate limit to get there. After that, the bot gets the error of that first try.
+sends a message again only within 240 seconds after the first try that Discord may have handled (`NONCE_SECONDS`). A try that isn't
+done by then is given up, for example the upload of a big file on a slow line. It takes that or a long rate limit to get there. Then
+the bot gets the error of that first try.
 
 **The bot gets the error that matters.** If a try after a lost reply would have to wait for longer than `max_ratelimit_timeout`, the
 error is the lost connection, and not `RateLimited`. That one would mean that nothing was sent. For a message, a 5xx counts
-like a lost reply here. Only a first 5xx that names a long limit itself raises `RateLimited`, as before.
+like a lost reply here, unless it is the first reply and names a long limit itself. Then, and after a 5xx to any other request, the
+bot gets `RateLimited`, as before.
 
 **Each try counts.** Discord counts the lost request and the next one. So a request gives its token back after the loss and takes
-another one after the pause. It goes before requests that were made later, and doesn't hold them up during the pause.
+another one after the pause. It goes before requests that were made later, and doesn't hold them up during the pause. If the lost
+request began a new window, then no reply has named its end, and the next try can get one 429.
+
+**How long a call can take.** An edit or another safe request has no end like the 240 seconds. If its bucket is empty after the loss,
+the call waits until that window is over, and doesn't fail at once as before. A reply that is broken each time, such as a damaged
+gzip body, takes 5 tries and 16 seconds.
 
 **Closing the client ends it.** The pause ends, and nothing is sent any more. If closing the client is what ended the connection,
 the bot gets the error of the connection at once.
@@ -543,7 +550,8 @@ These are repeated, and the second time has an effect that can be seen:
 - New tags of a forum, new prompts of the onboarding and new files of a message get other IDs. They are there once.
 - Pins, reactions, a new name of a thread and joining a thread leave no second trace, such as another system message. This was
   measured by sending each of them twice, see [discord-behaviour.md](../discord-behaviour.md#rest).
-- A change that somebody else makes between the two tries is overwritten.
+- A change that is made between the two tries is overwritten, also if it is a later edit by the bot itself. The methods that change
+  the files of a message, such as `Message.add_files`, take turns, so these keep their order.
 
 #### The model
 
@@ -554,6 +562,7 @@ connection ends.
 | Property | In plain words | Kind |
 |---|---|---|
 | `ReturnedMadeOne` | A call that returned made exactly one object, or its change is there. | safety |
+| `ReturnedMadeOneMessage` | The same for messages only. It also holds after a 5xx. | safety |
 | `KeyedNeverTwo` | A message is never there twice, however its call ends. Nor is it if the bot repeats the call with the same nonce. | safety |
 | `OthersNeverTwo` | Nothing else is made twice because of a lost reply. | safety |
 | `LostReplyIsRepaired` | The bot gets no error for a message or a safe request while there are tries left. | safety |
@@ -563,7 +572,8 @@ connection ends.
 
 The constant `Slips` is `{}` for the library as it is here, `{"GiveUp"}` for the code before, and otherwise a mistake that the fix could
 make. `tests/test_lost_replies.py` plays every order of up to 5 faults on the real code, and compares the calls, the number of
-objects and the result with these rules. It also has the cases that the model leaves out, such as real connections.
+objects and the result with these rules. It also has the cases that the model leaves out, such as real connections, and the error that
+the bot gets with `max_ratelimit_timeout`.
 
 ### What users would notice
 
@@ -806,24 +816,26 @@ remembers a nonce for 3 ticks, and the client sends a message again for 2. Those
 
 | Config | Setup | Expected result | Distinct states |
 |---|---|---|---|
-| `LostReply.cfg` | a request without a key, lost replies or 5xx, 1 cancellation | no error, but `ReturnedMadeOne` and `OthersNeverTwo` are left out | 2,185,825 |
-| `LostReplyKinds.cfg` | a safe request, 1 cancellation, 1 global limit | no error | 19,388,759 (28 min) |
-| `LostReplyOthers.cfg` | a request without a key, 1 cancellation, 1 global limit | no error | 4,680,420 (7 min) |
-| `LostReplySteps.cfg` | the same with a bucket with steps | no error | 7,053,976 (12 min) |
-| `LostReplyThree.cfg` | one request of each kind, 2 tries, 1 lost reply, 1 cancellation, 1 global limit | no error | 24,339,023 (37 min) |
-| `LostReplySameKey.cfg` | the bot makes the call twice with one nonce, while Discord remembers it | no error | 25,386,975 (28 min) |
-| `LostReplyLive.cfg` | `EveryRequestEnds` | no error | 3,554,632 (34 min) |
+| `LostReply.cfg` | a request without a key, lost replies or 5xx, 1 cancellation | no error, but `OthersNeverTwo` is left out, and `ReturnedMadeOne` is checked for the message only | 2,008,731 |
+| `LostReplyKinds.cfg` | a safe request, 1 cancellation, 1 global limit | no error | 17,941,575 (15 min) |
+| `LostReplyOthers.cfg` | a request without a key, 1 cancellation, 1 global limit | no error | 4,185,932 (4 min) |
+| `LostReplySteps.cfg` | the same with a bucket with steps | no error | 6,471,847 (9 min) |
+| `LostReplyThree.cfg` | one request of each kind, 2 tries, 1 lost reply, 1 cancellation, 1 global limit | no error | 24,027,695 (19 min) |
+| `LostReplySameKey.cfg` | the bot makes the call twice with one nonce, while Discord remembers it | no error | 10,627,020 (9 min) |
+| `LostReplyLive.cfg` | `EveryRequestEnds` | no error | 3,169,999 (20 min) |
 | `LostReplyGivesUp.cfg` | the code before | fails: `LostReplyIsRepaired` | 25 |
 | `CarelessRepeatAll.cfg` | every request is repeated | fails: `OthersNeverTwo` | about 140 |
-| `CarelessNewKey.cfg` | each try has its own nonce | fails: `KeyedNeverTwo` | about 160 |
-| `CarelessNoDeadline.cfg` | a message is sent again, however late | fails: `KeyedNeverTwo` | about 1,800 |
-| `CarelessOneToken.cfg` | 2 requests, and the next try uses the token of the lost one | fails: `NoForeseeable429` | about 3,600 |
+| `CarelessNewKey.cfg` | each try has its own nonce | fails: `KeyedNeverTwo` | about 180 |
+| `CarelessNewKeyReturned.cfg` | the same | fails: `ReturnedMadeOne` | about 230 |
+| `CarelessNoDeadline.cfg` | a message is sent again, however late | fails: `KeyedNeverTwo` | about 2,000 |
+| `CarelessSlowTry.cfg` | 2 requests, and the last try of a message can take as long as it needs | fails: `KeyedNeverTwo` | about 15,000 |
+| `CarelessOneToken.cfg` | 2 requests, and the next try uses the token of the lost one | fails: `NoForeseeable429` | about 5,200 |
 | `CarelessLostToken.cfg` | the token of the lost try isn't given back | fails: `TokensAreReturned` | 23 |
 | `CarelessSendClosed.cfg` | the pause goes on after the client is closed | fails: `ClosedSendsNothing` | about 130 |
 | `KnownLimitErrno.cfg` | a request without a key is repeated after errno 54 and 10054 | fails: `OthersNeverTwo` | about 210 |
 | `KnownLimit5xx.cfg` | a request without a key is repeated after a 5xx | fails: `OthersNeverTwo` | about 210 |
 | `LostReplyReached.cfg` | shows that a call is repaired | fails: `NeverRepaired` | about 240 |
-| `LostReplyReachedLate.cfg` | shows that it can be too late for the next try | fails: `NeverTooLate` | about 280 |
+| `LostReplyReachedLate.cfg` | shows that it can be too late for the next try | fails: `NeverTooLate` | about 300 |
 | `LostReplyReachedTwice.cfg` | shows that a safe request can be applied twice | fails: `NeverAppliedTwice` | about 240 |
 
 A failing run stops at the first error, so its count changes a little from run to run. The
@@ -901,6 +913,8 @@ None of these can hide a problem that was found, but they are not checked:
 - `asyncio.Lock`, futures and loop timers work as documented. A timer may fire one tick of the loop's clock early.
 - A request that is cancelled reaches Discord before the cancellation or not at all.
 - Every request ends at some point. aiohttp has a 5 minute default timeout.
+- A message that is sent again and given up after 240 seconds reaches Discord within the next minute or not at all.
+- The computer doesn't sleep between a lost reply and the end of the next tries, see [Known limits](#known-limits).
 - `Limit`, `Remaining` and `Reset` fit one of the two kinds. In `Steps.cfg` and the like a step is one tick, so the client always
   learns its exact length. `StepsCoarse.cfg` has 2 ticks per step. There the client can take a step for shorter than it is.
 - A `retry_after` of at least 0.3 s, although one token is free earlier, isn't in the model. `repro/test_steps.py` has it. So are
@@ -954,7 +968,10 @@ These are real, but the fix would cost more than it gives.
 - **A retry after a 5xx isn't counted as another request.** If tokens are left and the first try was counted, one 429 can follow.
 - **A request without a key can still create something twice.** The library repeats every request after a 5xx, and after errno 54 and
   10054, although Discord may have handled it. So a thread, a channel or an invite can be there up to 5 times.
-  `KnownLimit5xx.cfg` and `KnownLimitErrno.cfg` show this. A channel message has a key, its nonce, and is there once.
+  `KnownLimit5xx.cfg` and `KnownLimitErrno.cfg` show this. A channel message has a key, its nonce.
+- **A message can be there twice if the computer sleeps before it is sent again.** The clock of the event loop stands still on Linux and
+  macOS meanwhile, so the 240 seconds take longer. If the computer sleeps for more than about 5 minutes between the first try
+  and the end of the last one, Discord can have forgotten the nonce.
 - **A message that somebody deletes before the next try raises `NotFound`.** Discord answers so if the nonce belongs to a deleted
   message.
 - **The client holds back a token for each unfinished request when a window begins.** It is free again only when the reply
