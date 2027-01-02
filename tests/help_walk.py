@@ -12,6 +12,7 @@ import contextvars
 import copy
 import importlib.util
 import json
+import logging
 import pathlib
 import re
 from typing import Any, List, Optional, Tuple
@@ -44,7 +45,7 @@ class Graph:
         data = json.loads((SPEC / 'graphs' / f'{name}.graph').read_text(encoding='utf8'))
         self.source: str = data['source']
         self.labels: List[Tuple[Any, str]] = [(who, what) for who, what in data['labels']]
-        self.initial: List[Tuple[int, bool]] = data['initial']
+        self.initial: List[Tuple[int, Any]] = data['initial']  # and how the help command and its cogs are made
         self.steps: List[List[Tuple[int, int]]] = data['steps']
         self.states: List[Any] = [data['seen'][seen] for seen in data['states']]
 
@@ -72,6 +73,17 @@ class Use:
         return [sorted(part) if isinstance(part, set) else part for part in (*found, *rest)]
 
 
+class Logged(logging.Handler):
+    """Tells a walk which uses have an error in the log."""
+
+    def __init__(self, walk: Real) -> None:
+        super().__init__()
+        self.walk = walk
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.walk.uses[WHO.get()].logged = True
+
+
 class Real:
     """A bot with one help command that somebody can use in several channels, one for each use."""
 
@@ -81,12 +93,19 @@ class Real:
         self.numbers = [int(number) for number in re.findall(r'\d+', constants['Uses'])]
         self.cog_numbers = [int(number) for number in re.findall(r'\d+', constants['Cogs'])]
         intents = discord.Intents(guilds=True, guild_messages=True, message_content=True)
-        self.bot = commands.Bot(command_prefix='!', intents=intents, help_command=None)
+        walk = self
+
+        class Bot(commands.Bot):
+            async def on_command_error(self, ctx, error, /):
+                walk.uses[ctx.channel.id - 20].raised = True
+                await super().on_command_error(ctx, error)
+
+        self.bot = Bot(command_prefix='!', intents=intents, help_command=None)
         self.bot.check_once(self.gate_of('once'))
         self.bot.check(self.gate_of('global'))
         self.bot.before_invoke(self.gate_of('before'))
         self.bot.after_invoke(self.gate_of('after'))
-        self.bot.add_listener(self.on_error, 'on_command_error')
+
         self.bot.add_command(commands.Command(self.gate_of('other'), name='other'))
         self.messages = {
             (who, text): payloads.message(
@@ -96,10 +115,10 @@ class Real:
             for text in ('!other', '!help x')
         }
 
-    def begin(self, cog: int, overridden: bool) -> None:
+    def begin(self, cog: int, overridden: bool, hearing: List[int]) -> None:
         """Nobody has used the help command yet. It and the cogs are new ones, and hold all that lasts."""
         self.uses = {who: Use() for who in self.numbers}
-        self.cogs = {number: self.make_cog(number) for number in self.cog_numbers}
+        self.cogs = {number: self.make_cog(number, number in hearing) for number in self.cog_numbers}
         self.help = self.make_help(overridden)
         self.bot.help_command = self.help
         self.help.cog = self.cogs.get(cog)
@@ -188,7 +207,7 @@ class Real:
         attrs: Any = {'max_concurrency': commands.MaxConcurrency(1, per=commands.BucketType.default, wait=True)}
         return Help(verify_checks=False, paginator=commands.Paginator(), command_attrs=attrs if walk.limited else {})
 
-    def make_cog(walk, number: int) -> commands.Cog:
+    def make_cog(walk, number: int, hears: bool) -> commands.Cog:
         class Cog(commands.Cog, name=f'Cog {number}'):
             async def cog_check(self, ctx):
                 walk.uses[WHO.get()].cogcheck = number
@@ -201,16 +220,12 @@ class Real:
             async def cog_after_invoke(self, ctx):
                 walk.uses[WHO.get()].after = number
 
+        class HearingCog(Cog, name=f'Cog {number}'):
             async def cog_command_error(self, ctx, error):
                 walk.uses[WHO.get()].errcog = number
                 await walk.stop('cogerror')
 
-        return Cog()
-
-    async def on_error(self, ctx, error) -> None:
-        use = self.uses[ctx.channel.id - 20]
-        # Where the default on_command_error logs the error, except that the cogs here have a handler
-        use.raised, use.logged = True, not ctx.command.has_error_handler()
+        return HearingCog() if hears else Cog()
 
     async def start(self, who: int, kind: str) -> str:
         WHO.set(who)
@@ -269,7 +284,11 @@ class Real:
         """Whether a use that waited for the slot has gone on. In the model that is a step of its own."""
         gate = self.uses[who].gate
         others = [use.gate for number, use in self.uses.items() if number != who]
-        return gate is not None and gate[0] == 'parse' and not any(g and g[0] in ('parse', 'before', 'body', 'send') for g in others)
+        return (
+            gate is not None
+            and gate[0] == 'parse'
+            and not any(g and g[0] in ('parse', 'before', 'body', 'send') for g in others)
+        )
 
     async def end(self) -> None:
         for use in self.uses.values():
@@ -309,10 +328,21 @@ async def walk(name: str) -> int:
     tour = Tour(model)
     real = Real(name)
     await real.log_in()
-    for initial, overridden in model.initial:
+    logger, logged = logging.getLogger('discord.ext.commands.bot'), Logged(real)
+    logger.addHandler(logged)
+    try:
+        await take_all(name, model, tour, real)
+    finally:
+        logger.removeHandler(logged)
+    assert not tour.left
+    return sum(map(len, model.steps))
+
+
+async def take_all(name: str, model: Graph, tour: Tour, real: Real) -> None:
+    for initial, (overridden, hearing) in model.initial:
         while tour.has_more(initial):
             at, path = initial, []
-            real.begin(model.states[at][0], overridden)
+            real.begin(model.states[at][0], overridden, hearing)
             while True:
                 expected, found = model.states[at], real.seen()
                 waits = [use[0] == 'slot' for use in expected[1]]
@@ -321,7 +351,9 @@ async def walk(name: str) -> int:
                         found[1][who - 1][0] = 'slot'
                 if found != expected:
                     await real.end()  # the library can swallow one cancellation, and then closing the event loop would hang
-                    raise Mismatch(f'{name}, overridden={overridden}: {path}\nmodel   {expected}\nlibrary {found}')
+                    raise Mismatch(
+                        f'{name}, overridden={overridden}, hearing={hearing}: {path}\nmodel   {expected}\nlibrary {found}'
+                    )
                 step = tour.choose(at)
                 if step is None:
                     break
@@ -330,8 +362,6 @@ async def walk(name: str) -> int:
                 if not (what == 'step' and waits[who - 1]):
                     await real.do(who, what)
             await real.end()
-    assert not tour.left
-    return sum(map(len, model.steps))
 
 
 class Registration:
@@ -339,7 +369,9 @@ class Registration:
 
     def __init__(self, name: str) -> None:
         names = ('help', 'help') if name == 'same-name' else ('help', 'play')
-        self.helps = {number: commands.DefaultHelpCommand(command_attrs={'name': name}) for number, name in enumerate(names, 1)}
+        self.helps = {
+            number: commands.DefaultHelpCommand(command_attrs={'name': name}) for number, name in enumerate(names, 1)
+        }
         intents = discord.Intents.none()
         self.bot = commands.Bot(command_prefix='!', intents=intents, help_command=self.helps[1])
         self.cog = commands.Cog()

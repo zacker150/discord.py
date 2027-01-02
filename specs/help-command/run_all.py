@@ -43,6 +43,7 @@ RUNS = {
     'SharedCopyReinvoke': Run('Kinds', 'NoCrash', 'OwnCopy'),
     'SharedHandler': Run('Kinds', 'ErrorsReachOwnHandler', 'OwnHandler'),
     'SharedHandlerCog': Run('Moves', 'NoCrash', 'OwnHandler'),
+    'UnseenError': Run('Moves', 'ErrorsAreSeen', 'LoggedCog'),
     'SharedPages': Run('Kinds', 'OwnLines', 'OwnPages'),
     'HiddenCog': Run('Moves', 'StaysInCog', 'CogStays'),
     'HiddenCogSkipsCheck': Run('Moves', 'CogCheckRuns', 'CogStays'),
