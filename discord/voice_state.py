@@ -754,6 +754,7 @@ class VoiceConnectionState:
                 await self._wait_for_gateway()  # It has to send the leave.
                 await self.disconnect(cleanup=False)
                 await asyncio.sleep(wait)
+                self_deaf, self_mute = self.self_deaf, self.self_mute  # They can have changed since the last join.
 
     async def _connect(self, reconnect: bool, timeout: float, self_deaf: bool, self_mute: bool, resume: bool) -> None:
         _log.info('Connecting to voice...')
@@ -1019,7 +1020,9 @@ class VoiceConnectionState:
                 try:
                     # If we send too much, the request waits for up to a minute before it goes out.
                     async with time_limit(timeout):
-                        await self.voice_client.channel.guild.change_voice_state(channel=channel)
+                        await self.voice_client.channel.guild.change_voice_state(
+                            channel=channel, self_deaf=self.self_deaf, self_mute=self.self_mute
+                        )
                 except BaseException:
                     self._requested_channel_id = 0
                     raise

@@ -522,7 +522,8 @@ class VoiceClient(VoiceProtocol):
     async def move_to(self, channel: Optional[abc.Snowflake], *, timeout: Optional[float] = 30.0) -> None:
         """|coro|
 
-        Moves you to a different voice channel.
+        Moves you to a different voice channel. This keeps your self-mute and self-deafen settings, but it
+        can undo a change of them from right before that Discord hasn't confirmed yet.
 
         If this times out or is cancelled, the move can still happen if Discord already has
         the request. Otherwise it is withdrawn, and this call doesn't move you later. There is

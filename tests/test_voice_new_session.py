@@ -1287,6 +1287,25 @@ class OtherConnection(OwnConnection):
         self._connection = object()
 
 
+@pytest.mark.parametrize('base', [Protocol, OwnConnection])
+@pytest.mark.asyncio
+async def test_a_protocol_without_a_channel_attribute_can_connect(world, base):
+    class NoChannel(base):
+        def __init__(self, client, channel):
+            self.client, self.target, self.states = client, channel, []
+
+        async def connect(self, **options):
+            await self.target.guild.change_voice_state(channel=self.target, self_deaf=True)
+            await until(lambda: self.states, 'the voice state')
+
+        async def disconnect(self, *, force):
+            self.cleanup()
+
+    client = world.client()
+    voice = await world.joined(client, cls=NoChannel)
+    assert client.voice_clients == [voice] and world.ops == [(GUILD, A, False, True)]
+
+
 @pytest.mark.parametrize('protocol', [Protocol, OwnConnection, OtherConnection])
 @CLIENTS
 @pytest.mark.asyncio
@@ -1812,3 +1831,173 @@ async def test_a_call_that_starts_before_resumed(world):
     await world.log_in()
     await world.back(await ended(joining, 'connect()'))
     assert sent(wire) == [A]
+
+
+# A move keeps how the bot is muted
+
+
+FLAGS = pytest.mark.parametrize(
+    'mute, deaf',
+    [(True, False), (False, True), (True, True), (False, False)],
+    ids=['muted', 'deafened', 'muted and deafened', 'open'],
+)
+
+
+def flags(world):
+    """How Discord has the bot in voice."""
+    place = world.place()
+    return int(place.channel), place.state['self_mute'], place.state['self_deaf']
+
+
+async def moves(voice, channel_id):
+    await ended(asyncio.create_task(voice.move_to(voice.guild.get_channel(channel_id))), 'move_to()')
+
+
+@FLAGS
+@pytest.mark.asyncio
+async def test_a_move_keeps_the_flags_of_connect(world, mute, deaf):
+    client = world.client()
+    voice = await world.joined(client, cls=VoiceClient, self_mute=mute, self_deaf=deaf)
+    for channel_id in (B, A):
+        await moves(voice, channel_id)
+        await world.back(voice)
+        assert world.ops[-1] == (GUILD, channel_id, mute, deaf) and flags(world) == (channel_id, mute, deaf)
+    await world.leaves(voice)
+
+
+@pytest.mark.parametrize('was', [(False, False), (True, True)], ids=['from open', 'from muted and deafened'])
+@FLAGS
+@pytest.mark.asyncio
+async def test_a_move_keeps_flags_that_changed_in_the_call(world, mute, deaf, was):
+    client = world.client()
+    voice = await world.joined(client, cls=VoiceClient, self_mute=was[0], self_deaf=was[1])
+    await mutes(world, voice, mute, deaf)
+    await settle()
+    await moves(voice, B)
+    await world.back(voice)
+    assert world.ops[-1] == (GUILD, B, mute, deaf) and flags(world) == (B, mute, deaf)
+    await world.leaves(voice)
+
+
+@pytest.mark.parametrize('mute', [True, False], ids=['mute', 'unmute'])
+@pytest.mark.asyncio
+async def test_a_move_undoes_a_change_that_discord_has_not_confirmed(world, mute):
+    """Discord can also ignore a request, so the client only keeps what it has confirmed. Both agree afterwards."""
+    client = world.client()
+    voice = await world.joined(client, cls=VoiceClient, self_mute=not mute)
+    world.plan.hold = {STATE, SERVER}
+    await voice.guild.change_voice_state(channel=voice.channel, self_mute=mute)
+    moving = asyncio.create_task(voice.move_to(voice.guild.get_channel(B)))
+    await until(lambda: len(world.ops) == 3, 'the move')
+    await world.log_in()
+    await ended(moving, 'move_to()')
+    await world.back(voice)
+    assert flags(world) == (B, not mute, False) and voice.guild.me.voice.self_mute is not mute
+    await moves(voice, A)
+    await world.back(voice)
+    assert flags(world) == (A, not mute, False)
+    await world.leaves(voice)
+
+
+@pytest.mark.asyncio
+async def test_a_request_that_is_sent_slowly_does_not_undo_a_newer_one(world, monkeypatch):
+    """Discord has confirmed both before the first call returns."""
+    client, gate = world.client(), Gate()
+    voice = await world.joined(client, cls=VoiceClient, self_mute=True)
+    send = client.ws.send
+
+    async def slow(data):
+        await send(data)
+        await gate()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(client.ws, 'send', slow)
+        unmuting = asyncio.create_task(voice.guild.change_voice_state(channel=voice.channel))
+        await gate.reached()
+    await until(lambda: not world.place().state['self_mute'], 'the unmute')
+    await mutes(world, voice, True, False)
+    gate.open()
+    await ended(unmuting, 'the first request')
+    await moves(voice, B)
+    await world.back(voice)
+    assert world.ops[-1] == (GUILD, B, True, False) and flags(world) == (B, True, False)
+    await world.leaves(voice)
+
+
+@MUTED
+@pytest.mark.asyncio
+async def test_a_move_during_a_reconnect_keeps_the_flags(world, mute, deaf):
+    client = world.client()
+    voice = await world.joined(client, cls=VoiceClient, self_mute=mute, self_deaf=deaf)
+    world.hold_handshakes()
+    world.links[-1].end(4006)
+    await until(lambda: len(world.links) == 2, 'another connection')
+    world.errors.clear()
+    await world.in_handshake()
+    moving = asyncio.create_task(voice.move_to(voice.guild.get_channel(B)))
+    await until(lambda: world.ops[-1][1] == B, 'the move')
+    world.finish_handshakes()
+    await ended(moving, 'move_to()')
+    await world.back(voice)
+    assert all(op[2:] == (mute, deaf) for op in world.ops if op[1]) and flags(world) == (B, mute, deaf)
+    await world.leaves(voice)
+
+
+@MUTED
+@pytest.mark.asyncio
+async def test_a_call_that_somebody_moves_keeps_the_flags(world, mute, deaf):
+    client = world.client()
+    voice = await world.joined(client, cls=VoiceClient, self_mute=mute, self_deaf=deaf)
+    await world.move(GUILD, B, self_mute=mute, self_deaf=deaf)
+    await until(lambda: voice.channel.id == B, 'the move')
+    await world.back(voice)
+    links = len(world.links)
+    world.links[-1].end(4006)
+    await until(lambda: len(world.links) == links + 1, 'another connection')
+    world.errors.clear()
+    await world.back(voice)
+    assert world.ops[-1] == (GUILD, B, mute, deaf)
+    await moves(voice, A)
+    await world.back(voice)
+    assert world.ops[-1] == (GUILD, A, mute, deaf) and flags(world) == (A, mute, deaf)
+    await world.leaves(voice)
+
+
+@MUTED
+@pytest.mark.asyncio
+async def test_a_mute_during_a_reconnect_that_tries_again_stays(world, mute, deaf):
+    """The bot is in voice while it waits for the voice server. If that fails, it joins again."""
+    client = world.client()
+    voice = await world.joined(client, cls=VoiceClient)
+    world.hold_handshakes()
+    world.links[-1].end(4006)
+    await until(lambda: len(world.links) == 2, 'another connection')
+    await world.in_handshake()
+    await mutes(world, voice, mute, deaf)
+    await settle()
+    world.links[-1].end(4006)
+    await until(lambda: world.ops[-1][1] is None, 'the leave')
+    world.finish_handshakes()
+    await settle()
+    clock.skip(1)
+    await world.back(voice)
+    world.errors.clear()
+    assert world.ops[-1] == (GUILD, A, mute, deaf)
+    await world.leaves(voice)
+
+
+@pytest.mark.parametrize('channel_id', [A, B], ids=['the same channel', 'another channel'])
+@pytest.mark.asyncio
+async def test_a_request_that_discord_ignores_changes_no_flags(world, channel_id):
+    """The bot stays where it is, and muted."""
+    client = world.client()
+    voice = await world.joined(client, cls=VoiceClient, self_mute=True)
+    world.answers = False
+    await voice.guild.change_voice_state(channel=voice.guild.get_channel(channel_id))
+    await world.connection().seen()
+    world.answers = True
+    assert flags(world) == (A, True, False)
+    await moves(voice, B)
+    await world.back(voice)
+    assert world.ops[-1] == (GUILD, B, True, False)
+    await world.leaves(voice)

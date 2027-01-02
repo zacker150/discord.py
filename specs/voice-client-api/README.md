@@ -203,14 +203,16 @@ until the guild has come.
   `cleanup()`, but not its `disconnect()`.
 - A move during `connect()` no longer raises `CancelledError`. `connect()` returns, connected to the new channel.
   Each such move starts the timeout of `connect()` again.
-- After a move during `connect()`, the client doesn't join a second time, so it doesn't send its mute and deaf settings
-  again either.
+- After a move during `connect()`, the client doesn't join a second time.
+- `move_to()` keeps self-mute and self-deafen as Discord has last confirmed them. Before, each move turned both off. It can undo
+  a change from right before the move that Discord hasn't confirmed yet, which takes about 0.1 s. `Guild.change_voice_state()`
+  still turns both off, unless it's told otherwise.
 - A kick during `connect()` raises `ClientException` at once. Before, `connect()` went on until it raised
   `ConnectionClosed` (4014) or `TimeoutError`.
 - `move_to(channel, timeout=None)` no longer returns if the bot ends up in another channel. It waits until the bot is
   in `channel` or the client is disconnected. "Known limits" has a case in which it goes on waiting there.
 - `move_to()` to the current channel waits if the client isn't connected at that moment, or hasn't followed a move there
-  yet. It may send a request then. As with every `move_to()`, that turns self-mute and self-deafen off.
+  yet. It may send a request then.
 - After a move to a channel that isn't cached, `channel` is a copy of the old one with the new ID. Its name and other
   attributes are still those of the old channel. Before, it was `None`.
 - An ended client can't be used again. Calling its `connect()` raises `ClientException`.
