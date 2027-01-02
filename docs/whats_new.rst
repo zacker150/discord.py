@@ -32,7 +32,7 @@ Breaking changes:
   instead of a ``gif``, also in :meth:`Asset.read`, :meth:`Asset.save` and
   :meth:`Asset.to_file`. Code that expects ``.gif``, for example in a file name, has to use
   ``.with_format('gif')``.
-- |commands| Run the checks of a command in a cog in the order of their
+- |commands| The checks of a command in a cog run in the order of their
   decorators, from top to bottom, as for a command outside a cog. With one instance of the
   cog they ran from bottom to top, except for those of a direct subcommand of a group, and
   another instance could turn them around for all. If an upper check relies on a lower one,
@@ -43,7 +43,7 @@ Breaking changes:
   the check only to the command of that instance of a cog. It was added to all.
 - :attr:`ScheduledEvent.user_count` is read-only. A bot that counts itself,
   for example in :func:`on_scheduled_event_user_add`, gets an :exc:`AttributeError` there. It
-  can drop that code, because the library counts now.
+  can drop that code, because the library now counts the users who join and leave.
 - ``Client.create_guild`` and ``Template.create_guild`` are gone. Discord
   `ended the creation of guilds by bots <https://docs.discord.com/developers/change-log#deprecating-guild-creation-by-apps>`_
   on July 15, 2025. To get a new guild, a user has to create it and
@@ -644,9 +644,6 @@ Extensions and cogs:
   in it removes them from Discord until the next one. Sync after ``add_cog`` instead. A
   name that is taken raises after ``cog_load``.
 
-Install the ``voice`` extra for DAVE support. Free-threaded Python is not yet
-validated for DAVE and emits a warning at import.
-
 Changing commands:
 
 - |commands| Keep the checks, hooks and parent of a command in
@@ -724,6 +721,9 @@ Cancelled commands:
   passing it to :func:`.on_command_error`.
 
 Voice:
+
+Install the ``voice`` extra for DAVE support. Free-threaded Python is not yet
+validated for DAVE and emits a warning at import.
 
 - A1: Add voice opcode constants and a binary websocket hook, including frames
   received before the DAVE session exists.
