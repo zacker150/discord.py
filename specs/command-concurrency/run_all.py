@@ -25,6 +25,7 @@ EXPECT = {
     'CooldownDynamic': (D, None),
     'CooldownKeys': (D, None),
     'CooldownHelp': (D, None),
+    'CooldownRebuilt': (D, None),
     'AsWritten': (C, 'any'),
     'DeletedWhileWoken': (C, 'LimitRespected'),
     'WaiterStarves': (C, 'EveryInvocationEnds'),
@@ -57,6 +58,8 @@ EXPECT = {
     'SharedCooldown': (D, 'RefusedForAReason'),
     'HelpSpends': (D, 'RefusedForAReason'),
     'HelpFails': (D, 'HelpListsIt'),
+    'RebuiltForgets': (D, 'CooldownRespected'),
+    'RebuiltShares': (D, 'RefusedForAReason'),
     'DelayedUse': (D, 'CooldownRespected'),
 }
 
