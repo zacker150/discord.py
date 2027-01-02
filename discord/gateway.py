@@ -238,6 +238,8 @@ class PresenceRatelimiter:
         self.done: int = 0
         # The one that guild.me shows: of that change, or of the login if this session had none
         self.presence: Presence = Presence.given(None, None)
+        # That of the last login, which may not have got its READY yet
+        self.login: Presence = self.presence
         # The last connection that was logged in, which one that is, and whether it still is logged in
         self.ws: DiscordWebSocket = ws
         self.connection: int = 0
@@ -301,16 +303,20 @@ class PresenceRatelimiter:
         self.done, self.presence = change.number, change.presence
         return True
 
-    def new_session(self, presence: Presence) -> None:
-        """The guilds of the last session go, and those of this one show the presence of the login until the next change."""
-        self.sent.clear()
-        self.connection += 1
-        self.presence = presence
+    def logging_in(self, ws: DiscordWebSocket, presence: Presence) -> None:
+        """Nothing else changes before READY. If that never comes, the next connection can still resume the last session."""
+        self.login = presence
+        if ws is self.ws:  # The first one. A change can be sent on it before its READY
+            self.presence = presence
 
-    def connected(self, ws: DiscordWebSocket) -> None:
-        if ws is not self.ws:  # A change can be sent on the first one before its READY
+    def connected(self, ws: DiscordWebSocket, *, resumed: bool) -> None:
+        if ws is not self.ws:
             self.ws = ws
             self.connection += 1
+            if not resumed:
+                # The guilds of the last session go, and those of this one show the presence of the login until the next change
+                self.sent.clear()
+                self.presence = self.login
         self.ready = True
         self._wake()
 
@@ -866,7 +872,7 @@ class DiscordWebSocket:
 
         await self.call_hooks('before_identify', self.shard_id, initial=self._initial_identify)
         self._identified = True
-        self._presence_limiter.new_session(presence)
+        self._presence_limiter.logging_in(self, presence)
         await self.send_as_json(payload)
         _log.debug('Shard ID %s has sent the IDENTIFY payload.', self.shard_id)
 
@@ -960,7 +966,7 @@ class DiscordWebSocket:
             self.gateway = yarl.URL(data['resume_gateway_url'])
             self._logged_in = True
             self._login_time = time.monotonic()
-            self._presence_limiter.connected(self)
+            self._presence_limiter.connected(self, resumed=False)
             _log.info('Shard ID %s has connected to Gateway (Session ID: %s).', self.shard_id, self.session_id)
 
         elif event == 'RESUMED':
@@ -968,7 +974,7 @@ class DiscordWebSocket:
             data['__shard_id__'] = self.shard_id
             self._logged_in = True
             self._login_time = time.monotonic()
-            self._presence_limiter.connected(self)
+            self._presence_limiter.connected(self, resumed=True)
             _log.info('Shard ID %s has successfully RESUMED session %s.', self.shard_id, self.session_id)
 
         try:

@@ -384,6 +384,23 @@ async def test_connect_is_called_again(first, waits):
         assert isinstance(last.exception(), ConnectionResetError)
 
 
+@fake_clock
+async def test_change_between_two_connections_that_are_both_open():
+    """The second one has sent its login, and has no READY yet. So the change goes to the first one, and the new session hasn't got it."""
+    async with World(1) as w:
+        await w.log_in()
+        await interrupt(w)
+        w.next(hold={'READY'})
+        logins = w.seen['connect']
+        w.task = asyncio.create_task(w.client.connect())
+        await w.until(lambda: w.server.wires[-1].held)
+        await w.client.change_presence(activity=discord.Game('between'))
+        await release(w)
+        await w.until(lambda: w.seen['connect'] > logins)
+        await w.up(1)
+        assert (seen(w), w.client.get_guild(1).me.activity) == (None, None)
+
+
 @both_clients
 @fake_clock
 async def test_cleanup_calls_connect(shards):

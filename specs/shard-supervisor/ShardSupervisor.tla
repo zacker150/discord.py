@@ -50,7 +50,7 @@ VARIABLES
     told,         \* For each opening, how many shards its connect() launches.
     changer,      \* The tasks in change_presence().
     shown,        \* The last presence that Discord got from each shard.
-    cached,       \* The one that guild.me has in the guilds of each shard.
+    cached,       \* The one that guild.me has in the guilds of each shard. The library remembers it for those that come later.
     newest        \* The last task in change_presence() that wrote to each shard.
 
 \* What only change_presence(), a new session and clear() change.
@@ -130,10 +130,13 @@ UserDone == [UserNone EXCEPT !.pc = "done"]
 (* `logged` is DiscordWebSocket._logged_in, `session` whether it has a     *)
 (* session ID, and `gate` is its `gateway`: the address it dialled, until  *)
 (* READY names the resume URL. It only matters while there is a session.   *)
+(* `fallback`: the resume URL answered with a server error, so this        *)
+(* connection asks for a new session. Until READY it also has the old one. *)
 (***************************************************************************)
-NewConn(dial) == [logged  |-> FALSE,
-                  session |-> dial # "identify",
-                  gate    |-> IF dial = "url" THEN "url" ELSE "default"]
+NewConn(dial) == [logged   |-> FALSE,
+                  session  |-> dial # "identify",
+                  gate     |-> IF dial = "url" THEN "url" ELSE "default",
+                  fallback |-> FALSE]
 
 \* Where the next RESUME goes. Proposed: after a connection that didn't log in,
 \* around the resume URL, but without forgetting it.
@@ -345,21 +348,21 @@ InAttempt(a, o) == CallerPc(a) = "attempt" /\ CallerShard(a) = o
 SendsReturned(o) == \A c \in Changers : WroteTo(c, o) => changer[c].at # "arrived"
 
 \* The socket is open, and `self.ws` is replaced whatever it was.
-AttemptOk(a, o) ==
+Connects(a, o, fallback) ==
     LET i == Min(FreeSocks(o))
         w == Min(FreeSlots(o))
-    IN  /\ InAttempt(a, o)
-        /\ SendsReturned(o)
+    IN  /\ SendsReturned(o)
         /\ ~HttpClosed(CallerNet(a))
-        /\ ~(Dial(a) = "url" /\ Id(o) \in DeadHosts)
         /\ IF ShardSees(o) /\ Is("SocketOpenedDuringClose")
            THEN UNCHANGED <<ws, sock, conn, work, task>>
            ELSE /\ ws' = [ws EXCEPT ![o] = i]
                 /\ sock' = [sock EXCEPT ![o][i] = "open"]
                 /\ conn' = [conn EXCEPT ![o] =
-                              IF Is("ResumeUrlForgotten") /\ Dial(a) # "identify"
-                              THEN [NewConn(Dial(a)) EXCEPT !.gate = conn[o].gate]
-                              ELSE NewConn(Dial(a))]
+                              [NewConn(Dial(a)) EXCEPT
+                                 !.fallback = fallback,
+                                 !.gate = CASE Is("ResumeUrlForgotten") /\ Dial(a) # "identify" -> conn[o].gate
+                                            [] ~Is("ResumeUrlForgotten") /\ fallback -> "default"
+                                            [] OTHER -> @]]
                 /\ IF ShardSees(o)
                    THEN task' = [task EXCEPT ![o] = 0] /\ UNCHANGED work
                    ELSE /\ work' = [work EXCEPT ![o][w] = Reading(i)]
@@ -367,13 +370,25 @@ AttemptOk(a, o) ==
         /\ Return(a, o)
         /\ UNCHANGED <<cur, queue, want, closing, closer, cancelled>>
 
+AttemptOk(a, o) ==
+    InAttempt(a, o) /\ ~(Dial(a) = "url" /\ Id(o) \in DeadHosts) /\ Connects(a, o, FALSE)
+
+\* The resume URL answers with a server error (5xx). from_client() then sends an IDENTIFY to the default gateway, in the same
+\* attempt. Without the fix, the library forgets the presence with that, and not only once READY has come.
+AttemptFallsBack(a, o) ==
+    /\ InAttempt(a, o) /\ Dial(a) = "url" /\ Connects(a, o, TRUE)
+    /\ cached' = IF Is("ForgetsAtLogin") \/ Gen(o) # cur \/ ~conn'[o].fallback THEN cached
+                 ELSE [cached EXCEPT ![Id(o)] = "first"]
+    /\ UNCHANGED <<count, told, changer, shown, newest>>
+
 \* A connection that failed before it logged in was no use at the resume URL, so
 \* the next attempt goes to the default gateway. The simplest way to do that is
 \* to write the default gateway over the URL, and loses it.
-AvoidUrl(o) == CASE ~Is("DeadResumeUrl") -> conn
-                 [] Is("DeadResumeUrl") /\ ~Is("ResumeUrlForgotten") ->
-                      [conn EXCEPT ![o].gate = "default"]
-                 [] OTHER -> [conn EXCEPT ![o].logged = FALSE]
+AvoidUrl(o) ==
+    LET c == [conn[o] EXCEPT !.fallback = FALSE]
+    IN  [conn EXCEPT ![o] = CASE ~Is("DeadResumeUrl") -> c
+                              [] Is("DeadResumeUrl") /\ ~Is("ResumeUrlForgotten") -> [c EXCEPT !.gate = "default"]
+                              [] OTHER -> [c EXCEPT !.logged = FALSE]]
 GiveUpUrl(o) == conn' = AvoidUrl(o)
 
 \* Back off, then put this event. As written, the caller sleeps right here.
@@ -455,14 +470,15 @@ AttemptAfterClose(a, o) ==
 \* READY or RESUMED arrives. Only READY names a resume URL. After RESUMED the
 \* connection keeps the address that it has.
 LogsIn(o) ==
+    LET resumed == conn[o].session /\ ~conn[o].fallback IN
     /\ ws[o] # 0
     /\ ~conn[o].logged
     /\ sock[o][ws[o]] = "open"
     /\ \E w \in Slots : work[o][w] = Reading(ws[o])
-    /\ conn' = [conn EXCEPT ![o] = [logged |-> TRUE, session |-> TRUE,
-                                    gate |-> IF conn[o].session THEN conn[o].gate ELSE "url"]]
+    /\ conn' = [conn EXCEPT ![o] = [logged |-> TRUE, session |-> TRUE, fallback |-> FALSE,
+                                    gate |-> IF resumed THEN conn[o].gate ELSE "url"]]
     \* A new session has new Member objects and the presence of its IDENTIFY.
-    /\ IF conn[o].session \/ Gen(o) # cur THEN UNCHANGED <<shown, cached>>
+    /\ IF resumed \/ Gen(o) # cur THEN UNCHANGED <<shown, cached>>
        ELSE /\ shown' = [shown EXCEPT ![Id(o)] = "first"]
             /\ cached' = [cached EXCEPT ![Id(o)] = "first"]
     /\ UNCHANGED <<cur, sup, ws, sock, task, work, queue, want, user, lock,
@@ -983,10 +999,12 @@ SupStep(g) ==
           \/ SupTakesEvent(g) \/ SupStopsWaiting(g) \/ SupClosed(g) \/ SupWaited(g)
           \/ \E o \in Objs : Attempts(<<"sup", g>>, o)
        /\ UNCHANGED extra
+    \/ \E o \in Objs : AttemptFallsBack(<<"sup", g>>, o)
 UserStep(u) ==
-    /\ \/ UserShuts(u) \/ UserDisconnected(u)
-       \/ \E o \in Objs : Attempts(<<"user", u>>, o)
-    /\ UNCHANGED extra
+    \/ /\ \/ UserShuts(u) \/ UserDisconnected(u)
+          \/ \E o \in Objs : Attempts(<<"user", u>>, o)
+       /\ UNCHANGED extra
+    \/ \E o \in Objs : AttemptFallsBack(<<"user", u>>, o)
 CloseStep ==
     /\ \/ \E g \in Gens : CloseShards(g) \/ CloseHttp(g)
        \/ CloseRaises \/ CloseWaitsForItself \/ CloseEnds
@@ -1080,7 +1098,7 @@ UserTypes == [pc    : {"idle", "lock", "shut", "disconnect", "attempt", "backoff
 WorkTypes == [pc   : {"none", "read", "backoff"},
               sid  : {0} \cup Socks,
               then : {"", "reconnect", "resume", "identify"}]
-ConnTypes == [logged : BOOLEAN, session : BOOLEAN, gate : {"default", "url"}]
+ConnTypes == [logged : BOOLEAN, session : BOOLEAN, gate : {"default", "url"}, fallback : BOOLEAN]
 EventRecords == [type  : EventTypes,
                  shard : {0} \cup Objs,
                  sid   : {0} \cup Socks,
@@ -1187,8 +1205,10 @@ CountIsLaunched == told[cur] # 0 => count = told[cur]
 \* connect() waits for another, it stays. Discovery.cfg stops there.
 CountCanChange == count = 0 \/ \E g \in Gens : sup[g].pc = "discover"
 
-\* Once nobody is changing the presence, `guild.me` shows what Discord has.
-PresenceIsCurrent == (\A c \in Changers : changer[c].pc \in {"idle", "done"}) => cached = shown
+\* Once nobody is changing the presence, `guild.me` shows what Discord has. Before READY nobody knows which session that will be.
+PresenceIsCurrent ==
+    (\A c \in Changers : changer[c].pc \in {"idle", "done"}) =>
+        \A o \in Objs : Gen(o) = cur /\ ~conn[o].fallback => cached[Id(o)] = shown[Id(o)]
 
 Quiet(g) == /\ sup[g].pc = "done"
             /\ \A u \in Users : user[u].pc \in {"idle", "done"}

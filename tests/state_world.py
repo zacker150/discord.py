@@ -143,9 +143,16 @@ class World:
             conn.deliver(event['s'])
             self.handle(event, shard)
 
-    async def reconnect(self, shard=0):
-        """The connection breaks, and the session is resumed on a new one."""
+    async def reconnect(self, shard=0, *, failed_login=False):
+        """The connection breaks, and the session is resumed on a new one.
+
+        With `failed_login`, the address for that first answers with a server error. The library then asks for a new session at the
+        other address, and that connection ends before READY.
+        """
         before = self.seen['resumed']
+        if failed_login:
+            self.next(refuse=503)
+            self.next(login=4000)
         await self.wire(shard).abort()
         await self.until(lambda: self.seen['resumed'] > before)
 
