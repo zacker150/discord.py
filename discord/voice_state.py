@@ -318,6 +318,8 @@ class VoiceConnectionState:
     _asked_to_join: bool = False
     # Until new_session(), which follows session_lost() once Discord has sent the guild.
     _awaits_guild: bool = False
+    # Our channel was deleted between two sessions. Until Discord tells us of another one, we can only join for a move_to().
+    _channel_is_gone: bool = False
     # A connect() is waiting for the connection.
     _connecting: bool = False
     # When connecting times out, on the clock of the event loop. It is missing until connect() is called.
@@ -827,18 +829,24 @@ class VoiceConnectionState:
         """This follows session_lost() once Discord has sent the guild. It's None if the bot isn't in it any more."""
         self._awaits_guild = False
         channel = self.voice_client.channel
-        if guild is not None and guild.member_count is not None:  # And not only listed in READY
-            known = guild.get_channel(channel.id)
-            if known is None:
-                # A move_to() that waits can still take us to another one. Its request needs the new guild.
-                known = copy.copy(channel)
-                known.guild = guild
-            self.voice_client.channel = known  # type: ignore
-        if guild is None or all(map(self._is_gone, (channel.id, *self._moves.values()))):
+        if guild is None:
+            channel = None
+        elif not guild.unavailable or guild.member_count is not None:
+            # Discord has sent it, though it may have become unavailable since then.
+            channel = guild.get_channel(channel.id)
+            if channel is not None:
+                self._channel_is_gone = False
+            elif any(guild.get_channel(channel_id) for channel_id in self._moves.values()):
+                # We're about to leave it. But that move_to() can still give up, so its channel isn't ours yet.
+                self._channel_is_gone = True
+                channel = copy.copy(self.voice_client.channel)
+                channel.guild = guild
+        if channel is None:
             _log.info('The voice channel is gone, disconnecting from voice.')
             await self.disconnect()
             return
 
+        self.voice_client.channel = channel  # type: ignore
         self._wake_waiters()
 
     async def _start_over_in_new_session(self, previous: List[asyncio.Task], ws: DiscordVoiceWebSocket) -> None:
@@ -1111,11 +1119,9 @@ class VoiceConnectionState:
             return
         guild, channel = self.guild, self.voice_client.channel
         moves = list(self._moves)
-        gone = self._is_gone(channel.id)
-        if gone:
-            moves = [move for move in moves if not self._is_gone(self._moves[move])]
-            # connect() can come before the event for a new channel.
-            if not moves and (self._out_of_voice or not self._connecting):
+        if self._channel_is_gone:
+            moves = [move for move in moves if guild.get_channel(self._moves[move])]
+            if not moves:
                 _log.info('The voice channel is gone, disconnecting from voice.')
                 await self.disconnect()
                 return
@@ -1129,7 +1135,7 @@ class VoiceConnectionState:
         self._events.ask_to_join()
         self._out_of_voice = False
         self.state = ConnectionFlowState.set_guild_voice_state
-        if move is not None and (move is not self._followed or gone):
+        if move is not None and (move is not self._followed or self._channel_is_gone):
             # Our leave may have gone out after the request of a move_to() that still waits, and this join would undo that.
             # But only once: Discord ignores it if the channel is full, and we would stay out of voice. If Discord has
             # answered, that's our own channel by now. Without a channel of our own, there's nowhere else to go.
@@ -1150,13 +1156,9 @@ class VoiceConnectionState:
             before_write.set(None)
         written()  # In case something else has sent it.
 
-    def _is_gone(self, channel_id: int) -> bool:
-        # Without the guilds intent, Discord only lists the guild in READY, and no channel is known.
-        return self.guild.member_count is not None and self.guild.get_channel(channel_id) is None
-
     def _gateway_is_open(self) -> bool:
         ws = self._gateway()
-        return ws is not None and ws.open  # type: ignore
+        return ws is not None and ws.open
 
     def _gateway_is_away(self) -> bool:
         return self.voice_client._state._is_gateway_away(self.guild.id)
@@ -1409,4 +1411,5 @@ class VoiceConnectionState:
             channel = copy.copy(self.voice_client.channel)
             channel.id = channel_id
         self.voice_client.channel = channel  # type: ignore
+        self._channel_is_gone = False
         self._wake_waiters()

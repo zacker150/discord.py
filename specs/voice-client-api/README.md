@@ -159,11 +159,10 @@ still wait, that a websocket opens or fails soon, and that no request is on its 
   earlier one that has had its join already only gets another if a different call had one in between, or in a new
   session. **A `move_to()` that times out or is cancelled is withdrawn, unless its request has already been sent.**
   After the error, the program can do something else, and a late move would get in its way.
-- A channel that is deleted while the client is out of voice: Discord ignores a join for it, and sends nothing that
-  would end the call. So before each join, the client looks whether the guild that Discord has sent still has its
-  channel. If not, it joins for the latest waiting call whose channel is still there, as often as it takes, and ends
-  when there is none. It can't tell without the guilds intent, because Discord doesn't send the guild then. The first
-  join of `connect()` goes out in any case: the program may have just created the channel, and its event can come later.
+- If the client's own channel is missing from the guild that Discord sends in a new session, it was deleted. The client
+  then joins for the latest waiting call whose channel is still there, as often as it takes, and ends when there is none.
+  A new session is the only moment at which a missing channel shows that. At other times, its event can be late, or the
+  channel object of the program belongs to the guild of an earlier session.
 
 `seqack` needs no rule: a new session starts without a sequence number, and only a resumed one keeps it. The library
 never resumes a voice session by itself.
@@ -315,6 +314,10 @@ in the same order as before (`test_a_subclass_sees_every_call`). Other `VoicePro
     the calls, the bot came back in a test.
   - The client only remembers the last call that it followed. If two calls wait for full channels and the later one gives up,
     the earlier one gets a second join. That costs one more timeout.
+- **If the client's channel is deleted after Discord has sent the guild, but before the client has joined,** the client
+  doesn't notice. It asks for that channel again and again, until the program calls `disconnect()` or `move_to()`, or
+  until a new session. Discord ignores those joins, and sends nothing that would end the call. The same goes for a
+  channel that is deleted during a reconnect.
 - **After `connect(timeout=None)`, a join that Discord ignores is never repeated.** The client waits for the answer,
   without an end. So it doesn't come back to the old channel, also after the `move_to()` has given up, and doesn't
   notice that the channel was deleted. Only a new session, `disconnect()` or another `move_to()` ends that.
@@ -487,7 +490,7 @@ end.
 (`tests/fakes`): `Client`, `Guild` and everything in `voice_state.py` is the real code. Time passes by
 itself, so a timeout of 30 s takes no time.
 
-- 570 tests pass on Python 3.14, and one is skipped, because it's about `asyncio.wait_for` before 3.12. On 3.10, all 571
+- 571 tests pass on Python 3.14, and one is skipped, because it's about `asyncio.wait_for` before 3.12. On 3.10, all 572
   pass.
 - With one piece of the fixes removed, some test fails, for each of 113 pieces in `discord/`. Two of them, which put
   `asyncio.wait_for` back, are only noticed before Python 3.12. The same goes for 63 pieces of the fixes for `kept` and

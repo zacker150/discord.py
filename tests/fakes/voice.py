@@ -1295,7 +1295,7 @@ class Call(VoiceServer):
         self._presence_limiter = PresenceRatelimiter(cast(Any, self))
         self.client.http.ws_connect = self.connect
         state.user = ClientUser(state=state, data=cast(Any, payloads.user(self.place.user)))
-        channels = [payloads.channel(i, type=2, bitrate=64000, user_limit=0) for i in (100, 101, 102)]
+        channels = [payloads.channel(i, type=2, bitrate=64000, user_limit=0) for i in (100, 101)]
         self.guild: Any = Guild(
             data=cast(Any, payloads.guild(self.place.guild, members=[payloads.member(self.place.user)], channels=channels)),
             state=state,

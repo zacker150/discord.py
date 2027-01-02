@@ -848,8 +848,6 @@ Voice:
 - Behavior change: a :meth:`VoiceClient.move_to` that times out or is cancelled is withdrawn,
   unless Discord already has the request. If the client was out of voice, it went to the new
   channel later, when the program could be doing something else.
-- Disconnect from voice if the channel is deleted while the client is out of voice because of a new
-  gateway session or a reconnect. It could ask to join that channel forever.
 - Join voice again after a new gateway session or a lost voice connection even if the client
   always sends as much as it may. The join now waits in line with everything else.
 - Apply the timeout for connecting also to a new voice server that doesn't answer after a move.
