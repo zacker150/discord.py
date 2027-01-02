@@ -14,17 +14,40 @@ in specific versions.
 Fork
 ----
 
-Removed:
+Breaking changes:
 
-- Breaking change: ``Client.create_guild`` and ``Template.create_guild`` are gone. Discord
+- Python 3.10 or newer is required, up from 3.8.
+- aiohttp 3.11.0 or newer is required, up from 3.7.4. ``pip install`` already
+  picks a newer one, unless something else pins an older version.
+- :meth:`Guild.fetch_members` returns at most ``limit`` members. With 1000,
+  the default, or more, it returned all of them. Pass ``limit=None`` for that.
+- :meth:`Guild.audit_logs` with ``after`` starts with the oldest entry unless
+  ``oldest_first=False`` is given, as documented. With a ``limit``, these are other entries
+  than before.
+- A naive datetime for ``before`` is local time in
+  :meth:`abc.Messageable.pins`, :meth:`TextChannel.archived_threads` and
+  :meth:`ForumChannel.archived_threads`, as elsewhere. Discord took it for UTC. Code that
+  passes a naive UTC time has to make it aware.
+- Links of animated avatars, icons and banners are an animated ``webp``
+  instead of a ``gif``, also in :meth:`Asset.read`, :meth:`Asset.save` and
+  :meth:`Asset.to_file`. Code that expects ``.gif``, for example in a file name, has to use
+  ``.with_format('gif')``.
+- |commands| The checks of a command in a cog run in the order of their
+  decorators, from top to bottom, as for a command outside a cog. With one instance of the
+  cog they ran from bottom to top, except for those of a direct subcommand of a group, and
+  another instance could turn them around for all. If an upper check relies on a lower one,
+  swap the two decorators. This is about decorators below ``@command``. Those above it
+  still run from bottom to top, and so do the checks of commands that are only slash
+  commands.
+- |commands| :meth:`Command.add_check <.ext.commands.Command.add_check>` adds
+  the check only to the command of that instance of a cog. It was added to all.
+- :attr:`ScheduledEvent.user_count` is read-only. A bot that counts itself,
+  for example in :func:`on_scheduled_event_user_add`, gets an :exc:`AttributeError` there. It
+  can drop that code, because the library now counts the users who join and leave.
+- ``Client.create_guild`` and ``Template.create_guild`` are gone. Discord
   `ended the creation of guilds by bots <https://docs.discord.com/developers/change-log#deprecating-guild-creation-by-apps>`_
   on July 15, 2025. To get a new guild, a user has to create it and
   invite the bot.
-
-Requirements:
-
-- Breaking change: aiohttp 3.11.0 or newer is required, up from 3.7.4. ``pip install`` already
-  picks a newer one, unless something else pins an older version.
 
 Messages:
 
@@ -248,17 +271,8 @@ Lists that Discord sends in pages:
 - Behavior change: :meth:`ScheduledEvent.users` returns users in order of ascending ID with
   ``after`` or ``oldest_first=True``, and of descending ID with only ``before`` or with
   ``oldest_first=False``. Up to 100 users came the other way round.
-- Behavior change: :meth:`Guild.fetch_members` returns at most ``limit`` members. With 1000,
-  the default, or more, it returned all of them. Pass ``limit=None`` for that.
-- Behavior change: :meth:`Guild.audit_logs` with ``after`` starts with the oldest entry unless
-  ``oldest_first=False`` is given, as documented. With a ``limit``, these are other entries
-  than before.
 - Return deleted entitlements from :meth:`Client.entitlements` with ``exclude_deleted=False``.
   It only worked together with ``before``.
-- Behavior change: a naive datetime for ``before`` is local time in
-  :meth:`abc.Messageable.pins`, :meth:`TextChannel.archived_threads` and
-  :meth:`ForumChannel.archived_threads`, as elsewhere. Discord took it for UTC. Code that
-  passes a naive UTC time has to make it aware.
 
 Limits and cooldowns of commands:
 
@@ -451,9 +465,6 @@ Cached messages, threads and events:
   aren't cached. It didn't change, and became 0 when the event was edited. In a cached event
   that is older than the connection it is still 0, because Discord only tells the number if
   the bot fetches the event.
-- Behavior change: :attr:`ScheduledEvent.user_count` is read-only. A bot that counts itself,
-  for example in :func:`on_scheduled_event_user_add`, gets an :exc:`AttributeError` there. It
-  can drop that code, because the library counts now.
 - Keep each :class:`Member` in :attr:`Message.mentions` of a cached message when the message
   is edited. Those who aren't in the member cache became a :class:`User`, without nickname
   and roles. They also lost their ``member`` in :attr:`RawMessageUpdateEvent.data`.
@@ -487,10 +498,6 @@ Forwarded messages:
 
 Avatars and other images:
 
-- Behavior change: links of animated avatars, icons and banners are an animated ``webp``
-  instead of a ``gif``, also in :meth:`Asset.read`, :meth:`Asset.save` and
-  :meth:`Asset.to_file`. Code that expects ``.gif``, for example in a file name, has to use
-  ``.with_format('gif')``.
 - Behavior change: :meth:`Asset.with_format` and :meth:`Asset.replace` give an animated
   ``webp`` if the asset is animated. It was a still image before. ``png`` and ``jpg`` are
   still images, except that an avatar decoration is animated as ``png``.
@@ -637,10 +644,6 @@ Extensions and cogs:
   in it removes them from Discord until the next one. Sync after ``add_cog`` instead. A
   name that is taken raises after ``cog_load``.
 
-The fork requires Python 3.10 or newer and validates CI on Python 3.14.
-Install the ``voice`` extra for DAVE support. Free-threaded Python is not yet
-validated for DAVE and emits a warning at import.
-
 Changing commands:
 
 - |commands| Keep the checks, hooks and parent of a command in
@@ -693,15 +696,6 @@ Changing commands:
   ``max_concurrency`` has the slot back before both. Before, the error handler ran with the slot.
 - |commands| Refuse the slash command of a :class:`HybridGroup <.ext.commands.HybridGroup>` that
   is turned off with ``enabled=False``, as its text command does. The fallback still ran.
-- |commands| Behavior change: run the checks of a command in a cog in the order of their
-  decorators, from top to bottom, as for a command outside a cog. With one instance of the
-  cog they ran from bottom to top, except for those of a direct subcommand of a group, and
-  another instance could turn them around for all. If an upper check relies on a lower one,
-  swap the two decorators. This is about decorators below ``@command``. Those above it
-  still run from bottom to top, and so do the checks of commands that are only slash
-  commands.
-- |commands| Behavior change: :meth:`Command.add_check <.ext.commands.Command.add_check>` adds
-  the check only to the command of that instance of a cog. It was added to all.
 
 Cancelled commands:
 
@@ -727,6 +721,9 @@ Cancelled commands:
   passing it to :func:`.on_command_error`.
 
 Voice:
+
+Install the ``voice`` extra for DAVE support. Free-threaded Python is not yet
+validated for DAVE and emits a warning at import.
 
 - A1: Add voice opcode constants and a binary websocket hook, including frames
   received before the DAVE session exists.
