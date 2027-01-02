@@ -115,14 +115,14 @@ Exhausted(r) == r \in {"final0", "err5xx0", "429json0", "429bad0"}
 Is429(r) == r \in {"429json", "429json0", "429bad", "429bad0"}
 
 (***************************************************************************)
-(* Connection resets                                                       *)
+(* Lost connections                                                        *)
 (*   known    the errno is 54 (macOS) or 10054 (Windows selector loop). If *)
 (*            not: 104 (Linux) or 22 (Windows default loop).               *)
 (*   handled  the server handled the request, and only the reply was lost. *)
 (*            The code can't tell. Not even from an error of a failed      *)
 (*            connect: the server may have answered with a redirect, and   *)
 (*            the connection to the new address failed.                    *)
-(*   safe     the caller asked for a GET or DELETE, not a POST or PATCH.   *)
+(*   safe     the caller asked for anything but a POST.                    *)
 (*            Repeating it does no harm, with or without a redirect.       *)
 (***************************************************************************)
 Resets == [known : BOOLEAN, handled : BOOLEAN, safe : BOOLEAN]
@@ -131,8 +131,8 @@ Resets == [known : BOOLEAN, handled : BOOLEAN, safe : BOOLEAN]
 \* method. requests wraps the error, so its errno is None: sync never retries.
 RetriedToday(f) == Async /\ f.known
 
-\* What the fix adds. Async only. In sync mode this is a known limit.
-ShouldRetry(f) == Async /\ f.safe
+\* What the fix adds
+ShouldRetry(f) == f.safe
 
 Retried(f) ==
     \/ RetriedToday(f)
@@ -391,6 +391,11 @@ BodyArrives(c) ==
        /\ UNCHANGED <<constVars, result, attempt, resp, waits, parent, pinned, lockOf, locks,
                       lockVars, early, added, cancels>>
 
+\* `await asyncio.sleep(1 + attempt * 2)` / `time.sleep(...)`
+Backoff(c) ==
+    /\ pc' = [pc EXCEPT ![c] = "sleep"]
+    /\ waits' = [waits EXCEPT ![c] = {}]
+
 \* The call ends while the body arrives. How long a 429 lasts is only in its headers.
 BodyLost(c) ==
     /\ LeaveNoting(c, "documented", FixedOnly(HeaderLimit429(c)))
@@ -398,20 +403,21 @@ BodyLost(c) ==
     /\ stored' = Table(FixedOnly(HeaderLimit429(c)))
 
 \* The connection breaks while the body arrives (aiohttp.ClientPayloadError, or
-\* requests.exceptions.ChunkedEncodingError)
-BodyFails(c) ==
+\* requests.exceptions.ChunkedEncodingError). Fixed (ResetErrno): a request that is
+\* safe to repeat is repeated. The next try waits for the limit in the headers.
+BodyFails(c, safe) ==
+    LET lim == FixedOnly(HeaderLimit429(c)) IN
     /\ pc[c] = "body"
-    /\ BodyLost(c)
+    /\ IF safe /\ ~Has("ResetErrno") /\ attempt[c] < MaxAttempts
+       THEN /\ Backoff(c) /\ Tell(c, HeaderLimit429(c)) /\ Keep(c, lim)
+            /\ resp' = [resp EXCEPT ![c] = "none"]
+            /\ UNCHANGED <<result, attempt, lockOf, relBy, locked>>
+       ELSE BodyLost(c)
     /\ UNCHANGED <<constVars, parent, pinned, locks, queue, slept, loopOf, early, added, cancels>>
 
 \* `if response:` after the loop. requests.Response is falsy for 4xx and 5xx.
 OutOfAttempts ==
     IF Sync /\ Has("FalsyResponse") THEN "RuntimeError" ELSE "documented"
-
-\* `await asyncio.sleep(1 + attempt * 2)` / `time.sleep(...)`
-Backoff(c) ==
-    /\ pc' = [pc EXCEPT ![c] = "sleep"]
-    /\ waits' = [waits EXCEPT ![c] = {}]
 
 \* With the EndlessDelay fix, an endless retry_after is one more body without a
 \* usable one.
@@ -483,7 +489,7 @@ LogRaises(c) ==
     /\ UNCHANGED <<constVars, stored, parent, pinned, locks, queue, slept, loopOf, limited, early,
                    added, cancels>>
 
-\* Any network error that is not a reset
+\* Any other network error, such as a timeout
 RequestFails(c) ==
     /\ pc[c] = "inflight"
     /\ Leave(c, "documented")
@@ -589,7 +595,7 @@ Progress(c) ==
        \/ \E r \in Headers : Reply(c, r)
        \/ RequestFails(c)
        \/ \E f \in Resets : ConnectionReset(c, f)
-       \/ BodyArrives(c) \/ BodyFails(c)
+       \/ BodyArrives(c) \/ \E safe \in BOOLEAN : BodyFails(c, safe)
        \/ HandleFinal(c) \/ Handle5xx(c) \/ Handle429(c) \/ LogDone(c) \/ LogRaises(c)
        \/ SleepDone(c) \/ ExitDelayDone(c)
 
@@ -657,7 +663,7 @@ PromptInterrupt == [][\A c \in Calls :
 \* The caller gets data or a documented exception, not an internal error
 HonestResult == \A c \in Calls : result[c] \notin {"TypeError", "RuntimeError", "OverflowError"}
 
-\* A reset of a GET or DELETE is retried while tries are left. Async only.
+\* A request that isn't a POST is repeated after a lost connection while tries are left
 HarmlessResetsAreRetried == \A c \in Calls : result[c] # "resetNotRetried"
 
 \* No fix sends a message again that the server already handled, where the

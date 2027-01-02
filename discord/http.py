@@ -30,6 +30,7 @@ import itertools
 import logging
 import math
 import sys
+import weakref
 from typing import (
     Any,
     Callable,
@@ -45,6 +46,7 @@ from typing import (
     Optional,
     overload,
     Sequence,
+    Set,
     Tuple,
     TYPE_CHECKING,
     Type,
@@ -56,7 +58,16 @@ import datetime
 
 import aiohttp
 
-from .errors import HTTPException, RateLimited, Forbidden, NotFound, LoginFailure, DiscordServerError, GatewayNotFound
+from .errors import (
+    HTTPException,
+    RateLimited,
+    Forbidden,
+    NotFound,
+    LoginFailure,
+    DiscordServerError,
+    GatewayNotFound,
+    _ClientClosed,
+)
 from .gateway import DiscordClientWebSocketResponse
 from .file import File
 from .mentions import AllowedMentions
@@ -129,10 +140,27 @@ async def json_or_text(response: aiohttp.ClientResponse) -> Union[Dict[str, Any]
     return text
 
 
+# How long after its first try a message can be sent again with the same nonce. A try that isn't done by then is given up.
+# Discord remembers a nonce for "the past few minutes". That was measured: it did after 300 seconds, and no longer after 420.
+# The difference is for what is still on its way to Discord when the try is given up.
+NONCE_SECONDS: float = 240.0
+
+
+def _is_connection_lost(error: BaseException) -> bool:
+    """Whether the connection ended after the request was sent, or while it was. The server may have handled the request."""
+    if isinstance(error, (aiohttp.ServerDisconnectedError, aiohttp.ClientPayloadError)):
+        return True
+    # What the operating system says differs by platform, and so does where aiohttp puts it
+    lost = (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)
+    return isinstance(error, lost) or isinstance(error.__cause__, lost)
+
+
 class MultipartParameters(NamedTuple):
     payload: Optional[Dict[str, Any]]
     multipart: Optional[List[Dict[str, Any]]]
     files: Optional[Sequence[File]]
+    # Whether Discord recognises the message if it is sent again
+    has_key: bool = False
 
     def __enter__(self) -> Self:
         return self
@@ -300,7 +328,7 @@ def handle_message_parameters(
                 }
             )
 
-    return MultipartParameters(payload=payload, multipart=multipart, files=files)
+    return MultipartParameters(payload=payload, multipart=multipart, files=files, has_key=nonce not in (None, ''))
 
 
 INTERNAL_API_VERSION: int = 10
@@ -644,20 +672,83 @@ class Ratelimit:
             self.reset()
 
 
+class _Opening:
+    """The time from a login until the client is closed.
+
+    A request belongs to the opening in which it was made. It isn't sent in a later one, so closing ends its waits.
+    :meth:`HTTPClient.request` sees to that. A call that waits before its request has to remember its opening itself.
+    """
+
+    def __init__(self) -> None:
+        self.is_closed: bool = False
+        self._waiters: Set[asyncio.Future[Any]] = set()
+
+    def close(self) -> None:
+        self.is_closed = True
+        for waiter in self._waiters:
+            # Nobody waits any more in an event loop that ended without closing the client
+            if not waiter.done() and not waiter.get_loop().is_closed():
+                waiter.set_result(None)
+
+    def check(self) -> None:
+        if self.is_closed:
+            raise _ClientClosed()
+
+    async def wait(self, future: asyncio.Future[Any]) -> None:
+        """Waits for the future, and raises if the client is closed first."""
+        self.check()
+        self._waiters.add(future)
+        try:
+            await future
+        finally:
+            self._waiters.discard(future)
+        self.check()
+
+    async def sleep(self, delay: float) -> None:
+        loop = asyncio.get_running_loop()
+        future = loop.create_future()
+        timer = loop.call_later(delay, lambda: future.done() or future.set_result(None))
+        try:
+            await self.wait(future)
+        finally:
+            timer.cancel()
+
+
+# The HTTP session of a client -> the opening that it belongs to. Webhooks and interactions only know the session.
+_openings: weakref.WeakKeyDictionary[aiohttp.ClientSession, _Opening] = weakref.WeakKeyDictionary()
+
+
+def _opening_of(session: aiohttp.ClientSession) -> Optional[_Opening]:
+    """Gives ``None`` for a session of the user, which closing a client doesn't end."""
+    try:
+        return _openings.get(session)
+    except TypeError:
+        return None  # The user's own kind of session, without weak references or a hash
+
+
 class _RatelimitToken:
     """What one request holds while it uses a :class:`Ratelimit`."""
 
-    __slots__ = ('_ratelimit', '_place', '_is_held', 'sent', 'is_unused')
+    __slots__ = ('_ratelimit', '_opening', '_place', '_is_held', 'sent', 'is_unused', 'doubt', 'doubt_since')
 
     _numbers: ClassVar[Iterator[int]] = itertools.count()
 
-    def __init__(self, ratelimit: Ratelimit) -> None:
+    def __init__(self, ratelimit: Ratelimit, opening: Optional[_Opening] = None) -> None:
         self._ratelimit: Ratelimit = ratelimit
+        self._opening: _Opening = opening or _Opening()
         # The lowest place is next: whoever was refused most often, and then whoever has waited longest
         self._place: Tuple[int, int] = (0, next(self._numbers))
         self._is_held: bool = False
         self.sent: float = 0.0
         self.is_unused: bool = False
+        # The first error that leaves open whether Discord handled the request, and when that one was sent. Whoever can't
+        # wait for another try gets this error, since RateLimited would mean that nothing was sent.
+        self.doubt: Optional[Exception] = None
+        self.doubt_since: float = 0.0
+
+    def doubts(self, error: Exception) -> None:
+        if self.doubt is None:
+            self.doubt, self.doubt_since = error, self.sent
 
     @property
     def ratelimit(self) -> Ratelimit:
@@ -670,14 +761,19 @@ class _RatelimitToken:
         while self.ratelimit.available <= 0:
             delay = self.ratelimit.time_left()
             if self.ratelimit.is_too_long(delay):
-                raise RateLimited(delay)
+                raise self.doubt or RateLimited(delay)
 
             future = self.ratelimit._loop.create_future()
             heapq.heappush(self.ratelimit._pending_requests, (self._place, future))
             try:
-                await future
+                await self._opening.wait(future)
             except:
-                if not future.cancelled():
+                if not future.done():
+                    # Nobody waits for it, for example because the client was closed before. In the queue it would use up a token.
+                    queue = self.ratelimit._pending_requests
+                    queue.remove((self._place, future))
+                    heapq.heapify(queue)
+                elif not future.cancelled():
                     # It was woken, so somebody else can have its token
                     self.ratelimit._wake()
                 raise
@@ -710,7 +806,7 @@ class _RatelimitToken:
             # until all requests are free, like the rest.
             ratelimit._is_retrying = True
             try:
-                await asyncio.sleep(retry_after)
+                await self._opening.sleep(retry_after)
             finally:
                 ratelimit._is_retrying = False
             self._take()
@@ -721,8 +817,13 @@ class _RatelimitToken:
         await self.acquire()
         return self
 
-    async def __aexit__(self, type: Type[BE], value: BE, traceback: TracebackType) -> None:
+    async def __aexit__(self, type: Optional[Type[BE]], value: Optional[BE], traceback: Optional[TracebackType]) -> None:
         self.release()
+        self.doubt = None  # its traceback refers to this token
+        if type is None or issubclass(type, HTTPException):
+            # The reply can arrive just when the client is closed. Then the caller must not go on: many methods make
+            # another request next, and that would belong to the next opening.
+            self._opening.check()
 
 
 # For some reason, the Discord voice websocket expects this header to be
@@ -748,6 +849,7 @@ class HTTPClient:
         self.connector: aiohttp.BaseConnector = connector or MISSING
         self.__own_connector: aiohttp.BaseConnector = MISSING  # the one that static_login made, if any
         self.__session: aiohttp.ClientSession = MISSING  # filled in static_login
+        self._opening: _Opening = _Opening()
         # Route key -> Bucket hash
         self._bucket_hashes: Dict[str, str] = {}
         # Bucket Hash + Major Parameters -> Rate limit
@@ -777,16 +879,11 @@ class HTTPClient:
                 self.connector = self.__own_connector = MISSING
 
     async def ws_connect(self, url: str, *, compress: int = 0) -> aiohttp.ClientWebSocketResponse:
-        try:
-            timeout: Any = aiohttp.ClientWSTimeout(ws_close=30.0)  # pyright: ignore[reportCallIssue]
-        except (AttributeError, TypeError):
-            timeout = 30.0
-
         kwargs = {
             'proxy_auth': self.proxy_auth,
             'proxy': self.proxy,
             'max_msg_size': 0,
-            'timeout': timeout,
+            'timeout': aiohttp.ClientWSTimeout(ws_close=30.0),  # pyright: ignore[reportCallIssue]
             'autoclose': False,
             'headers': {
                 'User-Agent': self.user_agent,
@@ -827,9 +924,20 @@ class HTTPClient:
         *,
         files: Optional[Sequence[File]] = None,
         form: Optional[Iterable[Dict[str, Any]]] = None,
+        is_repeatable: Optional[bool] = None,
         **kwargs: Any,
     ) -> Any:
+        """``is_repeatable``: handling the request twice has the same result as handling it once. Then it is sent again if the
+        connection is lost before the reply arrives. By default, that is so for everything but a POST. A POST needs a key by
+        which Discord recognises it.
+        """
+        opening = self._opening
+        opening.check()
+
         method = route.method
+        if is_repeatable is None:
+            is_repeatable = method != 'POST'
+        has_key = is_repeatable and method == 'POST'
         url = route.url
         route_key = route.key
 
@@ -874,11 +982,28 @@ class HTTPClient:
         loop = asyncio.get_running_loop()
         response: Optional[aiohttp.ClientResponse] = None
         data: Optional[Union[Dict[str, Any], str]] = None
-        async with _RatelimitToken(ratelimit) as token:
+        is_given_up = False  # the next try would have to wait for too long
+        async with _RatelimitToken(ratelimit, opening) as token:
             for tries in range(5):
                 # The global rate limit can be extended while we wait for it
                 while self._global_until > loop.time():
-                    await asyncio.sleep(self._global_until - loop.time())
+                    await opening.sleep(self._global_until - loop.time())
+
+                # It can have been closed since the last wait ended
+                opening.check()
+
+                if has_key and token.doubt is not None:
+                    # Discord forgets the key after a while, and would post the message again. This try has to end before that.
+                    seconds_left = token.doubt_since + NONCE_SECONDS - loop.time()
+                    if seconds_left <= 0:
+                        raise token.doubt
+                    usual = self.__session.timeout
+                    kwargs['timeout'] = aiohttp.ClientTimeout(
+                        total=seconds_left,
+                        connect=usual.connect,
+                        sock_read=usual.sock_read,
+                        sock_connect=usual.sock_connect,
+                    )
 
                 if files:
                     for f in files:
@@ -996,7 +1121,8 @@ class HTTPClient:
                                     url,
                                     delay,
                                 )
-                                raise RateLimited(delay)
+                                is_given_up = True
+                                raise token.doubt or RateLimited(delay)
 
                             fmt = 'We are being rate limited. %s %s responded with 429. Retrying in %.2f seconds.'
                             _log.warning(fmt, method, url, delay)
@@ -1017,7 +1143,7 @@ class HTTPClient:
                             window = utils._parse_ratelimit_header(response, use_clock=self.use_clock)
                             has_steps = False
                             if not is_refused or retry_after > window + 0.01:
-                                await asyncio.sleep(delay)
+                                await opening.sleep(delay)
                             else:
                                 has_steps = token.ratelimit.refuse(retry_after, window)
                             if is_refused:
@@ -1025,7 +1151,7 @@ class HTTPClient:
                                 # If the limiter has followed another bucket of this route meanwhile, then this is too early
                                 early = token.sent + retry_after - loop.time()
                                 if early > 0:
-                                    await asyncio.sleep(early)
+                                    await opening.sleep(early)
                             _log.debug('Done sleeping for the rate limit. Retrying...')
 
                             continue
@@ -1034,8 +1160,11 @@ class HTTPClient:
                         if response.status in {500, 502, 504, 524}:
                             delay = max(1 + tries * 2, reset_after)
                             if token.ratelimit.is_too_long(delay):
-                                raise RateLimited(delay)
-                            await asyncio.sleep(delay)
+                                is_given_up = True
+                                raise token.doubt or RateLimited(delay)
+                            if has_key:
+                                token.doubts(DiscordServerError(response, data))
+                            await opening.sleep(delay)
                             continue
 
                         # the usual error cases
@@ -1048,15 +1177,22 @@ class HTTPClient:
                         else:
                             raise HTTPException(response, data)
 
-                # This is handling exceptions from the request
-                except OSError as e:
-                    # Connection reset by peer. The number differs by platform. Only repeat what is safe to
-                    # repeat: the server may have handled the request before the connection was reset.
-                    reset = isinstance(e, ConnectionResetError) or isinstance(e.__cause__, ConnectionResetError)
-                    if tries < 4 and (e.errno in (54, 10054) or (reset and method in ('GET', 'DELETE'))):
-                        await asyncio.sleep(1 + tries * 2)
-                        continue
+                except asyncio.TimeoutError:
+                    if has_key and token.doubt is not None:
+                        raise token.doubt
                     raise
+
+                # The reply is lost. Discord may have handled the request, so only repeat it if that does no harm. These two
+                # numbers are the exception: a connection reset on macOS, and on Windows with a SelectorEventLoop.
+                except (OSError, aiohttp.ServerDisconnectedError, aiohttp.ClientPayloadError) as e:
+                    is_repeated = getattr(e, 'errno', None) in (54, 10054) or (is_repeatable and _is_connection_lost(e))
+                    if tries == 4 or not is_repeated or opening.is_closed or is_given_up:
+                        raise
+                    token.doubts(e)
+                    # Discord counts the next try too, so that one needs a token of its own
+                    token.release()
+                    await opening.sleep(1 + tries * 2)
+                    await token.acquire()
 
             if response is not None:
                 # We've run out of retries, raise.
@@ -1068,6 +1204,7 @@ class HTTPClient:
             raise RuntimeError('Unreachable code in HTTP handling')
 
     async def get_from_cdn(self, url: str) -> bytes:
+        self._opening.check()
         kwargs = {}
 
         # Proxy support
@@ -1091,6 +1228,7 @@ class HTTPClient:
     # state management
 
     async def close(self) -> None:
+        self._opening.close()
         if self.__session:
             await self.__session.close()
 
@@ -1112,6 +1250,9 @@ class HTTPClient:
             trace_configs=None if self.http_trace is None else [self.http_trace],
             cookie_jar=aiohttp.DummyCookieJar(),
         )
+        if self._opening.is_closed:
+            self._opening = _Opening()
+        _openings[session] = self._opening
 
         loop = asyncio.get_running_loop()
         if self._ratelimit_loop is not loop:
@@ -1167,9 +1308,9 @@ class HTTPClient:
     ) -> Response[message.Message]:
         r = Route('POST', '/channels/{channel_id}/messages', channel_id=channel_id)
         if params.files:
-            return self.request(r, files=params.files, form=params.multipart)
+            return self.request(r, files=params.files, form=params.multipart, is_repeatable=params.has_key)
         else:
-            return self.request(r, json=params.payload)
+            return self.request(r, json=params.payload, is_repeatable=params.has_key)
 
     def send_typing(self, channel_id: Snowflake) -> Response[None]:
         return self.request(Route('POST', '/channels/{channel_id}/typing', channel_id=channel_id))
@@ -1795,7 +1936,10 @@ class HTTPClient:
 
         payload = {k: v for k, v in fields.items() if k in valid_keys}
 
-        return self.request(Route('PATCH', '/guilds/{guild_id}', guild_id=guild_id), json=payload, reason=reason)
+        # Only the owner can give the guild away, so Discord would refuse to do it again
+        is_repeatable = 'owner_id' not in payload
+        r = Route('PATCH', '/guilds/{guild_id}', guild_id=guild_id)
+        return self.request(r, json=payload, reason=reason, is_repeatable=is_repeatable)
 
     def edit_guild_mfa_level(
         self, guild_id: Snowflake, *, mfa_level: int, reason: Optional[str] = None
@@ -2405,6 +2549,8 @@ class HTTPClient:
             ),
             json=payload,
             reason=reason,
+            # Discord refuses to end an event twice, and a cancelled one is over too. Starting it twice is fine
+            is_repeatable=payload.get('status') not in (3, 4),
         )
 
     def delete_scheduled_event(

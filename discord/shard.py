@@ -31,10 +31,11 @@ import random
 import aiohttp
 import yarl
 
+from . import utils
 from .state import AutoShardedConnectionState
 from .client import Client
 from .gateway import *
-from .gateway import GatewayBackoff
+from .gateway import CONNECTION_ERRORS, GatewayBackoff, presence_numbers
 from .errors import (
     ClientException,
     HTTPException,
@@ -124,6 +125,9 @@ class Shard:
     def _start_task(self, coro: Coroutine[Any, Any, None]) -> None:
         self._task = asyncio.create_task(coro)
 
+    def is_read(self) -> bool:
+        return self.ws.open and self._task is not None and not self._task.done()
+
     def launch(self) -> None:
         self._start_task(self.worker())
 
@@ -131,12 +135,21 @@ class Shard:
         self._event = EventItem(etype, self, error)
         self._queue_put(self._event)
 
+    def _stop(self, etype: int, error: Exception) -> None:
+        # The client closes because of this. That can take a while, as it may be connecting another shard
+        self.ws._presence_limiter.finish()
+        self._queue_put(EventItem(etype, self, error))
+
     def _cancel_task(self) -> None:
         if self._task is not None and not self._task.done():
             self._task.cancel()
 
     async def close(self) -> None:
+        self.ws._presence_limiter.close()
         self._cancel_task()
+        # Nobody reads the answers any more, though the socket stays open for a moment. The next connection is a new session
+        self._task = None
+        self._client._connection.clear_chunk_requests(self.id)
         # Goes on if the caller is cancelled, as nobody reads this connection any more
         await asyncio.shield(asyncio.create_task(self.ws.close(code=1000)))
 
@@ -183,7 +196,7 @@ class Shard:
             return
 
         if not self._reconnect:
-            self._queue_put(EventItem(EventType.close, self, e))
+            self._stop(EventType.close, e)
             return
 
         if isinstance(e, OSError) and e.errno in (54, 10054):
@@ -193,10 +206,10 @@ class Shard:
 
         if isinstance(e, ConnectionClosed):
             if e.code == 4014:
-                self._queue_put(EventItem(EventType.terminate, self, PrivilegedIntentsRequired(self.id)))
+                self._stop(EventType.terminate, PrivilegedIntentsRequired(self.id))
                 return
             if e.code != 1000:
-                self._queue_put(EventItem(EventType.close, self, e))
+                self._stop(EventType.close, e)
                 return
 
         retry = self._backoff.lost(self.ws)
@@ -206,11 +219,20 @@ class Shard:
         await asyncio.sleep(retry)
         self._request(EventType.reconnect, e)
 
+    async def _poll_event(self) -> None:
+        try:
+            await self.ws.poll_event()
+        except Exception:
+            if self._client._gateway_ended:
+                # Nobody will connect the shard again. Before the pause, because the closing can wait for these
+                self._client._connection.clear_chunk_requests(self.id)
+            raise
+
     async def worker(self) -> None:
         resuming = self.ws.session_id is not None
         while True:  # Until close() cancels it
             try:
-                await self.ws.poll_event()
+                await self._poll_event()
             except ReconnectWebSocket as e:
                 await self._handle_reconnect(e, resuming=resuming)
                 break
@@ -220,7 +242,7 @@ class Shard:
             except asyncio.CancelledError:
                 break
             except Exception as e:
-                self._queue_put(EventItem(EventType.terminate, self, e))
+                self._stop(EventType.terminate, e)
                 break
 
     async def reconnect(self) -> None:
@@ -229,6 +251,8 @@ class Shard:
         if self._closing.started:
             return
 
+        # If close() has closed it
+        self.ws._presence_limiter.reopen()
         params: Dict[str, Any] = {}
         if self.ws.session_id is not None:
             # Only Discord, or closing the connection ourselves, ends a session. A failed attempt doesn't,
@@ -243,8 +267,9 @@ class Shard:
             )
 
         try:
-            coro = DiscordWebSocket.from_client(self._client, shard_id=self.id, **params)
-            ws = await asyncio.wait_for(coro, timeout=60.0)
+            presences = self.ws._presence_limiter
+            coro = DiscordWebSocket.from_client(self._client, shard_id=self.id, presences=presences, **params)
+            ws = await utils._wait_for(coro, 60.0, DiscordWebSocket.abandon, CONNECTION_ERRORS)
         except ReconnectWebSocket as e:
             self.ws._logged_in = False
             retry = self._handle_reconnect(e, resuming=bool(params))
@@ -252,7 +277,7 @@ class Shard:
             self.ws._logged_in = False
             retry = self._handle_disconnect(e)
         except Exception as e:
-            self._queue_put(EventItem(EventType.terminate, self, e))
+            self._stop(EventType.terminate, e)
             return
         else:
             if self._closing.started:
@@ -315,7 +340,9 @@ class ShardInfo:
         """|coro|
 
         Disconnects a shard. When this is called, the shard connection will no
-        longer be open.
+        longer be open. Until :meth:`connect` or :meth:`reconnect` is called, members of its guilds
+        can't be requested. A :meth:`Guild.chunk` that waits returns those that have arrived, and a
+        :meth:`Guild.query_members` raises :exc:`asyncio.TimeoutError`.
 
         If the shard is already disconnected this does nothing.
         """
@@ -536,14 +563,15 @@ class AutoShardedClient(Client):
         while not closing.started:
             try:
                 coro = DiscordWebSocket.from_client(self, initial=initial, gateway=gateway, shard_id=shard_id)
-                ws = await asyncio.wait_for(coro, timeout=self.shard_connect_timeout)
+                timeout = self.shard_connect_timeout
+                ws = await utils._wait_for(coro, timeout, DiscordWebSocket.abandon, CONNECTION_ERRORS)
             except Exception as exc:
                 if closing.started:
                     return
 
                 error = exc.lost if isinstance(exc, ReconnectWebSocket) else exc
                 if error is not None and not self._reconnect:
-                    await self.close()
+                    await self._close_after_loss()
                     if isinstance(error, ConnectionClosed) and error.code == 1000:
                         return
                     raise error from None
@@ -605,7 +633,19 @@ class AutoShardedClient(Client):
             raise
         return not locking.cancelled()
 
-    async def connect(self, *, reconnect: bool = True) -> None:
+    def _end_gateway(self) -> None:
+        self._gateway_ended = True
+        for shard in self.__shards.values():
+            shard.ws._presence_limiter.finish()
+            # The other shards are still read, until they lose their connection
+            if not shard.is_read():
+                self._connection.clear_chunk_requests(shard.id)
+
+    def _ignores_answers(self, shard_id: int) -> bool:
+        shard = self.__shards.get(shard_id)
+        return shard is not None and shard.ws.open and (self._closing.started or not shard.is_read())
+
+    async def _run_gateway(self, *, reconnect: bool) -> None:
         self._reconnect = reconnect
         closing = self._closing
         await self.launch_shards()
@@ -615,7 +655,7 @@ class AutoShardedClient(Client):
             if closing.started:
                 break
             if item.type == EventType.close:
-                await self.close()
+                await self._close_after_loss()
                 if isinstance(item.error, ConnectionClosed):
                     if item.error.code == 4014:
                         raise PrivilegedIntentsRequired(item.shard.id) from None
@@ -623,7 +663,7 @@ class AutoShardedClient(Client):
                         return
                 raise item.error
             elif item.type == EventType.terminate:
-                await self.close()
+                await self._close_after_loss()
                 raise item.error
 
             if not await self._lock_shard(item.shard):
@@ -652,7 +692,7 @@ class AutoShardedClient(Client):
     async def close(self) -> None:
         """|coro|
 
-        Closes the connection to Discord.
+        Closes the connection to Discord. See :meth:`Client.close`.
         """
         if not await self._must_close():
             return
@@ -680,6 +720,9 @@ class AutoShardedClient(Client):
                             self.__queue.put_nowait(EventItem(EventType.clean_close, None, None))
 
         self._start_closing()
+        self._end_gateway()
+        # Cleanups can wait for these, and the closing waits for the cleanups
+        self._connection.clear_chunk_requests(None)
         self._closing_task = asyncio.create_task(_close())
         if self.__locking is not None:
             self.__locking.cancel()
@@ -708,6 +751,12 @@ class AutoShardedClient(Client):
             game = discord.Game("with the API")
             await client.change_presence(status=discord.Status.idle, activity=game)
 
+        Discord shows at most 5 changes in 20 seconds for each shard. Further ones wait until
+        there is room, which can take about 20 seconds. It takes longer if the bot has sent too
+        many other messages, or if the connection is lost: then the change is sent on the next
+        one. If this is called again meanwhile, only the last change is sent, and the earlier
+        calls return together with the last one.
+
         .. versionchanged:: 2.0
             Removed the ``afk`` keyword-only parameter.
 
@@ -731,17 +780,16 @@ class AutoShardedClient(Client):
         ------
         TypeError
             If the ``activity`` parameter is not of proper type.
+        ConnectionResetError
+            A shard isn't connected, or was closed before the change could be sent, also by
+            :meth:`ShardInfo.disconnect` or :meth:`ShardInfo.reconnect`. Or it lost its connection
+            while the client was closing or after :meth:`Client.connect` has ended, and doesn't
+            connect again. Without a ``shard_id`` the shards after that one don't get the change, so a
+            cleanup that has to reach them calls this for each shard.
         """
 
         if status is None:
-            status_value = 'online'
-            status_enum = Status.online
-        elif status is Status.offline:
-            status_value = 'invisible'
-            status_enum = Status.offline
-        else:
-            status_enum = status
-            status_value = str(status)
+            status = Status.online
 
         if shard_id is None:
             # A copy, because shards can be launched meanwhile. Those don't get this presence
@@ -756,8 +804,13 @@ class AutoShardedClient(Client):
             nonlocal guilds
             guilds = None
 
+        number = next(presence_numbers)
         for shard in shards:
-            await shard.ws.change_presence(activity=activity, status=status_value)
+            latest = await shard.ws.change_presence(activity=activity, status=str(status), number=number)
+            if not latest:
+                # The guilds show a later presence, or belong to a later connection
+                continue
+
             # Right away. While the next shard waits for its send limit, this one can get another presence or a new session,
             # and the client can be closed and reopened.
             if guilds is None:
@@ -775,7 +828,7 @@ class AutoShardedClient(Client):
                 if me is not None:
                     # Member.activities is typehinted as Tuple[ActivityType, ...], we may be setting it as Tuple[BaseActivity, ...]
                     me.activities = activities  # type: ignore
-                    me.status = status_enum
+                    me.status = status
 
     def is_ws_ratelimited(self) -> bool:
         """:class:`bool`: Whether the websocket is currently rate limited.

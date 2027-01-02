@@ -246,6 +246,7 @@ class Reaction:
         else:
             emoji = self.emoji
 
+        opening = self.message._state.http._opening
         while limit is None or limit > 0:
             retrieve = 100 if limit is None else min(limit, 100)
 
@@ -254,6 +255,7 @@ class Reaction:
             state = message._state
             after_id = after.id if after else None
 
+            opening.check()
             data = await state.http.get_reaction_users(
                 message.channel.id,
                 message.id,

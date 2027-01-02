@@ -17,6 +17,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from decimal import Decimal, ROUND_CEILING
 from http import HTTPStatus
+from http.client import IncompleteRead, RemoteDisconnected
 from typing import Any, Optional, Tuple, cast
 from unittest.mock import patch
 
@@ -56,12 +57,14 @@ class Fault:
     'html' is a 429 from a proxy between the bot and the API. It has a Via header, which the library looks for, as
     every measured reply did. The ban for too many invalid requests, which Limits gives, doesn't have one.
 
+    'cut' carries out the request, and sends the headers. Then the connection ends in the middle of the body, if it has one.
+
     errno is the number of a 'reset' in memory: 104 on Linux, 54 on macOS and 10054 on Windows, unless the test
-    chooses one. The library repeats a POST only after 54 and 10054, so without a choice such a test differs
-    between systems. On loopback the operating system resets the connection, and gives its own number.
+    chooses one. The library repeats a POST without a nonce only after 54 and 10054, so without a choice such a
+    test differs between systems. On loopback the operating system resets the connection, and gives its own number.
     """
 
-    kind: Any = None  # status, exception, triple, 'drop', 'reset', 'hang', 'html', 'type', 'json'
+    kind: Any = None  # status, exception, triple, 'drop', 'reset', 'hang', 'html', 'type', 'json', 'cut'
     after: bool = False
     gate: Any = None
     body_delay: float = 0
@@ -432,7 +435,7 @@ class Rest:
             self.requests.append(req)
             fault = plan.kind
             result = None
-            if fault in ('json', 'type', None) or plan.after:
+            if fault in ('json', 'type', 'cut', None) or plan.after:
                 token = ARRIVALS.set(req.arrivals)
                 try:
                     result = self._serve(req, version, size, malformed, now)
@@ -781,9 +784,20 @@ def _remaining(deadline, read_timeout):
 
 class FakeResponse:
     def __init__(
-        self, status, headers, data, body_delay=0, *, deadline=None, read_timeout=None, info=None, wait=asyncio.wait_for
+        self,
+        status,
+        headers,
+        data,
+        body_delay=0,
+        *,
+        deadline=None,
+        read_timeout=None,
+        info=None,
+        wait=asyncio.wait_for,
+        is_cut=False,
     ):
         self.wait = wait
+        self.is_cut = is_cut
         self.deadline = deadline
         self.read_timeout = read_timeout
         self.info = info
@@ -797,6 +811,8 @@ class FakeResponse:
         if self.body_delay and self.body:
             await self.wait(asyncio.sleep(self.body_delay), _remaining(self.deadline, self.read_timeout))
             self.body_delay = 0
+        if self.is_cut and self.body:
+            raise aiohttp.ClientPayloadError('Response payload is not completed')
         return self.body
 
     async def text(self, encoding=None):
@@ -817,6 +833,7 @@ class FakeSession:
         self.rules = rules
         self.now = now or time.time
         self.headers = CIMultiDict(headers or {})
+        self.timeout = aiohttp.ClientTimeout()  # Only what a request asks for counts
         self.closed = False
         self._pending = set()
 
@@ -884,6 +901,7 @@ class FakeSession:
             read_timeout=read_timeout,
             info=info,
             wait=self._during,
+            is_cut=req.fault.kind == 'cut',
         )
 
     def get(self, url, **kwargs):
@@ -909,6 +927,18 @@ class FakeSession:
 def FakeSyncSession(rules, *, now=None, sleep=None, headers=None):
     """requests is an optional dependency. Prepare real requests but never send them."""
     import requests
+    from urllib3.exceptions import ProtocolError
+
+    class Cut:
+        def __init__(self, data):
+            self.data = data
+
+        def stream(self, *args, **kwargs):
+            yield self.data[: len(self.data) // 2]
+            raise ProtocolError('Connection broken: IncompleteRead', IncompleteRead(b'', len(self.data)))
+
+        def close(self):
+            pass
 
     class Session(requests.Session):
         def __init__(self):
@@ -977,16 +1007,23 @@ def FakeSyncSession(rules, *, now=None, sleep=None, headers=None):
             if isinstance(plan.kind, Exception):
                 raise plan.kind
             if plan.kind in ('drop', 'reset'):
-                cause = ConnectionResetError(plan.errno, 'Reset by fake') if plan.kind == 'reset' else EOFError()
-                raise requests.ConnectionError(cause)
+                cause = RemoteDisconnected('Remote end closed connection without response')
+                if plan.kind == 'reset':
+                    cause = ConnectionResetError(plan.errno, 'Reset by fake')
+                raise requests.ConnectionError(ProtocolError('Connection aborted.', cause))
             if data:
                 self.delay(plan.body_delay, read_timeout)
             response = requests.Response()
             response.status_code = status
             response.headers.update(h)
             response.reason = FakeResponse(status, h, data).reason
-            response._content = data
-            response._content_consumed = True
+            if plan.kind == 'cut' and data:
+                response.raw = Cut(data)  # type: ignore
+                if not kwargs.get('stream'):
+                    response.content
+            else:
+                response._content = data
+                response._content_consumed = True
             response.encoding = 'utf-8'
             return response
 
@@ -1066,6 +1103,14 @@ async def server(rules, *, now=None):
                 else:
                     transport.close()
                 return web.Response()
+            if req.fault.kind == 'cut' and data:
+                response = web.StreamResponse(status=status, headers=headers)
+                response.content_length = len(data)
+                await response.prepare(request)
+                await response.write(data[: len(data) // 2])
+                if request.transport is not None:
+                    request.transport.close()
+                return response
             if req.fault.body_delay and data:
                 response = web.StreamResponse(status=status, headers=headers)
                 response.content_length = len(data)
