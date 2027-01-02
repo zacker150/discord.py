@@ -1404,3 +1404,79 @@ async def test_no_call_starts_once_the_client_closes(world, cls, shards, when):
     voice = await world.joined(client, cls=VoiceClient)
     await world.back(voice)
     assert world.ops == [(GUILD, A, False, False)]
+
+
+@pytest.mark.parametrize('event', ['move', 'move by a moderator', 'kick', 'disconnect', 'lost connection'])
+@pytest.mark.asyncio
+async def test_a_call_goes_on_after_clearing_a_running_client(world, event):
+    """The guild isn't in the cache any more. Discord's events still have its ID, and that's what the call goes by."""
+    client = world.client()
+    voice = await world.joined(client, cls=VoiceClient)
+    other = voice.guild.get_channel(B)
+    client.clear()
+    assert client.get_guild(GUILD) is None
+
+    if event == 'move':
+        await ended(asyncio.create_task(voice.move_to(other)), 'the move')
+    elif event == 'move by a moderator':
+        await world.move(GUILD, B)
+        await until(lambda: voice.channel.id == B, 'the move')
+    elif event == 'kick':
+        await world.kick(GUILD)
+    elif event == 'disconnect':
+        await world.leaves(voice)
+    else:
+        world.links[-1].end(4006)
+        await until(lambda: len(world.links) == 2, 'another connection')
+        world.errors.clear()
+
+    if event in ('kick', 'disconnect'):
+        await until(lambda: world.is_over(voice), 'the call to end')
+    else:
+        await world.back(voice)
+        await world.leaves(voice)
+
+
+@pytest.mark.parametrize('again', ['after a new session', 'after a lost connection'])
+@MUTED
+@pytest.mark.asyncio
+async def test_a_call_stays_muted_after_clearing_a_running_client(world, mute, deaf, again):
+    client = world.client()
+    voice = await world.joined(client, cls=VoiceClient)
+    client.clear()
+    await mutes(world, voice, mute, deaf)
+    await settle()
+    if again == 'after a new session':
+        await world.new_session()
+    else:
+        world.links[-1].end(4006)
+        await until(lambda: len(world.links) == 2, 'another connection')
+        world.errors.clear()
+    await world.back(voice)
+    assert world.ops[-1] == (GUILD, A, mute, deaf)
+    await world.leaves(voice)
+
+
+@pytest.mark.parametrize('when', ['before its GUILD_CREATE', 'in a call'])
+@pytest.mark.asyncio
+async def test_a_call_ends_if_the_bot_was_removed_after_clearing_a_running_client(world, when):
+    client = world.client()
+    voice = await world.joined(client, cls=VoiceClient)
+    if when == 'before its GUILD_CREATE':
+        world.creates = False
+        await world.new_session()
+    client.clear()
+    await world.remove(GUILD)
+    await until(lambda: world.is_over(voice), 'the call to end')
+
+
+@pytest.mark.asyncio
+async def test_an_outage_after_clearing_a_running_client_does_not_end_its_call(world):
+    client = world.client()
+    voice = await world.joined(client, cls=VoiceClient)
+    client.clear()
+    world.gateway.delete(GUILD, outage=True)
+    await world.server.flush()
+    await world.connection().seen()
+    await settle()
+    assert client.voice_clients == [voice] and voice.is_connected()

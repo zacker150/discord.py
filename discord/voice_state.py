@@ -51,7 +51,7 @@ import time
 from typing import TYPE_CHECKING, Optional, Dict, List, Callable, Coroutine, Any, Set, Tuple
 
 from .enums import Enum
-from .utils import MISSING
+from .utils import MISSING, _get_as_snowflake
 from .errors import ClientException, ConnectionClosed
 from .object import Object
 from .backoff import ExponentialBackoff
@@ -551,6 +551,10 @@ class VoiceConnectionState:
             # This is the ID of the session that joined. Discord may still have us in voice in an old one.
             _log.debug('Ignoring a voice_state_update of another gateway session.')
             return
+
+        if self.voice_client._state._get_guild(self.guild.id) is None:
+            # Client.clear() has emptied the cache, so nobody else updates this guild. It tells how we're muted when we join again.
+            self.guild._update_voice_state(data, _get_as_snowflake(data, 'channel_id'))  # type: ignore
 
         if channel_id is None:
             if self.session_id is None:

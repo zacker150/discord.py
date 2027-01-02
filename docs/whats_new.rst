@@ -824,6 +824,8 @@ Voice:
 - Stop reconnecting to voice when Discord refuses it with close code 4014, 4021
   or 4022, unless the client was moved.
 - Voice heartbeats no longer acknowledge messages of an earlier voice session.
+- Keep a call going after :meth:`Client.clear` on a connected client. Before, the voice client
+  didn't notice that it was moved or disconnected, and could never reconnect.
 
 Scheduled events:
 
