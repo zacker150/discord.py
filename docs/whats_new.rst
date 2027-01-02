@@ -21,6 +21,11 @@ Removed:
   on July 15, 2025. To get a new guild, a user has to create it and
   invite the bot.
 
+Requirements:
+
+- Breaking change: aiohttp 3.11.0 or newer is required, up from 3.7.4. ``pip install`` already
+  picks a newer one, unless something else pins an older version.
+
 Messages:
 
 - Behavior change: :class:`AllowedMentions` sends each user or role ID once,
