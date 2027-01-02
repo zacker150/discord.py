@@ -683,11 +683,13 @@ class ScheduledEvent(Hashable):
             if after:
                 predicate = lambda u: int(u['user']['id']) > after.id
 
+        opening = self._state.http._opening
         while True:
             retrieve = 100 if limit is None else min(limit, 100)
             if retrieve < 1:
                 return
 
+            opening.check()
             data, state, limit = await strategy(retrieve, state, limit)
 
             if not oldest_first:

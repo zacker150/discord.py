@@ -21,6 +21,11 @@ Removed:
   on July 15, 2025. To get a new guild, a user has to create it and
   invite the bot.
 
+Requirements:
+
+- Breaking change: aiohttp 3.11.0 or newer is required, up from 3.7.4. ``pip install`` already
+  picks a newer one, unless something else pins an older version.
+
 Messages:
 
 - Behavior change: :class:`AllowedMentions` sends each user or role ID once,
@@ -54,13 +59,19 @@ Webhooks:
   resets, not the call that used the last one.
 - Send a ``User-Agent`` in the format that Discord asks for with webhook requests, unless
   the session has its own.
+- Send the requests of :meth:`Webhook.partial` and :meth:`Webhook.from_url` with a ``client``
+  through the proxy of that client. They went around it. A webhook with a ``session`` of
+  its own doesn't use the client's proxy.
 - Apply the rate limit of a webhook to all threads and event loops. Several event loops
   can use one :class:`Webhook`.
 - Raise :exc:`HTTPException` for a 429 without a usable ``retry_after``, for example from
   a proxy, instead of a :exc:`KeyError` or :exc:`TypeError`.
-- Retry fetches and deletions of a :class:`Webhook` on every platform if the connection
-  was reset. Discord may have handled other requests, so they aren't repeated in any new
-  case.
+- Behavior change: send fetches, edits and deletions of a :class:`Webhook` or
+  :class:`SyncWebhook`, and of its messages, again on every platform if the connection is
+  lost, up to 5 times in all. A deletion can then raise :exc:`NotFound`, because the first
+  try has deleted it already. An edit that is sent again can overwrite one that was made in
+  between. :meth:`Webhook.send` isn't repeated in any new case, since Discord can't recognise
+  a message that a webhook sends again.
 - Accept any JSON body in :exc:`HTTPException`. :attr:`HTTPException.code` is 0 if the
   body has no integer there, and :attr:`HTTPException.text` is always a string.
 - Raise :exc:`HTTPException` when a :class:`SyncWebhook` gives up after five tries,
@@ -70,6 +81,20 @@ Webhooks:
 - Remove the buttons with ``view=None`` in :meth:`Webhook.edit_message` and
   :meth:`SyncWebhook.edit_message` if the webhook doesn't belong to an application, too.
   They stayed.
+- Behavior change: raise the :exc:`RuntimeError` for a closed client at once if a request
+  waits, for example for a rate limit. It came only after the wait. That is so for
+  interactions, and for a :class:`Webhook` from the client. Such a request was never sent
+  later. The error is a :exc:`ClientException` as well now. A :class:`Webhook` with a
+  session of its own goes on.
+- Raise this error in :meth:`Webhook.partial` and :meth:`Webhook.from_url` with a ``client``
+  after :meth:`Client.clear`, too. It was ":exc:`TypeError`: session or client must be
+  given".
+- Behavior change: raise this error also for the first use of :attr:`Interaction.followup`
+  if the client was closed since the interaction arrived. It raised an
+  :exc:`AttributeError` after :meth:`Client.clear`, and worked after the next start. The
+  response of such an interaction raised an error already. Use :meth:`Webhook.partial` with
+  the :attr:`~Interaction.application_id` and :attr:`~Interaction.token` of the interaction
+  and the ``client`` to send one after the next login.
 
 Answering interactions:
 
@@ -150,8 +175,23 @@ Views and modals:
 
 HTTP requests:
 
-- Retry fetches and deletions on every platform if the connection was reset. Discord may
-  have handled other requests, so they aren't repeated in any new case.
+- Send a message again if the connection is lost before Discord's reply arrives, for example
+  with :meth:`abc.Messageable.send` or :meth:`Message.reply`. These raised an error although
+  the message could be there. Discord recognises the message by its ``nonce`` for a few
+  minutes, and doesn't post it again in that time. To repeat such a call yourself, pass the
+  same ``nonce`` again.
+- Behavior change: stop sending a message again 240 seconds after the first try that Discord
+  may have handled, since Discord forgets the ``nonce`` after a few minutes. The call raises
+  the error of that try, for example a :exc:`DiscordServerError`.
+- Behavior change: send fetches, edits and deletions again on every platform if the
+  connection is lost, up to 5 times in all. A deletion can then raise :exc:`NotFound`,
+  because the first try has deleted it already. An edit that is sent again can overwrite one
+  that was made in between. Requests that create something else, for example a thread or a
+  channel, aren't repeated in any new case, since a second try could create another one.
+- Behavior change: raise the error of the lost connection and not :exc:`RateLimited` if the
+  next try would have to wait for longer than ``max_ratelimit_timeout``, since Discord may
+  have carried out the first one. For a message, this also holds after a
+  :exc:`DiscordServerError`.
 - Raise :exc:`HTTPException` for a 429 without a usable ``retry_after``, instead of
   waiting forever or raising a :exc:`KeyError`. Ignore times in the rate limit headers
   that are not finite numbers.
@@ -173,6 +213,27 @@ HTTP requests:
   time, which most do. ``max_ratelimit_timeout`` is compared with the time until then.
 - Count the requests of all routes that share a bucket together. Requests that wait for
   either route move to the shared limit.
+- Behavior change: don't send a request any more that waits, for example for a rate
+  limit, when :meth:`Client.close` has finished its cleanup. It raises a
+  :exc:`RuntimeError` at once. Before, it waited until the limit was over. Then a client that had
+  been started again sent it, for example an old message, and otherwise it raised
+  ":exc:`RuntimeError`: Session is closed" or an :exc:`AttributeError`. The next start
+  still knows the rate limits. Discord may have carried out a request that raises this, for
+  example if the reply arrives just when the client is closed.
+- Behavior change: don't go on with a call after the client was closed and started again.
+  The next start no longer deletes a message because of an earlier ``delete_after``, and it
+  doesn't edit a list for a call that waited for an earlier edit of that list, like
+  :meth:`Message.add_files`. :meth:`TextChannel.purge` and iterators such as
+  :meth:`abc.Messageable.history` raise the :exc:`RuntimeError` instead of continuing, and
+  :meth:`abc.Messageable.typing` stops typing.
+- Behavior change: raise this :exc:`RuntimeError` for any request on a closed client, also
+  after :meth:`Client.clear`, or if the client has never logged in. Those raised an
+  :exc:`AttributeError`, and so did :meth:`Asset.read` after :meth:`Client.clear`. The error
+  is a :exc:`ClientException` as well now, so ``except discord.DiscordException`` catches it.
+- Behavior change: end a :func:`tasks.loop <discord.ext.tasks.loop>` with this error if it
+  waits for a request when the client is closed. It went on after the next start. The next
+  login doesn't start it again, so the bot has to do that if the loop isn't running, for
+  example in :meth:`Client.setup_hook`.
 
 Lists that Discord sends in pages:
 
@@ -393,6 +454,9 @@ Cached messages, threads and events:
 - Behavior change: :attr:`ScheduledEvent.user_count` is read-only. A bot that counts itself,
   for example in :func:`on_scheduled_event_user_add`, gets an :exc:`AttributeError` there. It
   can drop that code, because the library counts now.
+- Keep each :class:`Member` in :attr:`Message.mentions` of a cached message when the message
+  is edited. Those who aren't in the member cache became a :class:`User`, without nickname
+  and roles. They also lost their ``member`` in :attr:`RawMessageUpdateEvent.data`.
 
 Images and videos:
 
@@ -822,6 +886,28 @@ Starting up and loading members:
 - Don't call :func:`on_ready` early if the client gets three sessions in a row.
 - Don't call :func:`on_ready` early and twice on Python 3.11 and older if the client
   gets a new session while guilds or members arrive.
+- Close the client even if a cleanup waits for :meth:`Guild.chunk`, for example
+  :meth:`Cog.cog_unload <.ext.commands.Cog.cog_unload>` after Ctrl+C or a fatal close
+  code, or :meth:`Translator.unload <.app_commands.Translator.unload>`. Both waited for
+  each other forever.
+- Behavior change: :meth:`Client.close` ends each :meth:`Guild.chunk` when it starts, not
+  at its end. Until the connection is closed, new calls return an empty list at once, and
+  :meth:`Guild.query_members` raises :exc:`asyncio.TimeoutError`. An answer that came while
+  the client closed still counted before. The same goes for a connection that nobody reads
+  any more because :meth:`Client.connect` was cancelled or has failed. A
+  :class:`~.ext.commands.Cog` that is unloaded by :meth:`Bot.close <.ext.commands.Bot.close>`
+  while the client is connected still gets all members.
+- End :meth:`Guild.chunk` when its shard is disconnected by :meth:`ShardInfo.disconnect`,
+  with the members that have arrived. It waited until the shard had a new session, and so
+  did every later call for that :class:`Guild`. Later calls now raise
+  :exc:`ConnectionResetError` at once, as always without a connection.
+- Raise :exc:`asyncio.TimeoutError` from :meth:`Guild.query_members` at once in that case.
+- Don't send the request of a :meth:`Guild.query_members` that has ended while the rate limit
+  held it, for example because the client was removed from the guild. Such a call waited for
+  up to a minute, and could raise :exc:`ConnectionResetError` after :meth:`Client.close`. It
+  now raises :exc:`asyncio.TimeoutError` at once, as documented.
+- Return members from :meth:`Guild.query_members` who left and joined again while the rate
+  limit held the request. They were missing.
 - Free the memory of :meth:`Guild.query_members` calls that failed.
 - Free the memory of guilds that were still loading when the client was closed.
 - Cache the members if ``Guild.chunk(cache=True)`` is called while a call without
@@ -956,6 +1042,15 @@ Connecting, reconnecting and closing:
   wait until the clock had caught up.
 - Let a client start again after :meth:`Client.close` and :meth:`Client.clear`. It
   raised "Session is closed". If you gave the client a connector, set a new one first.
+- Stop when :meth:`Client.start` is cancelled in the moment in which the client has connected
+  or has failed to, for example by Ctrl+C in :meth:`Client.run`. Before Python 3.12, the
+  client went on. :meth:`ShardInfo.connect`, :meth:`Client.wait_for` and
+  :meth:`Guild.query_members` lost a cancellation in the same way.
+- Don't log "Task exception was never retrieved" if the client is closed while it connects.
+  This also only happened before Python 3.12.
+- Keep the whole :class:`CustomActivity` of a client for its next login when
+  :attr:`Client.activity` is read. The first read removed its name: the next one returned an
+  :class:`Activity` without a name, and the next login sent it like that.
 
 User updates:
 
@@ -1022,9 +1117,35 @@ Shards:
 - Behavior change: show a new presence in :attr:`Guild.me` as soon as the shard of the guild
   has sent it. :meth:`AutoShardedClient.change_presence` waited for all shards first, and
   could then replace a newer presence.
+- Keep the newest presence in :attr:`Guild.me` if calls of :meth:`Client.change_presence`
+  overlap and the earlier one returns last. It also replaced the presence of a later
+  connection.
+- Show the presence of the bot in :attr:`Guild.me` of a guild that arrives later than the
+  presence: after the login, when the bot joins it, or when its outage ends. It had no
+  activity and the status ``offline`` until the next :meth:`Client.change_presence`, also if
+  the client had got an ``activity`` or a ``status`` for the login.
+- Behavior change: after a login without a presence the status of :attr:`Guild.me` is
+  ``online``, no longer ``offline``. With the presences intent Discord sends the presence of
+  the login. The library replaces it with the last one that the bot has sent.
+- Behavior change: send at most 5 changes of the presence in 20 seconds for each shard.
+  Discord ignored more of them without an error, and :attr:`Guild.me` showed a presence that
+  nobody saw. Now :meth:`Client.change_presence` waits, which can take about 20 seconds, or
+  longer if the limit on all messages is used up or the connection is lost. Only the last
+  one of the calls that wait is sent, and the others return together with it. If the client
+  or the shard is closed meanwhile, they raise :exc:`ConnectionResetError`. They also do if
+  the connection is lost while the client closes or after :meth:`Client.connect` has ended,
+  because it doesn't connect again.
+- Behavior change: if calls of :meth:`AutoShardedClient.change_presence` overlap, the last
+  call decides on every shard. An earlier one that took longer at the first shards could
+  replace its presence on the others.
 - Keep the number of shards of a reopened :class:`AutoShardedClient` if a
   :meth:`Client.start` from before :meth:`Client.clear` gets another one from Discord.
   The client could use the wrong shard for a guild, or none.
+- Behavior change: log in with one shard after the other, at least 5 seconds apart, if
+  :meth:`ShardInfo.reconnect` is called for several shards at once. Discord refused all but
+  the first one, and each refusal used up one of the bot's logins for the day. The same
+  holds for a client that is closed and started again right after it has logged in. Bots
+  with their own :meth:`Client.before_identify_hook` aren't affected.
 
 .. _vp2p7p1:
 

@@ -527,6 +527,30 @@ def test_windows():
     gw.check()
 
 
+def test_windows_of_a_session():
+    """Measured: a resumed session goes on counting, and a new one starts afresh."""
+    t = 0
+    gw = Gateway(lambda: t)
+    c = login(gw)
+    d = dict(activities=[], since=None, afk=False, status='online')
+    for _ in range(5):
+        send(c, 3, d)
+    c.close(1006)
+    t = 3
+    c = resume(gw)
+    send(c, 3, dict(d, status='idle'))
+    assert c.session and c.session.presence['status'] == 'online'
+    t = 20
+    send(c, 3, dict(d, status='idle'))
+    assert c.session.presence['status'] == 'idle'
+    for _ in range(5):
+        send(c, 3, d)
+    c = login(gw)
+    send(c, 3, dict(d, status='idle'))
+    assert c.session and c.session.presence['status'] == 'idle'
+    gw.check()
+
+
 def test_presence_legacy_update():
     gw = Gateway(lambda: 0)
     c = login(gw)

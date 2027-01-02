@@ -11,7 +11,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: [ '3.14' ]
+        python-version: [ '3.11', '3.12', '3.13', '3.14', '3.15' ]
+        include:
+          # The oldest aiohttp that requirements.txt allows
+          - python-version: '3.11'
+            aiohttp: aiohttp==3.11.0
 
     name: pytest ${{ matrix.python-version }}
     steps:
@@ -26,7 +30,7 @@ jobs:
 
       - name: Install dependencies
         run: |
-          python -m pip install -e ".[test,voice]"
+          python -m pip install -e ".[test,voice]" ${{ matrix.aiohttp }}
 
       - name: Run tests
         shell: bash

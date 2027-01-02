@@ -6,7 +6,7 @@ checker, tries every order in which the tasks, the user, Discord and the network
 The library at commit `6a4a72e4` has 27 bugs. The model finds 26 of them, and all 27 were reproduced with the real library.
 With the fixes described [below](#fixes), TLC finds no error within the limits listed under [Results](#results).
 
-Two more came up [later](#found-later).
+Four more came up [later](#found-later).
 
 The library here has all of these fixes.
 
@@ -32,7 +32,7 @@ The fixes build on those of the [gateway client model](#the-gateway-fixes).
 | `AttemptOk`, `AttemptErrors`, `AttemptDropped`, `AttemptAfterClose`, `AttemptBackoffEnds` | `Shard.reidentify`, `Shard.reconnect`, `Shard._handle_disconnect` |
 | `SocketFails`, `SocketGone`, `WorkerLoops`, `LogsIn`, `BackoffEnds` | `Shard.worker` |
 | `UserCalls`, `UserLocks`, `UserShuts`, `UserDisconnected`, `UserCancelled` | `ShardInfo.disconnect`, `reconnect`, `connect` |
-| `ChangeStarts`, `ChangeSent`, `ChangeStops` | `AutoShardedClient.change_presence` |
+| `ChangeStarts`, `ChangeWrites`, `Arrives`, `ChangeReturns`, `ChangeStops` | `AutoShardedClient.change_presence` |
 | `UserCloses`, `ExitCloses`, `CloseShards`, `CloseRaises`, `CloseWaitsForItself`, `CloseHttp`, `CloseEnds`, `CancelClose` | `close`, and `Client.__aexit__` |
 | `Reopens` | `Client.clear` at any moment after `close()` was called, then `start` |
 | `HeartbeatTimeout` | `KeepAliveHandler.run`, which closes a socket that nobody reads, unless the heartbeat [was stopped](#assumptions-that-tlc-doesnt-check) |
@@ -153,6 +153,8 @@ They have configs and tests like the others.
 | --- | --- | --- | --- | --- | --- |
 | `OldDiscoveryCounts` | `shard_count` isn't the number of shards that run. The client then takes the wrong shard for a guild, or finds none, for example to join a voice channel or to load members. | `launch_shards` | No `shard_count` is given. The client is closed, cleared and started again while it asks Discord for the number. Discord's recommendation changes in between. | `CountIsLaunched` | low |
 | `LatePresence` | `guild.me` shows an older presence than the one that Discord has. | `change_presence` | `change_presence()` for all shards waits at one of them, for up to a minute, because of the limit on sending. Meanwhile a shard that it has already done gets another presence or a new session, or the client is reopened. | `PresenceIsCurrent` | low |
+| `OvertakenPresence` | `guild.me` shows an older presence than the one that Discord has, until the next change. `Client` has this, too. | `change_presence` | Two calls overlap, and the send of the first one returns last. aiohttp waits at the end of a send until its buffer is empty, but only once per 64 KiB. So the next send can return first. | `PresenceIsCurrent` | low |
+| `PresenceOfOldConnection` | The same in a new session or a reopened client. `Client` has this, too. | `change_presence` | The send is still waiting when its connection is closed. aiohttp can then return from it without an error. | `PresenceIsCurrent` | low |
 
 ## Fixes
 
@@ -189,6 +191,8 @@ The model's `Is(...)` branches describe exactly these.
 | `PresenceDuringLaunch` | Iterate over a copy. Change `guild.me` only in the guilds of the shards that got the presence. |
 | `OldDiscoveryCounts` | Store the number only if this opening of the client hasn't been closed. |
 | `LatePresence` | Change `guild.me` after each shard instead of once after the last. |
+| `OvertakenPresence` | Number the presences of a connection. A call changes `guild.me` only if no later one has returned from its send. One that is still being sent can be lost. |
+| `PresenceOfOldConnection` | ... and only if the shard, or the client, still has that connection. |
 | `CloseWaitsForItself` | `close()` returns at once if the closing task itself calls it. |
 | `LockWaitIgnoresClose` | `close()` cancels the supervisor's wait for the lock. |
 | `PauseCutShort` | The fix for `StaleEvent` covers it: only the newest event counts. |
@@ -289,7 +293,7 @@ The tests check this, too. It is the same with and without the fixes.
 
 ## Results
 
-Run from this directory, with `tla2tools.jar` from the TLA+ tools in it:
+Run from this directory, with `tla2tools.jar` from the TLA+ tools in it. The configs of `LoginSpacing.tla` are [further down](#logins-close-together).
 
 ```
 java -cp tla2tools.jar tlc2.TLC -config ShardSupervisor.cfg -lncheck final ShardSupervisor.tla
@@ -309,8 +313,8 @@ python repro/stress.py 60      (random failures and user calls on the library he
 | `TwoUsersSafety.cfg` | all fixed, 1 shard, 2 user calls, safety only | no error | 23,978 (all) | 5 s |
 | `TwoShardsSafety.cfg` | all fixed, 2 shards, 1 user call, safety only | no error | 527,408 (all) | 24 s |
 | `Discovery.cfg` | all fixed, Discord says 1 or 2 shards, close, clear and start again, as long as the number can change; safety only | no error | 43,230 (all) | 19 s |
-| `Presence.cfg` | all fixed, 2 shards, 2 calls of `change_presence()`, safety only | no error | 2,885,840 (all) | 8 min 46 s |
-| `PresenceReopen.cfg` | all fixed, 1 shard, 2 calls of `change_presence()`, close, clear and start again, safety only | no error | 2,476,680 (all) | 8 min 31 s |
+| `Presence.cfg` | all fixed, 2 shards, 2 calls of `change_presence()`, safety only | no error | 45,493,808 (all) | 1 h 3 min |
+| `PresenceReopen.cfg` | all fixed, 1 shard, 2 calls of `change_presence()`, close, clear and start again, safety only | no error | 20,442,624 (all) | 42 min 50 s |
 | `UserCallsHang.cfg` | all fixed, 1 shard, 1 user call that may stop forever; only liveness | no error | 5,970 (all) | 9 s |
 | `Coverage.cfg` | nothing fixed, 1 shard, 1 user call, checks only `TypeOK` | no error | 1,451,365 (all) | 46 s |
 | `AsWritten.cfg` | nothing fixed, 2 shards, 1 user call | `FailuresArePaced` fails | 22 | 5 s |
@@ -344,8 +348,11 @@ python repro/stress.py 60      (random failures and user calls on the library he
 | `StaleEvent.cfg` | all but this one | `DisconnectSticks` fails | 11,785 | 6 s |
 | `SwallowedCancel.cfg` | all but this one | `CancelEndsConnect` fails | 968 | 5 s |
 | `OldDiscoveryCounts.cfg` | all but this one | `CountIsLaunched` fails | 2,582 | 7 s |
-| `LatePresence.cfg` | all but this one, 2 calls | `PresenceIsCurrent` fails | 17,703 | 14 s |
-| `LatePresenceReopen.cfg` | all but this one, 1 call, close, clear and start again | `PresenceIsCurrent` fails | 33,844 | 15 s |
+| `LatePresence.cfg` | all but this one, 2 calls | `PresenceIsCurrent` fails | 43,179 | 18 s |
+| `LatePresenceReopen.cfg` | all but this one, 1 call, close, clear and start again | `PresenceIsCurrent` fails | 23,768 | 6 s |
+| `OvertakenPresence.cfg` | all but this one, 2 calls | `PresenceIsCurrent` fails | 3,294 | 4 s |
+| `PresenceOfOldConnection.cfg` | all but this one, 2 calls | `PresenceIsCurrent` fails | 4,926 | 7 s |
+| `PresenceOfOldConnectionReopen.cfg` | all but `PresenceOfOldConnection`, 1 call, close, clear and start again | `PresenceIsCurrent` fails | 1,681 | 5 s |
 | `BreaksBoundsAreEnough.cfg` | nothing fixed | `BoundsAreEnough` fails | 255,268 | 15 s |
 | `BreaksCloseCalledOnce.cfg` | nothing fixed | `CloseCalledOnce` fails | 464 | 5 s |
 | `BreaksFatalErrorsEndConnect.cfg` | all but `QueueStarvation` | `FatalErrorsEndConnect` fails | 49,367 | 20 s |
@@ -396,10 +403,65 @@ caught that way. Then the action is never taken, which the run with `-coverage 1
   - The loop in `launch_shard()`, and `Shard.reconnect()` once it has connected, look at the closing of their own opening. The
     checks are needed, but there they could also ask whether the client is closed now: nothing gets there after `clear()`.
 
+## Logins close together
+
+`ShardSupervisor` has an attempt to connect as one step, and no clock. So it takes for granted that two attempts never log in at
+the same moment. That was wrong. A second module, `LoginSpacing.tla`, has only the logins, and time in ticks of half a second.
+It models `Client.before_identify_hook`.
+
+Discord takes one IDENTIFY in 5 seconds from most bots, and refuses the next one with INVALID_SESSION. The launch, the supervisor and each
+call on a `ShardInfo` used to sleep for 5 seconds on their own. Two that began together also ended together.
+
+| Bug | What happens | Trigger | Property | Severity |
+| --- | --- | --- | --- | --- |
+| `LoginsTogether` | Discord refuses all but the first login. Each refused one still counts for the 1000 logins a day, and its shard comes back about 6 s later. | `reconnect()` on several shards at once, or during the launch. Or a client, also one without shards, that is closed, cleared and started again within 5 s of its last login. | `LoginsApart` | low |
+
+**Fix.** The hook still sleeps for 5 seconds first. Then it takes its turn, and waits until the last login of this client is 5.5 seconds ago if it is
+less than 5. `clear()` doesn't forget when that was. The half second is for the network: the later login can travel faster.
+RESUME isn't limited and doesn't wait.
+
+A bot's own `before_identify_hook` replaces all of this, as documented. One that calls the library's hook first and then does more is covered
+as long as that takes less than 5 seconds.
+
+| Property | In plain words |
+| --- | --- |
+| `LoginsApart` | Discord never gets a login less than 5 seconds after the one before. |
+| `NoNeedlessWait` | Nobody waits longer than until the last login is 5.5 seconds ago. |
+| `OneWaits` | Whoever waits for that moment has the lock. |
+| `EverybodyGoes` (liveness) | Every login gets its turn or is cancelled, however often the others log in. |
+
+| Config | What is different | Result | Distinct states | Time |
+| --- | --- | --- | --- | --- |
+| `Logins.cfg` | all fixed, 3 callers, safety only | no error | 24,787 | 3 s |
+| `LoginsRestart.cfg` | the same, one caller is from before `clear()` | no error | 23,847 | 4 s |
+| `LoginsLive.cfg` | all fixed, 2 callers, with liveness | no error | 1,660 | 5 s |
+| `LoginsOwnHook.cfg` | the same, with a hook of the bot that goes on for up to 4.5 s | no error | 5,638 | 4 s |
+| `LoginsTogether.cfg` | not fixed, 2 callers | `LoginsApart` fails | 278 | 2 s |
+| `LoginsTogetherRestart.cfg` | not fixed, 1 caller that restarts the client | `LoginsApart` fails | 14 | 2 s |
+| `LoginsNoTurns.cfg` | wrong fix without a lock | `EverybodyGoes` fails | 1,605 | 5 s |
+| `LoginsLooksOnce.cfg` | wrong fix that waits once and doesn't look again | `LoginsApart` fails | 1,488 | 2 s |
+| `LoginsMarksAtSendOnly.cfg` | wrong fix that only notes when it sends | `LoginsApart` fails | 1,688 | 3 s |
+| `LoginsMarksInHookOnly.cfg` | wrong fix that only notes when the library's hook ends | `LoginsApart` fails | 4,095 | 2 s |
+| `LimitLongHook.cfg` | known limit: the bot's own hook goes on for up to 6 s | `LoginsApart` fails | 5,261 | 4 s |
+
+Callers log in again and again and can be cancelled at any moment, so a run has no end. `tests/test_login_spacing.py` checks
+`LoginsApart` and `NoNeedlessWait` on the real hook with every pair and 2,000 random triples of calls.
+
+**Known limits.**
+
+- Many calls at once take long: 20 shards need about 110 seconds. An attempt is given up after 60 seconds, without a login, and the shard
+  then tries again by itself. While the supervisor waits for its turn, other lost shards wait, too.
+- Two programs, or two `Client` objects, with the same token know nothing of each other.
+- Bots for which Discord allows several logins at once (`max_concurrency`) still get one in 5 seconds from the library's hook, as in
+  the launch. They need a hook of their own.
+
 ## Assumptions that TLC doesn't check
 
 - aiohttp 3.14 behaves as read in its source: `close()` wakes a task that is inside `receive()`. Closing the session cuts
   every transport.
+- A presence that Discord has got lets its send return before the shard has another connection. Both happen within one round of the event loop, and a
+  new connection takes at least a few trips over the network.
+- A presence whose send returned without an error on the shard's present connection has reached Discord. See [Known limits](#known-limits).
 - A failed `from_client()` leaves no socket open. The gateway fixes see to that.
 - When `poll_event` raises, the socket is closed, unless a send failed. Both cases are modeled.
 - In the model, the heartbeat closes every socket that nobody reads (`HeartbeatTimeout`). After a cancelled `disconnect()` that is
@@ -439,7 +501,7 @@ These happen with the fixes. Unless it says otherwise, they happen without them,
   in which Discord's close frame arrives. The call ends the worker before it has read the code, so `connect()` doesn't raise
   for it. The library at `6a4a72e4` does the same.
 - **Lost shards wait until every shard is launched**, and so does a fatal error. The supervisor starts after the launch.
-  Launching and reconnecting at the same time would break Discord's limit on how fast a bot may IDENTIFY.
+  A call on a `ShardInfo` doesn't wait for that. It [gets its turn](#logins-close-together) between two launches.
 - **`close()` while `start()` still logs in or asks for the number of shards** makes `start()` raise
   `aiohttp.ClientConnectionError: Connector is closed.` or `RuntimeError: Session is closed`. `Client` does the same during
   login.
@@ -458,13 +520,18 @@ These happen with the fixes. Unless it says otherwise, they happen without them,
   documented to reopen a client, not to close it.
 - **`change_presence()` without a `shard_id` stops at the first shard that is down**, and the shards after it aren't changed. It
   raises the error, and `guild.me` shows the new presence only for the shards before it.
+- **`guild.me` can be wrong if the connection ends, or the caller is cancelled, while a presence is being sent.** Nobody tells the library then whether Discord got it.
+  If aiohttp reports an error, or the call is cancelled, `guild.me` keeps the old presence. If aiohttp returns from the send without an error, it shows the new one.
+- Discord drops changes of the presence beyond 5 in 20 seconds. The model takes each one as arrived, because the library
+  [keeps to that limit](../gateway-limiter/README.md#changes-of-the-presence).
 
 ## Left out
 
 - The [limit on sending](../gateway-limiter/README.md), which has a model of its own. Here a send takes any time.
 - What happens inside one connection (the gateway client model), and READY and member chunking (`state.py`).
-- Real time. A pause is a state that ends some time later, so TLC can't tell 5 s from 1024 s.
-- Python before 3.12, where `wait_for` runs `from_client` in a task of its own. Only the tests cover that.
+- Real time, except in [`LoginSpacing`](#logins-close-together). A pause is a state that ends some time later, so TLC can't tell 5 s from 1024 s.
+- Python before 3.12, where `wait_for` runs `from_client` in a task of its own. Only the tests cover that, such as
+  `tests/test_cancelled_waits.py`.
 - A close code 4007 or 4009 before HELLO, which ends the session. Only a test covers it. The model has
   INVALID_SESSION after the connection is set up.
 - The exact priority of `EventType.close`: the model treats it like `terminate`.

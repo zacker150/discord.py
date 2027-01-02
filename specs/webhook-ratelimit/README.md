@@ -20,7 +20,7 @@ This is commit `6a4a72e4`:
 1. A request looks up a lock for its webhook, by id and token. The lookup table is a weak dictionary: an entry vanishes
    once nobody uses the lock.
 2. It takes the lock, so requests to one webhook go out one at a time.
-3. It tries up to 5 times. It tries again after a 5xx status, a 429 ("too many requests") and some connection resets, and
+3. It tries up to 5 times. It tries again after a 5xx status, a 429 ("too many requests") and some lost connections, and
    sleeps before each new try. It keeps the lock while it sleeps.
 4. A reply can say "0 requests left, resets in N seconds". The request then sleeps N seconds before it releases the lock.
    This is the *deferred delay*.
@@ -46,8 +46,8 @@ time before it sends. The lock is released as soon as the call ends.
 - Which of the two counts. The headers say when *all* requests of the limit are free again, and `retry_after` says when the
   *next* one is (measured, see [discord-behaviour.md](../discord-behaviour.md)). So `retry_after` counts. The headers count
   if the body has no usable `retry_after`, or never arrives.
-- Connection resets: which error number the platform reports, whether the server handled the request before the reset, and
-  whether the request is safe to repeat.
+- Lost connections: which error number the platform reports, whether the server handled the request before, and whether the
+  request is safe to repeat. The connection can also end in the middle of the reply.
 - Cancellation or a timeout at every `await` that can suspend (async). `KeyboardInterrupt` in the main thread, while it
   waits for the lock, for the reply or in a sleep (sync).
 - `asyncio.Lock` as it works in CPython: first in, first out, tied to one loop, unable to wake another thread's loop, and
@@ -70,7 +70,7 @@ means that commit.
 | `NoStaleDelay` | A wait starts only for limits that have not reset yet. | safety |
 | `PromptInterrupt` | When a call is cancelled or interrupted, it ends at once. It does not wait for the limit first. | safety |
 | `HonestResult` | The caller gets data or a documented error, never an internal `TypeError`, `RuntimeError` or `OverflowError`. | safety |
-| `HarmlessResetsAreRetried` | If a connection is reset during a GET or DELETE, the async code retries while it has tries left. | safety |
+| `HarmlessResetsAreRetried` | If the connection is lost before a reply arrives, every request but a POST is retried while it has tries left. | safety |
 | `NoAddedDuplicates` | No fix repeats a POST that the server already handled, where `6a4a72e4` would have stopped. | safety |
 | `NoLogRecursion` | A thread never logs a rate limit warning from inside another one. | safety |
 
@@ -106,18 +106,20 @@ One more effect of the deferred delay goes away with the same fix. `asyncio.wait
 although the message was delivered, because `send` returns only after the delay. A caller that sends again posts the message
 twice.
 
-### What happens to a POST when the connection is reset
+### What happens to a POST when the connection is lost
 
-A reset does not tell whether the server handled the request. A second POST can post the message twice.
+A lost connection does not tell whether the server handled the request. A second POST can post the message twice. Discord
+recognises a message of a bot by its nonce, see [A lost reply](../http-ratelimit/README.md#a-lost-reply), but a message of a
+webhook has none.
 
 - In `6a4a72e4` the async code repeats any request, POST included, if the errno is 54 (macOS) or 10054 (Windows with
   `SelectorEventLoop`). If the server handles each POST and then resets the connection, it gets the same message **5
   times**. Measured on Windows with `SelectorEventLoop`.
 - On Linux, on Windows' default loop, and in all sync code, a POST is sent once and the caller gets the error.
-- The `ResetErrno` fix leaves both as they are. It adds a retry only for GET and DELETE, and only in async code.
+- The `ResetErrno` fix leaves both as they are. It adds a retry only for requests that aren't a POST.
 - No error proves that nothing was sent, not even `aiohttp.ClientConnectorError`. The server can handle the POST and answer
   with a redirect, and then the connection to the new address fails. Redirects don't matter to the fix, because it looks at
-  the method that the caller asked for, and never adds a retry of a POST or PATCH.
+  the method that the caller asked for, and never adds a retry of a POST.
 - A 5xx reply is retried for every method, on every platform. That is a separate decision of the library.
 
 ### Fixes
@@ -132,7 +134,7 @@ This is what each name in `Fixed` stands for.
 | `EndlessDelay` | A `retry_after` that is not a finite number raises `HTTPException`, like any other odd body. A reset header without a usable time is ignored, because the request itself may have worked. Both checks are in `discord/utils.py`. Finite numbers have no upper limit. |
 | `OddErrorBody` | `HTTPException` accepts any JSON value. It shows odd parts as text. The text of normal errors stays the same. |
 | `FalsyResponse` | `if response is not None:`. |
-| `ResetErrno` | Keep the check of the number. Also retry if the method is GET or DELETE, and the error or its direct cause (`__cause__`) is a `ConnectionResetError`. |
+| `ResetErrno` | Keep the check of the number. Also retry if the method is not POST and the connection was lost, in async and sync code: see [below](#a-lost-reply). |
 | `CrossLoopLock` | One dictionary of locks per event loop, in a `WeakKeyDictionary`. A plain key would keep a loop alive that was dropped without `close()`. |
 | `SelfDeadlock` | `threading.RLock()`. Skip the 429 warning if this thread is already logging one: a flag on the adapter, which is per thread already. Store the reset time before logging. |
 
@@ -221,7 +223,72 @@ The tests also cover what the model leaves out:
   | negative | the time has passed: try again at once | the time has passed: no wait |
 - The reset time in the headers counts also if the body never arrives. For a 429 it counts only if the body names no usable
   `retry_after`.
-- `Webhook` repeats a GET or DELETE after a connection reset on every platform.
+- `Webhook` and `SyncWebhook` repeat everything but a POST after a lost connection, on every platform.
+
+### A lost reply
+
+A connection can end before the reply arrives. Discord may have handled the request by then. In this section, "before" means
+the library without these repeats.
+
+| Call | Before | Now |
+|---|---|---|
+| `Webhook.fetch`, `Webhook.delete`, `fetch_message`, `delete_message` | repeated after a connection reset, but not if the connection was closed in an orderly way or in the middle of the reply | repeated in all these cases |
+| `Webhook.edit`, `edit_message` | error | repeated |
+| all of these for a `SyncWebhook` | error | repeated |
+| `send` | error | error |
+| anything of a `Webhook`, if the errno is 54 or 10054 | repeated | repeated |
+
+The same goes for the follow-ups of an interaction and for `Interaction.edit_original_response`, which use the same routes. The
+first response to an interaction is a POST.
+
+None of the PATCH and DELETE routes does more the second time: an edit sets the same values, and files of an edit are there once. If
+another edit was made in between, the repeated one overwrites it. Only a deletion finds nothing any more, so **`delete` and
+`delete_message` can raise `NotFound` although they worked.** The library
+doesn't take that for a success, because it can also mean that the webhook is gone while its message is still there. A
+deletion after a 5xx ends in the same way, as before.
+
+What counts as a lost reply is in `_is_connection_lost`, once in `discord/http.py` for `aiohttp`, and once in
+`discord/webhook/sync.py` for `requests`. The latter puts the error of `urllib3` into its own: a `ProtocolError` is a lost
+connection. A timeout and a connection that was never made aren't. These raise the error as before. `SyncWebhook` has no timeout of
+its own. If closing the client is what ended the connection, the caller gets the error of the connection at once.
+
+Behind a proxy, `urllib3` closes the connection and then no longer knows that it got through. So `requests` raises
+`ProxyError: Unable to connect to proxy` for a lost reply as well. The error inside of that one tells the cases apart. This is
+what a real proxy gives with `urllib3` 1.26.5, 1.26.20, 2.0.7, 2.2.3, 2.5.0 and 2.8.1:
+
+| What happens | The error inside | Repeated |
+|---|---|---|
+| The proxy can't be reached | `NewConnectionError` or `ConnectTimeoutError` | no |
+| The proxy answers 407 or 502 | `OSError('Tunnel connection failed: ...')` | no |
+| The reply is lost | `RemoteDisconnected` or `ConnectionResetError` | yes, except for a POST |
+| The proxy hangs up without an answer | as for a lost reply, in some versions with another error around it | yes, except for a POST. Nothing was sent, so this does no harm. |
+
+Limit: `urllib3` 1.x doesn't tell that a reply with a `Content-Length` broke off in the middle, with and without a proxy. Then
+the call raises the error of `json.loads`, as before.
+
+### A client that is closed
+
+Interactions, and webhooks that a client has fetched or made, use the HTTP session of that client. `Client.close` closes it
+after all cleanup. In this section, "before" means commit `42bdac57`, which has all fixes above.
+
+A call that waits at that moment can't be sent any more. Before, it found out only after its wait, for example for the rate limit:
+then `aiohttp` raised `RuntimeError: Session is closed`. Now it raises a `RuntimeError` with that text as soon as the session is
+closed. It was never sent by the next start of the client, because a call keeps the session that it was given.
+`Interaction.followup` was an exception: its first use took the session that the client had then. Now it has that of the interaction.
+
+`discord/http.py` has a table from each session of a client to its opening (`_openings`), see
+[A client that is closed](../http-ratelimit/README.md#a-client-that-is-closed). A session that is not in it belongs to the user.
+Calls with such a session go on when a client is closed, and so does `SyncWebhook`.
+
+`WebhookReopen.tla` adds closing to `WebhookRatelimit.tla`. All properties above still hold, and these two:
+
+| Property | In plain words | Kind |
+|---|---|---|
+| `EndsWithClient` | No limit passes while somebody waits for a call of a closed client. | safety |
+| `SentByOwnClient` | A call on a closed session sends nothing. | safety |
+
+`Others` has the calls that use another session. `Slips` is `{}` for the library as it is here, and `{"LookAgain"}` for the code
+before. `tests/test_closed_requests.py` checks the same on the real code.
 
 ## Configs
 
@@ -229,32 +296,42 @@ The tests also cover what the model leaves out:
 |---|---|---|---|
 | `WebhookRatelimit.cfg` | all fixes | no error | 789,530 |
 | `Reentry.cfg` | all fixes, sync, 1 thread, 4 calls, 3 tries | no error | 130,042 |
-| `AsWritten.cfg` | nothing | fails: `HarmlessResetsAreRetried` (the first one found) | about 59 |
+| `AsWritten.cfg` | nothing | fails: `HarmlessResetsAreRetried` (the first one found) | about 100 |
 | `LeakedLock.cfg` | all but `KeepDeadline`, async | fails: `EveryCallFinishes` | about 79,000 |
 | `LeakedLockSync.cfg` | all but `KeepDeadline` and `SelfDeadlock`, sync | fails: `EveryCallFinishes` | about 4,600 |
 | `LeakedLockState.cfg` | all but `KeepDeadline` | fails: `LockHasOwner` | about 840 |
 | `ForgottenDelay.cfg` | all but `KeepDeadline`, async, 1 try | fails: `NoEarlySend` | about 2,800 |
-| `RetryBeforeReset.cfg` | all but `KeepDeadline`, async, no cancellation | fails: `NoEarlySend` | about 2,600 |
+| `RetryBeforeReset.cfg` | all but `KeepDeadline`, async, no cancellation | fails: `NoEarlySend` | about 950 |
 | `StaleDelay.cfg` | all but `KeepDeadline`, no cancellation | fails: `NoStaleDelay` | about 730 |
 | `LateInterrupt.cfg` | all but `KeepDeadline` | fails: `PromptInterrupt` | about 240 |
 | `CrossLoopLock.cfg` | all but this one, async | fails: `EveryCallFinishes` | about 4,600 |
 | `SelfDeadlock.cfg` | all but this one, sync | fails: `EveryCallFinishes` | about 3,900 |
-| `FalsyResponse.cfg` | all but this one, sync | fails: `HonestResult` | about 47,000 |
+| `FalsyResponse.cfg` | all but this one, sync | fails: `HonestResult` | about 14,000 |
 | `Bad429Body.cfg` | all but this one | fails: `HonestResult` | about 820 |
 | `OddErrorBody.cfg` | all but this one | fails: `HonestResult` | about 810 |
-| `ResetErrno.cfg` | all but this one, async | fails: `HarmlessResetsAreRetried` | 48 |
+| `ResetErrno.cfg` | all but this one, async | fails: `HarmlessResetsAreRetried` | about 75 |
 | `LimitHeaderLost.cfg` | all but this one, async | fails: `NoEarlySend` | about 950 |
 | `LimitHeaderLostSync.cfg` | all but this one, sync | fails: `NoEarlySend` | about 370 |
 | `EndlessDelay.cfg` | all but this one, async | fails: `EveryCallFinishes` | about 78,000 |
-| `EndlessDelaySync.cfg` | all but `EndlessDelay` and `KeepDeadline`, sync | fails: `HonestResult` | about 430 |
-| `CarelessRetryAnyReset.cfg` | all, and every reset is retried | fails: `NoAddedDuplicates` | about 75 |
+| `EndlessDelaySync.cfg` | all but `EndlessDelay` and `KeepDeadline`, sync | fails: `HonestResult` | about 600 |
+| `CarelessRetryAnyReset.cfg` | all, and every reset is retried | fails: `NoAddedDuplicates` | about 100 |
 | `CarelessLastDeadline.cfg` | all, but the table keeps the last deadline, not the latest one | fails: `NoEarlySend` | about 38,000 |
 | `CarelessLastHeader.cfg` | the same, with no 429, so that all times are from headers | fails: `NoEarlySend` | about 15,000 |
 | `CarelessPerLoopDeadline.cfg` | all, but the deadlines end with the event loop, async | fails: `NoEarlySend` | about 2,400 |
 | `CarelessSleepOnExit.cfg` | all, and a call also waits for the limit when it ends | fails: `PromptInterrupt` | about 220 |
-| `CarelessNoLock.cfg` | all, but without the lock, async | fails: `OneSenderPerLoop` | 14 |
+| `CarelessNoLock.cfg` | all, but without the lock, async | fails: `OneSenderPerLoop` | about 30 |
 | `CarelessLateDeadline.cfg` | all, but `retry_after` is stored after logging, sync | fails: `NoStaleDelay` | about 6,800 |
-| `CarelessUnguardedLog.cfg` | all, without the logging flag, sync | fails: `NoLogRecursion` | about 49,000 |
+| `CarelessUnguardedLog.cfg` | all, without the logging flag, sync | fails: `NoLogRecursion` | about 65,000 |
+
+These use `WebhookReopen.tla`, with all fixes, async code, 1 event loop, 3 calls, 2 tries and 1 cancellation:
+
+| Config | Setup | Expected result | Distinct states |
+|---|---|---|---|
+| `Reopen.cfg` | all calls use the session that is closed | no error | 1,800 |
+| `ReopenNext.cfg` | the last call uses the session of the next start | no error | 1,792 |
+| `ReopenOthers.cfg` | the first call uses a session of the user | no error, but `EndsWithClient` is left out | 2,046 |
+| `ReopenWaitsOn.cfg` | the code before | fails: `EndsWithClient` | about 270 |
+| `KnownLimitOthers.cfg` | like `ReopenOthers.cfg` | fails: `EndsWithClient`, see [Known limits](#known-limits) | about 290 |
 
 A failing run stops at the first error, so its count depends on the number of workers and changes from run to run.
 `LeakedLockSync.cfg` also leaves out the `SelfDeadlock` fix, because the `RLock` hides the sync leak.
@@ -299,7 +376,7 @@ The fixed design also passes with larger sizes: 3 calls, 3 tries and 2 cancellat
 - `time.monotonic()` runs at the same speed in all threads, and an update of the table of reset times is one step.
 - Timers are exact. A timer may fire up to one tick of its clock early. If the clock has moved, the fixed code waits for
   the rest.
-- One request of the model may be two on the wire: aiohttp itself repeats a GET or DELETE once after a reset.
+- One request of the model may be two on the wire: aiohttp itself repeats a GET or DELETE once after a lost connection.
 
 ## Known limits
 
@@ -327,8 +404,13 @@ These remain with all fixes. Removing them would cost more than it gives.
 
   With 5 requests per 2 seconds and 100 ms, all 20 threads get through. To send a lot to one webhook, use one event loop
   or one thread.
-- **A POST can be sent twice after a connection reset**, if the errno is 54 or 10054. The
-  fixes don't change this. See [above](#what-happens-to-a-post-when-the-connection-is-reset).
+- **A call of a closed client can wait behind a call with another session.** Both are for the same webhook, and the other one has
+  the lock. The call of the closed client gets its error when it is its turn. It sends nothing. `KnownLimitOthers.cfg` shows this.
+  It takes one webhook that is used with the client's session and with one of the user's.
+- **A POST can be sent twice after a connection reset**, if the errno is 54 or 10054, and after a 5xx. The
+  fixes don't change this. See [above](#what-happens-to-a-post-when-the-connection-is-lost).
+- **A `send` whose reply is lost raises an error, although the message may be there.** The library can't find out, and a webhook's
+  message has no nonce. If the caller sends it again, it can be there twice.
 - **A finite but absurd time is taken at its word.** After `retry_after: 1e12` every request to that webhook waits that
   long, until the program restarts.
 - **`CommandSyncFailure` still expects the documented shape** of `errors`. `CommandTree.sync` raises it only for error code
@@ -336,9 +418,9 @@ These remain with all fixes. Removing them would cost more than it gives.
 - **An event loop must allow weak references and be hashable.** The `CrossLoopLock` fix needs both. Every subclass of
   `asyncio.AbstractEventLoop` allows weak references, and is hashable unless it defines `__eq__` without `__hash__`. The
   loops of `asyncio`, `uvloop`, `winloop` and `rloop` work.
-- **Sync code never retries a connection reset** (sync 225). `requests` puts the real error two levels deep inside its own,
-  so `e.errno` is `None` and the check never matches. The caller gets `requests.ConnectionError` at once, also for a GET.
-  Nothing hangs and nothing is sent twice.
+- **Sync code never repeats a POST after a lost connection**, also not after errno 54 and 10054. That is the better behavior, and
+  async code differs. There was a check for these numbers, but it was never true: `requests` puts the real error two levels deep inside
+  its own, so `e.errno` is `None`.
 - **A signal handler that sends to the webhook just before the outer request starts to sleep** makes the outer one wait
   longer than needed. The window is between working out the delay and calling `time.sleep`. It never sends early.
 - **There is no order between threads.** When the limit resets, any waiting thread may send first. A thread can lose this race
@@ -376,4 +458,3 @@ These remain with all fixes. Removing them would cost more than it gives.
   this with `discord/http.py`.
 - Two processes that send to one webhook. They share nothing, with or without the fixes.
 - Discord's global rate limit across webhooks, and the bot's REST limiter in `discord/http.py`.
-- `ServerDisconnectedError` from aiohttp (a clean close). The code does not treat it as a reset.

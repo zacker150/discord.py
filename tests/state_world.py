@@ -16,6 +16,7 @@ from unittest import mock
 
 import discord
 from discord.backoff import ExponentialBackoff
+from discord.ext import commands
 from fakes import payloads
 from fakes.clock import settle, until
 from fakes.gateway import Gateway, Plan, Server
@@ -39,20 +40,24 @@ def guild(id, members=1, **fields):
 class World:
     """Use it with `async with`. The client is logged in then, and has handled its READY, which lists `guilds`."""
 
-    def __init__(self, *guilds, shards=None, manual=True, **options):
+    def __init__(self, *guilds, shards=None, manual=True, bot=False, reconnect=True, **options):
         # Heartbeats come from a thread in real time, so in virtual time the connection would seem dead
         options = {'intents': discord.Intents.all(), 'heartbeat_timeout': math.inf, **options}
         self.shards = shards
+        self.start_options = {'reconnect': reconnect}
+        if bot:
+            options['command_prefix'] = '!'
         if shards is None:
-            self.client = discord.Client(**options)
+            self.client = (commands.Bot if bot else discord.Client)(**options)
         else:
-            self.client = discord.AutoShardedClient(shard_count=shards, **options)
+            self.client = (commands.AutoShardedBot if bot else discord.AutoShardedClient)(shard_count=shards, **options)
         self.state = self.client._connection
         loop = asyncio.get_running_loop()
         self.gateway = Gateway(lambda: loop.time(), map(guild, guilds), bot_id=BOT, privileged=0xFFFFFFFF, timeout=math.inf)
         self.server = Server(self.gateway)
         self.behavior = Plan(manual_guilds=manual, manual_members=manual)  # Of connections without a plan of their own
         self.server.hosts = {'/gw': self.behavior, '/resume': self.behavior}
+        self.pause = 0.0  # Before the library connects again. Its own pauses are random, and the tests count seconds
         self.events = []
         self.seen = {'connect': 0, 'resumed': 0}  # How many READY and RESUMED the client has handled
         dispatch = self.client.dispatch
@@ -75,9 +80,9 @@ class World:
 
     @contextlib.asynccontextmanager
     async def _run(self):
-        # The library's own pauses are random, and the tests count seconds
-        with mock.patch.object(ExponentialBackoff, 'delay', lambda _: 0.0):
-            async with self.server.running(self.client, memory=True, shards=self.shards or 1) as self.task:
+        with mock.patch.object(ExponentialBackoff, 'delay', lambda _: self.pause):
+            options = {'memory': True, 'shards': self.shards or 1, **self.start_options}
+            async with self.server.running(self.client, **options) as self.task:
                 await self.until(lambda: self.seen['connect'] == (self.shards or 1))
                 yield self
         await self.server.cleanup()
