@@ -39,14 +39,23 @@ import weakref
 import aiohttp
 
 from .. import utils
-from ..errors import HTTPException, Forbidden, NotFound, DiscordServerError
+from ..errors import HTTPException, Forbidden, NotFound, DiscordServerError, _ClientClosed
 from ..message import Message
 from ..enums import try_enum, WebhookType, ChannelType, DefaultAvatar
 from ..user import BaseUser, User
 from ..flags import MessageFlags
 from ..asset import Asset
 from ..partial_emoji import PartialEmoji
-from ..http import USER_AGENT, Route, handle_message_parameters, MultipartParameters, HTTPClient, json_or_text
+from ..http import (
+    USER_AGENT,
+    Route,
+    handle_message_parameters,
+    MultipartParameters,
+    HTTPClient,
+    json_or_text,
+    _is_connection_lost,
+    _opening_of,
+)
 from ..mixins import Hashable
 from ..channel import TextChannel, ForumChannel, PartialMessageable, ForumTag
 from ..file import File
@@ -144,6 +153,14 @@ class AsyncWebhookAdapter:
         auth_token: Optional[str] = None,
         params: Optional[Dict[str, Any]] = None,
     ) -> Any:
+        # Closing a client ends the waits for requests on its session. Other sessions belong to the user
+        opening = _opening_of(session)
+        sleep = asyncio.sleep if opening is None else opening.sleep
+        if opening is not None and opening.is_closed:
+            raise _ClientClosed(
+                'Session is closed. The client was closed, and this webhook or interaction cannot be used after that'
+            )
+
         headers: Dict[str, str] = {}
         if 'User-Agent' not in session.headers:
             headers['User-Agent'] = USER_AGENT
@@ -179,7 +196,10 @@ class AsyncWebhookAdapter:
             for attempt in range(5):
                 now = None  # one sleep is enough if it does not move the clock, as in tests that freeze time
                 while now != (now := time.monotonic()) and (delay := self._resets.remaining(bucket, now)):
-                    await asyncio.sleep(delay)
+                    await sleep(delay)
+
+                if opening is not None:
+                    opening.check()
 
                 for file in files:
                     file.reset(seek=attempt)
@@ -238,7 +258,7 @@ class AsyncWebhookAdapter:
 
                         if response.status >= 500:
                             unclear = True
-                            await asyncio.sleep(1 + attempt * 2)
+                            await sleep(1 + attempt * 2)
                             continue
 
                         if response.status == 403:
@@ -251,15 +271,14 @@ class AsyncWebhookAdapter:
                 except HTTPException as e:
                     e._unclear = unclear
                     raise
-                except OSError as e:
-                    # The number differs by platform. Only repeat what is safe to repeat: the server
-                    # may have handled the request before the connection was reset.
-                    reset = isinstance(e, ConnectionResetError) or isinstance(e.__cause__, ConnectionResetError)
-                    if attempt < 4 and (e.errno in (54, 10054) or (reset and method in ('GET', 'DELETE'))):
-                        unclear = True
-                        await asyncio.sleep(1 + attempt * 2)
-                        continue
-                    raise
+                # The reply is lost. Discord may have handled the request, and a POST would create something twice: unlike
+                # a channel message, that of a webhook has no nonce. See HTTPClient.request about the two numbers.
+                except (OSError, aiohttp.ServerDisconnectedError, aiohttp.ClientPayloadError) as e:
+                    is_repeated = getattr(e, 'errno', None) in (54, 10054) or (method != 'POST' and _is_connection_lost(e))
+                    if attempt == 4 or not is_repeated or (opening is not None and opening.is_closed):
+                        raise
+                    unclear = True
+                    await sleep(1 + attempt * 2)
 
             if response:
                 if response.status >= 500:
@@ -1246,6 +1265,14 @@ class Webhook(BaseWebhook):
         """:class:`str` : Returns the webhook's url."""
         return f'https://discord.com/api/webhooks/{self.id}/{self.token}'
 
+    @staticmethod
+    def _session_of(client: Client) -> aiohttp.ClientSession:
+        session = client.http._HTTPClient__session  # type: ignore
+        if session is MISSING and client.http._opening.is_closed:
+            # After Client.close and Client.clear
+            raise _ClientClosed('Session is closed. The client was closed and is not logged in')
+        return session
+
     @classmethod
     def partial(
         cls,
@@ -1273,7 +1300,8 @@ class Webhook(BaseWebhook):
         client: :class:`Client`
             The client to initialise this webhook with. This allows it to
             attach the client's internal state. If ``session`` is not given
-            while this is given then the client's internal session will be used.
+            while this is given then the client's internal session will be used,
+            with the ``proxy`` and ``proxy_auth`` of the client.
 
             .. versionadded:: 2.2
         bot_token: Optional[:class:`str`]
@@ -1299,16 +1327,17 @@ class Webhook(BaseWebhook):
             'token': token,
         }
 
-        state = None
+        state = proxy = proxy_auth = None
         if client is not MISSING:
             state = client._connection
             if session is MISSING:
-                session = client.http._HTTPClient__session  # type: ignore
+                session = cls._session_of(client)
+                proxy, proxy_auth = client.http.proxy, client.http.proxy_auth
 
         if session is MISSING:
             raise TypeError('session or client must be given')
 
-        return cls(data, session, token=bot_token, state=state)
+        return cls(data, session, token=bot_token, state=state, proxy=proxy, proxy_auth=proxy_auth)
 
     @classmethod
     def from_url(
@@ -1338,7 +1367,8 @@ class Webhook(BaseWebhook):
         client: :class:`Client`
             The client to initialise this webhook with. This allows it to
             attach the client's internal state. If ``session`` is not given
-            while this is given then the client's internal session will be used.
+            while this is given then the client's internal session will be used,
+            with the ``proxy`` and ``proxy_auth`` of the client.
 
             .. versionadded:: 2.2
         bot_token: Optional[:class:`str`]
@@ -1364,21 +1394,22 @@ class Webhook(BaseWebhook):
         if m is None:
             raise ValueError('Invalid webhook URL given.')
 
-        state = None
+        state = proxy = proxy_auth = None
         if client is not MISSING:
+            if session is MISSING:
+                session = cls._session_of(client)
+                proxy, proxy_auth = client.http.proxy, client.http.proxy_auth
             if client._ready is MISSING:
                 raise ValueError('Client must be logged in to use from_url with a client.')
 
             state = client._connection
-            if session is MISSING:
-                session = client.http._HTTPClient__session  # type: ignore
 
         if session is MISSING:
             raise TypeError('session or client must be given')
 
-        data: Dict[str, Any] = m.groupdict()
+        data: Any = m.groupdict()
         data['type'] = 1
-        return cls(data, session, token=bot_token, state=state)  # type: ignore  # Casting dict[str, Any] to WebhookPayload
+        return cls(data, session, token=bot_token, state=state, proxy=proxy, proxy_auth=proxy_auth)
 
     @classmethod
     def _as_follower(cls, data, *, channel, user) -> Self:
@@ -1407,9 +1438,10 @@ class Webhook(BaseWebhook):
         return cls(feed, session=session, state=state, proxy_auth=proxy_auth, proxy=proxy, token=state.http.token)
 
     @classmethod
-    def from_state(cls, data: WebhookPayload, state: ConnectionState) -> Self:
+    def from_state(cls, data: WebhookPayload, state: ConnectionState, *, session: aiohttp.ClientSession = MISSING) -> Self:
         http = state.http
-        session = http._HTTPClient__session  # type: ignore
+        if session is MISSING:
+            session = http._HTTPClient__session  # type: ignore
         proxy_auth = http.proxy_auth
         proxy = http.proxy
         return cls(data, session=session, state=state, proxy_auth=proxy_auth, proxy=proxy, token=state.http.token)

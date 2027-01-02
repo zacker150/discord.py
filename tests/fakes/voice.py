@@ -1272,6 +1272,7 @@ class Call(VoiceServer):
 
     async def start(self):
         from discord import VoiceClient
+        from discord.gateway import PresenceRatelimiter
 
         await super().start()
         loop = asyncio.get_running_loop()
@@ -1281,6 +1282,7 @@ class Call(VoiceServer):
         state = self.client._connection
         self.client.loop = self.client.http.loop = state.loop = loop
         self.client.ws = self
+        self._presence_limiter = PresenceRatelimiter(cast(Any, self))
         self.client.http.ws_connect = self.connect
         state.user = ClientUser(state=state, data=cast(Any, payloads.user(self.place.user)))
         channels = [payloads.channel(i, type=2, bitrate=64000, user_limit=0) for i in (100, 101)]

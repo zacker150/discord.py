@@ -1042,6 +1042,7 @@ class TextChannel(discord.abc.Messageable, discord.abc.GuildChannel, Hashable):
         elif private:
             endpoint = self.guild._state.http.get_private_archived_threads
 
+        opening = self.guild._state.http._opening
         while True:
             retrieve = 100
             if limit is not None:
@@ -1049,6 +1050,7 @@ class TextChannel(discord.abc.Messageable, discord.abc.GuildChannel, Hashable):
                     return
                 retrieve = max(2, min(retrieve, limit))
 
+            opening.check()
             data = await endpoint(self.id, before=before_timestamp, limit=retrieve)
 
             threads = data.get('threads', [])
@@ -2798,7 +2800,7 @@ class ForumChannel(discord.abc.GuildChannel, Hashable):
                 options['default_sort_order'] = sort_order.value
 
         if 'available_tags' in options:
-            async with utils._edit_turn(self.id):
+            async with utils._edit_turn(self.id, self._state.http._opening):
                 payload = await self._edit(options, reason=reason)
         else:
             payload = await self._edit(options, reason=reason)
@@ -2846,7 +2848,7 @@ class ForumChannel(discord.abc.GuildChannel, Hashable):
         """
 
         result = ForumTag(name=name, emoji=emoji, moderated=moderated)
-        async with utils._edit_turn(self.id):
+        async with utils._edit_turn(self.id, self._state.http._opening):
             # The cached tags don't have the last edit until its event arrives
             data = await self._state.http.get_channel(self.id)
             tags = [ForumTag.from_data(state=self._state, data=tag) for tag in data.get('available_tags', [])]
@@ -3161,6 +3163,7 @@ class ForumChannel(discord.abc.GuildChannel, Hashable):
 
         update_before = lambda data: data['thread_metadata']['archive_timestamp']
 
+        opening = self.guild._state.http._opening
         while True:
             retrieve = 100
             if limit is not None:
@@ -3168,6 +3171,7 @@ class ForumChannel(discord.abc.GuildChannel, Hashable):
                     return
                 retrieve = max(2, min(retrieve, limit))
 
+            opening.check()
             data = await self.guild._state.http.get_public_archived_threads(self.id, before=before_timestamp, limit=retrieve)
 
             threads = data.get('threads', [])

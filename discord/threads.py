@@ -657,7 +657,7 @@ class Thread(Messageable, Hashable):
             payload['flags'] = flags.value
         if applied_tags is not MISSING:
             payload['applied_tags'] = [str(tag.id) for tag in applied_tags]
-            async with _edit_turn(self.id):
+            async with _edit_turn(self.id, self._state.http._opening):
                 data = await self._state.http.edit_channel(self.id, **payload, reason=reason)
         else:
             data = await self._state.http.edit_channel(self.id, **payload, reason=reason)
@@ -703,7 +703,7 @@ class Thread(Messageable, Hashable):
             Adding tags failed.
         """
 
-        async with _edit_turn(self.id):
+        async with _edit_turn(self.id, self._state.http._opening):
             applied_tags = await self._fetch_applied_tags()
             applied_tags.extend(str(tag.id) for tag in tags)
 
@@ -739,7 +739,7 @@ class Thread(Messageable, Hashable):
 
         removed = {str(tag.id) for tag in tags}
 
-        async with _edit_turn(self.id):
+        async with _edit_turn(self.id, self._state.http._opening):
             applied_tags = [tag for tag in await self._fetch_applied_tags() if tag not in removed]
 
             await self._state.http.edit_channel(self.id, applied_tags=applied_tags, reason=reason)

@@ -140,11 +140,15 @@ async def test_discord_keeps_the_connection_of_a_busy_client(shards):
         await asyncio.sleep(120)  # The login is no longer counted
         w.behave(intercept=note)
         wire, ws = w.wire(), w.ws()
-        await ws.change_presence()
+
+        def send():
+            return ws.request_chunks(1, 'u', limit=1)
+
+        await send()
         await asyncio.sleep(59)
-        bursts = [asyncio.create_task(ws.change_presence()) for _ in range(109)]
+        bursts = [asyncio.create_task(send()) for _ in range(109)]
         await asyncio.sleep(2)
-        bursts += [asyncio.create_task(ws.change_presence()) for _ in range(300)]
+        bursts += [asyncio.create_task(send()) for _ in range(300)]
         await asyncio.gather(*bursts)
         await w.flush()
         assert w.wire() is wire and not w.gateway.violations and len(times) == 410

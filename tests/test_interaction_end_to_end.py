@@ -339,7 +339,7 @@ async def test_delete_after(fault):
         await w.shows('bye')
         await end()
         assert [request for request in w.rest.requests if request.method == 'DELETE']
-        assert w.shown() == ([] if fault is None else ['bye'])
+        assert w.shown() == (['bye'] if fault == 'not json' else [])  # the library deletes it again after a lost reply
         w.rest.plans.clear()  # aiohttp may send a deletion again by itself if the server hangs up
 
 

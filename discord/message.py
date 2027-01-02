@@ -1313,10 +1313,12 @@ class PartialMessage(Hashable):
             Deleting the message failed.
         """
         if delay is not None:
+            # A message of a webhook without a client has no opening, and it can't be deleted this way
+            opening = getattr(self._state.http, '_opening', None)
 
             async def delete(delay: float):
-                await asyncio.sleep(delay)
                 try:
+                    await opening.sleep(delay)  # type: ignore
                     await self._state.http.delete_message(self.channel.id, self.id)
                 except Exception:
                     pass
@@ -3085,7 +3087,7 @@ class Message(PartialMessage, Hashable):
         :class:`Message`
             The newly edited message.
         """
-        async with utils._edit_turn(self.id):
+        async with utils._edit_turn(self.id, self._state.http._opening):
             return await self.edit(attachments=[*await self._fetch_attachments(), *files])
 
     async def remove_attachments(self, *attachments: Attachment) -> Message:
@@ -3112,7 +3114,7 @@ class Message(PartialMessage, Hashable):
         :class:`Message`
             The newly edited message.
         """
-        async with utils._edit_turn(self.id):
+        async with utils._edit_turn(self.id, self._state.http._opening):
             return await self.edit(attachments=[a for a in await self._fetch_attachments() if a not in attachments])
 
     def is_forwardable(self) -> bool:

@@ -6,13 +6,21 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
+import select
+import socket
+import ssl
+import struct
 import sys
 import threading
 import time
+from unittest import mock
 
 import aiohttp
 import pytest
 import requests
+import urllib3
+from yarl import URL
 
 import discord
 from discord import utils
@@ -292,6 +300,179 @@ async def test_post_after_a_reset(kind):
         return
     assert isinstance(error, aiohttp.ClientError if kind == 'async' else requests.ConnectionError), repr(error)
     assert api.texts == ['hi'] and api.statuses == [None]
+
+
+lost_replies = pytest.mark.parametrize('how', ['drop', 'reset', 'cut'])
+
+
+@both
+@lost_replies
+@pytest.mark.asyncio
+async def test_edit_is_repeated_after_a_lost_reply(kind, how):
+    """aiohttp itself doesn't send a PATCH twice, and requests repeats nothing."""
+    if (kind, how) == ('sync', 'cut') and urllib3.__version__.startswith('1.'):
+        pytest.skip("urllib3 1 doesn't tell that a body broke off")
+
+    async def main():
+        async with aiohttp.ClientSession() as session:
+            webhook = discord.Webhook.partial(api.webhook_id, TOKEN, session=session)
+            await webhook.edit_message(int(message_id), content='new')
+
+    def sync_main():
+        with requests.Session() as session:
+            webhook = discord.SyncWebhook.partial(api.webhook_id, TOKEN, session=session)
+            webhook.edit_message(int(message_id), content='new')
+
+    async with running(api := WebhookAPI(limit=5)):
+        assert await send(kind, api, 'old') is None
+        (message_id,) = api.messages
+        api.plans.append(Fault(how, after=True))
+        assert await in_thread(sync_main if kind == 'sync' else lambda: asyncio.run(main())) is None
+    assert api.texts == ['new'] and len(api.requests) == 3
+
+
+@pytest.mark.parametrize('made', ['partial', 'from_url', 'own session'])
+@pytest.mark.asyncio
+async def test_webhook_goes_through_the_proxy_of_its_client(monkeypatch, made):
+    """The fake server is the proxy. Nothing listens at the address of Discord, so a request around the proxy fails."""
+    async with running(api := WebhookAPI(limit=5)):
+        address = URL(discord.http.Route.BASE)
+        monkeypatch.setattr(discord.http.Route, 'BASE', str(address.with_port(9)))
+        auth = aiohttp.BasicAuth('bot', 'secret')
+        # Without TLS, aiohttp 3.11.0 sends the login of the proxy only with the first request of a connection
+        connector = aiohttp.TCPConnector(force_close=True)
+        client = discord.Client(
+            intents=discord.Intents.none(), proxy=str(address.origin()), proxy_auth=auth, connector=connector
+        )
+        async with client, aiohttp.ClientSession() as session:
+            api.bots['token'] = '1'
+            await client.login('token')
+            api.requests.clear()
+            if made == 'from_url':
+                api.webhook(10**17, TOKEN)
+                url = f'https://discord.com/api/webhooks/{10**17}/{TOKEN}'
+                webhook = discord.Webhook.from_url(url, client=client)
+            elif made == 'partial':
+                webhook = discord.Webhook.partial(api.webhook_id, TOKEN, client=client)
+            else:
+                webhook = discord.Webhook.partial(api.webhook_id, TOKEN, client=client, session=session)
+                with pytest.raises(aiohttp.ClientConnectorError):
+                    await webhook.send('x')
+                assert not api.requests
+                return
+            await webhook.send('x')
+    (request,) = api.requests
+    assert api.texts == ['x'] and request.headers['Proxy-Authorization'] == auth.encode()
+
+
+# TLS without a certificate, so that no private key has to be here
+ANONYMOUS = 'aNULL:@SECLEVEL=0'
+
+
+class Connect:
+    """A proxy on this computer. It answers CONNECT and then speaks TLS in Discord's place, in front of the fake server.
+
+    If that one closes or resets a connection, the proxy does the same. With `refusal` it lets nobody through.
+    """
+
+    def __init__(self, refusal=b''):
+        self.refusal = refusal
+        self.connections = 0
+        self.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self.tls.maximum_version = ssl.TLSVersion.TLSv1_2
+        self.tls.set_ciphers(ANONYMOUS)
+        self.listener = socket.create_server(('127.0.0.1', 0))
+        self.url = f'http://127.0.0.1:{self.listener.getsockname()[1]}'
+        threading.Thread(target=self.accept, daemon=True).start()
+
+    def accept(self):
+        while True:
+            try:
+                client, _ = self.listener.accept()
+            except OSError:  # closed
+                return
+            self.connections += 1
+            threading.Thread(target=self.serve, args=(client,), daemon=True).start()
+
+    def serve(self, client):
+        head = b''
+        while b'\r\n\r\n' not in head:
+            head += client.recv(65536)
+        if self.refusal:
+            client.sendall(self.refusal)
+            client.close()
+            return
+        host, port = head.split()[1].decode().split(':')
+        client.sendall(b'HTTP/1.1 200 OK\r\n\r\n')
+        client = self.tls.wrap_socket(client, server_side=True)
+        with client, socket.create_connection((host, int(port))) as discord_side:
+            try:
+                while True:
+                    ready, _, _ = select.select([client, discord_side], [], [])
+                    source, target = (client, discord_side) if client in ready else (discord_side, client)
+                    if not (data := source.recv(65536)):  # larger than a TLS record, so nothing stays in the buffer
+                        break
+                    target.sendall(data)
+            except ConnectionResetError:
+                client.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('HH' if os.name == 'nt' else 'ii', 1, 0))
+            except OSError:
+                pass
+
+
+class AnonymousTLS(requests.adapters.HTTPAdapter):
+    def proxy_manager_for(self, proxy, **kwargs):
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        tls.check_hostname = False
+        tls.verify_mode = ssl.CERT_NONE
+        tls.maximum_version = ssl.TLSVersion.TLSv1_2
+        tls.set_ciphers(ANONYMOUS)
+        return super().proxy_manager_for(proxy, ssl_context=tls, **kwargs)
+
+
+def edit_through(proxy, api, message_id):
+    """Edits a message with a SyncWebhook behind the proxy."""
+    with requests.Session() as session:
+        session.trust_env = session.verify = False
+        session.mount('https://', AnonymousTLS())
+        session.proxies = {'https': proxy}
+        webhook = discord.SyncWebhook.partial(api.webhook_id, TOKEN, session=session)
+        webhook.edit_message(message_id, content='new')
+
+
+@pytest.mark.filterwarnings('ignore:Unverified HTTPS request')
+@lost_replies
+@pytest.mark.asyncio
+async def test_sync_edit_through_a_proxy_is_repeated_after_a_lost_reply(monkeypatch, how):
+    """urllib3 reports the lost connection as one to the proxy that failed."""
+    if how == 'cut' and urllib3.__version__.startswith('1.'):
+        pytest.skip("urllib3 1 doesn't tell that a body broke off")
+    proxy = Connect()
+    async with running(api := WebhookAPI(limit=5)):
+        assert await send('sync', api, 'old') is None
+        (message_id,) = api.messages
+        monkeypatch.setattr(discord.http.Route, 'BASE', discord.http.Route.BASE.replace('http:', 'https:'))
+        api.plans.append(Fault(how, after=True))
+        with proxy.listener:
+            assert await in_thread(lambda: edit_through(proxy.url, api, int(message_id))) is None
+    assert api.texts == ['new'] and len(api.requests) == 3 and proxy.connections == 2
+
+
+@pytest.mark.filterwarnings('ignore:Unverified HTTPS request')
+@pytest.mark.parametrize(
+    'refusal', [b'HTTP/1.1 407 Proxy Authentication Required\r\n\r\n', b'HTTP/1.1 502 Bad Gateway\r\n\r\n', None]
+)
+@pytest.mark.asyncio
+async def test_sync_edit_without_a_way_through_the_proxy_is_not_repeated(monkeypatch, refusal):
+    """The proxy refuses the connection, or can't be reached."""
+    proxy = Connect(refusal)
+    if refusal is None:
+        proxy.listener.close()
+    async with running(api := WebhookAPI()):
+        monkeypatch.setattr(discord.http.Route, 'BASE', discord.http.Route.BASE.replace('http:', 'https:'))
+        with proxy.listener, mock.patch('discord.webhook.sync.time.sleep') as sleep:
+            error = await in_thread(lambda: edit_through(proxy.url, api, 1))
+    assert isinstance(error, requests.exceptions.ProxyError)
+    assert proxy.connections == (refusal is not None) and not sleep.called
 
 
 @both

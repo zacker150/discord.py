@@ -230,11 +230,13 @@ class SKU:
         else:
             strategy, state = _after_strategy, after
 
+        opening = self._state.http._opening
         while True:
             retrieve = 100 if limit is None else min(limit, 100)
             if retrieve < 1:
                 return
 
+            opening.check()
             data, state, limit = await strategy(retrieve, state, limit)
 
             # Terminate loop on next iteration; there's no data left after this

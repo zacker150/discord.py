@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import array
 import asyncio
+import contextlib
 import inspect
 from textwrap import TextWrapper
 from typing import (
@@ -119,6 +120,8 @@ __all__ = (
     'setup_logging',
 )
 
+_log = logging.getLogger(__name__)
+
 DISCORD_EPOCH = 1420070400000
 DEFAULT_FILE_SIZE_LIMIT_BYTES = 10485760
 TIMESTAMP_PATTERN: re.Pattern[str] = re.compile(r'<t:(-?\d+)(?::[tTdDfFsSR])?>')
@@ -165,6 +168,7 @@ if TYPE_CHECKING:
 
     from .permissions import Permissions
     from .abc import Snowflake
+    from .http import _Opening
     from .invite import Invite
     from .template import Template
 
@@ -624,17 +628,24 @@ def _unique(iterable: Iterable[T]) -> List[T]:
 _edit_locks: weakref.WeakValueDictionary[Tuple[asyncio.AbstractEventLoop, int], asyncio.Lock] = weakref.WeakValueDictionary()
 
 
-def _edit_turn(id: int) -> asyncio.Lock:
+@contextlib.asynccontextmanager
+async def _edit_turn(id: int, opening: Optional[_Opening] = None) -> AsyncIterator[None]:
     """Gives turns to edits that replace a list of the resource with this ID.
 
     Discord has no request to add or remove one entry of these lists. So the library reads the list, and sends all of it
     with the change. That would undo an edit which comes in between.
+
+    ``opening`` is that of the client when the edit was called. If the client is closed before the edit gets its turn,
+    then it isn't sent.
     """
     key = (asyncio.get_running_loop(), id)
     lock = _edit_locks.get(key)
     if lock is None:
         lock = _edit_locks[key] = asyncio.Lock()
-    return lock
+    async with lock:
+        if opening is not None:
+            opening.check()
+        yield
 
 
 def _get_as_snowflake(data: Any, key: str) -> Optional[int]:
@@ -780,6 +791,57 @@ async def sane_wait_for(futures: Iterable[Awaitable[T]], *, timeout: Optional[fl
         raise asyncio.TimeoutError()
 
     return done
+
+
+if sys.version_info >= (3, 12):
+
+    def _wait_for(
+        awaitable: Awaitable[T],
+        timeout: Optional[float],
+        discard: Optional[Callable[[T], Awaitable[None]]] = None,
+        expected: Tuple[Type[Exception], ...] = (),
+    ) -> Coroutine[Any, Any, T]:
+        return asyncio.wait_for(awaitable, timeout)
+
+else:
+
+    async def _wait_for(
+        awaitable: Awaitable[T],
+        timeout: Optional[float],
+        discard: Optional[Callable[[T], Awaitable[None]]] = None,
+        expected: Tuple[Type[Exception], ...] = (),
+    ) -> T:
+        """asyncio.wait_for without its two faults, which it has because it runs a coroutine in another task.
+
+        It loses a cancellation that comes in the moment after that task has ended. Here nobody gets the result then, so it goes
+        to discard(). And if the task raises an error once it is cancelled, asyncio logs that nobody has asked for it. Here an
+        error that nobody gets is only logged if it isn't one of the expected ones.
+        """
+        if timeout is None or timeout <= 0:
+            return await asyncio.wait_for(awaitable, timeout)
+
+        def report(future: asyncio.Future[T]) -> None:
+            error = None if future.cancelled() else future.exception()
+            if isinstance(error, Exception) and not isinstance(error, expected):
+                _log.error('Ignoring exception in a task, because whoever waited for it was cancelled', exc_info=error)
+
+        future = asyncio.ensure_future(awaitable)
+        try:
+            await asyncio.wait([future], timeout=timeout)
+            # Returns the result at once, or cancels the awaitable and raises TimeoutError once that has ended
+            return await asyncio.wait_for(future, 0)
+        except asyncio.CancelledError:
+            if future.done():
+                report(future)
+            else:
+                future.add_done_callback(report)  # Also if another cancellation ends this wait
+                future.cancel()
+                await asyncio.wait([future])
+            if not future.cancelled() and future.exception() is None and discard is not None:
+                await discard(future.result())
+            raise
+
+    _wait_for.__qualname__ = 'wait_for'  # For the warning about a Client.wait_for() that is never awaited
 
 
 def _fail_wait(future: asyncio.Future[Any], error: BaseException) -> None:

@@ -182,6 +182,7 @@ async def _purge_helper(
     if check is MISSING:
         check = lambda m: True
 
+    opening = channel._state.http._opening
     iterator = channel.history(limit=limit, before=before, after=after, oldest_first=oldest_first, around=around)
     ret: List[Message] = []
     count = 0
@@ -194,7 +195,7 @@ async def _purge_helper(
             to_delete = ret[-100:]
             await strategy(to_delete, reason=reason)
             count = 0
-            await asyncio.sleep(1)
+            await opening.sleep(1)
 
         if not message.type.is_deletable():
             continue
@@ -1579,9 +1580,17 @@ class Messageable:
             The file to upload.
         files: List[:class:`~discord.File`]
             A list of files to upload. Must be a maximum of 10.
-        nonce: :class:`int`
+        nonce: Union[:class:`str`, :class:`int`]
             The nonce to use for sending this message. If the message was successfully sent,
             then the message will have a nonce with this value.
+
+            This is also how Discord recognises a message that is sent again. If the bot sent
+            one with the same nonce in the past few minutes, Discord returns that message and
+            doesn't post another one. So if this fails and you can't tell whether the message
+            was sent, for example because the connection was lost, pass the same nonce when you
+            call it again. The nonces of a bot count for all channels together: in another
+            channel, the same one raises :exc:`~discord.NotFound` during that time. By default,
+            each call has a random nonce.
         delete_after: :class:`float`
             If provided, the number of seconds to wait in the background
             before deleting the message we just sent. If the deletion fails,
@@ -1780,6 +1789,7 @@ class Messageable:
         before: Optional[SnowflakeTime] = None,
         oldest_first: bool = False,
     ) -> AsyncIterator[PinnedMessage]:
+        opening = self._state.http._opening
         channel = await self._get_channel()
         state = self._state
         max_limit: int = 50
@@ -1793,6 +1803,7 @@ class Messageable:
             if retrieve < 1:
                 break
 
+            opening.check()
             data = await self._state.http.pins_from(
                 channel_id=channel.id,
                 limit=retrieve,
@@ -2045,6 +2056,7 @@ class Messageable:
             if after and after != OLDEST_OBJECT:
                 predicate = lambda m: int(m['id']) > after.id
 
+        opening = self._state.http._opening
         channel = await self._get_channel()
 
         while True:
@@ -2052,6 +2064,7 @@ class Messageable:
             if retrieve < 1:
                 return
 
+            opening.check()
             data, state, limit = await strategy(retrieve, state, limit)
 
             if reverse:

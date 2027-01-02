@@ -258,6 +258,7 @@ class Interaction(Generic[ClientT]):
             guild = self._state._get_or_create_unavailable_guild(self.guild_id, data=data.get('guild'))  # type: ignore
             if guild.me is None and self._client.user is not None:
                 guild._add_member(Member._from_client_user(user=self._client.user, guild=guild, state=self._state))
+                self._state._show_presence(guild)
 
         raw_channel = data.get('channel', {})
         channel_id = utils._get_as_snowflake(raw_channel, 'id')
@@ -417,13 +418,18 @@ class Interaction(Generic[ClientT]):
 
     @utils.cached_slot_property('_cs_followup')
     def followup(self) -> Webhook:
-        """:class:`Webhook`: Returns the follow up webhook for follow up interactions."""
+        """:class:`Webhook`: Returns the follow up webhook for follow up interactions.
+
+        Once the client was closed this raises a :exc:`RuntimeError` when it is used, even if the client was started again.
+        ``Webhook.partial(interaction.application_id, interaction.token, client=client)`` works after the next login.
+        """
         payload: WebhookPayload = {
             'id': self.application_id,
             'type': 3,
             'token': self.token,
         }
-        return Webhook.from_state(data=payload, state=self._state)
+        # The client may have been closed since the interaction arrived
+        return Webhook.from_state(data=payload, state=self._state, session=self._session)
 
     @property
     def created_at(self) -> datetime.datetime:

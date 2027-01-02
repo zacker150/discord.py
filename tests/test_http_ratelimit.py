@@ -2240,6 +2240,47 @@ async def test_merges_in_any_order(seed):
     assert all(bucket.is_inactive() for bucket in http._buckets.values())
 
 
+@pytest.mark.parametrize('seed', range(100))
+@fake_clock
+async def test_merge_while_a_refused_request_sleeps(seed):
+    """Routes share a bucket. Discord names its hash only later, and then sometimes another one. Another program uses it too, so
+    Discord refuses requests, and some sleep until the next step while their limiter becomes one with another. There are global
+    limits and cancellations too. Everybody ends, and nothing is counted for good. See specs/http-ratelimit/MergedRetry.tla."""
+    rnd = random.Random(seed)
+    server = Server(rnd.choice([2, 3, 5]), 10, steps=rnd.random() < 0.8)
+    kinds = [SEND, PINS, TYPING]
+    http = client(server, then=Trip(back=0.1))
+    named_at = rnd.uniform(0, 6)
+
+    def rename(headers):
+        if now() < named_at:
+            headers.pop('X-RateLimit-Bucket', None)
+        elif 'X-RateLimit-Bucket' in headers:
+            headers['X-RateLimit-Bucket'] = rnd.choice('HIJ')
+
+    def trips():
+        while True:
+            reply = refusal(rnd.uniform(0.5, 4), is_global=True) if rnd.random() < 0.04 else None
+            yield Trip(there=rnd.uniform(0, 0.1), back=rnd.choice([0.05, 0.1, 2, 4]), change=rename, reply=reply)
+
+    http._HTTPClient__session.trips = trips()
+    calls: List[Any] = []
+    for _ in range(40):
+        what = rnd.choice(['send', 'send', 'send', 'others', 'cancel'])
+        if what == 'send':
+            calls.append(start(outcome(send(http, kind=rnd.choice(kinds)))))
+        elif what == 'others':
+            server.others(rnd.randint(1, 2))
+        elif calls:
+            rnd.choice(calls).cancel()
+        await asyncio.sleep(rnd.choice([0, 0.05, 0.5, 1]))
+    results = await asyncio.wait_for(asyncio.gather(*calls), 300)
+    assert set(results) <= {'ok', 'CancelledError', 'HTTPException'}
+    await asyncio.sleep(1000)
+    for bucket in http._buckets.values():
+        assert bucket.is_inactive() and not bucket._is_retrying and bucket.available > 0
+
+
 @fake_clock
 async def test_merge_counts_the_requests_on_their_way():
     """3 requests are on their way, on two limiters of the same bucket of 5. Then 2 more may be sent."""
