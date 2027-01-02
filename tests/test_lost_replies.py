@@ -607,3 +607,16 @@ async def test_connection_that_ends_because_the_client_is_closed(d):
     with pytest.raises(aiohttp.ServerDisconnectedError):
         await sending
     assert len(d.messages) == 1
+
+
+@on_fake_clock
+async def test_webhook_connection_that_ends_because_the_client_is_closed(d):
+    d.rest.webhook(1, 'hook', channel=CHANNEL)
+    webhook = await d.client.fetch_webhook(1)
+    d.rest.plans.append(Fault('hang', after=True, only=('PATCH', '/webhooks/1.*')))
+    editing = asyncio.create_task(webhook.edit(name='new'))
+    await settle()
+    await d.client.close()
+    with pytest.raises(aiohttp.ServerDisconnectedError):
+        await editing
+    assert d.rest.hooks['1']['name'] == 'new'
