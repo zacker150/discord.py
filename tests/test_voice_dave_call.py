@@ -489,14 +489,15 @@ async def test_losing_the_connection_while_sending_does_not_blame_the_group(capl
     async with Call() as call:
         await call.join()
         await call.bot.disconnect(force=True)
-        timestamp = call.bot.timestamp
+        sequence, timestamp = call.bot.sequence, call.bot.timestamp
         real, answers = call.bot.is_connected, [True]  # It was still connected when send_audio_packet() looked
         monkeypatch.setattr(call.bot, 'is_connected', lambda: answers.pop() if answers else real())
         with caplog.at_level('DEBUG', logger='discord.voice_client'):
-            call.bot.send_audio_packet(b'\xfcopus', encode=False)
+            assert call.bot.send_audio_packet(b'\xfcopus', encode=False) is False
         assert 'not connected' in caplog.text
         assert 'DAVE' not in caplog.text
         assert call.bot._dave_frames_dropped == 0
+        assert call.bot.sequence == sequence + 1
         assert call.bot.timestamp == timestamp + 960
 
 

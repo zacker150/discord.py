@@ -528,12 +528,15 @@ async def test_playback():
         await c.state.ws.speak()
         await wait(lambda: c.rules.speaking)
         for _ in range(3):
-            c.bot.send_audio_packet(b'hello', encode=False)
+            assert c.bot.send_audio_packet(b'hello', encode=False) is True
         await wait(lambda: len(c.rules.audio) == 3)
         assert c.rules.nonces == [i.to_bytes(4, 'big') for i in range(3)]
+        sequence, timestamp = c.bot.sequence, c.bot.timestamp
         with patch.object(c.state, 'send_packet', side_effect=BlockingIOError):
-            c.bot.send_audio_packet(b'lost', encode=False)
-        c.bot.send_audio_packet(b'after', encode=False)
+            assert c.bot.send_audio_packet(b'lost', encode=False) is False
+        assert c.bot.sequence == sequence + 1
+        assert c.bot.timestamp == timestamp + 960
+        assert c.bot.send_audio_packet(b'after', encode=False) is True
         await wait(lambda: len(c.rules.audio) == 4 or c.rules.violations)
         assert c.rules.audio == [b'hello'] * 3 + [b'after']
         assert c.rules.nonces[-1] == (4).to_bytes(4, 'big')

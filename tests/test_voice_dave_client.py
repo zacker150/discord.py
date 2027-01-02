@@ -57,23 +57,26 @@ def test_packet_readiness_and_plaintext_policy(client, version, readiness):
 def test_drops_count_and_log_once_per_gap_then_resume(client, encode, caplog):
     session = session_for(client, False)
     for _ in range(3):
-        client.send_audio_packet(b'audio', encode=encode)
+        assert client.send_audio_packet(b'audio', encode=encode) is False
     assert client._dave_frames_dropped == 3
+    assert client.sequence == 3
     assert client.timestamp == 3 * 960
     client._connection.send_packet.assert_not_called()
     assert len(caplog.records) == 1
 
     session.ready = True
-    client.send_audio_packet(b'audio', encode=encode)
+    assert client.send_audio_packet(b'audio', encode=encode) is True
     assert client._connection.send_packet.call_count == 1
     assert client._dave_frames_dropped == 3
+    assert client.sequence == 4
     assert client.timestamp == 4 * 960
     session.encrypt_opus.assert_called_once_with(b'encoded' if encode else b'audio')
 
     session.ready = False
-    client.send_audio_packet(b'audio', encode=encode)
+    assert client.send_audio_packet(b'audio', encode=encode) is False
     assert client._dave_frames_dropped == 4
     assert len(caplog.records) == 2
+    assert client.sequence == 5
     assert client.timestamp == 5 * 960
     assert client._connection.send_packet.call_count == 1
 

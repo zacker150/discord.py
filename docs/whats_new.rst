@@ -793,6 +793,7 @@ validated for DAVE and emits a warning at import.
   not connected, as documented. It dropped Opus audio silently, and with PCM audio that could
   be an :exc:`AttributeError`. Audio from :meth:`VoiceClient.play` still waits for the
   connection to come back.
+- :meth:`VoiceClient.send_audio_packet` returns whether the frame was sent.
 - Forget announced transitions when a new DAVE group is created. An old downgrade
   executed after that turned off encryption for a call that needs it.
 - Stop accepting unencrypted audio when a call is encrypted again after a
