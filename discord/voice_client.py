@@ -513,6 +513,16 @@ class VoiceClient(VoiceProtocol):
 
         Moves you to a different voice channel.
 
+        If this times out or is cancelled, the move can still happen if Discord already has
+        the request. Otherwise it is withdrawn, and this call doesn't move you later. There is
+        one exception: if the old channel is missing after a new login, the client may already
+        have taken this channel as its own, because it has no other to come back to.
+
+        If you aren't allowed to connect to the channel, you stay in the old one, and this waits
+        until the timeout. If the channel is full and you can't exceed its user limit, Discord
+        disconnects you from voice. If you aren't in voice at that moment, for example because
+        the client is reconnecting, it's as if you weren't allowed to connect.
+
         Parameters
         -----------
         channel: Optional[:class:`abc.Snowflake`]
@@ -525,9 +535,9 @@ class VoiceClient(VoiceProtocol):
         Raises
         -------
         asyncio.TimeoutError
-            The move did not complete in time, but may still be ongoing.
+            The move did not complete in time. It may still happen if Discord already has the request.
         ~discord.ClientException
-            The client isn't connected to voice anymore.
+            The client isn't connected to voice anymore, for example because the channel is full.
         """
         await self._connection.move_to(channel, timeout)
 

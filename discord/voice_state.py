@@ -373,7 +373,7 @@ class VoiceConnectionState:
         # What ended the connection attempt that connect() waits for.
         self._connect_error: Optional[Exception] = None
         self._events = VoiceEvents()
-        # The channel move_to() last asked for since we last left, or 0 if Discord may not have got that request.
+        # The channel move_to() last asked Discord for since we last left, or 0 if Discord may not have got that request.
         self._requested_channel_id: Optional[int] = None
         # The move_to() calls that are still waiting and the channels that they want, the latest last.
         self._moves: Dict[object, int] = {}
@@ -581,9 +581,6 @@ class VoiceConnectionState:
 
         # Whatever we're doing, the next join has to be for the channel we're in now.
         moved = channel_id != self.voice_client.channel.id
-        if self.state is ConnectionFlowState.disconnected and self._requested_channel_id == self.voice_client.channel.id:
-            # This is from before we left, and move_to() has chosen the channel since then.
-            moved = False
         if moved:
             self._update_voice_channel(channel_id)
 
@@ -732,7 +729,10 @@ class VoiceConnectionState:
 
     async def _inner_connect(self, reconnect: bool, self_deaf: bool, self_mute: bool, resume: bool) -> None:
         for i in range(5):
-            if i > 0 or self._out_of_voice:
+            # A join that is for a move_to() waits for its turn first, because that call may give up meanwhile. connect() still
+            # fails at once if the gateway is closed.
+            joins = self.state is ConnectionFlowState.disconnected
+            if i > 0 or self._out_of_voice or (joins and self._moves and self._gateway_is_open()):
                 await self._wait_for_gateway()
             if not resume:
                 self._reset_dave_state()
@@ -813,8 +813,7 @@ class VoiceConnectionState:
 
         previous = [task for task in (self._connector, self._runner) if task is not None and not task.done()]
         ws = self._let_go(ConnectionFlowState.disconnected)
-        if self._moves:
-            self._update_voice_channel(list(self._moves.values())[-1])
+        self._followed = None  # A move_to() that still waits gets another try.
         if self._deadline is MISSING:
             return  # Nobody has called connect() yet.
 
@@ -830,8 +829,13 @@ class VoiceConnectionState:
         channel = self.voice_client.channel
         if guild is None:
             channel = None
-        elif not guild.unavailable:
+        elif not guild.unavailable or guild.member_count is not None:
+            # Discord has sent it, though it may have become unavailable since then.
             channel = guild.get_channel(channel.id)
+            if channel is None:
+                # There's nothing to come back to, so the channel of the latest move_to() that still waits is ours from now on.
+                moves = reversed(list(self._moves.values()))
+                channel = next(filter(None, map(guild.get_channel, moves)), None)
         if channel is None:
             _log.info('The voice channel is gone, disconnecting from voice.')
             await self.disconnect()
@@ -1014,17 +1018,15 @@ class VoiceConnectionState:
 
         loop = asyncio.get_running_loop()
         deadline = None if timeout is None else loop.time() + timeout
-        self._requested_channel_id = channel.id
         move = object()
         self._moves[move] = channel.id
         try:
-            if self.state is ConnectionFlowState.disconnected:
-                # The next join takes us there. If we went ahead of it, it would change nothing and get no server.
-                self._update_voice_channel(channel.id)
-            else:
+            # Otherwise the next join takes us there. If we went ahead of it, it would change nothing and get no server.
+            if self.state is not ConnectionFlowState.disconnected:
                 # Discord answers as it does when somebody else moves us, so that's how we follow. Until then we stay
                 # connected. If our own join still waits for its turn to be sent, this comes after it, and would join for us.
                 self._asked_to_join = True
+                self._requested_channel_id = channel.id
                 try:
                     # If we send too much, the request waits for up to a minute before it goes out.
                     async with time_limit(timeout):
@@ -1110,6 +1112,8 @@ class VoiceConnectionState:
         if self.state is not ConnectionFlowState.disconnected:
             # We were moved, so we're in voice already. Joining again could undo another move that is on its way.
             return
+        guild, channel = self.guild, self.voice_client.channel
+        move = list(self._moves)[-1] if self._moves else None
         # Discord may still have us in voice in the old session. A join is enough then: it brings a voice server, also in the
         # same channel. Discord ignores a leave by the new session.
         if self.session_id is None:
@@ -1119,11 +1123,9 @@ class VoiceConnectionState:
         self._events.ask_to_join()
         self._out_of_voice = False
         self.state = ConnectionFlowState.set_guild_voice_state
-        guild, channel = self.guild, self.voice_client.channel
-        move = list(self._moves)[-1] if self._moves else None
         if move is not None and move is not self._followed:
             # Our leave may have gone out after the request of a move_to() that still waits, and this join would undo that.
-            # But only once: Discord ignores it if the channel is full, and we would stay out of voice. If Discord has
+            # But only once: Discord ignores it if we can't enter the channel, and we would stay out of voice. If Discord has
             # answered, that's our own channel by now.
             channel = Object(self._moves[move])
 
@@ -1141,6 +1143,10 @@ class VoiceConnectionState:
         finally:
             before_write.set(None)
         written()  # In case something else has sent it.
+
+    def _gateway_is_open(self) -> bool:
+        ws = self._gateway()
+        return ws is not None and ws.open
 
     def _gateway_is_away(self) -> bool:
         return self.voice_client._state._is_gateway_away(self.guild.id)

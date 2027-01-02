@@ -838,7 +838,16 @@ validated for DAVE and emits a warning at import.
 - Show as speaking while playing if the client reconnects just before a frame is sent.
 - Stay in the channel of :meth:`VoiceClient.move_to` if the client reconnects just after asking
   for it. It could go back to the old one. If Discord ignores the move, for example because the
-  channel is full, the client goes back after its timeout for connecting.
+  bot may not connect there, the client goes back after its timeout for connecting.
+- Behavior change: :meth:`VoiceClient.move_to` no longer changes the channel that the client comes
+  back to before Discord has confirmed the move. If the bot couldn't enter the channel, and the
+  client was out of voice because of a new gateway session or a reconnect, it stayed out, even
+  after the call had timed out. Now it tries once and then comes back to the old channel, if that
+  still exists and :meth:`~abc.Connectable.connect` had a timeout.
+- Behavior change: a :meth:`VoiceClient.move_to` that times out or is cancelled is withdrawn,
+  unless Discord already has the request, or the old channel was missing after a new login and
+  the client has taken the new one as its own. If the client was out of voice, it went to the new
+  channel later, when the program could be doing something else.
 - Join voice again after a new gateway session or a lost voice connection even if the client
   always sends as much as it may. The join now waits in line with everything else.
 - Apply the timeout for connecting also to a new voice server that doesn't answer after a move.
