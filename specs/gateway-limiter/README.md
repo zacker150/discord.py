@@ -156,9 +156,9 @@ the limiter and the socket are closed. Which calls a cleanup waits for isn't kno
 
 | Config | What is different | Result | Distinct states | Time |
 | --- | --- | --- | --- | --- |
-| `Presences.cfg` | all fixed, 3 calls that can be cancelled, the connection can be closed, and it is lost or opened again once | no error | 1,487,154 (all) | 3 min 23 s |
-| `PresencesLarger.cfg` | 5 calls, the connection is lost once but not closed, safety only | no error | 29,805,976 (all) | 13 min 53 s |
-| `PresencesCoverage.cfg` | only `OutlivesClient` and `CallAfterClose` fixed, checks only `TypeOK`, every action is taken | no error | 8,903,836 (all) | 6 min 14 s |
+| `Presences.cfg` | all fixed, 3 calls that can be cancelled, the connection can be closed, and it is lost or opened again once | no error | 1,487,154 (all) | 17 min 26 s |
+| `PresencesLarger.cfg` | 5 calls, the connection is lost once but not closed, safety only | no error | 34,356,005 (all) | 26 min 8 s |
+| `PresencesCoverage.cfg` | only `OutlivesClient` and `CallAfterClose` fixed, checks only `TypeOK`, every action is taken | no error | 12,493,804 (all) | 3 min 48 s |
 | `PresencesUnlimited.cfg` | as it was | `DoneMeansSeen` fails | | 3 s |
 | `PresencesUnlimitedCache.cfg` | as it was | `CacheIsRight` fails | | 4 s |
 | `PresencesByArrival.cfg` | calls have no numbers | `NeverOlder` fails | | 3 s |
