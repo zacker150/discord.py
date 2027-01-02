@@ -29,7 +29,6 @@ import inspect
 import discord
 import logging
 from discord import app_commands
-from discord.errors import _log_level
 from discord.utils import maybe_coroutine, _iscoroutinefunction, _to_kebab_case
 
 from typing import (
@@ -815,14 +814,8 @@ class Cog(metaclass=CogMeta):
     async def _call_cog_unload(self) -> None:
         try:
             await maybe_coroutine(self.cog_unload)
-        except Exception as exc:
-            _log.log(
-                _log_level(exc),
-                'Ignoring exception in cog unload for Cog %r (%r)',
-                self.__class__,
-                self.qualified_name,
-                exc_info=exc,
-            )
+        except Exception:
+            _log.exception('Ignoring exception in cog unload for Cog %r (%r)', self.__class__, self.qualified_name)
 
     async def _eject(self, bot: BotBase, guild: Optional[Snowflake], guilds: Sequence[Snowflake]) -> None:
         try:

@@ -663,7 +663,6 @@ class _Opening:
 
     def __init__(self) -> None:
         self.is_closed: bool = False
-        self.has_next: bool = False  # the client has logged in again
         self._waiters: Set[asyncio.Future[Any]] = set()
 
     def close(self) -> None:
@@ -675,7 +674,7 @@ class _Opening:
 
     def check(self) -> None:
         if self.is_closed:
-            raise _ClientClosed(self)
+            raise _ClientClosed()
 
     async def wait(self, future: asyncio.Future[Any]) -> None:
         """Waits for the future, and raises if the client is closed first."""
@@ -1185,7 +1184,6 @@ class HTTPClient:
             cookie_jar=aiohttp.DummyCookieJar(),
         )
         if self._opening.is_closed:
-            self._opening.has_next = True
             self._opening = _Opening()
 
         loop = asyncio.get_running_loop()
