@@ -148,6 +148,7 @@ IsLeave(e) == e > 10
    to     the channel of the join that waits in the send queue, or 0
    fol    the task whose move_to() its last join was for (_followed), or 0
    goal   the same for the join that waits in the send queue. Until that one is written, Discord can't have ignored it
+   owe    the channel of a move_to() that the next join has to ask for, whether that call still waits or not, or 0 (_owed)
    over   somebody has called disconnect(cleanup=True) on it (_closed, which
           the fixes add)
    gone   its cleanup is done (_cleaned_up)
@@ -157,7 +158,7 @@ Client(ch) ==
     [st |-> "disc", chan |-> ch, drv |-> "join", role |-> "conn", res |-> "none",
      ws |-> "none", due |-> FALSE, told |-> FALSE, heard |-> FALSE,
      req |-> 0, at |-> 0, bal |-> 0, srv |-> 0, old |-> 0, pre |-> <<>>,
-     mis |-> FALSE, ban |-> FALSE, out |-> FALSE, lost |-> FALSE, hold |-> FALSE, asked |-> FALSE, to |-> 0, fol |-> 0, goal |-> 0, over |-> FALSE, gone |-> FALSE, hs |-> {}]
+     mis |-> FALSE, ban |-> FALSE, out |-> FALSE, lost |-> FALSE, hold |-> FALSE, asked |-> FALSE, to |-> 0, fol |-> 0, goal |-> 0, owe |-> 0, over |-> FALSE, gone |-> FALSE, hs |-> {}]
 Unsure == 3
 Unused == [Client(1) EXCEPT !.drv = "none", !.gone = TRUE, !.over = TRUE]
 
@@ -339,6 +340,14 @@ Count(ev, kind) == Cardinality({i \in 1..Len(ev) : ev[i] \in kind})
 Heal(z, c) == [z EXCEPT !.swap =
     IF Count(z.ev, {Swap}) = 0 /\ z.k[c].bal = z.k[c].srv + Count(z.ev, Channels) - Count(z.ev, {Server}) THEN 0 ELSE @]
 
+\* The join of client c goes into a connection that is already dead, or it is for an older move_to() than the last one. If that
+\* one has given up, nobody asks for its channel again. See "Known limits" in the README.
+Forgets(z, c) == [z EXCEPT !.want = IF z.k[c].owe # 0 /\ (~Reaches(z) \/ z.k[c].to \notin {0, z.k[c].owe}) /\ Line(z, c) = <<>>
+                                    THEN 0 ELSE @]
+\* Discord ignores a join for another channel than the client's own, or while events of an earlier client can still name
+\* another one.
+Ignores(z, c, ch) == [z EXCEPT !.ignored = @ \/ (Fix("own") /\ (ch # s.k[c].chan \/ s.crossed))]
+
 (* _voice_connect. With the "early" fix, the state says so before the join is sent.
    A client that starts over because it was moved is in voice already, so with the
    "rejoin" fix it sends nothing. "wrong": the join undoes a move. "older": it asks for
@@ -353,15 +362,16 @@ Join(c) ==
         fol == IF Fix("overtaken") /\ Fix("once") /\ Line(s, c) # <<>> THEN Last(Line(s, c)) ELSE 0
         \* What the latest move_to() that still waits has asked for. With the "own" fix, one that has given up doesn't count.
         asks == IF Line(s, c) = <<>> THEN 0 ELSE s.u[Last(Line(s, c))].ch
-        ch == IF follows THEN asks ELSE k.chan
-        before == Say(Say(Say(Say(Say(s, k.lost, "early"), k.over \/ s.reg # c, "zombie"),
+        \* With the "own" fix, a request that couldn't go out comes first, once, also if its move_to() has given up.
+        ch == IF k.owe # 0 THEN k.owe ELSE IF follows THEN asks ELSE k.chan
+        before == Say(Say(Say(Say(Say(Forgets(s, c), k.lost, "early"), k.over \/ s.reg # c, "zombie"),
                               s.owner = c /\ s.place # ch, "wrong"),
-                          k.st = "disc" /\ k.req \notin {0, ch} /\ ~follows /\ (Fix("own") => asks = k.req), "older"),
+                          k.st = "disc" /\ k.req \notin {0, ch} /\ ~follows /\ k.owe = 0 /\ (Fix("own") => asks = k.req), "older"),
                       k.ban, "again")
         \* With the "wiped" fix, the count starts anew if all that came was for an earlier client.
         anew == ~k.heard
         ready == [k EXCEPT !.st = IF @ = "disc" THEN "guild" ELSE @, !.drv = "wait", !.out = FALSE, !.asked = TRUE,
-                           !.fol = fol,
+                           !.fol = fol, !.owe = 0,
                            !.bal = IF Fix("wiped") /\ anew THEN 0 ELSE @,
                            !.srv = IF Fix("wiped") /\ anew THEN 0 ELSE @,
                            !.old = IF anew THEN 0 ELSE @,
@@ -369,7 +379,7 @@ Join(c) ==
                            !.pre = IF anew THEN <<>>
                                    ELSE [i \in DOMAIN @ |-> IF i = Len(@) THEN <<k.bal + k.old>> ELSE @[i]]]
         slow == [ready EXCEPT !.st = IF Fix("early") THEN @ ELSE k.st, !.drv = "sent"]
-        queued == [ready EXCEPT !.drv = "queued", !.asked = k.asked, !.to = ch, !.fol = k.fol, !.goal = fol]
+        queued == [ready EXCEPT !.drv = "queued", !.asked = k.asked, !.to = ch, !.fol = k.fol, !.goal = fol, !.owe = k.owe]
     IN
     /\ k.drv = "join" /\ Queued(s, c) = {}
     /\ k.hold => s.gw # "away" /\ (Fix("guild") => ~k.lost)
@@ -378,19 +388,19 @@ Join(c) ==
        ELSE IF s.exited \/ s.gw = "away" THEN s' = Fails(s, c, "error")
        ELSE \/ s' \in In(Heal(K(before, c, ready), c), c, ch, 0)
             \/ Can("drain") /\ s' \in In(Hurt(Heal(K(before, c, slow), c), "drain"), c, ch, 0)
-            \/ Can("full") /\ s' = Hurt(Heal(K(before, c, ready), c), "full")
+            \/ Can("full") /\ s' = Hurt(Ignores(Heal(K(before, c, ready), c), c, ch), "full")
             \/ Can("refuse") /\ s' = Hurt(Fails(K(s, c, [k EXCEPT !.asked = TRUE]), c, "error"), "refuse")
             \/ Can("limit") /\ s' = Hurt(Heal(K(before, c, queued), c), "limit")
 
 \* The turn of the join has come.
 JoinGoesOut(c) ==
     LET k == s.k[c]
-        z == K(Say(Say(s, k.over \/ s.reg # c, "zombie"), s.owner = c /\ s.place # k.to, "wrong"), c,
-               [k EXCEPT !.drv = "wait", !.asked = TRUE, !.to = 0, !.fol = k.goal, !.goal = 0]) IN
+        z == K(Say(Say(Forgets(s, c), k.over \/ s.reg # c, "zombie"), s.owner = c /\ s.place # k.to, "wrong"), c,
+               [k EXCEPT !.drv = "wait", !.asked = TRUE, !.to = 0, !.fol = k.goal, !.goal = 0, !.owe = 0]) IN
     /\ k.drv = "queued"
     /\ IF s.exited \/ s.gw = "away" THEN s' = Fails(K(s, c, [k EXCEPT !.asked = TRUE, !.to = 0, !.goal = 0]), c, "error")
        ELSE \/ s' \in In(z, c, k.to, 0)
-            \/ Can("full") /\ s' = Hurt(z, "full")
+            \/ Can("full") /\ s' = Hurt(Ignores(z, c, k.to), "full")
 
 SendReturns(c) ==
     /\ s.k[c].drv = "sent"
@@ -733,6 +743,7 @@ MoveTo(t, c, ch, tmo) ==
         now == [Called EXCEPT !.swap = IF @ # 0 /\ s.ev # <<>> THEN 2
                                        ELSE IF @ = 2 /\ calm THEN 1 ELSE @]
         r == [k EXCEPT !.st = IF Fix("movestate") THEN @ ELSE "guild", !.req = ch,
+                       !.owe = IF Fix("own") /\ (k.st = "disc" \/ @ # 0) THEN ch ELSE 0,
                        !.fol = IF @ = t THEN 0 ELSE @, !.goal = IF @ = t THEN 0 ELSE @,  \* This is another call.
                        !.asked = @ \/ k.st # "disc",  \* Also if it only waits in the send queue; see "zombie" at Leave
                        !.srv = IF Fix("halves") /\ calm THEN Max(k.bal, 0) ELSE @,
@@ -745,7 +756,8 @@ MoveTo(t, c, ch, tmo) ==
                                 !.u[t] = [Idle EXCEPT !.pc = "mwait", !.c = c, !.ch = ch,
                                                       !.tmo = tmo, !.prev = k.st]]
         waits == [w EXCEPT !.u[t].pc = "mqueue"]
-        raised == [now EXCEPT !.swap = z.swap, !.k[c].req = Unsure, !.k[c].srv = r.srv, !.k[c].mis = r.mis, !.k[c].asked = r.asked] IN
+        sent == [w EXCEPT !.k[c].owe = 0]
+        raised == [now EXCEPT !.swap = z.swap, !.k[c].owe = r.owe, !.k[c].req = Unsure, !.k[c].srv = r.srv, !.k[c].mis = r.mis, !.k[c].asked = r.asked] IN
     /\ Call(t, "move")
     /\ k # Unused
     /\ IF Fix("gone") /\ k.over THEN s' = Called
@@ -754,15 +766,16 @@ MoveTo(t, c, ch, tmo) ==
        ELSE IF Fix("movestate") /\ k.st = "disc" THEN s' = [w EXCEPT !.k[c].chan = IF Fix("own") THEN @ ELSE ch]
        ELSE IF k.drv = "queued" \/ Queued(s, c) # {} THEN s' = waits  \* It waits behind what already does.
        ELSE IF s.gw = "away" THEN s' = raised
-       ELSE \/ s' \in In(w, c, ch, t)
-            \/ Can("full") /\ s' = Hurt([w EXCEPT !.ignored = TRUE], "full")
+       ELSE \/ s' \in In(sent, c, ch, t)
+            \/ Can("full") /\ s' = Hurt([sent EXCEPT !.ignored = TRUE], "full")
             \/ Can("refuse") /\ s' = Hurt(raised, "refuse")
             \/ Can("limit") /\ s' = Hurt(waits, "limit")
 
 Arrived(t) ==
     At(s.k[s.u[t].c], s.u[t].ch)
 
-Unwanted(z, t) == [z EXCEPT !.want = IF z.asked = t THEN 0 ELSE @]
+\* If the library still owes Discord its request, the bot goes there nevertheless.
+Unwanted(z, t) == [z EXCEPT !.want = IF z.asked = t /\ s.k[s.u[t].c].owe = 0 THEN 0 ELSE @]
 \* move_to() raises before its request has gone out, or so that nobody knows whether it has.
 MoveRaises(z, t) == Unwanted(Return([z EXCEPT !.k[z.u[t].c].req = Unsure], t), t)
 
@@ -770,7 +783,7 @@ MoveRaises(z, t) == Unwanted(Return([z EXCEPT !.k[z.u[t].c].req = Unsure], t), t
    this request, so the bot doesn't stay. The model leaves out both then. *)
 MoveGoesOut(t) ==
     LET u == s.u[t]
-        z == [s EXCEPT !.u[t].pc = "mwait"] IN
+        z == [s EXCEPT !.u[t].pc = "mwait", !.k[u.c].owe = 0] IN
     /\ u.pc = "mqueue" /\ s.k[u.c].drv # "queued"
     /\ \A o \in Queued(s, u.c) : ~\E i, j \in 1..Len(s.line) : i < j /\ s.line[i] = o /\ s.line[j] = t
     /\ IF s.k[u.c].over THEN s' = z
@@ -854,8 +867,8 @@ SessionEnds ==
 
 Notices == s.gw = "silent" /\ s' = [s EXCEPT !.gw = "away"]
 
-(* The channel of the latest move_to() that is still waiting. With the "own" fix, the client keeps its own channel, and its
-   next join is for that call: see Join. Before that, the client took the channel for its own. The "target" fix only remembered the last call, and
+(* The channel of the latest move_to() that is still waiting. With the "own" fix, the client keeps its own channel, and owes
+   Discord a request for that one: see Join. Before that, the client took the channel for its own. The "target" fix only remembered the last call, and
    forgot it when that one ended, also if an earlier one still waited. With the "surviving" fix, that one counts
    then. *)
 Target(c) == IF ~Fix("target") \/ Fix("own") \/ Line(s, c) = <<>> THEN s.k[c].chan
@@ -877,9 +890,8 @@ Ready ==
                           !.u = [t \in Tasks |-> IF lost[t] THEN Idle ELSE @[t]]]
            z == IF s.bad = {} THEN [y EXCEPT !.crossed = FALSE, !.swap = 0, !.ignored = FALSE,
                                                  !.want = IF mine # <<>> THEN s.u[Last(mine)].ch
+                                                          ELSE IF c # 0 /\ s.k[c].owe # 0 THEN s.k[c].owe
                                                           ELSE IF s.crossed \/ s.ignored \/ (s.asked # 0 /\ lost[s.asked]) THEN 0 ELSE @,
-                                                 \* If that one raises as well, nobody wants its channel any more. Before the
-                                                 \* "own" fix, the client had taken that channel, and went there nevertheless.
                                                  !.asked = IF Fix("own") /\ mine # <<>> THEN Last(mine) ELSE @]
                 ELSE y
            k == s.k[c]
@@ -889,7 +901,7 @@ Ready ==
                                                   !.pre = <<>>, !.mis = FALSE]
                   ELSE [out EXCEPT !.heard = k.heard]
            again == [new EXCEPT !.st = "disc", !.drv = "join", !.ws = "none", !.hold = TRUE, !.chan = Target(c),
-                                !.fol = IF Fix("own") THEN 0 ELSE @,
+                                !.owe = IF Fix("own") /\ mine # <<>> THEN s.u[Last(mine)].ch ELSE @,
                                 !.role = IF Connecting(s, c) THEN "conn" ELSE "run",
                                 !.res = IF Connecting(s, c) THEN "none" ELSE @]
        IN s' = CASE c = 0 -> z
@@ -1015,6 +1027,7 @@ TypeOK ==
         /\ s.k[c].hs \subseteq {"restart", "setV", "clean"}
         /\ {s.k[c].out, s.k[c].lost, s.k[c].hold, s.k[c].asked} \subseteq BOOLEAN
         /\ {s.k[c].fol, s.k[c].goal} \subseteq Tasks \cup {0} /\ (s.k[c].goal # 0 => s.k[c].drv = "queued")
+        /\ s.k[c].owe \in 0..2
         /\ s.k[c].to \in 0..2 /\ (s.k[c].to # 0) = (s.k[c].drv = "queued")
     /\ s.gw \in {"up", "silent", "away", "login"} /\ s.ghost \in 0..2 /\ s.want \in 0..2
     /\ \A t \in Tasks : s.u[t].pc \in {"idle", "conn", "mqueue", "mwait", "dclose", "dwait", "djoin"}

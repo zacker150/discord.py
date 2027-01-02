@@ -2622,9 +2622,14 @@ async def test_a_reconnect_follows_the_move_again_if_its_join_was_never_sent():
 # --- own ------------------------------------------------------------------------
 
 
-async def move_while_out_of_voice(discord, vc, when, timeout, in_line):
-    """A move to B that the next join has to do, because the client isn't in voice."""
-    move = lambda: asyncio.ensure_future(outcome(vc.move_to(discord.b, timeout=timeout)))  # noqa: E731
+async def move_while_out_of_voice(discord, vc, when, timeout, in_line, channels=None):
+    """Moves to B, or to these channels, that the next join has to do, because the client isn't in voice. Returns the last."""
+
+    def move():
+        return [asyncio.ensure_future(outcome(vc.move_to(channel, timeout=timeout))) for channel in channels or [discord.b]][
+            -1
+        ]
+
     if when == 'a new login':
         moving = move()
         await asyncio.sleep(0)
@@ -2670,7 +2675,7 @@ async def test_a_full_channel_never_becomes_our_own(when, timeout, in_line):
         await soon(lambda: discord.served(vc), (20 if in_line else 0) + 5 + 5)
         assert vc.channel.id == discord.channel == A
         assert vc.channel is discord.a
-        assert discord.ops == sent + ([A] if in_line and timeout == 10 else [B, None, A])
+        assert discord.ops == [*sent, B, None, A]
         if timeout is None:
             await quiet(discord)
             assert not moving.done()
@@ -2696,8 +2701,125 @@ async def test_a_move_while_out_of_voice_arrives(when, timeout, in_line):
         await soon(moving.done, 60)
         assert isinstance(moving.result(), asyncio.TimeoutError) if gives_up else moving.result() is None
         await soon(lambda: discord.served(vc), 15)
-        assert vc.channel.id == discord.channel == (A if gives_up else B)
-        assert discord.ops[2:] == [A if gives_up else B]
+        assert vc.channel.id == discord.channel == B
+        assert discord.ops[2:] == [B]
+
+
+@out_of_voice
+@pytest.mark.parametrize('end', ['times out', 'is cancelled'])
+@pytest.mark.parametrize('full', [False, True], ids=['room', 'full'])
+@fake_clock
+async def test_a_move_that_has_given_up_is_still_sent_once(when, end, full):
+    """The next join is for it, as its documentation says: it "may still be ongoing"."""
+    async with Discord() as discord:
+        vc = await discord.a.connect(timeout=5)
+        has_room = fill(discord, B)
+        moving = await move_while_out_of_voice(discord, vc, when, 3 if end == 'times out' else None, True)
+        if end == 'is cancelled':
+            await asyncio.sleep(1)
+            moving.cancel()
+        assert isinstance(await moving, asyncio.TimeoutError if end == 'times out' else asyncio.CancelledError)
+        assert discord.ops == [A, B] if when == 'a new login' else [A, None]
+        if not full:
+            has_room()
+        await soon(lambda: discord.served(vc), 40)
+        assert vc.channel.id == discord.channel == (A if full else B)
+        assert discord.ops[2:] == ([B, None, A] if full else [B])
+        # Only once.
+        discord.link.end(4006)
+        await soon(lambda: len(discord.ops) == (7 if full else 5), 10)
+        assert discord.ops[-1] == vc.channel.id
+        await soon(lambda: discord.served(vc), 10)
+
+
+@pytest.mark.parametrize('end', ['times out', 'is cancelled'])
+@pytest.mark.parametrize('later', ['a reconnect', 'a new login'])
+@fake_clock
+async def test_a_move_that_discord_has_ignored_is_not_sent_later(later, end):
+    """The client was connected all the time. There is room when it joins again, but nobody waits for that any more."""
+    async with Discord() as discord:
+        vc = await discord.a.connect(timeout=5)
+        has_room = fill(discord, B)
+        moving = asyncio.ensure_future(outcome(vc.move_to(discord.b, timeout=3 if end == 'times out' else None)))
+        await asyncio.sleep(1)
+        if end == 'is cancelled':
+            moving.cancel()
+        assert isinstance(await moving, asyncio.TimeoutError if end == 'times out' else asyncio.CancelledError)
+        assert discord.ops == [A, B]
+        has_room()
+        if later == 'a reconnect':
+            discord.link.end(4006)
+            await soon(lambda: len(discord.ops) == 4, 10)
+        else:
+            await replace_session(discord)
+            await soon(lambda: len(discord.ops) == 3, 10)
+        await soon(lambda: discord.served(vc), 10)
+        assert discord.ops[-1] == vc.channel.id == discord.channel == A
+
+
+@out_of_voice
+@fake_clock
+async def test_a_newer_move_replaces_one_that_has_given_up(when):
+    async with Discord() as discord:
+        vc = await discord.a.connect(timeout=5)
+        fill(discord, B)
+        third = copy.copy(discord.b)
+        third.id = 102
+        moving = await move_while_out_of_voice(discord, vc, when, 3, True, [discord.b, third])
+        assert isinstance(await moving, asyncio.TimeoutError)
+        await soon(lambda: discord.served(vc), 40)
+        assert vc.channel.id == discord.channel == 102
+
+
+@out_of_voice
+@fake_clock
+async def test_a_newer_move_counts_though_an_older_one_still_waits(when):
+    """The newer one has given up, but its request is the last one that the library owes."""
+    async with Discord() as discord:
+        vc = await discord.a.connect(timeout=5)
+        older = await move_while_out_of_voice(discord, vc, when, 60, True)
+        third = copy.copy(discord.b)
+        third.id = 102
+        with pytest.raises(asyncio.TimeoutError):
+            await vc.move_to(third, timeout=3)
+        await soon(lambda: discord.served(vc), 40)
+        assert vc.channel.id == discord.channel == 102
+        assert isinstance(await older, asyncio.TimeoutError)
+
+
+@out_of_voice
+@pytest.mark.parametrize('sent', [False, True])
+@fake_clock
+async def test_a_newer_move_while_the_join_for_an_older_one_waits_to_be_sent(when, sent):
+    """That join never goes out. The newer request does, or it gives up as well."""
+    async with Discord() as discord:
+        vc = await discord.a.connect(timeout=5)
+        send, free, waiting = discord.voice_state, asyncio.Event(), []
+
+        async def voice_state(guild_id, channel_id, *args):
+            if channel_id == B or channel_id == 102 and not sent:
+                waiting.append(channel_id)
+                await free.wait()
+            await send(guild_id, channel_id, *args)
+
+        discord.full = when == 'a new login'  # Otherwise it's there before the session ends.
+        first = await move_while_out_of_voice(discord, vc, when, 1, False)
+        discord.voice_state, discord.full = voice_state, False
+        assert isinstance(await first, asyncio.TimeoutError)
+        await soon(lambda: waiting == [B], 5)
+        assert vc._connection.state is ConnectionFlowState.set_guild_voice_state
+        third = copy.copy(discord.b)
+        third.id = 102
+        moving = asyncio.ensure_future(outcome(vc.move_to(third, timeout=30 if sent else 1)))
+        await soon(lambda: waiting == ([B] if sent else [B, 102]), 1)
+        await asyncio.sleep(5)
+        free.set()
+        await soon(lambda: discord.served(vc), 20)
+        assert vc.channel.id == discord.channel == 102
+        assert await moving is None if sent else isinstance(await moving, asyncio.TimeoutError)
+        if sent:  # Nothing is left for a later join.
+            discord.link.end(4006)
+            await soon(lambda: discord.ops[-2:] == [None, 102], 10)
 
 
 @fake_clock
@@ -2714,6 +2836,42 @@ async def test_a_new_login_tries_a_waiting_move_again():
         await soon(moving.done, 60)
         assert moving.result() is None
         assert discord.served(vc) and vc.channel.id == discord.channel == B
+
+
+@fake_clock
+async def test_a_newer_move_that_discord_has_got_is_not_sent_again():
+    """The join for an older one runs out of time before it is sent. The newer request goes out, but nobody waits for it."""
+    async with Discord() as discord:
+        vc = await discord.a.connect(timeout=5)
+        send, given_up = discord.voice_state, asyncio.Event()
+
+        async def voice_state(guild_id, channel_id, *args):
+            if channel_id == B:
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    given_up.set()
+            if channel_id == 102:
+                await given_up.wait()
+            await send(guild_id, channel_id, *args)
+
+        has_room = fill(discord, 102)
+        first = await move_while_out_of_voice(discord, vc, 'between the leave and the join', 1, False)
+        discord.voice_state = voice_state
+        assert isinstance(await first, asyncio.TimeoutError)
+        await soon(lambda: vc._connection.state is ConnectionFlowState.set_guild_voice_state, 5)
+        third = copy.copy(discord.b)
+        third.id = 102
+        moving = asyncio.ensure_future(outcome(vc.move_to(third, timeout=None)))
+        await given_up.wait()
+        await asyncio.sleep(0.001)
+        assert discord.ops == [A, None, 102]
+        moving.cancel()
+        await moving
+        has_room()
+        await soon(lambda: discord.served(vc), 20)
+        assert discord.ops == [A, None, 102, None, A]
+        assert vc.channel.id == discord.channel == A
 
 
 @pytest.mark.parametrize('gone', ['the old channel', 'the new channel', 'both'])
@@ -2742,6 +2900,23 @@ async def test_a_channel_is_gone_after_a_new_login_during_a_move(gone):
         assert vc.channel.id == discord.channel == (B if gone == 'the old channel' else A)
         await vc.disconnect()
         await moving
+
+
+@fake_clock
+async def test_the_old_channel_is_gone_after_a_move_has_given_up():
+    """The next join is still for the new channel, so the call goes on there."""
+    async with Discord() as discord:
+        vc = await discord.a.connect(timeout=5)
+        discord.full = True
+        moving = asyncio.ensure_future(outcome(vc.move_to(discord.b, timeout=2)))
+        await asyncio.sleep(0)
+        await end_session(discord)
+        discord.ready()
+        assert isinstance(await moving, asyncio.TimeoutError)
+        discord.full = False
+        discord.create(channels=[B])
+        await soon(lambda: discord.served(vc), 15)
+        assert vc.channel.id == discord.channel == B
 
 
 # --- surviving ------------------------------------------------------------------

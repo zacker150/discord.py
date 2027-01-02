@@ -122,14 +122,15 @@ The fixes rest on eight rules. Each covers several bugs.
    among them 4004 (authentication failed) and 4017 (encryption required), for which the documentation doesn't say
    whether to reconnect, and 1000, which it doesn't list. (`codes`) `_is_final` decides, in one place, for `connect()`,
    a reconnect and a move to a new voice server.
-8. **A new gateway session starts every client over** (`session_lost`, `new_session`). READY keeps the clients. Nothing that
-   the old session still owed a client can come any more, so it forgets what it asked for and what it was told, and counts
-   the events anew. It joins once Discord has sent the guild, and ends if the channel is gone. It never asks to leave before
-   that, because Discord ignores a leave by a session that didn't join. (`kept`) It goes to the channel of the latest
-   `move_to()` that still waits, or else to the last one it heard of. A waiting `connect()`, `move_to()` or `disconnect()`
-   goes on in the new session. While the gateway is away, only a `connect()` runs out of time: there can be no news for the
-   others. **A connection that fails ends the client only if a `connect()` waits for it, if Discord has refused the client
-   for good, or with `reconnect=False`.** (`persist`)
+8. **A new gateway session starts every client over** (`session_lost`, `new_session`). READY keeps the clients. Nothing
+   that the old session still owed a client can come any more, so it forgets what it asked for and what it was told, and
+   counts the events anew. It joins once Discord has sent the guild, and ends if the channel is gone. It never asks to
+   leave before that, because Discord ignores a leave by a session that didn't join. (`kept`) It asks for the channel of
+   the latest `move_to()` that still waited when the session ended, or was called since, and otherwise for the last one
+   it heard of. A waiting `connect()`, `move_to()` or `disconnect()` goes on in the new session. While the gateway is
+   away, only a `connect()` runs out of time: there can be no news for the others. **A connection that fails ends the
+   client only if a `connect()` waits for it, if Discord has refused the client for good, or with `reconnect=False`.**
+   (`persist`)
 
 The last seven bugs are assumptions that the eight rules and the first version of the model took for granted: that the
 cache has the guild of each call, that a request goes out at once, that the last `move_to()` is the only one that can
@@ -152,8 +153,10 @@ still wait, that a websocket opens or fails soon, and that no request is on its 
   request of that call may have gone out just before the leave. If the client waits in line, that always happens: a later
   `move_to()` is right behind it, and the leave and the join follow at once. Only one join is for that call. If Discord
   has answered it, the client knows its new channel, so the next join goes there anyway. If not, the channel may be full.
-  The same goes for a `move_to()` that comes while the client is out of voice, and in a new session, where that call gets
-  another try. The client's own channel only changes when Discord names another one.
+- `own`: the client's own channel only changes when Discord names another one. If a `move_to()` comes while the client is out
+  of voice, or still waits when a session ends, the library owes Discord that request (`_owed`). The next join is for it, once,
+  whether the call still waits or not. A later `move_to()` replaces it. If Discord ignores that join, the next one is for the
+  client's own channel. Nothing is owed if Discord got the request while the client was in voice.
 
 `seqack` needs no rule: a new session starts without a sequence number, and only a resumed one keeps it. The library
 never resumes a voice session by itself.
@@ -227,7 +230,8 @@ until the guild has come.
   new session. In it, only the bot's own voice state is kept up to date, so that the bot is muted as before when it joins
   again.
 - After `Client.close()`, no voice client has a thread or a socket left, even if a `disconnect()` is still waiting.
-- `move_to()` raises `asyncio.TimeoutError` in time while the library may send nothing more. The bot isn't moved after that.
+- `move_to()` raises `asyncio.TimeoutError` in time while the library may send nothing more. The bot isn't moved after that,
+  unless the client was out of voice when it was called. Then the next join still goes there.
 - `connect()` raises in time, and `disconnect()` returns at once, if the request to join hasn't gone out. No leave is sent.
 
 In a join, a move and a `disconnect()`, a subclass of `VoiceClient` sees its methods called with the same arguments and
@@ -295,6 +299,9 @@ in the same order as before (`test_a_subclass_sees_every_call`). Other `VoicePro
   default. Then it goes back to the old channel, also if the call still waits. In tests, it was back after 31 to 33 s. Without
   the `overtaken` fix it was back after the first pause, a second or two. In a new session it's the same: one join for
   that channel, and then the old one. A call without a timeout goes on waiting, and the next new session tries it again.
+  If that join gets lost, because the main connection breaks at that moment, the client can't tell. It goes back, and the
+  call times out. Only in a new session, a call that still waits gets another join. The model leaves out where the bot ends
+  if the call has given up by then.
   - Every new call gets a join of its own. A program that calls `move_to()` for a full channel again and again without a
     pause keeps the bot out of voice until it stops. With a pause of 1 s between the calls, the bot came back in a test.
   - The client only remembers the last call that it followed. If two calls wait for full channels and the later one gives up,
@@ -304,7 +311,8 @@ in the same order as before (`test_a_subclass_sees_every_call`). Other `VoicePro
   that is cancelled then while it waits to send raises `TimeoutError`. In the model, the two are separate steps.
 - **Connecting again at once can fail.** If `disconnect()` comes while Discord hasn't answered a reconnect, or `connect()`
   is cancelled before Discord has answered it, the next client may get those answers. That attempt can fail or take
-  longer. The one after it works (`test_connecting_while_a_reconnect_is_unanswered`).
+  longer. The one after it works (`test_connecting_while_a_reconnect_is_unanswered`). If its channel is full, it can also
+  end up in the channel that the earlier client asked for.
 - **A leave that is never sent leaves the bot shown in voice**, as before: when the gateway is down, or when the task is
   cancelled while the library's rate limiter holds the message back.
 - `disconnect()` on a client that has asked to join but isn't in voice waits for its whole timeout, 30 s by default, for
@@ -336,7 +344,7 @@ in the same order as before (`test_a_subclass_sees_every_call`). Other `VoicePro
 | `NoPointlessLeave` | The library asks to leave only if Discord may have got a request to join in this session. |
 | `RestsWell`, `RestsWhereWanted` | `Settles` with `Vanishes`, and `WhereWanted`, but only for states in which nothing goes on by itself any more. They are for configs that are too large for the properties themselves, and don't see a client that never comes to rest. |
 | `RestsWhereMoved` | `RestsWhereWanted` without the exception for a move that a reconnect overtakes. |
-| `WhereWanted` | In the end, the bot is in the channel that the last `connect()` or `move_to()` asked for, or the client is gone. A `move_to()` that raised doesn't count, and after a new session the latest one that still waits does. If Discord ignores that request, because the channel is full, the bot stays where it is until the next session. The exceptions are under "Known limits". |
+| `WhereWanted` | In the end, the bot is in the channel that the last `connect()` or `move_to()` asked for, or the client is gone. A `move_to()` that raised only counts if the library still owes its request. After a new session, the latest one that still waits does. If Discord ignores that request, because the channel is full, the bot stays where it is until the next session. The exceptions are under "Known limits". |
 | `CallsEnd` | Every call ends at some point. The exception is a `move_to()` without a timeout while its client lives. |
 | `Settles` | In the end, the registered client is connected to the channel Discord has the bot in, or there is none. |
 | `Vanishes` | In the end, a client that isn't registered is out of voice, with no task and no websocket. |
@@ -378,11 +386,11 @@ model itself. Every other property fails in at least one config below.
 | `Queue22` | all fixed: the same with 2 faults, without those three | passes | 6,640,542 | 9 min 48 s |
 | `Queue32` | all fixed: 3 calls, 2 faults, with `RestsWell` instead of those three | passes | 63,416,460 | 2 h 38 min |
 | `Surviving32` | all fixed: 3 calls that connect or move, 2 faults, a new session among them, with `RestsWell` and `RestsWhereWanted` | passes | 60,302,671 | 1 h 11 min |
-| `Overtaken22` | all fixed, also `overtaken`, `once` and `own`: 2 calls, 2 faults, a closed websocket, the send limit, a cancelled call and a new session among them, with `RestsWell` and `RestsWhereMoved` | passes | 1,536,859 | 58 s |
-| `Overtaken31` | all fixed, also `overtaken`, `once` and `own`: 3 calls that connect or move, 1 fault, with `RestsWell` and `RestsWhereWanted` | passes | 8,174,441 | 3 min 53 s |
-| `FullChannel` | all fixed, also `overtaken`, `once` and `own`: 2 calls that connect or move, a closed websocket or a new session, and channel 2 is always full, with `Settles` | passes | 52,766 | 53 s |
-| `Own22` | all fixed, also those three: otherwise as `Safety22` | passes | 6,827,328 | 2 min 53 s |
-| `OwnSession22` | all fixed, also those three: otherwise as `Session22All` | passes | 9,841,852 | 3 min 52 s |
+| `Overtaken22` | all fixed, also `overtaken`, `once` and `own`: 2 calls, 2 faults, a closed websocket, the send limit, a cancelled call, a full channel and a new session among them, with `RestsWell` and `RestsWhereMoved` | passes | 1,656,301 | 1 min 48 s |
+| `Overtaken31` | all fixed, also `overtaken`, `once` and `own`: 3 calls that connect or move, 1 fault, with `RestsWell` and `RestsWhereWanted` | passes | 8,242,285 | 8 min 5 s |
+| `FullChannel` | all fixed, also `overtaken`, `once` and `own`: 2 calls that connect or move, a closed websocket or a new session, and channel 2 is always full, with `Settles` | passes | 53,542 | 1 min 24 s |
+| `Own22` | all fixed, also those three: otherwise as `Safety22` | passes | 6,834,592 | 4 min 31 s |
+| `OwnSession22` | all fixed, also those three: otherwise as `Session22All` | passes | 9,884,836 | 6 min 42 s |
 | `AsWritten` | nothing fixed: 2 calls, 1 fault | `NothingLeft` fails | 41 | 6 s |
 | `No_anew` | all but `anew`: 2 calls, 2 faults | `NoFalseTimeout` fails | 461,998 | 1 min 31 s |
 | `No_arrive` | all but `arrive` | `HonestMove` fails | 29,109 | 12 s |
@@ -410,11 +418,11 @@ model itself. Every other property fails in at least one config below.
 | `No_older` | all but `older` | `KeepsRequest` fails | 127,101 | 38 s |
 | `No_oldpython` | all but `oldpython` | `NothingLeft` fails | 1,508 | 11 s |
 | `No_opening` | all but `opening` | `Settles` fails | 12,473 | 15 s |
-| `No_once` | `FullChannel` without `once` | `Settles` fails | 49,706 | 30 s |
+| `No_once` | `FullChannel` without `once` | `Settles` fails | 49,942 | 48 s |
 | `No_outlast` | all but `outlast`: 1 call, a new session | `EndsForAReason` fails | 1,430 | 5 s |
-| `No_own` | `FullChannel` without `own` | `Settles` fails | 51,046 | 33 s |
+| `No_own` | `FullChannel` without `own` | `Settles` fails | 51,046 | 58 s |
 | `No_overlap` | all but `overlap` | `ClosedLeavesNothing` fails | 15,872 | 10 s |
-| `No_overtaken` | all but `overtaken` | `RestsWhereMoved` fails | 29,948 | 13 s |
+| `No_overtaken` | all but `overtaken` | `RestsWhereMoved` fails | 28,916 | 8 s |
 | `No_pending` | all but `pending` | `HonestMove` fails | 3,636 | 5 s |
 | `No_persist` | all but `persist`: 2 calls, a new session | `EndsForAReason` fails | 139,621 | 32 s |
 | `No_rejoin` | all but `rejoin` | `KeepsMoves` fails | 356 | 4 s |
@@ -461,12 +469,12 @@ end.
 (`tests/fakes`): `Client`, `Guild` and everything in `voice_state.py` is the real code. Time passes by
 itself, so a timeout of 30 s takes no time.
 
-- 517 tests pass on Python 3.14, and one is skipped, because it's about `asyncio.wait_for` before 3.12. On 3.10, all
-  518 pass.
+- 539 tests pass on Python 3.14, and one is skipped, because it's about `asyncio.wait_for` before 3.12. On 3.10, all
+  540 pass.
 - With one piece of the fixes removed, some test fails, for each of 114 pieces in `discord/`. Two of them, which put
   `asyncio.wait_for` back, are only noticed before Python 3.12. The same goes for 63 pieces of the fixes for `kept` and
   `persist`, together with `tests/test_voice_new_session.py`.
-- The same goes for 40 pieces of the fixes for the last eight bugs, for the place in the line of the send limit, and for the
+- The same goes for 49 pieces of the fixes for the last eight bugs, for the place in the line of the send limit, and for the
   socket that must not block, together with `tests/test_gateway_limiter.py`.
 
 ## What the model covers
