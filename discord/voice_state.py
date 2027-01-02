@@ -813,8 +813,7 @@ class VoiceConnectionState:
 
         previous = [task for task in (self._connector, self._runner) if task is not None and not task.done()]
         ws = self._let_go(ConnectionFlowState.disconnected)
-        if self._moves:
-            self._update_voice_channel(list(self._moves.values())[-1])
+        self._followed = None  # A move_to() that still waits gets another try.
         if self._deadline is MISSING:
             return  # Nobody has called connect() yet.
 
@@ -832,6 +831,8 @@ class VoiceConnectionState:
             channel = None
         elif not guild.unavailable:
             channel = guild.get_channel(channel.id)
+            if channel is None and self._moves:  # But we're about to leave it.
+                channel = guild.get_channel(list(self._moves.values())[-1])
         if channel is None:
             _log.info('The voice channel is gone, disconnecting from voice.')
             await self.disconnect()
@@ -1018,10 +1019,8 @@ class VoiceConnectionState:
         move = object()
         self._moves[move] = channel.id
         try:
-            if self.state is ConnectionFlowState.disconnected:
-                # The next join takes us there. If we went ahead of it, it would change nothing and get no server.
-                self._update_voice_channel(channel.id)
-            else:
+            # Otherwise the next join takes us there. If we went ahead of it, it would change nothing and get no server.
+            if self.state is not ConnectionFlowState.disconnected:
                 # Discord answers as it does when somebody else moves us, so that's how we follow. Until then we stay
                 # connected. If our own join still waits for its turn to be sent, this comes after it, and would join for us.
                 self._asked_to_join = True

@@ -152,17 +152,21 @@ still wait, that a websocket opens or fails soon, and that no request is on its 
   request of that call may have gone out just before the leave. If the client waits in line, that always happens: a later
   `move_to()` is right behind it, and the leave and the join follow at once. Only one join is for that call. If Discord
   has answered it, the client knows its new channel, so the next join goes there anyway. If not, the channel may be full.
+  The same goes for a `move_to()` that comes while the client is out of voice, and in a new session, where that call gets
+  another try. The client's own channel only changes when Discord names another one.
 
 `seqack` needs no rule: a new session starts without a sequence number, and only a resumed one keeps it. The library
 never resumes a voice session by itself.
 
-Nine parts of the fixes have configs of their own, though the original library doesn't have these bugs. Other fixes
+Ten parts of the fixes have configs of their own, though the original library doesn't have these bugs. Other fixes
 would bring them in. `halves` is the count of the events. Without it, `move_to()` returns before the client has the new
 server, because `movestate` leaves the client connected during a move. A move during a join whose server event comes
 first would wait for another one, because `rejoin` doesn't ask again. `older` is the rule for events from before a
 leave. `wiped` is the count across a leave. If the count starts again at each leave, a server event that passed the
 leave is lost, and every later `move_to()` raises `TimeoutError`. `once` is the rule that only one join is for a waiting
-`move_to()`. Without it, `overtaken` keeps the bot out of voice while that channel is full.
+`move_to()`. Without it, `overtaken` keeps the bot out of voice while that channel is full. `own` is the rule that such a
+call doesn't change the client's own channel. Without it, `target` does, in a new session, and so does a `move_to()` between
+the leave and the join of a reconnect. If the channel is full, the client then stays out of voice until there is room.
 
 The other five belong to `kept`. `anew` forgets what the old session owed. `deaf` ignores the state events of an old
 session, because Discord can still have the bot in voice there, and move it or end that. A state event has the ID of the
@@ -289,11 +293,12 @@ in the same order as before (`test_a_subclass_sees_every_call`). Other `VoicePro
 - **A reconnect follows a `move_to()` that Discord ignores**, for example because the channel is full. The client leaves, and
   asks for that channel once. It can't know why there is no answer, so it waits for its timeout for connecting, 30 s by
   default. Then it goes back to the old channel, also if the call still waits. In tests, it was back after 31 to 33 s. Without
-  the `overtaken` fix it was back after the first pause, a second or two.
-- **A client can take a full channel for its own.** If a new session begins while a `move_to()` waits, or `move_to()` is
-  called after the client has left and before it joins again, that channel becomes the client's own. If it's full, the
-  client keeps asking for it, also once the call has given up, and stays out of voice until there is room. `ComesBack` leaves
-  out this case.
+  the `overtaken` fix it was back after the first pause, a second or two. In a new session it's the same: one join for
+  that channel, and then the old one. A call without a timeout goes on waiting, and the next new session tries it again.
+  - Every new call gets a join of its own. A program that calls `move_to()` for a full channel again and again without a
+    pause keeps the bot out of voice until it stops. With a pause of 1 s between the calls, the bot came back in a test.
+  - The client only remembers the last call that it followed. If two calls wait for full channels and the later one gives up,
+    the earlier one gets a second join. That costs one more timeout.
 - **On Python 3.10, a cancellation at the very moment of a timeout can get lost.** `async_timeout` takes it for the timeout.
   If a new gateway session starts just as a join times out, the client joins, leaves and joins once more. A `move_to()`
   that is cancelled then while it waits to send raises `TimeoutError`. In the model, the two are separate steps.
@@ -334,10 +339,9 @@ in the same order as before (`test_a_subclass_sees_every_call`). Other `VoicePro
 | `WhereWanted` | In the end, the bot is in the channel that the last `connect()` or `move_to()` asked for, or the client is gone. A `move_to()` that raised doesn't count, and after a new session the latest one that still waits does. If Discord ignores that request, because the channel is full, the bot stays where it is until the next session. The exceptions are under "Known limits". |
 | `CallsEnd` | Every call ends at some point. The exception is a `move_to()` without a timeout while its client lives. |
 | `Settles` | In the end, the registered client is connected to the channel Discord has the bot in, or there is none. |
-| `ComesBack` | `Settles`, except for a client that has taken a full channel for its own; see "Known limits". |
 | `Vanishes` | In the end, a client that isn't registered is out of voice, with no task and no websocket. |
 
-The last five are about what must happen at some point, the others about what may never happen. `TypeOK` only checks the
+The last four are about what must happen at some point, the others about what may never happen. `TypeOK` only checks the
 model itself. Every other property fails in at least one config below.
 
 ## Configs
@@ -374,9 +378,11 @@ model itself. Every other property fails in at least one config below.
 | `Queue22` | all fixed: the same with 2 faults, without those three | passes | 6,640,542 | 9 min 48 s |
 | `Queue32` | all fixed: 3 calls, 2 faults, with `RestsWell` instead of those three | passes | 63,416,460 | 2 h 38 min |
 | `Surviving32` | all fixed: 3 calls that connect or move, 2 faults, a new session among them, with `RestsWell` and `RestsWhereWanted` | passes | 60,302,671 | 1 h 11 min |
-| `Overtaken22` | all fixed, also `overtaken` and `once`: 2 calls, 2 faults, a closed websocket, the send limit, a cancelled call and a new session among them, with `RestsWell` and `RestsWhereMoved` | passes | 1,522,467 | 57 s |
-| `Overtaken31` | all fixed, also `overtaken` and `once`: 3 calls that connect or move, 1 fault, with `RestsWell` and `RestsWhereWanted` | passes | 8,136,133 | 3 min 42 s |
-| `FullChannel` | all fixed, also `overtaken` and `once`: 2 calls that connect or move, a closed websocket, and channel 2 is always full, with `ComesBack` | passes | 10,100 | 7 s |
+| `Overtaken22` | all fixed, also `overtaken`, `once` and `own`: 2 calls, 2 faults, a closed websocket, the send limit, a cancelled call and a new session among them, with `RestsWell` and `RestsWhereMoved` | passes | 1,536,859 | 58 s |
+| `Overtaken31` | all fixed, also `overtaken`, `once` and `own`: 3 calls that connect or move, 1 fault, with `RestsWell` and `RestsWhereWanted` | passes | 8,174,441 | 3 min 53 s |
+| `FullChannel` | all fixed, also `overtaken`, `once` and `own`: 2 calls that connect or move, a closed websocket or a new session, and channel 2 is always full, with `Settles` | passes | 52,766 | 53 s |
+| `Own22` | all fixed, also those three: otherwise as `Safety22` | passes | 6,827,328 | 2 min 53 s |
+| `OwnSession22` | all fixed, also those three: otherwise as `Session22All` | passes | 9,841,852 | 3 min 52 s |
 | `AsWritten` | nothing fixed: 2 calls, 1 fault | `NothingLeft` fails | 41 | 6 s |
 | `No_anew` | all but `anew`: 2 calls, 2 faults | `NoFalseTimeout` fails | 461,998 | 1 min 31 s |
 | `No_arrive` | all but `arrive` | `HonestMove` fails | 29,109 | 12 s |
@@ -404,8 +410,9 @@ model itself. Every other property fails in at least one config below.
 | `No_older` | all but `older` | `KeepsRequest` fails | 127,101 | 38 s |
 | `No_oldpython` | all but `oldpython` | `NothingLeft` fails | 1,508 | 11 s |
 | `No_opening` | all but `opening` | `Settles` fails | 12,473 | 15 s |
-| `No_once` | the same without `once` | `ComesBack` fails | 9,100 | 7 s |
+| `No_once` | `FullChannel` without `once` | `Settles` fails | 49,706 | 30 s |
 | `No_outlast` | all but `outlast`: 1 call, a new session | `EndsForAReason` fails | 1,430 | 5 s |
+| `No_own` | `FullChannel` without `own` | `Settles` fails | 51,046 | 33 s |
 | `No_overlap` | all but `overlap` | `ClosedLeavesNothing` fails | 15,872 | 10 s |
 | `No_overtaken` | all but `overtaken` | `RestsWhereMoved` fails | 29,948 | 13 s |
 | `No_pending` | all but `pending` | `HonestMove` fails | 3,636 | 5 s |
@@ -434,8 +441,9 @@ exist only with the fixes, and one needs two faults.
 
 The number of `Passing31` is from before the model had those five steps and the last seven bugs.
 
-`overtaken` and `once` are only fixed in `Overtaken22`, `Overtaken31` and `FullChannel`. They change nothing but the channel
-of a join while a `move_to()` waits. The other configs leave out how such runs end (`crossed`).
+`overtaken`, `once` and `own` are only fixed in `Overtaken22`, `Overtaken31`, `FullChannel`, `Own22` and `OwnSession22`. They
+change nothing but the channel of a join while a `move_to()` waits, or after it. The other configs leave out how such runs end
+(`crossed`).
 
 ## Commands
 
@@ -453,12 +461,12 @@ end.
 (`tests/fakes`): `Client`, `Guild` and everything in `voice_state.py` is the real code. Time passes by
 itself, so a timeout of 30 s takes no time.
 
-- 486 tests pass on Python 3.14, and one is skipped, because it's about `asyncio.wait_for` before 3.12. On 3.10, all
-  487 pass.
+- 517 tests pass on Python 3.14, and one is skipped, because it's about `asyncio.wait_for` before 3.12. On 3.10, all
+  518 pass.
 - With one piece of the fixes removed, some test fails, for each of 114 pieces in `discord/`. Two of them, which put
   `asyncio.wait_for` back, are only noticed before Python 3.12. The same goes for 63 pieces of the fixes for `kept` and
   `persist`, together with `tests/test_voice_new_session.py`.
-- The same goes for 34 pieces of the fixes for the last seven bugs, for the place in the line of the send limit, and for the
+- The same goes for 40 pieces of the fixes for the last eight bugs, for the place in the line of the send limit, and for the
   socket that must not block, together with `tests/test_gateway_limiter.py`.
 
 ## What the model covers

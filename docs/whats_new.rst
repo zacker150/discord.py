@@ -841,6 +841,11 @@ Voice:
 - Stay in the channel of :meth:`VoiceClient.move_to` if the client reconnects just after asking
   for it. It could go back to the old one. If Discord ignores the move, for example because the
   channel is full, the client goes back after its timeout for connecting.
+- Behavior change: :meth:`VoiceClient.move_to` no longer changes the channel that the client comes
+  back to before Discord has confirmed the move. If the channel was full, and the client was out of
+  voice because of a new gateway session or a reconnect, it stayed out until there was room, even
+  after the call had timed out. Now it tries once and then comes back to the old channel. A move
+  that times out before the client joins again no longer happens.
 - Join voice again after a new gateway session or a lost voice connection even if the client
   always sends as much as it may. The join now waits in line with everything else.
 - Apply the timeout for connecting also to a new voice server that doesn't answer after a move.
