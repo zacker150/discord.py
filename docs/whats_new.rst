@@ -835,6 +835,8 @@ Voice:
 - Return from ``channel.connect()`` in time, and from :meth:`VoiceClient.disconnect` at once, if
   the client hasn't asked Discord to join yet. Both waited for the answer to a request to leave
   that Discord ignores.
+- Come back to the right channel in a new gateway session if the last of several
+  :meth:`VoiceClient.move_to` has failed and an earlier one still waits.
 
 Scheduled events:
 
