@@ -1164,6 +1164,9 @@ Shards:
   or the shard is closed meanwhile, they raise :exc:`ConnectionResetError`. They also do if
   the connection is lost while the client closes or after :meth:`Client.connect` has ended,
   because it doesn't connect again.
+- Keep the presence of the last session if a new login fails and that session goes on.
+  :attr:`Guild.me` of a guild that arrived after it showed the presence of the login, and
+  Discord could ignore a sixth change within 20 seconds.
 - Behavior change: if calls of :meth:`AutoShardedClient.change_presence` overlap, the last
   call decides on every shard. An earlier one that took longer at the first shards could
   replace its presence on the others.

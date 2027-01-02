@@ -29,7 +29,7 @@ The fixes build on those of the [gateway client model](#the-gateway-fixes).
 | `LaunchOk`, `LaunchFails`, `LaunchRetries` | `launch_shards`, `launch_shard` |
 | `Discovered`, `DiscoveryFails` | `launch_shards`, if no `shard_count` was given: Discord says how many shards to use |
 | `SupTakesEvent`, `SupLocks`, `SupStopsWaiting`, `SupClosed`, `SupWaited`, `CancelConnect` | the loop in `connect` |
-| `AttemptOk`, `AttemptErrors`, `AttemptDropped`, `AttemptAfterClose`, `AttemptBackoffEnds` | `Shard.reidentify`, `Shard.reconnect`, `Shard._handle_disconnect` |
+| `AttemptOk`, `AttemptFallsBack`, `AttemptErrors`, `AttemptDropped`, `AttemptAfterClose`, `AttemptBackoffEnds` | `Shard.reidentify`, `Shard.reconnect`, `Shard._handle_disconnect` |
 | `SocketFails`, `SocketGone`, `WorkerLoops`, `LogsIn`, `BackoffEnds` | `Shard.worker` |
 | `UserCalls`, `UserLocks`, `UserShuts`, `UserDisconnected`, `UserCancelled` | `ShardInfo.disconnect`, `reconnect`, `connect` |
 | `ChangeStarts`, `ChangeWrites`, `Arrives`, `ChangeReturns`, `ChangeStops` | `AutoShardedClient.change_presence` |
@@ -138,7 +138,7 @@ attempt for the first one failed, the second one would end the pause at once.
 
 The fixes for `DeadResumeUrl` and `SessionGivenUp` would make `ResumeUrlForgotten` common. With them, a shard whose attempt
 failed resumes at the default gateway. If that replaced the resume URL, the session would never use it again, because RESUMED
-doesn't name one, only READY does. The model finds the bug in this way, because it doesn't have the server error. Discord
+doesn't name one, only READY does. The model has both ways to this bug: this one, and the server error (`AttemptFallsBack`). Discord
 asks for the resume URL: without it, an app "will experience disconnects at a higher rate than normal" ([Preparing to
 Resume](https://docs.discord.com/developers/events/gateway#preparing-to-resume)).
 
@@ -155,6 +155,7 @@ They have configs and tests like the others.
 | `LatePresence` | `guild.me` shows an older presence than the one that Discord has. | `change_presence` | `change_presence()` for all shards waits at one of them, for up to a minute, because of the limit on sending. Meanwhile a shard that it has already done gets another presence or a new session, or the client is reopened. | `PresenceIsCurrent` | low |
 | `OvertakenPresence` | `guild.me` shows an older presence than the one that Discord has, until the next change. `Client` has this, too. | `change_presence` | Two calls overlap, and the send of the first one returns last. aiohttp waits at the end of a send until its buffer is empty, but only once per 64 KiB. So the next send can return first. | `PresenceIsCurrent` | low |
 | `PresenceOfOldConnection` | The same in a new session or a reopened client. `Client` has this, too. | `change_presence` | The send is still waiting when its connection is closed. aiohttp can then return from it without an error. | `PresenceIsCurrent` | low |
+| `ForgetsAtLogin` | `guild.me` of a guild that arrives shows the presence of the login, and others see a later one. `Client` has this, too. | `DiscordWebSocket.identify` | The resume URL answers with a server error (5xx), the login at the default gateway fails before READY, and the old session goes on. | `PresenceIsCurrent` | low |
 
 ## Fixes
 
@@ -193,6 +194,7 @@ The model's `Is(...)` branches describe exactly these.
 | `LatePresence` | Change `guild.me` after each shard instead of once after the last. |
 | `OvertakenPresence` | Number the presences of a connection. A call changes `guild.me` only if no later one has returned from its send. One that is still being sent can be lost. |
 | `PresenceOfOldConnection` | ... and only if the shard, or the client, still has that connection. |
+| `ForgetsAtLogin` | The presence and the count of a session stay until READY begins another one. [More](../gateway-limiter/README.md#changes-of-the-presence) |
 | `CloseWaitsForItself` | `close()` returns at once if the closing task itself calls it. |
 | `LockWaitIgnoresClose` | `close()` cancels the supervisor's wait for the lock. |
 | `PauseCutShort` | The fix for `StaleEvent` covers it: only the newest event counts. |
@@ -304,18 +306,18 @@ python repro/stress.py 60      (random failures and user calls on the library he
 
 | Config | What is fixed | Result | Distinct states | Time |
 | --- | --- | --- | --- | --- |
-| `ShardSupervisor.cfg` | all fixed, 1 shard, 1 user call | no error | 5,970 (all) | 13 s |
-| `NoReconnect.cfg` | the same with `reconnect=False` | no error | 6,747 (all) | 13 s |
-| `TwoShards.cfg` | all fixed, 2 shards, of which 1 may fail forever | no error | 42,124 (all) | 28 s |
+| `ShardSupervisor.cfg` | all fixed, 1 shard, 1 user call | no error | 6,304 (all) | 13 s |
+| `NoReconnect.cfg` | the same with `reconnect=False` | no error | 7,119 (all) | 13 s |
+| `TwoShards.cfg` | all fixed, 2 shards, of which 1 may fail forever | no error | 47,720 (all) | 28 s |
 | `Reopen.cfg` | all fixed, 1 shard, close, clear and start again; liveness only of `ShardsComeBack` | no error | 108,120 (all) | 12 min 7 s |
 | `ReopenCloses.cfg` | the same, only `CloseEndsConnect` | no error | 108,120 (all) | 25 min 54 s |
 | `ReopenSafety.cfg` | the same with 1 user call, safety only | no error | 1,379,428 (all) | 1 min 3 s |
-| `TwoUsersSafety.cfg` | all fixed, 1 shard, 2 user calls, safety only | no error | 23,978 (all) | 5 s |
+| `TwoUsersSafety.cfg` | all fixed, 1 shard, 2 user calls, safety only | no error | 25,300 (all) | 5 s |
 | `TwoShardsSafety.cfg` | all fixed, 2 shards, 1 user call, safety only | no error | 527,408 (all) | 24 s |
-| `Discovery.cfg` | all fixed, Discord says 1 or 2 shards, close, clear and start again, as long as the number can change; safety only | no error | 43,230 (all) | 19 s |
+| `Discovery.cfg` | all fixed, Discord says 1 or 2 shards, close, clear and start again, as long as the number can change; safety only | no error | 48,876 (all) | 19 s |
 | `Presence.cfg` | all fixed, 2 shards, 2 calls of `change_presence()`, safety only | no error | 45,493,808 (all) | 1 h 3 min |
 | `PresenceReopen.cfg` | all fixed, 1 shard, 2 calls of `change_presence()`, close, clear and start again, safety only | no error | 20,442,624 (all) | 42 min 50 s |
-| `UserCallsHang.cfg` | all fixed, 1 shard, 1 user call that may stop forever; only liveness | no error | 5,970 (all) | 9 s |
+| `UserCallsHang.cfg` | all fixed, 1 shard, 1 user call that may stop forever; only liveness | no error | 6,304 (all) | 9 s |
 | `Coverage.cfg` | nothing fixed, 1 shard, 1 user call, checks only `TypeOK` | no error | 1,451,365 (all) | 46 s |
 | `AsWritten.cfg` | nothing fixed, 2 shards, 1 user call | `FailuresArePaced` fails | 22 | 5 s |
 | `BackoffInSupervisor.cfg` | all but this one | `NobodyWaitsForAnothersBackoff` fails | 2,493 | 6 s |
@@ -353,6 +355,7 @@ python repro/stress.py 60      (random failures and user calls on the library he
 | `OvertakenPresence.cfg` | all but this one, 2 calls | `PresenceIsCurrent` fails | 3,294 | 4 s |
 | `PresenceOfOldConnection.cfg` | all but this one, 2 calls | `PresenceIsCurrent` fails | 4,926 | 7 s |
 | `PresenceOfOldConnectionReopen.cfg` | all but `PresenceOfOldConnection`, 1 call, close, clear and start again | `PresenceIsCurrent` fails | 1,681 | 5 s |
+| `ForgetsAtLogin.cfg` | all but this one, 1 call | `PresenceIsCurrent` fails | 2,594 | 5 s |
 | `BreaksBoundsAreEnough.cfg` | nothing fixed | `BoundsAreEnough` fails | 255,268 | 15 s |
 | `BreaksCloseCalledOnce.cfg` | nothing fixed | `CloseCalledOnce` fails | 464 | 5 s |
 | `BreaksFatalErrorsEndConnect.cfg` | all but `QueueStarvation` | `FatalErrorsEndConnect` fails | 49,367 | 20 s |
@@ -515,7 +518,8 @@ These happen with the fixes. Unless it says otherwise, they happen without them,
   same limit. So does one that waits for `start()` to return. Without the fixes that hangs too, unless `close()` comes while a
   shard is launched or reconnects.
 - **If the resume host answers with a server error (5xx), the shard starts a new session** at the default gateway within the
-  same attempt. `DiscordWebSocket.from_client` does that on purpose, for every client.
+  same attempt. `DiscordWebSocket.from_client` does that on purpose, for every client. If that login fails before READY, the next
+  attempt resumes the old session.
 - **`clear()` and `start()` without `close()`** leave two `connect()` loops and two connections per shard. `clear()` is
   documented to reopen a client, not to close it.
 - **`change_presence()` without a `shard_id` stops at the first shard that is down**, and the shards after it aren't changed. It

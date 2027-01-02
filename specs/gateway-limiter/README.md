@@ -105,6 +105,9 @@ and `guild.me` showed a presence that nobody saw. `PresenceRatelimiter` in `disc
 - `GatewayRatelimiter` has a limit of its own, on all messages. Which change goes out is decided when that lets it go, so it is the last one also then.
   A change counts from that moment.
 - Each connection passes the limiter on to the next one. A resumed session goes on counting, as at Discord, and a new one starts afresh.
+- A session is new when Discord confirms it with READY, and not before. If the address for resuming answers with a server error (5xx), the library
+  logs in on the default one instead. That connection can end before READY, and then the old session is resumed. Its count and its presence are still there.
+  A change before the first READY, for example in `on_connect`, counts for the session that READY confirms.
   Calls that wait when a connection is lost are sent on the next one, in their turn. They fail if the client or the shard is closed, or if no
   next one comes.
 - Nobody opens another connection once the client has begun to close, or `connect()` is over, for example after Ctrl+C, or a shard has stopped for
@@ -131,6 +134,7 @@ and `guild.me` showed a presence that nobody saw. `PresenceRatelimiter` in `disc
 | --- | --- | --- | --- | --- |
 | `Unlimited` | Others see an old presence until the next change, and `guild.me` shows the new one. | More than 5 changes in 20 seconds, for example a counter that changes every 3 seconds. | `DoneMeansSeen`, `CacheIsRight` | medium |
 | `ByArrival` | One shard has the presence of an earlier call, and the others that of the last one. | `AutoShardedClient.change_presence()` is called again while the first call waits at a shard. | `NeverOlder` | low |
+| `ForgetsAtLogin` | The sixth change in 20 seconds gets lost, and `guild.me` of a server that arrives shows the presence of the login. Others see that of the last change. | The address for resuming answers with a server error, the login that replaces it fails before READY, and the old session goes on. | `NothingLost`, `CacheIsRight` | low |
 | `ArrivesEmpty` | `guild.me` shows `offline` and no activity until the next change. | The bot has a presence when a server arrives: from the login, or from a change before that, for example in `on_connect` or before the bot joins the server. | `CacheIsRight` | medium |
 
 | Property | In plain words |
@@ -146,13 +150,13 @@ and `guild.me` showed a presence that nobody saw. `PresenceRatelimiter` in `disc
 In the model 2 changes are allowed in 3 ticks, the library waits one tick longer, and a message takes up to one tick. Calls come in any order and
 at any time, also during the closing and after it. A closed shard can connect again with the same limiter, as `ShardInfo.connect()` does it. For a client
 closed is final: `clear()` and `start()` make a new limiter. The model lets such a shard also resume its session, which is more than what can happen.
-A server arrives at any time after the login, and again after an outage. A new session begins without it.
+A server arrives at any time after READY, and again after an outage. A new session begins without it.
 The closing of a client has two steps. First nobody opens another connection, which is also so after Ctrl+C. Then the cleanups run, and only after them
 the limiter and the socket are closed. Which calls a cleanup waits for isn't known, so in the model the second step waits for all of them.
 
 | Config | What is different | Result | Distinct states | Time |
 | --- | --- | --- | --- | --- |
-| `Presences.cfg` | all fixed, 3 calls that can be cancelled, the connection can be closed, and it is lost or opened again once | no error | 1,207,452 (all) | 3 min 23 s |
+| `Presences.cfg` | all fixed, 3 calls that can be cancelled, the connection can be closed, and it is lost or opened again once | no error | 1,487,154 (all) | 3 min 23 s |
 | `PresencesLarger.cfg` | 5 calls, the connection is lost once but not closed, safety only | no error | 29,805,976 (all) | 13 min 53 s |
 | `PresencesCoverage.cfg` | only `OutlivesClient` and `CallAfterClose` fixed, checks only `TypeOK`, every action is taken | no error | 8,903,836 (all) | 6 min 14 s |
 | `PresencesUnlimited.cfg` | as it was | `DoneMeansSeen` fails | | 3 s |
@@ -160,6 +164,9 @@ the limiter and the socket are closed. Which calls a cleanup waits for isn't kno
 | `PresencesByArrival.cfg` | calls have no numbers | `NeverOlder` fails | | 3 s |
 | `PresencesArrivesEmpty.cfg` | as it was | `CacheIsRight` fails | | 3 s |
 | `PresencesArrivesWithLogin.cfg` | wrong fix where a server that arrives gets the presence of the login, also after a change | `CacheIsRight` fails | | 5 s |
+| `PresencesForgetsAtLogin.cfg` | as it was | `NothingLost` fails | | 5 s |
+| `PresencesForgetsAtLoginCache.cfg` | as it was | `CacheIsRight` fails | | 5 s |
+| `PresencesForgetsEarly.cfg` | wrong fix where the first READY also forgets, so a change before it isn't known any more | `CacheIsRight` fails | | 4 s |
 | `PresencesForgetsOnResume.cfg` | wrong fix where a resumed session starts a new count | `NothingLost` fails | | 5 s |
 | `PresencesCountedEarly.cfg` | wrong fix that counts a change before `GatewayRatelimiter` lets it go | `NothingLost` fails | | 4 s |
 | `PresencesReturnsEarly.cfg` | wrong fix where a call returns as soon as a later one waits | `DoneMeansSeen` fails | | 2 s |
@@ -174,8 +181,8 @@ the limiter and the socket are closed. Which calls a cleanup waits for isn't kno
 The PC was busy with other work, so the times are longer than they need to be. A run that breaks a property stops there. Its number of states depends
 on the number of workers, so it is left out.
 
-`tests/test_presence_limit.py` checks `DoneMeansSeen`, `NeverOlder` and `CacheIsRight` on the real library with random calls, cancellations, pauses, lost connections and new sessions.
-`tests/test_presence_guilds.py` checks `CacheIsRight` while servers arrive, leave and have outages between random calls, lost connections and new sessions.
+`tests/test_presence_limit.py` checks `DoneMeansSeen`, `NeverOlder` and `CacheIsRight` on the real library with random calls, cancellations, pauses, lost connections, logins that fail and new sessions.
+`tests/test_presence_guilds.py` checks `CacheIsRight` while servers arrive, leave and have outages between random calls, lost connections, logins that fail and new sessions.
 `tests/test_presence_cleanup.py` checks `ClosingEnds` with Ctrl+C, lost connections, `close()` and calls in random orders.
 
 **Known limits.**
