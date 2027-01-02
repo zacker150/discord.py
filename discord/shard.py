@@ -692,7 +692,7 @@ class AutoShardedClient(Client):
     async def close(self) -> None:
         """|coro|
 
-        Closes the connection to Discord.
+        Closes the connection to Discord. See :meth:`Client.close`.
         """
         if not await self._must_close():
             return

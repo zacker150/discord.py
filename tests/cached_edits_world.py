@@ -12,6 +12,7 @@ import copy
 import functools
 
 import discord
+from discord.http import _Opening
 from fakes import payloads
 from fakes.clock import settle
 
@@ -88,6 +89,7 @@ class Discord:
     """It stands in for the HTTPClient of the library."""
 
     def __init__(self, client, steps=False):
+        self._opening = _Opening()
         self.steps = steps
         self.state = client._connection
         self.requests = []

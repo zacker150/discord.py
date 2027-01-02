@@ -178,6 +178,27 @@ HTTP requests:
   time, which most do. ``max_ratelimit_timeout`` is compared with the time until then.
 - Count the requests of all routes that share a bucket together. Requests that wait for
   either route move to the shared limit.
+- Behavior change: don't send a request any more that waits, for example for a rate
+  limit, when :meth:`Client.close` has finished its cleanup. It raises a
+  :exc:`RuntimeError` at once. Before, it waited until the limit was over. Then a client that had
+  been started again sent it, for example an old message, and otherwise it raised
+  ":exc:`RuntimeError`: Session is closed" or an :exc:`AttributeError`. The next start
+  still knows the rate limits. Discord may have carried out a request that raises this, for
+  example if the reply arrives just when the client is closed.
+- Behavior change: don't go on with a call after the client was closed and started again.
+  The next start no longer deletes a message because of an earlier ``delete_after``, and it
+  doesn't edit a list for a call that waited for an earlier edit of that list, like
+  :meth:`Message.add_files`. :meth:`TextChannel.purge` and iterators such as
+  :meth:`abc.Messageable.history` raise the :exc:`RuntimeError` instead of continuing, and
+  :meth:`abc.Messageable.typing` stops typing.
+- Behavior change: raise this :exc:`RuntimeError` for any request on a closed client, also
+  after :meth:`Client.clear`, or if the client has never logged in. Those raised an
+  :exc:`AttributeError`, and so did :meth:`Asset.read` after :meth:`Client.clear`. The error
+  is a :exc:`ClientException` as well now, so ``except discord.DiscordException`` catches it.
+- Behavior change: end a :func:`tasks.loop <discord.ext.tasks.loop>` with this error if it
+  waits for a request when the client is closed. It went on after the next start. The next
+  login doesn't start it again, so the bot has to do that if the loop isn't running, for
+  example in :meth:`Client.setup_hook`.
 
 Lists that Discord sends in pages:
 

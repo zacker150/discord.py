@@ -1825,15 +1825,15 @@ USER, APPLICATION = '/users/@me', '/oauth2/applications/@me'
 
 
 @contextlib.asynccontextmanager
-async def reopened_while_repeating(world, client, path, failures=1):
-    """Discord answers the old login with 500, so that repeats this request after a pause. Meanwhile, the client is reopened.
+async def reopened_while_repeating(world, client, path):
+    """Discord answers the old login with 500, so that pauses before it repeats this request. Meanwhile, the client is reopened.
 
-    Gives the old start() and the new one. That may have to wait until the old one has its reply.
+    Gives the old start() and the new one.
     """
-    world.rest.plans.extend(http.Fault(500, only=('GET', path)) for _ in range(failures))
+    world.rest.plans.append(http.Fault(500, only=('GET', path)))
     async with client:
         old = world.start(client)
-        await until(lambda: len(world.rest.plans) < failures, 'the error 500')
+        await until(lambda: not world.rest.plans, 'the error 500')
         await close(client)
     client.clear()
     async with client:
@@ -1847,8 +1847,7 @@ async def reopened_while_repeating(world, client, path, failures=1):
 async def test_login_that_repeats_a_request_stops_after_clear(world, path):
     client = world.client(CountsSetups)
     async with reopened_while_repeating(world, client, path) as (old, new):
-        clock.skip(1)
-        with pytest.raises(discord.ClientException, match='closed and cleared'):
+        with pytest.raises(discord.ClientException, match='Session is closed'):
             await ended(old, 'the old start() to end')
         await world.ready(client, new)
         assert client.setups == [new]
@@ -1893,14 +1892,9 @@ async def test_login_from_before_clear_changes_nothing(world, reply):
 @pytest.mark.asyncio
 async def test_failed_login_from_before_clear_leaves_the_token(world):
     client = world.client()
-    async with reopened_while_repeating(world, client, USER, failures=5) as (old, new):
-        end = time.monotonic() + LIMIT
-        while not old.done():
-            assert time.monotonic() < end, 'the old start() goes on'
-            clock.skip(1)
-            await asyncio.sleep(0.01)
-        with pytest.raises(discord.DiscordServerError):
-            old.result()
+    async with reopened_while_repeating(world, client, USER) as (old, new):
+        with pytest.raises(discord.ClientException, match='Session is closed'):
+            await ended(old, 'the old start() to end')
         await world.ready(client, new)
         assert client.http.token == world.gateway.token
 

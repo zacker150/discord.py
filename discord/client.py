@@ -777,7 +777,8 @@ class Client:
             usually when it isn't 200 or the known incorrect credentials
             passing status code.
         ClientException
-            The client was closed and cleared before this finished.
+            The client was closed while this waited to repeat a request, or it was
+            closed and cleared before this finished.
         """
 
         _log.info('logging in using static token')
@@ -1026,6 +1027,15 @@ class Client:
         """|coro|
 
         Closes the connection to Discord.
+
+        A request that still waits at the end of this, for example for a rate limit,
+        is not sent any more, not even if the client is started again. Whoever waits
+        for it gets a :exc:`RuntimeError`, like for a request on a closed client.
+        Discord may have carried out the request all the same, for example if its
+        reply arrives just when the client is closed.
+        The same holds for what the library does later for an earlier call: deleting
+        a message with ``delete_after``, and getting more items for an iterator such as
+        :meth:`~discord.abc.Messageable.history`.
         """
         if not await self._must_close():
             return
@@ -2565,11 +2575,13 @@ class Client:
         if before and after:
             predicate = lambda m: int(m['id']) > after.id
 
+        opening = self.http._opening
         while True:
             retrieve = 200 if limit is None else min(limit, 200)
             if retrieve < 1:
                 return
 
+            opening.check()
             data, state, limit = await strategy(retrieve, state, limit)
 
             if predicate:
@@ -3196,11 +3208,13 @@ class Client:
         else:
             strategy, state = _after_strategy, after
 
+        opening = self.http._opening
         while True:
             retrieve = 100 if limit is None else min(limit, 100)
             if retrieve < 1:
                 return
 
+            opening.check()
             data, state, limit = await strategy(retrieve, state, limit)
 
             # Terminate loop on next iteration; there's no data left after this
