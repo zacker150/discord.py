@@ -182,10 +182,14 @@ class ChunkRequest:
             if guild is None:
                 return
 
+            state = guild._state
+            me = guild.get_member(state.self_id)
             for member in members:
                 existing = guild.get_member(member.id)
                 if existing is None or existing.joined_at is None:
                     guild._add_member(member)
+            if guild.get_member(state.self_id) is not me:
+                state._show_presence(guild)
 
     async def wait(self) -> List[Member]:
         future = self.get_future()
@@ -209,6 +213,8 @@ class ChunkRequest:
 
     def done(self) -> None:
         self.ended = True
+        if self.loop.is_closed():
+            return  # Nobody can wait for it any more
         if self.sending is not None:
             self.sending.cancel()
         for future in self.waiters:
@@ -280,6 +286,10 @@ class ConnectionState(Generic[ClientT]):
         self._voice_clients: Dict[int, VoiceProtocol] = {}
         # Those from before a new session, until Discord sends their guild
         self._lost_voice_clients: Dict[int, VoiceProtocol] = {}
+
+        # For guild.me, as the bot gave them. An activity can't always be made again from what Discord gets
+        self._given_activity: Optional[BaseActivity] = options.get('activity') or None
+        self._given_status: Optional[Status] = options.get('status') or None
 
         activity = options.get('activity', None)
         if activity:
@@ -841,19 +851,30 @@ class ConnectionState(Generic[ClientT]):
             raise RuntimeError('Somehow do not have a websocket for this guild_id')
 
         request = ChunkRequest(guild.id, guild.shard_id, self.loop, self._get_guild, cache=cache)
+        if self._get_client()._ignores_answers(guild.shard_id):
+            raise asyncio.TimeoutError(f'The members of guild ID {guild_id} can no longer arrive')
         self._member_queries[request.nonce] = request
 
-        try:
-            # start the query operation
+        # A task of its own, because the rate limit can hold it for a minute. If the request ends meanwhile, it isn't sent.
+        async def send() -> None:
+            before_write.set(request.left.clear)  # The answer is newer than that, so it has those who have joined again
             await ws.request_chunks(
                 guild_id, query=query, limit=limit, user_ids=user_ids, presences=presences, nonce=request.nonce
             )
-            members = await asyncio.wait_for(request.wait(), timeout=30.0)
+
+        request.sending = sending = asyncio.create_task(send())
+        future = request.get_future()
+        try:
+            await asyncio.wait([sending, future], return_when=asyncio.FIRST_COMPLETED)
+            if not future.done():
+                sending.result()  # Raises if the connection is closed
+            members = await utils._wait_for(future, 30.0)
         except asyncio.TimeoutError:
             _log.warning('Timed out waiting for chunks with query %r and limit %d for guild_id %d', query, limit, guild_id)
             raise
         finally:
             self._member_queries.pop(request.nonce, None)
+            sending.cancel()  # If it has just failed, asyncio doesn't log that as an error nobody saw
 
         if not request.complete:
             # An incomplete result would look as if the other members didn't exist
@@ -1549,13 +1570,27 @@ class ConnectionState(Generic[ClientT]):
     def _get_create_guild(self, data: gw.GuildCreateEvent) -> Guild:
         guild = self._get_guild(int(data['id']))
         if guild is None:
-            return self._add_guild_from_data(data)
-
-        # It was unavailable. Without that field the bot has just joined, but may not have heard that it was removed before.
-        self._remove_expressions(guild)
-        guild._from_snapshot(data)
-        self._add_expressions(guild)
+            guild = self._add_guild_from_data(data)
+        else:
+            # It was unavailable. Without that field the bot has just joined, but may not have heard that it was removed before.
+            self._remove_expressions(guild)
+            guild._from_snapshot(data)
+            self._add_expressions(guild)
+        self._show_presence(guild)
         return guild
+
+    def _show_presence(self, guild: Guild) -> None:
+        """For a new guild.me. Later changes come from change_presence(). Discord sends none, or that of the login."""
+        me = guild.get_member(self.self_id)  # type: ignore # It isn't None here
+        try:
+            ws = self._get_websocket(guild.id)
+        except (KeyError, TypeError):  # A sharded client without this shard, or without any
+            ws = None
+        # Tests give events to a client that has no connection, and a web server can give it interactions
+        if me is not None and ws is not None:
+            presence = ws._presence_limiter.presence
+            me.activities = presence.activities
+            me.client_status._status = presence.status
 
     def is_guild_evicted(self, guild: Guild) -> bool:
         return guild.id not in self._guilds
@@ -1573,9 +1608,10 @@ class ConnectionState(Generic[ClientT]):
     ) -> Union[List[Member], asyncio.Future[List[Member]]]:
         cache = cache or self.member_cache_flags.joined
         request = self._chunk_requests.get(guild.id)
-        if request is None:
+        ignored = self._get_client()._ignores_answers(guild.shard_id)
+        if request is None or ignored:
             request = ChunkRequest(guild.id, guild.shard_id, self.loop, self._get_guild, cache=cache)
-            if self.is_guild_evicted(guild):
+            if ignored or self.is_guild_evicted(guild):
                 request.done()
             else:
                 self._chunk_requests[guild.id] = request
