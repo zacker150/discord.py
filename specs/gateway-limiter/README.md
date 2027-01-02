@@ -105,11 +105,11 @@ and `guild.me` showed a presence that nobody saw. `PresenceRatelimiter` in `disc
 - `GatewayRatelimiter` has a limit of its own, on all messages. Which change goes out is decided when that lets it go, so it is the last one also then.
   A change counts from that moment.
 - Each connection passes the limiter on to the next one. A resumed session goes on counting, as at Discord, and a new one starts afresh.
+  Calls that wait when a connection is lost are sent on the next one, in their turn. They fail if the client or the shard is closed, or if no
+  next one comes.
 - A session is new when Discord confirms it with READY, and not before. If the address for resuming answers with a server error (5xx), the library
   logs in on the default one instead. That connection can end before READY, and then the old session is resumed. Its count and its presence are still there.
   A change before the first READY, for example in `on_connect`, counts for the session that READY confirms.
-  Calls that wait when a connection is lost are sent on the next one, in their turn. They fail if the client or the shard is closed, or if no
-  next one comes.
 - Nobody opens another connection once the client has begun to close, or `connect()` is over, for example after Ctrl+C, or a shard has stopped for
   good. From then on a call waits only as long as there is a connection that is logged in. `close()` waits for the cleanups of cogs and of the
   translator, and a cleanup can wait for a call, so a call that waits in vain would keep the client open forever. While the connection is there, the
