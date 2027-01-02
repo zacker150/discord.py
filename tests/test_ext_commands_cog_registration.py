@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from types import SimpleNamespace
 
 import pytest
 
@@ -620,6 +621,494 @@ async def test_group_cog_with_hybrid_commands(bot):
     assert bot.tree.get_command('mixed').get_command('hybrid')
     await bot.remove_cog('Mixed')
     assert registered(bot) == {}
+
+
+# ---- a slash use of a subcommand in a hybrid group of a cog
+
+
+once = app_commands.checks.cooldown(1, 60)
+DURING = {
+    'never': lambda cog: None,
+    'off': lambda cog: cog.child.update(with_app_command=False),
+    'off and on': lambda cog: (cog.child.update(with_app_command=False), cog.child.update(with_app_command=True)),
+    'updated': lambda cog: cog.child.update(help='new'),
+}
+
+
+def make_jobs(base, **kwargs):
+    """A cog that writes down what it is asked and told, and its number. It refuses what it is told to refuse."""
+
+    class Jobs(base, **kwargs):
+        def __init__(self, number=1, refuse=None, in_init=None, in_load=None):
+            self.number, self.refuse, self.in_load, self.log = number, refuse, in_load, []
+            if in_init:
+                in_init(self)
+
+        async def cog_load(self):
+            if self.in_load:
+                self.in_load(self)
+
+        def ask(self, what):
+            self.log.append(what)
+            return self.refuse != what
+
+        async def interaction_check(self, interaction):
+            return self.ask('interaction_check')
+
+        async def cog_check(self, ctx):
+            return self.ask('cog_check')
+
+        async def cog_before_invoke(self, ctx):
+            self.ask('before')
+
+        async def cog_after_invoke(self, ctx):
+            self.ask('after')
+
+        async def cog_command_error(self, ctx, error):
+            self.ask(type(error).__name__)
+
+        @commands.hybrid_group(fallback='show')
+        async def parent(self, ctx): ...
+
+        @parent.command()
+        @once
+        async def child(self, ctx, word: str):
+            assert ctx.cog is self
+            if not self.ask('callback'):
+                raise RuntimeError
+
+        @child.autocomplete('word')
+        async def complete(self, interaction, current):
+            self.ask('autocomplete')
+            return []
+
+        @child.error
+        async def on_child_error(self, ctx, error):
+            self.ask('on_error')
+
+    return Jobs
+
+
+def slash_half(bot, cog, name='child'):
+    """What Discord's users reach."""
+    group = cog.__cog_app_commands_group__
+    return (bot.tree.get_command(group.name) if group else bot.tree).get_command('parent').get_command(name)
+
+
+@contextlib.asynccontextmanager
+async def jobs_application(*cogs):
+    """Bots that Discord knows, one for each cog. Each app has its cog, and the errors that no handler of it got."""
+    world = World()
+    apps = []
+    with wall(world.local):
+        async with contextlib.AsyncExitStack() as stack:
+            for number, cog in enumerate(cogs):
+                bot = commands.Bot(**BOT)
+                app = Application(bot, 900 + number, world)
+                app.cog, app.lost = cog, []
+
+                async def on_error(interaction, error, app=app):
+                    app.lost.append(error)
+
+                bot.tree.on_error = on_error
+                await stack.enter_async_context(app.connected(memory=True))
+                await bot.add_cog(cog)
+                app.register()
+                apps.append(app)
+            yield apps
+
+
+async def use_child(app, user=1, **kwargs):
+    app.cog.log.clear()
+    group = app.cog.__cog_app_commands_group__
+    app.slash(f'{group.name} parent child' if group else 'parent child', user, word='x', **kwargs)
+    await settle()
+    assert app.lost == []
+    return app.cog.log
+
+
+@pytest.mark.parametrize('change', DURING)
+@pytest.mark.parametrize('when', ['in_init', 'in_load'])
+@pytest.mark.parametrize('base', [commands.Cog, commands.GroupCog])
+async def test_slash_use_of_a_subcommand_runs_with_its_cog(base, when, change):
+    """Its checks are asked, its callback gets it, and its error handlers are called. So is autocomplete."""
+    checks = ['interaction_check', 'cog_check']
+    expected = {
+        None: [*checks, 'before', 'callback', 'after'],
+        'interaction_check': [*checks[:1], 'on_error', 'CheckFailure'],
+        'cog_check': [*checks, 'on_error', 'CheckFailure'],
+        'callback': [*checks, 'before', 'callback', 'after', 'on_error', 'HybridCommandError'],
+    }
+    async with jobs_application(make_jobs(base)(**{when: DURING[change]})) as (app,):
+        for user, (refuse, log) in enumerate(expected.items(), 1):
+            app.cog.refuse = refuse
+            assert await use_child(app, user) == log
+        app.cog.log.clear()
+        interaction = SimpleNamespace(response=SimpleNamespace(is_done=lambda: True))
+        await slash_half(app.bot, app.cog)._invoke_autocomplete(interaction, 'word', SimpleNamespace(word='x'))
+        assert app.cog.log == ['autocomplete']
+
+
+@pytest.mark.parametrize('change', DURING)
+@pytest.mark.parametrize('base', [commands.Cog, commands.GroupCog])
+async def test_slash_cooldown_of_a_subcommand_belongs_to_the_cog_instance(base, change):
+    Jobs = make_jobs(base)
+    async with jobs_application(Jobs(1, in_init=DURING[change]), Jobs(2, in_init=DURING[change])) as apps:
+        for app in apps:
+            assert 'callback' in await use_child(app)
+            assert 'callback' not in await use_child(app)
+        assert 'callback' in await use_child(apps[0], at=60)
+
+
+@pytest.mark.parametrize(
+    'names',
+    [{}, {'name': 'parent'}, {'group_name': 'parent'}, {'name': 'x', 'group_name': app_commands.locale_str('parent-child')}],
+)
+async def test_group_cog_has_its_slash_subcommands_before_it_is_added(bot, names):
+    """Whatever the names are. Two instances have nothing in common."""
+    Jobs = make_jobs(commands.GroupCog, **names)
+    cogs = Jobs(), Jobs()
+    for cog in cogs:
+        group = cog.__cog_app_commands_group__.get_command('parent')
+        assert group is cog.parent.app_command and [child.name for child in group.commands] == ['show', 'child']
+        for child, command in zip(group.commands, (cog.parent, cog.child)):
+            assert child.binding is cog and child.wrapped is command and child.parent is group
+            assert child._cooldowns is cog.__discord_app_commands_cooldowns__
+        assert group.get_command('child') is cog.child.app_command
+    assert cogs[0].child.app_command is not cogs[1].child.app_command
+    for _ in range(2):  # also if the same one is added again
+        await bot.add_cog(cogs[0])
+        assert slash_half(bot, cogs[0]) is cogs[0].child.app_command
+        await bot.remove_cog(cogs[0].qualified_name)
+
+
+@pytest.mark.parametrize('added', [False, True])
+@pytest.mark.parametrize('base', [commands.Cog, commands.GroupCog])
+async def test_copy_of_a_subcommand_has_the_cog_and_leaves_the_original_alone(bot, base, added):
+    cog = make_jobs(base)()
+    if added:
+        await bot.add_cog(cog)
+    half = cog.child.app_command
+    for copy in (half.copy(), cog.child.copy().app_command):
+        assert copy is not half and copy.binding is cog
+        assert copy._cooldowns is cog.__discord_app_commands_cooldowns__
+    assert cog.child.app_command is half and half.binding is cog and half.wrapped is cog.child
+
+
+# ---- a cog class that replaces a hybrid group or a subcommand of its base class
+
+
+def make_tasks(base):
+    """A cog that writes down which function runs, and classes that replace a part of it.
+
+    Each comes with its slash commands, and with the description that each should have.
+    """
+    nested = base is commands.Cog  # in a GroupCog, a group in a group would be too deep
+
+    class Tasks(base, name='tasks'):
+        def __init__(self):
+            self.log = []
+
+        async def cog_check(self, ctx):
+            self.log.append('check')
+            return True
+
+        def ran(self, ctx, what):
+            assert ctx.cog is self
+            self.log.append(what)
+
+        @commands.hybrid_group(fallback='show', description='old')
+        async def outer(self, ctx):
+            self.ran(ctx, 'old outer')
+
+        @outer.command(description='old')
+        async def child(self, ctx):
+            self.ran(ctx, 'old child')
+
+        @outer.command(description='old')
+        async def other(self, ctx):
+            self.ran(ctx, 'old other')
+
+        if nested:
+
+            @outer.group(fallback='show', description='old')
+            async def inner(self, ctx):
+                self.ran(ctx, 'old inner')
+
+            @inner.command(description='old')
+            async def leaf(self, ctx):
+                self.ran(ctx, 'old leaf')
+
+    class Outer(Tasks, name='tasks'):
+        @commands.hybrid_group(fallback='show', description='new')
+        async def outer(self, ctx):
+            self.ran(ctx, 'new outer')
+
+    class OuterTwice(Outer, name='tasks'):
+        @commands.hybrid_group(fallback='show', description='newer')
+        async def outer(self, ctx):
+            self.ran(ctx, 'newer outer')
+
+    class BelowOuter(Outer, name='tasks'): ...
+
+    class OuterAndChild(Tasks, name='tasks'):
+        @commands.hybrid_group(fallback='show', description='new')
+        async def outer(self, ctx):
+            self.ran(ctx, 'new outer')
+
+        @outer.command(description='new')
+        async def child(self, ctx):
+            self.ran(ctx, 'new child')
+
+    class OuterWithoutChild(Outer, name='tasks'):
+        child = None
+
+    class Child(Tasks, name='tasks'):
+        @commands.hybrid_command(parent=Tasks.outer, description='new')
+        async def child(self, ctx):
+            self.ran(ctx, 'new child')
+
+    old = {'outer show': 'old', 'outer child': 'old', 'outer other': 'old'}
+    if nested:
+        old = {**old, 'outer inner': 'old', 'outer inner show': 'old', 'outer inner leaf': 'old'}
+    new = {**old, 'outer show': 'new'}
+    classes = {
+        'nothing': (Tasks, old),
+        'outer': (Outer, new),
+        'outer twice': (OuterTwice, {**old, 'outer show': 'newer'}),
+        'below outer': (BelowOuter, new),
+        'outer and child': (OuterAndChild, {**new, 'outer child': 'new'}),
+        'outer without child': (OuterWithoutChild, {name: text for name, text in new.items() if name != 'outer child'}),
+        'child': (Child, {**old, 'outer child': 'new'}),
+    }
+    if not nested:
+        return classes
+
+    class OuterAndInner(Tasks, name='tasks'):
+        @commands.hybrid_group(fallback='show', description='new')
+        async def outer(self, ctx):
+            self.ran(ctx, 'new outer')
+
+        @outer.group(fallback='show', description='new')
+        async def inner(self, ctx):
+            self.ran(ctx, 'new inner')
+
+    class Inner(Tasks, name='tasks'):
+        @commands.hybrid_group(parent=Tasks.outer, fallback='show', description='new')
+        async def inner(self, ctx):
+            self.ran(ctx, 'new inner')
+
+    inner = {'outer inner': 'new', 'outer inner show': 'new'}
+    return {**classes, 'outer and inner': (OuterAndInner, {**new, **inner}), 'inner': (Inner, {**old, **inner})}
+
+
+REPLACED = [(commands.Cog, name) for name in make_tasks(commands.Cog)]
+REPLACED += [(commands.GroupCog, name) for name in make_tasks(commands.GroupCog)]
+REPLACED = pytest.mark.parametrize(
+    'base, replaced', REPLACED, ids=lambda value: value if isinstance(value, str) else value.__name__
+)
+
+
+def slash_descriptions(bot):
+    """What sync() tells Discord: the commands below those of the bot, with their descriptions."""
+
+    def walk(option, path):
+        for child in option.get('options', ()):
+            if child['type'] in (1, 2):
+                name = f'{path}{child["name"]}'
+                yield name.removeprefix('tasks '), child['description']
+                yield from walk(child, f'{name} ')
+
+    (command,) = bot.tree.get_commands()
+    found = dict(walk(command.to_dict(bot.tree), f'{command.name} '))
+    found.pop('outer', None)  # in a Cog, this is the command of the bot. So its description is that of "outer show"
+    return found
+
+
+@REPLACED
+async def test_discord_gets_all_subcommands_of_a_replaced_group_and_their_updates(bot, base, replaced):
+    cls, expected = make_tasks(base)[replaced]
+    other, cog = cls(), cls()
+    await bot.add_cog(cog)
+    assert slash_descriptions(bot) == expected
+    for command in cog.walk_commands():
+        command.update(description=f'update of {command.name}')
+    updated = {name: f'update of {name.replace(" show", "").split()[-1]}' for name in expected}
+    assert slash_descriptions(bot) == updated
+    await bot.remove_cog('tasks')
+    await bot.add_cog(other)
+    assert slash_descriptions(bot) == expected
+
+
+@REPLACED
+async def test_subcommands_of_a_replaced_group_have_the_slash_half_that_the_bot_gets(bot, base, replaced):
+    """From the start, and with the cog. Two instances have nothing in common."""
+    cls, expected = make_tasks(base)[replaced]
+    cogs = cls(), cls()
+    halves = [{command.qualified_name: command.app_command for command in cog.walk_commands()} for cog in cogs]
+    assert halves[0].keys() == halves[1].keys() == {name.replace(' show', '') for name in expected}
+    assert not set(halves[0].values()) & set(halves[1].values())
+    await bot.add_cog(cogs[0])
+    sent = {child.qualified_name.removeprefix('tasks '): child for child in bot.tree.walk_commands()}
+    for command in cogs[0].walk_commands():
+        half = command.app_command
+        assert half is halves[0][command.qualified_name] is sent[command.qualified_name]
+        assert half.wrapped is command and getattr(cogs[0], command.name) is command
+        group = command.parent.app_command if command.parent else cogs[0].__cog_app_commands_group__
+        assert half.parent is group
+    for cog, names in zip(cogs, halves):
+        for half in names.values():
+            for child in half.commands if isinstance(half, app_commands.Group) else [half]:
+                if not isinstance(child, app_commands.Group):
+                    assert child.binding is cog and child.wrapped.cog in (cog, None)
+                    assert child._cooldowns is cog.__discord_app_commands_cooldowns__
+
+
+@REPLACED
+async def test_slash_use_runs_the_same_function_as_a_text_use_after_a_replacement(base, replaced):
+    cls, expected = make_tasks(base)[replaced]
+    async with jobs_application(cls()) as (app,):
+        for user, (name, text) in enumerate(expected.items(), 1):
+            if name == 'outer inner':
+                continue  # only its fallback can be used
+            words = name.replace(' show', '')
+            for kind, used in (('text', words), ('slash', f'tasks {name}' if base is commands.GroupCog else name)):
+                app.cog.log.clear()
+                app.invoke(kind, used, user)
+                await settle()
+                assert (app.cog.log, app.lost) == (['check', f'{text} {words.split()[-1]}'], [])
+
+
+@pytest.mark.parametrize('base', [commands.Cog, commands.GroupCog])
+async def test_replaced_group_with_names_of_inherited_subcommands(bot, base):
+    """As a fallback, or for a subcommand that is another attribute. The last one with the name has it, as for text commands."""
+    Tasks, expected = make_tasks(base)['nothing']
+
+    class Names(Tasks, name='tasks'):
+        @commands.hybrid_group(fallback='other', description='new')
+        async def outer(self, ctx): ...
+
+        @outer.command(name='child', description='new')
+        async def another(self, ctx): ...
+
+    cog = Names()
+    await bot.add_cog(cog)
+    del expected['outer show']
+    assert slash_descriptions(bot) == {**expected, 'outer child': 'new'}
+    group = cog.outer.app_command
+    assert group.get_command('other') is cog.other.app_command and cog.other.app_command.wrapped is cog.other
+    assert group.get_command('child') is cog.another.app_command and cog.another.app_command.wrapped is cog.another
+    cog.child.update(description='of a command that the bot does not have')
+    cog.another.update(description='newer')
+    assert slash_descriptions(bot) == {**expected, 'outer child': 'newer'}
+
+
+@pytest.mark.parametrize('replaced', [False, True])
+async def test_hybrid_group_that_becomes_a_slash_command_later_has_its_subcommands(bot, replaced):
+    """Also those in the group inside of it."""
+    Tasks, expected = make_tasks(commands.Cog)['nothing']
+
+    class Off(Tasks, name='tasks'):
+        def __init__(self):
+            super().__init__()
+            if not replaced:
+                self.outer.update(with_app_command=False)
+            assert not self.outer.app_command
+            self.outer.update(with_app_command=True)
+
+        if replaced:
+
+            @commands.hybrid_group(fallback='show', description='old', with_app_command=False)
+            async def outer(self, ctx): ...
+
+    cog = Off()
+    await bot.add_cog(cog)
+    assert slash_descriptions(bot) == expected
+    for command in cog.walk_commands():
+        command.update(description='new')
+    assert slash_descriptions(bot) == dict.fromkeys(expected, 'new')
+
+
+async def test_attribute_of_two_commands_with_one_function_is_the_last_one():
+    """A subcommand can come before a command that isn't in a group."""
+
+    class Shared(commands.Cog):
+        async def shared(self, ctx): ...
+
+        @commands.hybrid_group()
+        async def outer(self, ctx): ...
+
+        first = outer.command(name='first')(shared)
+        second = commands.hybrid_command(name='second')(shared)
+
+    assert Shared().shared.name == 'second'
+
+
+async def test_slash_half_of_a_command_in_a_text_group_is_not_in_the_group_of_the_cog():
+    """Nobody lists it, but the program can add it to the tree."""
+
+    class Mixed(commands.GroupCog):
+        @commands.group()
+        async def text(self, ctx): ...
+
+        @commands.hybrid_command(parent=text)
+        async def sub(self, ctx): ...
+
+    cog = Mixed()
+    assert cog.sub.app_command.parent is None and cog.sub.app_command.wrapped is cog.sub
+    assert cog.__cog_app_commands_group__.commands == []
+
+
+async def test_replaced_group_of_a_group_cog_refuses_inherited_groups():
+    """As the base class does. Discord would refuse all commands of the bot."""
+
+    class Deep(commands.GroupCog):
+        @commands.hybrid_group()
+        async def outer(self, ctx): ...
+
+        @outer.group()
+        async def inner(self, ctx): ...
+
+    class Replaced(Deep):
+        @commands.hybrid_group()
+        async def outer(self, ctx): ...
+
+    for cls in (Deep, Replaced):
+        with pytest.raises(ValueError, match="'inner' is too nested"):
+            cls()
+
+
+@pytest.mark.parametrize('base', [commands.Cog, commands.GroupCog])
+async def test_limit_slash_command_without_a_text_command_in_a_replaced_group(base):
+    """It belongs to the slash group of the base class, and so it is gone. This is the same for a slash group that is replaced."""
+
+    class Tasks(base):
+        @commands.hybrid_group()
+        async def hybrid(self, ctx): ...
+
+        @hybrid.command()
+        async def child(self, ctx): ...
+
+        @hybrid.app_command.command()
+        async def only(self, interaction): ...
+
+        group = app_commands.Group(name='group', description='old')
+
+        @group.command(name='only')
+        async def of_group(self, interaction): ...
+
+    class Replaced(Tasks):
+        @commands.hybrid_group()
+        async def hybrid(self, ctx): ...
+
+        group = app_commands.Group(name='group', description='new')
+
+    def slash_names(cog):
+        groups = cog.hybrid.app_command, next(c for c in cog.__cog_app_commands__ if c.name == 'group')
+        return [sorted(command.name for command in group.commands) for group in groups]
+
+    assert slash_names(Tasks()) == [['child', 'only'], ['only']]
+    assert slash_names(Replaced()) == [['child'], []]
 
 
 # ---- two operations at once
