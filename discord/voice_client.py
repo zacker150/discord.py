@@ -772,13 +772,20 @@ class VoiceClient(VoiceProtocol):
         with self._player_lock:
             self._player_lock.notify_all()
 
-    def send_audio_packet(self, data: bytes, *, encode: bool = True) -> None:
+    def send_audio_packet(self, data: bytes, *, encode: bool = True) -> bool:
         """Sends an audio packet composed of the data.
 
         You must be connected to play audio.
 
         When DAVE is negotiated but its group is not ready, the frame is dropped
         instead of being sent unencrypted. Dropped frames are not buffered.
+
+        :meth:`play` calls this method for audio frames and for the Opus silence
+        frames sent when playback pauses or ends. Skip those silence frames when
+        counting audio in an override.
+
+        .. versionchanged:: 2.8
+            Returns whether the frame was sent. It used to return ``None``.
 
         Parameters
         ----------
@@ -793,6 +800,14 @@ class VoiceClient(VoiceProtocol):
             You are not connected.
         opus.OpusError
             Encoding the data failed.
+
+        Returns
+        -------
+        :class:`bool`
+            ``True`` if the packet was handed to the network. Voice servers do
+            not acknowledge receipt. ``False`` if the DAVE group is not ready,
+            the connection was lost while building the packet, or the socket
+            raised :exc:`OSError`.
         """
 
         if not self.is_connected():
@@ -813,11 +828,14 @@ class VoiceClient(VoiceProtocol):
                     _log.warning('Dropping voice frames while waiting for the DAVE group to become ready')
                     self._dave_waiting_for_ready = True
             self.checked_add('timestamp', opus.Encoder.SAMPLES_PER_FRAME, 4294967295)
-            return
+            return False
         self._dave_waiting_for_ready = False
         try:
             self._connection.send_packet(packet)
+            sent = True
         except OSError:
             _log.debug('A packet has been dropped (seq: %s, timestamp: %s)', self.sequence, self.timestamp)
+            sent = False
 
         self.checked_add('timestamp', opus.Encoder.SAMPLES_PER_FRAME, 4294967295)
+        return sent

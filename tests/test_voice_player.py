@@ -671,6 +671,30 @@ def test_a_client_subclass_may_stop_while_sending(rig):
     assert until(lambda: rig.ended == [('audio', None)], HANG)
 
 
+def test_a_client_subclass_can_count_the_audio_that_was_sent(rig):
+    audio_results, silence_results = [], []
+
+    class Client(VoiceClient):
+        def send_audio_packet(self, data, *, encode=True):
+            sent = super().send_audio_packet(data, encode=encode)
+            if not encode and data == opus.OPUS_SILENCE:
+                silence_results.append(sent)
+            else:
+                audio_results.append(sent)
+            return sent
+
+    def on_send(_packet):
+        if len(audio_results) == 3:
+            raise BlockingIOError
+
+    rig.vc.__class__ = Client
+    rig.on_send = on_send
+    rig.play(Source(frames=10))
+    assert until(lambda: rig.ended == [('audio', None)], HANG)
+    assert audio_results == [True] * 3 + [False] + [True] * 6
+    assert silence_results == [True] * 5
+
+
 # LostSwap: the source is replaced just as the old one ends, or later.
 
 
