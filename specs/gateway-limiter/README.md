@@ -164,9 +164,9 @@ the limiter and the socket are closed. Which calls a cleanup waits for isn't kno
 
 | Config | What is different | Result | Distinct states | Time |
 | --- | --- | --- | --- | --- |
-| `Presences.cfg` | all fixed, 3 calls that can be cancelled, the connection can be closed, and it is lost or opened again once | no error | 1,989,576 (all) | 12 min 21 s |
-| `PresencesLarger.cfg` | 5 calls, the connection is lost once but not closed, safety only | no error | 37,401,571 (all) | 16 min 10 s |
-| `PresencesCoverage.cfg` | 2 calls, only `OutlivesClient` and `CallAfterClose` fixed, checks only `TypeOK`, every action is taken | no error | 1,205,544 (all) | 29 s |
+| `Presences.cfg` | all fixed, 3 calls that can be cancelled, the connection can be closed, and it is lost or opened again once | no error | 1,984,064 (all) | 10 min 55 s |
+| `PresencesLarger.cfg` | 5 calls, the connection is lost once but not closed, safety only | no error | 37,442,327 (all) | 16 min 7 s |
+| `PresencesCoverage.cfg` | 2 calls and room for 1, only `OutlivesClient` and `CallAfterClose` fixed, checks only `TypeOK`, every action is taken | no error | 449,798 (all) | 12 s |
 | `PresencesUnlimited.cfg` | as it was | `DoneMeansSeen` fails | | 3 s |
 | `PresencesUnlimitedCache.cfg` | as it was | `CacheIsRight` fails | | 4 s |
 | `PresencesByArrival.cfg` | calls have no numbers | `NeverOlder` fails | | 3 s |
@@ -175,11 +175,12 @@ the limiter and the socket are closed. Which calls a cleanup waits for isn't kno
 | `PresencesForgetsAtLogin.cfg` | as it was | `NothingLost` fails | | 5 s |
 | `PresencesForgetsAtLoginCache.cfg` | as it was | `CacheIsRight` fails | | 5 s |
 | `PresencesForgetsEarly.cfg` | wrong fix where the first READY also forgets, so a change before it isn't known any more | `CacheIsRight` fails | | 4 s |
-| `PresencesLatePresence.cfg` | as it was | `CacheIsRight` fails | 2 s |
-| `PresencesLatePresenceClosed.cfg` | as it was, the client is closed | `OldCallsAreQuiet` fails | 2 s |
-| `PresencesOvertakenPresence.cfg` | as it was | `CacheIsRight` fails | 2 s |
-| `PresencesPresenceOfOldConnection.cfg` | as it was | `CacheIsRight` fails | 2 s |
-| `PresencesPresenceOfOldConnectionClosed.cfg` | as it was, the client is closed | `OldCallsAreQuiet` fails | 2 s |
+| `PresencesLoginReplaces.cfg` | wrong fix where a login that fails counts as the next connection, so `guild.me` misses a send that ends after it | `CacheIsRight` fails | | 4 s |
+| `PresencesLatePresence.cfg` | as it was | `CacheIsRight` fails | | 2 s |
+| `PresencesLatePresenceClosed.cfg` | as it was, the client is closed | `OldCallsAreQuiet` fails | | 2 s |
+| `PresencesOvertakenPresence.cfg` | as it was | `CacheIsRight` fails | | 2 s |
+| `PresencesPresenceOfOldConnection.cfg` | as it was | `CacheIsRight` fails | | 2 s |
+| `PresencesPresenceOfOldConnectionClosed.cfg` | as it was, the client is closed | `OldCallsAreQuiet` fails | | 2 s |
 | `PresencesForgetsOnResume.cfg` | wrong fix where a resumed session starts a new count | `NothingLost` fails | | 5 s |
 | `PresencesCountedEarly.cfg` | wrong fix that counts a change before `GatewayRatelimiter` lets it go | `NothingLost` fails | | 4 s |
 | `PresencesReturnsEarly.cfg` | wrong fix where a call returns as soon as a later one waits | `DoneMeansSeen` fails | | 2 s |

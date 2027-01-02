@@ -44,7 +44,7 @@ The constant `Auto` switches on a part that most configs leave out: the client a
 
 `change_presence()` isn't in this model. What its calls do on one shard, with lost connections, new sessions and closing, is in
 [PresenceLimiter](../gateway-limiter/README.md#changes-of-the-presence), with the bugs `LatePresence`, `OvertakenPresence` and `PresenceOfOldConnection`.
-Their tests are in `tests/test_shard_supervisor.py`, under these names, and in `tests/test_presence_order.py`. Shards share no state of a presence:
+Their tests are in `tests/test_presence_order.py`, and for `LatePresence` also in `tests/test_shard_supervisor.py`. Shards share no state of a presence:
 a call goes from one to the next, and its number says which call is the later one.
 
 ## Properties

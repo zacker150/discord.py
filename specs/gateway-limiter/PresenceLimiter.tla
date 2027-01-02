@@ -26,7 +26,7 @@ CONSTANTS
 
 Bugs == {"Unlimited", "CountedEarly", "ByArrival", "ReturnsEarly", "ForgetsOnResume", "OutlivesClient",
          "ForgetsFailure", "CallAfterClose", "LostInClosing", "ClosingWhileLost",
-         "ArrivesEmpty", "ArrivesWithLogin", "ForgetsAtLogin", "ForgetsEarly",
+         "ArrivesEmpty", "ArrivesWithLogin", "ForgetsAtLogin", "ForgetsEarly", "LoginReplaces",
          "LatePresence", "OvertakenPresence", "PresenceOfOldConnection"}
 ASSUME Fixed \subseteq Bugs /\ Calls = 1..Cardinality(Calls)
 Is(bug) == bug \in Fixed
@@ -150,7 +150,8 @@ Returns(c) ==
            /\ cached' = IF shows /\ here /\ Is("LatePresence") THEN c ELSE cached
            /\ owes' = IF shows /\ ~Is("LatePresence") THEN owes \cup {c} ELSE owes
     /\ by' = [d \in Calls |-> IF d \in Covered(c) THEN None ELSE by[d]]
-    /\ unsure' = IF c # last \/ Over(c) THEN unsure ELSE pc[c] = "cut"
+    \* If the session goes on and Discord has the presence, guild.me shows it, also if this is before the next connection.
+    /\ unsure' = IF c # last \/ (Over(c) /\ ~(state = "down" /\ session /\ shown = c)) THEN unsure ELSE pc[c] = "cut"
     /\ late' = late \ {c}
     /\ UNCHANGED <<line, turn, last, stale, log, wire, window, used, shown, here, losses, state, session, final>>
 
@@ -224,10 +225,12 @@ Resumes ==
 
 \* The address for RESUME answers with a server error. So the library sends IDENTIFY to the other one, and this connection ends
 \* before its READY. The old session is still there. Nothing has changed, unless the library forgets it with the IDENTIFY.
+\* A wrong fix would take this connection for the one that replaces the last, so a send that returns now wouldn't count.
 LoginFails ==
     /\ state = "down" /\ session
+    /\ late' = IF Is("LoginReplaces") THEN late ELSE Sending
     /\ IF Is("ForgetsAtLogin") THEN UNCHANGED <<log, kept>> ELSE log' = <<>> /\ kept' = None
-    /\ UNCHANGED <<pc, by, line, turn, last, stale, wire, window, used, shown, here, cached, unsure, late, owes, losses, state, session, final>>
+    /\ UNCHANGED <<pc, by, line, turn, last, stale, wire, window, used, shown, here, cached, unsure, owes, losses, state, session, final>>
 
 \* READY: a new session, with the presence of the login. Both sides count afresh. The servers arrive later.
 LogsIn ==
