@@ -83,7 +83,7 @@ class World:
             self._cleanup.close()
             raise
         self.rest.plans.extend(self.faults)
-        self.rest.expect(*(404 if code in (10015, 10062) else 400 for code in self.refused))
+        self.rest.expect(*(404 if code in (10008, 10015, 10062) else 400 for code in self.refused))
         return self
 
     async def __aexit__(self, *exc):
@@ -887,16 +887,17 @@ async def follow_up_and_delete(w):  # WebhookMessage.delete
     await ctx.send('bye', delete_after=5)
 
 
-@pytest.mark.parametrize('fault', ['drop', 'json'])
+@pytest.mark.parametrize('fault, status', [('drop', 404), (asyncio.TimeoutError(), 204), ('json', 204)], ids=str)
 @pytest.mark.parametrize('call', [send_and_delete, edit_and_delete, context_send_and_delete, follow_up_and_delete])
 @fake_clock
-async def test_failed_deletion_is_ignored(call, fault):
-    async with World() as w:
+async def test_failed_deletion_is_ignored(call, fault, status):
+    """After a lost reply the library deletes the message again, and it is gone already."""
+    async with World(refused=[10008] if status == 404 else []) as w:
         await call(w)
         assert w.shown() == ['bye']
         w.rest.plans.append(Fault(fault, after=True))
         await asyncio.sleep(10)
-        assert w.requests()[-1] == ('delete', 204)
+        assert w.requests()[-1] == ('delete', status)
 
 
 @fake_clock

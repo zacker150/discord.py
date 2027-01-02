@@ -27,7 +27,9 @@ from __future__ import annotations
 import asyncio
 import datetime
 import logging
+import math
 import random
+import time
 import weakref
 from typing import (
     TYPE_CHECKING,
@@ -65,7 +67,7 @@ from .errors import *
 from .enums import Status
 from .flags import ApplicationFlags, Intents
 from .gateway import *
-from .gateway import GatewayBackoff
+from .gateway import CONNECTION_ERRORS, GatewayBackoff
 from .activity import ActivityTypes, BaseActivity, create_activity
 from .voice_client import VoiceClient
 from .http import HTTPClient
@@ -340,7 +342,9 @@ class Client:
     max_ratelimit_timeout: Optional[:class:`float`]
         The maximum number of seconds to wait when a non-global rate limit is encountered.
         If a request requires sleeping for more than the seconds passed in, then
-        :exc:`~discord.RateLimited` will be raised. By default, there is no timeout limit.
+        :exc:`~discord.RateLimited` will be raised. If the connection was lost in an
+        earlier try of the same request, that error is raised instead, since Discord may have
+        carried it out. By default, there is no timeout limit.
         In order to prevent misuse and unnecessary bans, the minimum value this can be
         set to is ``30.0`` seconds.
 
@@ -395,6 +399,11 @@ class Client:
         self._closing_task: Optional[asyncio.Task[None]] = None
         # Tells one opening of the client from the next: close() starts it, and clear() makes a new one
         self._closing: _Closing = _Closing()
+        # When the last IDENTIFY went out. clear() keeps it, because Discord doesn't forget it either
+        self._last_identify: float = -math.inf
+        self._identify_lock: asyncio.Lock = MISSING
+        # Whether connect() is over, so that nobody reads the connection or opens it again
+        self._gateway_ended: bool = False
         self._ready: asyncio.Event = MISSING
         self._application: Optional[AppInfo] = None
         self._connection._get_websocket = self._get_websocket
@@ -639,6 +648,8 @@ class Client:
         # It allows the library to have its own hook without stepping on the
         # toes of those who need to override their own hook.
         await self.before_identify_hook(shard_id, initial=initial)
+        # It is sent right after this
+        self._last_identify = time.monotonic()
 
     async def before_identify_hook(self, shard_id: Optional[int], *, initial: bool = False) -> None:
         """|coro|
@@ -647,7 +658,9 @@ class Client:
         if you wish to have more control over the synchronization of multiple
         IDENTIFYing clients.
 
-        The default implementation sleeps for 5 seconds.
+        The default implementation sleeps for 5 seconds, unless ``initial`` is ``True``.
+        If the client sent another IDENTIFY less than 5 seconds ago, it also waits for its
+        turn, because Discord only accepts one in 5 seconds from most bots.
 
         .. versionadded:: 1.4
 
@@ -661,6 +674,13 @@ class Client:
 
         if not initial:
             await asyncio.sleep(5.0)
+
+        # Calls on several shards get here at once, and a client that is closed and started again right after its last login
+        async with self._identify_lock:
+            while (wait := self._last_identify + 5.0 - time.monotonic()) > 0:
+                # Half a second more, because this one can be faster on its way to Discord than the last one
+                await asyncio.sleep(wait + 0.5)
+            self._last_identify = time.monotonic()
 
     def _use_running_loop(self) -> None:
         # A client that was closed still has the event loop of its last opening. If a wait begins in another loop before
@@ -702,6 +722,7 @@ class Client:
                 if waiter.future.get_loop().is_closed():  # Nobody can wait for it any more
                     waiter.forget()
 
+        self._identify_lock = asyncio.Lock()
         self.loop = loop
         self.http.loop = loop
         self._connection.loop = loop
@@ -758,7 +779,8 @@ class Client:
             usually when it isn't 200 or the known incorrect credentials
             passing status code.
         ClientException
-            The client was closed and cleared before this finished.
+            The client was closed while this waited to repeat a request, or it was
+            closed and cleared before this finished.
         """
 
         _log.info('logging in using static token')
@@ -819,12 +841,43 @@ class Client:
             The websocket connection has been terminated.
         """
 
+        closing = self._closing
+        self._gateway_ended = False
+        try:
+            await self._run_gateway(reconnect=reconnect)
+        finally:
+            # Cancelled by run() on Ctrl+C, for example. The cleanups come after that
+            if not closing.started:
+                self._end_gateway()
+
+    def _end_gateway(self) -> None:
+        # Nobody opens another connection. The closing waits for the cleanups, and they can wait for a change of the presence
+        # or for members
+        self._gateway_ended = True
+        if self.ws is not None:
+            self.ws._presence_limiter.finish()
+        self._connection.clear_chunk_requests(None)
+
+    async def _close_after_loss(self) -> None:
+        # Bot.close() runs the cleanups of cogs before the client counts as closed
+        self._end_gateway()
+        await self.close()
+
+    def _ignores_answers(self, shard_id: int) -> bool:
+        """Whether a request could still be sent, but nobody would handle the answer. On a closed connection, sending raises."""
+        return self.ws is not None and self.ws.open and self._gateway_ended
+
+    async def _run_gateway(self, *, reconnect: bool) -> None:
         backoff = GatewayBackoff()
         ws_params = {
             'initial': True,
             'shard_id': self.shard_id,
         }
         closing = self._closing
+        if self.ws is not None and not closing.started:
+            # An earlier connect() ended without close(). Changes that still wait go on with our connections
+            ws_params['presences'] = self.ws._presence_limiter
+            self.ws._presence_limiter.resume()
 
         def next_attempt(logged_in: bool, resume: bool) -> None:
             if self.ws is None:
@@ -838,6 +891,7 @@ class Client:
                 resume=resume,
                 gateway=self.ws.gateway if logged_in else None,
                 resume_url=self.ws.gateway,
+                presences=self.ws._presence_limiter,
             )
 
         # Not is_closed(): clear() can run before we notice the closing, for example at the end of a pause
@@ -845,8 +899,11 @@ class Client:
             ws = None
             try:
                 coro = DiscordWebSocket.from_client(self, **ws_params)
-                ws = self.ws = await asyncio.wait_for(coro, timeout=60.0)
+                ws = self.ws = await utils._wait_for(coro, 60.0, DiscordWebSocket.abandon, CONNECTION_ERRORS)
                 ws_params['initial'] = False
+                if closing.started:
+                    # close() didn't know this one if it is the first
+                    ws._presence_limiter.finish()
                 while True:
                     await ws.poll_event()
             except ReconnectWebSocket as e:
@@ -859,7 +916,7 @@ class Client:
                 if closing.started:
                     break
                 if e.lost is not None and not reconnect:
-                    await self.close()
+                    await self._close_after_loss()
                     if e.lost.code == 1000:
                         return
                     raise e.lost from None
@@ -893,7 +950,7 @@ class Client:
                     break
                 logged_in = ws is not None and ws._logged_in
                 if not reconnect:
-                    await self.close()
+                    await self._close_after_loss()
                     if isinstance(exc, ConnectionClosed) and exc.code == 1000:
                         # clean close, don't re-raise this
                         return
@@ -915,7 +972,7 @@ class Client:
                 # regardless and rely on is_closed instead
                 if isinstance(exc, ConnectionClosed):
                     if exc.code != 1000:
-                        await self.close()
+                        await self._close_after_loss()
                         if exc.code == 4014:
                             raise PrivilegedIntentsRequired(exc.shard_id) from None
                         raise
@@ -972,6 +1029,15 @@ class Client:
         """|coro|
 
         Closes the connection to Discord.
+
+        A request that still waits at the end of this, for example for a rate limit,
+        is not sent any more, not even if the client is started again. Whoever waits
+        for it gets a :exc:`RuntimeError`, like for a request on a closed client.
+        Discord may have carried out the request all the same, for example if its
+        reply arrives just when the client is closed.
+        The same holds for what the library does later for an earlier call: deleting
+        a message with ``delete_after``, and getting more items for an iterator such as
+        :meth:`~discord.abc.Messageable.history`.
         """
         if not await self._must_close():
             return
@@ -984,8 +1050,11 @@ class Client:
             finally:
                 # Each of these can be cancelled, for example when asyncio.run() ends
                 try:
-                    if self.ws is not None and self.ws.open:
-                        await self.ws.close(code=1000)
+                    if self.ws is not None:
+                        # Also while there is no connection, because changes wait for the next one
+                        self.ws._presence_limiter.close()
+                        if self.ws.open:
+                            await self.ws.close(code=1000)
                 finally:
                     try:
                         await self.http.close()
@@ -997,6 +1066,7 @@ class Client:
                         self.loop = MISSING
 
         self._start_closing()
+        self._end_gateway()
         self._closing_task = asyncio.create_task(_close())
         await asyncio.shield(self._closing_task)
 
@@ -1169,6 +1239,7 @@ class Client:
             self._connection._activity = value.to_dict()  # type: ignore
         else:
             raise TypeError('activity must derive from BaseActivity.')
+        self._connection._given_activity = value
 
     @property
     def status(self) -> Status:
@@ -1189,6 +1260,7 @@ class Client:
             self._connection._status = str(value)
         else:
             raise TypeError('status must derive from Status.')
+        self._connection._given_status = value
 
     @property
     def allowed_mentions(self) -> Optional[AllowedMentions]:
@@ -2280,7 +2352,7 @@ class Client:
             check = _check
 
         ev = event.lower()
-        waiting = asyncio.wait_for(future, timeout)
+        waiting = utils._wait_for(future, timeout)
         # If its task is cancelled before the first step, or nobody awaits it, the coroutine never cancels the future
         waiter = _Waiter(waiting, _Waiter.abandon)
         waiter.future, waiter.check, waiter.event, waiter.waiters = future, check, ev, self._listeners
@@ -2341,6 +2413,12 @@ class Client:
             game = discord.Game("with the API")
             await client.change_presence(status=discord.Status.idle, activity=game)
 
+        Discord shows at most 5 changes in 20 seconds. Further ones wait until there is room,
+        which can take about 20 seconds. It takes longer if the bot has sent too many other
+        messages, or if the connection is lost: then the change is sent on the next one. If this
+        is called again meanwhile, only the last change is sent, and the earlier calls return
+        together with the last one.
+
         .. versionchanged:: 2.0
             Removed the ``afk`` keyword-only parameter.
 
@@ -2360,18 +2438,19 @@ class Client:
         ------
         TypeError
             If the ``activity`` parameter is not the proper type.
+        ConnectionResetError
+            The client isn't connected, or was closed before the change could be sent. Or it lost
+            its connection while it was closing or after :meth:`connect` has ended, and doesn't
+            connect again.
         """
 
         if status is None:
-            status_str = 'online'
             status = Status.online
-        elif status is Status.offline:
-            status_str = 'invisible'
-            status = Status.offline
-        else:
-            status_str = str(status)
 
-        await self.ws.change_presence(activity=activity, status=status_str)
+        latest = await self.ws.change_presence(activity=activity, status=str(status))
+        if not latest:
+            # The guilds show a later presence, or belong to a later connection
+            return
 
         for guild in self._connection.guilds:
             me = guild.me
@@ -2498,11 +2577,13 @@ class Client:
         if before and after:
             predicate = lambda m: int(m['id']) > after.id
 
+        opening = self.http._opening
         while True:
             retrieve = 200 if limit is None else min(limit, 200)
             if retrieve < 1:
                 return
 
+            opening.check()
             data, state, limit = await strategy(retrieve, state, limit)
 
             if predicate:
@@ -3129,11 +3210,13 @@ class Client:
         else:
             strategy, state = _after_strategy, after
 
+        opening = self.http._opening
         while True:
             retrieve = 100 if limit is None else min(limit, 100)
             if retrieve < 1:
                 return
 
+            opening.check()
             data, state, limit = await strategy(retrieve, state, limit)
 
             # Terminate loop on next iteration; there's no data left after this

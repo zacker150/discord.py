@@ -5,6 +5,7 @@ import contextlib
 
 import discord
 import pytest
+from discord.http import _Opening
 
 from fakes import payloads
 from fakes.clock import fake_clock
@@ -103,3 +104,27 @@ async def test_one_after_the_other():
             async with typing:
                 await asyncio.sleep(11)
             assert [time - start for time in typed.times] == [0, 5, 10]
+
+
+@fake_clock
+async def test_client_that_is_closed():
+    """The bot's own code goes on, but the next start doesn't show that the bot is typing."""
+    async with channel() as (target, typed):
+        client = target.guild._state._get_client()
+        async with target.typing():
+            await asyncio.sleep(6)
+            assert len(typed.times) == 2
+            await client.close()
+            client.clear()
+            await client.login('bot')
+            assert not await is_typing(typed)
+
+
+@fake_clock
+async def test_client_that_is_closed_before_the_background_task_begins():
+    async with channel() as (target, typed):
+        http = target.guild._state.http
+        async with target.typing():
+            http._opening.close()
+            http._opening = _Opening()
+            assert not await is_typing(typed)

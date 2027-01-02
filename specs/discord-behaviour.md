@@ -10,7 +10,8 @@ Discord, for authors of the test fakes in `tests/fakes`, and for the design of t
   [a client that goes quiet](#close-codes-and-payloads), [SPEAKING](#7-the-last-speaking-decides-which-audio-is-heard) and
   [a new session while the old one is in a call](#when-the-gateway-session-ends) on 2026-12-31, and
   [embed images, pictures and files in components](#rest) and
-  [edits and their events](#an-edit-and-its-reply) on 2027-01-01 (UTC). The scripts don't cover the last seven. API v10 and
+  [edits and their events](#an-edit-and-its-reply) and [the library's presences](#presence) on 2027-01-01 (UTC). The
+  scripts don't cover the last eight. API v10 and
   gateway v10 unless the text says otherwise. Limits can differ between bots and change at any time.
 - **Library** and **fakes** mean `discord/` and `tests/fakes` next to this file. [The fakes](#the-fakes) lists where the fakes do
   something else.
@@ -356,9 +357,23 @@ go back with an older one ([#31](https://github.com/zacker150/discord.py/pull/31
   first update and ends 20 s later. More updates in it are lost without an error, and Discord doesn't catch up on them. Five updates
   at 0 to 16 s and four more at 20.6 to 22.4 s all arrived. A window that rolls along would have lost three. Two other plans fit
   as well.
+- **With this library before it had a limit of its own** (once): of six calls of `Client.change_presence()` within 1.3 s, others saw the first
+  five, each after 0.07 to 0.10 s. They never saw the sixth, also not after the 20 s. The connection stayed open. A change 21 s after the first
+  one arrived after 0.07 s. Meanwhile `guild.me` had the sixth presence, and the others saw the fifth.
+- **Discord counts for the session, not for the connection** (once each, on 2027-01-01). Five updates in 1.2 s, then a lost connection and a RESUME: one
+  more update 3.1 s after the first was never seen. As a control, the same with two updates before the RESUME: the one after it was seen.
+  A new session starts afresh: five updates, a new login, and three more 12.1 to 12.8 s after the first: all seen.
+- **The presence in IDENTIFY doesn't count** (once). All five updates right after the login were seen.
+- **Of updates at the same instant, others may see only some** (once). Of four updates within a few milliseconds they saw the first and the last.
 - **Types aren't checked, but fields must be there.** `since` may be 0.0, 1.5 or a text, `afk` a text, and an unknown `status`
   counts as online. A missing `since`, `afk` or `status` closes with 4002 (once each). The docs have `since` as "?integer".
 - **The old field `game`** still works in place of `activities`, in IDENTIFY and in a presence update.
+- **Discord tells a bot hardly anything about its own presence** (12 logins on 2027-01-01, two of them with the presences intent). The bot logged
+  in with or without a presence, and mostly changed it right after READY. Without the intent GUILD_CREATE never had a presence of the bot. With
+  it, it had the one of the login both times, once although the change was sent before GUILD_CREATE came. No PRESENCE_UPDATE about the bot came
+  in any of them until 2 s after the client was ready. With the intent the bot then also asked for itself with Request Guild Members and
+  `presences: true`: both answers had no presence. Not measured: what comes later than that, or in the GUILD_CREATE of a server that the bot
+  joins or whose outage ends. The library [remembers the presence](gateway-limiter/README.md#changes-of-the-presence) for `guild.me`.
 
 ### Requests for members
 
@@ -514,6 +529,8 @@ without DAVE.
 | `User-Agent` | "must provide a valid User Agent", others "may be blocked" | Every one works: without a comma, `Python/3.14 aiohttp/3.14`, a word, an empty one | once each, earlier too |
 | Server commands with `integration_types: null` or `contexts: null` | Lists, not nullable, for global commands only | Accepted. Real values are accepted and dropped. Text gives 400. | once each, earlier too |
 | `enforce_nonce` | "in the past few minutes" | Remembered for 300 s, forgotten after 420 s | 6 and 2 tries |
+| The same PUT, PATCH or DELETE twice in a row | - | The second one changes nothing more and succeeds: pinning, unpinning, a reaction, renaming a thread, joining a thread, a new forum tag, renaming an event, starting an event. Pinning and renaming a thread leave one system message. Deleting a message gives 404 / 10008, and ending an event 403 / 180000. | once each |
+| A poll, a forward, a reply or a message with a button, sent twice with one `nonce` and `enforce_nonce` | as above | One message each | once each |
 | `placeholder`, `placeholder_version` and `width` that a bot sets for an embed image | Nothing says that they are ignored ([Embed Image Structure](https://docs.discord.com/developers/resources/message#embed-object-embed-image-structure)) | Ignored without an error. The embed has the real values of the image. | 2 of 2 |
 | Embed with an image that Discord hasn't loaded yet | `width`, `height` and `placeholder` are optional | In the response and in MESSAGE_CREATE, both sizes are 0 and the placeholder and its version are missing. A GET one second later has all four. The next embed with the same URL has them at once. | 2 of 2 |
 | Picture in a component with a link to Discord's CDN, as when a received view is sent back | All fields but `url` are "provided by the API as part of the response" ([Unfurled Media Item](https://docs.discord.com/developers/components/reference#unfurled-media-item)). There is no `loading_state`. | In the response, `loading_state` is 1 (loading), and size and placeholder are missing. A GET one second later has `loading_state` 2 (loaded), the size, and the placeholder with version 1. | 3 edits with 2 pictures each. `loading_state` and the GET: one of them |
@@ -638,6 +655,10 @@ The voice fake closes with 4022 after a move or leave. A test that has somebody 
 - Does an interaction response accept null `content`? Does an optional text input accept an empty text?
 - Does GUILD_SCHEDULED_EVENT_USER_ADD or _REMOVE come for each user who joins or leaves the interested users?
 - Does a button work when its message is deleted in between? Do two quick clicks arrive in order?
+
+**Not tried yet**
+
+- Of [presences](#presence) sent at the same instant, do those that nobody sees count among the five in 20 seconds?
 
 **Can't be measured fairly**
 

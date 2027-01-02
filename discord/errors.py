@@ -77,6 +77,13 @@ class ClientException(DiscordException):
     pass
 
 
+class _ClientClosed(ClientException, RuntimeError):
+    """A request ends because the client was closed. aiohttp raises :exc:`RuntimeError` for one on a closed session."""
+
+    def __init__(self, message: str = 'Session is closed. The client was closed before this request was finished') -> None:
+        super().__init__(message)
+
+
 class _VoiceNotConnected(ClientException):
     """Lets the audio player tell a lost connection from an error of an overridden ``send_audio_packet``."""
 
@@ -179,7 +186,9 @@ class RateLimited(DiscordException):
     and the timeout is greater than the configured maximum using
     the ``max_ratelimit_timeout`` parameter in :class:`Client`.
 
-    This is not raised during global ratelimits.
+    This is not raised during global ratelimits, and not if the connection was lost in an
+    earlier try of the same request. Discord may have carried out that one, so its error is
+    raised instead. For a message, this also holds for a :exc:`DiscordServerError`.
 
     Since sometimes requests are halted pre-emptively before they're
     even made, this **does not** subclass :exc:`HTTPException`.

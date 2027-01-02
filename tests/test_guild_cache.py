@@ -15,6 +15,7 @@ import weakref
 import pytest
 
 import discord
+from discord.gateway import PresenceRatelimiter
 import state_world as gateway_world
 from fakes import clock, payloads as p
 from fakes.clock import fake_clock, settle
@@ -106,6 +107,7 @@ class World:
         self.state.dispatch = client.dispatch = lambda name, *args: self.events.append((name, *args))
         self.nonces = []  # Of the requests for members
         self.state._get_websocket = lambda *args, **kwargs: self
+        self._presence_limiter = PresenceRatelimiter(self)  # It has the presence of guild.me
 
     async def wait_for_room(self):
         pass
@@ -1007,6 +1009,7 @@ class Discord:
         self.connection = contextlib.nullcontext()  # Any new object
         self.connection.wait_for_room, self.connection.count_background = self.w.wait_for_room, self.w.count_background
         self.connection.request_chunks, self.broken = self.request_chunks, False
+        self.connection._presence_limiter = self.w._presence_limiter
 
     async def request_chunks(self, guild_id, *args, nonce, **kwargs):
         await asyncio.sleep(self.rng.choice([0, 0, 20]))  # For the rate limit

@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING, Generator, List, Optional, Type, TypeVar
 
 if TYPE_CHECKING:
     from .abc import Messageable, MessageableChannel
+    from .http import _Opening
 
     from types import TracebackType
 
@@ -71,18 +72,18 @@ class Typing:
     def __await__(self) -> Generator[None, None, None]:
         return self.wrapped_typer().__await__()
 
-    async def do_typing(self) -> None:
+    async def do_typing(self, opening: _Opening) -> None:
         channel = await self._get_channel()
-        typing = channel._state.http.send_typing
+        http = channel._state.http
 
         while True:
-            await asyncio.sleep(5)
-            await typing(channel.id)
+            await opening.sleep(5)
+            await http.send_typing(channel.id)
 
     async def __aenter__(self) -> None:
         channel = await self._get_channel()
         await channel._state.http.send_typing(channel.id)
-        task = self.loop.create_task(self.do_typing())
+        task = self.loop.create_task(self.do_typing(channel._state.http._opening))
         task.add_done_callback(_typing_done_callback)
         self._tasks.append(task)
 

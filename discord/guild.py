@@ -2466,7 +2466,7 @@ class Guild(Hashable):
             await http.edit_incident_actions(self.id, payload=incident_actions_payload)
 
         if features:
-            async with utils._edit_turn(self.id):
+            async with utils._edit_turn(self.id, http._opening):
                 # The cached features don't have the last edit until its event arrives
                 current = await http.get_guild(self.id, with_counts=False)
                 kept = [feature for feature in current['features'] if feature not in features]
@@ -2587,6 +2587,7 @@ class Guild(Hashable):
         if not self._state._intents.members:
             raise ClientException('Intents.members must be enabled to use this.')
 
+        opening = self._state.http._opening
         while True:
             retrieve = 1000 if limit is None else min(limit, 1000)
             if retrieve < 1:
@@ -2599,6 +2600,7 @@ class Guild(Hashable):
             after_id = after.id if after else None
             state = self._state
 
+            opening.check()
             data = await state.http.get_members(self.id, retrieve, after_id)
             if not data:
                 return
@@ -2815,11 +2817,13 @@ class Guild(Hashable):
         else:
             strategy, state = _after_strategy, after
 
+        opening = self._state.http._opening
         while True:
             retrieve = 1000 if limit is None else min(limit, 1000)
             if retrieve < 1:
                 return
 
+            opening.check()
             data, state, limit = await strategy(retrieve, state, limit)
 
             # Terminate loop on next iteration; there's no data left after this
@@ -4402,11 +4406,13 @@ class Guild(Hashable):
         from .app_commands import AppCommand
         from .webhook import Webhook
 
+        opening = self._state.http._opening
         while True:
             retrieve = 100 if limit is None else min(limit, 100)
             if retrieve < 1:
                 return
 
+            opening.check()
             data, raw_entries, state, limit = await strategy(retrieve, state, limit)
 
             if predicate:
@@ -4524,6 +4530,11 @@ class Guild(Hashable):
 
         This is a websocket operation and can be slow.
 
+        If the other members can no longer arrive, this returns only those that have, possibly none.
+        That is so if the client starts to close, is no longer connected by :meth:`Client.connect`,
+        gets a new session or is removed from the guild, or if the shard is disconnected by
+        :meth:`ShardInfo.disconnect`.
+
         .. versionadded:: 1.5
 
         Parameters
@@ -4535,6 +4546,8 @@ class Guild(Hashable):
         -------
         ClientException
             The members intent is not enabled.
+        ConnectionResetError
+            The client or the shard is not connected, for example because it is closed.
 
         Returns
         --------
@@ -4596,7 +4609,9 @@ class Guild(Hashable):
         -------
         asyncio.TimeoutError
             The query timed out waiting for the members, or they can no longer arrive because the
-            client got a new session, was closed or was removed from the guild. The query can be
+            client got a new session, was closed, is no longer connected by :meth:`Client.connect`
+            or was removed from the guild, or because the shard was disconnected by
+            :meth:`ShardInfo.disconnect`. The query can be
             repeated if the client is still in the guild and connected.
         ValueError
             Invalid parameters were passed to the function

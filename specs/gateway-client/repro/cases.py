@@ -559,7 +559,7 @@ async def heartbeat_request_rate_limited():
             await asyncio.sleep(0.1)
             sent = 0
             while not client.ws.is_ratelimited() and sent < 200:
-                await client.change_presence()
+                await client.ws.voice_state(1, None)
                 sent += 1
             await reached(client.ws.is_ratelimited, 'rate limited', 0)
             server.go.set()
