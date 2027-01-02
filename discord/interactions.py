@@ -418,13 +418,18 @@ class Interaction(Generic[ClientT]):
 
     @utils.cached_slot_property('_cs_followup')
     def followup(self) -> Webhook:
-        """:class:`Webhook`: Returns the follow up webhook for follow up interactions."""
+        """:class:`Webhook`: Returns the follow up webhook for follow up interactions.
+
+        Once the client was closed this raises a :exc:`RuntimeError` when it is used, even if the client was started again.
+        ``Webhook.partial(interaction.application_id, interaction.token, client=client)`` works after the next login.
+        """
         payload: WebhookPayload = {
             'id': self.application_id,
             'type': 3,
             'token': self.token,
         }
-        return Webhook.from_state(data=payload, state=self._state)
+        # The client may have been closed since the interaction arrived
+        return Webhook.from_state(data=payload, state=self._state, session=self._session)
 
     @property
     def created_at(self) -> datetime.datetime:

@@ -75,6 +75,20 @@ Webhooks:
 - Remove the buttons with ``view=None`` in :meth:`Webhook.edit_message` and
   :meth:`SyncWebhook.edit_message` if the webhook doesn't belong to an application, too.
   They stayed.
+- Behavior change: raise the :exc:`RuntimeError` for a closed client at once if a request
+  waits, for example for a rate limit. It came only after the wait. That is so for
+  interactions, and for a :class:`Webhook` from the client. Such a request was never sent
+  later. The error is a :exc:`ClientException` as well now. A :class:`Webhook` with a
+  session of its own goes on.
+- Raise this error in :meth:`Webhook.partial` and :meth:`Webhook.from_url` with a ``client``
+  after :meth:`Client.clear`, too. It was ":exc:`TypeError`: session or client must be
+  given".
+- Behavior change: raise this error also for the first use of :attr:`Interaction.followup`
+  if the client was closed since the interaction arrived. It raised an
+  :exc:`AttributeError` after :meth:`Client.clear`, and worked after the next start. The
+  response of such an interaction raised an error already. Use :meth:`Webhook.partial` with
+  the :attr:`~Interaction.application_id` and :attr:`~Interaction.token` of the interaction
+  and the ``client`` to send one after the next login.
 
 Answering interactions:
 
