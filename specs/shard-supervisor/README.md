@@ -309,13 +309,13 @@ python repro/stress.py 60      (random failures and user calls on the library he
 | `ShardSupervisor.cfg` | all fixed, 1 shard, 1 user call | no error | 6,304 (all) | 11 s |
 | `NoReconnect.cfg` | the same with `reconnect=False` | no error | 7,119 (all) | 16 s |
 | `TwoShards.cfg` | all fixed, 2 shards, of which 1 may fail forever | no error | 47,720 (all) | 44 s |
-| `Reopen.cfg` | all fixed, 1 shard, close, clear and start again; liveness only of `ShardsComeBack` | no error | 108,120 (all) | 12 min 7 s |
-| `ReopenCloses.cfg` | the same, only `CloseEndsConnect` | no error | 108,120 (all) | 25 min 54 s |
+| `Reopen.cfg` | all fixed, 1 shard, close, clear and start again; liveness only of `ShardsComeBack` | no error | 118,984 (all) | 16 min 31 s |
+| `ReopenCloses.cfg` | the same, only `CloseEndsConnect` | no error | 118,984 (all) | 42 min 28 s |
 | `ReopenSafety.cfg` | the same with 1 user call, safety only | no error | 1,513,504 (all) | 1 min 30 s |
 | `TwoUsersSafety.cfg` | all fixed, 1 shard, 2 user calls, safety only | no error | 25,300 (all) | 4 s |
 | `TwoShardsSafety.cfg` | all fixed, 2 shards, 1 user call, safety only | no error | 589,642 (all) | 29 s |
 | `Discovery.cfg` | all fixed, Discord says 1 or 2 shards, close, clear and start again, as long as the number can change; safety only | no error | 48,876 (all) | 11 s |
-| `Presence.cfg` | all fixed, 2 shards, 2 calls of `change_presence()`, safety only | no error | 45,493,808 (all) | 1 h 3 min |
+| `Presence.cfg` | all fixed, 2 shards, 2 calls of `change_presence()`, safety only | no error | 50,286,406 (all) | 1 h 21 min |
 | `PresenceReopen.cfg` | all fixed, 1 shard, 2 calls of `change_presence()`, close, clear and start again, safety only | no error | 22,179,944 (all) | 1 h |
 | `UserCallsHang.cfg` | all fixed, 1 shard, 1 user call that may stop forever; only liveness | no error | 6,304 (all) | 8 s |
 | `Coverage.cfg` | nothing fixed, 1 shard, 1 user call, checks only `TypeOK` | no error | 1,508,077 (all) | 1 min 3 s |
