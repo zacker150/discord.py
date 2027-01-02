@@ -57,7 +57,7 @@ has the name of the bug. The section for `kept` and `persist` is "A new gateway 
 | `cleared` | The client no longer hears about its own call. `move_to()` times out although the bot was moved, a kick goes unnoticed, and a lost voice connection never comes back. If the bot is removed from the guild before its guild has arrived again, the client waits forever. | `parse_guild_delete` and `parse_voice_state_update` in `state.py` | `Client.clear()` on a client that is still connected, while the bot is in voice | `Settles`, `RestsWell` | `No_cleared`, `No_cleared_Removed` | medium: it breaks the call, but few programs do this | yes |
 | `overlap` | The voice websocket, the UDP socket and two threads of a client outlast `Client.close()`, by up to a minute. A new login in the same program can run into them. | 870-880 | `Client.close()` while a `disconnect()` still waits until it may send the leave, or while a client that was kicked waits for the voice server to close | `ClosedLeavesNothing` | `No_overlap` | low | yes |
 | `deadline` | `move_to()` waits for up to a minute longer than its timeout. The request then still goes out. | 1010 | `move_to()` with a timeout while the library may send nothing more this minute | `TimelyMove` | `No_deadline` | medium | yes |
-| `unsent` | The client asks to leave although it never asked to join. `connect()` and `disconnect()` return up to a minute late for that, or after the whole timeout, because nothing confirms such a leave. | 928, 1132 | `connect()` times out or is cancelled while its join waits for the send limit, or `disconnect()` comes right after `connect()` has begun | `NoPointlessLeave` | `No_unsent` | medium | no |
+| `unsent` | The client asks to leave although it never asked to join. `connect()` and `disconnect()` return up to a minute late for that, or after the whole timeout, because nothing confirms such a leave. | 928, 1132 | `connect()` times out or is cancelled while its join waits for the send limit, or `disconnect()` comes right after `connect()` has begun | `NoPointlessLeave` | `No_unsent` | medium | yes |
 | `surviving` | The bot comes back in the wrong channel, and a `move_to()` without a timeout waits there forever. | 1001, 1016 | two `move_to()` calls, of which the later one fails and the earlier one still waits, and then a new gateway session | `RestsWhereWanted` | `No_surviving` | low | no |
 | `opening` | The client is out of voice for 5 minutes. Its timeout for connecting, 30 s by default, doesn't count. | 1316 | the bot is moved to a voice server that accepts the connection and then doesn't answer | `Settles` | `No_opening` | low: rare | no |
 
@@ -139,6 +139,8 @@ and that a websocket opens or fails soon.
 - `overlap`: rule 1 has an exception. While the client closes, a second `disconnect()` ends the connection and the
   threads itself. The first one may still wait to send its leave, which fails with the gateway gone.
 - `deadline`: the timeout of `move_to()` also covers the send. A request that hasn't gone out by then never does.
+- `unsent`: the client notes that it has asked to join at the moment in which the request goes out (`before_write`), not
+  when it gets in line. A leave, and the wait for its answer, need that.
 
 `seqack` needs no rule: a new session starts without a sequence number, and only a resumed one keeps it. The library
 never resumes a voice session by itself.
@@ -209,6 +211,7 @@ until the guild has come.
   again.
 - After `Client.close()`, no voice client has a thread or a socket left, even if a `disconnect()` is still waiting.
 - `move_to()` raises `asyncio.TimeoutError` in time while the library may send nothing more. The bot isn't moved after that.
+- `connect()` raises in time, and `disconnect()` returns at once, if the request to join hasn't gone out. No leave is sent.
 
 In a join, a move and a `disconnect()`, a subclass of `VoiceClient` sees its methods called with the same arguments and
 in the same order as before (`test_a_subclass_sees_every_call`). Other `VoiceProtocol`s only get the changed `cleanup()`.
@@ -263,6 +266,8 @@ in the same order as before (`test_a_subclass_sees_every_call`). Other `VoicePro
   that already waits goes first. At startup, the library asks for the members of each guild, if it's to cache them. A call
   then comes back after about as many minutes as the shard has guilds, divided by 110. While something else sends as much as
   it may, it never comes back.
+- **A leave can still make `connect()` late.** If the join has gone out just before the send limit was reached, and Discord
+  doesn't answer it, `connect()` waits after its timeout until the leave may go out. Discord has to hear of that leave.
 - **A new session can undo a `move_to()` that goes straight back.** The bot is in A, `move_to(B)` is cancelled at once, and
   `move_to(A)` follows before Discord has confirmed anything. It returns at once, because the library still sees the bot
   in A. If the session ends after the event for B has arrived and before the one for A, the client joins B. Waiting for
@@ -417,8 +422,8 @@ end.
 (`tests/fakes`): `Client`, `Guild` and everything in `voice_state.py` is the real code. Time passes by
 itself, so a timeout of 30 s takes no time.
 
-- 458 tests pass on Python 3.14, and one is skipped, because it's about `asyncio.wait_for` before 3.12. On 3.10, all
-  459 pass.
+- 467 tests pass on Python 3.14, and one is skipped, because it's about `asyncio.wait_for` before 3.12. On 3.10, all
+  468 pass.
 - With one piece of the fixes removed, some test fails, for each of 114 pieces in `discord/`. Two of them, which put
   `asyncio.wait_for` back, are only noticed before Python 3.12. The same goes for 63 pieces of the fixes for `kept` and
   `persist`, together with `tests/test_voice_new_session.py`.

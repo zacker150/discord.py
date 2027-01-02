@@ -832,6 +832,9 @@ Voice:
 - Behavior change: :meth:`VoiceClient.move_to` raises :exc:`asyncio.TimeoutError` in time while
   the client has to wait until it may send, and then doesn't send its request. It took up to
   a minute longer, and the client was moved after that.
+- Return from ``channel.connect()`` in time, and from :meth:`VoiceClient.disconnect` at once, if
+  the client hasn't asked Discord to join yet. Both waited for the answer to a request to leave
+  that Discord ignores.
 
 Scheduled events:
 
