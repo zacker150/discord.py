@@ -838,6 +838,11 @@ Voice:
 - Come back to the right channel in a new gateway session if the last of several
   :meth:`VoiceClient.move_to` has failed and an earlier one still waits.
 - Show as speaking while playing if the client reconnects just before a frame is sent.
+- Stay in the channel of :meth:`VoiceClient.move_to` if the client reconnects just after asking
+  for it. It could go back to the old one. If Discord ignores the move, for example because the
+  channel is full, the client goes back after its timeout for connecting.
+- Join voice again after a new gateway session or a lost voice connection even if the client
+  always sends as much as it may. The join now waits in line with everything else.
 
 Scheduled events:
 

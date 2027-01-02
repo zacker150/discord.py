@@ -167,7 +167,7 @@ run DaveSession *.cfg
 | http-ratelimit | `run HttpReopen $(grep -l Openings *.cfg)`, `run LostReply $(grep -l Keyed *.cfg)`, `run HttpRatelimit $(grep -l Kinds $(grep -L -e Openings -e Keyed *.cfg))`, `run HttpBuckets $(grep -l Routes *.cfg)`, `run MergedRetry $(grep -l "Limiters =" *.cfg)`, `run TwoLimiters $(grep -L -e Kinds -e Routes -e "Limiters =" *.cfg)` |
 | webhook-ratelimit | `run WebhookReopen $(grep -l Others *.cfg)`, `run WebhookRatelimit $(grep -L Others *.cfg)` |
 | shard-supervisor | `run LoginSpacing $(grep -l Space *.cfg)`, `run ShardSupervisor $(grep -L Space *.cfg)` |
-| gateway-limiter | `run PresenceLimiter Presences*.cfg`, `run BackgroundSends Background*.cfg`, `run GatewayLimiter $(ls *.cfg | grep -v -e Presences -e Background)` |
+| gateway-limiter | `run PresenceLimiter Presences*.cfg`, `run BackgroundSends Background*.cfg`, `run Rejoin Rejoin*.cfg`, `run GatewayLimiter $(ls *.cfg | grep -v -e Presences -e Background -e Rejoin)` |
 | All others, with the fakes | One module: `run MODULE *.cfg` |
 
 All of them together take many hours. The longest run in the READMEs is `Passing31` of voice-client-api with 2 h 57 min.
@@ -213,7 +213,7 @@ table of the code that each step stands for, under "What is modeled".
 | `ui/view.py` | view-store |
 | `utils.py` | cached-edits, http-ratelimit, webhook-ratelimit |
 | `voice_client.py` | audio-player, dave-session, voice-client-api |
-| `voice_state.py` | dave-session, socket-reader, voice-client-api |
+| `voice_state.py` | dave-session, gateway-limiter, socket-reader, voice-client-api |
 | `webhook/async_.py` | cached-edits, interaction-response, view-store, webhook-ratelimit |
 | `webhook/sync.py` | cached-edits, webhook-ratelimit |
 

@@ -66,6 +66,35 @@ Liveness needs fairness: time goes on, tasks run, and `asyncio.Lock` serves in t
 | `WallClock` | Use `time.monotonic()`. |
 | `WindowEdge` | Remember when each of the last 110 messages went out. Wait until the oldest is 60 seconds old. |
 
+## A voice client that joins again
+
+`Rejoin.tla` extends the model by one more sender: a voice client that joins again, after a new gateway session or a lost voice
+connection. It was the only one that didn't wait in line. It looked every half a second whether there is room, so that the
+timeout of its join didn't run while the join waited, and so that no join went out that had become wrong meanwhile. If
+others send as much as they may, they take each free place at once, and it never sees one.
+
+Now it waits in line before there is a message (`reserve_send`). When its turn comes, it looks again whether it may join, and
+then the message goes out at once. The limiter counts that message from when it goes out, not from when its turn came.
+
+| Property | In plain words |
+| --- | --- |
+| `ItJoins` (liveness) | The client joins in the end, whatever the others send, once its guild stays. |
+| `JoinsInTime` | It doesn't join while the guild or the session is gone. |
+| `OthersGo` (liveness) | The others get their turn as well. |
+
+| Config | Rule | Result | Distinct states |
+| --- | --- | --- | --- |
+| `Rejoin.cfg` | in line, and counted from when it goes out | no error | 30,484 |
+| `RejoinLooks.cfg` | looks now and then, as at commit `42bdac57` | `ItJoins` fails | 5,672 |
+| `RejoinCountsEarly.cfg` | in line, but counted from when its turn came | `LimitHolds` fails | 9,969 |
+
+Run them like the others, with `Rejoin.tla` as the module. The limit is 2 messages in 4 ticks with 3 other senders. The
+client takes up to 2 ticks between its turn and its message.
+
+Severity: high for a call on a shard that is always busy. Only 110 messages a minute, one after the other without a pause,
+bring it about, for example a program that asks for members all the time. Any other call only comes back later than before
+if something was in line before it.
+
 ## Results
 
 Run from this directory, with `tla2tools.jar` from the TLA+ tools in it:

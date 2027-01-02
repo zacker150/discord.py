@@ -53,11 +53,14 @@ from typing import TYPE_CHECKING, Optional, Dict, List, Callable, Coroutine, Any
 from .enums import Enum
 from .utils import MISSING, _get_as_snowflake
 from .errors import ClientException, ConnectionClosed
+from .object import Object
 from .backoff import ExponentialBackoff
-from .gateway import DiscordVoiceWebSocket, before_write
+from .gateway import DiscordVoiceWebSocket, before_write, reserved_send
+from .gateway import time_limit  # type: ignore  # Only known to a type checker for Python 3.11 or later
 
 if TYPE_CHECKING:
     from . import abc
+    from .gateway import DiscordWebSocket
     from .guild import Guild
     from .user import ClientUser
     from .member import VoiceState
@@ -72,13 +75,6 @@ if TYPE_CHECKING:
     WebsocketHook = Optional[Callable[[DiscordVoiceWebSocket, Dict[str, Any]], Coroutine[Any, Any, Any]]]
     BinaryWebsocketHook = Optional[Callable[[DiscordVoiceWebSocket, int, int, bytes], Coroutine[Any, Any, Any]]]
     SocketReaderCallback = Callable[[bytes], Any]
-
-# asyncio.wait_for isn't safe to cancel before Python 3.12. It runs the coroutine in another task, which goes on
-# for a moment, and it can lose the cancellation.
-try:
-    from asyncio import timeout as time_limit  # type: ignore
-except ImportError:
-    from async_timeout import timeout as time_limit  # type: ignore  # Python 3.10, where aiohttp needs it too
 
 # After these close codes, Discord doesn't want us to reconnect, whether they end a connection or refuse a handshake.
 RATE_LIMITED = 4021
@@ -381,6 +377,8 @@ class VoiceConnectionState:
         self._requested_channel_id: Optional[int] = None
         # The move_to() calls that are still waiting and the channels that they want, the latest last.
         self._moves: Dict[object, int] = {}
+        # The one of them that our last join was for. If Discord ignores that join, the next one is for our own channel again.
+        self._followed: Optional[object] = None
         self._socket_reader = SocketReader(self)
         self._socket_reader.start()
 
@@ -1121,15 +1119,22 @@ class VoiceConnectionState:
         self._events.ask_to_join()
         self._out_of_voice = False
         self.state = ConnectionFlowState.set_guild_voice_state
-        channel = self.voice_client.channel
+        guild, channel = self.guild, self.voice_client.channel
+        move = list(self._moves)[-1] if self._moves else None
+        if move is not None and move is not self._followed:
+            # Our leave may have gone out after the request of a move_to() that still waits, and this join would undo that.
+            # But only once: Discord ignores it if the channel is full, and we would stay out of voice. If Discord has
+            # answered, that's our own channel by now.
+            channel = Object(self._moves[move])
 
         def written() -> None:
             self._asked_to_join = True
+            self._followed = move
 
         # If we send too much, it can take a minute until it goes out, and the timeout for connecting can come first.
         before_write.set(written)
         try:
-            await channel.guild.change_voice_state(channel=channel, self_deaf=self_deaf, self_mute=self_mute)
+            await guild.change_voice_state(channel=channel, self_deaf=self_deaf, self_mute=self_mute)
         except Exception:
             self._events.join_failed()
             raise
@@ -1145,17 +1150,36 @@ class VoiceConnectionState:
         return self.reconnect and not self._connecting and self._gateway_is_away()
 
     async def _wait_for_gateway(self) -> None:
-        """Wait until we can join. A join from before new_session() would be for the guild of the old session."""
+        """Wait until we can join, and what we send next goes out at once. A join from before new_session() would be for the
+        guild of the old session."""
         while not self._closed:
             if self._awaits_guild:
                 await self._wait_until(lambda: self._closed or not self._awaits_guild)
-            elif self._gateway_is_away() or self.voice_client._state._is_gateway_ratelimited(self.guild.id):
-                # Nothing tells us when it's back. If we send too much, a join has to wait. With many calls, that can be
-                # longer than the timeout for connecting, and trying again sends even more.
-                await asyncio.sleep(0.5)
-            else:
+            elif self._gateway_is_away():
+                await asyncio.sleep(0.5)  # Nothing tells us when it's back.
+            elif self._gateway().has_reserved_send():
                 return
+            else:
+                await self._wait_in_line()
         raise ClientException('Disconnected from voice while connecting.')
+
+    async def _wait_in_line(self) -> None:
+        """Wait for our turn among everything that the library sends, or until this gateway connection ends."""
+        # If we send too much, a join has to wait. With many calls, that can be longer than the timeout for connecting, and
+        # trying again sends even more. Looking now and then whether there is room isn't enough: others may always be faster.
+        ws = self._gateway()
+        turn = asyncio.create_task(ws.reserve_send())
+        try:
+            # The next connection has a limit of its own.
+            while not turn.done() and ws is self._gateway() and not self._gateway_is_away():
+                await asyncio.wait([turn], timeout=0.5)
+            if turn.done():
+                reserved_send.set(turn.result())
+        finally:
+            turn.cancel()
+
+    def _gateway(self) -> DiscordWebSocket:
+        return self.voice_client._state._get_websocket(self.guild.id)
 
     async def _voice_disconnect(self) -> None:
         _log.info(
