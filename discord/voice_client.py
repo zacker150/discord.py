@@ -514,7 +514,7 @@ class VoiceClient(VoiceProtocol):
         Moves you to a different voice channel.
 
         If this times out or is cancelled, the move can still happen if Discord already has
-        the request. Otherwise it is withdrawn, and you stay in the old channel.
+        the request. Otherwise it is withdrawn, and this call doesn't move you later.
 
         Parameters
         -----------

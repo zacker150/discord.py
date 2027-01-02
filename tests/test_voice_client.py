@@ -168,7 +168,7 @@ class Discord(Call):
         guild = {'id': self.place.guild, 'unavailable': True}
         self.client._connection.parse_ready({'user': payloads.user(self.place.user), 'guilds': [guild]})
 
-    def create(self, channels=(A, B)):
+    def create(self, channels=(A, B, 102)):
         """Discord sends the guild of the new session."""
         data = payloads.guild(
             self.place.guild,
@@ -1965,10 +1965,11 @@ async def test_the_endpoint_comes_later():
 @pytest.mark.parametrize('who', ['moderator', 'program'])
 @fake_clock
 async def test_a_channel_that_is_not_cached(who):
-    # As for a guild from Client.fetch_guild.
+    # As for a guild from Client.fetch_guild, which has neither channels nor a member count.
     async with Discord() as discord:
         vc = await discord.a.connect(timeout=5)
         del discord.guild._channels[B]
+        discord.guild._member_count = None
         if who == 'moderator':
             discord.move(B)
             await quiet(discord)
@@ -2768,6 +2769,65 @@ async def test_a_move_before_the_first_join_arrives(away):
         assert discord.served(vc) and discord.channel == B and discord.ops == [B]
 
 
+@pytest.mark.parametrize('state_first', [True, False])
+@fake_clock
+async def test_a_client_that_was_moved_during_the_handshake_has_nothing_to_send(state_first):
+    """So it doesn't wait for the send limit either. That wait could be longer than the timeout."""
+    async with Discord() as discord:
+        discord.place.state_first = state_first
+        discord.gates['handshake'].clear()
+        joining = asyncio.ensure_future(outcome(discord.a.connect(timeout=5)))
+        await soon(lambda: discord.links)
+        await quiet(discord)
+        vc = discord.registered
+        discord.hold = True
+        moving = asyncio.ensure_future(outcome(vc.move_to(discord.b, timeout=5)))
+        await settle()
+        discord.use_up_rate_limit(20)
+        await discord.deliver(2)
+        discord.gates['handshake'].set()
+        assert await joining is None and await moving is None
+        assert discord.served(vc) and discord.channel == B and discord.ops == [A, B]
+
+
+@pytest.mark.parametrize('first', [True, False], ids=['the first join', 'a reconnect'])
+@fake_clock
+async def test_a_move_gives_up_before_the_gateway_has_resumed(first):
+    """The gateway is open again, but a request has to wait until Discord has resumed the session."""
+    async with Discord() as discord:
+        moves = []
+
+        def resume_later():
+            discord.use_up_rate_limit(4)
+            discord._logged_in = False
+            asyncio.get_running_loop().call_later(3, setattr, discord, '_logged_in', True)
+
+        if first:
+            resume_later()
+            joining = asyncio.ensure_future(outcome(discord.a.connect(timeout=10)))
+            await asyncio.sleep(0)
+            moved = await outcome(discord.registered.move_to(discord.b, timeout=1))
+            assert await joining is None
+        else:
+            await discord.a.connect(timeout=10)
+            send = discord.voice_state
+
+            async def voice_state(guild_id, channel_id, *args):
+                await send(guild_id, channel_id, *args)
+                if channel_id is None and not moves:
+                    moves.append(asyncio.ensure_future(outcome(discord.registered.move_to(discord.b, timeout=1))))
+                    await asyncio.sleep(0)
+                    resume_later()
+
+            discord.voice_state = voice_state
+            discord.link.end(4006)
+            await soon(lambda: moves, 5)
+            await soon(lambda: discord.served(discord.registered), 20)
+            moved = await moves[0]
+        assert isinstance(moved, asyncio.TimeoutError)
+        assert discord.channel == A and B not in discord.ops
+
+
 @pytest.mark.parametrize('channel', ['the own channel', 'another channel'])
 @fake_clock
 async def test_a_withdrawn_move_does_not_hide_a_move_by_a_moderator(channel):
@@ -3064,6 +3124,112 @@ async def test_the_old_channel_is_gone_and_so_is_that_of_the_latest_move():
         assert discord.ops[sent:] == [B] and not moves[1].done()
         await vc.disconnect()
         await moves[1]
+
+
+@fake_clock
+async def test_the_old_channel_is_gone_at_the_send_limit():
+    """There is nothing to send, so the call ends at once."""
+    async with Discord() as discord:
+        await discord.a.connect(timeout=5)
+        await end_session(discord)
+        discord.ready()
+        discord.use_up_rate_limit()
+        discord.create(channels=[B])
+        await soon(lambda: discord.registered is None, 1)
+        assert discord.ops == [A]
+
+
+@pytest.mark.parametrize('logins', [1, 2])
+@fake_clock
+async def test_the_old_channel_is_gone_and_the_guild_becomes_unavailable(logins):
+    """Before the client has looked at the new guild. It still knows then that there is no channel to join."""
+    async with Discord() as discord:
+        vc = await discord.a.connect(timeout=5)
+        discord.full = True
+        moving = asyncio.ensure_future(outcome(vc.move_to(discord.b, timeout=4)))
+        await asyncio.sleep(0)
+        for _ in range(logins):
+            await settle()
+            await end_session(discord)
+            discord.ready()
+            discord.use_up_rate_limit(10)
+            discord.create(channels=[B])
+        discord.client._connection.parse_guild_delete({'id': discord.place.guild, 'unavailable': True})
+        await asyncio.sleep(1)
+        discord.create(channels=[B])
+        assert isinstance(await moving, asyncio.TimeoutError)
+        await soon(lambda: discord.registered is None, 20)
+        assert A not in discord.ops[1:]
+        await nothing_left(discord)
+
+
+@pytest.mark.parametrize('when', ['a new login', 'between the leave and the join'])
+@pytest.mark.parametrize('move', [False, True], ids=['', 'a move waits and gives up'])
+@fake_clock
+async def test_the_old_channel_is_deleted_while_the_join_waits(when, move):
+    """Discord ignores a join for it, and sends nothing that would end the call."""
+    async with Discord() as discord:
+        vc = await discord.a.connect(timeout=5)
+        calls, send = [], discord.voice_state
+
+        def wait_in_line():
+            discord.use_up_rate_limit(10)
+            if move:
+                calls.append(asyncio.ensure_future(outcome(vc.move_to(discord.b, timeout=3))))
+
+        async def voice_state(guild_id, channel_id, *args):
+            await send(guild_id, channel_id, *args)
+            if channel_id is None and not left.is_set():
+                left.set()
+                wait_in_line()
+
+        left = asyncio.Event()
+        if when == 'a new login':
+            await end_session(discord)
+            discord.ready()
+            wait_in_line()
+            discord.create()
+        else:
+            discord.voice_state = voice_state
+            discord.link.end(4006)
+            await left.wait()
+        await asyncio.sleep(1)
+        discord.client._connection.parse_channel_delete({'id': str(A), 'guild_id': discord.place.guild})
+        fill(discord, A)
+        await soon(lambda: discord.registered is None, 30)
+        assert not any(discord.ops[1:])
+        for call in calls:
+            assert isinstance(await call, asyncio.TimeoutError)
+        await nothing_left(discord)
+
+
+@fake_clock
+async def test_the_old_channel_is_gone_while_connect_waits():
+    """It ends as soon as the move has given up, not only after its timeout."""
+    async with Discord() as discord:
+        discord.full = True
+        joining = asyncio.ensure_future(outcome(discord.a.connect(timeout=60)))
+        await asyncio.sleep(1)
+        await end_session(discord)
+        moving = asyncio.ensure_future(outcome(discord.registered.move_to(discord.b, timeout=5)))
+        discord.ready()
+        sent = len(discord.ops)
+        discord.use_up_rate_limit(10)
+        discord.create(channels=[B])
+        await soon(joining.done, 15)
+        assert isinstance(joining.result(), ClientException) and isinstance(await moving, asyncio.TimeoutError)
+        assert len(discord.ops) == sent
+        await nothing_left(discord)
+
+
+@fake_clock
+async def test_connecting_to_a_channel_before_its_event():
+    """The program has just created it. Discord can answer that request before it sends the event."""
+    async with Discord() as discord:
+        discord.client._connection.parse_channel_delete({'id': str(A), 'guild_id': discord.place.guild})
+        assert discord.guild.get_channel(A) is None
+        vc = await discord.a.connect(timeout=5)
+        assert discord.served(vc) and discord.channel == A
 
 
 @pytest.mark.parametrize('end', ['there is room', 'the move gives up'])

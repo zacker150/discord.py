@@ -488,6 +488,7 @@ async def test_a_call_comes_back_without_the_guilds_intent(world):
     voice = await asyncio.wait_for(channel.connect(cls=VoiceClient), LIMIT)
     await world.new_session()
     await world.back(voice)
+    assert voice.channel is channel  # Discord hasn't sent anything better.
 
 
 @pytest.mark.asyncio
