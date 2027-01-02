@@ -214,7 +214,7 @@ because TLC stops at the first error.
 | `ViewLife` | `ViewLife` | no error | 53,466 | 23 s |
 | `NewEventLoop` | `ViewLife` | no error | 43,586 | 44 s |
 | `ModalStore` | `ModalStore` | no error | 2,690,096 | 52 min 49 s |
-| `MoreModals` | `ModalStore` | no error | 18,614,173 | 44 min 31 s |
+| `MoreModals` | `ModalStore` | no error | 3,111,232 | 2 min 11 s |
 | `ImportedModal` | `ModalStore` | no error | 3,220,904 | 35 min 19 s |
 | `ImportedModalWaits` | `ModalStore` | no error | 540,407 | 3 min 35 s |
 | `ImportedAndOwn` | `ModalStore` | no error | 9,144,619 | 22 min 8 s |
@@ -274,6 +274,11 @@ properties that no bug here violates. In the configs that pass, every action is 
 `OldMessages` never sends, because its only message exists from the start. `ModalStore` has no `wait()`; the other modal
 configs do. `ViewLife` has one event loop, and `NewEventLoop` has two. Submissions fail only in the
 two `FailedForms*` configs.
+
+`MoreModals` checks safety with one user and three ordinary modals. Any permutation of the three names preserves
+the initial states, the steps and the invariants. For example, renaming a modal in a pending request also renames
+it in the table, on the screen and in the waiter and handler records. TLC explores one representative per set of
+renamings. Users, imported modals and the special values keep their identities. The liveness runs use no symmetry.
 
 The bounds: every bug needs at most two views or modals, two messages, three requests and one failure. The configs `Deep`,
 `MoreViews`, `MoreModals` and `ImportedModal` go one step further and find nothing new.

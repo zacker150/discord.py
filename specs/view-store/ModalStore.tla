@@ -37,6 +37,11 @@ CONSTANTS
     Old         \* A form from before the bot started, or from another copy of the modal.
 
 Fix(b) == b \in Fixed
+
+\* MoreModals checks safety. Renaming ordinary modals throughout a state
+\* preserves every step and check. Leave imported modals and users fixed.
+ModalSymmetry == Permutations(Modals \ Imported)
+
 \* The entry "imported" belongs to a mistake: one entry for all users who got an imported modal.
 Entries == Users \cup {Anyone} \cup (IF Mutant = "OneEntry" THEN {"imported"} ELSE {})
 
