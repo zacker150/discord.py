@@ -6,14 +6,19 @@ Each section has the name of a bug in specs/help-command. Its tests fail without
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
+from types import SimpleNamespace
 from typing import Any, List, Optional, Tuple
 
 import discord
+from discord import app_commands
 from discord.ext import commands
 import pytest
 
 from fakes import payloads
+from fakes.clock import settle, wall
+from limits_application import BOT, Application, World
 
 GUILD, ONE, TWO = 10, 20, 21  # two channels, each with a user of its own
 
@@ -989,3 +994,223 @@ def test_cog_lists_the_help_commands_that_are_in_it(remove_all):
     if remove_all:
         old.cog = None
         assert listed(cog) == mine
+
+
+# HelpSpends: what help with a slash command does to cooldowns of app_commands. The cooldowns are in specs/command-concurrency
+
+
+class Lists(commands.MinimalHelpCommand):
+    """Help that only keeps what it listed, and what went wrong."""
+
+    async def send_bot_help(self, mapping, /):
+        listed = await self.filter_commands(self.context.bot.commands, sort=True)
+        self.context.bot.happened.append([command.name for command in listed])
+
+    async def on_help_command_error(self, ctx, error, /):
+        ctx.bot.happened.append(error)
+
+
+@contextlib.asynccontextmanager
+async def with_slash_commands(*cogs: commands.Cog, help_command: Optional[commands.HelpCommand] = None):
+    """A connected bot whose slash command `manual` sends help. `happened` has what the bot did."""
+
+    class SlashBot(commands.Bot):
+        async def on_command_error(self, ctx, error):
+            self.happened.append(type(error.__cause__))
+
+    bot: Any = SlashBot(**BOT)
+    bot.happened = []
+    bot.help_command = help_command or Lists(command_attrs={'hidden': True})
+
+    @bot.hybrid_command()
+    async def manual(ctx):
+        await ctx.send_help()
+
+    for cog in cogs:
+        await bot.add_cog(cog)
+    world = World()
+    bot.app = app = Application(bot, 900, world)
+    with wall(world.local):
+        async with app.connected(memory=True):
+            yield bot
+
+
+async def slash(bot: Any, name: str, **kwargs: Any) -> None:
+    bot.app.register()
+    bot.app.slash(name, 1, **kwargs)
+    await settle()
+
+
+def add_ping(bot: Any, limit: Any) -> None:
+    @bot.hybrid_command()
+    @limit
+    async def ping(ctx):
+        bot.happened.append('pong')
+
+
+@pytest.mark.parametrize('dynamic', [False, True])
+@pytest.mark.asyncio
+async def test_help_does_not_use_up_a_slash_cooldown(dynamic):
+    asked = []
+
+    def factory(interaction):
+        asked.append(interaction)
+        return app_commands.Cooldown(1, 60)
+
+    async with with_slash_commands() as bot:
+        limit = app_commands.checks.dynamic_cooldown(factory) if dynamic else app_commands.checks.cooldown(1, 60)
+        add_ping(bot, limit)
+        for name in ('manual', 'manual', 'ping', 'manual', 'ping'):
+            await slash(bot, name)
+        # A command is listed during its cooldown too, as text commands are
+        listed = ['manual', 'ping']
+        assert bot.happened == [listed, listed, 'pong', listed, app_commands.CommandOnCooldown]
+        assert len(asked) == dynamic
+        await slash(bot, 'ping', at=60)
+        assert bot.happened[-1] == 'pong'
+
+
+@pytest.mark.asyncio
+async def test_help_does_not_use_up_its_own_slash_cooldown():
+    class Manual(commands.Cog):
+        @commands.hybrid_command()
+        @app_commands.checks.cooldown(2, 60)
+        async def guide(self, ctx):
+            await ctx.send_help()
+
+    async with with_slash_commands(Manual()) as bot:
+        for _ in range(3):
+            await slash(bot, 'guide')
+        listed = ['guide', 'manual']
+        assert bot.happened == [listed, listed, app_commands.CommandOnCooldown]
+
+
+@pytest.mark.asyncio
+async def test_help_leaves_out_slash_commands_that_the_user_may_not_use():
+    """It failed if a check of app_commands refused the user for any command."""
+    async with with_slash_commands() as bot:
+        add_ping(bot, app_commands.checks.has_permissions(administrator=True))
+        await slash(bot, 'manual')
+        assert bot.happened == [['manual']]
+
+
+@pytest.mark.asyncio
+async def test_commands_that_are_used_while_help_waits_have_their_cooldown():
+    """Only the checks that help runs leave cooldowns alone, not those of other tasks."""
+    gate = Gate()
+
+    async with with_slash_commands() as bot:
+        add_ping(bot, app_commands.checks.cooldown(1, 60))
+
+        @bot.hybrid_command()
+        @app_commands.check(lambda interaction: gate(SimpleNamespace(channel=SimpleNamespace(id=ONE))))
+        async def slow(ctx): ...
+
+        await slash(bot, 'manual')
+        assert gate.reached.is_set() and bot.happened == []
+        await slash(bot, 'ping')
+        await slash(bot, 'ping')
+        gate.opened.set()
+        await settle()
+        assert bot.happened == ['pong', app_commands.CommandOnCooldown, ['manual', 'ping', 'slow']]
+
+
+@pytest.mark.asyncio
+async def test_cooldowns_count_again_after_help_in_the_same_task():
+    async with with_slash_commands() as bot:
+        add_ping(bot, app_commands.checks.cooldown(1, 60))
+
+        @bot.hybrid_command()
+        async def both(ctx):
+            await ctx.send_help()
+            ping = bot.get_command('ping')
+            bot.happened.append(await ping.can_run(ctx))
+            await ping.can_run(ctx)
+
+        await slash(bot, 'both')
+        assert bot.happened == [['both', 'manual', 'ping'], True, app_commands.CommandOnCooldown]
+
+
+@pytest.mark.parametrize('how', ['create_task', 'dispatch'])
+@pytest.mark.asyncio
+async def test_cooldowns_count_in_tasks_that_a_check_starts(how):
+    """Such a task has a copy of the context variables, and can use commands long after help is over."""
+    go, started = asyncio.Event(), []
+
+    async with with_slash_commands() as bot:
+        add_ping(bot, app_commands.checks.cooldown(1, 60))
+
+        @bot.listen()
+        async def on_seen(ctx):
+            await go.wait()
+            bot.happened.append(await bot.get_command('ping').can_run(ctx))
+            with pytest.raises(app_commands.CommandOnCooldown):
+                await bot.get_command('ping').can_run(ctx)
+            bot.happened.append('refused')
+
+        async def check(interaction):
+            if how == 'dispatch':
+                bot.dispatch('seen', interaction._baton)
+            else:
+                started.append(asyncio.create_task(on_seen(interaction._baton)))
+            return True
+
+        @bot.hybrid_command()
+        @app_commands.check(check)
+        async def slow(ctx): ...
+
+        await slash(bot, 'manual')
+        listed = ['manual', 'ping', 'slow']
+        assert bot.happened == [listed]
+        go.set()
+        await settle()
+        assert bot.happened == [listed, True, 'refused']
+
+
+@pytest.mark.asyncio
+async def test_cooldowns_count_in_tasks_that_a_check_waits_for():
+    """They are tasks of their own, like those that go on. What the check does itself counts nothing."""
+    async with with_slash_commands() as bot:
+        add_ping(bot, app_commands.checks.cooldown(1, 60))
+
+        @bot.hybrid_command()
+        @app_commands.check(lambda interaction: looks(interaction._baton))
+        async def slow(ctx): ...
+
+        async def looks(ctx):
+            ping = bot.get_command('ping')
+            # Waiting for a thread is still the same task
+            await asyncio.to_thread(str)
+            bot.happened.append([await ping.can_run(ctx), await ping.can_run(ctx)])
+            first, second = await asyncio.gather(ping.can_run(ctx), ping.can_run(ctx), return_exceptions=True)
+            bot.happened.append([first, type(second)])
+            bot.happened.append(await ping.can_run(ctx))
+            return True
+
+        await slash(bot, 'manual')
+        listed = ['manual', 'ping', 'slow']
+        assert bot.happened == [[True, True], [True, app_commands.CommandOnCooldown], True, listed]
+
+
+@pytest.mark.asyncio
+async def test_help_fails_if_a_check_is_broken():
+    """Only a refusal leaves a command out of the list. Nobody would notice the error otherwise."""
+    async with with_slash_commands() as bot:
+
+        @app_commands.check
+        def broken(interaction):
+            raise LookupError
+
+        add_ping(bot, broken)
+        await slash(bot, 'manual')
+        [error] = bot.happened
+        assert isinstance(error, commands.CommandInvokeError) and isinstance(error.original, LookupError)
+
+
+@pytest.mark.asyncio
+async def test_help_lists_text_commands_during_their_cooldown():
+    async with with_slash_commands() as bot:
+        add_ping(bot, commands.cooldown(1, 60, commands.BucketType.user))
+        await slash(bot, 'ping')
+        await slash(bot, 'manual')
+        assert bot.happened == ['pong', ['manual', 'ping']]

@@ -46,6 +46,8 @@ from typing import (
 )
 
 import discord.utils
+from discord.app_commands import AppCommandError
+from discord.app_commands.checks import _ignore_cooldowns
 
 from .core import Group, Command, get_signature_parameters
 from .errors import CommandError
@@ -698,7 +700,7 @@ class HelpCommand:
         Returns a filtered list of commands and optionally sorts them.
 
         This takes into account the :attr:`verify_checks` and :attr:`show_hidden`
-        attributes.
+        attributes. Cooldowns don't matter, and this doesn't use them up.
 
         .. versionchanged:: 2.0
 
@@ -737,9 +739,11 @@ class HelpCommand:
 
         # if we're here then we need to check every command if it can run
         async def predicate(cmd: Command[Any, ..., Any]) -> bool:
+            # With a slash command, the checks are also those of app_commands. Cooldowns are among them, unlike in ext.commands
             try:
-                return await cmd.can_run(self.context)
-            except CommandError:
+                with _ignore_cooldowns():
+                    return await cmd.can_run(self.context)
+            except (CommandError, AppCommandError):
                 return False
 
         ret = []
