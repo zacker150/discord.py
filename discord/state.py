@@ -615,15 +615,20 @@ class ConnectionState(Generic[ClientT]):
             coro = voice._on_new_session(guild_id, guild)
             asyncio.create_task(logging_coroutine(coro, info='Voice Protocol new session handler'))
 
+    def _end_voice_client(self, guild_id: int) -> None:
+        """The bot was removed from the guild."""
+        voice = self._get_voice_client(guild_id)
+        if voice is not None:
+            # It may be between two sessions, or reconnecting. Nothing else would tell it.
+            self._lose_voice_client(guild_id, voice)
+            self._restore_voice_client(guild_id, None)
+
     def _is_gateway_away(self, guild_id: int) -> bool:
         ws = self._get_websocket(guild_id)
         return ws is None or not ws.open or not ws._logged_in
 
     def _is_gateway_session(self, guild_id: int, session_id: Optional[str]) -> bool:
         return self._get_websocket(guild_id).session_id == session_id
-
-    def _is_gateway_ratelimited(self, guild_id: int) -> bool:
-        return self._get_websocket(guild_id).is_ratelimited()
 
     def _forget_voice_client(self, voice: VoiceProtocol) -> None:
         # Not by its channel, which may be unknown by now. Another client may have taken its place, and stays.
@@ -1739,6 +1744,8 @@ class ConnectionState(Generic[ClientT]):
     def parse_guild_delete(self, data: gw.GuildDeleteEvent) -> None:
         guild = self._get_guild(int(data['id']))
         if guild is None:
+            if not data.get('unavailable', False):
+                self._end_voice_client(int(data['id']))
             _log.debug('GUILD_DELETE referencing an unknown guild ID: %s. Discarding.', data['id'])
             return
 
@@ -1764,11 +1771,7 @@ class ConnectionState(Generic[ClientT]):
         for request in self._get_chunk_requests(guild.id):
             self._end_chunk_request(request)
 
-        voice = self._get_voice_client(guild.id)
-        if voice is not None:
-            # It may be between two sessions, or reconnecting. Nothing else would tell it.
-            self._lose_voice_client(guild.id, voice)
-            self._restore_voice_client(guild.id, None)
+        self._end_voice_client(guild.id)
         self.dispatch('guild_remove', guild)
 
     def parse_guild_ban_add(self, data: gw.GuildBanAddEvent) -> None:
@@ -2086,18 +2089,20 @@ class ConnectionState(Generic[ClientT]):
         self.dispatch('raw_app_command_permissions_update', raw)
 
     def parse_voice_state_update(self, data: gw.VoiceStateUpdateEvent) -> None:
-        guild = self._get_guild(utils._get_as_snowflake(data, 'guild_id'))
+        guild_id = utils._get_as_snowflake(data, 'guild_id')
+        guild = self._get_guild(guild_id)
         channel_id = utils._get_as_snowflake(data, 'channel_id')
         flags = self.member_cache_flags
         # self.user is *always* cached when this is called
         self_id = self.user.id  # type: ignore
-        if guild is not None:
-            if int(data['user_id']) == self_id:
-                voice = self._get_voice_client(guild.id)
-                if voice is not None:
-                    coro = voice.on_voice_state_update(data)
-                    asyncio.create_task(logging_coroutine(coro, info='Voice Protocol voice state update handler'))
+        if int(data['user_id']) == self_id:
+            # Client.clear() can have emptied the cache, and the call goes on
+            voice = self._get_voice_client(guild_id)
+            if voice is not None:
+                coro = voice.on_voice_state_update(data)
+                asyncio.create_task(logging_coroutine(coro, info='Voice Protocol voice state update handler'))
 
+        if guild is not None:
             member, before, after = guild._update_voice_state(data, channel_id)  # type: ignore
             if member is not None:
                 if flags.voice:

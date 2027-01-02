@@ -18,6 +18,7 @@ from discord.voice_client import VoiceClient
 from discord.voice_state import ConnectionFlowState
 
 from audio_rig import HANG, PATIENCE, PCM_FRAME, Encoder, GatedEvent, Source, WatchedLock, given, rig, until
+from fakes import clock as fake_clocks
 from fakes.voice import READY
 
 
@@ -918,6 +919,42 @@ def test_speaking_is_on_after_a_reconnect_during_a_slow_read(rig, read):
     source.let_go()
     given(rig.is_sending(player))
     assert rig.speaking == 'voice', 'audio is sent on a connection that was never told we speak'
+
+
+@pytest.mark.parametrize('before', ['a frame', 'the first frame after another reconnect'])
+def test_speaking_is_on_after_a_reconnect_that_begins_just_before(rig, before):
+    """A new websocket is there before its handshake, which ends by saying that the bot isn't speaking."""
+    player = rig.play(Source())
+    given(until(lambda: rig.sent) and rig.speaking == 'voice')
+    if before != 'a frame':
+        rig.lose_connection()
+        given(until(rig.waits_for_connection))
+    real, armed = rig.vc.is_connected, [True]
+    ready = rig.call.gates[READY]
+
+    async def open_the_next():
+        old = rig.vc.ws
+        rig.gate.set()
+        await fake_clocks.until(lambda: rig.vc.ws is not old)
+
+    def is_connected():
+        connected = real()
+        if connected and armed and threading.current_thread() is player:
+            armed.clear()
+            # All of this right after the player saw that it is connected.
+            rig.loop.call_soon_threadsafe(ready.clear)
+            rig.lose_connection()
+            rig.run(open_the_next())
+        return connected
+
+    rig.vc.is_connected = is_connected
+    if before != 'a frame':
+        rig.connect()
+    given(until(lambda: not armed))
+    given(until(rig.waits_for_connection))
+    rig.loop.call_soon_threadsafe(ready.set)
+    assert rig.is_sending(player)
+    assert rig.speaking == 'voice', 'audio is sent, but the bot shows as not speaking'
 
 
 @pytest.mark.parametrize('call', ['pause', 'stop'])

@@ -11,7 +11,9 @@ import random
 
 import pytest
 
-from discord.gateway import GatewayRatelimiter
+import discord
+from discord.gateway import DiscordWebSocket, GatewayRatelimiter, reserved_send
+from fakes import payloads
 from fakes.clock import fake_clock
 from state_world import World
 
@@ -124,6 +126,130 @@ async def test_a_timer_that_ends_early_lets_no_message_through(monkeypatch):
     monkeypatch.setattr(asyncio, 'sleep', lambda delay: sleep(delay - next(early, 0)))
     await limiter.block()
     assert loop.time() == pytest.approx(60)
+
+
+class Sender(DiscordWebSocket):
+    def __init__(self, count, per):
+        self._rate_limiter = GatewayRatelimiter(count, per)
+
+
+@pytest.mark.parametrize('seed', range(200))
+def test_reserved_messages_keep_the_limit(seed):
+    """Some wait in line before there is a message, and use their turn later or not at all."""
+    rng = random.Random(seed)
+    count, per = rng.randint(1, 5), 60.0
+
+    @fake_clock
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        ws = Sender(count, per)
+        out = []
+
+        async def send(asked, holds, drops):
+            await asyncio.sleep(asked)
+            if holds is not None:
+                reserved_send.set(await ws.reserve_send())
+                await asyncio.sleep(holds)
+                if drops:
+                    return
+            before = loop.time()
+            await ws._wait_to_send('')
+            out.append(loop.time())
+            if holds is not None and holds < per:
+                assert loop.time() == before  # It has waited already
+            assert not ws.has_reserved_send()
+
+        await asyncio.gather(
+            *(
+                send(
+                    rng.random() * per * 4,
+                    rng.choice([None, 0.0, rng.random() * per, rng.random() * per * 3]),
+                    rng.random() < 0.2,
+                )
+                for _ in range(rng.randint(1, 30))
+            )
+        )
+        return out
+
+    times = scenario()
+    assert times == sorted(times)
+    assert all(later - first > per - 1e-6 for first, later in zip(times, times[count:]))
+
+
+@fake_clock
+async def test_a_reserved_message_is_for_one_connection_and_goes_out_once():
+    ws, other = Sender(2, 60.0), Sender(1, 60.0)
+    loop = asyncio.get_running_loop()
+    await other._wait_to_send('')
+    reserved_send.set(await ws.reserve_send())
+    assert ws.has_reserved_send() and not other.has_reserved_send()
+
+    async def copy_of_the_context():
+        await ws._wait_to_send('')
+        return loop.time()
+
+    first, second = asyncio.create_task(copy_of_the_context()), asyncio.create_task(copy_of_the_context())
+    await asyncio.sleep(1)
+    assert not ws.has_reserved_send()
+    await asyncio.create_task(copy_of_the_context())
+    assert [await first, await second, loop.time()] == pytest.approx([0, 0, 60])
+
+
+@fake_clock
+async def test_a_task_that_gives_up_its_turn_holds_nobody_up():
+    ws = Sender(1, 60.0)
+    await ws._wait_to_send('')
+    gives_up = asyncio.create_task(ws.reserve_send())
+    await asyncio.sleep(1)
+    next_one = asyncio.create_task(ws._wait_to_send(''))
+    await asyncio.sleep(1)
+    gives_up.cancel()
+    await next_one
+    assert asyncio.get_running_loop().time() == pytest.approx(60)
+
+
+@pytest.mark.parametrize('shards', [None, 1])
+@fake_clock
+async def test_a_call_that_joins_again_gets_its_turn(shards):
+    """Another task of the program uses the limit up, without a pause, for ten minutes."""
+    pytest.importorskip('nacl')
+    channels = [payloads.channel(20, type=2, bitrate=64000, user_limit=0)]
+    async with World(1, shards=shards) as w:
+        loop = asyncio.get_running_loop()
+        joins = []  # (when, whether it's a join). Discord answers none.
+
+        def voice(data):
+            joins.append((loop.time(), data['channel_id'] is not None))
+            return []
+
+        w.gateway.voice = voice
+        await w.log_in(channels=channels)
+        client = discord.VoiceClient(w.client, w.client.get_channel(20))
+        w.state._add_voice_client(1, client)
+        client._connection._deadline = None  # As after connect()
+        await w.new_session()
+        await asyncio.sleep(61)
+
+        async def load():
+            while True:
+                await w.ws().request_chunks(1, user_ids=[1], limit=0)
+
+        traffic = [asyncio.create_task(load()) for _ in range(3)]
+        await asyncio.sleep(1.3)  # Something that looks every half a second never does so in the moment that there is room.
+        assert w.ws().is_ratelimited()
+        await w.up(1, channels=channels)
+        back = loop.time()
+        await asyncio.sleep(600)
+        for task in traffic:
+            task.cancel()
+        await asyncio.gather(*traffic, return_exceptions=True)
+        assert joins[0][0] - back < 61 and not w.gateway.violations
+        # Its timeout starts when the join goes out, and a leave follows only then. Each has to wait in line.
+        assert [joined for _, joined in joins] == [True, False] * (len(joins) // 2) + [True] * (len(joins) % 2)
+        assert len(joins) > 6
+        for (start, joined), (end, _) in zip(joins, joins[1:]):
+            assert end - start >= 30 - 1e-6 if joined else end - start < 61
+        await client.disconnect()
 
 
 @pytest.mark.parametrize('shards', [None, 1])
