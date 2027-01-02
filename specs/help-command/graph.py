@@ -38,15 +38,25 @@ LIBRARY: List[str] = [
     'SendCancel',
     'OnlyOwnCommand',
     'OwnListing',
+    'LoggedCog',
+    'OldName',
 ]
 ALL = '{"prefix", "send", "direct", "again"}'
-TWO = {'Uses': '{1, 2}', 'Limit': 'FALSE', 'Cogs': '{1}', 'MaxMoves': '0', 'MaxFaults': '0'}
+TWO = {'Uses': '{1, 2}', 'Limit': 'FALSE', 'Cogs': '{1}', 'Hearing': '{{1}}', 'MaxMoves': '0', 'MaxFaults': '0'}
 # Too big for the repository. The script makes them with --big
 BIG: Dict[str, Dict[str, str]] = {'moves': {**TWO, 'Kinds': '{"prefix"}', 'MaxMoves': '1'}}
 GRAPHS: Dict[str, Dict[str, str]] = {
     'kinds': {**TWO, 'Kinds': ALL},
-    'faults': {**TWO, 'Kinds': '{"prefix"}', 'Cogs': '{}', 'MaxFaults': '1', 'Limit': 'TRUE'},
-    'alone': {'Uses': '{1}', 'Kinds': ALL, 'Cogs': '{1, 2}', 'MaxMoves': '2', 'MaxFaults': '1', 'Limit': 'TRUE'},
+    'faults': {**TWO, 'Kinds': '{"prefix"}', 'Cogs': '{}', 'Hearing': '{{}}', 'MaxFaults': '1', 'Limit': 'TRUE'},
+    'alone': {
+        'Uses': '{1}',
+        'Kinds': ALL,
+        'Cogs': '{1, 2}',
+        'Hearing': '{{}, {1}, {1, 2}}',
+        'MaxMoves': '2',
+        'MaxFaults': '1',
+        'Limit': 'TRUE',
+    },
     'same-name': {'NameOf': 'SameName', 'MaxCalls': '4'},
     'other-name': {'NameOf': 'OtherName', 'MaxCalls': '4'},
 }
@@ -112,13 +122,13 @@ def read(name: str, out: str) -> str:
     lines = [parts(line.replace('\\"', '"')) for line in sorted(set(re.findall(r'^"(<<.*>>)"\r?$', out, re.M)))]
     for kind, place, *rest in lines:
         if kind == '"init"':
-            initial.add((state(place, rest[1]), rest[0] == 'TRUE'))
+            initial.add((state(place, rest[1]), rest[0]))
         else:
             steps.setdefault(state(place), set()).add((*parse(rest[0]), state(rest[1], rest[2])))
     labels = sorted({(who, what) for each in steps.values() for who, what, _ in each}, key=str)
     graph = {
         'labels': labels,
-        'initial': sorted(initial),
+        'initial': sorted((number, parse(how)) for number, how in initial),
         'states': [view[number] for number in range(len(places))],
         'steps': [
             sorted((labels.index((who, what)), to) for who, what, to in steps.get(number, ()))

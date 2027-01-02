@@ -40,7 +40,9 @@ A cooldown is measured with the time a message was *sent*, by Discord's clock. M
 order, because checks, converters and `wait=True` take time. The model has the clock, a local clock that may be ahead,
 messages with their time, and the cache of buckets. For `dynamic_cooldown`, the function can give each message another
 length, or `None` for no cooldown. The model also has `is_on_cooldown`, `get_cooldown_retry_after` and `reset_cooldown`,
-which clean up the cache at that commit.
+which clean up the cache at that commit. In three configs (`Asks`) a message can also ask for help: the help command runs the
+checks of each command to see which ones it may list, and a cooldown of `app_commands` is a check. In three others
+(`Rebuilds`) the command is hybrid, and gets a new slash half at any time.
 
 Both models have several instances of a cog, for example one in each of two bots. Each has its own copy of the command.
 
@@ -62,6 +64,7 @@ These are about what users see. They look at who runs, waits, is accepted and is
 | `CooldownRespected` | While a cooldown window runs, at most `rate` uses are accepted. |
 | `RefusedForAReason` | A message is refused only if `rate` uses were accepted in the window that covers it, and `retry_after` is the time to the end of that window. |
 | `FactoryDecides` | The function of `dynamic_cooldown` is asked for the length of each new window, and not while one runs. |
+| `HelpListsIt` | Help lists a command to everybody who asks, also during its cooldown. That is how text commands are listed. |
 | `QueriesAnswered` | `is_on_cooldown` and `get_cooldown_retry_after` say whether, and how long, a message of any time up to now would be refused. |
 | `EveryMessageDecided` | Liveness: every message is accepted, refused or aborted. |
 
@@ -94,7 +97,8 @@ user so far. A decision that no window explains is wrong. There is one exception
 
 ## Bugs
 
-Commit `6a4a72e4` has these bugs. Places and line numbers are those of that commit.
+Commit `6a4a72e4` has these bugs. Places and line numbers are those of that commit. Only `RebuiltHalf` came later, with the fix
+of `SharedLimiter`, and its lines are those of commit `42bdac57`.
 
 | Name | What happens | Where (in `discord/`) | Trigger | Property | Config |
 | --- | --- | --- | --- | --- | --- |
@@ -114,6 +118,8 @@ Commit `6a4a72e4` has these bugs. Places and line numbers are those of that comm
 | `OwnRelease` | User code that gives the slot back itself, in an override of `prepare`, the callback or an error handler, gives back that of somebody else, because the library releases again. So does an error handler that releases after a refusal or a failed check, when there is no slot to give back. | `ext/commands/core.py:209`, `ext/commands/hybrid.py:531` | A limit of at least 2, or somebody who gets the slot in between. | `LimitRespected` | `OwnRelease.cfg` |
 | `AfterHookSkipped` | If the callback of a slash invocation fails or is cancelled, the `after_invoke` hooks never run, and the error handler runs while the slot is still held. So what the hook cleans up, such as a database connection, stays open. The docs of `Bot.after_invoke` say that it is always called, whether the callback raises or not. | `ext/commands/hybrid.py:534` | A hybrid command used as a slash command. Text invocations run the hooks. | `HandlerComesLast` | `AfterHookSkipped.cfg` |
 | `CancelledWaiterLeaks` | Cancelled waiters leave things behind: an entry that nobody uses stays in the mapping until the key is used again, and their futures stay in the queue until the next release. | `ext/commands/cooldowns.py:267`, `cooldowns.py:222` | `wait=True`. For the entry: a waiter is cancelled after it was woken and before it runs, and all others in the queue are cancelled too. For the futures: any waiter is cancelled. | `NoIdleEntry`, `NoDeadFutures` | `CancelledWaiterLeaks.cfg`, `CancelledFuturesStay.cfg` |
+| `HelpSpends` | Asking for help uses up the cooldown of every listed command. The user's first real use is refused if the listed command and the one that answers with help are in the same cog, or both in none. While a cooldown runs, a second help fails, whatever cogs they are in. | `app_commands/checks.py:403`, `ext/commands/help.py:682` | A slash command answers with `Context.send_help`, and a hybrid command has an `app_commands.checks` cooldown. | `RefusedForAReason`, `HelpListsIt` | `HelpSpends.cfg`, `HelpFails.cfg` |
+| `RebuiltHalf` | A new slash half of a hybrid command forgets the cooldowns of its cog. All new halves of the command, also those in other instances of the cog, share the cache of the decorator instead. | `ext/commands/hybrid.py:688`, `hybrid.py:877`, `app_commands/checks.py:387` | `Command.update(with_app_command=False)` and then `True`, or a new `fallback` for a group, on a command with an `app_commands.checks` cooldown. | `CooldownRespected`, `RefusedForAReason` | `RebuiltForgets.cfg`, `RebuiltShares.cfg` |
 
 ### Is `SharedLimiter` deliberate?
 
@@ -196,6 +202,12 @@ This is what each name in `Fixed` stands for.
 - `ExpiryBoundary`: `>=` instead of `>` in all three comparisons, and `if retry_after is not None:`.
 - `StaleBucket` and `FactoryRace`: after `key` and again after the factory, use an entry only if it exists and is not
   expired. If the factory returned `None`, there is no cooldown, whatever the cache has.
+- `HelpSpends`: while `HelpCommand.filter_commands` runs the checks, a context variable tells the cooldown checks to let
+  everybody through. So they ask no `key` or factory function either. The variable has the task that help runs in, since
+  tasks that a check starts get a copy of it. A check of `app_commands` that refuses the user for another reason leaves the
+  command out of the list.
+- `RebuiltHalf`: whatever sets the cog of a slash half also sets where its cooldowns are. The cooldowns of a cog that is used
+  again go on, since both halves have the same decorator.
 
 Five simpler fixes are wrong:
 
@@ -234,9 +246,15 @@ commands share on purpose.
 - A message sent exactly at the end of a cooldown is accepted, once per `rate`.
 - If the callback of a slash invocation fails, its `after_invoke` hooks run, and its error handler runs after them and
   without the slot. So the next use can begin while the error handler still runs, as for text.
+- Help that a slash command sends lists a command although its `app_commands.checks` cooldown runs.
 
 ### Known limits
 
+- `Command.can_run` of a hybrid command uses up the cooldown of its slash command if code calls it with the `Context` of a
+  slash command. Only `HelpCommand.filter_commands` leaves it alone.
+- If a check starts tasks while help asks it, cooldowns count in these tasks, as in `6a4a72e4`. This is also true if it waits
+  for them, for example with `asyncio.gather(ping.can_run(ctx), ...)`, and for `asyncio.wait_for` before Python 3.12. Such a
+  task can go on after help, and use commands.
 - In a command that is limited itself, `release(ctx)` gives back the slot of that command, or does nothing if it is given
   back already. To free a slot of the same limiter that another message acquired, call it with that message.
 - An override of `prepare` that acquires a slot itself and also calls `super().prepare` in a task that outlives the
@@ -310,8 +328,9 @@ commands share on purpose.
 Each bug config leaves out only the fix for that bug, and fixes that hide it. `DeletedWhileWoken.cfg` also leaves out
 `WaiterStarves`, because handing the slot over fixes both. `UpdateHangs.cfg` also leaves out `ExtraRelease`, whose fix
 remembers the limiter; `UpdateEnds.cfg` is the same with that fix, for text commands. `LastGoesBack.cfg` also leaves out
-`KeptAlive`, whose fix does not look at the last use. `DelayedUse.cfg` has every fix, and a stricter promise. The seven
-configs with every fix check all properties above, also those about liveness.
+`KeptAlive`, whose fix does not look at the last use. `DelayedUse.cfg` has every fix, and a stricter promise. The nine
+configs with every fix check all properties above, also those about liveness. Only those with `Asks` name `HelpSpends`, since
+nobody asks for help in the others, and only those with `Rebuilds` name `RebuiltHalf`.
 
 State counts of failing configs vary a little between runs, because TLC stops at the first violation that a worker finds.
 Times are TLC's own, with 4 workers on a busy PC.
@@ -325,6 +344,8 @@ Times are TLC's own, with 4 workers on a busy PC.
 | `CooldownRateTwo.cfg` | 4 messages, 1 instance, `rate` 2, otherwise the same | no error | 131,458 | 3 min 22 s |
 | `CooldownDynamic.cfg` | 3 messages, 1 instance, `rate` 1, the factory returns `None`, 1 or 3 ticks | no error | 417,768 | 8 min 23 s |
 | `CooldownKeys.cfg` | 3 messages, 1 instance, 2 keys, `rate` 1, local clock 3 ticks ahead, both APIs | no error | 92,330 | 3 min 6 s |
+| `CooldownHelp.cfg` | 3 messages, each a use or a question for help, 1 instance, `rate` 1 and 2, both APIs | no error | 54,510 | 31 s |
+| `CooldownRebuilt.cfg` | 3 messages, 2 instances that can get a new slash half, `rate` 1 and 2, `app_commands` only | no error | 632,728 | 22 min 5 s |
 | `UpdateEnds.cfg` | 2 tasks, 2 keys, `wait=True`, text only, only `UpdateDropsLimiter` not fixed | no error | 778 | 3 s |
 | `AsWritten.cfg` | 3 tasks, 1 instance, 2 keys, nothing fixed | fails (first found: `SlotsAccounted`) | 204 | 3 s |
 | `DeletedWhileWoken.cfg` | 3 tasks, 2 keys | fails `LimitRespected` | 5,955 | 4 s |
@@ -355,6 +376,10 @@ Times are TLC's own, with 4 workers on a busy PC.
 | `UpdateDropsCooldown.cfg` | 3 messages, 2 instances | fails `CooldownRespected` | 2,359 | 3 s |
 | `QueryClock.cfg` | 3 messages, 2 instances, local clock 3 ticks ahead | fails `CooldownRespected` | 3,186 | 8 s |
 | `SharedCooldown.cfg` | 3 messages, 2 instances | fails `RefusedForAReason` | 912 | 5 s |
+| `HelpSpends.cfg` | like `CooldownHelp.cfg` | fails `RefusedForAReason` | 10,894 | 7 s |
+| `HelpFails.cfg` | like `CooldownHelp.cfg` | fails `HelpListsIt` | 12,057 | 6 s |
+| `RebuiltForgets.cfg` | like `CooldownRebuilt.cfg` | fails `CooldownRespected` | 57,643 | 10 s |
+| `RebuiltShares.cfg` | like `CooldownRebuilt.cfg` | fails `RefusedForAReason` | 92,042 | 12 s |
 | `DelayedUse.cfg` | 3 messages, 2 keys, `app_commands` only, everything fixed, a window counts for every message sent in it | fails `CooldownRespected` | 21,808 | 7 s |
 
 ### Commands
@@ -405,6 +430,9 @@ python walk.py full "java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC"    # th
   another one begin. A local clock that is 3 ticks ahead makes every bucket look expired after a query.
 
 ## Does the library do what the models do?
+
+Questions for help are not in these graphs. `tests/test_ext_commands_help.py` has tests for them. New slash halves are not
+steps in them either, since they may change nothing. One of the walks below builds a new half in every state.
 
 TLC only checks the models. `walk.py` checks the step from there to the Python code, within the bounds of the configs that
 have every fix. It reads the graph of all states and steps from TLC, and makes real commands take every step of

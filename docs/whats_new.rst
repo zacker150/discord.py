@@ -228,6 +228,9 @@ Limits and cooldowns of commands:
   share it within an instance, and those with one limiter in a group within its copy.
 - Keep the state of :func:`app_commands.checks.cooldown` in the cog instance. A new
   instance of the cog starts without cooldowns.
+- |commands| Keep that state if :meth:`Command.update <.ext.commands.Command.update>` turns
+  ``with_app_command`` or the ``fallback`` of a hybrid command off and on again. The
+  cooldown started over, and then all instances of the cog shared it.
 - |commands| Keep the cooldown and the ``max_concurrency`` limit of a command in
   :meth:`Command.update <.ext.commands.Command.update>`, with their state, unless it
   gets new ones. Hybrid commands also keep the checks of their app command, and hybrid
@@ -275,6 +278,12 @@ The help command:
   on the copy that belongs to the failed use. It could be the one of another user. It also
   runs if the help command enters or leaves a cog meanwhile, which raised a :exc:`TypeError`.
 - |commands| Log errors of a help command that has left a cog and has no error handler.
+- |commands| Log an error of the help command if neither it nor the cog where the use began
+  has an error handler. It was lost if the help command entered a cog with a handler
+  meanwhile, and logged in spite of the handler if it left one. :attr:`Context.cog
+  <.ext.commands.Context.cog>` is the cog where the use began, too.
+- |commands| Report an error in the ``__init__`` of a help command to ``on_command_error`` if
+  it happens when a use copies the help command. It only reached :func:`on_error`.
 - |commands| Behavior change: each use of the help command gets its own copy of what was
   passed to its constructor, as documented. Uses shared it, so a custom ``paginator``
   could mix the lines of two answers.
@@ -295,13 +304,21 @@ The help command:
   the command went on, and time limits had no effect.
 - |commands| Don't remove the bot's own ``help`` command when
   :attr:`Bot.help_command <.ext.commands.Bot.help_command>` is set. If the name of a new
-  help command is taken, keep the old one. The bot had none afterwards.
+  help command is taken, keep the old one. The bot had none afterwards. The old one also
+  keeps the names that it can be used with if :meth:`Command.update
+  <.ext.commands.Command.update>` has given it another name.
 - |commands| Behavior change: a bot with a ``help`` command of its own gets a
   :exc:`CommandRegistrationError <.ext.commands.CommandRegistrationError>` if it removed the
   one of the library and then sets a :attr:`Bot.help_command <.ext.commands.Bot.help_command>`
   with that name. Its own command was replaced without a word. Remove it first.
 - |commands| List the right help command in :meth:`Cog.get_commands <.ext.commands.Cog.get_commands>`
   if a new one enters the cog before the old one leaves it.
+- |commands| Don't use up :func:`app_commands.checks.cooldown` when a slash command answers
+  with :meth:`Context.send_help <.ext.commands.Context.send_help>`. Each listed hybrid
+  command counted one use, and the help command failed during a cooldown.
+- |commands| Behavior change: that help lists a hybrid command during its slash cooldown, as
+  it does with text commands. It leaves out a command if another check of
+  ``app_commands`` refuses the user, where it failed before.
 
 Slash command parameters:
 
@@ -490,6 +507,18 @@ Extensions and cogs:
   second operation could undo what the first one did.
 - |commands| Run the old ``setup`` with the old submodules when a reload fails. If it imports
   one that is broken now, the extension was lost.
+- |commands| Behavior change: when an extension is unloaded,
+  :attr:`Bot.help_command <.ext.commands.Bot.help_command>` is the one from before the
+  extension again, if its ``setup`` has set the present one, or if it was loaded and defines
+  the class when that one was set.
+  :meth:`Context.send_help <.ext.commands.Context.send_help>` went on running the code of
+  the unloaded extension, and mostly the command itself, too. To have another help command
+  then, set it in ``teardown``, with a class that isn't from the extension.
+- |commands| Behavior change: a reload also removes the help command if the extension defines
+  its class, but something else than its ``setup`` has set it. Set a new one after the
+  reload.
+- |commands| Give the bot its help command back when an extension has replaced it, and then
+  its load or reload fails or is cancelled. The bot kept that of the extension.
 - |commands| Finish unloading an extension when that is cancelled, and raise
   :exc:`asyncio.CancelledError` afterwards. Half of the extension stayed. The cancellation
   ends one ``cog_unload`` or ``teardown``, and a second one ends all that are left.
@@ -503,7 +532,8 @@ Extensions and cogs:
 - |commands| Remove an updated subcommand with all names after a failed reload. An alias
   from before the update stayed in the group, and still ran the command.
 - |commands| Keep the cooldowns and ``max_concurrency`` limits of the cogs in an extension
-  when its reload fails. They started again, so too many uses could run at once.
+  when its reload fails. They started again, so too many uses could run at once. This
+  includes those of its help command.
 - |commands| Keep an extension whose reload fails if one of its subcommands was renamed
   while the bot ran. If ``setup`` adds the subcommand to its group, and it has an alias,
   then the extension was unloaded.
@@ -568,6 +598,19 @@ Changing commands:
 - |commands| Give a slash use of a hybrid command its arguments, and run the checks of the slash
   command, also after :meth:`Command.update <.ext.commands.Command.update>` has taken the slash
   command away. Discord still has it until the next sync.
+- |commands| Give the slash command of a subcommand its cog if it is in a hybrid group of a
+  :class:`.ext.commands.GroupCog`, and :meth:`Command.update <.ext.commands.Command.update>`
+  turns ``with_app_command`` off before the cog is added. Each slash use failed, and so did its
+  autocomplete. The checks and error handlers of the cog weren't called.
+- |commands| Keep the slash commands of inherited subcommands if a cog class replaces a hybrid group
+  of its base class. Discord didn't get what :meth:`Command.update <.ext.commands.Command.update>`
+  changed on them. If the group inside of it was replaced too, then Discord didn't get its
+  subcommands.
+- |commands| Use the new function for the slash command if a cog class replaces only a subcommand, or
+  only a group in a hybrid group. Its text command did, but its slash command ran the old one.
+- |commands| Behavior change: raise :exc:`ValueError` if a class of a :class:`.ext.commands.GroupCog`
+  replaces a hybrid group that has another group inside, as its base class does. Discord refuses
+  groups that are nested so deep, and with them all commands of the bot.
 - |commands| Keep what earlier calls of :meth:`Command.update <.ext.commands.Command.update>` have
   changed. Each call went back to the arguments that the command was created with, except for its
   own. Copies of the command, and so new instances of a cog, now have the changes too.
