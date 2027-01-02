@@ -6,6 +6,10 @@ on:
   pull_request:
     types: [ opened, reopened, synchronize ]
 
+env:
+  # Not the Python of Ubuntu, which can be several releases behind
+  UV_MANAGED_PYTHON: 1
+
 jobs:
   check:
     runs-on: ubuntu-latest
