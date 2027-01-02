@@ -157,8 +157,9 @@ still wait, that a websocket opens or fails soon, and that no request is on its 
   is out of voice, or still waits in a new session, gets the next join, once. If Discord ignores that join, the next one
   is for the client's own channel. If several calls wait, the latest one counts, and an earlier one if that gives up. An
   earlier one that has had its join already only gets another if a different call had one in between, or in a new
-  session. **A `move_to()` that times out or is cancelled is withdrawn, unless its request has already been sent.**
-  After the error, the program can do something else, and a late move would get in its way.
+  session. **A `move_to()` that times out or is cancelled is withdrawn, unless its request has already been sent** or its
+  channel has become the client's own (see the next item). After the error, the program can do something else, and a late
+  move would get in its way.
 - If the client's own channel is missing from the guild that Discord sends in a new session, it counts as deleted. There
   is nothing to come back to, so the channel of the latest waiting call that is in the guild becomes the client's own. If
   there is none, the client ends. A new session is the only moment at which a missing channel shows that. At other times,
@@ -319,9 +320,12 @@ in the same order as before (`test_a_subclass_sees_every_call`). Other `VoicePro
   doesn't notice. It asks for that channel again and again, until the program calls `disconnect()` or `move_to()`, or
   until a new session. Discord ignores those joins, and sends nothing that would end the call. The same goes for a
   channel that is deleted during a reconnect.
-- **If the client's channel is deleted before a new session, a `move_to()` that gives up isn't withdrawn.** Its channel is
-  the client's own by then, because there is no other. So the bot still goes there, and asks for it again and again if it
-  can't enter. An earlier call that still waits gets its join first. `disconnect()` or another `move_to()` ends that.
+- **If the client's channel is missing in the guild that Discord sends after a new session, a `move_to()` may no longer be
+  withdrawn.** The client then takes the channel of the latest call that still waits and whose channel is there, because
+  it has no other. If that call gives up afterwards, the channel stays the client's own, even if the old one appears
+  again before the join. The bot goes there, unless an earlier call still waits and succeeds, and asks for it again and
+  again if it can't enter. `disconnect()` or another `move_to()` ends that. A call that gives up before Discord has sent
+  the guild is withdrawn.
 - **A `move_to()` to a full channel ends a client that is in voice**, unless the bot can exceed the limit. Discord takes
   the bot out of voice then, and the client can't tell that from a kick. So it doesn't join again. If the bot isn't in
   voice, for example during a reconnect, Discord ignores the request, as for a channel that the bot can't enter.

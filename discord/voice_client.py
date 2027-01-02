@@ -514,8 +514,9 @@ class VoiceClient(VoiceProtocol):
         Moves you to a different voice channel.
 
         If this times out or is cancelled, the move can still happen if Discord already has
-        the request. Otherwise it is withdrawn, and this call doesn't move you later, unless
-        the old channel has been deleted.
+        the request. Otherwise it is withdrawn, and this call doesn't move you later. There is
+        one exception: if the old channel is missing after a new login, the client may already
+        have taken this channel as its own, because it has no other to come back to.
 
         If you aren't allowed to connect to the channel, you stay in the old one, and this waits
         until the timeout. If the channel is full and you can't exceed its user limit, Discord
