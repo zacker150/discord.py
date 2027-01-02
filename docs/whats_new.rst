@@ -187,7 +187,7 @@ HTTP requests:
   either route move to the shared limit.
 - Behavior change: don't send a request any more that waits, for example for a rate
   limit, when :meth:`Client.close` has finished its cleanup. It raises a
-  :exc:`RuntimeError` at once. It waited until the limit was over. Then a client that had
+  :exc:`RuntimeError` at once. Before, it waited until the limit was over. Then a client that had
   been started again sent it, for example an old message, and otherwise it raised
   ":exc:`RuntimeError`: Session is closed" or an :exc:`AttributeError`. The next start
   still knows the rate limits. Discord may have carried out a request that raises this, for
@@ -202,9 +202,10 @@ HTTP requests:
   after :meth:`Client.clear`, or if the client has never logged in. Those raised an
   :exc:`AttributeError`, and so did :meth:`Asset.read` after :meth:`Client.clear`. The error
   is a :exc:`ClientException` as well now, so ``except discord.DiscordException`` catches it.
-- While the client is closed, log this error only at debug level if an event, a command, a
-  view, a modal or a :func:`tasks.loop <discord.ext.tasks.loop>` ends with it and the bot
-  doesn't handle it. The bot's own error handlers get it like any other error.
+- Behavior change: end a :func:`tasks.loop <discord.ext.tasks.loop>` with this error if it
+  waits for a request when the client is closed. It went on after the next start. The next
+  login doesn't start it again, so the bot has to do that if the loop isn't running, for
+  example in :meth:`Client.setup_hook`.
 
 Lists that Discord sends in pages:
 

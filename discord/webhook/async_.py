@@ -148,9 +148,7 @@ class AsyncWebhookAdapter:
         opening = _opening_of(session)
         sleep = asyncio.sleep if opening is None else opening.sleep
         if opening is not None and opening.is_closed:
-            raise _ClientClosed(
-                opening, 'Session is closed. The client was closed after this webhook or interaction was created'
-            )
+            raise _ClientClosed('Session is closed. The client was closed after this webhook or interaction was created')
 
         headers: Dict[str, str] = {}
         if 'User-Agent' not in session.headers:
