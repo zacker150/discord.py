@@ -61,7 +61,7 @@ import discord
 from discord import app_commands
 from discord.utils import MISSING, _iscoroutinefunction, _is_submodule
 
-from .core import GroupMixin
+from .core import Group, GroupMixin
 from .view import StringView
 from .context import Context
 from . import errors
@@ -1890,6 +1890,8 @@ class BotBase(GroupMixin[None]):
         # type-checker fails to narrow invoked_prefix type.
         ctx.prefix = invoked_prefix  # type: ignore
         ctx.command = self.all_commands.get(invoker)
+        if isinstance(ctx.command, Group):
+            ctx.command._remember_subcommands(ctx)
         return ctx
 
     async def invoke(self, ctx: Context[BotT], /) -> None:
@@ -1908,6 +1910,8 @@ class BotBase(GroupMixin[None]):
             The invocation context to invoke.
         """
         if ctx.command is not None:
+            if isinstance(ctx.command, Group):
+                ctx.command._remember_subcommands(ctx)  # get_context can be overridden
             self.dispatch('command', ctx)
             try:
                 if await self.can_run(ctx, call_once=True):

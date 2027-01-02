@@ -596,6 +596,12 @@ Extensions and cogs:
 - |commands| Keep an extension whose reload fails if one of its subcommands was renamed
   while the bot ran. If ``setup`` adds the subcommand to its group, and it has an alias,
   then the extension was unloaded.
+- |commands| Behavior change: a use of a subcommand goes on with the version of the commands that it
+  began with, also if the extension is unloaded or reloaded while it waits, for example for its turn
+  with :func:`~.ext.commands.max_concurrency`. The callback of the
+  :class:`Group <.ext.commands.Group>` ran instead of the subcommand, or nothing. The same goes for a
+  subcommand that is removed with ``remove_command``, and for
+  :meth:`Context.reinvoke <.ext.commands.Context.reinvoke>`.
 - |commands| Forget the submodules of an extension that can't be imported. The next load used
   them again, even if the files had been corrected.
 - |commands| Remove the slash command group of a :class:`.ext.commands.GroupCog` if its

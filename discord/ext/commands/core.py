@@ -48,6 +48,7 @@ from typing import (
     TypedDict,
 )
 import re
+from copy import copy as shallow_copy
 
 import discord
 
@@ -1826,7 +1827,24 @@ class Group(GroupMixin[CogT], Command[CogT, P, T]):
                 ret.add_command(cmd.copy())
         return ret
 
+    def _remember_subcommands(self, ctx: Context[Any]) -> None:
+        known = ctx._subcommands
+        if not isinstance(known, dict):  # None, or another mock in the mock of a context
+            known = ctx._subcommands = {}
+        if self not in known:
+            known[self] = shallow_copy(self.all_commands)
+            for command in self.commands:
+                if isinstance(command, Group):
+                    command._remember_subcommands(ctx)
+
+    def _get_subcommand(self, ctx: Context[Any], name: str) -> Optional[Command[CogT, ..., Any]]:
+        # An unload empties the groups of the extension. But a use that waits meanwhile, for example for its turn, goes on
+        # with the version that it began with, like one whose callback runs already.
+        known = ctx._subcommands or {}
+        return known[self].get(name) or self.all_commands.get(name)
+
     async def invoke(self, ctx: Context[BotT], /) -> None:
+        self._remember_subcommands(ctx)
         ctx.invoked_subcommand = None
         ctx.subcommand_passed = None
         early_invoke = not self.invoke_without_command
@@ -1841,7 +1859,7 @@ class Group(GroupMixin[CogT], Command[CogT, P, T]):
 
             if trigger:
                 ctx.subcommand_passed = trigger
-                ctx.invoked_subcommand = self.all_commands.get(trigger, None)
+                ctx.invoked_subcommand = self._get_subcommand(ctx, trigger)
 
             if early_invoke:
                 injected = hooked_wrapped_callback(self, ctx, self.callback, invocation)  # type: ignore
@@ -1859,6 +1877,7 @@ class Group(GroupMixin[CogT], Command[CogT, P, T]):
             await super().invoke(ctx)
 
     async def reinvoke(self, ctx: Context[BotT], /, *, call_hooks: bool = False) -> None:
+        self._remember_subcommands(ctx)
         ctx.invoked_subcommand = None
         early_invoke = not self.invoke_without_command
         if early_invoke:
@@ -1875,7 +1894,7 @@ class Group(GroupMixin[CogT], Command[CogT, P, T]):
 
         if trigger:
             ctx.subcommand_passed = trigger
-            ctx.invoked_subcommand = self.all_commands.get(trigger, None)
+            ctx.invoked_subcommand = self._get_subcommand(ctx, trigger)
 
         if early_invoke:
             try:
