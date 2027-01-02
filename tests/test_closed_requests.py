@@ -13,6 +13,7 @@ import io
 import logging
 import sys
 import time
+import weakref
 from contextlib import asynccontextmanager
 from typing import Any, Iterable
 from unittest.mock import AsyncMock, Mock, patch
@@ -876,12 +877,12 @@ def test_sessions_are_not_kept():
     async def main():
         server = Server()
         http = await connected(server)
-        assert len(_openings) == before + 1
+        old = weakref.ref(http._HTTPClient__session)
+        assert old() in _openings
         await http.close()
         await log_in(http, server)
         gc.collect()
-        assert len(_openings) == before + 1
+        assert old() is None
+        assert http._HTTPClient__session in _openings
 
-    gc.collect()
-    before = len(_openings)
     clock.run(main(), patch_time=False)
