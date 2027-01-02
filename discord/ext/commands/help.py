@@ -480,15 +480,14 @@ class HelpCommand:
         self._checks_of_attrs = new
         bot.add_command(self._command_impl)
 
-    def _unregister(self, bot: BotBase) -> bool:
-        """Returns whether the bot had the command. Somebody can have removed it, and given its name to another one."""
+    def _unregister(self, bot: BotBase) -> List[str]:
+        """Returns the names that the bot had the command under. Somebody can have removed it, and given its name to another one."""
         command = self._command_impl
         # Not command.name, which Command.update can have changed. The name comes before the aliases
-        name = next((name for name, other in bot.all_commands.items() if other is command), None)
-        if name is None:
-            return False
-        bot.remove_command(name)
-        return True
+        names = [name for name, other in bot.all_commands.items() if other is command]
+        if names:
+            bot.remove_command(names[0])
+        return names
 
     def add_check(self, func: UserCheck[Context[Any]], /) -> None:
         """

@@ -280,7 +280,9 @@ The help command:
   the command went on, and time limits had no effect.
 - |commands| Don't remove the bot's own ``help`` command when
   :attr:`Bot.help_command <.ext.commands.Bot.help_command>` is set. If the name of a new
-  help command is taken, keep the old one. The bot had none afterwards.
+  help command is taken, keep the old one. The bot had none afterwards. The old one also
+  keeps the names that it can be used with if :meth:`Command.update
+  <.ext.commands.Command.update>` has given it another name.
 - |commands| Behavior change: a bot with a ``help`` command of its own gets a
   :exc:`CommandRegistrationError <.ext.commands.CommandRegistrationError>` if it removed the
   one of the library and then sets a :attr:`Bot.help_command <.ext.commands.Bot.help_command>`

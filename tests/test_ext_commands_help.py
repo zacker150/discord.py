@@ -1112,6 +1112,46 @@ async def test_wrong_type_changes_nothing():
     assert bot.help_command is old and bot.get_command('help')
 
 
+# OldName
+
+
+@pytest.mark.parametrize('name', ['help', 'taken', 'free'])
+@pytest.mark.parametrize('new', ['another one', 'the same one'])
+@pytest.mark.parametrize('removed_by', ['help_command', 'remove_command'])
+@pytest.mark.asyncio
+async def test_refused_help_command_changes_nothing_after_an_update(name, new, removed_by):
+    """Command.update changes the name of a command, but not the names that the bot knows it by."""
+    old = commands.DefaultHelpCommand(command_attrs={'aliases': ['h', 'commands']})
+    bot = Bot(old)
+    bot.add_command(taken := commands.Command(nothing, name='taken'))
+    bot.get_command('help').update(name=name, aliases=['assist'])  # type: ignore
+    before = bot.all_commands.copy()
+    other = old if new == 'the same one' else commands.MinimalHelpCommand()
+    other.command_attrs['name'] = 'taken'
+    with pytest.raises(commands.CommandRegistrationError, match='The command taken is already'):
+        bot.help_command = other
+    assert bot.all_commands == before and bot.help_command is old
+    # It can still be removed, also by the name from before. The bot takes the first name for that one, and the rest for aliases
+    if removed_by == 'remove_command':
+        assert bot.remove_command('help') is old._command_impl
+    else:
+        bot.help_command = None
+    assert bot.all_commands == {'taken': taken}
+
+
+@pytest.mark.asyncio
+async def test_refused_help_command_changes_nothing_in_a_case_insensitive_bot():
+    old = commands.DefaultHelpCommand(command_attrs={'name': 'Help', 'aliases': ['H']})
+    bot = commands.Bot('!', intents=discord.Intents.none(), help_command=old, case_insensitive=True)
+    bot.add_command(taken := commands.Command(nothing, name='Taken'))
+    bot.get_command('help').update(name='Assist')  # type: ignore
+    with pytest.raises(commands.CommandRegistrationError):
+        bot.help_command = commands.MinimalHelpCommand(command_attrs={'name': 'TAKEN'})
+    assert bot.all_commands == {'help': old._command_impl, 'h': old._command_impl, 'taken': taken}
+    bot.remove_command('HELP')
+    assert bot.all_commands == {'taken': taken}
+
+
 # OwnListing
 
 

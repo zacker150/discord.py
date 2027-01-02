@@ -8,7 +8,7 @@ The bot only knows one command, though: `_HelpCommandImpl` in `discord/ext/comma
 checks that all uses share. In commit `69436263` it also holds what belongs to the use that came last.
 
 Two models in TLA+ describe this. TLC, their checker, tries every possible order of events. They found eleven bugs in that
-commit. "As written" in this folder means that commit. A twelfth, `LoggedCog`, came with the fixes of the others.
+commit. "As written" in this folder means that commit. Two more, `LoggedCog` and `OldName`, came with the fixes of the others.
 
 ## Terms
 
@@ -25,7 +25,7 @@ commit. "As written" in this folder means that commit. A twelfth, `LoggedCog`, c
 | Model | What it covers | Code |
 | --- | --- | --- |
 | `HelpUse.tla` | Uses of one help command that overlap, from the first check to the last error handler, while the bot moves it between cogs or replaces it. | `_HelpCommandImpl` and `HelpCommand.copy` in `help.py`, `Context.send_help`, `Context.invoke`, `Context.reinvoke`, and what they go through in `Bot.invoke` and `Command` |
-| `HelpRegistration.tla` | Which help command a bot has, what it is called, and which checks and cog it has. | The setter of `Bot.help_command`, `_add_to_bot`, `_remove_from_bot`, `add_check`, the setter of `HelpCommand.cog` |
+| `HelpRegistration.tla` | Which help command a bot has, what it is called, and which checks and cog it has. | The setter of `Bot.help_command`, `_add_to_bot`, `_remove_from_bot`, `add_check`, the setter of `HelpCommand.cog`, `Command.update` |
 
 In `HelpUse.tla` a use starts in one of four ways (`Kinds`): a user writes `!help`, another command calls `send_help`, another
 command calls `ctx.invoke(help)`, or an error handler calls `ctx.reinvoke()` after a use was refused. It waits wherever
@@ -39,6 +39,7 @@ Nothing in `HelpRegistration.tla` waits. There the order of the calls matters.
 Not modeled:
 
 - Cooldowns. They are on the shared command like `max_concurrency`, and `specs/command-concurrency` has them.
+- Aliases of the help command, and bots with `case_insensitive=True`. The tests in the section "OldName" cover them.
 - Several pages. `send_pages` sends them one after the other from a copy.
 - Code of a subclass that changes the original help command during a use.
 - A `Context` that is used for two overlapping uses of the help command.
@@ -72,7 +73,7 @@ Not modeled:
 The constant `Fixed` lists the bugs treated as fixed. Empty means commit `69436263`, and line numbers are those of that
 commit. Those without a file are in `discord/ext/commands/help.py`. "Run" is a name in `run_all.py`. It has every bug
 fixed except this one. [#39](https://github.com/zacker150/discord.py/pull/39) fixed `CheckOrder` for every kind of command.
-The line numbers of `LoggedCog` are those of commit `42bdac57`.
+The line numbers of `LoggedCog` and `OldName` are those of commit `42bdac57`.
 
 | Name | What happens | Where | Trigger | Property | Run |
 | --- | --- | --- | --- | --- | --- |
@@ -91,6 +92,7 @@ The line numbers of `LoggedCog` are those of commit `42bdac57`.
 | `KeepsChecks` | A check from `add_check` is gone, so everybody can use the help command | `:328`, `:410` | `add_check` before the help command is given to the bot, or `update` afterwards | `ChecksStay` | `ChecksDropped` |
 | `OnlyOwnCommand` | The bot's own command `help` is removed | `:414` | The bot replaced the help command by a command of its own, and then sets `help_command = None` | `OwnCommandsStay` | `OthersRemoved` |
 | `OnlyOwnCommand` | The bot has no help command at all, and `bot.help_command` says it has | `bot.py:1447` | The name of the new one is taken | `RefusedChangesNothing` | `RefusedHalfway` |
+| `OldName` | The same, or the bot has its help command under another name than before | `bot.py:1463` | The name of the new one is taken, and `Command.update` has changed the name of the old one | `RefusedChangesNothing` | `RefusedRenamed` |
 | `OwnListing` | The cog lists the help command that was removed, and not the new one | `:319` | `new.cog = cog`, then `bot.help_command = new`, and the old one was in the same cog | `CogListsItsHelp` | `OthersListing` |
 
 ## Running
@@ -108,8 +110,8 @@ models can happen ("never taken: -"), and that each property can fail.
 | `Kinds`: two uses of any kind, one change of the cog, two errors | 329,106 |
 | `Moves`: two uses, two cogs, two changes, one error | 1,178,718 |
 | `Limited`: three uses that share a slot, one error | 62,186 |
-| `Registration`: two help commands with one name, six calls | 6,192 |
-| `RegistrationOtherName`: the same with two names | 6,204 |
+| `Registration`: two help commands with one name, six calls | 16,733 |
+| `RegistrationOtherName`: the same with two names | 16,750 |
 
 ## Does the library do that?
 

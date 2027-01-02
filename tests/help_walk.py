@@ -388,6 +388,9 @@ class Registration:
             self.helps[who].add_check(self.check)
         elif what == 'update':
             self.helps[who]._command_impl.update(hidden=True)
+        elif what == 'rename':
+            command = self.helps[who]._command_impl
+            command.update(name='play' if command.name == 'help' else 'help')
         elif what == 'cog':
             self.helps[who].cog = self.cog
         elif what == 'nocog':
@@ -408,6 +411,7 @@ class Registration:
         registered = [self.bot.get_command(name) for name in ('help', 'play')]
         return [
             *[command and numbers.get(command, 9) or 0 for command in registered],
+            [help._command_impl.name for help in self.helps.values()],
             next((number for number, help in self.helps.items() if help is self.bot.help_command), 0),
             [help.cog is self.cog for help in self.helps.values()],
             [numbers[command] for command in self.cog.get_commands()],
