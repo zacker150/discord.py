@@ -32,7 +32,6 @@ The fixes build on those of the [gateway client model](#the-gateway-fixes).
 | `AttemptOk`, `AttemptFallsBack`, `AttemptErrors`, `AttemptDropped`, `AttemptAfterClose`, `AttemptBackoffEnds` | `Shard.reidentify`, `Shard.reconnect`, `Shard._handle_disconnect` |
 | `SocketFails`, `SocketGone`, `WorkerLoops`, `LogsIn`, `BackoffEnds` | `Shard.worker` |
 | `UserCalls`, `UserLocks`, `UserShuts`, `UserDisconnected`, `UserCancelled` | `ShardInfo.disconnect`, `reconnect`, `connect` |
-| `ChangeStarts`, `ChangeWrites`, `Arrives`, `ChangeReturns`, `ChangeStops` | `AutoShardedClient.change_presence` |
 | `UserCloses`, `ExitCloses`, `CloseShards`, `CloseRaises`, `CloseWaitsForItself`, `CloseHttp`, `CloseEnds`, `CancelClose` | `close`, and `Client.__aexit__` |
 | `Reopens` | `Client.clear` at any moment after `close()` was called, then `start` |
 | `HeartbeatTimeout` | `KeepAliveHandler.run`, which closes a socket that nobody reads, unless the heartbeat [was stopped](#assumptions-that-tlc-doesnt-check) |
@@ -41,8 +40,12 @@ Everything here runs on one event loop thread. So an action runs from one `await
 constant `Fixed` names the bugs that are treated as fixed: `{}` is the library at commit `6a4a72e4`, and all of them is the
 library with the fixes. One WebSocket connection is a single step here: the gateway client model covers its inside.
 
-Two constants switch on parts that most configs leave out. `Auto` lets the client ask Discord for the number of shards, and
-`Changers` are tasks that each call `change_presence()` once, for one shard or for all.
+The constant `Auto` switches on a part that most configs leave out: the client asks Discord for the number of shards.
+
+`change_presence()` isn't in this model. What its calls do on one shard, with lost connections, new sessions and closing, is in
+[PresenceLimiter](../gateway-limiter/README.md#changes-of-the-presence), with the bugs `LatePresence`, `OvertakenPresence` and `PresenceOfOldConnection`.
+Their tests are in `tests/test_presence_order.py`, and for `LatePresence` also in `tests/test_shard_supervisor.py`. Shards share no state of a presence:
+a call goes from one to the next, and its number says which call is the later one.
 
 ## Properties
 
@@ -65,7 +68,6 @@ Two constants switch on parts that most configs leave out. `Auto` lets the clien
 | `OldConnectIsQuiet` | A `connect()` from before `clear()` doesn't touch the reopened client. |
 | `OldShardIsQuiet` | Nor does a `ShardInfo` from before `clear()`. |
 | `CountIsLaunched` | `shard_count` is the number of shards that the client launches. The client uses it to find the shard of a guild. |
-| `PresenceIsCurrent` | When no `change_presence()` is under way, `guild.me` shows the presence that Discord has. |
 | `OpenClientWorks` | A client that nobody closed keeps its HTTP session. |
 | `NothingLeftOpen` | When the client is closed and all calls have ended, the library has closed every socket. |
 | `BoundsAreEnough`, `TypeOK` | Checks on the model itself: it never runs out of ids, and its variables make sense. |
@@ -147,15 +149,11 @@ reached at that commit: another bug hides them.
 
 ### Found later
 
-They have configs and tests like the others.
+It has a config and tests like the others.
 
 | Bug | What happens | Where | Trigger | Property | Severity |
 | --- | --- | --- | --- | --- | --- |
 | `OldDiscoveryCounts` | `shard_count` isn't the number of shards that run. The client then takes the wrong shard for a guild, or finds none, for example to join a voice channel or to load members. | `launch_shards` | No `shard_count` is given. The client is closed, cleared and started again while it asks Discord for the number. Discord's recommendation changes in between. | `CountIsLaunched` | low |
-| `LatePresence` | `guild.me` shows an older presence than the one that Discord has. | `change_presence` | `change_presence()` for all shards waits at one of them, for up to a minute, because of the limit on sending. Meanwhile a shard that it has already done gets another presence or a new session, or the client is reopened. | `PresenceIsCurrent` | low |
-| `OvertakenPresence` | `guild.me` shows an older presence than the one that Discord has, until the next change. `Client` has this, too. | `change_presence` | Two calls overlap, and the send of the first one returns last. aiohttp waits at the end of a send until its buffer is empty, but only once per 64 KiB. So the next send can return first. | `PresenceIsCurrent` | low |
-| `PresenceOfOldConnection` | The same in a new session or a reopened client. `Client` has this, too. | `change_presence` | The send is still waiting when its connection is closed. aiohttp can then return from it without an error. | `PresenceIsCurrent` | low |
-| `ForgetsAtLogin` | `guild.me` of a guild that arrives shows the presence of the login, and others see a later one. `Client` has this, too. | `DiscordWebSocket.identify` | The resume URL answers with a server error (5xx), the login at the default gateway fails before READY, and the old session goes on. | `PresenceIsCurrent` | low |
 
 ## Fixes
 
@@ -191,10 +189,6 @@ The model's `Is(...)` branches describe exactly these.
 | `ClearDuringClose` | `clear()` raises `ClientException` while the closing runs, and changes nothing. The gateway fixes already do that. |
 | `PresenceDuringLaunch` | Iterate over a copy. Change `guild.me` only in the guilds of the shards that got the presence. |
 | `OldDiscoveryCounts` | Store the number only if this opening of the client hasn't been closed. |
-| `LatePresence` | Change `guild.me` after each shard instead of once after the last. |
-| `OvertakenPresence` | Number the presences of a connection. A call changes `guild.me` only if no later one has returned from its send. One that is still being sent can be lost. |
-| `PresenceOfOldConnection` | ... and only if the shard, or the client, still has that connection. |
-| `ForgetsAtLogin` | The presence and the count of a session stay until READY begins another one. [More](../gateway-limiter/README.md#changes-of-the-presence) |
 | `CloseWaitsForItself` | `close()` returns at once if the closing task itself calls it. |
 | `LockWaitIgnoresClose` | `close()` cancels the supervisor's wait for the lock. |
 | `PauseCutShort` | The fix for `StaleEvent` covers it: only the newest event counts. |
@@ -315,8 +309,6 @@ python repro/stress.py 60      (random failures and user calls on the library he
 | `TwoUsersSafety.cfg` | all fixed, 1 shard, 2 user calls, safety only | no error | 25,300 (all) | 4 s |
 | `TwoShardsSafety.cfg` | all fixed, 2 shards, 1 user call, safety only | no error | 589,642 (all) | 29 s |
 | `Discovery.cfg` | all fixed, Discord says 1 or 2 shards, close, clear and start again, as long as the number can change; safety only | no error | 48,876 (all) | 11 s |
-| `Presence.cfg` | all fixed, 2 shards, 2 calls of `change_presence()`, safety only | no error | 50,286,406 (all) | 1 h 21 min |
-| `PresenceReopen.cfg` | all fixed, 1 shard, 2 calls of `change_presence()`, close, clear and start again, safety only | no error | 22,179,944 (all) | 1 h |
 | `UserCallsHang.cfg` | all fixed, 1 shard, 1 user call that may stop forever; only liveness | no error | 6,304 (all) | 8 s |
 | `Coverage.cfg` | nothing fixed, 1 shard, 1 user call, checks only `TypeOK` | no error | 1,508,077 (all) | 1 min 3 s |
 | `AsWritten.cfg` | nothing fixed, 2 shards, 1 user call | `FailuresArePaced` fails | 32 | 5 s |
@@ -350,12 +342,6 @@ python repro/stress.py 60      (random failures and user calls on the library he
 | `StaleEvent.cfg` | all but this one | `DisconnectSticks` fails | 12,135 | 6 s |
 | `SwallowedCancel.cfg` | all but this one | `CancelEndsConnect` fails | 1,018 | 5 s |
 | `OldDiscoveryCounts.cfg` | all but this one | `CountIsLaunched` fails | 2,577 | 7 s |
-| `LatePresence.cfg` | all but this one, 2 calls | `PresenceIsCurrent` fails | 49,153 | 18 s |
-| `LatePresenceReopen.cfg` | all but this one, 1 call, close, clear and start again | `PresenceIsCurrent` fails | 27,036 | 6 s |
-| `OvertakenPresence.cfg` | all but this one, 2 calls | `PresenceIsCurrent` fails | 3,043 | 4 s |
-| `PresenceOfOldConnection.cfg` | all but this one, 2 calls | `PresenceIsCurrent` fails | 5,372 | 7 s |
-| `PresenceOfOldConnectionReopen.cfg` | all but `PresenceOfOldConnection`, 1 call, close, clear and start again | `PresenceIsCurrent` fails | 1,798 | 5 s |
-| `ForgetsAtLogin.cfg` | all but this one, 1 call | `PresenceIsCurrent` fails | 2,504 | 5 s |
 | `BreaksBoundsAreEnough.cfg` | nothing fixed | `BoundsAreEnough` fails | 262,810 | 15 s |
 | `BreaksCloseCalledOnce.cfg` | nothing fixed | `CloseCalledOnce` fails | 841 | 5 s |
 | `BreaksFatalErrorsEndConnect.cfg` | all but `QueueStarvation` | `FatalErrorsEndConnect` fails | 55,363 | 20 s |
@@ -371,7 +357,7 @@ liveness.
 
 **Every action is taken.** `Coverage.cfg` takes all but six. `SupLocks`, `SupStopsWaiting`, `UserLocks` and `SupWaited`
 only exist as fixes and are taken in `ShardSupervisor.cfg`. `Reopens` is taken in `Reopen.cfg`, and `CloseWaitsForItself`
-in the config of that name. The steps of `Auto` and `Changers` are taken in `Discovery.cfg` and `Presence.cfg`. With everything fixed, `AttemptBackoffEnds`, `SocketGone`, `CloseRaises`,
+in the config of that name. The steps of `Auto` are taken in `Discovery.cfg`. With everything fixed, `AttemptBackoffEnds`, `SocketGone`, `CloseRaises`,
 `CloseWaitsForItself` and `UserShuts` can't happen: they are parts of bugs.
 
 **Every property can fail.** Each one is broken by a bug's config or by a `Breaks...` config, except `TypeOK`. That one
@@ -388,7 +374,6 @@ caught that way. Then the action is never taken, which the run with `-coverage 1
   `BoundsAreEnough` holds. Without the fixes sockets leak without end (`OrphanConnection`), so no number is enough there.
 - *Number of shards.* `Discovery.cfg` stops once the number can't change any more. Two shards, close, clear and start again were
   not searched completely beyond that.
-- *Presence.* With two shards, `change_presence()` is checked in one opening. With a second opening, only one shard was tried.
 - *Launch retries.* Two nested calls stand for the recursion limit in `LaunchRecursion`.
 
 **The real library.** `tests/test_shard_supervisor.py` runs real sharded clients against a fake Discord on 127.0.0.1
@@ -462,9 +447,6 @@ Callers log in again and again and can be cancelled at any moment, so a run has 
 
 - aiohttp 3.14 behaves as read in its source: `close()` wakes a task that is inside `receive()`. Closing the session cuts
   every transport.
-- A presence that Discord has got lets its send return before the shard has another connection. Both happen within one round of the event loop, and a
-  new connection takes at least a few trips over the network.
-- A presence whose send returned without an error on the shard's present connection has reached Discord. See [Known limits](#known-limits).
 - A failed `from_client()` leaves no socket open. The gateway fixes see to that.
 - When `poll_event` raises, the socket is closed, unless a send failed. Both cases are modeled.
 - In the model, the heartbeat closes every socket that nobody reads (`HeartbeatTimeout`). After a cancelled `disconnect()` that is
@@ -524,10 +506,7 @@ These happen with the fixes. Unless it says otherwise, they happen without them,
   documented to reopen a client, not to close it.
 - **`change_presence()` without a `shard_id` stops at the first shard that is down**, and the shards after it aren't changed. It
   raises the error, and `guild.me` shows the new presence only for the shards before it.
-- **`guild.me` can be wrong if the connection ends, or the caller is cancelled, while a presence is being sent.** Nobody tells the library then whether Discord got it.
-  If aiohttp reports an error, or the call is cancelled, `guild.me` keeps the old presence. If aiohttp returns from the send without an error, it shows the new one.
-- Discord drops changes of the presence beyond 5 in 20 seconds. The model takes each one as arrived, because the library
-  [keeps to that limit](../gateway-limiter/README.md#changes-of-the-presence).
+- **`guild.me` can be wrong if the connection ends, or the caller is cancelled, while a presence is being sent.** See [there](../gateway-limiter/README.md#changes-of-the-presence).
 
 ## Left out
 

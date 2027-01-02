@@ -6,6 +6,8 @@ aiohttp now and then waits at the end of a send until its buffer is empty. A lat
 from __future__ import annotations
 
 import asyncio
+import json
+import random
 from unittest import mock
 
 import pytest
@@ -203,3 +205,69 @@ async def test_debug_events(shards):
         release.set()
         await first
         assert_shown(w, DND)
+
+
+@both_clients
+@pytest.mark.parametrize('seed', range(40))
+@fake_clock
+async def test_random_slow_sends(shards, seed, monkeypatch):
+    """Sends end in any order, also long after their connection.
+
+    `guild.me` is what others see, unless a send on the present connection goes on, or nobody has told the library how one ended.
+    """
+    rng = random.Random(seed)
+    sends = []  # Those that haven't ended, each with its connection
+
+    async with World(1, shards=shards) as w:
+        await w.log_in()
+        send_str = type(w.wire()).send_str
+
+        async def slow(wire, data):
+            await send_str(wire, data)
+            if json.loads(data)['op'] == 3 and rng.random() < 0.6:
+                sends.append((ended := asyncio.Event(), wire))
+                await ended.wait()
+                if wire is not w.wire() and rng.random() < 0.5:
+                    raise ConnectionResetError
+
+        monkeypatch.setattr(type(w.wire()), 'send_str', slow)
+        calls = []
+        unknown = -1  # Nobody knows what became of the call before this one. A later one that arrives ends that
+
+        def on_their_way():
+            return any(wire is w.wire() for _, wire in sends)
+
+        for i in range(80):
+            what = rng.random()
+            if what < 0.45:
+                calls.append(asyncio.create_task(w.client.change_presence(activity=discord.Game(str(len(calls))))))
+            elif what < 0.75 and sends:
+                sends.pop(rng.randrange(len(sends)))[0].set()
+            elif what < 0.8 and (running := [call for call in calls if not call.done()]):
+                if on_their_way():
+                    unknown = len(calls)
+                rng.choice(running).cancel()
+            elif what < 0.85:
+                if on_their_way():
+                    unknown = len(calls)
+                await w.reconnect(failed_login=what < 0.82)
+            elif what < 0.87:
+                await w.new_session()
+                await w.up(1)
+                unknown = -1
+            else:
+                await asyncio.sleep(rng.choice([1, 7, 21]))
+            await settle()
+            activities = (w.wire().conn.session.presence or {}).get('activities')
+            seen = activities[0]['name'] if activities else None
+            if not on_their_way() and (unknown == -1 or seen is not None and int(seen) >= unknown):
+                unknown = -1
+                shown = w.client.get_guild(1).me.activity
+                assert (shown and shown.name) == seen
+        while sends:
+            sends.pop()[0].set()
+            await settle()
+        monkeypatch.undo()
+        await asyncio.wait(calls)
+        for call in calls:
+            assert call.cancelled() or call.exception() is None or isinstance(call.exception(), ConnectionResetError)
