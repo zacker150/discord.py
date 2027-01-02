@@ -236,8 +236,7 @@ until the guild has come.
   The client waits in the same line as everything else that the library sends, so others can't overtake it again and again.
 - With `reconnect=True`, a client that was moved goes on trying if its connection fails. Before, it disconnected.
 - A call goes on normally after `Client.clear()` on a connected client. `VoiceClient.guild` is the old object until the next
-  new session. In it, only the bot's own voice state is kept up to date, so that the bot is muted as before when it joins
-  again.
+  new session, and nothing in it is kept up to date. The voice client itself knows how the bot is muted.
 - After `Client.close()`, no voice client has a thread or a socket left, even if a `disconnect()` is still waiting.
 - `move_to()` raises `asyncio.TimeoutError` in time while the library may send nothing more. The bot isn't moved after
   that.

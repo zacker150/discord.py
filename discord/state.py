@@ -1701,6 +1701,11 @@ class ConnectionState(Generic[ClientT]):
             self._joined_guilds.add(int(data['id']))
         was_sent = known is not None and known.member_count is not None  # And not only listed in READY
         guild = self._get_create_guild(data)
+        voice = self._get_voice_client(guild.id)
+        if voice is not None:
+            for state in data.get('voice_states', []):
+                if int(state['user_id']) == self.self_id:
+                    voice._on_own_state(state)
         self._restore_voice_client(guild.id, guild)
 
         request = self._chunk_requests.get(guild.id)
@@ -2099,6 +2104,7 @@ class ConnectionState(Generic[ClientT]):
             # Client.clear() can have emptied the cache, and the call goes on
             voice = self._get_voice_client(guild_id)
             if voice is not None:
+                voice._on_own_state(data)
                 coro = voice.on_voice_state_update(data)
                 asyncio.create_task(logging_coroutine(coro, info='Voice Protocol voice state update handler'))
 
