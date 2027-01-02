@@ -599,6 +599,8 @@ class Cog(metaclass=CogMeta):
         inside it, thus this is helpful for setting up code that needs to be asynchronous.
 
         The commands, listeners and checks of the cog are added to the bot after this is done.
+        But a :attr:`.Bot.help_command` that ``__init__`` has set can be used before. Set it at the
+        end of this method instead if it needs what this sets up.
 
         .. versionadded:: 2.0
         """

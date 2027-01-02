@@ -25,7 +25,7 @@ Code covered:
 
 ## Result
 
-The original library, commit 6a4a72e4, has 20 bugs here. All were reproduced with the real library. All of them are
+The original library, commit 6a4a72e4, has 21 bugs here. All were reproduced with the real library. All of them are
 fixed. `RollbackNames` came later: in the original library an updated subcommand always
 left its old aliases behind, and since that was fixed, it still did after a failed reload. `RollbackLimits` came with the
 change that gave each cog object its own cooldowns and limits. It is fixed too.
@@ -73,6 +73,8 @@ The constant `Fixed` lists the bugs that count as fixed. With an empty set the m
 | `RemovedChecksRun` | Cog | Nor past one that was removed after the first check of its list had begun |
 | `OnlyLoadedCogs` | Cog | Nobody uses a command of a cog before its `cog_load` has finished |
 | `UseHooksPaired` | Cog | A use runs both `cog_before_invoke` and `cog_after_invoke` of its cog, or none of them |
+| `LastHelp` | Ext | The bot has the help command that was set last, without those of extensions that are unloaded or have failed to load. "None" counts as one, too |
+| `LastHelpAtRest` | Ext | The same, but only while no operation goes on |
 | `CancelIsRaised` | both | A task that was cancelled ends as cancelled |
 | `EveryoneFinishes` | both | Every operation ends, even if a hook of another task never returns |
 | `UsesEnd` | Cog | Every use of a command ends |
@@ -111,6 +113,7 @@ without its fix. `CogGroupLeak` leaves out the fix of `EarlyGroup` too, which wo
 | `StickyGuild` | A global slash command stays after `remove_cog` | The cog has a guild slash command before it | `cog.py` 763 | medium | `AllOrNothing` | `CogStickyGuild` |
 | `StaleSnapshot` | An unload removes a cog of another extension | While `A` unloads, `B` replaces one of `A`'s cogs | `bot.py` 914-916 | low | `AllOrNothing` | `ExtStaleSnapshot` |
 | `SwallowedCancel` | The task goes on as if it wasn't cancelled | Cancelled in `cog_unload` after a failed `add_cog` | `cog.py` 726-729 | low | `CancelIsRaised` | `CogSwallowedCancel` |
+| `HelpStays` | `Context.send_help` goes on running the help command of the extension. Its `!help` stays too, unless the class overrides `command_callback` | An extension whose `setup` sets `bot.help_command` is unloaded, or fails to load | `bot.py` 911-949 | medium | `LastHelpAtRest` | `ExtHelpStays` |
 | `GuildArguments` | The call raises `TypeError`, but the cog's listeners and checks stay, or the cog is gone from `bot.cogs` | `add_cog` or `remove_cog` gets both `guild` and `guilds` | `bot.py` 797, 884 | low | - | test only |
 
 ## Fixes
@@ -126,6 +129,45 @@ Seven mechanisms fix all of the bugs. The models check the library with all of t
 | A cog that a roll-back adds goes on with the limits of the old one | `add_cog` gives it the cooldowns and limits of the old cog of the same class and name, before anybody can use it. The commands are matched by their callbacks | `RollbackLimits` |
 | A cog is added after `cog_load` | Nothing of a cog is in the bot before that. All of it is added then, without a wait in between | `EarlyGroup` |
 | A use has its own copy of each list of checks | It is made when the first check of that list begins | `LiveChecks` |
+
+`HelpStays` has a fix of its own. Its rule is: the bot has the help command that was set last, of those whose extensions are
+all still there, and a roll-back counts as if the extension had never been away.
+
+The bot has a record of who has set its help command, in order, and `None` is an entry like any other. When an entry is made, it
+is decided which extensions it goes with: the one whose load, unload or reload sets it, and the one that has its class, if that is
+loaded or busy then. The main program's entries go with nobody, unless the class is from an extension.
+
+- An extension that is unloaded, or fails to load, takes its entries with it, and the bot has the last one that is left. It is the
+  same object with the same names, in the cog that has the name of its old one. The callback of the command doesn't matter, as it
+  can come from a base class.
+- If the main program imports a class itself and sets a help command with it before the extension of that module is loaded, then
+  the help command is the main program's. It stays if the load fails, and also after an unload. The load makes another copy of the
+  module, so the class isn't from the extension that is unloaded. If it is set while the extension is loaded, it goes with the
+  extension.
+- The entries go after the `cog_unload` of the cogs, and before `teardown`. What `teardown` or `cog_unload` sets in an unload stays
+  if its class is from elsewhere, or if it is `None`. After a failed load, nothing that they set stays.
+- During a reload, the entries of the old version stay in the record, but the bot doesn't have them. So an unload of their other
+  extension still removes them. If the reload fails, they count again, at their old places.
+- What the old `setup` sets in a roll-back replaces what it had set before, at that place, or else at the place where the load
+  began. It goes on with the cooldown and `max_concurrency` limit, like the commands of a cog. So a help command that somebody has
+  set after the extension stays, although `setup` has run again.
+- An entry is dropped if it can't be the last one again, because a later one stays at least as long. So one of the main
+  program removes all before it, and an extension has at most one that is only its own. The record doesn't grow with each
+  reload, and keeps nothing of an extension that is gone.
+
+Three simpler designs were rejected:
+
+- `ExtHelpLost`: without the record, the help command of the main program is lost when an extension sets one and then fails.
+- `ExtHelpSnapshot`: an operation remembers the help command from before it, and gives it back if the bot has none when it
+  fails. But it can be another extension that has set `None` meanwhile, and that one works.
+- `ExtHelpHeld`: a reload takes the entries of the old version out of the record until it has ended. If an entry goes with two
+  extensions and the other one is unloaded meanwhile, then a failed reload brings back a help command whose extension is gone.
+
+In the model, an extension sets the help command only in `setup`. Its class is from the extension, or in `ExtHelpShared` and
+`ExtHelpHeld` from another one that is there. Only the tests cover the other cases. `tests/test_ext_commands_help_orders.py` takes
+two extensions and the main program through 1,600 random cases, which are the same in each run. It compares the bot with the
+rule after each step. In these, hooks set help commands, `setup` loads a third extension, and the main program uses classes
+of extensions before and after they are loaded.
 
 `Command.update` changes the slash half of a hybrid command in place. Only `with_app_command=False` takes it away from the
 command, and then the bot still has it. If it is turned on again, the command gets a new one, which the bot doesn't have.
@@ -179,6 +221,8 @@ adds a check at each moment of a use instead, for every kind of command.
 - Finding the slash halves of hybrid commands takes one look through all slash commands of the bot, for each removed cog or
   extension and for each call of `remove_command`. In a bot with 50 slash commands in each of 2,000 guilds, removing a cog
   with 100 hybrid commands takes about 70 ms instead of less than 1 ms, and one `remove_command` about 40 ms.
+- After an unload, `bot.help_command` is the one from before the extension, if `setup` has set the present one or its class was
+  from the extension when it was set. After a reload that worked, it is the one that the new `setup` has set, or else the one from before.
 - `remove_cog` removes all slash commands of a cog that has some for one guild and some for all guilds.
 - The slash commands of a `GroupCog` can't be used or synced before its `cog_load` has returned, as those of other cogs. Discord
   tells a user who tries that the application did not respond. A `cog_load` that looks for the group in the command
@@ -238,6 +282,21 @@ adds a check at each moment of a use instead, for every kind of command.
 
 These stay with all fixes. "As before" means as in the original library.
 
+- A help command that code of an extension sets after `setup`, for example in a command, counts as the main program's. It stays
+  after the unload, as before, unless its class is from the extension.
+- A task that `setup` has started counts as `setup` until the load ends. A help command that it sets before that goes with the
+  extension.
+- If the main program takes its help command out of a cog of an extension while the extension is reloaded, and that fails, then
+  the help command is in the new cog afterwards.
+- If `setup` sets the help command of another bot than the one that loads the extension, then that one stays, as before.
+- A help command comes back without a name that another command has got meanwhile.
+- A subclass of the bot that overrides `add_command` or the setter of `help_command` isn't called when a help command comes back.
+  If a subclass has a `help_command` property of its own, which doesn't use that of the library, then no operation changes the
+  help command.
+- If the main program sets a help command with a class of the old version while a reload already loads the new one, then it goes
+  with the new one. Both have the same module name.
+- The help command of a cog can be used before `cog_load` has ended, if `__init__` has set it as `bot.help_command` and put
+  it into the cog. Then `cog_check` and `cog_before_invoke` run for it, too. Set it in `cog_load` to avoid that.
 - `close` doesn't stop a load or reload that is in progress. The extension can appear after `close` returned.
 - A `cog_unload` that raises `CancelledError` by itself, by awaiting a task it cancelled, stops `close`. The bot is then
   not closed. A second `close` works. Python before 3.11 can't tell this from a real cancellation.
@@ -288,6 +347,9 @@ other programs kept the computer busy.
 | `ExtOthers` | no error | 1,061,999 | 119 s |
 | `ExtUses` | no error | 25,485 | 8 s |
 | `CogUses` | no error | 255,591 | 57 s |
+| `ExtHelp` | no error | 259,782 | 54 s |
+| `ExtHelpOff` | no error | 259,782 | 55 s |
+| `ExtHelpShared` | no error | 210,195 | 55 s |
 | `CogAddCogRace` | `AllOrNothing` | 50,683 | 36 s |
 | `CogAsWritten` | `AllOrNothing` | 6,957 | 10 s |
 | `CogEarlyGroup` | `OnlyLoadedCogs` | 3,504 | 11 s |
@@ -310,6 +372,10 @@ other programs kept the computer busy.
 | `ExtCancelUnload` | `AllOrNothing` | 1,481 | 4 s |
 | `ExtGroupEmptied` | `GroupsIntact` | 12,878 | 5 s |
 | `ExtGroupKept` | `LastSuccessWins` | 7,231 | 5 s |
+| `ExtHelpHeld` | `LastHelpAtRest` | 49,333 | 7 s |
+| `ExtHelpLost` | `LastHelpAtRest` | 2,967 | 3 s |
+| `ExtHelpSnapshot` | `LastHelpAtRest` | 3,003 | 3 s |
+| `ExtHelpStays` | `LastHelpAtRest` | 2,959 | 2 s |
 | `ExtHangFinish` | `SecondCancelEnds` | 22,871 | 5 s |
 | `ExtHangOneCancel` | `CancelEnds` | 13,878 | 6 s |
 | `ExtHangRollback` | `CancelEnds` | 16,139 | 7 s |
@@ -336,6 +402,13 @@ turned off before. `CogSkippedCheck` shows a fifth one: there a use runs neither
 
 A use of a command changes nothing that others read, so one use stands for any number of them.
 
+In `ExtHelp`, `ExtHelpStays`, `ExtHelpLost`, `ExtHelpShared` and `ExtHelpHeld`, the `setup` of two extensions sets the help
+command, and the main program has set one before. In the last two, the second extension takes a class of the first one for it if
+that is there. In `ExtHelpOff` and `ExtHelpSnapshot`, `setup` of the second one sets it to `None`. In the others, no `setup`
+does either, and their `Fixed` doesn't name the four bugs of the help command. `HelpLost`, `HelpSnapshot` and `HelpHeld` aren't
+bugs of the original library, where the help command of the extension stayed. They are what simpler fixes of `HelpStays` would
+do.
+
 Each task does one operation. No bug in the table needs more than two that overlap. More were compared: three tasks on one
 extension (`ExtThreeTasks`), and in the cog model three tasks with two faults and two cancellations (`CogMoreFaults`).
 Every step of the extension model is taken in `ExtensionLifecycle`, except `StopWaiting`. That one exists only with
@@ -360,6 +433,7 @@ From the root of the repository, with the library installed. No network is used:
 python -m pytest tests/test_ext_commands_cog_registration.py
 python -m pytest tests/test_command_checks.py
 python -m pytest tests/test_ext_commands_extensions.py
+python -m pytest tests/test_ext_commands_help_orders.py
 python -m pytest tests/test_ext_commands_extensions_end_to_end.py
 ```
 
@@ -382,7 +456,8 @@ The tests cover these parts, which TLC doesn't:
   happens to the second list while the first one runs is in
   `test_each_list_of_checks_counts_from_its_first_check`.
 - `GuildArguments`, and the checks of single commands.
-- Cooldowns after a failed reload. `LimitRespected` is only about uses at the same time.
+- Cooldowns after a failed reload, and the limits of the help command. `LimitRespected` is only about uses of a command in a
+  cog at the same time.
 - The parts of a command group: nesting, aliases, slash halves, names that are used twice, and subcommands that belong to
   another extension, except when that extension is unloaded meanwhile (see "Known limits").
 - Other effects of `Command.update`: new names and aliases, and guild commands. They have a model of their own,
@@ -391,6 +466,6 @@ The tests cover these parts, which TLC doesn't:
 Nothing checks these:
 
 - Hooks that ignore a cancellation.
-- Context menus except for their checks, message commands with several aliases, the help command, and other threads. The bot isn't thread-safe.
+- Context menus except for their checks, message commands with several aliases, the help command of a cog before its `cog_load`, and other threads. The bot isn't thread-safe.
 - That each fix works without the others. The models fix all bugs but one, or none. The tests ran after each fix, in the order
   in which they were made.

@@ -478,6 +478,18 @@ Extensions and cogs:
   second operation could undo what the first one did.
 - |commands| Run the old ``setup`` with the old submodules when a reload fails. If it imports
   one that is broken now, the extension was lost.
+- |commands| Behavior change: when an extension is unloaded,
+  :attr:`Bot.help_command <.ext.commands.Bot.help_command>` is the one from before the
+  extension again, if its ``setup`` has set the present one, or if it was loaded and defines
+  the class when that one was set.
+  :meth:`Context.send_help <.ext.commands.Context.send_help>` went on running the code of
+  the unloaded extension, and mostly the command itself, too. To have another help command
+  then, set it in ``teardown``, with a class that isn't from the extension.
+- |commands| Behavior change: a reload also removes the help command if the extension defines
+  its class, but something else than its ``setup`` has set it. Set a new one after the
+  reload.
+- |commands| Give the bot its help command back when an extension has replaced it, and then
+  its load or reload fails or is cancelled. The bot kept that of the extension.
 - |commands| Finish unloading an extension when that is cancelled, and raise
   :exc:`asyncio.CancelledError` afterwards. Half of the extension stayed. The cancellation
   ends one ``cog_unload`` or ``teardown``, and a second one ends all that are left.
@@ -491,7 +503,8 @@ Extensions and cogs:
 - |commands| Remove an updated subcommand with all names after a failed reload. An alias
   from before the update stayed in the group, and still ran the command.
 - |commands| Keep the cooldowns and ``max_concurrency`` limits of the cogs in an extension
-  when its reload fails. They started again, so too many uses could run at once.
+  when its reload fails. They started again, so too many uses could run at once. This
+  includes those of its help command.
 - |commands| Keep an extension whose reload fails if one of its subcommands was renamed
   while the bot ran. If ``setup`` adds the subcommand to its group, and it has an alias,
   then the extension was unloaded.
