@@ -124,7 +124,7 @@ cd specs/shard-supervisor
 java -XX:+UseParallelGC -cp "$JAR" tlc2.TLC -workers auto -noGenerateSpecTE -config ShardSupervisor.cfg ShardSupervisor.tla
 ```
 
-It ends with `No error has been found` and 5,970 distinct states. Useful options:
+It ends with `No error has been found` and 6,304 distinct states. Useful options:
 
 - `-noGenerateSpecTE` keeps TLC from writing a `..._TTrace_....tla` and a `.bin` file next to the model whenever a property fails.
 - `-lncheck final` checks liveness once, when all states are known. That is faster for large configs.
