@@ -1741,3 +1741,74 @@ async def test_an_outage_after_clearing_a_running_client_does_not_end_its_call(w
     await world.connection().seen()
     await settle()
     assert client.voice_clients == [voice] and voice.is_connected()
+
+
+# Between the login and READY
+
+
+async def logging_in(world):
+    """The client has asked for a new session, and Discord takes its time to answer. Until then it ignores what we ask for."""
+    world.hold_logins()
+    await world.end_session()
+    return await world.wire(len(world.wires) + 1)
+
+
+def sent(wire):
+    return [op['channel_id'] and int(op['channel_id']) for op in wire.conn.data(VOICE_STATE)]
+
+
+@pytest.mark.parametrize('guild', ['with its GUILD_CREATE', 'without the guilds intent'])
+@CLIENTS
+@pytest.mark.asyncio
+async def test_a_call_that_starts_before_ready_joins_after_it(world, cls, shards, guild):
+    """Discord ignores the first join. READY starts the client over."""
+    intents = discord.Intents(voice_states=True, guilds=guild == 'with its GUILD_CREATE')
+    client = world.client(cls, shards=shards, intents=intents)
+    world.starting = world.start(client)
+    await world.ready(client, world.starting)
+    data = {'id': str(A), 'type': 2, 'name': 'A', 'position': 0, 'bitrate': 64000, 'user_limit': 0}
+    channel = discord.VoiceChannel(state=client._connection, guild=client.get_guild(GUILD), data=data)
+    wire = await logging_in(world)
+    joining = asyncio.create_task(channel.connect(cls=VoiceClient, self_deaf=True))
+    await until(lambda: sent(wire) == [A], 'the join that is lost')
+    await settle()
+    assert world.places == {} and not joining.done()
+    await world.log_in()
+    voice = await ended(joining, 'connect()')
+    await world.back(voice)
+    assert sent(wire) == [A, A] and world.ops[-1] == (GUILD, A, False, True)
+    await world.leaves(voice)
+
+
+@pytest.mark.asyncio
+async def test_a_call_that_moves_before_ready_gets_there_after_it(world):
+    """Discord ignores the move. The next join goes to the new channel."""
+    client = world.client()
+    voice = await world.joined(client, cls=VoiceClient)
+    wire = await logging_in(world)
+    moving = asyncio.create_task(voice.move_to(voice.guild.get_channel(B)))
+    await until(lambda: sent(wire) == [B], 'the move that is lost')
+    await settle()
+    assert world.places == {} and not moving.done()
+    await world.log_in()
+    await ended(moving, 'move_to()')
+    await world.back(voice)
+    assert sent(wire) == [B, B] and voice.channel.id == B
+    await world.leaves(voice)
+
+
+@pytest.mark.asyncio
+async def test_a_call_that_starts_before_resumed(world):
+    """After RESUME, Discord takes the join. Its answer comes after RESUMED."""
+    client = world.client()
+    await world.started(client)
+    channel = client.get_channel(A)
+    world.plan.hold = {'RESUMED', STATE, SERVER}
+    await world.signal(world.connection(), RECONNECT)
+    wire = await world.wire(len(world.wires) + 1)
+    joining = asyncio.create_task(channel.connect(cls=VoiceClient))
+    await until(lambda: sent(wire) == [A], 'the join')
+    assert not joining.done()
+    await world.log_in()
+    await world.back(await ended(joining, 'connect()'))
+    assert sent(wire) == [A]
