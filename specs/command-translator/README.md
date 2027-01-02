@@ -6,7 +6,7 @@ every string and uploads the commands to Discord. `Client.close` calls `unload()
 
 `load()`, `unload()` and `translate()` are code of the bot. They can take any time, raise, be cancelled, and call the
 library again. This folder holds a TLA+ model of what can happen meanwhile, and the 10 bugs that it shows in the library at
-69436263, called the original library here. A pull request of its own fixes each bug.
+69436263, called the original library here. Three more came with the fix of one of them. A pull request fixes each bug.
 
 | File | Content |
 |---|---|
@@ -31,6 +31,9 @@ library again. This folder holds a TLA+ model of what can happen meanwhile, and 
   have these two.
 - A `close()` with `asyncio.eager_task_factory` (`Eager`). Its task runs inside `create_task()` until it first waits for
   something, and nothing else runs meanwhile (`Alone`).
+- A READY that comes while the client closes. Discord sends it once per session, as the answer to a login, and the client
+  reads until a closing has closed the connection: also while it disconnects from voice, and between a closing that never ran
+  and the next one. It resets most of what the client knows.
 - `CommandTree.sync`, one string after another, several at once, with the order in which the uploads reach Discord.
 - A command group that changes while a sync reads it.
 
@@ -50,7 +53,8 @@ Everything runs on one event-loop thread. Code between two awaits is therefore o
 | WaitEndsClosed | A `close()` that waits for a closing that another call has begun ends when the client is closed, also if that closing is cancelled. |
 | SyncIsWhole | All translations of an upload come from one translator that stayed loaded meanwhile. |
 | SyncNeverBreaks | A sync doesn't end with an undocumented error. |
-| SyncKeepsTranslations | A sync that begins while the client closes, after the translator was removed, uploads nothing. |
+| SyncKeepsTranslations | A sync that begins while the client closes uploads nothing if the closing, or one before it that was cancelled, has removed the translator, or if `set_translator()` came too late. |
+| SyncRefusedOnlyThen | `sync()` refuses to begin for no other reason. A bot without a translator can sync while it closes. |
 | CloseReturns, CallsReturn, SyncReturns | `close()`, `set_translator()` and `sync()` end. |
 
 The last line says that something does happen (liveness). It assumes that `load()`, `unload()` and `translate()` end
@@ -75,6 +79,12 @@ Lines are those of the original library. All were reproduced with the real libra
 | ClosingNeverRan | Nothing is cleaned up: the translator stays loaded, and the connection and the HTTP session stay open. Every later `close()` only raises `CancelledError` | every task is cancelled in the moment after `close()` was called, for example at the end of `asyncio.run()` | `client.py` 877 | low | a `close()` that follows a cancelled one, or waits for it, closes the client | CloseLeavesNothing, WaitEndsClosed |
 | SyncMixes | Some commands are uploaded without translations, and `sync()` reports success | the translator is replaced while `sync()` translates | `tree.py` 1141-1145 | medium | translate again with the new one, or raise `TranslationError` if there is none, also if the sync begins while the client closes | SyncIsWhole, SyncKeepsTranslations |
 | GroupChanges | `sync()` raises `RuntimeError: dictionary changed size during iteration` | a command is added to a group or removed while `sync()` translates it | `commands.py` 1751 | low | go through a copy of the list | SyncNeverBreaks |
+| LateReady | Commands are uploaded without translations while the client closes, and `sync()` reports success | READY comes during the closing, after the translator was removed, and then `sync()` begins | `state.py` 409 at 96ee1972 | low | only a new opening resets the note that the closing has removed a translator | SyncKeepsTranslations |
+| ClosesAgain | the same in the model, which has no HTTP session. The cancelled closing has closed the library's own one, so `sync()` raised a `RuntimeError` there | the closing is cancelled during `unload()`, `close()` is called again, and then `sync()` begins | `state.py` 365 at 96ee1972 | low | a closing that finds no translator keeps the note of the one before it | SyncKeepsTranslations |
+| SetTooLate | the same | `set_translator()` returns while the client closes, and then `sync()` begins, for example both in a `setup_hook` while another task calls `close()` | `tree.py` 1103 at 96ee1972 | low | `set_translator()` then makes the note | SyncKeepsTranslations |
+
+LateReady, ClosesAgain and SetTooLate are not in the original library. The fix of SyncMixes made the note. It was erased by a READY
+and by another closing, and it was not made for a translator that comes too late.
 
 In the original library UnloadedStays and LateLoadWins together also lose a translator: it is loaded, and nothing ever unloads
 it (`OverlapLeaks.cfg`). One more bug has nothing to do with order and is not in the model: a translator that is empty,
@@ -154,50 +164,55 @@ TLC with 4 workers. State counts of failing runs vary a little, because TLC stop
 
 | Config | Setup | Result | Distinct states |
 |---|---|---|---|
-| CommandTranslator | every bug fixed; 2 translators, 3 calls, one `close()`, 1 fault | no error | 457,407 |
-| Reopen | the same with two `close()` and 2 calls | no error | 446,488 |
-| Sync | one sync, 2 calls, one `close()`, a group that changes once | no error | 493,096 |
-| TwoSyncs | the same with two syncs, only safety | no error | 13,785,046 |
-| MoreCalls | 4 calls, one `close()`, only safety | no error | 7,069,420 |
-| MoreTranslators | 3 translators | no error | 1,599,731 |
-| Eager | the main config with `asyncio.eager_task_factory` | no error | 163,654 |
-| Waiting | the main config with `Repeats`, which takes one `set_translator` call away: see below | no error | 319,924 |
-| WaitingReopen | `Waiting` with two `close()`, which takes another one away | no error | 385,095 |
-| WaitingEager | `Waiting` with `asyncio.eager_task_factory` | no error | 43,969 |
-| WaitingMore | the same with 2 faults and one more call for the step of a closing, only safety | no error | 8,116,496 |
-| MoreFaults | 3 faults | no error | 1,688,074 |
-| AsWritten | none of the fixes | InstalledIsLoaded violated | 12 |
-| UnloadedStays | every other bug fixed | InstalledIsLoaded violated | 151 |
-| UnloadedStaysTwice | every other bug fixed | UnloadedOnce violated | 123 |
-| LateLoadWins | every other bug fixed | NewestDecides violated | 371 |
-| LateLoadWinsClosed | every other bug fixed | CloseLeavesNothing violated | 46,983 |
-| OverlapLeaks | without the fixes of UnloadedStays and LateLoadWins | NothingLost violated | 996 |
-| SameTwice | every other bug fixed | InstalledIsLoaded violated | 168 |
-| SameTwiceHooks | every other bug fixed | OneHook violated | 16 |
-| LoadedTwice | without the fixes of UnloadedStays and SameTwice | LoadedOnce violated | 1,935 |
-| CloseKeepsIt | every other bug fixed | CloseLeavesNothing violated | 35,116 |
-| CloseKeepsItTwice | every other bug fixed | UnloadedOnce violated | 1,977 |
-| SetWhileClosing | every other bug fixed | CloseLeavesNothing violated | 152,533 |
-| CancelledClose | every other bug fixed | CloseLeavesNothing violated | 8,038 |
-| EagerClose | every other bug fixed, with `asyncio.eager_task_factory` | CloseLeavesNothing violated | 33,337 |
-| ClosingNeverRan | every other bug fixed | CloseLeavesNothing violated | 3,210 |
-| WaiterGivesUp | every bug fixed, but calls that wait get the cancellation of the closing | WaitEndsClosed violated | 4,192 |
-| SyncMixes | every other bug fixed | SyncIsWhole violated | 3,577 |
-| SyncAfterClose | every other bug fixed | SyncKeepsTranslations violated | 2,891 |
-| GroupChanges | every other bug fixed | SyncNeverBreaks violated | 446 |
-| MutantLock | a lock around the whole call | CallsReturn violated | 26,988 |
-| MutantLockClose | the same | CloseReturns violated | 42,882 |
-| MutantSyncWaits | a sync that waits for the next translator | SyncReturns violated | 42,108 |
-| LimitNewestSync | every bug fixed | LimitNewestSync violated | 263 |
-| LimitAskedAfterUnload | every bug fixed | LimitAskedAfterUnload violated | 3,467 |
-| LimitFailedReload | every bug fixed | LimitFailedReload violated | 803 |
-| LimitSyncDuringReload | every bug fixed | LimitSyncDuringReload violated | 121 |
+| CommandTranslator | every bug fixed; 2 translators, 3 calls, one `close()`, 1 fault | no error | 510,998 |
+| Reopen | the same with two `close()` and 2 calls | no error | 1,022,707 |
+| Sync | one sync, 2 calls, one `close()`, one READY, a group that changes once | no error | 1,110,329 |
+| SyncReopen | one sync, 2 calls, two `close()`, one READY: the closing is cancelled and repeated, or the client is opened again. Only safety | no error | 9,364,713 |
+| TwoSyncs | the same with two syncs, only safety | no error | 31,442,379 |
+| MoreCalls | 4 calls, one `close()`, only safety | no error | 7,878,648 |
+| MoreTranslators | 3 translators | no error | 1,793,141 |
+| Eager | the main config with `asyncio.eager_task_factory` | no error | 174,864 |
+| Waiting | the main config with `Repeats`, which takes one `set_translator` call away: see below | no error | 360,205 |
+| WaitingReopen | `Waiting` with two `close()`, which takes another one away | no error | 430,490 |
+| WaitingEager | `Waiting` with `asyncio.eager_task_factory` | no error | 46,112 |
+| WaitingMore | the same with 2 faults and one more call for the step of a closing, only safety | no error | 9,430,046 |
+| MoreFaults | 3 faults | no error | 1,950,522 |
+| AsWritten | none of the fixes | InstalledIsLoaded violated | 22 |
+| UnloadedStays | every other bug fixed | InstalledIsLoaded violated | 198 |
+| UnloadedStaysTwice | every other bug fixed | UnloadedOnce violated | 18 |
+| LateLoadWins | every other bug fixed | NewestDecides violated | 608 |
+| LateLoadWinsClosed | every other bug fixed | CloseLeavesNothing violated | 26,643 |
+| OverlapLeaks | without the fixes of UnloadedStays and LateLoadWins | NothingLost violated | 900 |
+| SameTwice | every other bug fixed | InstalledIsLoaded violated | 190 |
+| SameTwiceHooks | every other bug fixed | OneHook violated | 12 |
+| LoadedTwice | without the fixes of UnloadedStays and SameTwice | LoadedOnce violated | 1,663 |
+| CloseKeepsIt | every other bug fixed | CloseLeavesNothing violated | 33,752 |
+| CloseKeepsItTwice | every other bug fixed | UnloadedOnce violated | 1,811 |
+| SetWhileClosing | every other bug fixed | CloseLeavesNothing violated | 148,018 |
+| CancelledClose | every other bug fixed | CloseLeavesNothing violated | 4,980 |
+| EagerClose | every other bug fixed, with `asyncio.eager_task_factory` | CloseLeavesNothing violated | 18,367 |
+| ClosingNeverRan | every other bug fixed | CloseLeavesNothing violated | 2,373 |
+| WaiterGivesUp | every bug fixed, but calls that wait get the cancellation of the closing | WaitEndsClosed violated | 5,863 |
+| SyncMixes | every other bug fixed | SyncIsWhole violated | 1,990 |
+| SyncAfterClose | every other bug fixed | SyncKeepsTranslations violated | 332 |
+| LateReady | every other bug fixed | SyncKeepsTranslations violated | 899 |
+| ClosesAgain | every other bug fixed, two `close()` | SyncKeepsTranslations violated | 5,341 |
+| SetTooLate | every other bug fixed | SyncKeepsTranslations violated | 510 |
+| GroupChanges | every other bug fixed | SyncNeverBreaks violated | 473 |
+| MutantLock | a lock around the whole call | CallsReturn violated | 6,426 |
+| MutantLockClose | the same | CloseReturns violated | 161,850 |
+| MutantSyncWaits | a sync that waits for the next translator | SyncReturns violated | 317,622 |
+| MutantFlagStays | nothing resets the note, two `close()` | SyncRefusedOnlyThen violated | 21,760 |
+| LimitNewestSync | every bug fixed | LimitNewestSync violated | 169 |
+| LimitAskedAfterUnload | every bug fixed | LimitAskedAfterUnload violated | 2,951 |
+| LimitFailedReload | every bug fixed | LimitFailedReload violated | 586 |
+| LimitSyncDuringReload | every bug fixed | LimitSyncDuringReload violated | 101 |
 
 In the configs without an error every action is taken, except those that the config rules out: syncs in the ones without
-syncs, `GetLock` and `SyncWakes`, which belong to the mutants, `Reopen` in those with one `close()`, and `CloserWaits`, which
+syncs, `GetLock` and `SyncWakes`, which belong to the mutants, `Reopen` in those with one `close()`, `Ready` in those without a READY, and `CloserWaits`, which
 only `EagerClose` takes: with its fix there is no such moment. `Eager` also rules out `CloserStarts` and
 `CloserNeverRuns`, because an eager closing has always begun, and `CloseAgain`, which then needs a second `close()`.
-The same with two `close()` takes it and finds no error either: 70,346 states.
+The same with two `close()` takes it and finds no error either: 85,961 states.
 
 `Calls` in a config counts the `set_translator` calls plus one for the step of each `close()`. With `Repeats`, each fault that can
 still come keeps one more back, because it can lead to one more closing. `MoreCalls` has one more than

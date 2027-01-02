@@ -1083,6 +1083,7 @@ class CommandTree(Generic[ClientT]):
 
         :meth:`discord.Client.close` removes the translator. Set it again if the client is
         opened again. While the client closes, this only accepts ``None``, and ignores others.
+        For the rest of the closing, :meth:`sync` then raises :exc:`TranslationError`.
 
         Parameters
         ------------
@@ -1100,11 +1101,12 @@ class CommandTree(Generic[ClientT]):
         if translator is not None and not isinstance(translator, Translator):
             raise TypeError(f'expected None or Translator instance, received {translator.__class__.__name__} instead')
 
+        # While the client closes it may be too late to unload another translator
+        if translator is None or not self.client._is_closing():
+            await self._state.set_translator(translator)
         if translator is not None and self.client._is_closing():
-            # It may be too late to unload it
-            return
-
-        await self._state.set_translator(translator)
+            # Also if the closing began meanwhile. The bot wants translations, so a sync() without them is refused
+            self._state._closing_removed_translator = True
 
     async def sync(self, *, guild: Optional[Snowflake] = None) -> List[AppCommand]:
         """|coro|

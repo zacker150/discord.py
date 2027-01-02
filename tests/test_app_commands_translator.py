@@ -10,6 +10,7 @@ import discord
 import pytest
 from discord import app_commands
 
+from fakes import payloads
 from fakes.clock import fake_clock, settle
 
 
@@ -567,6 +568,125 @@ async def test_sync_that_begins_while_the_client_closes_uploads_nothing(when):
     await tree.set_translator(German('old', **hooks))
     await tree.client.close()
     assert len(errors) == 1 and sent == []
+
+
+# LateReady
+
+
+@fake_clock
+async def test_ready_during_the_closing_does_not_let_a_sync_through():
+    """Discord's answer to the login can come that late. It resets most of what the client knows."""
+    tree, gate = make_tree(), asyncio.Event()
+    add_group(tree)
+    sent = uploads(tree)
+    await opened(tree.client)
+    await tree.set_translator(German('old', unload=gate.wait))
+    closing = await start(tree.client.close())
+    tree.client._connection.parse_ready({'user': payloads.user(99), 'guilds': []})
+    with pytest.raises(app_commands.TranslationError):
+        await tree.sync()
+    gate.set()
+    await closing
+    assert sent == []
+
+
+@pytest.mark.parametrize('interrupted', [False, True])
+@fake_clock
+async def test_ready_after_a_translator_that_was_set_too_late_does_not_let_a_sync_through(interrupted):
+    """The bot had no translator, so the closing finds none. The client reads from Discord until voice is done, too."""
+    tree, gate = make_tree(), asyncio.Event()
+    add_group(tree)
+    sent = uploads(tree)
+    await opened(tree.client)
+    voice = discord.VoiceProtocol(tree.client, None)
+    voice.disconnect = lambda *, force: gate.wait()
+    voice.on_voice_state_update = lambda data: asyncio.sleep(0)  # READY says that the bot has left voice
+    state = tree.client._connection
+    closing = asyncio.create_task(tree.client.close())
+    await asyncio.sleep(0)
+    if not interrupted:
+        state._voice_clients[1] = voice
+        await settle()
+    late = German('late')
+    await tree.set_translator(late)
+    if interrupted:
+        tree.client._closing_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await closing
+    state.parse_ready({'user': payloads.user(99), 'guilds': []})
+    if interrupted:
+        state._voice_clients[1] = voice
+        closing = await start(tree.client.close())
+    with pytest.raises(app_commands.TranslationError):
+        await tree.sync()
+    gate.set()
+    await closing
+    assert sent == [] and tree.translator is None
+
+
+# ClosesAgain
+
+
+@fake_clock
+async def test_closing_after_a_cancelled_one_does_not_let_a_sync_through():
+    """The first one has removed the translator, so the second one finds none."""
+    tree = make_tree()
+    add_group(tree)
+    sent = uploads(tree)
+    await opened(tree.client)
+    await tree.set_translator(German('old', unload=asyncio.Event().wait))
+    first = await start(tree.client.close())
+    tree.client._closing_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+
+    refused, close = [], tree.client.http.close
+
+    async def sync_and_close():
+        with pytest.raises(app_commands.TranslationError):
+            await tree.sync()
+        refused.append(True)
+        await close()
+
+    tree.client.http.close = sync_and_close
+    await tree.client.close()
+    assert refused == [True] and sent == []
+
+
+# SetTooLate
+
+
+@pytest.mark.parametrize('when', ['before the closing', 'while the client closes'])
+@fake_clock
+async def test_translator_that_is_set_too_late_does_not_let_a_sync_through(when):
+    """setup_hook does these two after each other, and close() comes from another task."""
+    tree = make_tree()
+    add_group(tree)
+    sent = uploads(tree)
+    close, loading, closed = tree.client.http.close, asyncio.Event(), asyncio.Event()
+
+    async def wait_and_close():
+        await closed.wait()
+        await close()
+
+    async def setup():
+        await tree.set_translator(German('new', load=loading.wait))
+        await tree.sync()
+
+    tree.client.http.close = wait_and_close
+    await opened(tree.client)
+    if when == 'before the closing':
+        task = await start(setup())
+        closing = await start(tree.client.close())
+    else:
+        closing = await start(tree.client.close())
+        task = await start(setup())
+    loading.set()
+    with pytest.raises(app_commands.TranslationError):
+        await task
+    closed.set()
+    await closing
+    assert sent == []
 
 
 @fake_clock
