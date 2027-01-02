@@ -453,11 +453,13 @@ end.
 (`tests/fakes`): `Client`, `Guild` and everything in `voice_state.py` is the real code. Time passes by
 itself, so a timeout of 30 s takes no time.
 
-- 485 tests pass on Python 3.14, and one is skipped, because it's about `asyncio.wait_for` before 3.12. On 3.10, all
-  486 pass.
+- 486 tests pass on Python 3.14, and one is skipped, because it's about `asyncio.wait_for` before 3.12. On 3.10, all
+  487 pass.
 - With one piece of the fixes removed, some test fails, for each of 114 pieces in `discord/`. Two of them, which put
   `asyncio.wait_for` back, are only noticed before Python 3.12. The same goes for 63 pieces of the fixes for `kept` and
   `persist`, together with `tests/test_voice_new_session.py`.
+- The same goes for 34 pieces of the fixes for the last seven bugs, for the place in the line of the send limit, and for the
+  socket that must not block, together with `tests/test_gateway_limiter.py`.
 
 ## What the model covers
 

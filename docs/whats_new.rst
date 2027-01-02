@@ -845,6 +845,8 @@ Voice:
   always sends as much as it may. The join now waits in line with everything else.
 - Apply the timeout for connecting also to a new voice server that doesn't answer after a move.
   The client was out of voice for five minutes.
+- On Linux, end the thread that reads voice packets also if it got a new socket just as it read
+  from the old one, and the new one is closed before it gets a packet. The thread stayed.
 
 Scheduled events:
 

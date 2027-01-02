@@ -1228,8 +1228,10 @@ class VoiceConnectionState:
         self.state = ConnectionFlowState.connected
 
     def _create_socket(self) -> None:
-        self.socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.socket.setblocking(False)
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        # The reader may be just about to read from the previous one, and takes whichever is there.
+        sock.setblocking(False)
+        self.socket = sock
         self._socket_reader.resume()
 
     async def _poll_voice_ws(self, reconnect: bool) -> None:
