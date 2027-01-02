@@ -26,7 +26,7 @@ replies some calls wait longer, see [Known limits](#known-limits). What the mode
 - When a table of these objects reaches 256 entries, the code removes the ones that look unused.
 - The last request of a window sleeps until the window ends and then wakes the queue.
 - There is also a **global** limit for the whole bot. A request that hits it closes a *gate*, sleeps and opens it again.
-- A request tries up to 5 times. It tries again after a 429 ("too many requests"), a 5xx and some connection resets.
+- A request tries up to 5 times. It tries again after a 429 ("too many requests"), a 5xx and some lost connections.
 - With `max_ratelimit_timeout`, a request that would wait longer than that raises `RateLimited`.
 
 ## Two kinds of buckets
@@ -70,6 +70,9 @@ only the proposed design.
 
 `HttpReopen.tla` puts a client around `HttpRatelimit.tla` that is closed and started again while requests wait. See
 [A client that is closed](#a-client-that-is-closed).
+
+`LostReply.tla` has requests whose reply is lost although Discord may have handled them, and the nonces of messages. See
+[A lost reply](#a-lost-reply).
 
 The constant `Fixed` holds the names of the bugs to treat as fixed. `{}` is the code as it is. `Careless` holds mistakes
 that a fix could make.
@@ -178,7 +181,7 @@ in `discord/http.py`. Two small functions in `discord/utils.py` read the times, 
 | `LimitHeaderLost` | Use the headers before reading the body. Use those of a 429 too if they say "0 left". After such a 429 the request goes back into the queue, see [below](#others-who-use-the-bucket). |
 | `RetryBeforeReset` | After a 5xx that says "0 left", wait for the longer of the backoff and the end of the window that this reply is about. If that is over the maximum, raise `RateLimited`. |
 | `EndlessDelay` | A 429 whose `retry_after` isn't a finite number raises `HTTPException`. A reset header without a usable time is ignored. Finite numbers have no upper limit. |
-| `ResetErrno` | Keep today's check. Also retry if the method is GET or DELETE, and the error or its direct cause is a `ConnectionResetError`. A POST is never repeated more often than today. |
+| `ResetErrno` | Keep today's check. Also retry if the method is GET or DELETE, and the error or its direct cause is a `ConnectionResetError`. A POST is never repeated more often than today. The library here repeats more, see [A lost reply](#a-lost-reply). |
 | `DiscoveryLost` | When a route learns its hash, the objects of all its channels move to the new keys. |
 | `SharedBucketReplaced` | The object that is already there stays, and `merge_into` ends the other one, see [below](#one-bucket-one-object). |
 | `EvictsLive` | Remove a bucket only if its window is over. |
@@ -487,6 +490,91 @@ again: the bot has to do that, for example in `setup_hook`.
 The model has one event loop. A request that is made while the client is closed isn't in it: it raises before it touches a
 limiter. A bot that catches the error and calls again after the restart makes a new request, which is sent.
 
+### A lost reply
+
+A connection can end before the reply arrives. Discord may have handled the request by then, and the client can't know. In this
+section, "before" means the library without these repeats.
+
+| Request | Before | Now |
+|---|---|---|
+| A channel message: `send`, `reply`, `forward` | The bot gets an error, although the message may be there. If the bot sends it again, it is there twice. | It is sent again with the same nonce and files. The call returns the message, and it is there once. There is one exception, see [Known limits](#known-limits). |
+| GET, DELETE | repeated after a connection reset, but not if the connection was closed in an orderly way or in the middle of the reply | repeated in all these cases |
+| PUT, PATCH | error | repeated |
+| A POST that creates something else, for example a thread | error | error |
+| Any request, if the errno is 54 or 10054 | repeated | repeated |
+
+54 is a connection reset on macOS. 10054 is one on Windows with a `SelectorEventLoop`, which isn't the default.
+
+There are 5 tries in all, with the pauses that were there before: 1, 3, 5 and 7 seconds. What counts as a lost reply is in
+`_is_connection_lost` in `discord/http.py`. A timeout isn't one, nor is a connection that was never made: these raise the error as
+before.
+
+**The nonce is a key.** Each message of `Messageable.send` has a nonce, either the bot's own or a random one, and `enforce_nonce`.
+For such a message, Discord answers a repeated nonce with the message that is there already. Its documentation says that it
+remembers a nonce for "the past few minutes". It was measured to do so after 300 seconds, and no longer after 420. So the library
+sends a message again only within 240 seconds after the first try that Discord may have handled (`NONCE_SECONDS`). A try that isn't
+done by then is given up, for example the upload of a big file on a slow line. It takes that or a long rate limit to get there. Then
+the bot gets the error of that first try.
+
+**The bot gets the error that matters.** If a try after a lost reply would have to wait for longer than `max_ratelimit_timeout`, the
+error is the lost connection, and not `RateLimited`. That one would mean that nothing was sent. For a message, a 5xx counts
+like a lost reply here, unless it is the first reply and names a long limit itself. Then, and after a 5xx to any other request, the
+bot gets `RateLimited`, as before.
+
+**Each try counts.** Discord counts the lost request and the next one. So a request gives its token back after the loss and takes
+another one after the pause. It goes before requests that were made later, and doesn't hold them up during the pause. If the lost
+request began a new window, then no reply has named its end, and the next try can get one 429.
+
+**How long a call can take.** An edit or another safe request has no end like the 240 seconds. If its bucket is empty after the loss,
+the call waits until that window is over, and doesn't fail at once as before. A reply that is broken each time, such as a damaged
+gzip body, takes 5 tries and 16 seconds.
+
+**Closing the client ends it.** The pause ends, and nothing is sent any more. If closing the client is what ended the connection,
+the bot gets the error of the connection at once.
+
+#### Requests that aren't the same when they are done twice
+
+All PUT, PATCH and DELETE routes of `discord/http.py` were checked. Two are not repeated:
+
+| Request | Why |
+|---|---|
+| `PATCH /guilds/{id}/scheduled-events/{id}` with the `status` completed or canceled | Discord refuses to end an event a second time (403, code 180000). The same is assumed for cancelling it. Starting one twice works. |
+| `PATCH /guilds/{id}` with an `owner_id` | The bot isn't the owner any more after the first time. |
+
+These are repeated, and the second time has an effect that can be seen:
+
+- **A DELETE can raise `NotFound`, because the first try has deleted it already.** The client doesn't take a 404 for a success. It
+  could mean something else, such as a channel that is gone. The same happens after a 5xx, and if aiohttp repeats the
+  request by itself, which it does once for GET, PUT and DELETE. The client can't see that one.
+- New tags of a forum, new prompts of the onboarding and new files of a message get other IDs. They are there once.
+- Pins, reactions, a new name of a thread and joining a thread leave no second trace, such as another system message. This was
+  measured by sending each of them twice, see [discord-behaviour.md](../discord-behaviour.md#rest).
+- A change that is made between the two tries is overwritten, also if it is a later edit by the bot itself. The methods that change
+  the files of a message, such as `Message.add_files`, take turns, so these keep their order.
+
+#### The model
+
+`LostReply.tla` checks this together with the bucket, the clock and most invariants of `HttpRatelimit.tla`. There are three kinds of
+requests: `Keyed` (a message), `Safe` (GET, PUT, PATCH, DELETE), and all others. Discord handles the request or doesn't before the
+connection ends. The body of any reply can be lost too, also that of a 429 or a 5xx. The client has used the headers by then.
+
+| Property | In plain words | Kind |
+|---|---|---|
+| `ReturnedMadeOne` | A call that returned made exactly one object, or its change is there. | safety |
+| `ReturnedMadeOneMessage` | The same for messages only. It also holds after a 5xx. | safety |
+| `KeyedNeverTwo` | A message is never there twice, however its call ends. Nor is it if the bot repeats the call with the same nonce. | safety |
+| `OthersNeverTwo` | Nothing else is made twice because of a lost reply. | safety |
+| `LostReplyIsRepaired` | The bot gets no error for a message or a safe request while there are tries left. | safety |
+| `ClosedSendsNothing` | Nothing is sent after the client was closed. | safety |
+| `NoForeseeable429`, `TokensAreReturned` | Each try has a token of its own, and gives it back. | safety |
+| `QueueIsInLine` | Whoever was refused most often is next, and then whoever was called first. A request that lost its reply keeps its place. | safety |
+| `EveryRequestEnds` | Nobody waits forever. | liveness |
+
+The constant `Slips` is `{}` for the library as it is here, `{"GiveUp"}` for the code before, and otherwise a mistake that the fix could
+make. `tests/test_lost_replies.py` plays every order of up to 5 faults on the real code, and compares the calls, the number of
+objects and the result with these rules. It also has the cases that the model leaves out, such as real connections, and the error that
+the bot gets with `max_ratelimit_timeout`.
+
 ### What users would notice
 
 - A call returns as soon as its reply is there. Today the call that uses the last token returns only when the window ends.
@@ -500,7 +588,8 @@ limiter. A bot that catches the error and calls again after the restart makes a 
 - After a 429, the other requests to the bucket wait until all tokens are free, and then a single one asks first. The rest wait
   for its reply, but for one second at most.
 - Fewer calls fail after five 429s if several processes use one token.
-- On Linux, a GET or DELETE is retried after a connection reset, up to 5 tries.
+- On Linux, a GET or DELETE is retried after a connection reset, up to 5 tries. The library here repeats more, see
+  [A lost reply](#a-lost-reply).
 - An odd 429 raises `HTTPException` and not a `KeyError`, `TypeError` or `ValueError`.
 - `Ratelimit` no longer has `reset_after`, `dirty`, `is_expired`, `_sleeping`, `_refresh` and `_wake_next`, and it is no
   context manager any more: `acquire` has moved to `_RatelimitToken`. `HTTPClient` no longer has `_global_over`. All of these are
@@ -721,6 +810,34 @@ These use `MergedRetry.tla`, with 3 requests, 2 objects, 2 tries, and a bucket o
 | `CarelessSleeperStays.cfg` | the sleeper takes its token from the object that it had | fails: `TokensAreReturned` | about 4,700 |
 | `CarelessKeepFlag.cfg` | a sleeper that is cancelled leaves `_is_retrying` set | fails: `FlagHasOwner` | about 180 |
 
+These use `LostReply.tla`, with a message and another request, 3 tries, and 2 faults on a bucket of 2 tokens, if nothing else is said. Discord
+remembers a nonce for 3 ticks, and the client sends a message again for 2. Those that must fail have one request, and mostly 2 tries and
+1 fault:
+
+| Config | Setup | Expected result | Distinct states |
+|---|---|---|---|
+| `LostReply.cfg` | a request without a key, lost replies or 5xx, 1 cancellation | no error, but `OthersNeverTwo` is left out, and `ReturnedMadeOne` is checked for the message only | 2,076,254 (2 min) |
+| `LostReplyKinds.cfg` | a safe request, 1 cancellation, 1 global limit | no error | 22,340,068 (20 min) |
+| `LostReplyOthers.cfg` | a request without a key, 1 cancellation, 1 global limit | no error | 5,069,883 (4 min) |
+| `LostReplySteps.cfg` | the same with a bucket with steps | no error | 7,583,568 (7 min) |
+| `LostReplyThree.cfg` | one request of each kind, 2 tries, 1 lost reply, 1 cancellation, 1 global limit | no error | 26,765,186 (41 min) |
+| `LostReplySameKey.cfg` | the bot makes the call twice with one nonce, while Discord remembers it | no error | 11,543,410 (12 min) |
+| `LostReplyLive.cfg` | `EveryRequestEnds` | no error | 3,908,488 (64 min) |
+| `LostReplyGivesUp.cfg` | the code before | fails: `LostReplyIsRepaired` | 23 |
+| `CarelessRepeatAll.cfg` | every request is repeated | fails: `OthersNeverTwo` | about 140 |
+| `CarelessNewKey.cfg` | each try has its own nonce | fails: `KeyedNeverTwo` | about 180 |
+| `CarelessNewKeyReturned.cfg` | the same | fails: `ReturnedMadeOne` | about 290 |
+| `CarelessNoDeadline.cfg` | a message is sent again, however late | fails: `KeyedNeverTwo` | about 2,200 |
+| `CarelessSlowTry.cfg` | 2 requests, and the last try of a message can take as long as it needs | fails: `KeyedNeverTwo` | about 23,000 |
+| `CarelessOneToken.cfg` | 2 requests, and the next try uses the token of the lost one | fails: `NoForeseeable429` | about 4,600 |
+| `CarelessLostToken.cfg` | the token of the lost try isn't given back | fails: `TokensAreReturned` | 23 |
+| `CarelessSendClosed.cfg` | the pause goes on after the client is closed | fails: `ClosedSendsNothing` | about 120 |
+| `KnownLimitErrno.cfg` | a request without a key is repeated after errno 54 and 10054 | fails: `OthersNeverTwo` | about 210 |
+| `KnownLimit5xx.cfg` | a request without a key is repeated after a 5xx | fails: `OthersNeverTwo` | about 210 |
+| `LostReplyReached.cfg` | shows that a call is repaired | fails: `NeverRepaired` | about 200 |
+| `LostReplyReachedLate.cfg` | shows that it can be too late for the next try | fails: `NeverTooLate` | about 380 |
+| `LostReplyReachedTwice.cfg` | shows that a safe request can be applied twice | fails: `NeverAppliedTwice` | about 200 |
+
 A failing run stops at the first error, so its count changes a little from run to run. The
 times are from a busy machine, with 4 workers for each run.
 
@@ -784,6 +901,10 @@ None of these can hide a problem that was found, but they are not checked:
 - While a refused request sleeps because `retry_after` is later than the reset (or to let its own `retry_after` pass), the code
   still remembers that its token wasn't used. If it is cancelled then, the token is free at once. That is right, because
   it wasn't sent again.
+- In `HttpRatelimit.tla` and `HttpReopen.tla`, a request keeps its token during the pause after a connection reset. The code gives it
+  back. `LostReply.tla` does that too.
+- In `HttpRatelimit.tla`, requests that were refused equally often are in the order in which they joined the queue. In the code they
+  are in the order of their calls. `LostReply.tla`, `HttpBuckets.tla` and `MergedRetry.tla` do that too.
 - The code learns steps from the body of a 429 even if its headers were about a window that is over. The length of a step belongs to
   the bucket and not to a window. The model does the same, but there both parts are never from different kinds of buckets.
 - In `HttpRatelimit.tla`, a `retry_after` is never shorter than a tick, and the check that it is at most a step isn't needed.
@@ -794,6 +915,8 @@ None of these can hide a problem that was found, but they are not checked:
 - `asyncio.Lock`, futures and loop timers work as documented. A timer may fire one tick of the loop's clock early.
 - A request that is cancelled reaches Discord before the cancellation or not at all.
 - Every request ends at some point. aiohttp has a 5 minute default timeout.
+- A message that is sent again and given up after 240 seconds reaches Discord within the next minute or not at all.
+- The computer doesn't sleep between a lost reply and the end of the next tries, see [Known limits](#known-limits).
 - `Limit`, `Remaining` and `Reset` fit one of the two kinds. In `Steps.cfg` and the like a step is one tick, so the client always
   learns its exact length. `StepsCoarse.cfg` has 2 ticks per step. There the client can take a step for shorter than it is.
 - A `retry_after` of at least 0.3 s, although one token is free earlier, isn't in the model. `repro/test_steps.py` has it. So are
@@ -844,7 +967,15 @@ These are real, but the fix would cost more than it gives.
 - **A request that is cancelled in flight can cause a 429 later.** Its headers never arrive. If Discord counted it in a
   window that no other reply has named yet, the client doesn't know that this window has one token less. Today's code does
   the same.
-- **A retry isn't counted as another request.** If tokens are left and the first try was counted, one 429 can follow.
+- **A retry after a 5xx isn't counted as another request.** If tokens are left and the first try was counted, one 429 can follow.
+- **A request without a key can still create something twice.** The library repeats every request after a 5xx, and after errno 54 and
+  10054, although Discord may have handled it. So a thread, a channel or an invite can be there up to 5 times.
+  `KnownLimit5xx.cfg` and `KnownLimitErrno.cfg` show this. A channel message has a key, its nonce.
+- **A message can be there twice if the computer sleeps before it is sent again.** The clock of the event loop stands still on Linux and
+  macOS meanwhile, so the 240 seconds take longer. If the computer sleeps for more than about 5 minutes between the first try
+  and the end of the last one, Discord can have forgotten the nonce.
+- **A message that somebody deletes before the next try raises `NotFound`.** Discord answers so if the nonce belongs to a deleted
+  message.
 - **The client holds back a token for each unfinished request when a window begins.** It is free again only when the reply
   arrives and turns out to be late. With slow replies this takes longer than today, see [Tests of the fix](#tests-of-the-fix).
 - **Without `X-RateLimit-Reset` a late reply can make the client wait for up to one window longer than needed.** Nothing
@@ -866,8 +997,8 @@ These are real, but the fix would cost more than it gives.
   not none.
 - **A 429 with tokens left doesn't stop other requests.** It is about a hidden limit of that request. This stays.
 - **A 429 without a `Via` header is not retried.** On purpose: it means a Cloudflare ban.
-- **POST is retried after a 5xx, and after errno 54 and 10054.** That can post a message twice, but it is a decision of the
-  library. The fix changes nothing here.
+- **POST is retried after a 5xx, and after errno 54 and 10054.** That is a decision of the library. It doesn't post a message
+  twice, because of the nonce. Anything else can be created twice, see [Known limits](#known-limits).
 - **Sleeping after the last failed try.** It wastes up to 9 seconds after a 5xx. The fix adds no longer sleep there.
 - **`_wake` wakes one request even for a count of 0.** That one finds no token and waits again. The fix does without it.
 
@@ -880,4 +1011,5 @@ These are real, but the fix would cost more than it gives.
 - A global 429 whose body never arrives. The global limit is then not known.
 - The limiter for webhooks. The buckets there count by steps too.
 - More than two objects that count one bucket. `repro/dup.py` has up to four.
-- `ServerDisconnectedError` from aiohttp (a clean close). The code does not treat it as a reset.
+- The repeats that aiohttp makes by itself: GET, PUT and DELETE, once after a lost connection. The client can't see them, so they aren't
+  counted.

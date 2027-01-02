@@ -186,7 +186,9 @@ class RateLimited(DiscordException):
     and the timeout is greater than the configured maximum using
     the ``max_ratelimit_timeout`` parameter in :class:`Client`.
 
-    This is not raised during global ratelimits.
+    This is not raised during global ratelimits, and not if the connection was lost in an
+    earlier try of the same request. Discord may have carried out that one, so its error is
+    raised instead. For a message, this also holds for a :exc:`DiscordServerError`.
 
     Since sometimes requests are halted pre-emptively before they're
     even made, this **does not** subclass :exc:`HTTPException`.
