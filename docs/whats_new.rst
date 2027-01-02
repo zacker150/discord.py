@@ -398,6 +398,9 @@ Cached messages, threads and events:
 - Behavior change: :attr:`ScheduledEvent.user_count` is read-only. A bot that counts itself,
   for example in :func:`on_scheduled_event_user_add`, gets an :exc:`AttributeError` there. It
   can drop that code, because the library counts now.
+- Keep each :class:`Member` in :attr:`Message.mentions` of a cached message when the message
+  is edited. Those who aren't in the member cache became a :class:`User`, without nickname
+  and roles. They also lost their ``member`` in :attr:`RawMessageUpdateEvent.data`.
 
 Images and videos:
 
@@ -827,6 +830,28 @@ Starting up and loading members:
 - Don't call :func:`on_ready` early if the client gets three sessions in a row.
 - Don't call :func:`on_ready` early and twice on Python 3.11 and older if the client
   gets a new session while guilds or members arrive.
+- Close the client even if a cleanup waits for :meth:`Guild.chunk`, for example
+  :meth:`Cog.cog_unload <.ext.commands.Cog.cog_unload>` after Ctrl+C or a fatal close
+  code, or :meth:`Translator.unload <.app_commands.Translator.unload>`. Both waited for
+  each other forever.
+- Behavior change: :meth:`Client.close` ends each :meth:`Guild.chunk` when it starts, not
+  at its end. Until the connection is closed, new calls return an empty list at once, and
+  :meth:`Guild.query_members` raises :exc:`asyncio.TimeoutError`. An answer that came while
+  the client closed still counted before. The same goes for a connection that nobody reads
+  any more because :meth:`Client.connect` was cancelled or has failed. A
+  :class:`~.ext.commands.Cog` that is unloaded by :meth:`Bot.close <.ext.commands.Bot.close>`
+  while the client is connected still gets all members.
+- End :meth:`Guild.chunk` when its shard is disconnected by :meth:`ShardInfo.disconnect`,
+  with the members that have arrived. It waited until the shard had a new session, and so
+  did every later call for that :class:`Guild`. Later calls now raise
+  :exc:`ConnectionResetError` at once, as always without a connection.
+- Raise :exc:`asyncio.TimeoutError` from :meth:`Guild.query_members` at once in that case.
+- Don't send the request of a :meth:`Guild.query_members` that has ended while the rate limit
+  held it, for example because the client was removed from the guild. Such a call waited for
+  up to a minute, and could raise :exc:`ConnectionResetError` after :meth:`Client.close`. It
+  now raises :exc:`asyncio.TimeoutError` at once, as documented.
+- Return members from :meth:`Guild.query_members` who left and joined again while the rate
+  limit held the request. They were missing.
 - Free the memory of :meth:`Guild.query_members` calls that failed.
 - Free the memory of guilds that were still loading when the client was closed.
 - Cache the members if ``Guild.chunk(cache=True)`` is called while a call without
@@ -961,6 +986,15 @@ Connecting, reconnecting and closing:
   wait until the clock had caught up.
 - Let a client start again after :meth:`Client.close` and :meth:`Client.clear`. It
   raised "Session is closed". If you gave the client a connector, set a new one first.
+- Stop when :meth:`Client.start` is cancelled in the moment in which the client has connected
+  or has failed to, for example by Ctrl+C in :meth:`Client.run`. Before Python 3.12, the
+  client went on. :meth:`ShardInfo.connect`, :meth:`Client.wait_for` and
+  :meth:`Guild.query_members` lost a cancellation in the same way.
+- Don't log "Task exception was never retrieved" if the client is closed while it connects.
+  This also only happened before Python 3.12.
+- Keep the whole :class:`CustomActivity` of a client for its next login when
+  :attr:`Client.activity` is read. The first read removed its name: the next one returned an
+  :class:`Activity` without a name, and the next login sent it like that.
 
 User updates:
 
@@ -1027,9 +1061,35 @@ Shards:
 - Behavior change: show a new presence in :attr:`Guild.me` as soon as the shard of the guild
   has sent it. :meth:`AutoShardedClient.change_presence` waited for all shards first, and
   could then replace a newer presence.
+- Keep the newest presence in :attr:`Guild.me` if calls of :meth:`Client.change_presence`
+  overlap and the earlier one returns last. It also replaced the presence of a later
+  connection.
+- Show the presence of the bot in :attr:`Guild.me` of a guild that arrives later than the
+  presence: after the login, when the bot joins it, or when its outage ends. It had no
+  activity and the status ``offline`` until the next :meth:`Client.change_presence`, also if
+  the client had got an ``activity`` or a ``status`` for the login.
+- Behavior change: after a login without a presence the status of :attr:`Guild.me` is
+  ``online``, no longer ``offline``. With the presences intent Discord sends the presence of
+  the login. The library replaces it with the last one that the bot has sent.
+- Behavior change: send at most 5 changes of the presence in 20 seconds for each shard.
+  Discord ignored more of them without an error, and :attr:`Guild.me` showed a presence that
+  nobody saw. Now :meth:`Client.change_presence` waits, which can take about 20 seconds, or
+  longer if the limit on all messages is used up or the connection is lost. Only the last
+  one of the calls that wait is sent, and the others return together with it. If the client
+  or the shard is closed meanwhile, they raise :exc:`ConnectionResetError`. They also do if
+  the connection is lost while the client closes or after :meth:`Client.connect` has ended,
+  because it doesn't connect again.
+- Behavior change: if calls of :meth:`AutoShardedClient.change_presence` overlap, the last
+  call decides on every shard. An earlier one that took longer at the first shards could
+  replace its presence on the others.
 - Keep the number of shards of a reopened :class:`AutoShardedClient` if a
   :meth:`Client.start` from before :meth:`Client.clear` gets another one from Discord.
   The client could use the wrong shard for a guild, or none.
+- Behavior change: log in with one shard after the other, at least 5 seconds apart, if
+  :meth:`ShardInfo.reconnect` is called for several shards at once. Discord refused all but
+  the first one, and each refusal used up one of the bot's logins for the day. The same
+  holds for a client that is closed and started again right after it has logged in. Bots
+  with their own :meth:`Client.before_identify_hook` aren't affected.
 
 .. _vp2p7p1:
 

@@ -373,6 +373,7 @@ These happen with and without the fixes. `repro/limits.py` shows those without a
 - Sharding (`shard.py`), READY and member chunking (`state.py`), and voice. `_ready` is set at READY here.
 - Real time. A pause is a state that ends some time later, so TLC can't tell 5 s from 1024 s.
 - Python before 3.12, where `wait_for` runs `from_client` in a task of its own. The tests cover it: `connect()` hears of the
-  end of an attempt a moment later, so `clear()` can come first.
+  end of an attempt a moment later, so `clear()` can come first. A cancellation can come first, too
+  (`tests/test_cancelled_waits.py`).
 - More than one reopening, and a `clear()` without `close()`.
 - Threads that call `dispatch()`, and connectors from the user. The cases in `repro/` cover those.

@@ -1577,16 +1577,18 @@ async def test_start_from_before_clear_ends(world, launch):
     await closed(client, new)
 
 
+# An error that the library expects leads to another attempt, and any other one ends start()
+@pytest.mark.parametrize('error', [OSError('no network'), TypeError('a bug in the hook')], ids=['expected', 'unexpected'])
 @pytest.mark.asyncio
-async def test_attempt_from_before_clear_is_quiet(world):
+async def test_attempt_from_before_clear_is_quiet(world, error):
     async def fail():
-        raise OSError('no network')
+        raise error
 
     client, old, new, gate = await reopened_while_held(world, False, fail)
     gate.set()
     await ended(old, 'the old start() to end')
     await settle()
-    assert client.seen == []
+    assert client.seen == [] and not new.done()
     await closed(client, new)
 
 
@@ -1894,9 +1896,10 @@ async def test_number_of_shards_from_before_clear_is_ignored(world):
     await ended(old, 'the old start() to end')
     assert (client.shard_count, client._connection.shard_count) == (2, 2)
     assert sorted(client.shards) == list(client._connection.shard_ids) == [0, 1]
-    await client.change_presence(shard_id=1, status=discord.Status.idle)
     guild = await guild_of(world, client, 1)
     assert client._get_websocket(guild.id) is client._get_websocket(shard_id=1)
+    await client.change_presence(shard_id=1, status=discord.Status.idle)
+    assert guild.me.status is discord.Status.idle
     await closed(client, new)
 
 

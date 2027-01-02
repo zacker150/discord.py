@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 
 import pytest
 
 import discord
+from discord import app_commands
 from discord.ext import commands
+from discord.state import ChunkRequest
 from fakes import clock, payloads
 from fakes.clock import fake_clock, settle, until
 from state_world import BIG, BOT, OTHER_SHARD, World, finishes, guild, member, turns
@@ -583,13 +586,383 @@ def test_requests_end_at_any_moment(kind):
             done, pending = await asyncio.wait(tasks, timeout=29)
             for task in done:
                 # query_members() raises the last one at once, and not only after its 30 seconds
-                expected = (type(None), ConnectionResetError) + (asyncio.TimeoutError,) * (task is tasks[-1])
+                expected = (type(None), ConnectionResetError)
+                if task is tasks[-1]:
+                    expected = (asyncio.TimeoutError,)
+                    if kind == 'ready':  # Its connection was closed
+                        expected += (ConnectionResetError,)
                 assert isinstance(task.exception(), expected)
             assert not pending
             assert not [request for request in w.state._chunk_requests.values() if request.waiters] and not w.state._member_queries
 
     for ticks in range(1, 13):
         clock.run(main(ticks))
+
+
+def translator_waits_for(wait):
+    """A translator whose unload(), which close() waits for, waits for something itself."""
+
+    class Translator(app_commands.Translator):
+        async def unload(self):
+            await wait()
+
+        async def translate(self, string, locale, context):
+            return None
+
+    return Translator()
+
+
+def cog_waits_for(wait):
+    class Cog(commands.Cog):
+        async def cog_unload(self):
+            await wait()
+
+    return Cog()
+
+
+@pytest.mark.parametrize('first', ['request', 'close'])
+@pytest.mark.parametrize('lost', [False, True])
+@pytest.mark.parametrize('shards', [None, 1])
+@fake_clock
+async def test_close_ends_the_request_that_a_translator_waits_for(shards, lost, first):
+    """Only the end of close() ended it, which waited for the translator."""
+    async with World(1, shards=shards) as w:
+        await w.log_in()
+        requests, results = [], []
+        if first == 'request':
+            requests.append(w.chunk())
+            await settle()
+            await w.answer(w.requests()[0], ids=[1, 2], count=2)
+
+        async def wait():
+            if not requests:
+                requests.append(w.chunk())
+            if lost:
+                await settle()
+                await w.wire().abort()
+            results.append([m.id for m in await requests[0]])
+
+        await app_commands.CommandTree(w.client).set_translator(translator_waits_for(wait))
+        assert await finishes(asyncio.create_task(w.client.close()), 5)
+        assert results == [[1, 2] if first == 'request' else []]
+        assert await finishes(w.task, 5) and w.state._chunk_requests == w.state._member_queries == {}
+
+
+@fake_clock
+async def test_requests_that_join_another_one_during_close():
+    """A guild comes back while the client closes, and the library asks for its members itself."""
+    async with World(1) as w:
+        await w.up(1, members=BIG)
+        await asyncio.sleep(40)
+        results = []
+
+        async def wait():
+            await w.down(1)
+            await w.up(1, members=BIG)
+            assert w.state._chunk_requests
+            results.append(await w.client.get_guild(1).chunk())
+            with pytest.raises(asyncio.TimeoutError):
+                await w.client.get_guild(1).query_members('u')
+
+        await app_commands.CommandTree(w.client).set_translator(translator_waits_for(wait))
+        assert await finishes(asyncio.create_task(w.client.close()), 5) and results == [[]]
+
+
+@pytest.mark.parametrize('when', ['before', 'during'])
+@pytest.mark.parametrize(
+    ('shards', 'end'),
+    # If start() of a sharded client is cancelled, its shards are still read. See the next test.
+    [(None, 'cancelled'), *((shards, end) for shards in (None, 1) for end in ('4014', '4004', 'lost', 'refused', 'crash'))],
+)
+@fake_clock
+async def test_bot_closes_although_a_cog_waits_for_members(shards, end, when):
+    """start() ends, so nobody reads the answer. Bot.close() runs cog_unload before the client counts as closed."""
+    errors = {
+        '4014': discord.PrivilegedIntentsRequired,
+        'crash': TypeError,
+        'cancelled': asyncio.CancelledError,
+    }
+    ended = []
+    with pytest.raises(errors.get(end, discord.ConnectionClosed)):
+        async with World(1, shards=shards, bot=True, reconnect=end not in ('lost', 'refused')) as w:
+            await w.log_in()
+            request = w.chunk() if when == 'before' else None
+            await settle()
+
+            async def wait():
+                try:
+                    ended.append(await (request or w.client.get_guild(1).chunk()))
+                except ConnectionResetError as exc:  # As always without a connection
+                    ended.append(exc)
+
+            await w.client.add_cog(cog_waits_for(wait))
+            if end == 'cancelled':  # As run() does on Ctrl+C
+                w.task.cancel()
+            elif end == 'crash':
+                w.ws().received_message = None
+                await w.up(1)
+            elif end == 'lost':
+                await w.wire().abort()
+            else:
+                w.wire().conn.close(4004 if end == 'refused' else int(end))
+                await w.flush()
+            assert await finishes(w.task, 10)
+            # `async with` does the same
+            assert await finishes(asyncio.create_task(w.client.close()), 10)
+            assert len(ended) == 1 and (when == 'during' or ended == [[]])
+            await w.task
+
+
+@pytest.mark.parametrize('when', ['before', 'during'])
+@pytest.mark.parametrize('lost', [False, True])
+@fake_clock
+async def test_a_shard_answers_a_cog_after_ctrl_c(lost, when):
+    """run() cancels start(), but each shard has a task of its own that reads it, until it loses its connection.
+
+    That was its second loss in a row, so the shard makes a pause before it asks for the next attempt.
+    """
+    with pytest.raises(asyncio.CancelledError):
+        async with World(1, OTHER_SHARD, shards=2, bot=True) as w:
+            await w.log_in()
+            requests, ended = [], []
+
+            def ask():
+                requests.extend([w.chunk(1), w.chunk(OTHER_SHARD)])
+
+            async def wait():
+                if when == 'during':
+                    ask()
+                ended.append(await asyncio.gather(*requests))
+
+            await w.client.add_cog(cog_waits_for(wait))
+            await w.reconnect(0)
+            w.pause = 500.0
+            if when == 'before':
+                ask()
+                await settle()
+            w.task.cancel()
+            close = asyncio.create_task(w.client.close())
+            await settle()
+            if lost:
+                await w.wire(0).abort()
+                await settle()
+            else:
+                await w.answer(w.requests(0)[0])
+            assert not ended
+            await w.answer(w.requests(1)[0], shard=1)
+            assert await finishes(close, 60)
+            assert [len(members) for members in ended[0]] == [0 if lost else 3, 3]
+            await w.task
+
+
+@pytest.mark.parametrize('shards', [None, 1])
+@fake_clock
+async def test_cog_gets_members_while_the_bot_closes(shards):
+    """Bot.close() while the client is connected. Even a lost connection comes back until the cogs are gone."""
+    async with World(1, shards=shards, bot=True) as w:
+        await w.log_in()
+        ended = []
+
+        async def wait():
+            ended.append(await w.client.get_guild(1).chunk())
+
+        await w.client.add_cog(cog_waits_for(wait))
+        close = asyncio.create_task(w.client.close())
+        await settle()
+        await w.reconnect()
+        await asyncio.sleep(31)
+        await w.answer(w.requests()[0])
+        assert await finishes(close, 5) and len(ended[0]) == 3
+
+
+@pytest.mark.parametrize('close', [False, True])
+@fake_clock
+async def test_chunk_after_start_was_cancelled(close):
+    """A client whose start() was cancelled is started again, with or without close() and clear()."""
+    async with World(1) as w:
+        await w.log_in()
+        if close:
+            await w.reopen()
+        else:
+            w.task.cancel()
+            await settle()
+            assert await w.chunk() == []
+            await w.wire().abort()
+            await asyncio.sleep(5)
+            w.task = asyncio.create_task(w.client.connect())
+            await w.until(lambda: w.seen['connect'] == 2)
+        await w.log_in()
+        task = w.chunk()
+        await settle()
+        await w.answer(w.requests()[0])
+        assert await finishes(task, 1) and len(task.result()) == 3
+
+
+@pytest.mark.parametrize('arrived', [[], [1, 2]])
+@fake_clock
+async def test_shard_is_disconnected_while_chunk_waits(arrived):
+    """The bot disconnects a shard itself, so nothing brings the answer. Later calls joined the same request."""
+    async with World(1, OTHER_SHARD, shards=2) as w:
+        await w.log_in()
+        other = w.chunk(OTHER_SHARD)
+        tasks = [w.chunk(), w.chunk(), asyncio.create_task(w.client.get_guild(1).query_members('u'))]
+        await settle()
+        if arrived:
+            (request,) = [request for request in w.requests() if not request['limit']]  # Not the query
+            await w.answer(request, ids=arrived, count=2)
+        await w.client.get_shard(0).disconnect()
+        await settle()
+        assert [[m.id for m in task.result()] for task in tasks[:2]] == [arrived] * 2
+        assert isinstance(tasks[2].exception(), asyncio.TimeoutError)
+        late = w.chunk()
+        assert await finishes(late, 1) and isinstance(late.exception(), ConnectionResetError)
+
+        # The other shard isn't affected
+        await w.answer(w.requests(1)[0], shard=1)
+        assert len(other.result()) == 3
+
+        # It can ask again once the bot has connected it
+        await asyncio.sleep(5)
+        await w.client.get_shard(0).connect()
+        await w.until(lambda: w.seen['connect'] == 3)
+        await w.up(1)
+        again = w.chunk()
+        await settle()
+        await w.answer(w.requests()[0])
+        assert len(again.result()) == 3 and w.state._chunk_requests == {}
+
+
+@pytest.mark.parametrize('slow', [False, True])
+def test_requests_around_a_disconnect_of_their_shard(slow):
+    """Before, while and after the shard closes its connection. Nobody waits longer than for that.
+
+    If a task reads the socket, aiohttp first stops it. Until then the socket is open, and takes requests.
+    """
+
+    async def main(ticks):
+        async with World(1, shards=1) as w:
+            await w.log_in()
+            gate = asyncio.Event()
+            if slow:
+                w.behave(close_gate=gate)
+            else:
+                w.slow_sends(lambda: asyncio.sleep(0.001))
+            stop = asyncio.create_task(w.client.get_shard(0).disconnect())
+            await turns(ticks)
+            tasks = [w.chunk(), asyncio.create_task(w.client.get_guild(1).query_members('u'))]
+            await settle()
+            gate.set()
+            done, pending = await asyncio.wait([stop, *tasks], timeout=5)
+            assert not pending and w.state._chunk_requests == w.state._member_queries == {}
+            for task in tasks:
+                assert isinstance(task.exception(), (type(None), ConnectionResetError, asyncio.TimeoutError))
+
+    for ticks in range(8):
+        clock.run(main(ticks))
+
+
+@fake_clock
+async def test_members_after_the_bot_reconnects_a_shard():
+    """The library asks for them itself. The old request must not stand in the way of the new one."""
+    async with World(1, shards=1) as w:
+        await w.up(1, members=BIG)
+        assert len(w.requests()) == 1
+        await w.client.get_shard(0).disconnect()
+        assert await finishes(asyncio.create_task(w.client.wait_until_ready()), 5)
+        await asyncio.sleep(5)
+        await w.client.get_shard(0).connect()
+        await w.until(lambda: w.seen['connect'] == 2)
+        await w.up(1, members=BIG)
+        await w.answer(w.requests()[0])
+        assert w.client.get_guild(1).get_member(3) and w.state._chunk_requests == {}
+
+
+@pytest.mark.parametrize('shards', [None, 1])
+def test_close_ends_in_every_order(shards):
+    """CloseReturns and CallsEnd of specs/ready-chunking, for every order of up to three of these steps.
+
+    Discord answers every request that it gets. Then the bot closes, and a cog and a translator ask for members again. The
+    connection can be lost before the translator gets its answer.
+    """
+
+    async def main(steps, lost):
+        async with World(1, shards=shards, bot=True, manual=False) as w:
+            await asyncio.sleep(10)
+            guild, calls = w.client.get_guild(1), []
+
+            def call(coro):
+                calls.append(asyncio.create_task(coro))
+
+            async def wait(lost=False):
+                if lost:
+                    await asyncio.sleep(31)  # Discord refuses a second request within 30 seconds
+                    w.behave(hold={'GUILD_MEMBERS_CHUNK'})
+                call(guild.chunk())
+                if lost:
+                    await settle()
+                    await w.wire().abort()
+                await asyncio.wait(calls)
+
+            await w.client.add_cog(cog_waits_for(wait))
+            await w.client.tree.set_translator(translator_waits_for(lambda: wait(lost)))
+            for step in steps:
+                if step == 'chunk':
+                    call(guild.chunk())
+                elif step == 'query':
+                    call(guild.query_members('u'))
+                elif step == 'limit':
+                    w.use_up_rate_limit()
+                elif step == 'lost':
+                    await w.wire().abort()
+                elif step == 'ctrl-c':
+                    w.task.cancel()
+                else:
+                    await w.client.get_shard(0).disconnect()
+                await turns(3)
+
+            wire, sent = w.wire(), []
+            closed = asyncio.create_task(w.client.close())
+            closed.add_done_callback(lambda _: sent.extend(wire.conn.data(8)))
+            assert await finishes(closed, 200), (steps, lost)
+            assert all(task.done() for task in calls), steps
+            await asyncio.sleep(100)
+            assert wire.conn.data(8) == sent and w.state._chunk_requests == w.state._member_queries == {}, steps
+            for task in calls:
+                assert isinstance(task.exception(), (type(None), ConnectionResetError, asyncio.TimeoutError)), steps
+            w.task.cancel()
+            await asyncio.wait([w.task])
+            if 'ctrl-c' in steps:
+                assert w.task.cancelled()
+
+    options = ['chunk', 'query', 'limit', 'lost', 'ctrl-c', *(['stop'] if shards else [])]
+    for count in range(4):
+        for steps, lost in itertools.product(itertools.permutations(options, count), (False, True)[: 4 - count]):
+            try:
+                clock.run(main(steps, lost))
+            except asyncio.CancelledError:
+                assert 'ctrl-c' in steps  # Of start(), at the end of the block
+
+
+@pytest.mark.parametrize('cls', [discord.Client, discord.AutoShardedClient])
+def test_close_after_the_event_loop_of_a_request_was_closed(cls):
+    """Without asyncio.run(), nobody cancels the tasks of a loop that ends."""
+    client, loop = cls(intents=discord.Intents.all()), asyncio.new_event_loop()
+    request = ChunkRequest(1, 0, loop, lambda _: None)
+
+    async def leave():
+        await client._async_setup_hook()
+        client._connection._chunk_requests[1] = request
+        request.sending = asyncio.create_task(asyncio.sleep(100))
+        waiting = asyncio.create_task(request.wait())
+        await asyncio.sleep(0)
+        return waiting
+
+    waiting = loop.run_until_complete(leave())
+    loop.close()
+    asyncio.run(client.close())
+    assert client._closing_task.done() and client._connection._chunk_requests == {}
+    for task in (waiting, request.sending):
+        task._log_destroy_pending = False
 
 
 @fake_clock
@@ -670,6 +1043,104 @@ async def test_query_members_leaves_no_request():
         with pytest.raises(ConnectionResetError):
             await guild.query_members('a')
         assert w.state._chunk_requests == {} and w.state._member_queries == {}
+
+
+@pytest.mark.parametrize('end', ['removed', 'disconnected', 'close', 'reopen', 'clear'])
+@fake_clock
+async def test_query_members_ends_while_the_rate_limit_holds_it(end):
+    """Its message went out a minute later, or raised the error of the closed connection."""
+    async with World(1, shards=1) as w:
+        await w.log_in()
+        wire = w.wire()
+        w.use_up_rate_limit()
+        task = asyncio.create_task(w.client.get_guild(1).query_members('u'))
+        await settle()
+        if end == 'removed':
+            await w.gone(1)
+        elif end == 'disconnected':
+            await w.client.get_shard(0).disconnect()
+        elif end == 'close':
+            await w.client.close()
+        elif end == 'reopen':
+            await w.reopen()
+        else:
+            w.client.clear()
+        assert await finishes(task, 1) and isinstance(task.exception(), asyncio.TimeoutError)
+        await asyncio.sleep(120)
+        assert wire.conn.data(8) == w.requests() == [] and w.state._chunk_requests == w.state._member_queries == {}
+
+
+@fake_clock
+async def test_bot_is_removed_as_the_rate_limit_lets_a_query_go():
+    """The client hears of it in the same moment, just before the turn of the message."""
+    async with World(1) as w:
+        await w.log_in()
+
+        def remove():
+            w.gateway.delete(1, outage=False)
+            w.arrive_now()
+
+        w.use_up_rate_limit()
+        asyncio.get_running_loop().call_later(60, remove)
+        task = asyncio.create_task(w.client.get_guild(1).query_members('u'))
+        assert await finishes(task, 61) and isinstance(task.exception(), asyncio.TimeoutError)
+        assert w.requests() == []
+
+
+@fake_clock
+async def test_query_members_has_30_seconds_after_the_rate_limit():
+    async with World(1) as w:
+        await w.log_in()
+        w.use_up_rate_limit()
+        answered, late = (asyncio.create_task(w.client.get_guild(1).query_members(name)) for name in 'ab')
+        await asyncio.sleep(85)
+        assert not answered.done()
+        await w.answer(next(request for request in w.requests() if request['query'] == 'a'))
+        assert len(answered.result()) == 3
+        await asyncio.sleep(10)
+        assert isinstance(late.exception(), asyncio.TimeoutError)
+
+
+@fake_clock
+async def test_member_leaves_and_joins_while_the_rate_limit_holds_a_query():
+    """The answer is newer than that, so it has them."""
+    async with World(1) as w:
+        await w.log_in()
+        w.use_up_rate_limit()
+        task = asyncio.create_task(w.client.get_guild(1).query_members('u'))
+        await settle()
+        await removed(w, 2)
+        await w.emit('GUILD_MEMBER_ADD', member(2))
+        assert w.requests() == []
+        await asyncio.sleep(61)
+        await w.answer(w.requests()[0])
+        assert sorted(m.id for m in await task) == [1, 2, 3]
+
+
+@pytest.mark.parametrize('broken', [False, True])
+def test_query_members_is_cancelled_at_any_moment(broken):
+    """Its message isn't sent any more, and nothing is left. An error that came at the same moment isn't logged."""
+
+    async def main(ticks):
+        async with World(1) as w:
+            await w.log_in()
+            w.behave(broken=broken)
+            w.use_up_rate_limit()
+            held = asyncio.create_task(w.client.get_guild(1).query_members('a'))
+            await settle()
+            held.cancel()
+            await settle()
+            w.ws()._rate_limiter.sent.clear()
+            task = asyncio.create_task(w.client.get_guild(1).query_members('b'))
+            await turns(ticks)
+            task.cancel()
+            await asyncio.gather(held, task, return_exceptions=True)
+            await asyncio.sleep(120)
+            assert held.cancelled() and w.state._chunk_requests == w.state._member_queries == {}
+            assert not [request for request in w.requests() if request['query'] == 'a']
+
+    for ticks in range(10):
+        clock.run(main(ticks))
 
 
 @pytest.mark.parametrize('arrived', [False, True])

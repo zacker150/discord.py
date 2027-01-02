@@ -1,6 +1,6 @@
 # The limit on sending to the gateway
 
-A TLA+ model of `GatewayRatelimiter` in `discord/gateway.py`. TLC, the TLA+ model checker, tries every order in which the
+A TLA+ model of `GatewayRatelimiter` in `discord/gateway.py`. A second module has the limit on [changes of the presence](#changes-of-the-presence). TLC, the TLA+ model checker, tries every order in which the
 tasks that send, the heartbeat and the clocks can act.
 
 The model finds three bugs in the library at commit `30d6a542`. Each was reproduced with the real library. With the fixes
@@ -92,6 +92,102 @@ The limit is 2 messages in 4 ticks with 3 senders, a heartbeat every 3 ticks, an
 Each run takes about 10 seconds. "(all)" means that TLC visited every state that the model can reach. A run that
 breaks a property stops there, so its number of states varies a little between runs. `Coverage.cfg` takes every
 action. Without the fixes there is no limit to what goes out at the very end of a window, so that config has a bound.
+
+## Changes of the presence
+
+Discord takes 5 changes of a bot's presence in 20 seconds from each session, and ignores more
+[without an error](../discord-behaviour.md#presence). Its 20 seconds begin with the first change. The library sent them all. So the last one could get lost,
+and `guild.me` showed a presence that nobody saw. `PresenceRatelimiter` in `discord/gateway.py` now keeps to that limit, and `PresenceLimiter.tla` is its model.
+
+- At most 5 changes go out in any 20.5 seconds. The half second is for the network: the sixth change can travel faster than the first.
+- A change waits until there is room. Only the last one that waits is sent. The calls before it return when that is done, or raise its error.
+- If the last call is cancelled before it is sent, the one before it is the last one again.
+- `GatewayRatelimiter` has a limit of its own, on all messages. Which change goes out is decided when that lets it go, so it is the last one also then.
+  A change counts from that moment.
+- Each connection passes the limiter on to the next one. A resumed session goes on counting, as at Discord, and a new one starts afresh.
+  Calls that wait when a connection is lost are sent on the next one, in their turn. They fail if the client or the shard is closed, or if no
+  next one comes.
+- Nobody opens another connection once the client has begun to close, or `connect()` is over, for example after Ctrl+C, or a shard has stopped for
+  good. From then on a call waits only as long as there is a connection that is logged in. `close()` waits for the cleanups of cogs and of the
+  translator, and a cleanup can wait for a call, so a call that waits in vain would keep the client open forever. While the connection is there, the
+  last presence of a cleanup is still sent. An attempt that was under way can still succeed, and then calls work again.
+  If `connect()` is called again and the client isn't closing, it goes on with the limiter, and calls wait for its next connection again.
+- `ShardInfo.disconnect()` closes the limiter of that shard, so calls fail until somebody connects it again. They could wait for that, but it may never
+  happen, and a call for all shards would wait with them.
+- The limiter is closed just before the socket. A call in between raises an error, because nobody would end its wait.
+  A client closes both after its voice clients and its translator are done, and until then calls work as usual.
+- A change counts even if its send fails, because Discord can have it.
+- With shards, a call goes from one to the next. Calls have numbers, so that one that comes late to a shard doesn't replace the presence of a later call.
+  It waits for the send of the later one, and returns or raises its error.
+- As far as measured, Discord [tells a bot no presence of its own but that of the login](../discord-behaviour.md#presence), and that only with the
+  presences intent. So the limiter remembers the one that `guild.me` shows: that of the login, and then that of each change whose call is over, unless a later one was. It
+  replaces the one in `GUILD_CREATE`. Activity and status are the objects that the bot gave, so `Status.invisible` is shown as `invisible`, although
+  others see `offline`. `guild.me` gets it when a server arrives (`GUILD_CREATE`), which is
+  after the login, when the bot joins it or when its outage ends, when an answer about members replaces `guild.me`, and when an interaction arrives
+  before its server. Servers that are there
+  already get it from `change_presence()`. Each shard has its own.
+
+| Bug | What happens | Trigger | Property | Severity |
+| --- | --- | --- | --- | --- |
+| `Unlimited` | Others see an old presence until the next change, and `guild.me` shows the new one. | More than 5 changes in 20 seconds, for example a counter that changes every 3 seconds. | `DoneMeansSeen`, `CacheIsRight` | medium |
+| `ByArrival` | One shard has the presence of an earlier call, and the others that of the last one. | `AutoShardedClient.change_presence()` is called again while the first call waits at a shard. | `NeverOlder` | low |
+| `ArrivesEmpty` | `guild.me` shows `offline` and no activity until the next change. | The bot has a presence when a server arrives: from the login, or from a change before that, for example in `on_connect` or before the bot joins the server. | `CacheIsRight` | medium |
+
+| Property | In plain words |
+| --- | --- |
+| `DoneMeansSeen` | Once a call has returned, others see its presence or that of a later call, as soon as it has arrived. |
+| `NothingLost` | Discord ignores nothing of what reaches it. |
+| `NeverOlder` | Nobody sees the presence of an earlier call after that of a later one. |
+| `CacheIsRight` | `guild.me` shows what others see, once the server has arrived and nothing is on its way. |
+| `NobodyWaitsForClosed` | Nobody waits for a client that is closed. |
+| `EverybodyReturns` (liveness) | Every call ends. |
+| `ClosingEnds` (liveness) | `close()` ends, although a cleanup waits for a call and the connection is lost. |
+
+In the model 2 changes are allowed in 3 ticks, the library waits one tick longer, and a message takes up to one tick. Calls come in any order and
+at any time, also during the closing and after it. A closed shard can connect again with the same limiter, as `ShardInfo.connect()` does it. For a client
+closed is final: `clear()` and `start()` make a new limiter. The model lets such a shard also resume its session, which is more than what can happen.
+A server arrives at any time after the login, and again after an outage. A new session begins without it.
+The closing of a client has two steps. First nobody opens another connection, which is also so after Ctrl+C. Then the cleanups run, and only after them
+the limiter and the socket are closed. Which calls a cleanup waits for isn't known, so in the model the second step waits for all of them.
+
+| Config | What is different | Result | Distinct states | Time |
+| --- | --- | --- | --- | --- |
+| `Presences.cfg` | all fixed, 3 calls that can be cancelled, the connection can be closed, and it is lost or opened again once | no error | 1,207,452 (all) | 3 min 23 s |
+| `PresencesLarger.cfg` | 5 calls, the connection is lost once but not closed, safety only | no error | 29,805,976 (all) | 13 min 53 s |
+| `PresencesCoverage.cfg` | only `OutlivesClient` and `CallAfterClose` fixed, checks only `TypeOK`, every action is taken | no error | 8,903,836 (all) | 6 min 14 s |
+| `PresencesUnlimited.cfg` | as it was | `DoneMeansSeen` fails | | 3 s |
+| `PresencesUnlimitedCache.cfg` | as it was | `CacheIsRight` fails | | 4 s |
+| `PresencesByArrival.cfg` | calls have no numbers | `NeverOlder` fails | | 3 s |
+| `PresencesArrivesEmpty.cfg` | as it was | `CacheIsRight` fails | | 3 s |
+| `PresencesArrivesWithLogin.cfg` | wrong fix where a server that arrives gets the presence of the login, also after a change | `CacheIsRight` fails | | 5 s |
+| `PresencesForgetsOnResume.cfg` | wrong fix where a resumed session starts a new count | `NothingLost` fails | | 5 s |
+| `PresencesCountedEarly.cfg` | wrong fix that counts a change before `GatewayRatelimiter` lets it go | `NothingLost` fails | | 4 s |
+| `PresencesReturnsEarly.cfg` | wrong fix where a call returns as soon as a later one waits | `DoneMeansSeen` fails | | 2 s |
+| `PresencesForgetsFailure.cfg` | wrong fix where a call that comes late returns at once, although the later one can fail | `DoneMeansSeen` fails | | 4 s |
+| `PresencesOutlivesClient.cfg` | wrong fix that goes on waiting after the client is closed | `NobodyWaitsForClosed` fails | | 3 s |
+| `PresencesCallAfterClose.cfg` | wrong fix where a call waits that comes between the closing of the limiter and that of the socket | `NobodyWaitsForClosed` fails | | 5 s |
+| `PresencesLostInClosing.cfg` | wrong fix where a call waits for the next connection if this one is lost while the client closes | `ClosingEnds` fails | | 9 s |
+| `PresencesClosingWhileLost.cfg` | wrong fix where a call goes on waiting if the client closes while it has no connection | `ClosingEnds` fails | | 11 s |
+| `PresencesNoExtra.cfg` | wrong fix without the half second | `NothingLost` fails | | 3 s |
+| `PresencesStuck.cfg` | `GatewayRatelimiter` never lets anybody through | `EverybodyReturns` fails | | 5 s |
+
+The PC was busy with other work, so the times are longer than they need to be. A run that breaks a property stops there. Its number of states depends
+on the number of workers, so it is left out.
+
+`tests/test_presence_limit.py` checks `DoneMeansSeen`, `NeverOlder` and `CacheIsRight` on the real library with random calls, cancellations, pauses, lost connections and new sessions.
+`tests/test_presence_guilds.py` checks `CacheIsRight` while servers arrive, leave and have outages between random calls, lost connections and new sessions.
+`tests/test_presence_cleanup.py` checks `ClosingEnds` with Ctrl+C, lost connections, `close()` and calls in random orders.
+
+**Known limits.**
+
+- On a slow network the first changes can arrive more than half a second later than the library sent them. Then the sixth can still be lost.
+- Nobody tells the library whether Discord got a presence if its call is cancelled during the send. `guild.me` keeps the old one then,
+  also that of a server that arrives later, and even if `GUILD_CREATE` has the new one.
+- The same holds if the connection is lost during the send. Discord may have that presence or not.
+- A call that is made while there is no connection raises an error at once, also if earlier calls still wait. Once there is a new socket, it waits
+  until that is logged in, or raises the same error if the client closes.
+- In the model nobody connects again for good after the first step of the closing. So it can't see a second `connect()` after one that was
+  cancelled. `test_connect_is_called_again` in `tests/test_presence_cleanup.py` has that order.
 
 ## Messages in the background
 
