@@ -372,7 +372,8 @@ ANONYMOUS = 'aNULL:@SECLEVEL=0'
 class Connect:
     """A proxy on this computer. It answers CONNECT and then speaks TLS in Discord's place, in front of the fake server.
 
-    If that one closes or resets a connection, the proxy does the same. With `refusal` it lets nobody through.
+    If that one closes or resets a connection, the proxy does the same. With `refusal` it lets nobody through, and
+    with None it can't be reached.
     """
 
     def __init__(self, refusal=b''):
@@ -381,9 +382,12 @@ class Connect:
         self.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         self.tls.maximum_version = ssl.TLSVersion.TLSv1_2
         self.tls.set_ciphers(ANONYMOUS)
-        self.listener = socket.create_server(('127.0.0.1', 0))
+        self.listener = socket.socket()
+        self.listener.bind(('127.0.0.1', 0))
         self.url = f'http://127.0.0.1:{self.listener.getsockname()[1]}'
-        threading.Thread(target=self.accept, daemon=True).start()
+        if refusal is not None:
+            self.listener.listen()
+            threading.Thread(target=self.accept, daemon=True).start()
 
     def accept(self):
         while True:
@@ -465,8 +469,6 @@ async def test_sync_edit_through_a_proxy_is_repeated_after_a_lost_reply(monkeypa
 async def test_sync_edit_without_a_way_through_the_proxy_is_not_repeated(monkeypatch, refusal):
     """The proxy refuses the connection, or can't be reached."""
     proxy = Connect(refusal)
-    if refusal is None:
-        proxy.listener.close()
     async with running(api := WebhookAPI()):
         monkeypatch.setattr(discord.http.Route, 'BASE', discord.http.Route.BASE.replace('http:', 'https:'))
         with proxy.listener, mock.patch('discord.webhook.sync.time.sleep') as sleep:
