@@ -302,6 +302,21 @@ the real Discord. `KeepsVoice` and `ByShard` are the fix:
 
 No config breaks `EndsForAReason`. It does fail if `reconnect=False` is taken out of its reasons.
 
+`VoiceCleared.tla` extends `VoiceSessions.tla`. It drops two things that the model above takes for granted: that the cache has
+every guild that the bot is in, and that a disconnect takes one step. `Client.clear()` empties the cache of a client that may
+still be connected, and a `disconnect()` waits for up to a minute if the client may not send.
+
+- `FindsCalls`: the library finds the voice client of an event although the guild isn't cached. Without that, a client that was
+  kicked, or whose guild is gone, is never told. This is the bug `cleared` of [the voice client](../voice-client-api/README.md).
+- `CloseTakesOver`: `close()` ends a client although its `disconnect()` still waits. This is the bug `overlap` there.
+
+| Config | Limits | Result | Distinct |
+| --- | --- | --- | --- |
+| `VoiceCleared` | as `VoiceSessions`, with one `clear()`, kicks and slow disconnects | no error | 519,687 |
+| `VoiceClearedDead` | without `FindsCalls` | `NoDeadCall` fails | about 1,000 |
+| `VoiceClearedStuck` | without `FindsCalls` | `CallsComeBack` fails | about 600,000 |
+| `VoiceCloseWaits` | without `CloseTakesOver` | `ClosedMeansNoVoice` fails | about 2,500 |
+
 A call is one step here: joining, the voice server and the audio are left out. The model of
 [the voice client](../voice-client-api/README.md) has the steps of joining, moving and leaving, for one guild.
 `tests/test_voice_new_session.py` tests all of it with the real library.

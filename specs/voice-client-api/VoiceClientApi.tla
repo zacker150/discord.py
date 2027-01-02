@@ -34,7 +34,11 @@ CONSTANTS
          "drain"   a send to the gateway writes its message, but returns only
                    after the answers have arrived
          "session" Discord ends the gateway session, which takes the bot out of voice
-         "removed" the client's channel isn't in the new session *)
+         "removed" the client's channel isn't in the new session
+         "clear"   the program calls Client.clear() while the client is connected
+         "limit"   the library has sent as much as it may for now, so a join or a move waits
+                   in the send queue of the gateway
+         "hang"    the voice server takes the connection, and then doesn't answer *)
     Faults,
     Endless,    \* Faults that never stop.
     Reconnect,  \* connect(reconnect=...)
@@ -52,7 +56,8 @@ AllBugs == {"cancel", "restart", "joining", "handler", "force", "evict", "stale"
             "swallow", "oldpython", "silent", "movestate", "arrive",
             "pending", "gone", "clock", "late", "early", "shutdown", "rejoin",
             "halves", "older", "wiped", "codes",
-            "kept", "anew", "deaf", "outlast", "target", "guild", "persist"}
+            "kept", "anew", "deaf", "outlast", "target", "guild", "persist",
+            "cleared", "overlap", "deadline", "unsent", "surviving", "opening"}
 
 ASSUME /\ Fixed \subseteq AllBugs /\ Endless \subseteq Faults
        /\ Reconnect \in BOOLEAN /\ 0 \notin Tasks
@@ -87,6 +92,10 @@ Fix(bug) == bug \in Fixed
    s.ghost            the channel in which Discord still has the bot because of a session
                       that is over, or 0
    s.want             the channel that the program asked for last, or 0 if that call failed
+   s.cached           the guild is in the cache
+   s.closer           the task that called Client.close(), or 0
+   s.line             the tasks that wait in move_to(), the latest last. Without those that a
+                      later move_to() has overruled, because it took the bot elsewhere
    s.bad              what has gone wrong; see the properties *)
 
 (* An event: 1 or 2 is a VOICE_STATE_UPDATE with that channel after a join or a move,
@@ -133,6 +142,9 @@ IsLeave(e) == e > 10
    out    the gateway session was replaced, and it hasn't asked to join again (_out_of_voice)
    lost   and the guild of the new session hasn't come (_awaits_guild)
    hold   its next join waits for the gateway: every join but the first attempt of connect()
+   asked  it may have asked to join in this gateway session (_asked_to_join, which the "unsent"
+          fix adds)
+   to     the channel of the join that waits in the send queue, or 0
    over   somebody has called disconnect(cleanup=True) on it (_closed, which
           the fixes add)
    gone   its cleanup is done (_cleaned_up)
@@ -142,13 +154,14 @@ Client(ch) ==
     [st |-> "disc", chan |-> ch, drv |-> "join", role |-> "conn", res |-> "none",
      ws |-> "none", due |-> FALSE, told |-> FALSE, heard |-> FALSE,
      req |-> 0, at |-> 0, bal |-> 0, srv |-> 0, old |-> 0, pre |-> <<>>,
-     mis |-> FALSE, ban |-> FALSE, out |-> FALSE, lost |-> FALSE, hold |-> FALSE, over |-> FALSE, gone |-> FALSE, hs |-> {}]
+     mis |-> FALSE, ban |-> FALSE, out |-> FALSE, lost |-> FALSE, hold |-> FALSE, asked |-> FALSE, to |-> 0, over |-> FALSE, gone |-> FALSE, hs |-> {}]
 Unsure == 3
 Unused == [Client(1) EXCEPT !.drv = "none", !.gone = TRUE, !.over = TRUE]
 
 (* Drivers:
      none    no such task
      join    about to send a join. The task may not have started yet.
+     queued  the join waits in the send queue of the gateway ("limit")
      sent    the join is written, but the send hasn't returned ("drain")
      wait    _wait_for_state(got_both_voice_updates)
      open    _connect_websocket
@@ -159,24 +172,26 @@ Unused == [Client(1) EXCEPT !.drv = "none", !.gone = TRUE, !.over = TRUE]
      poll    the runner polls the websocket
      newsrv  _wait_for_new_server
      fopen, fshake   _follow_to_new_server
+     stuck   it waits for a voice server that doesn't answer, without a timeout of its own ("hang").
+             aiohttp gives up after 5 minutes. The model takes that for never.
      lost    _reconnect_until_connected sleeps
      left    ... and has written its leave, but the send hasn't returned
      fclose  it called disconnect(), which closes the websocket *)
-Drivers == {"none", "join", "sent", "wait", "open", "shake", "held", "back", "refused",
+Drivers == {"none", "join", "queued", "stuck", "sent", "wait", "open", "shake", "held", "back", "refused",
             "poll", "newsrv", "fopen", "fshake", "lost", "left", "fclose"}
 
-(* pc: idle; conn waits for connect(); mwait for a move; dclose and dwait for
+(* pc: idle; conn waits for connect(); mqueue for its turn to send a move; mwait for a move; dclose and dwait for
    disconnect() to close the websocket and to hear that it left. djoin waits
    for a disconnect() that somebody else has called.
    exc: a CancelledError is on its way up while disconnect() finishes.
-   tmo: the move has a timeout.  prev: the state it goes back to. *)
-Idle == [pc |-> "idle", c |-> 0, ch |-> 0, exc |-> FALSE, tmo |-> FALSE, prev |-> "disc"]
+   tmo: the move has a timeout.  late: that has passed.  prev: the state it goes back to. *)
+Idle == [pc |-> "idle", c |-> 0, ch |-> 0, exc |-> FALSE, tmo |-> FALSE, late |-> FALSE, prev |-> "disc"]
 
 Init == s = [owner |-> 0, place |-> 0, fresh |-> 0, last |-> 0, asked |-> 0,
              ignored |-> FALSE, ev |-> <<>>, reg |-> 0,
              k |-> [c \in Clients |-> Unused], u |-> [t \in Tasks |-> Idle],
              closing |-> FALSE, exited |-> FALSE, reads |-> TRUE,
-             gw |-> "up", ghost |-> 0, want |-> 0,
+             gw |-> "up", ghost |-> 0, want |-> 0, cached |-> TRUE, closer |-> 0, line |-> <<>>,
              ops |-> 0, faults |-> 0, crossed |-> FALSE, swap |-> 0, bad |-> {}]
 
 K(z, c, r) == [z EXCEPT !.k[c] = r]
@@ -190,6 +205,10 @@ Quiet(z) == (z.ev = <<>> /\ z.gw # "silent") \/ ~z.reads
 Reaches(z) == z.gw \in {"up", "login"}  \* What the library sends gets to Discord.
 Away(z, c) == z.gw = "away" \/ z.k[c].lost  \* A join has to wait.
 Connecting(z, c) == \E t \in Tasks : z.u[t].pc = "conn" /\ z.u[t].c = c
+\* The move_to() calls on client c whose requests wait in the send queue, and those that decide where it joins.
+Queued(z, c) == {t \in Tasks : z.u[t].pc = "mqueue" /\ z.u[t].c = c}
+Line(z, c) == SelectSeq(z.line, LAMBDA t : z.u[t].c = c)
+Last(seq) == seq[Len(seq)]
 Can(f) == f \in Faults /\ (f \in Endless \/ s.faults < MaxFaults)
 Hurt(z, f) == IF f \in Endless THEN z ELSE [z EXCEPT !.faults = @ + 1]
 
@@ -230,15 +249,17 @@ In(z, c, ch, t) ==
 (* Parts of VoiceConnectionState *)
 
 \* change_voice_state(channel=None), and what _voice_disconnect does around it. A client whose session was replaced isn't
-\* in voice, so it sends nothing.
+\* in voice, so it sends nothing. "pointless": it can't have asked to join. "zombie": it says nothing, though the request of a
+\* move_to() that waits in the send queue will bring the bot into voice.
 Leave(z, c, records) ==
     LET k == z.k[c]
-        w == Say([z EXCEPT !.crossed = @ \/ z.ev # <<>>], z.owner \notin {0, c}, "evict")
+        w == Say(Say([z EXCEPT !.crossed = @ \/ z.ev # <<>>], z.owner \notin {0, c}, "evict"), ~k.asked, "pointless")
         \* If it can't be sent, there is nothing to wait for.
         fails == z.gw = "away"
         out(y, e) == IF ~Reaches(y) THEN y
                      ELSE IF y.ghost # 0 THEN y ELSE Out(y, e) IN  \* Only the session that joined can leave.
-    IF k.out THEN K(z, c, [k EXCEPT !.st = "disc", !.req = IF Fix("pending") THEN 0 ELSE @])
+    IF k.out \/ (Fix("unsent") /\ ~k.asked)
+    THEN K(Say(z, ~k.out /\ Queued(z, c) # {}, "zombie"), c, [k EXCEPT !.st = "disc", !.req = IF Fix("pending") THEN 0 ELSE @])
     ELSE out(K(w, c, [k EXCEPT !.st = "disc", !.due = ~fails /\ (records \/ @),
                           !.told = (~records /\ @) \/ (fails /\ k.over),
                           !.req = IF Fix("pending") THEN 0 ELSE @,
@@ -251,7 +272,7 @@ Begin(z, c, own) ==
     LET k == z.k[c]
         stops == ~own /\ (Fix("joining") \/ k.role = "run")
         r == [k EXCEPT !.over = TRUE,
-                       !.drv = IF stops THEN "none" ELSE @,
+                       !.drv = IF stops THEN "none" ELSE @, !.to = IF stops THEN 0 ELSE @,
                        !.res = IF stops /\ k.role = "conn" /\ @ = "none" THEN "error" ELSE @]
     IN Leave(K(z, c, r), c, TRUE)
 
@@ -266,7 +287,7 @@ Done(z, c) == Fix("evict") /\ z.k[c].over
 
 IsOpen(z, c) == z.k[c].ws = "open"   \* Closing it takes a while.
 \* disconnect(wait=True) has something to wait for.
-Waits(z, c) == z.reg = c /\ ~z.k[c].told /\ ~z.k[c].out /\ ~(Fix("shutdown") /\ z.closing)
+Waits(z, c) == z.reg = c /\ ~z.k[c].told /\ ~z.k[c].out /\ (Fix("unsent") => z.k[c].asked) /\ ~(Fix("shutdown") /\ z.closing)
 
 \* The connector or the runner disconnects by itself.
 OwnFinish(z, c, res) ==
@@ -290,7 +311,7 @@ Fails(z, c, res) ==
    nothing if the client was closed, or restarted by another handler. *)
 Restart(z, c) ==
     IF Fix("handler") /\ (z.k[c].over \/ z.k[c].drv # "none") THEN z
-    ELSE K(z, c, [z.k[c] EXCEPT !.drv = "join", !.role = "conn", !.res = "none", !.hold = FALSE])
+    ELSE K(z, c, [z.k[c] EXCEPT !.drv = "join", !.to = 0, !.role = "conn", !.res = "none", !.hold = FALSE])
 
 (* soft_disconnect and connect(wait=False). Cancelling the connector raises
    CancelledError in a task that awaits connect(). *)
@@ -300,7 +321,7 @@ StartOver(z, c, st) ==
         w == IF Fix("restart") \/ hit = {} THEN z
              ELSE [z EXCEPT !.u = [t \in Tasks |-> IF t \in hit THEN Idle ELSE z.u[t]],
                             !.bad = @ \cup {"restart"}]
-        v == K(w, c, [k EXCEPT !.st = st, !.drv = "none", !.ws = "none", !.ban = FALSE]) IN
+        v == K(w, c, [k EXCEPT !.st = st, !.drv = "none", !.to = 0, !.ws = "none", !.ban = FALSE]) IN
     IF IsOpen(z, c) THEN K(v, c, [v.k[c] EXCEPT !.hs = @ \cup {"restart"}])
     ELSE Restart(v, c)
 
@@ -328,7 +349,7 @@ Join(c) ==
                       k.ban, "again")
         \* With the "wiped" fix, the count starts anew if all that came was for an earlier client.
         anew == ~k.heard
-        ready == [k EXCEPT !.st = IF @ = "disc" THEN "guild" ELSE @, !.drv = "wait", !.out = FALSE,
+        ready == [k EXCEPT !.st = IF @ = "disc" THEN "guild" ELSE @, !.drv = "wait", !.out = FALSE, !.asked = TRUE,
                            !.bal = IF Fix("wiped") /\ anew THEN 0 ELSE @,
                            !.srv = IF Fix("wiped") /\ anew THEN 0 ELSE @,
                            !.old = IF anew THEN 0 ELSE @,
@@ -336,8 +357,9 @@ Join(c) ==
                            !.pre = IF anew THEN <<>>
                                    ELSE [i \in DOMAIN @ |-> IF i = Len(@) THEN <<k.bal + k.old>> ELSE @[i]]]
         slow == [ready EXCEPT !.st = IF Fix("early") THEN @ ELSE k.st, !.drv = "sent"]
+        queued == [ready EXCEPT !.drv = "queued", !.asked = k.asked, !.to = k.chan]
     IN
-    /\ k.drv = "join"
+    /\ k.drv = "join" /\ Queued(s, c) = {}
     /\ k.hold => s.gw # "away" /\ (Fix("guild") => ~k.lost)
     /\ IF Fix("rejoin") /\ k.st # "disc"
        THEN s' = K(Say(s, k.over \/ s.reg # c, "zombie"), c, [k EXCEPT !.drv = "wait"])
@@ -345,7 +367,18 @@ Join(c) ==
        ELSE \/ s' \in In(Heal(K(before, c, ready), c), c, k.chan, 0)
             \/ Can("drain") /\ s' \in In(Hurt(Heal(K(before, c, slow), c), "drain"), c, k.chan, 0)
             \/ Can("full") /\ s' = Hurt(Heal(K(before, c, ready), c), "full")
-            \/ Can("refuse") /\ s' = Hurt(Fails(s, c, "error"), "refuse")
+            \/ Can("refuse") /\ s' = Hurt(Fails(K(s, c, [k EXCEPT !.asked = TRUE]), c, "error"), "refuse")
+            \/ Can("limit") /\ s' = Hurt(Heal(K(before, c, queued), c), "limit")
+
+\* The turn of the join has come.
+JoinGoesOut(c) ==
+    LET k == s.k[c]
+        z == K(Say(Say(s, k.over \/ s.reg # c, "zombie"), s.owner = c /\ s.place # k.to, "wrong"), c,
+               [k EXCEPT !.drv = "wait", !.asked = TRUE, !.to = 0]) IN
+    /\ k.drv = "queued"
+    /\ IF s.exited \/ s.gw = "away" THEN s' = Fails(K(s, c, [k EXCEPT !.asked = TRUE, !.to = 0]), c, "error")
+       ELSE \/ s' \in In(z, c, k.to, 0)
+            \/ Can("full") /\ s' = Hurt(z, "full")
 
 SendReturns(c) ==
     /\ s.k[c].drv = "sent"
@@ -360,12 +393,13 @@ GotBoth(c) ==
    join, and a timeout is much longer than Discord takes to confirm one, so Discord has
    ignored them. Other events can still be on their way. If a kick came before a leave, the
    event of the kick confirms it. *)
-Forget(z, c) == K(z, c, [z.k[c] EXCEPT !.pre = <<>>])
+Forget(z, c) == K(z, c, [z.k[c] EXCEPT !.pre = <<>>, !.to = 0])
 Confirmed(z, c) == ~z.reads \/ z.k[c].pre = <<>> \/ \A i \in 1..Len(z.ev) : ~IsLeave(z.ev[i])
 
 \* The timeout of _connect. "missed": Discord has answered the join.
 JoinTimesOut(c) ==
-    /\ s.k[c].drv = "wait" /\ s.k[c].st \notin {"both", "disc"}
+    /\ \/ s.k[c].drv = "wait" /\ s.k[c].st \notin {"both", "disc"}
+       \/ s.k[c].drv = "queued"
     /\ Quiet(s)
     /\ s' = Fails(Say(Forget(s, c), s.owner = c /\ s.place = s.k[c].chan, "missed"), c, "timeout")
 
@@ -375,6 +409,14 @@ OpenSocket(c) ==
                                       !.drv = IF @ = "open" THEN "shake" ELSE "fshake"])
        \/ /\ Can("refuse")
           /\ s' = Hurt(Fails(s, c, "error"), "refuse")
+
+\* The voice server takes the connection, and then doesn't answer. Every connection but that of _follow_to_new_server has a
+\* timeout around it. The "opening" fix moves that one into the timeout of its handshake.
+OpenHangs(c) ==
+    /\ Can("hang")
+    /\ \/ s.k[c].drv = "open" /\ Confirmed(s, c) /\ s' = Hurt(Fails(Forget(s, c), c, "timeout"), "hang")
+       \/ /\ s.k[c].drv = "fopen"
+          /\ s' = Hurt(IF Fix("opening") THEN Fails(s, c, "timeout") ELSE K(s, c, [s.k[c] EXCEPT !.drv = "stuck"]), "hang")
 
 \* Discord lets client c in. A client that was closed has no UDP socket.
 Welcome(c) == s.owner = c /\ s.fresh = c /\ s.k[c].ws = "open" /\ ~s.k[c].gone
@@ -392,11 +434,11 @@ Retries(z, c, ban) ==
     LET shut == K(z, c, [z.k[c] EXCEPT !.ws = "none", !.ban = @ \/ ban]) IN
     \/ s' = Fails(shut, c, "error")
     \/ /\ Reconnect /\ s.k[c].drv = "shake" /\ s.k[c].st # "disc"
-       /\ s' = IF s.gw = "away" THEN K(shut, c, [shut.k[c] EXCEPT !.drv = "held"]) ELSE Goes(shut, c)
+       /\ s' = IF s.gw = "away" \/ Queued(s, c) # {} THEN K(shut, c, [shut.k[c] EXCEPT !.drv = "held"]) ELSE Goes(shut, c)
 
 HeldGoesOn(c) ==
     /\ s.k[c].drv = "held"
-    /\ \/ s.gw # "away" /\ s' = Goes(s, c)
+    /\ \/ s.gw # "away" /\ Queued(s, c) = {} /\ s' = Goes(s, c)
        \/ s.gw = "away" /\ s' = Fails(Forget(s, c), c, "timeout")
 
 (* 4021, 4014 or 4022. The client may have got the last two because it was moved, so it
@@ -450,10 +492,10 @@ NewServer(c) ==
        \/ /\ s.k[c].st \notin {"gotV", "both", "disc"} /\ Quiet(s) /\ ~Outlasts(c)
           /\ s' = OwnDisconnect(s, c, "ok")
 
-\* The runner sleeps, then leaves and joins again. The model has no send limit. hold keeps this join from failing while the
+\* The runner sleeps, then leaves and joins again. Its leave and its join come after what waits in the send queue. hold keeps this join from failing while the
 \* gateway is away. The code tries it and fails, then leaves again.
 Reconnects(c) ==
-    /\ s.k[c].drv = "lost" /\ s.gw # "away"
+    /\ s.k[c].drv = "lost" /\ s.gw # "away" /\ Queued(s, c) = {}
     /\ LET now == Leave(s, c, TRUE)
            slow == Leave(s, c, Fix("early")) IN
        \/ s' = K(now, c, [now.k[c] EXCEPT !.drv = "join", !.hold = TRUE])
@@ -530,7 +572,8 @@ Deliver ==
     /\ s.ev # <<>> /\ s.reads
     /\ LET e == Head(s.ev)
            z == [s EXCEPT !.ev = Tail(@)] IN
-       s' = IF s.reg = 0 THEN z
+       \* Without the "cleared" fix, the state event is for a guild that the library doesn't know any more.
+       s' = IF s.reg = 0 \/ (~s.cached /\ ~Fix("cleared") /\ e \notin {Server, Swap}) THEN z
             ELSE IF e \in {Server, Swap} THEN ServerArrives(z, s.reg)
             ELSE IF IsLeave(e) THEN LeaveArrives(z, s.reg, e)
             ELSE StateArrives(z, s.reg, IF e > 4 THEN e - 4 ELSE e)
@@ -546,7 +589,7 @@ HandlerGoesOn(c) == \E h \in s.k[c].hs :
 (* User tasks *)
 
 Busy(t) == s.u[t].pc # "idle"
-Return(z, t) == [z EXCEPT !.u[t] = Idle]
+Return(z, t) == [z EXCEPT !.u[t] = Idle, !.line = SelectSeq(@, LAMBDA i : i # t)]
 Call(t, op) == op \in Ops /\ ~Busy(t) /\ ~s.closing /\ s.ops < MaxOps
 Called == [s EXCEPT !.ops = @ + 1]
 
@@ -588,7 +631,10 @@ Disconnects(z, t, c, exc, wait) ==
     LET u == [Idle EXCEPT !.pc = "dclose", !.c = c, !.exc = exc]
         w == [Begin(z, c, FALSE) EXCEPT !.u[t] = u] IN
     IF Done(z, c)
-    THEN IF z.k[c].gone \/ ~wait \/ (Fix("shutdown") /\ z.closing) THEN Return(z, t)
+    THEN IF ~z.k[c].gone /\ wait /\ Fix("shutdown") /\ z.closing
+         \* Client.close() doesn't wait for the other call. The "overlap" fix ends here what that one hasn't got to.
+         THEN Return(IF Fix("overlap") THEN Finish(z, c) ELSE [z EXCEPT !.reg = IF @ = c THEN 0 ELSE @], t)
+         ELSE IF z.k[c].gone \/ ~wait THEN Return(z, t)
          ELSE [z EXCEPT !.u[t] = [u EXCEPT !.pc = "djoin"]]
     ELSE IF IsOpen(z, c) THEN K(w, c, [w.k[c] EXCEPT !.ws = "none"])
     ELSE IF wait THEN Wait(w, t, c) ELSE Return(Finish(w, c), t)
@@ -601,7 +647,7 @@ CancelConnect(t) ==
         k == s.k[c]
         z == Hurt(s, "cancel")
         soft == IF k.res # "none" THEN z
-                ELSE K(z, c, [k EXCEPT !.drv = "none", !.ws = "none",
+                ELSE K(z, c, [k EXCEPT !.drv = "none", !.to = 0, !.ws = "none",
                                        !.st = IF k.drv = "join" THEN @ ELSE "both"])
     IN
     /\ s.u[t].pc = "conn" /\ Can("cancel")
@@ -675,35 +721,63 @@ MoveTo(t, c, ch, tmo) ==
         now == [Called EXCEPT !.swap = IF @ # 0 /\ s.ev # <<>> THEN 2
                                        ELSE IF @ = 2 /\ calm THEN 1 ELSE @]
         r == [k EXCEPT !.st = IF Fix("movestate") THEN @ ELSE "guild", !.req = ch,
+                       !.asked = @ \/ k.st # "disc",  \* Also if it only waits in the send queue; see "zombie" at Leave
                        !.srv = IF Fix("halves") /\ calm THEN Max(k.bal, 0) ELSE @,
                        !.mis = IF Fix("halves") /\ calm THEN Count(s.ev, Channels) > Count(s.ev, {Server}) ELSE @]
         \* It waits with a server that it can't tell the reason for.
         unclear == r.bal > r.srv
         z == Say([now EXCEPT !.swap = IF @ # 0 /\ unclear THEN 2 ELSE @], k.over, "zombie")
         w == [K(z, c, r) EXCEPT !.want = ch, !.crossed = @ \/ \E i \in 1..Len(s.ev) : IsLeave(s.ev[i]),
-                                !.asked = t, !.ignored = FALSE,
+                                !.asked = t, !.ignored = FALSE, !.line = Append(@, t),
                                 !.u[t] = [Idle EXCEPT !.pc = "mwait", !.c = c, !.ch = ch,
                                                       !.tmo = tmo, !.prev = k.st]]
-        raised == [now EXCEPT !.swap = z.swap, !.k[c].req = Unsure, !.k[c].srv = r.srv, !.k[c].mis = r.mis] IN
+        waits == [w EXCEPT !.u[t].pc = "mqueue"]
+        raised == [now EXCEPT !.swap = z.swap, !.k[c].req = Unsure, !.k[c].srv = r.srv, !.k[c].mis = r.mis, !.k[c].asked = r.asked] IN
     /\ Call(t, "move")
     /\ k # Unused
     /\ IF Fix("gone") /\ k.over THEN s' = Called
        ELSE IF Skips(c, ch)
-       THEN s' = Say(Say([now EXCEPT !.want = ch], Elsewhere(ch), "lie"), k.st = "conn" /\ Halfway(s) /\ now.swap # 2, "soon")
+       THEN s' = Say(Say([now EXCEPT !.want = ch, !.line = SelectSeq(@, LAMBDA i : s.u[i].c # c)], Elsewhere(ch), "lie"), k.st = "conn" /\ Halfway(s) /\ now.swap # 2, "soon")
        ELSE IF Fix("movestate") /\ k.st = "disc" THEN s' = [w EXCEPT !.k[c].chan = ch]
+       ELSE IF k.drv = "queued" \/ Queued(s, c) # {} THEN s' = waits  \* It waits behind what already does.
        ELSE IF s.gw = "away" THEN s' = raised
        ELSE \/ s' \in In(w, c, ch, t)
             \/ Can("full") /\ s' = Hurt([w EXCEPT !.ignored = TRUE], "full")
             \/ Can("refuse") /\ s' = Hurt(raised, "refuse")
+            \/ Can("limit") /\ s' = Hurt(waits, "limit")
 
 Arrived(t) ==
     At(s.k[s.u[t].c], s.u[t].ch)
 
+Unwanted(z, t) == [z EXCEPT !.want = IF z.asked = t THEN 0 ELSE @]
+\* move_to() raises before its request has gone out, or so that nobody knows whether it has.
+MoveRaises(z, t) == Unwanted(Return([z EXCEPT !.k[z.u[t].c].req = Unsure], t), t)
+
+(* The turn of a request has come. If the client was disconnected meanwhile, its leave is right behind
+   this request, so the bot doesn't stay. The model leaves out both then. *)
+MoveGoesOut(t) ==
+    LET u == s.u[t]
+        z == [s EXCEPT !.u[t].pc = "mwait"] IN
+    /\ u.pc = "mqueue" /\ s.k[u.c].drv # "queued"
+    /\ \A o \in Queued(s, u.c) : ~\E i, j \in 1..Len(s.line) : i < j /\ s.line[i] = o /\ s.line[j] = t
+    /\ IF s.k[u.c].over THEN s' = z
+       ELSE IF s.gw = "away" THEN s' = MoveRaises(s, t)
+       ELSE \/ s' \in In(z, u.c, u.ch, t)
+            \/ Can("full") /\ s' = Hurt([z EXCEPT !.ignored = (s.asked = t) \/ @], "full")
+
+\* The timeout of a move_to() that waits in the send queue. Without the "deadline" fix, it only starts after that.
+QueueTimesOut(t) ==
+    /\ s.u[t].pc = "mqueue" /\ s.u[t].tmo /\ ~s.u[t].late
+    /\ s' = IF Fix("deadline") THEN MoveRaises(s, t) ELSE [s EXCEPT !.u[t].late = TRUE]
+
 MoveReturns(t) ==
     LET u == s.u[t]
+        \* Those who asked earlier have been overruled, though they may go on waiting.
+        rules(z) == [z EXCEPT !.line = SelectSeq(@, LAMBDA i : s.u[i].c # u.c \/
+            \E a, b \in 1..Len(s.line) : a < b /\ s.line[a] = t /\ s.line[b] = i)]
         lies == s.k[u.c].chan # u.ch \/ (s.asked = t /\ Elsewhere(u.ch)) IN
     /\ u.pc = "mwait" /\ Arrived(t)
-    /\ s' = Return(Say(Say(s, lies, "lie"), Halfway(s) /\ s.swap # 2, "soon"), t)
+    /\ s' = Return(rules(Say(Say(Say(s, lies, "lie"), Halfway(s) /\ s.swap # 2, "soon"), u.late, "late")), t)
 
 MoveFindsItGone(t) ==
     /\ s.u[t].pc = "mwait" /\ Fix("gone") /\ s.k[s.u[t].c].over
@@ -719,8 +793,6 @@ GoesBack(z, t, always) ==
 Steady(c) == \/ s.k[c].drv \in {"none", "poll", "newsrv", "fclose", "refused"}
              \/ s.k[c].drv = "wait" /\ s.k[c].st \notin {"both", "disc"}
 
-Unwanted(z, t) == [z EXCEPT !.want = IF z.asked = t THEN 0 ELSE @]
-
 MoveTimesOut(t) ==
     LET c == s.u[t].c
         k == s.k[c]
@@ -733,40 +805,48 @@ MoveTimesOut(t) ==
     /\ s' = Unwanted(Return(Say(Say(z, ~Fix("silent"), "silent"), there /\ ~k.mis, "false"), t), t)
 
 CancelMove(t) ==
-    /\ s.u[t].pc = "mwait" /\ Can("cancel")
-    /\ s' = Unwanted(Return(Hurt(s, "cancel"), t), t)
+    /\ Can("cancel")
+    /\ \/ s.u[t].pc = "mwait" /\ s' = Unwanted(Return(Hurt(s, "cancel"), t), t)
+       \/ s.u[t].pc = "mqueue" /\ s' = MoveRaises(Hurt(s, "cancel"), t)
 
 (* Client.close, from a task or because of Ctrl+C. The second has cancelled the task
    that reads the gateway. *)
 Close(t, reads) ==
     /\ Call(t, "close")
-    /\ LET z == [Called EXCEPT !.closing = TRUE, !.reads = reads] IN
+    /\ LET z == [Called EXCEPT !.closing = TRUE, !.reads = reads, !.closer = t] IN
        s' = IF s.reg = 0 THEN z ELSE Disconnects(z, t, s.reg, FALSE, TRUE)
 
+\* Client.close() returns. A disconnect() that somebody else has called may still be under way.
 Exits ==
     /\ s.closing /\ ~s.exited
-    /\ \A t \in Tasks : s.u[t].pc \notin {"dclose", "dwait", "djoin"}
-    /\ s' = [s EXCEPT !.exited = TRUE, !.reads = FALSE]
+    /\ s.u[s.closer].pc = "idle"
+    /\ s' = [s EXCEPT !.exited = TRUE, !.reads = FALSE, !.closer = 0]
 
 -----------------------------------------------------------------------------
 (* A new gateway session *)
 
 (* Discord ends the session. The events on their way are lost. The bot is out of voice, unless
-   Discord notices the end only later. Either way, the voice websocket may stay open. *)
+   Discord notices the end only later. Either way, the voice websocket may stay open.
+   If a move_to() that goes back to the old channel has returned before the events of an earlier one have arrived, the
+   library may not know that the bot is back. It then joins the other channel. So nothing counts as asked for then,
+   unless a move_to() still waits. *)
 SessionEnds ==
     /\ Can("session") /\ Reaches(s) /\ s.reads /\ ~s.closing
     /\ \E stays \in BOOLEAN, closes \in BOOLEAN :
         /\ stays => s.place # 0
         /\ s' = Hurt([(IF closes THEN EndSocket(s, s.owner, "c14") ELSE s) EXCEPT
                          !.owner = 0, !.place = 0, !.fresh = 0, !.last = 0, !.ev = <<>>, !.gw = "silent",
+                         !.want = IF Count(s.ev, Channels) > 0 THEN 0 ELSE @,
                          !.ghost = IF stays THEN s.place ELSE 0], "session")
 
 Notices == s.gw = "silent" /\ s' = [s EXCEPT !.gw = "away"]
 
-\* The latest move_to that is still waiting.
-Waiting(c) == {t \in Tasks : s.u[t].pc = "mwait" /\ s.u[t].c = c}
-Target(c) == IF Waiting(c) = {} \/ ~Fix("target") THEN s.k[c].chan
-             ELSE s.u[IF s.asked \in Waiting(c) THEN s.asked ELSE CHOOSE t \in Waiting(c) : TRUE].ch
+(* The channel of the latest move_to() that is still waiting. The "target" fix only remembered the last call, and
+   forgot it when that one ended, also if an earlier one still waited. With the "surviving" fix, that one counts
+   then. *)
+Target(c) == IF ~Fix("target") \/ Line(s, c) = <<>> THEN s.k[c].chan
+             ELSE IF Fix("surviving") \/ Last(Line(s, c)) = s.asked THEN s.u[Last(Line(s, c))].ch
+             ELSE s.k[c].chan
 
 (* READY: ConnectionState._lose_voice_clients and VoiceConnectionState.session_lost. Without the
    "kept" fix, READY forgets the voice clients, as in the original library. *)
@@ -774,11 +854,20 @@ Ready ==
     /\ s.gw = "away" /\ s.reads /\ ~s.closing
     /\ LET c == s.reg
            \* Nothing is on its way any more, so the exceptions of the properties end.
-           z == IF s.bad = {} THEN [s EXCEPT !.gw = "login", !.crossed = FALSE, !.swap = 0,
-                                                 !.want = IF s.crossed THEN 0 ELSE @]
-                ELSE [s EXCEPT !.gw = "login"]
+           \* What waits in the send queue of the old connection can't be sent any more. The library chooses the channel
+           \* now, and the last request of the program that it hasn't given up says which one is right.
+           lost == [t \in Tasks |-> s.u[t].pc = "mqueue"]
+           line == SelectSeq(s.line, LAMBDA t : ~lost[t])
+           mine == SelectSeq(line, LAMBDA t : s.u[t].c = c)
+           y == [s EXCEPT !.gw = "login", !.cached = TRUE, !.line = line,
+                          !.u = [t \in Tasks |-> IF lost[t] THEN Idle ELSE @[t]]]
+           z == IF s.bad = {} THEN [y EXCEPT !.crossed = FALSE, !.swap = 0, !.ignored = FALSE,
+                                                 !.want = IF mine # <<>> THEN s.u[Last(mine)].ch
+                                                          ELSE IF s.crossed \/ s.ignored \/ (s.asked # 0 /\ lost[s.asked]) THEN 0 ELSE @]
+                ELSE y
            k == s.k[c]
-           out == [k EXCEPT !.out = TRUE, !.lost = TRUE, !.heard = FALSE, !.req = 0, !.ban = FALSE]
+           out == [k EXCEPT !.out = TRUE, !.lost = TRUE, !.heard = FALSE, !.req = 0, !.ban = FALSE,
+                                !.asked = FALSE, !.to = 0]
            new == IF Fix("anew") THEN [out EXCEPT !.due = FALSE, !.at = 0, !.bal = 0, !.srv = 0, !.old = 0,
                                                   !.pre = <<>>, !.mis = FALSE]
                   ELSE [out EXCEPT !.heard = k.heard]
@@ -795,13 +884,14 @@ Ready ==
 GuildComes ==
     /\ s.gw = "login" /\ s.reads
     /\ LET c == s.reg
-           z == [s EXCEPT !.gw = "up"]
+           z == [s EXCEPT !.gw = "up", !.cached = TRUE]
            w == K(z, c, [z.k[c] EXCEPT !.lost = FALSE])
            ends == Begin(w, c, FALSE)
            lost == c # 0 /\ s.k[c].lost IN
        \/ s' = IF lost THEN w ELSE z
        \/ /\ Can("removed") /\ lost /\ ~s.k[c].over
-          /\ s' = Hurt(Finish(ends, c), "removed")
+          \* GUILD_DELETE. Without the "cleared" fix, the library ignores it if it doesn't know the guild any more.
+          /\ s' = Hurt(IF s.cached \/ Fix("cleared") THEN Finish(ends, c) ELSE [s EXCEPT !.gw = "up"], "removed")
 
 \* The state events of the old session have its ID. With the fix, the library ignores them, so they aren't sent here.
 OfOldSession(e) == IF Fix("deaf") THEN s.ev ELSE Append(s.ev, e)
@@ -840,20 +930,24 @@ ServerChanges == /\ Can("server") /\ s.owner # 0
                                     ev \in IF Order = "pass" THEN Put(s.ev, {Server, Swap}, Swap, TRUE)
                                            ELSE {Append(s.ev, Swap)}}
 
+\* Client.clear() on a client that is connected: it goes on with an empty cache.
+ClearsCache == /\ Can("clear") /\ s.cached /\ ~s.closing
+               /\ s' = Hurt([s EXCEPT !.cached = FALSE], "clear")
+
 Drop(c) == /\ Can("drop") /\ s.k[c].ws = "open" /\ s.k[c].drv = "poll"
            /\ s' = Hurt(EndSocket(s, c, "c06"), "drop")
 
 -----------------------------------------------------------------------------
 
 ClientStep(c) ==
-    \/ Join(c) \/ SendReturns(c) \/ GotBoth(c) \/ JoinTimesOut(c) \/ OpenSocket(c)
+    \/ Join(c) \/ JoinGoesOut(c) \/ OpenHangs(c) \/ SendReturns(c) \/ GotBoth(c) \/ JoinTimesOut(c) \/ OpenSocket(c)
     \/ Connects(c) \/ Rejected(c) \/ HeldGoesOn(c) \/ GivesUp(c) \/ HandshakeTimesOut(c) \/ TriesAgain(c) \/ Polls(c) \/ NewServer(c)
     \/ Reconnects(c) \/ LeaveReturns(c) \/ OwnCloses(c)
     \/ HandlerGoesOn(c)
 
 TaskGoesOn(t) ==
     \/ ConnectReturns(t) \/ SocketCloses(t) \/ WaitEnds(t) \/ JoinedEnds(t)
-    \/ MoveReturns(t) \/ MoveFindsItGone(t) \/ MoveTimesOut(t)
+    \/ MoveGoesOut(t) \/ QueueTimesOut(t) \/ MoveReturns(t) \/ MoveFindsItGone(t) \/ MoveTimesOut(t)
 
 Calls(t) ==
     \/ \E ch \in Channels : Connect(t, ch)
@@ -865,7 +959,7 @@ Cancels(t) == CancelConnect(t) \/ CancelDisconnect(t) \/ CancelMove(t)
 
 Next ==
     \/ SessionEnds \/ Gateway \/ GhostMoves \/ GhostEnds
-    \/ Deliver \/ Exits \/ Kick \/ ModeratorMoves \/ ModeratorMutes \/ ServerChanges
+    \/ Deliver \/ Exits \/ Kick \/ ModeratorMoves \/ ModeratorMutes \/ ServerChanges \/ ClearsCache
     \/ \E c \in Clients : ClientStep(c) \/ Drop(c)
     \/ \E t \in Tasks : TaskGoesOn(t) \/ Calls(t) \/ Cancels(t)
 
@@ -901,9 +995,11 @@ TypeOK ==
         /\ s.k[c].at \in 0..2 /\ s.k[c].srv \in Nat /\ s.k[c].bal \in Int
         /\ s.k[c].old \in Int /\ s.k[c].pre \in Seq(Seq(Int)) /\ {s.k[c].mis, s.k[c].ban} \subseteq BOOLEAN
         /\ s.k[c].hs \subseteq {"restart", "setV", "clean"}
-        /\ {s.k[c].out, s.k[c].lost, s.k[c].hold} \subseteq BOOLEAN
+        /\ {s.k[c].out, s.k[c].lost, s.k[c].hold, s.k[c].asked} \subseteq BOOLEAN
+        /\ s.k[c].to \in 0..2 /\ (s.k[c].to # 0) = (s.k[c].drv = "queued")
     /\ s.gw \in {"up", "silent", "away", "login"} /\ s.ghost \in 0..2 /\ s.want \in 0..2
-    /\ \A t \in Tasks : s.u[t].pc \in {"idle", "conn", "mwait", "dclose", "dwait", "djoin"}
+    /\ \A t \in Tasks : s.u[t].pc \in {"idle", "conn", "mqueue", "mwait", "dclose", "dwait", "djoin"}
+    /\ \A i \in 1..Len(s.line) : s.u[s.line[i]].pc \in {"mqueue", "mwait"}
 
 \* An ended client never unregisters its replacement or takes it out of voice.
 NoEviction == "evict" \notin s.bad
@@ -945,6 +1041,12 @@ NoMissedAnswer == "missed" \in s.bad => s.crossed
 WaitsForGuild == "early" \notin s.bad
 \* Client.close() never waits out a timeout.
 QuickExit == "slow" \notin s.bad
+\* When Client.close() has returned, no voice client has a socket or a thread, whoever began to disconnect it.
+ClosedLeavesNothing == s.exited => \A c \in Clients : s.k[c].gone /\ s.k[c].ws = "none"
+\* move_to() doesn't return as if all was well after its timeout.
+TimelyMove == "late" \notin s.bad
+\* A client doesn't ask to leave if Discord can't have got a request to join from it.
+NoPointlessLeave == "pointless" \notin s.bad
 
 (* A client only ends because the program ended it, or its connect() raises. This is for
    configs whose faults don't end a client: neither a kick nor a refusal. NoStaleKick says
@@ -957,7 +1059,8 @@ EndsForAReason == [][\A c \in Clients : ~s.k[c].over /\ s'.k[c].over =>
 
 \* Every call ends, except a move without a timeout while its client lives.
 CallsEnd == \A t \in Tasks :
-    (Busy(t) /\ (s.u[t].pc # "mwait" \/ s.u[t].tmo \/ s.k[s.u[t].c].over)) ~> ~Busy(t)
+    (Busy(t) /\ (s.u[t].pc # "mwait" \/ s.u[t].tmo \/ s.k[s.u[t].c].over)) ~>
+        (~Busy(t) \/ (s.u[t].pc = "mwait" /\ ~s.u[t].tmo /\ ~s.k[s.u[t].c].over))
 
 \* A registered client ends up connected where Discord has it, or it is removed.
 Truthful == \/ s.reg = 0 \/ s.closing
@@ -966,10 +1069,21 @@ Truthful == \/ s.reg = 0 \/ s.closing
 Settles == <>[]Truthful
 
 (* The bot ends up where the program wanted it. This is for configs in which nobody else moves it.
-   A client that leaves while the answer to a move is on its way joins the channel from before. *)
-WhereWanted == <>[](s.reg = 0 \/ s.closing \/ s.crossed \/ s.want \in {0, s.place})
+   A client that leaves while the answer to a move is on its way joins the channel from before. If Discord has ignored
+   the last request, because the channel is full, the bot stays where it is until the next session. And a session
+   can end before Discord has told the library of the last move; see SessionEnds. *)
+Wanted == s.reg = 0 \/ s.closing \/ s.crossed \/ s.ignored \/ s.want \in {0, s.place}
+WhereWanted == <>[]Wanted
 
 \* A client that isn't registered ends up out of voice, with no task or socket.
 Leftover(c) == s.reg # c /\ (s.owner = c \/ s.k[c].drv # "none" \/ s.k[c].ws # "none")
 Vanishes == \A c \in Clients : <>[]~Leftover(c)
+
+(* The same where the bot comes to rest: nothing goes on any more unless somebody calls something, or something goes
+   wrong. As invariants, these also work for configs that are too large for the properties above. But they don't
+   see a client that never comes to rest. *)
+AtRest == ~ENABLED <<Gateway \/ Deliver \/ Exits \/ (\E c \in Clients : ClientStep(c))
+                     \/ (\E t \in Tasks : TaskGoesOn(t))>>_s
+RestsWell == AtRest => Truthful /\ \A c \in Clients : ~Leftover(c)
+RestsWhereWanted == AtRest => Wanted
 =============================================================================

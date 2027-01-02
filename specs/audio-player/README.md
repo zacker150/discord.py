@@ -125,7 +125,7 @@ reconnects, stops and plays the next source, with a real child process in place 
 
 [mutate.py](mutate.py) takes one piece out of the fixes at a time, 45 in all, and runs the tests on each. They catch 44. The
 last one, `equivalent_speak_after_end`, changes nothing that can be observed. Every place that takes one of the two locks is among
-the 44, or can't work without it because it waits on the lock or notifies it. So no lock depends on the model alone.
+them, or can't work without it because it waits on the lock or notifies it. So no lock depends on the model alone.
 
     python specs/audio-player/mutate.py <empty folder>
 

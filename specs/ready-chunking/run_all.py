@@ -80,6 +80,10 @@ EXPECT = {
     'VoiceLateJoinReopened': 'NoVoiceOrphan',
     'VoiceReopened': None,
     'VoiceSessionsShards': None,
+    'VoiceCleared': None,
+    'VoiceClearedDead': 'NoDeadCall',
+    'VoiceClearedStuck': 'CallsComeBack',
+    'VoiceCloseWaits': 'ClosedMeansNoVoice',
     'LargerShards': None,
     'Larger': None,
 }
@@ -87,8 +91,9 @@ EXPECT = {
 
 def run(name):
     expected = EXPECT[name]
-    module = 'VoiceSessions.tla' if name.startswith('Voice') else 'ReadyChunking.tla'
-    args = ['-noGenerateSpecTE', '-coverage', '1', '-lncheck', 'final', '-config', name + '.cfg', module]
+    voice = 'VoiceCleared' if name.startswith('VoiceCl') else 'VoiceSessions'
+    module = voice if name.startswith('Voice') else 'ReadyChunking'
+    args = ['-noGenerateSpecTE', '-coverage', '1', '-lncheck', 'final', '-config', name + '.cfg', module + '.tla']
     with open(name + '.out', 'w') as f:
         subprocess.run(CMD + args, stdout=f, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
     with open(name + '.out') as f:
