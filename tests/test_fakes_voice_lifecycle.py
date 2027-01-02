@@ -17,7 +17,7 @@ from discord.gateway import DiscordVoiceWebSocket, VoiceKeepAliveHandler
 from discord.voice_state import SocketReader
 from fakes import payloads
 from fakes.clock import fake_clock
-from fakes.gateway import Gateway, Server
+from fakes.gateway import Gateway, Plan, Server
 from fakes.voice import (
     AES,
     BOT,
@@ -1093,6 +1093,41 @@ def test_dropped_session():
     assert [event['d']['channel_id'] for event in third.out] == [None]
     gw.now = lambda: 15
     assert states(connect(2)) == [[]]
+    gw.check()
+
+
+@pytest.mark.asyncio
+async def test_voice_before_ready():
+    """Measured: Discord ignores a join between IDENTIFY and READY. After RESUME it takes one."""
+    place = Placement(guild=1)
+    gw = Gateway(lambda: 0, [payloads.guild(1)], bot_id=BOT, voice=[place])
+    server = Server(
+        gw, Plan(hold={'READY', 'GUILD_CREATE'}), Plan(hold={'RESUMED', 'VOICE_STATE_UPDATE', 'VOICE_SERVER_UPDATE'})
+    )
+
+    async def log_in(op, **data):
+        ws = await server.memory(gw.url + '?v=10')
+        await ws.receive()
+        await ws.send_str(json.dumps(dict(op=op, d=dict(data, token='test'))))
+        return ws, server.wires[-1]
+
+    async def join(ws):
+        await ws.send_str(json.dumps(dict(op=4, d=dict(guild_id=1, channel_id=100, self_mute=False, self_deaf=False))))
+
+    ws, wire = await log_in(2, intents=129, properties=dict(os='', browser='', device=''))
+    await join(ws)
+    assert place.channel is None and wire.conn.open and [event['t'] for event in wire.held] == ['READY', 'GUILD_CREATE']
+    await wire.release()
+    await ws.receive()
+    await join(ws)
+    assert place.channel == '100' and wire.conn.open
+
+    await wire.abort()
+    place.drop()
+    ws, wire = await log_in(6, session_id='1', seq=1)
+    await join(ws)
+    assert place.channel == '100'
+    assert [event['t'] for event in wire.held][-3:] == ['RESUMED', 'VOICE_STATE_UPDATE', 'VOICE_SERVER_UPDATE']
     gw.check()
 
 

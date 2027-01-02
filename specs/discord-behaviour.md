@@ -10,8 +10,8 @@ Discord, for authors of the test fakes in `tests/fakes`, and for the design of t
   [a client that goes quiet](#close-codes-and-payloads), [SPEAKING](#7-the-last-speaking-decides-which-audio-is-heard) and
   [a new session while the old one is in a call](#when-the-gateway-session-ends) on 2026-12-31, and
   [embed images, pictures and files in components](#rest) and
-  [edits and their events](#an-edit-and-its-reply) and [the library's presences](#presence) on 2027-01-01 (UTC). The
-  scripts don't cover the last eight. API v10 and
+  [edits and their events](#an-edit-and-its-reply) and [the library's presences](#presence) on 2027-01-01 (UTC), and
+  [voice requests before READY](#requests-before-ready) on 2027-01-02. The scripts don't cover the last nine. API v10 and
   gateway v10 unless the text says otherwise. Limits can differ between bots and change at any time.
 - **Library** and **fakes** mean `discord/` and `tests/fakes` next to this file. [The fakes](#the-fakes) lists where the fakes do
   something else.
@@ -458,6 +458,25 @@ Two moves by requests right after each other brought two state events, but only 
 
 Asking for the channel that the bot is in brings one state event, and the voice websocket stays. Leaving without being in voice
 brings nothing (4 of 4 each).
+
+### Requests before READY
+
+**Documentation** ([Update Voice State](https://docs.discord.com/developers/events/gateway-events#update-voice-state)): it doesn't say from
+when on a new connection Discord takes the request.
+
+**Discord** (January 2, 2027; the bot wasn't in voice, and READY came 0.24 to 1.34 s after IDENTIFY):
+
+| The bot sends | Discord | Tries |
+|---|---|---|
+| A join right after IDENTIFY, before READY | Ignores it without a word: no 4003, no events, and the bot isn't in voice | 2 of 2 |
+| The same join again after GUILD_CREATE | An ordinary join, with both events | 2 of 2 |
+| A join and a leave, or joins of two channels, before READY | Ignores all of them | 1 each |
+| A join right at READY, before GUILD_CREATE | Both events, after GUILD_CREATE | once |
+| A join right after RESUME, before RESUMED | Both events, after RESUMED | once |
+
+**What it means:** a voice request between IDENTIFY and READY is lost, and nothing says so. After a RESUME it isn't. The library sends
+them at any time. A `connect()` or `move_to()` of a `VoiceClient` recovers, because the client joins again after READY, unless it has `reconnect=False`. A
+`Guild.change_voice_state()` is lost.
 
 ### Session ID, token and endpoint
 

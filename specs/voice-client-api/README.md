@@ -522,6 +522,13 @@ treats a channel that the bot may not connect to. It ignores a full channel only
 Discord takes it out of voice. In the model, that is an ignored move and a kick right after it (`ignore` and `kick`):
 `move_to()` raises `ClientException`, and the client ends.
 
+The model has no requests between IDENTIFY and READY. Discord
+[ignores those](../discord-behaviour.md#requests-before-ready), but the library sends them. A `connect()` or `move_to()` in
+that time still works, because the client joins again after READY, in the channel that was asked for last. With
+`reconnect=False` it ends at READY instead. The tests under
+"Between the login and READY" in `tests/test_voice_new_session.py` cover this. A `Guild.change_voice_state()` in that time is
+lost, without an error: the bot doesn't join, or isn't muted.
+
 A new gateway session (`SessionEnds`) can come at any moment. The events on their way are lost, and the voice websocket
 closes or stays open. The library first sends into nothing (`silent`), then notices (`away`). READY and the guild come
 one after the other. The channel can be gone by then; that a `move_to()` keeps the client then is only in the tests.
