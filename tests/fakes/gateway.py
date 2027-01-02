@@ -520,6 +520,7 @@ class Connection:
         self.encoding = url.query.get('encoding', 'json')
         self.compression = url.query.get('compress')
         self.packets = False  # `compress` in IDENTIFY
+        self.takes_voice = True  # Measured: opcode 4 between IDENTIFY and READY is ignored. After RESUME it isn't.
         self.open = True
         self.owed = False
         self.session: Optional[Session] = None
@@ -674,7 +675,7 @@ class Connection:
                 or any(type(d.get(k)) is not bool for k in ('self_deaf', 'self_mute'))
             ):
                 return self.invalid('voice')
-            if not self.session.owns(d['guild_id']) or str(d['guild_id']) not in self.gateway.guilds:
+            if not self.takes_voice or not self.session.owns(d['guild_id']) or str(d['guild_id']) not in self.gateway.guilds:
                 return
             if self.gateway.voice is None:
                 return self.invalid('voice placement not modelled')
@@ -762,6 +763,7 @@ class Connection:
         gw.buckets[key] = now
         gw.started.add((shard, count))
         self.packets = d.get('compress', False)
+        self.takes_voice = not self.buffered  # Otherwise READY goes out later
         self.sent.clear()
         session = self.session = Session(self, d)
         ready = dict(
@@ -1033,6 +1035,8 @@ class Wire:
         if item['op'] == 10:
             self.conn.hello = True
             self.conn.restart_timer()
+        if item['t'] == 'READY':
+            self.conn.takes_voice = True
         raw = json.dumps(item, separators=(',', ':'))
         data: Any = raw
         if self.encoder:

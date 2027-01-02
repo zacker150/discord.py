@@ -203,14 +203,16 @@ until the guild has come.
   `cleanup()`, but not its `disconnect()`.
 - A move during `connect()` no longer raises `CancelledError`. `connect()` returns, connected to the new channel.
   Each such move starts the timeout of `connect()` again.
-- After a move during `connect()`, the client doesn't join a second time, so it doesn't send its mute and deaf settings
-  again either.
+- After a move during `connect()`, the client doesn't join a second time.
+- `move_to()` keeps self-mute and self-deafen as Discord has last confirmed them. Before, each move turned both off. It can undo
+  a change from right before the move that Discord hasn't confirmed yet, which takes about 0.1 s. `Guild.change_voice_state()`
+  still turns both off, unless it's told otherwise.
 - A kick during `connect()` raises `ClientException` at once. Before, `connect()` went on until it raised
   `ConnectionClosed` (4014) or `TimeoutError`.
 - `move_to(channel, timeout=None)` no longer returns if the bot ends up in another channel. It waits until the bot is
   in `channel` or the client is disconnected. "Known limits" has a case in which it goes on waiting there.
 - `move_to()` to the current channel waits if the client isn't connected at that moment, or hasn't followed a move there
-  yet. It may send a request then. As with every `move_to()`, that turns self-mute and self-deafen off.
+  yet. It may send a request then.
 - After a move to a channel that isn't cached, `channel` is a copy of the old one with the new ID. Its name and other
   attributes are still those of the old channel. Before, it was `None`.
 - An ended client can't be used again. Calling its `connect()` raises `ClientException`.
@@ -236,8 +238,7 @@ until the guild has come.
   The client waits in the same line as everything else that the library sends, so others can't overtake it again and again.
 - With `reconnect=True`, a client that was moved goes on trying if its connection fails. Before, it disconnected.
 - A call goes on normally after `Client.clear()` on a connected client. `VoiceClient.guild` is the old object until the next
-  new session. In it, only the bot's own voice state is kept up to date, so that the bot is muted as before when it joins
-  again.
+  new session, and nothing in it is kept up to date. The voice client itself knows how the bot is muted.
 - After `Client.close()`, no voice client has a thread or a socket left, even if a `disconnect()` is still waiting.
 - `move_to()` raises `asyncio.TimeoutError` in time while the library may send nothing more. The bot isn't moved after
   that.
@@ -522,6 +523,13 @@ doesn't answer (`hang`). In `IgnoredChannel`, Discord ignores every request for 
 treats a channel that the bot may not connect to. It ignores a full channel only if the bot isn't in voice. If it is,
 Discord takes it out of voice. In the model, that is an ignored move and a kick right after it (`ignore` and `kick`):
 `move_to()` raises `ClientException`, and the client ends.
+
+The model has no requests between IDENTIFY and READY. Discord
+[ignores those](../discord-behaviour.md#requests-before-ready), but the library sends them. A `connect()` or `move_to()` in
+that time still works, because the client joins again after READY, in the channel that was asked for last. With
+`reconnect=False` it ends at READY instead. The tests under
+"Between the login and READY" in `tests/test_voice_new_session.py` cover this. A `Guild.change_voice_state()` in that time is
+lost, without an error: the bot doesn't join, or isn't muted.
 
 A new gateway session (`SessionEnds`) can come at any moment. The events on their way are lost, and the voice websocket
 closes or stays open. The library first sends into nothing (`silent`), then notices (`away`). READY and the guild come

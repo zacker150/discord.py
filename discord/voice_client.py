@@ -192,6 +192,10 @@ class VoiceProtocol:
         """
         self.client._connection._forget_voice_client(self)
 
+    def _on_own_state(self, data: GuildVoiceStatePayload, /) -> None:
+        # How Discord has the bot in voice, from an event or from the guild. on_voice_state_update() runs later, in a task.
+        pass
+
     def _on_session_lost(self) -> None:
         # The gateway session was replaced. _on_new_session follows once Discord has sent the guild.
         pass
@@ -453,13 +457,20 @@ class VoiceClient(VoiceProtocol):
     async def on_voice_server_update(self, data: VoiceServerUpdatePayload) -> None:
         await self._connection.voice_server_update(data)
 
+    def _uses_our_connection(self) -> bool:
+        # A subclass can bring its own connection, and skip our __init__ or keep something else there.
+        return isinstance(getattr(self, '_connection', None), VoiceConnectionState)
+
+    def _on_own_state(self, data: GuildVoiceStatePayload, /) -> None:
+        if self._uses_our_connection():
+            self._connection.remember_flags(data)
+
     def _on_session_lost(self) -> None:
-        if hasattr(self, '_connection'):
+        if self._uses_our_connection():
             self._connection.session_lost()
 
     async def _on_new_session(self, guild_id: int, guild: Optional[Guild], /) -> None:
-        if not hasattr(self, '_connection'):
-            # A subclass that brings its own connection and skips our __init__
+        if not self._uses_our_connection():
             return await super()._on_new_session(guild_id, guild)
         await self._connection.new_session(guild)
 
@@ -511,7 +522,8 @@ class VoiceClient(VoiceProtocol):
     async def move_to(self, channel: Optional[abc.Snowflake], *, timeout: Optional[float] = 30.0) -> None:
         """|coro|
 
-        Moves you to a different voice channel.
+        Moves you to a different voice channel. This keeps your self-mute and self-deafen settings, but it
+        can undo a change of them from right before that Discord hasn't confirmed yet.
 
         If this times out or is cancelled, the move can still happen if Discord already has
         the request. Otherwise it is withdrawn, and this call doesn't move you later. There is
