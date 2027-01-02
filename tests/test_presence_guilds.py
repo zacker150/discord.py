@@ -276,14 +276,16 @@ async def test_new_session_begins_with_the_presence_of_the_login(shards, how):
 
 
 @both_clients
+@pytest.mark.parametrize('failed_login', [False, True])
 @fake_clock
-async def test_resumed_session_keeps_its_presence(shards):
+async def test_resumed_session_keeps_its_presence(shards, failed_login):
+    """Also if the library first asked for a new session, and didn't get it."""
     async with World(1, shards=shards) as w:
         await w.log_in()
         await w.client.change_presence(activity=CHESS, status=IDLE)
-        await w.reconnect()
+        await w.reconnect(failed_login=failed_login)
         await w.join(2)
-        assert shows(w, 2) == (IDLE, (CHESS,))
+        assert shows(w, 1) == shows(w, 2) == (IDLE, (CHESS,))
 
 
 # Which change it is
@@ -477,7 +479,7 @@ async def test_random_arrivals(shards, seed):
             elif what < 0.8 and (away := [id for id in known if id not in there]):
                 await w.up(rng.choice(away))
             elif what < 0.83:
-                await w.reconnect()
+                await w.reconnect(failed_login=what < 0.81)
             elif what < 0.86:
                 await w.new_session()
             else:

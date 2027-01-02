@@ -150,6 +150,32 @@ async def test_send_from_an_old_connection_returns_late(shards, again):
         assert_shown(w, DND)
 
 
+@both_clients
+@pytest.mark.parametrize('ends', ['before the login', 'during the login'])
+@fake_clock
+async def test_send_returns_while_another_login_fails(shards, ends):
+    """Discord got the presence before the connection broke. Its session goes on, because the login that should replace it gets no READY."""
+    async with World(1, shards=shards) as w:
+        await w.log_in()
+        release = slow_send(w, IDLE)
+        call = await change(w, IDLE)
+        resumed, wires = w.seen['resumed'], len(w.server.wires)
+        w.next(refuse=503)
+        w.next(hold={'READY'})
+        await w.wire().abort()
+        if ends == 'before the login':
+            release.set()
+            await call
+        await w.until(lambda: len(w.server.wires) > wires and w.server.wires[-1].held)
+        release.set()
+        await call
+        await w.server.wires[-1].abort()
+        await w.until(lambda: w.seen['resumed'] > resumed)
+        assert_shown(w, IDLE)
+        await w.join(2)
+        assert w.client.get_guild(2).me.status == IDLE
+
+
 @fake_clock
 async def test_each_shard_has_its_own_order():
     """The first call for all shards is stuck at shard 0. The newer presence of shard 0 stays, and shard 1 still gets its own."""

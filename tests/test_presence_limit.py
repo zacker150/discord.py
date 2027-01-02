@@ -599,6 +599,25 @@ async def test_sent_before_the_first_ready(shards):
 
 
 @both_clients
+@fake_clock
+async def test_over_before_the_first_ready(shards):
+    """These belong to the new session, unlike those of an earlier one. So READY changes nothing."""
+    async with World(1, shards=shards) as w:
+        await w.log_in()
+        await w.reopen(hold={'READY'})
+        start, connects = now(), w.seen['connect']
+        await fill(w)
+        assert seen(w) == 'fill 4' and w.seen['connect'] == connects
+        await w.wire().release()
+        await w.until(lambda: w.seen['connect'] > connects)
+        await w.up(1)
+        assert_shown(w, 'fill 4')
+        await w.client.change_presence(activity=discord.Game('sixth'))
+        assert now() == start + 20.5
+        assert_shown(w, 'sixth')
+
+
+@both_clients
 @pytest.mark.parametrize('waits', [False, True])
 @pytest.mark.parametrize('resumed', [False, True])
 @fake_clock
@@ -990,6 +1009,42 @@ async def test_late_call_is_cancelled_while_the_later_one_is_being_sent(monkeypa
 
 
 @both_clients
+@fake_clock
+async def test_session_that_goes_on_after_a_failed_login_goes_on_counting(shards):
+    """The library asked for a new session, and didn't get it. Discord still counts the changes of the old one."""
+    async with World(1, shards=shards) as w:
+        await w.log_in()
+        session, start = w.wire().conn.session, now()
+        await fill(w)
+        wires = len(w.server.wires)
+        await w.reconnect(failed_login=True)
+        logins = [[m['op'] for m in wire.conn.received if m['op'] in (2, 6)] for wire in w.server.wires[wires:]]
+        assert (w.wire().conn.session, logins) == (session, [[2], [6]])
+        await w.client.change_presence(activity=discord.Game('sixth'))
+        assert now() == start + 20.5
+        assert_shown(w, 'sixth')
+
+
+@both_clients
+@fake_clock
+async def test_new_session_after_a_failed_login_starts_a_new_count(shards):
+    """The failed login changes nothing, and the next one does."""
+    async with World(1, shards=shards) as w:
+        await w.log_in()
+        await fill(w)
+        w.next(login=9)  # Discord doesn't want that session any more, and not the first login after it
+        w.next(login=4000)
+        connects = w.seen['connect']
+        await w.wire().abort()
+        await w.until(lambda: w.seen['connect'] > connects)
+        await w.up(1)
+        start = now()
+        await fill(w)
+        assert now() == start
+        assert_shown(w, 'fill 4')
+
+
+@both_clients
 @pytest.mark.parametrize('seed', range(40))
 @fake_clock
 async def test_random_calls(shards, seed):
@@ -1019,7 +1074,7 @@ async def test_random_calls(shards, seed):
             elif what < 0.72:
                 w.use_up_rate_limit()
             elif what < 0.75:
-                await w.reconnect()
+                await w.reconnect(failed_login=what < 0.73)
             elif what < 0.76:
                 earlier = {i for i, task in tasks.items() if task.done()}
                 shown = -1

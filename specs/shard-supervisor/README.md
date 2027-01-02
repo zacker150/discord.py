@@ -29,7 +29,7 @@ The fixes build on those of the [gateway client model](#the-gateway-fixes).
 | `LaunchOk`, `LaunchFails`, `LaunchRetries` | `launch_shards`, `launch_shard` |
 | `Discovered`, `DiscoveryFails` | `launch_shards`, if no `shard_count` was given: Discord says how many shards to use |
 | `SupTakesEvent`, `SupLocks`, `SupStopsWaiting`, `SupClosed`, `SupWaited`, `CancelConnect` | the loop in `connect` |
-| `AttemptOk`, `AttemptErrors`, `AttemptDropped`, `AttemptAfterClose`, `AttemptBackoffEnds` | `Shard.reidentify`, `Shard.reconnect`, `Shard._handle_disconnect` |
+| `AttemptOk`, `AttemptFallsBack`, `AttemptErrors`, `AttemptDropped`, `AttemptAfterClose`, `AttemptBackoffEnds` | `Shard.reidentify`, `Shard.reconnect`, `Shard._handle_disconnect` |
 | `SocketFails`, `SocketGone`, `WorkerLoops`, `LogsIn`, `BackoffEnds` | `Shard.worker` |
 | `UserCalls`, `UserLocks`, `UserShuts`, `UserDisconnected`, `UserCancelled` | `ShardInfo.disconnect`, `reconnect`, `connect` |
 | `ChangeStarts`, `ChangeWrites`, `Arrives`, `ChangeReturns`, `ChangeStops` | `AutoShardedClient.change_presence` |
@@ -138,7 +138,7 @@ attempt for the first one failed, the second one would end the pause at once.
 
 The fixes for `DeadResumeUrl` and `SessionGivenUp` would make `ResumeUrlForgotten` common. With them, a shard whose attempt
 failed resumes at the default gateway. If that replaced the resume URL, the session would never use it again, because RESUMED
-doesn't name one, only READY does. The model finds the bug in this way, because it doesn't have the server error. Discord
+doesn't name one, only READY does. The model has both ways to this bug: this one, and the server error (`AttemptFallsBack`). Discord
 asks for the resume URL: without it, an app "will experience disconnects at a higher rate than normal" ([Preparing to
 Resume](https://docs.discord.com/developers/events/gateway#preparing-to-resume)).
 
@@ -155,6 +155,7 @@ They have configs and tests like the others.
 | `LatePresence` | `guild.me` shows an older presence than the one that Discord has. | `change_presence` | `change_presence()` for all shards waits at one of them, for up to a minute, because of the limit on sending. Meanwhile a shard that it has already done gets another presence or a new session, or the client is reopened. | `PresenceIsCurrent` | low |
 | `OvertakenPresence` | `guild.me` shows an older presence than the one that Discord has, until the next change. `Client` has this, too. | `change_presence` | Two calls overlap, and the send of the first one returns last. aiohttp waits at the end of a send until its buffer is empty, but only once per 64 KiB. So the next send can return first. | `PresenceIsCurrent` | low |
 | `PresenceOfOldConnection` | The same in a new session or a reopened client. `Client` has this, too. | `change_presence` | The send is still waiting when its connection is closed. aiohttp can then return from it without an error. | `PresenceIsCurrent` | low |
+| `ForgetsAtLogin` | `guild.me` of a guild that arrives shows the presence of the login, and others see a later one. `Client` has this, too. | `DiscordWebSocket.identify` | The resume URL answers with a server error (5xx), the login at the default gateway fails before READY, and the old session goes on. | `PresenceIsCurrent` | low |
 
 ## Fixes
 
@@ -193,6 +194,7 @@ The model's `Is(...)` branches describe exactly these.
 | `LatePresence` | Change `guild.me` after each shard instead of once after the last. |
 | `OvertakenPresence` | Number the presences of a connection. A call changes `guild.me` only if no later one has returned from its send. One that is still being sent can be lost. |
 | `PresenceOfOldConnection` | ... and only if the shard, or the client, still has that connection. |
+| `ForgetsAtLogin` | The presence and the count of a session stay until READY begins another one. [More](../gateway-limiter/README.md#changes-of-the-presence) |
 | `CloseWaitsForItself` | `close()` returns at once if the closing task itself calls it. |
 | `LockWaitIgnoresClose` | `close()` cancels the supervisor's wait for the lock. |
 | `PauseCutShort` | The fix for `StaleEvent` covers it: only the newest event counts. |
@@ -304,66 +306,67 @@ python repro/stress.py 60      (random failures and user calls on the library he
 
 | Config | What is fixed | Result | Distinct states | Time |
 | --- | --- | --- | --- | --- |
-| `ShardSupervisor.cfg` | all fixed, 1 shard, 1 user call | no error | 5,970 (all) | 13 s |
-| `NoReconnect.cfg` | the same with `reconnect=False` | no error | 6,747 (all) | 13 s |
-| `TwoShards.cfg` | all fixed, 2 shards, of which 1 may fail forever | no error | 42,124 (all) | 28 s |
-| `Reopen.cfg` | all fixed, 1 shard, close, clear and start again; liveness only of `ShardsComeBack` | no error | 108,120 (all) | 12 min 7 s |
-| `ReopenCloses.cfg` | the same, only `CloseEndsConnect` | no error | 108,120 (all) | 25 min 54 s |
-| `ReopenSafety.cfg` | the same with 1 user call, safety only | no error | 1,379,428 (all) | 1 min 3 s |
-| `TwoUsersSafety.cfg` | all fixed, 1 shard, 2 user calls, safety only | no error | 23,978 (all) | 5 s |
-| `TwoShardsSafety.cfg` | all fixed, 2 shards, 1 user call, safety only | no error | 527,408 (all) | 24 s |
-| `Discovery.cfg` | all fixed, Discord says 1 or 2 shards, close, clear and start again, as long as the number can change; safety only | no error | 43,230 (all) | 19 s |
-| `Presence.cfg` | all fixed, 2 shards, 2 calls of `change_presence()`, safety only | no error | 45,493,808 (all) | 1 h 3 min |
-| `PresenceReopen.cfg` | all fixed, 1 shard, 2 calls of `change_presence()`, close, clear and start again, safety only | no error | 20,442,624 (all) | 42 min 50 s |
-| `UserCallsHang.cfg` | all fixed, 1 shard, 1 user call that may stop forever; only liveness | no error | 5,970 (all) | 9 s |
-| `Coverage.cfg` | nothing fixed, 1 shard, 1 user call, checks only `TypeOK` | no error | 1,451,365 (all) | 46 s |
-| `AsWritten.cfg` | nothing fixed, 2 shards, 1 user call | `FailuresArePaced` fails | 22 | 5 s |
-| `BackoffInSupervisor.cfg` | all but this one | `NobodyWaitsForAnothersBackoff` fails | 2,493 | 6 s |
-| `CancelledCallLosesShard.cfg` | all but this one | `ShardsComeBack` fails | 5,890 | 6 s |
-| `CancelledCloseStopsHalfway.cfg` | all but this one | `CloseEndsConnect` fails | 814 | 5 s |
-| `CancelledDisconnect.cfg` | all but this one | `NoOrphans` fails | 77 | 4 s |
-| `ClearDuringClose.cfg` | all but this one | `OpenClientWorks` fails | 247 | 4 s |
-| `CloseStopsOnError.cfg` | all but this one | `CloseEndsConnect` fails | 1,152 | 5 s |
-| `CloseWaitsForItself.cfg` | all but this one | `CloseFinishes` fails | 1,132 | 5 s |
-| `ConcurrentConnects.cfg` | all but this one | `OneSocketPerShard` fails | 1,026 | 5 s |
-| `DeadResumeUrl.cfg` | all but this one | `ShardsComeBack` fails | 588 | 5 s |
-| `ErrorAfterClose.cfg` | all but this one | `NoSelfInflictedStop` fails | 2,298 | 4 s |
-| `HiddenError.cfg` | all but this one | `NoHiddenError` fails | 255 | 4 s |
-| `LaunchIgnoresClose.cfg` | all but this one | `CloseEndsConnect` fails | 866 | 5 s |
-| `LaunchRecursion.cfg` | all but this one | `NoSelfInflictedStop` fails | 712 | 5 s |
-| `LockWaitIgnoresClose.cfg` | all but this one, 1 user call that may stop forever | `CloseEndsConnect` fails | 5,970 | 7 s |
-| `NoBackoff.cfg` | all but this one | `FailuresArePaced` fails | 11 | 4 s |
-| `OldOpeningSurvives.cfg` | all but this one | `OldConnectIsQuiet` fails | 456 | 5 s |
-| `OldShardSurvives.cfg` | all but this one | `OldShardIsQuiet` fails | 1,579 | 7 s |
-| `OrphanConnection.cfg` | all but this one | `NoOrphans` fails | 19 | 7 s |
-| `PauseCutShort.cfg` | all but this one | `FailuresArePaced` fails | 1,452 | 5 s |
-| `QueueStarvation.cfg` | all but this one | `ShardsComeBack` fails | 49,367 | 17 s |
-| `ReconnectErrorKillsBot.cfg` | all but this one | `NoSelfInflictedStop` fails | 326 | 5 s |
-| `ReconnectFalseIgnored.cfg` | all but this one | `ReconnectFalseHolds` fails | 18 | 5 s |
-| `ResumeUrlForgotten.cfg` | all but this one | `ResumeUrlIsKept` fails | 578 | 4 s |
-| `ResumeWithoutSession.cfg` | all but this one | `ResumeHasSession` fails | 520 | 4 s |
-| `ReturnsWhileClosing.cfg` | all but this one | `ReturnMeansClosed` fails | 78 | 5 s |
-| `SessionGivenUp.cfg` | all but this one | `SessionsAreKept` fails | 332 | 5 s |
-| `SocketOpenedDuringClose.cfg` | all but this one | `NothingLeftOpen` fails | 280 | 5 s |
-| `StaleEvent.cfg` | all but this one | `DisconnectSticks` fails | 11,785 | 6 s |
-| `SwallowedCancel.cfg` | all but this one | `CancelEndsConnect` fails | 968 | 5 s |
-| `OldDiscoveryCounts.cfg` | all but this one | `CountIsLaunched` fails | 2,582 | 7 s |
-| `LatePresence.cfg` | all but this one, 2 calls | `PresenceIsCurrent` fails | 43,179 | 18 s |
-| `LatePresenceReopen.cfg` | all but this one, 1 call, close, clear and start again | `PresenceIsCurrent` fails | 23,768 | 6 s |
-| `OvertakenPresence.cfg` | all but this one, 2 calls | `PresenceIsCurrent` fails | 3,294 | 4 s |
-| `PresenceOfOldConnection.cfg` | all but this one, 2 calls | `PresenceIsCurrent` fails | 4,926 | 7 s |
-| `PresenceOfOldConnectionReopen.cfg` | all but `PresenceOfOldConnection`, 1 call, close, clear and start again | `PresenceIsCurrent` fails | 1,681 | 5 s |
-| `BreaksBoundsAreEnough.cfg` | nothing fixed | `BoundsAreEnough` fails | 255,268 | 15 s |
-| `BreaksCloseCalledOnce.cfg` | nothing fixed | `CloseCalledOnce` fails | 464 | 5 s |
-| `BreaksFatalErrorsEndConnect.cfg` | all but `QueueStarvation` | `FatalErrorsEndConnect` fails | 49,367 | 20 s |
-| `BreaksLaunchFinishes.cfg` | all fixed, but a launch need not ever succeed | `LaunchFinishes` fails | 866 | 6 s |
-| `BreaksOneWorkerPerShard.cfg` | nothing fixed | `OneWorkerPerShard` fails | 1,234 | 5 s |
-| `BreaksUserCallsEnd.cfg` | all fixed, but a lock need not ever be handed out | `UserCallsEnd` fails | 5,970 | 7 s |
+| `ShardSupervisor.cfg` | all fixed, 1 shard, 1 user call | no error | 6,304 (all) | 11 s |
+| `NoReconnect.cfg` | the same with `reconnect=False` | no error | 7,119 (all) | 16 s |
+| `TwoShards.cfg` | all fixed, 2 shards, of which 1 may fail forever | no error | 47,720 (all) | 44 s |
+| `Reopen.cfg` | all fixed, 1 shard, close, clear and start again; liveness only of `ShardsComeBack` | no error | 118,984 (all) | 16 min 31 s |
+| `ReopenCloses.cfg` | the same, only `CloseEndsConnect` | no error | 118,984 (all) | 42 min 28 s |
+| `ReopenSafety.cfg` | the same with 1 user call, safety only | no error | 1,513,504 (all) | 1 min 30 s |
+| `TwoUsersSafety.cfg` | all fixed, 1 shard, 2 user calls, safety only | no error | 25,300 (all) | 4 s |
+| `TwoShardsSafety.cfg` | all fixed, 2 shards, 1 user call, safety only | no error | 589,642 (all) | 29 s |
+| `Discovery.cfg` | all fixed, Discord says 1 or 2 shards, close, clear and start again, as long as the number can change; safety only | no error | 48,876 (all) | 11 s |
+| `Presence.cfg` | all fixed, 2 shards, 2 calls of `change_presence()`, safety only | no error | 50,286,406 (all) | 1 h 21 min |
+| `PresenceReopen.cfg` | all fixed, 1 shard, 2 calls of `change_presence()`, close, clear and start again, safety only | no error | 22,179,944 (all) | 1 h |
+| `UserCallsHang.cfg` | all fixed, 1 shard, 1 user call that may stop forever; only liveness | no error | 6,304 (all) | 8 s |
+| `Coverage.cfg` | nothing fixed, 1 shard, 1 user call, checks only `TypeOK` | no error | 1,508,077 (all) | 1 min 3 s |
+| `AsWritten.cfg` | nothing fixed, 2 shards, 1 user call | `FailuresArePaced` fails | 32 | 5 s |
+| `BackoffInSupervisor.cfg` | all but this one | `NobodyWaitsForAnothersBackoff` fails | 2,605 | 6 s |
+| `CancelledCallLosesShard.cfg` | all but this one | `ShardsComeBack` fails | 6,224 | 6 s |
+| `CancelledCloseStopsHalfway.cfg` | all but this one | `CloseEndsConnect` fails | 866 | 5 s |
+| `CancelledDisconnect.cfg` | all but this one | `NoOrphans` fails | 263 | 4 s |
+| `ClearDuringClose.cfg` | all but this one | `OpenClientWorks` fails | 282 | 4 s |
+| `CloseStopsOnError.cfg` | all but this one | `CloseEndsConnect` fails | 1,226 | 5 s |
+| `CloseWaitsForItself.cfg` | all but this one | `CloseFinishes` fails | 1,206 | 5 s |
+| `ConcurrentConnects.cfg` | all but this one | `OneSocketPerShard` fails | 892 | 5 s |
+| `DeadResumeUrl.cfg` | all but this one | `ShardsComeBack` fails | 896 | 5 s |
+| `ErrorAfterClose.cfg` | all but this one | `NoSelfInflictedStop` fails | 3,032 | 4 s |
+| `HiddenError.cfg` | all but this one | `NoHiddenError` fails | 529 | 4 s |
+| `LaunchIgnoresClose.cfg` | all but this one | `CloseEndsConnect` fails | 916 | 5 s |
+| `LaunchRecursion.cfg` | all but this one | `NoSelfInflictedStop` fails | 898 | 5 s |
+| `LockWaitIgnoresClose.cfg` | all but this one, 1 user call that may stop forever | `CloseEndsConnect` fails | 6,304 | 7 s |
+| `NoBackoff.cfg` | all but this one | `FailuresArePaced` fails | 154 | 4 s |
+| `OldOpeningSurvives.cfg` | all but this one | `OldConnectIsQuiet` fails | 619 | 5 s |
+| `OldShardSurvives.cfg` | all but this one | `OldShardIsQuiet` fails | 2,678 | 7 s |
+| `OrphanConnection.cfg` | all but this one | `NoOrphans` fails | 38 | 7 s |
+| `PauseCutShort.cfg` | all but this one | `FailuresArePaced` fails | 2,042 | 5 s |
+| `QueueStarvation.cfg` | all but this one | `ShardsComeBack` fails | 55,363 | 17 s |
+| `ReconnectErrorKillsBot.cfg` | all but this one | `NoSelfInflictedStop` fails | 777 | 5 s |
+| `ReconnectFalseIgnored.cfg` | all but this one | `ReconnectFalseHolds` fails | 80 | 5 s |
+| `ResumeUrlForgotten.cfg` | all but this one | `ResumeUrlIsKept` fails | 1,051 | 4 s |
+| `ResumeWithoutSession.cfg` | all but this one | `ResumeHasSession` fails | 628 | 4 s |
+| `ReturnsWhileClosing.cfg` | all but this one | `ReturnMeansClosed` fails | 100 | 5 s |
+| `SessionGivenUp.cfg` | all but this one | `SessionsAreKept` fails | 609 | 5 s |
+| `SocketOpenedDuringClose.cfg` | all but this one | `NothingLeftOpen` fails | 707 | 5 s |
+| `StaleEvent.cfg` | all but this one | `DisconnectSticks` fails | 12,135 | 6 s |
+| `SwallowedCancel.cfg` | all but this one | `CancelEndsConnect` fails | 1,018 | 5 s |
+| `OldDiscoveryCounts.cfg` | all but this one | `CountIsLaunched` fails | 2,577 | 7 s |
+| `LatePresence.cfg` | all but this one, 2 calls | `PresenceIsCurrent` fails | 49,153 | 18 s |
+| `LatePresenceReopen.cfg` | all but this one, 1 call, close, clear and start again | `PresenceIsCurrent` fails | 27,036 | 6 s |
+| `OvertakenPresence.cfg` | all but this one, 2 calls | `PresenceIsCurrent` fails | 3,043 | 4 s |
+| `PresenceOfOldConnection.cfg` | all but this one, 2 calls | `PresenceIsCurrent` fails | 5,372 | 7 s |
+| `PresenceOfOldConnectionReopen.cfg` | all but `PresenceOfOldConnection`, 1 call, close, clear and start again | `PresenceIsCurrent` fails | 1,798 | 5 s |
+| `ForgetsAtLogin.cfg` | all but this one, 1 call | `PresenceIsCurrent` fails | 2,504 | 5 s |
+| `BreaksBoundsAreEnough.cfg` | nothing fixed | `BoundsAreEnough` fails | 262,810 | 15 s |
+| `BreaksCloseCalledOnce.cfg` | nothing fixed | `CloseCalledOnce` fails | 841 | 5 s |
+| `BreaksFatalErrorsEndConnect.cfg` | all but `QueueStarvation` | `FatalErrorsEndConnect` fails | 55,363 | 20 s |
+| `BreaksLaunchFinishes.cfg` | all fixed, but a launch need not ever succeed | `LaunchFinishes` fails | 916 | 6 s |
+| `BreaksOneWorkerPerShard.cfg` | nothing fixed | `OneWorkerPerShard` fails | 2,032 | 5 s |
+| `BreaksUserCallsEnd.cfg` | all fixed, but a lock need not ever be handed out | `UserCallsEnd` fails | 6,304 | 7 s |
 
 "(all)" means that TLC visited every state the model can reach. For `Coverage.cfg`, that is every state in which no shard has
 run out of ids. For `Discovery.cfg`, it is every state in which `shard_count` isn't known or a `connect()` still asks for it. TLC
-checks the next state after these too, but doesn't count it or go on from it. A run that breaks an invariant stops there, so its number of states varies a little. The runs without an
-error had four workers and the others two, on a busy PC. In `Reopen.cfg` and `ReopenCloses.cfg`, nearly all the time goes into
+checks the next state after these too, but doesn't count it or go on from it. A run that breaks an invariant stops there, so its number of states varies a little. All runs had
+four workers, on a busy PC. In `Reopen.cfg` and `ReopenCloses.cfg`, nearly all the time goes into
 liveness.
 
 **Every action is taken.** `Coverage.cfg` takes all but six. `SupLocks`, `SupStopsWaiting`, `UserLocks` and `SupWaited`
@@ -515,7 +518,8 @@ These happen with the fixes. Unless it says otherwise, they happen without them,
   same limit. So does one that waits for `start()` to return. Without the fixes that hangs too, unless `close()` comes while a
   shard is launched or reconnects.
 - **If the resume host answers with a server error (5xx), the shard starts a new session** at the default gateway within the
-  same attempt. `DiscordWebSocket.from_client` does that on purpose, for every client.
+  same attempt. `DiscordWebSocket.from_client` does that on purpose, for every client. If that login fails before READY, the next
+  attempt resumes the old session.
 - **`clear()` and `start()` without `close()`** leave two `connect()` loops and two connections per shard. `clear()` is
   documented to reopen a client, not to close it.
 - **`change_presence()` without a `shard_id` stops at the first shard that is down**, and the shards after it aren't changed. It

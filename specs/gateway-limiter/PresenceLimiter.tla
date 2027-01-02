@@ -24,7 +24,7 @@ CONSTANTS
 
 Bugs == {"Unlimited", "CountedEarly", "ByArrival", "ReturnsEarly", "ForgetsOnResume", "OutlivesClient",
          "ForgetsFailure", "CallAfterClose", "LostInClosing", "ClosingWhileLost",
-         "ArrivesEmpty", "ArrivesWithLogin"}
+         "ArrivesEmpty", "ArrivesWithLogin", "ForgetsAtLogin", "ForgetsEarly"}
 ASSUME Fixed \subseteq Bugs /\ Calls = 1..Cardinality(Calls)
 Is(bug) == bug \in Fixed
 
@@ -49,9 +49,10 @@ VARIABLES
     unsure,   \* Nobody told the library whether Discord got the last presence.
     losses,   \* How often the connection was lost.
     state,    \* The connection: "up"; "down"; "closing" (the limiter is closed, and the socket not yet); "closed".
+    session,  \* There is a session that can be resumed. Not before the first READY, and until then the first connection is "up".
     final     \* Nobody opens another connection by themselves: the client has begun to close, or connect() is over.
 
-vars == <<pc, by, line, turn, last, stale, log, wire, window, used, shown, kept, here, cached, unsure, losses, state, final>>
+vars == <<pc, by, line, turn, last, stale, log, wire, window, used, shown, kept, here, cached, unsure, losses, state, session, final>>
 
 None == 0
 Unknown == -1
@@ -60,7 +61,7 @@ Init ==
     /\ line = <<>> /\ turn = FALSE /\ last = None /\ stale = None /\ log = <<>>
     /\ wire = <<>> /\ window = Per /\ used = 0
     /\ shown = None /\ kept = None /\ here = FALSE /\ cached = Unknown /\ unsure = FALSE
-    /\ losses = 0 /\ state = "up" /\ final = FALSE
+    /\ losses = 0 /\ state = "up" /\ session = FALSE /\ final = FALSE
 
 Members(s) == {s[i] : i \in 1..Len(s)}
 Place(s, c) == CHOOSE i \in 1..Len(s) : s[i] = c
@@ -104,7 +105,7 @@ Starts(c) ==
            \/ /\ goes /\ ~(Is("ByArrival") /\ c < last)
               /\ pc' = [d \in Calls |-> IF d = c THEN "waits" ELSE IF d \in gone THEN "done" ELSE pc[d]]
               /\ line' = Joins(IF gone = {} THEN line ELSE <<>>, c) /\ UNCHANGED by
-    /\ UNCHANGED <<turn, last, stale, log, wire, window, used, shown, kept, here, cached, unsure, losses, state, final>>
+    /\ UNCHANGED <<turn, last, stale, log, wire, window, used, shown, kept, here, cached, unsure, losses, state, session, final>>
 
 Room == IF Is("Unlimited") /\ Len(log) = Max THEN log[1] >= Per + Extra ELSE TRUE
 Free == state = "up" /\ line # <<>> /\ ~turn
@@ -113,7 +114,7 @@ Turn ==
     /\ Free /\ Room
     /\ turn' = TRUE
     /\ log' = IF Is("CountedEarly") THEN log ELSE Counts(log)
-    /\ UNCHANGED <<pc, by, line, last, stale, wire, window, used, shown, kept, here, cached, unsure, losses, state, final>>
+    /\ UNCHANGED <<pc, by, line, last, stale, wire, window, used, shown, kept, here, cached, unsure, losses, state, session, final>>
 
 \* GatewayRatelimiter lets the message go. It is that of the last call in the line, also if that came after the turn.
 Writes ==
@@ -126,7 +127,7 @@ Writes ==
         /\ last' = c
         /\ log' = IF Is("CountedEarly") THEN Counts(log) ELSE log
         /\ wire' = Append(wire, [call |-> c, age |-> 0])
-        /\ UNCHANGED <<stale, window, used, shown, kept, here, cached, unsure, losses, state, final>>
+        /\ UNCHANGED <<stale, window, used, shown, kept, here, cached, unsure, losses, state, session, final>>
 
 \* The send returns, and guild.me gets this presence unless it has a later one, or the limiter is closed.
 Returns(c) ==
@@ -137,7 +138,7 @@ Returns(c) ==
         /\ kept' = IF shows THEN c ELSE kept
         /\ cached' = IF shows /\ here THEN c ELSE cached
     /\ unsure' = IF last # c THEN unsure ELSE pc[c] = "cut"
-    /\ UNCHANGED <<by, line, turn, last, stale, log, wire, window, used, shown, here, losses, state, final>>
+    /\ UNCHANGED <<by, line, turn, last, stale, log, wire, window, used, shown, here, losses, state, session, final>>
 
 Cancelled(c) ==
     /\ Cancels
@@ -148,14 +149,21 @@ Cancelled(c) ==
        \/ /\ pc[c] \in {"over", "sent"}
           /\ pc' = [pc EXCEPT ![c] = IF pc[c] = "over" THEN "cancelled" ELSE "cut"]
           /\ UNCHANGED <<line, turn>>
-    /\ UNCHANGED <<by, last, stale, log, wire, window, used, shown, kept, here, cached, unsure, losses, state, final>>
+    /\ UNCHANGED <<by, last, stale, log, wire, window, used, shown, kept, here, cached, unsure, losses, state, session, final>>
+
+\* READY of the first connection. A presence can be sent before that, and it belongs to this session.
+\* A wrong fix would begin to count here, as in every other new session.
+FirstReady ==
+    /\ state = "up" /\ ~session /\ session' = TRUE
+    /\ IF Is("ForgetsEarly") THEN UNCHANGED <<log, kept>> ELSE log' = <<>> /\ kept' = None
+    /\ UNCHANGED <<pc, by, line, turn, last, stale, wire, window, used, shown, here, cached, unsure, losses, state, final>>
 
 \* GUILD_CREATE: after the login, if the bot joins the server, or after an outage of it. guild.me is a new object then.
 \* Of the bot itself Discord sent only the presence of the login, if any. A wrong fix would show that after a change, too.
 Comes ==
-    /\ state = "up" /\ here' = TRUE
+    /\ state = "up" /\ session /\ here' = TRUE
     /\ cached' = IF ~Is("ArrivesEmpty") THEN Unknown ELSE IF Is("ArrivesWithLogin") THEN kept ELSE None
-    /\ UNCHANGED <<pc, by, line, turn, last, stale, log, wire, window, used, shown, kept, unsure, losses, state, final>>
+    /\ UNCHANGED <<pc, by, line, turn, last, stale, log, wire, window, used, shown, kept, unsure, losses, state, session, final>>
 
 (***************************************************************************)
 (* The connection.                                                         *)
@@ -175,17 +183,24 @@ Lost ==
     /\ wire' = <<>> /\ turn' = FALSE
     /\ stale' = IF last > shown /\ pc[last] # "sent" THEN last ELSE stale
     /\ line' = IF final /\ Is("LostInClosing") THEN <<>> ELSE line
-    /\ UNCHANGED <<by, last, log, window, used, shown, kept, here, cached, final>>
+    /\ UNCHANGED <<by, last, log, window, used, shown, kept, here, cached, session, final>>
 
 \* The session goes on, and Discord goes on counting.
 Resumes ==
-    /\ state = "down" /\ state' = "up"
+    /\ state = "down" /\ session /\ state' = "up"
     /\ log' = IF Is("ForgetsOnResume") THEN log ELSE <<>>
-    /\ UNCHANGED <<pc, by, line, turn, last, stale, wire, window, used, shown, kept, here, cached, unsure, losses, final>>
+    /\ UNCHANGED <<pc, by, line, turn, last, stale, wire, window, used, shown, kept, here, cached, unsure, losses, session, final>>
 
-\* A new session, with the presence of the login. Both sides count afresh. The servers arrive later.
+\* The address for RESUME answers with a server error. So the library sends IDENTIFY to the other one, and this connection ends
+\* before its READY. The old session is still there. Nothing has changed, unless the library forgets it with the IDENTIFY.
+LoginFails ==
+    /\ state = "down" /\ session
+    /\ IF Is("ForgetsAtLogin") THEN UNCHANGED <<log, kept>> ELSE log' = <<>> /\ kept' = None
+    /\ UNCHANGED <<pc, by, line, turn, last, stale, wire, window, used, shown, here, cached, unsure, losses, state, session, final>>
+
+\* READY: a new session, with the presence of the login. Both sides count afresh. The servers arrive later.
 LogsIn ==
-    /\ state = "down" /\ state' = "up"
+    /\ state = "down" /\ state' = "up" /\ session' = TRUE
     /\ stale' = last /\ log' = <<>> /\ window' = Per /\ used' = 0 /\ shown' = None /\ unsure' = FALSE
     /\ kept' = None /\ here' = FALSE /\ cached' = Unknown
     /\ pc' = [c \in Calls |-> IF pc[c] = "done" THEN "old" ELSE pc[c]]
@@ -197,7 +212,7 @@ Stops ==
     /\ LET fail == state = "down" /\ Is("ClosingWhileLost") IN
         /\ pc' = [c \in Calls |-> IF pc[c] = "waits" /\ fail THEN "failed" ELSE pc[c]]
         /\ line' = IF fail THEN <<>> ELSE line
-    /\ UNCHANGED <<by, turn, last, stale, log, wire, window, used, shown, kept, here, cached, unsure, losses, state>>
+    /\ UNCHANGED <<by, turn, last, stale, log, wire, window, used, shown, kept, here, cached, unsure, losses, state, session>>
 
 \* First the limiter, and the socket a little later. Calls can come in between. close() waits for the cleanups before this,
 \* at worst until no call is left. ShardInfo.disconnect() and reconnect() wait for nobody.
@@ -207,7 +222,7 @@ Closes ==
     /\ pc' = [c \in Calls |-> IF pc[c] = "waits" /\ Is("OutlivesClient") THEN "failed" ELSE pc[c]]
     /\ line' = IF Is("OutlivesClient") THEN <<>> ELSE line
     /\ turn' = FALSE
-    /\ UNCHANGED <<by, last, stale, log, wire, window, used, shown, kept, here, cached, unsure, losses, final>>
+    /\ UNCHANGED <<by, last, stale, log, wire, window, used, shown, kept, here, cached, unsure, losses, session, final>>
 
 \* As in Lost, but the calls and the presence are gone with the session.
 Ends ==
@@ -217,14 +232,14 @@ Ends ==
                                 [] pc[c] = "done" -> "old"
                                 [] OTHER -> pc[c]]
     /\ wire' = <<>> /\ stale' = last /\ unsure' = TRUE
-    /\ UNCHANGED <<by, line, turn, last, log, window, used, shown, kept, here, cached, losses, final>>
+    /\ UNCHANGED <<by, line, turn, last, log, window, used, shown, kept, here, cached, losses, session, final>>
 
 \* ShardInfo.connect(). The shard goes on with the same limiter, and logs in. Resumes is possible here, too, which is more
 \* than what can happen. A client gets a new limiter with its next opening.
 Reopens ==
     /\ state = "closed" /\ losses < Losses
     /\ state' = "down" /\ losses' = losses + 1
-    /\ UNCHANGED <<pc, by, line, turn, last, stale, log, wire, window, used, shown, kept, here, cached, unsure, final>>
+    /\ UNCHANGED <<pc, by, line, turn, last, stale, log, wire, window, used, shown, kept, here, cached, unsure, session, final>>
 
 \* Discord's window begins with the first change after the end of the last one. What is too much is lost.
 Arrives ==
@@ -235,7 +250,7 @@ Arrives ==
             /\ used' = IF window = Per THEN 1 ELSE used + 1
             /\ window' = IF window = Per THEN 0 ELSE window
        ELSE UNCHANGED <<shown, used, window>>
-    /\ UNCHANGED <<pc, by, line, turn, last, stale, log, kept, here, cached, unsure, losses, state, final>>
+    /\ UNCHANGED <<pc, by, line, turn, last, stale, log, kept, here, cached, unsure, losses, state, session, final>>
 
 Older(age, end) == IF age = end THEN age ELSE age + 1
 Tick ==
@@ -245,11 +260,12 @@ Tick ==
     /\ log' = [i \in 1..Len(log) |-> Older(log[i], Per + Extra)]
     /\ window' = Older(window, Per)
     /\ used' = IF window' = Per THEN 0 ELSE used
-    /\ UNCHANGED <<pc, by, line, turn, last, stale, shown, kept, here, cached, unsure, losses, state, final>>
+    /\ UNCHANGED <<pc, by, line, turn, last, stale, shown, kept, here, cached, unsure, losses, state, session, final>>
 
 Next ==
     \/ \E c \in Calls : Starts(c) \/ Returns(c) \/ Cancelled(c)
-    \/ Turn \/ Writes \/ Comes \/ Lost \/ Resumes \/ LogsIn \/ Stops \/ Closes \/ Ends \/ Reopens \/ Arrives \/ Tick
+    \/ Turn \/ Writes \/ FirstReady \/ Comes \/ Lost \/ Resumes \/ LoginFails \/ LogsIn
+    \/ Stops \/ Closes \/ Ends \/ Reopens \/ Arrives \/ Tick
 
 (* Time goes on, every task that can run does, and the limit on all        *)
 (* messages lets everybody through in the end. A lost connection comes     *)
@@ -275,7 +291,8 @@ TypeOK ==
     /\ window \in 0..Per /\ used \in 0..Max
     /\ shown \in {None} \cup Calls /\ unsure \in BOOLEAN
     /\ kept \in {None} \cup Calls /\ here \in BOOLEAN /\ cached \in {Unknown, None} \cup Calls
-    /\ losses \in 0..Losses /\ state \in {"up", "down", "closing", "closed"} /\ final \in BOOLEAN
+    /\ losses \in 0..Losses /\ state \in {"up", "down", "closing", "closed"}
+    /\ session \in BOOLEAN /\ final \in BOOLEAN
 
 \* A call that is done is followed by its presence, or by that of a later call, as soon as what was sent has arrived.
 DoneMeansSeen == wire = <<>> => \A c \in Calls : pc[c] = "done" => shown >= c
