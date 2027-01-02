@@ -51,7 +51,7 @@ import time
 from typing import TYPE_CHECKING, Optional, Dict, List, Callable, Coroutine, Any, Set, Tuple
 
 from .enums import Enum
-from .utils import MISSING, _get_as_snowflake
+from .utils import MISSING
 from .errors import ClientException, ConnectionClosed
 from .object import Object
 from .backoff import ExponentialBackoff
@@ -63,7 +63,6 @@ if TYPE_CHECKING:
     from .gateway import DiscordWebSocket
     from .guild import Guild
     from .user import ClientUser
-    from .member import VoiceState
     from .voice_client import VoiceClient
 
     from .types.voice import (
@@ -417,11 +416,6 @@ class VoiceConnectionState:
         return self.voice_client.supported_modes
 
     @property
-    def self_voice_state(self) -> Optional[VoiceState]:
-        me = self.guild.me
-        return me and me.voice
-
-    @property
     def max_dave_protocol_version(self) -> int:
         return davey.DAVE_PROTOCOL_VERSION if has_dave else 0
 
@@ -551,10 +545,6 @@ class VoiceConnectionState:
             _log.debug('Ignoring a voice_state_update of another gateway session.')
             return
 
-        if self.voice_client._state._get_guild(self.guild.id) is None:
-            # Client.clear() has emptied the cache, so nobody else updates this guild. It tells how we're muted when we join again.
-            self.guild._update_voice_state(data, _get_as_snowflake(data, 'channel_id'))  # type: ignore
-
         if channel_id is None:
             if self.session_id is None:
                 # Discord confirms our join before anything else, so an earlier client left.
@@ -662,8 +652,8 @@ class VoiceConnectionState:
         await self.connect(
             reconnect=self.reconnect,
             timeout=self.timeout,
-            self_deaf=(self.self_voice_state or self).self_deaf,
-            self_mute=(self.self_voice_state or self).self_mute,
+            self_deaf=self.self_deaf,
+            self_mute=self.self_mute,
             resume=False,
             wait=False,
         )
@@ -788,12 +778,13 @@ class VoiceConnectionState:
         if not self._runner:
             self._runner = self.voice_client.loop.create_task(self._poll_voice_ws(reconnect), name='Voice websocket poller')
 
-    def _remember_flags(self) -> None:
-        """Keep how we're muted and deafened. The guild only knows it until it hears that we left."""
-        voice_state = self.self_voice_state
-        if voice_state is not None:
-            self.self_deaf = voice_state.self_deaf
-            self.self_mute = voice_state.self_mute
+    def remember_flags(self, data: GuildVoiceStatePayload) -> None:
+        """Keep how we're muted and deafened for the next join. A leave says nothing about that, and Discord can still have
+        the bot in voice in an old gateway session."""
+        is_ours = self.voice_client._state._is_gateway_session(self.guild.id, data['session_id'])
+        if is_ours and data['channel_id'] is not None:
+            self.self_deaf = data.get('self_deaf', False)
+            self.self_mute = data.get('self_mute', False)
 
     def session_lost(self) -> None:
         """The gateway session was replaced, and Discord took us out of voice with the old one."""
@@ -808,8 +799,6 @@ class VoiceConnectionState:
             self._disconnected.set()
             self._wake_waiters()
             return
-
-        self._remember_flags()  # Our channel still belongs to the guild of the old session.
 
         previous = [task for task in (self._connector, self._runner) if task is not None and not task.done()]
         ws = self._let_go(ConnectionFlowState.disconnected)
@@ -1315,7 +1304,6 @@ class VoiceConnectionState:
             _log.info('Reconnecting to voice in %.2fs.', retry)
             await asyncio.sleep(retry)
             await self._wait_for_gateway()
-            self._remember_flags()
             await self.disconnect(cleanup=False)
             if not self._gateway_is_away():
                 # The leave may have been the last that we may send for now. But if the gateway is gone, the leave may be
@@ -1325,8 +1313,8 @@ class VoiceConnectionState:
                 await self._connect(
                     reconnect=True,
                     timeout=self.timeout,
-                    self_deaf=(self.self_voice_state or self).self_deaf,
-                    self_mute=(self.self_voice_state or self).self_mute,
+                    self_deaf=self.self_deaf,
+                    self_mute=self.self_mute,
                     resume=False,
                 )
             except Exception as exc:

@@ -848,6 +848,10 @@ validated for DAVE and emits a warning at import.
   unless Discord already has the request, or the old channel was missing after a new login and
   the client has taken the new one as its own. If the client was out of voice, it went to the new
   channel later, when the program could be doing something else.
+- Stay muted and deafened when the client joins voice again, also if its channel isn't in the cache.
+  A channel from :meth:`Client.fetch_channel`, or one that the program has kept since before a new
+  gateway session, can be such a channel. The bot came back as it was when it connected, or as in
+  an earlier call.
 - Join voice again after a new gateway session or a lost voice connection even if the client
   always sends as much as it may. The join now waits in line with everything else.
 - Apply the timeout for connecting also to a new voice server that doesn't answer after a move.
