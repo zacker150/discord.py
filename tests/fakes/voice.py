@@ -11,6 +11,7 @@ import re
 import socket
 import struct
 import threading
+import time
 from dataclasses import dataclass
 from unittest.mock import patch
 from typing import Any, Optional, cast
@@ -25,7 +26,7 @@ from multidict import CIMultiDict, CIMultiDictProxy
 from yarl import URL
 from discord import Client, Guild, Intents
 from discord.user import ClientUser
-from discord.gateway import VoiceKeepAliveHandler
+from discord.gateway import DiscordWebSocket, GatewayRatelimiter, VoiceKeepAliveHandler
 from discord.voice_state import SocketReader
 
 from . import payloads
@@ -1256,13 +1257,20 @@ class Call(VoiceServer):
         super().__init__(**options)
         self.wait_reader = wait_reader
         self.gateway_close_code = None
+        self._rate_limiter = GatewayRatelimiter()
 
     async def close(self, *, code=1000):
         self.gateway_close_code = code
         self.open = False
 
-    def is_ratelimited(self):
-        return False
+    # It has the library's own limit for sending.
+    is_ratelimited: Any = DiscordWebSocket.is_ratelimited
+    _wait_to_send: Any = DiscordWebSocket._wait_to_send
+
+    def use_up_rate_limit(self, seconds=60.0):
+        """The client has sent as much as it may in a minute. It may go on after `seconds`."""
+        limiter = self._rate_limiter
+        limiter.sent.extend([time.monotonic() - limiter.per + seconds] * limiter.max)
 
     def deliver(self, packet, address):
         if not self.memory or (len(packet) == DISCOVERY.size and packet.startswith(b'\0\2')):
@@ -1354,6 +1362,7 @@ class Call(VoiceServer):
         await state.ws.select_protocol(state.ip, state.port, mode)
 
     async def voice_state(self, guild_id, channel_id, self_mute=False, self_deaf=False):
+        await self._wait_to_send('')
         if not self.open:
             raise ConnectionResetError('gateway unavailable')
         self.ops.append(channel_id)

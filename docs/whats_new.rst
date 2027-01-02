@@ -826,6 +826,9 @@ Voice:
 - Voice heartbeats no longer acknowledge messages of an earlier voice session.
 - Keep a call going after :meth:`Client.clear` on a connected client. Before, the voice client
   didn't notice that it was moved or disconnected, and could never reconnect.
+- End the sockets and threads of a voice client in :meth:`Client.close` even if the client is
+  already disconnecting, and still waits until it may send or for the voice server to close.
+  They could stay for another minute.
 
 Scheduled events:
 

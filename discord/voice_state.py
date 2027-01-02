@@ -880,6 +880,12 @@ class VoiceConnectionState:
                 # Only the first call has something to do. Wait for it, so that connecting works afterwards.
                 if wait and self._can_wait_for_events():
                     await self._wait_until(lambda: self._cleaned_up)
+                elif wait and not self._cleaned_up and not self._inside_runner():
+                    # The client closes. The first call, or what a kick has started, may still wait for its turn to send the
+                    # leave or for the voice server to close. That mustn't keep the sockets and threads of this connection
+                    # beyond the end of Client.close().
+                    self._end_connection(cleanup=True)
+                    await self._close_websocket(self.ws)
                 return
 
             self._closed = True
@@ -904,26 +910,7 @@ class VoiceConnectionState:
             raise
         finally:
             try:
-                # Before the reset: a reset state looks like an unencrypted call to the player.
-                self.state = ConnectionFlowState.disconnected
-                if cleanup:
-                    self._reset_dave_state()
-                self._socket_reader.pause()
-
-                # Stop threads before we unlock waiters so they end properly
-                if cleanup:
-                    self._socket_reader.stop()
-                    self.voice_client.stop()
-
-                # Flip the connected event to unlock any waiters
-                self._connected.set()
-                self._connected.clear()
-
-                if self.socket:
-                    self.socket.close()
-
-                self.ip = MISSING
-                self.port = MISSING
+                self._end_connection(cleanup=cleanup)
 
                 # Skip this part if the client isn't registered anymore, because then it won't be told. Discord only
                 # confirms a leave if we're in voice.
@@ -951,6 +938,29 @@ class VoiceConnectionState:
                     finally:
                         self._cleaned_up = True
                         self._wake_waiters()
+
+    def _end_connection(self, *, cleanup: bool) -> None:
+        """Ends everything of the connection but its websocket. It can be called twice."""
+        # Before the reset: a reset state looks like an unencrypted call to the player.
+        self.state = ConnectionFlowState.disconnected
+        if cleanup:
+            self._reset_dave_state()
+        self._socket_reader.pause()
+
+        # Stop threads before we unlock waiters so they end properly
+        if cleanup:
+            self._socket_reader.stop()
+            self.voice_client.stop()
+
+        # Flip the connected event to unlock any waiters
+        self._connected.set()
+        self._connected.clear()
+
+        if self.socket:
+            self.socket.close()
+
+        self.ip = MISSING
+        self.port = MISSING
 
     def _can_wait_for_events(self) -> bool:
         # The poll loop task would hold itself up. When the client closes, nobody may be reading the gateway.
