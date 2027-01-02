@@ -29,8 +29,10 @@ CONSTANTS
          "final"   it does so with a code that forbids reconnecting
          "refuse"  another error: the gateway can't send a join or a move, or
                    the voice server can't be reached or doesn't answer
-         "full"    Discord ignores a join or a move, as for a full channel
-         "packed"  channel 2 is full all the time. This one doesn't count as a fault.
+         "ignore"  Discord ignores a join or a move, as for a channel that the bot may not connect to.
+                   If the bot isn't in voice, a full channel is the same. If it is, Discord takes it out
+                   of voice, which is a "kick" right after an ignored move.
+         "barred"  Discord ignores every request for channel 2. This one doesn't count as a fault.
          "server"  the bot gets another voice server in the same channel
          "drain"   a send to the gateway writes its message, but returns only
                    after the answers have arrived
@@ -246,7 +248,7 @@ Both(ev, ch) ==
 In(z, c, ch, t) ==
     LET w(ev) == [z EXCEPT !.owner = c, !.place = ch, !.fresh = 0, !.last = t, !.ev = ev, !.ghost = 0] IN
     IF ~Reaches(z) THEN {z}
-    ELSE IF "packed" \in Faults /\ ch = 2 THEN {[z EXCEPT !.ignored = TRUE]}
+    ELSE IF "barred" \in Faults /\ ch = 2 THEN {[z EXCEPT !.ignored = TRUE]}
     ELSE IF z.owner = c /\ z.place = ch THEN {[z EXCEPT !.last = t, !.ev = Append(@, Same(ch))]}
     ELSE IF z.owner = c THEN UNION {{w(ev), EndSocket(w(ev), c, "c14")} : ev \in Both(z.ev, ch)}
     ELSE {EndSocket(w(ev), z.owner, "c14") : ev \in Both(z.ev, ch)}
@@ -354,7 +356,7 @@ Ignores(z, c, ch) == [z EXCEPT !.ignored = @ \/ (Fix("own") /\ (ch # s.k[c].chan
 Join(c) ==
     LET k == s.k[c]
         \* The "overtaken" fix: a move_to() that still waits may have asked just before the client left.
-        \* With the "once" fix, only one join is for that call: Discord ignores it if the channel is full.
+        \* With the "once" fix, only one join is for that call: Discord ignores it if the bot can't enter the channel.
         follows == Fix("overtaken") /\ Line(s, c) # <<>> /\ (Fix("once") => Last(Line(s, c)) # k.fol)
         fol == IF Fix("overtaken") /\ Fix("once") /\ Line(s, c) # <<>> THEN Last(Line(s, c)) ELSE 0
         \* What the latest move_to() that still waits has asked for. With the "own" fix, one that has given up doesn't count.
@@ -385,7 +387,7 @@ Join(c) ==
        ELSE IF s.exited \/ s.gw = "away" THEN s' = Fails(s, c, "error")
        ELSE \/ s' \in In(Heal(K(before, c, ready), c), c, ch, 0)
             \/ Can("drain") /\ s' \in In(Hurt(Heal(K(before, c, slow), c), "drain"), c, ch, 0)
-            \/ Can("full") /\ s' = Hurt(Ignores(Heal(K(before, c, ready), c), c, ch), "full")
+            \/ Can("ignore") /\ s' = Hurt(Ignores(Heal(K(before, c, ready), c), c, ch), "ignore")
             \/ Can("refuse") /\ s' = Hurt(Fails(K(s, c, [k EXCEPT !.asked = TRUE]), c, "error"), "refuse")
             \/ Can("limit") /\ s' = Hurt(Heal(K(before, c, queued), c), "limit")
 
@@ -403,7 +405,7 @@ JoinGoesOut(c) ==
     /\ k.drv = "queued"
     /\ IF s.exited \/ s.gw = "away" THEN s' = Fails(K(s, c, [k EXCEPT !.asked = TRUE, !.to = 0, !.goal = 0]), c, "error")
        ELSE \/ s' \in In(z, c, ch, 0)
-            \/ Can("full") /\ s' = Hurt(Ignores(z, c, ch), "full")
+            \/ Can("ignore") /\ s' = Hurt(Ignores(z, c, ch), "ignore")
 
 SendReturns(c) ==
     /\ s.k[c].drv = "sent"
@@ -770,7 +772,7 @@ MoveTo(t, c, ch, tmo) ==
        ELSE IF k.drv = "queued" \/ Queued(s, c) # {} THEN s' = waits  \* It waits behind what already does.
        ELSE IF s.gw = "away" THEN s' = raised
        ELSE \/ s' \in In(w, c, ch, t)
-            \/ Can("full") /\ s' = Hurt([w EXCEPT !.ignored = TRUE], "full")
+            \/ Can("ignore") /\ s' = Hurt([w EXCEPT !.ignored = TRUE], "ignore")
             \/ Can("refuse") /\ s' = Hurt(raised, "refuse")
             \/ Can("limit") /\ s' = Hurt(waits, "limit")
 
@@ -803,7 +805,7 @@ MoveGoesOut(t) ==
     /\ IF s.k[u.c].over THEN s' = z
        ELSE IF s.gw = "away" THEN s' = MoveRaises(s, t)
        ELSE \/ s' \in In(z, u.c, u.ch, t)
-            \/ Can("full") /\ s' = Hurt([z EXCEPT !.ignored = (s.asked = t) \/ @], "full")
+            \/ Can("ignore") /\ s' = Hurt([z EXCEPT !.ignored = (s.asked = t) \/ @], "ignore")
 
 \* The timeout of a move_to() that waits in the send queue. Without the "deadline" fix, it only starts after that.
 QueueTimesOut(t) ==
@@ -1117,7 +1119,7 @@ Settles == <>[]Truthful
 (* The bot ends up where the program wanted it. This is for configs in which nobody else moves it.
    Without the "overtaken" fix, a client that leaves while the answer to a move is on its way joins the channel from
    before, so Wanted leaves that out. WantedStrictly doesn't. If Discord has ignored
-   the last request, because the channel is full, the bot stays where it is until the next session. And a session
+   the last request, because the bot may not enter the channel, the bot stays where it is until the next session. And a session
    can end before Discord has told the library of the last move; see SessionEnds. *)
 WantedStrictly == s.reg = 0 \/ s.closing \/ s.ignored \/ s.want \in {0, s.place}
 Wanted == s.crossed \/ WantedStrictly

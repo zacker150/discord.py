@@ -840,10 +840,10 @@ Voice:
 - Show as speaking while playing if the client reconnects just before a frame is sent.
 - Stay in the channel of :meth:`VoiceClient.move_to` if the client reconnects just after asking
   for it. It could go back to the old one. If Discord ignores the move, for example because the
-  channel is full, the client goes back after its timeout for connecting.
+  bot may not connect there, the client goes back after its timeout for connecting.
 - Behavior change: :meth:`VoiceClient.move_to` no longer changes the channel that the client comes
-  back to before Discord has confirmed the move. If the channel was full, and the client was out of
-  voice because of a new gateway session or a reconnect, it stayed out until there was room, even
+  back to before Discord has confirmed the move. If the bot couldn't enter the channel, and the
+  client was out of voice because of a new gateway session or a reconnect, it stayed out, even
   after the call had timed out. Now it tries once and then comes back to the old channel.
 - Behavior change: a :meth:`VoiceClient.move_to` that times out or is cancelled is withdrawn,
   unless Discord already has the request. If the client was out of voice, it went to the new

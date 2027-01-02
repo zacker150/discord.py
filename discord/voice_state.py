@@ -1137,7 +1137,7 @@ class VoiceConnectionState:
         self.state = ConnectionFlowState.set_guild_voice_state
         if move is not None and (move is not self._followed or self._channel_is_gone):
             # Our leave may have gone out after the request of a move_to() that still waits, and this join would undo that.
-            # But only once: Discord ignores it if the channel is full, and we would stay out of voice. If Discord has
+            # But only once: Discord ignores it if we can't enter the channel, and we would stay out of voice. If Discord has
             # answered, that's our own channel by now. Without a channel of our own, there's nowhere else to go.
             channel = Object(self._moves[move])
 
