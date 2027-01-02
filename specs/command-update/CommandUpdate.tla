@@ -14,7 +14,8 @@
 (***************************************************************************)
 CONSTANTS
   Kinds,      \* which of "command", "group", "hybrid" (text and slash in one), "hybridgroup"
-  Places,     \* what "c" is added to: "bot", "group", or "groupcog", a cog that is one slash group in the command tree
+  Places,     \* what "c" is added to: "bot", "group", or "groupcog", a cog that is one slash group in the command tree.
+              \* "cogsub" is a hybrid group in such a cog. It has "c" from the start, and the bot gets both with the cog
   Changes,    \* the kwargs that an update can have, see Values
   Settings,   \* which of "checks", "hooks", "limits", "enabled" is looked at, or "none". Update treats each on its own,
               \* so one at a time is enough
@@ -50,6 +51,7 @@ IsGroup == kind \in {"group", "hybridgroup"}
 Added == first # None
 Names == {"a", "b", "y", "z"}
 SetOf(name) == {name} \ {None}
+InCog == place \in {"groupcog", "cogsub"}
 
 Values == [name |-> {"a", "b"}, desc |-> {"old", "new"}, alias |-> {"y", "z"}, guild |-> {"all", "one"},
            fallback |-> {None, "get", "sub"}, slash |-> {"yes", "no"}, setting |-> {"newer"}]
@@ -74,17 +76,19 @@ Remembered(args) == [Merge(made, args) EXCEPT !.setting = IF made.setting = "bel
 ---------------------------------------------------------------------------
 (* The steps of the library *)
 
-NoHalf == [name |-> None, desc |-> None, guild |-> None, kids |-> {}, own |-> None]
+NoHalf == [name |-> None, desc |-> None, guild |-> None, kids |-> {}, own |-> None, bound |-> FALSE]
 \* A new slash half. For hybrid groups, "kids" are its slash subcommands. "own" is the one that runs the group itself, the
-\* fallback command
-NewHalf(m) == [name |-> m.name, desc |-> m.desc, guild |-> m.guild, kids |-> SetOf(m.fallback), own |-> m.fallback]
+\* fallback command. "bound" is whether the slash half of a hybrid command has the cog. Without it, a slash use gets no self,
+\* and asks no check of the cog. It is FALSE for hybrid groups, which don't run themselves
+NewHalf(m, bound) == [name |-> m.name, desc |-> m.desc, guild |-> m.guild, kids |-> SetOf(m.fallback), own |-> m.fallback,
+                      bound |-> kind = "hybrid" /\ bound]
 
 \* What __init__ leaves behind. It gets the kwargs, and reads what decorators below @command have put on the callback.
 \* Hooks can't be given as a kwarg.
 Init__(m, old) ==
   [name |-> m.name, desc |-> m.desc, alias |-> m.alias, fallback |-> m.fallback, slash |-> m.slash,
-   setting |-> m.setting, subs |-> {}, parent |-> made.parent,
-   half |-> IF Hybrid /\ m.slash = "yes" THEN NewHalf(m) ELSE NoHalf,
+   setting |-> m.setting, subs |-> {}, parent |-> made.parent, cog |-> old.cog,
+   half |-> IF Hybrid /\ m.slash = "yes" THEN NewHalf(m, old.cog) ELSE NoHalf,
    \* only the fix for SlashGroup or HybridHalf has these. __init__ does not touch them
    waitName |-> old.waitName, waitGuild |-> old.waitGuild, wasAdded |-> old.wasAdded]
 
@@ -94,7 +98,7 @@ KeepsHalf == (kind = "hybridgroup" /\ "SlashGroup" \in Fixed) \/ (kind = "hybrid
 \* _use_new_place in hybrid.py: a copy of the slash half gets the name and the guilds that waited.
 \* Not while a GroupCog has the half, since that knows it by its name.
 Waits(cmd) == cmd.waitName \/ cmd.waitGuild # None
-MayMove(isSent) == ~(place = "groupcog" /\ isSent)
+MayMove(isSent) == ~(InCog /\ isSent)
 Moved(cmd) ==
   [cmd EXCEPT !.half.name = IF cmd.waitName THEN cmd.name ELSE @,
               !.half.guild = IF cmd.waitGuild # None THEN cmd.waitGuild ELSE @,
@@ -195,9 +199,10 @@ Add ==
   /\ \A n \in {c.name} \cup SetOf(c.alias) : text[n] = "free"
   /\ LET moves == c.half # NoHalf /\ KeepsHalf /\ Waits(c)
          cogMoves == moves /\ ~MayMove(same) /\ "GroupCogKeeps" \in Fixed
-         moved == [(IF moves /\ (MayMove(same) \/ cogMoves) THEN Moved(c) ELSE c) EXCEPT !.wasAdded = TRUE]
+         moved == [(IF moves /\ (MayMove(same) \/ cogMoves) THEN Moved(c) ELSE c) EXCEPT !.wasAdded = TRUE, !.cog = InCog,
+                      !.half.bound = InCog /\ kind = "hybrid" /\ c.half # NoHalf]
      IN /\ c' = IF place = "group" THEN [moved EXCEPT !.parent = TRUE] ELSE moved
-        /\ IF place # "groupcog"
+        /\ IF ~InCog
            THEN sent' = c'.half /\ same' = (c'.half # NoHalf)
            ELSE sent' = Follow(same, c'.half) /\ same' = same
   /\ text' = [n \in Names |-> IF n = c.name \/ n \in SetOf(c.alias) THEN "c" ELSE text[n]]
@@ -209,7 +214,7 @@ Add ==
 
 \* bot.remove_command(k) or group.remove_command(k). If k is an alias, then only the alias goes
 Remove(k) ==
-  /\ place # "groupcog"
+  /\ ~InCog
   /\ text[k] = "c"
   /\ LET onlyAlias == IF "OldAliases" \in Fixed THEN k # first ELSE k \in SetOf(c.alias)
          goes == IF onlyAlias THEN {k}
@@ -226,7 +231,7 @@ Remove(k) ==
 
 \* bot.remove_cog looks at the objects and not at their names. The slash half stays in the cog
 RemoveCog ==
-  /\ place = "groupcog" /\ Added
+  /\ InCog /\ Added
   /\ text' = [n \in Names |-> IF text[n] = "c" THEN "free" ELSE text[n]]
   /\ first' = None
   /\ keys' = {}
@@ -263,21 +268,24 @@ Close ==
 Init ==
   /\ kind \in Kinds /\ place \in Places /\ setting \in Settings /\ other \in Others
   \* A setting can come from a decorator below @command, or from a kwarg. @group.command() gives the parent as a kwarg,
-  \* and group.add_command() sets it later
+  \* and group.add_command() sets it later. Commands of a cog are made with decorators
   /\ \E origin \in {None, "below", "kwarg"}, parent \in BOOLEAN :
        /\ setting = None => origin = None
        /\ setting = "hooks" => origin # "kwarg"
        /\ setting = "enabled" => origin # "below"
-       /\ parent => place = "group"
+       /\ parent => place \in {"group", "cogsub"}
+       /\ place = "cogsub" => parent
        /\ made = [name |-> "a", desc |-> "old", alias |-> IF "alias" \in Changes THEN "y" ELSE None, guild |-> "all",
                   fallback |-> IF kind = "hybridgroup" THEN "get" ELSE None, slash |-> IF Hybrid THEN "yes" ELSE "no",
                   setting |-> origin, parent |-> parent]
   /\ c = [name |-> made.name, desc |-> made.desc, alias |-> made.alias, fallback |-> made.fallback, slash |-> made.slash,
-          setting |-> made.setting, subs |-> {}, parent |-> made.parent, half |-> IF Hybrid THEN NewHalf(made) ELSE NoHalf,
-          waitName |-> FALSE, waitGuild |-> None, wasAdded |-> FALSE]
+          setting |-> made.setting, subs |-> {}, parent |-> made.parent, cog |-> FALSE,
+          \* A cog gives itself to its slash commands when it is made, and to its commands when it is added
+          half |-> IF Hybrid THEN NewHalf(made, place = "groupcog" \/ (place = "cogsub" /\ "Unbound" \in Fixed)) ELSE NoHalf,
+          waitName |-> FALSE, waitGuild |-> None, wasAdded |-> place = "cogsub"]
   /\ text = [n \in Names |-> IF n = other THEN "other" ELSE "free"]
   \* The slash group of a GroupCog has the half from the start, and the tree gets it with the cog
-  /\ sent = IF place = "groupcog" THEN c.half ELSE NoHalf
+  /\ sent = IF InCog THEN c.half ELSE NoHalf
   /\ same = (sent # NoHalf)
   /\ first = None
   /\ run = NoRun
@@ -321,7 +329,7 @@ NothingLost ==
     /\ kind = "hybridgroup" /\ c.half # NoHalf => Guild = want.guild
 
 \* A command in a group knows its group, and so its full name
-KnowsItsGroup == place = "group" /\ Added /\ "refused" \notin wrong => c.parent
+KnowsItsGroup == place \in {"group", "cogsub"} /\ Added /\ "refused" \notin wrong => c.parent
 
 \* The slash half has the same subcommands as the text command, and the fallback
 Kids(cmd) == cmd.subs \cup SetOf(cmd.fallback)
@@ -339,23 +347,25 @@ KnownAsAdded ==
     /\ first = as.name
     /\ (sent # NoHalf) = (as.slash = "yes")
     /\ sent # NoHalf =>
-         /\ sent.name = as.name \/ (place = "groupcog" /\ "GroupCogKeeps" \in Accepted)
-         /\ kind = "hybridgroup" /\ place # "groupcog" => sent.guild = as.guild
+         /\ sent.name = as.name \/ (InCog /\ "GroupCogKeeps" \in Accepted)
+         /\ kind = "hybridgroup" /\ ~InCog => sent.guild = as.guild
 
 \* Removing takes away all names of the command, or one alias, and nothing else
 RemovesItsNames ==
   /\ \A n \in Names : text[n] = "c" <=> n \in keys
-  /\ place # "groupcog" /\ keys = {} => sent = NoHalf
+  /\ ~InCog /\ keys = {} => sent = NoHalf
 OthersUntouched == \A n \in Names : text[n] = "other" <=> n = other
 
 RefusedChangesNothing == "refused" \notin wrong
 \* If the before hook ran, for example to open a database, then the after hook runs too
 AfterHookRuns == "hooks" \notin wrong
 SlashUseHasArguments == "arguments" \notin wrong
+\* A slash use runs with the cog that the command is in, and asks its checks
+SlashUseHasCog == Added /\ InCog /\ kind = "hybrid" /\ sent # NoHalf => sent.bound
 
 \* The records have the right shape. If this fails then the model is wrong, not the library
 HalfType == [name : Names, desc : Values.desc, guild : Values.guild, kids : SUBSET (Subs \cup (Values.fallback \ {None})),
-             own : Values.fallback]
+             own : Values.fallback, bound : BOOLEAN]
 TypeOK ==
   /\ c.half = NoHalf \/ c.half \in HalfType
   /\ sent = NoHalf \/ sent \in HalfType

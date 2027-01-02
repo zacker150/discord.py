@@ -319,7 +319,6 @@ class Cog(metaclass=CogMeta):
 
         # Register the application commands
         children: List[Union[app_commands.Group, app_commands.Command[Self, ..., Any]]] = []
-        app_command_refs: Dict[str, Union[app_commands.Group, app_commands.Command[Self, ..., Any]]] = {}
 
         if cls.__cog_is_app_commands_group__:
             group = app_commands.Group(
@@ -343,45 +342,22 @@ class Cog(metaclass=CogMeta):
         # Update the Command instances dynamically as well
         for command in self.__cog_commands__:
             setattr(self, command.callback.__name__, command)
-            parent = command.parent
-            if parent is not None:
-                # Get the latest parent reference
-                parent = lookup[parent.qualified_name]  # type: ignore
 
-                # Hybrid commands already deal with updating the reference
-                # Due to the copy below, so we need to handle them specially
-                if hasattr(parent, '__commands_is_hybrid__') and hasattr(command, '__commands_is_hybrid__'):
-                    current: Optional[Union[app_commands.Group, app_commands.Command[Self, ..., Any]]] = getattr(
-                        command, 'app_command', None
-                    )
-                    updated = app_command_refs.get(command.qualified_name)
-                    if current and updated:
-                        command.app_command = updated  # type: ignore  # Safe attribute access
+        # Groups go first, since a subcommand puts its slash half into that of its group. In the class a group can also come after
+        # its subcommands: if it replaces one of a base class, then it inherits them
+        for command in sorted(self.__cog_commands__, key=lambda c: len(c.parents)):
+            # The type checker does not see the app_command attribute even though it exists
+            hybrid: Any = command if hasattr(command, '__commands_is_hybrid__') else None
+            if hybrid and hybrid.app_command:
+                hybrid.app_command = hybrid.app_command._copy_with(parent=None if command.parent else group, binding=self)
 
+            if command.parent is not None:
                 # Update our parent's reference to our self
-                parent.remove_command(command.name)  # type: ignore
-                parent.add_command(command)  # type: ignore
-
-            if hasattr(command, '__commands_is_hybrid__') and parent is None:
-                app_command: Optional[Union[app_commands.Group, app_commands.Command[Self, ..., Any]]] = getattr(
-                    command, 'app_command', None
-                )
-                if app_command:
-                    group_parent = self.__cog_app_commands_group__
-                    app_command = app_command._copy_with(parent=group_parent, binding=self)
-                    # The type checker does not see the app_command attribute even though it exists
-                    command.app_command = app_command  # type: ignore
-
-                    # Update all the references to point to the new copy
-                    if isinstance(app_command, app_commands.Group):
-                        for child in app_command.walk_commands():
-                            app_command_refs[child.qualified_name] = child
-                            # Hybrid groups and the commands in them
-                            if hasattr(child, 'wrapped') and child.qualified_name in lookup:
-                                child.wrapped = lookup[child.qualified_name]  # type: ignore
-
-                    if self.__cog_app_commands_group__:
-                        children.append(app_command)
+                parent: Any = lookup[command.parent.qualified_name]  # type: ignore
+                parent.remove_command(command.name)
+                parent.add_command(command)
+            elif hybrid and hybrid.app_command and group:
+                children.append(hybrid.app_command)
 
         if Cog._get_overridden_method(self.cog_app_command_error) is not None:
             error_handler = self.cog_app_command_error

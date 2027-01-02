@@ -134,8 +134,8 @@ Seven mechanisms fix all of the bugs. The models check the library with all of t
 all still there, and a roll-back counts as if the extension had never been away.
 
 The bot has a record of who has set its help command, in order, and `None` is an entry like any other. When an entry is made, it
-is decided which extensions it goes with: the one whose load, unload or reload sets it, and the one that has its class, if that is
-loaded or busy then. The main program's entries go with nobody, unless the class is from an extension.
+is decided which extensions it goes with: the one whose load or reload sets it, and the one that has its class, if that is loaded or
+busy then. What an unload sets belongs to whoever unloads the extension. The main program's entries go with nobody, unless the class is from an extension.
 
 - An extension that is unloaded, or fails to load, takes its entries with it, and the bot has the last one that is left. It is the
   same object with the same names, in the cog that has the name of its old one. The callback of the command doesn't matter, as it
@@ -152,8 +152,8 @@ loaded or busy then. The main program's entries go with nobody, unless the class
   began. It goes on with the cooldown and `max_concurrency` limit, like the commands of a cog. So a help command that somebody has
   set after the extension stays, although `setup` has run again.
 - An entry is dropped if it can't be the last one again, because a later one stays at least as long. So one of the main
-  program removes all before it, and an extension has at most one that is only its own. The record doesn't grow with each
-  reload, and keeps nothing of an extension that is gone.
+  program removes all before it, and an extension has at most one that is only its own, or two after a roll-back whose `setup`
+  sets two. The record doesn't grow with each reload, and keeps nothing of an extension that is gone.
 
 Three simpler designs were rejected:
 
