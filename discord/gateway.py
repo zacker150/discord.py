@@ -80,12 +80,22 @@ __all__ = (
     'ReconnectWebSocket',
 )
 
+# asyncio.wait_for isn't safe to cancel before Python 3.12. It runs the coroutine in another task, which goes on
+# for a moment, and it can lose the cancellation.
+try:
+    from asyncio import timeout as time_limit  # type: ignore
+except ImportError:
+    from async_timeout import timeout as time_limit  # type: ignore  # Python 3.10, where aiohttp needs it too
+
 # A task can set this to hear when the rate limiter has let its message go. From then on Discord may have it,
 # although the send itself can take longer. It can return another message to send instead.
 before_write: ContextVar[Optional[Callable[[], Optional[str]]]] = ContextVar('before_write', default=None)
 
 # One for each call of change_presence(), so that the last call wins on every shard
 presence_numbers: Iterator[int] = itertools.count(1)
+
+# What reserve_send() gave to a task. Its next message goes out at once.
+reserved_send: ContextVar[Optional[ReservedSend]] = ContextVar('reserved_send', default=None)
 
 if TYPE_CHECKING:
     from typing_extensions import Self
@@ -184,6 +194,24 @@ class GatewayRatelimiter:
     def count_background(self) -> None:
         """Call this when a message that has waited for room goes out. It may have waited for its turn after that."""
         self.background.append(time.monotonic())
+
+
+class ReservedSend:
+    """The last message that a limiter counted as sent, but that only goes out later."""
+
+    def __init__(self, limiter: GatewayRatelimiter) -> None:
+        self.limiter: GatewayRatelimiter = limiter
+        self.time: Optional[float] = limiter.sent[-1]
+
+    def is_usable(self, limiter: GatewayRatelimiter) -> bool:
+        # The limiter forgets it once enough others have gone out.
+        return self.limiter is limiter and self.time in limiter.sent
+
+    def use(self) -> None:
+        # Discord counts it from when it goes out
+        self.limiter.sent.remove(self.time)  # type: ignore
+        self.limiter.sent.append(time.monotonic())
+        self.time = None  # Another task may have a copy of the context
 
 
 class Presence(NamedTuple):
@@ -1064,11 +1092,27 @@ class DiscordWebSocket:
                 _log.debug('Websocket closed with %s, cannot reconnect.', code)
                 raise closed from None
 
+    async def reserve_send(self) -> ReservedSend:
+        """Waits in line with all other messages, before there is a message. Set ``reserved_send`` to the result.
+
+        After such a wait it may not be right to send anything any more, or a timeout is to start only then.
+        """
+        await self._rate_limiter.block()
+        return ReservedSend(self._rate_limiter)
+
+    def has_reserved_send(self) -> bool:
+        """Whether the next message of this task goes out at once."""
+        reserved = reserved_send.get()
+        return reserved is not None and reserved.is_usable(self._rate_limiter)
+
     def _sends_at_once(self) -> bool:
         return not self._rate_limiter.lock.locked() and not self._rate_limiter.is_ratelimited()
 
     async def _wait_to_send(self, data: str) -> str:
-        await self._rate_limiter.block()
+        if self.has_reserved_send():
+            reserved_send.get().use()  # type: ignore
+        else:
+            await self._rate_limiter.block()
         callback = before_write.get()
         if callback is not None:
             before_write.set(None)  # Tasks that start from here on, like those of an event, have a copy
@@ -1765,7 +1809,8 @@ class DiscordVoiceWebSocket:
 
     async def poll_event(self) -> None:
         # This exception is handled up the chain
-        msg = await asyncio.wait_for(self.ws.receive(), timeout=30.0)
+        async with time_limit(30.0):
+            msg = await self.ws.receive()
         if msg.type is aiohttp.WSMsgType.TEXT:
             await self.received_message(utils._from_json(msg.data))
         elif msg.type is aiohttp.WSMsgType.BINARY:

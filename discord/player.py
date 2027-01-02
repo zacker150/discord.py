@@ -853,6 +853,9 @@ class AudioPlayer(threading.Thread):
                 source = None
                 continue  # it was replaced just as it ended
 
+            # A new websocket is there before its handshake, which ends by saying that we aren't speaking. One that we got before
+            # asking whether we are connected is through with that, or it has been replaced and the next frame gets the new one.
+            current = client.ws
             # are we disconnected from voice?
             if not client.is_connected():
                 _log.debug('Not connected, waiting for %ss...', client.timeout)
@@ -865,9 +868,12 @@ class AudioPlayer(threading.Thread):
                     break
                 _log.debug('Reconnected, resuming playback')
                 self._reset_pace(time.perf_counter())
+                current = client.ws
+                if not client.is_connected():
+                    current = ws  # lost again already, so the next frame waits for another one
 
-            if client.ws is not ws:
-                ws = client.ws
+            if current is not ws:
+                ws = current
                 with self._lock:
                     if self.is_playing():
                         self._speak(SpeakingState.voice)

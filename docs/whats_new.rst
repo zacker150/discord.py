@@ -824,6 +824,29 @@ Voice:
 - Stop reconnecting to voice when Discord refuses it with close code 4014, 4021
   or 4022, unless the client was moved.
 - Voice heartbeats no longer acknowledge messages of an earlier voice session.
+- Keep a call going after :meth:`Client.clear` on a connected client. Before, the voice client
+  didn't notice that it was moved or disconnected, and could never reconnect.
+- End the sockets and threads of a voice client in :meth:`Client.close` even if the client is
+  already disconnecting, and still waits until it may send or for the voice server to close.
+  They could stay for another minute.
+- Behavior change: :meth:`VoiceClient.move_to` raises :exc:`asyncio.TimeoutError` in time while
+  the client has to wait until it may send, and then doesn't send its request. It took up to
+  a minute longer, and the client was moved after that.
+- Return from ``channel.connect()`` in time, and from :meth:`VoiceClient.disconnect` at once, if
+  the client hasn't asked Discord to join yet. Both waited for the answer to a request to leave
+  that Discord ignores.
+- Come back to the right channel in a new gateway session if the last of several
+  :meth:`VoiceClient.move_to` has failed and an earlier one still waits.
+- Show as speaking while playing if the client reconnects just before a frame is sent.
+- Stay in the channel of :meth:`VoiceClient.move_to` if the client reconnects just after asking
+  for it. It could go back to the old one. If Discord ignores the move, for example because the
+  channel is full, the client goes back after its timeout for connecting.
+- Join voice again after a new gateway session or a lost voice connection even if the client
+  always sends as much as it may. The join now waits in line with everything else.
+- Apply the timeout for connecting also to a new voice server that doesn't answer after a move.
+  The client was out of voice for five minutes.
+- On Linux, end the thread that reads voice packets also if it got a new socket just as it read
+  from the old one, and the new one is closed before it gets a packet. The thread stayed.
 
 Scheduled events:
 
