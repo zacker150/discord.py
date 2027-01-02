@@ -27,7 +27,6 @@ from __future__ import annotations
 import asyncio
 import datetime
 import logging
-import sys
 import random
 import weakref
 from typing import (
@@ -63,7 +62,6 @@ from .channel import _threaded_channel_factory, PartialMessageable
 from .enums import ChannelType, EntitlementOwnerType
 from .mentions import AllowedMentions
 from .errors import *
-from .errors import _log_level
 from .enums import Status
 from .flags import ApplicationFlags, Intents
 from .gateway import *
@@ -632,7 +630,7 @@ class Client:
             ``event_method`` parameter is now positional-only
             and instead of writing to ``sys.stderr`` it logs instead.
         """
-        _log.log(_log_level(sys.exc_info()[1]), 'Ignoring exception in %s', event_method, exc_info=True)
+        _log.exception('Ignoring exception in %s', event_method)
 
     # hooks
 
