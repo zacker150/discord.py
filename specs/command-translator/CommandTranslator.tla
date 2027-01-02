@@ -63,6 +63,9 @@ VARIABLE s
      at       decided, when it began to translate
      left     strings left to translate
      stale    unload() of tr began since then
+     seen     what the commands said when it read them, one entry per state
+     begun    what they said when sync() was called
+   tree       what the commands say now: names, descriptions, subcommands
    syncs, order   how many syncs began, and the place of each
    server     the place of the sync whose commands reached Discord last
    crashed    a sync ended with an undocumented error
@@ -82,7 +85,8 @@ Alone == CloseRuns /\ ~s.told
 NoCall == [pc |-> "none", what |-> "set", target |-> None, old |-> None,
            reload |-> FALSE, out |-> "-", child |-> 0, forClose |-> FALSE,
            inClose |-> FALSE, born |-> "open"]
-NoSync == [pc |-> "idle", tr |-> None, at |-> 0, left |-> 0, stale |-> FALSE]
+NoSync == [pc |-> "idle", tr |-> None, at |-> 0, left |-> 0, stale |-> FALSE,
+           seen |-> {}, begun |-> 0]
 
 Init ==
   \E first \in {None, CHOOSE t \in Translators : TRUE} :
@@ -90,7 +94,7 @@ Init ==
          live |-> [t \in Translators |-> IF t = first THEN 1 ELSE 0],
          busy |-> [t \in Translators |-> 0],
          client |-> "open", told |-> TRUE, cut |-> FALSE, waits |-> <<>>, removed |-> FALSE, took |-> FALSE,
-         reads |-> TRUE, closes |-> 0, faults |-> 0, changes |-> 0, readies |-> 0,
+         reads |-> TRUE, closes |-> 0, faults |-> 0, changes |-> 0, readies |-> 0, tree |-> 0,
          call |-> [c \in Ids |-> NoCall], sync |-> [y \in Syncs |-> NoSync],
          syncs |-> 0, order |-> [y \in Syncs |-> 0], server |-> 0,
          crashed |-> FALSE, asked |-> FALSE, first |-> first]
@@ -326,11 +330,16 @@ HookAwaitsClose ==
 -----------------------------------------------------------------------------
 (* CommandTree.sync *)
 
+(* What sync() reads now. Fixed: it copies the commands when it is called. *)
+Reads(x, y) == IF Fix("SyncTears") THEN x.sync[y].begun ELSE x.tree
+Again == "CopiesAgain" \in Break   \* it copies them each time that it starts again
+
 Translate(x, y) ==
-  IF x.installed = None
-  THEN [x EXCEPT !.sync[y] = [NoSync EXCEPT !.pc = "send"]]
-  ELSE [x EXCEPT !.sync[y] = [pc |-> "read", tr |-> x.installed, at |-> x.decided,
-                              left |-> Strings, stale |-> FALSE]]
+  LET first == [NoSync EXCEPT !.begun = x.sync[y].begun, !.seen = {IF Again THEN x.tree ELSE Reads(x, y)}]
+  IN IF x.installed = None
+     THEN [x EXCEPT !.sync[y] = [first EXCEPT !.pc = "send"]]
+     ELSE [x EXCEPT !.sync[y] = [first EXCEPT !.pc = "read", !.tr = x.installed, !.at = x.decided,
+                                              !.left = Strings]]
 
 (* The client is closing, and that has taken a translator away. Only the properties
    read this. The library has s.removed. *)
@@ -339,7 +348,7 @@ ClosingRemovedIt == CloseRuns /\ s.took
 SyncBegins ==
   \E y \in Syncs :
     /\ ~Alone /\ s.sync[y].pc = "idle"
-    /\ LET x == [s EXCEPT !.syncs = @ + 1, !.order[y] = s.syncs + 1]
+    /\ LET x == [s EXCEPT !.syncs = @ + 1, !.order[y] = s.syncs + 1, !.sync[y].begun = s.tree]
        IN s' = IF Fix("SyncMixes") /\ s.installed = None /\ s.removed /\ Closing
                THEN [x EXCEPT !.sync[y].pc = "raised"] ELSE Translate(x, y)
 
@@ -349,12 +358,15 @@ SyncChecks(x, y, pc) ==
   IF Fix("SyncMixes") /\ SyncMoved(y)
   THEN IF s.installed # None THEN Translate(x, y)
        ELSE [x EXCEPT !.sync[y].pc = IF "SyncWaits" \in Break THEN "wait" ELSE "raised"]
+  ELSE IF "CompareAfter" \in Break /\ pc = "send" /\ x.tree # x.sync[y].begun
+  THEN Translate([x EXCEPT !.sync[y].begun = x.tree], y)
   ELSE [x EXCEPT !.sync[y].pc = pc]
 
 SyncTranslates(y) ==    \* translate() returns
   /\ ~Alone /\ s.sync[y].pc = "read"
   /\ LET x == [s EXCEPT !.sync[y].left = @ - 1, !.asked = @ \/ (s.sync[y].stale /\ s.sync[y].left < Strings)]
-     IN s' = IF s.sync[y].left > 1 THEN x ELSE SyncChecks(x, y, "send")
+     IN s' = IF s.sync[y].left > 1 THEN [x EXCEPT !.sync[y].seen = IF Again THEN @ ELSE @ \cup {Reads(x, y)}]
+             ELSE SyncChecks(x, y, "send")
 
 SyncWakes(y) ==         \* Break "SyncWaits": wait for a translator
   /\ ~Alone /\ s.sync[y].pc = "wait" /\ s.installed # None
@@ -366,14 +378,18 @@ SyncFails(y) ==         \* translate() raises
 
 SyncArrives(y) ==
   /\ ~Alone /\ s.sync[y].pc = "send"
-  /\ s' = [s EXCEPT !.sync[y].pc = "done", !.server = s.order[y]]
+  /\ s' = [s EXCEPT !.sync[y] = [NoSync EXCEPT !.pc = "done"], !.server = s.order[y]]
 
-GroupChanges ==         \* Group.add_command while a sync reads that group
+(* While a sync reads the commands, Command.update changes one, a group gets
+   another subcommand, or an unload empties it. Or everything is as it was at
+   the start again, like after a reload that failed. *)
+GroupChanges ==
   /\ ~Alone /\ s.changes < MaxGroupChanges
-  /\ \E y \in Syncs :
+  /\ \E y \in Syncs, new \in {0, s.changes + 1} \ {s.tree} :
        /\ s.sync[y].pc = "read"
-       /\ s' = IF Fix("GroupChanges") THEN [s EXCEPT !.changes = @ + 1]
-               ELSE [s EXCEPT !.changes = @ + 1, !.sync[y].pc = "raised", !.crashed = TRUE]
+       /\ LET x == [s EXCEPT !.changes = @ + 1, !.tree = new]
+          IN s' = IF Fix("GroupChanges") THEN x
+                  ELSE [x EXCEPT !.sync[y].pc = "raised", !.crashed = TRUE]
 
 -----------------------------------------------------------------------------
 Next ==
@@ -432,6 +448,11 @@ WaitEndsClosed ==
 
 SyncIsWhole    == \A y \in Syncs : s.sync[y].pc = "send" => ~s.sync[y].stale
 SyncNeverBreaks == ~s.crashed
+
+(* An upload describes the commands as they were at one moment, and that is when
+   sync() was called. *)
+SyncIsOneState == \A y \in Syncs : s.sync[y].pc = "send" => Cardinality(s.sync[y].seen) = 1
+SyncIsItsStart == \A y \in Syncs : s.sync[y].pc = "send" => s.sync[y].seen = {s.sync[y].begun}
 
 (* A sync that begins while the client closes doesn't upload commands without
    translations if the bot had a translator, or has set one meanwhile. *)

@@ -68,7 +68,9 @@ class TranslationContext(Generic[_L, _D]):
     location: :class:`TranslationContextLocation`
         The location where this string is located.
     data: Any
-        The extraneous data that is being translated.
+        The extraneous data that is being translated. During :meth:`CommandTree.sync` a command,
+        group, context menu or parameter is a copy, so that changes can't get into the upload.
+        A :class:`Choice` is the original.
     """
 
     __slots__ = ('location', 'data')

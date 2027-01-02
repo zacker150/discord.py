@@ -9,7 +9,9 @@ from types import SimpleNamespace
 import discord
 import pytest
 from discord import app_commands
+from discord.ext import commands
 
+from extension_files import ext, gates, make_bot  # noqa: F401
 from fakes import payloads
 from fakes.clock import fake_clock, settle
 
@@ -774,6 +776,208 @@ async def test_empty_translator_is_used():
     interaction = SimpleNamespace(_state=tree.client._connection)
     text = await discord.Interaction.translate(interaction, 'hi', locale=discord.Locale.german, data=interaction)
     assert text == 'empty-hi'
+
+
+# SyncTears
+
+
+def same(payload):
+    """The commands of an upload without the translations, which have to be the same as the texts."""
+    plain = []
+    for entry in payload:
+        entry = dict(entry)
+        for key in ('name', 'description'):
+            assert set(entry.pop(f'{key}_localizations', {}).values()) <= {entry.get(key)}
+        for key in ('options', 'choices'):
+            if key in entry:
+                entry[key] = same(entry[key])
+        plain.append(entry)
+    return plain
+
+
+async def sync_while(tree, change, at):
+    """Uploads the commands of a tree, which change while the text `at` is translated into German."""
+    sent = []
+
+    class Same(app_commands.Translator):
+        async def translate(self, string, locale, context):
+            if locale is discord.Locale.german and string.message == at:
+                result = change()
+                if result is not None:
+                    await result
+            return string.message
+
+    async def upload(application_id, payload):
+        sent.append(payload)
+        return []
+
+    tree.client._connection.application_id = 1
+    tree._http.bulk_upsert_global_commands = upload
+    await tree.set_translator(Same())
+    await tree.sync()
+    (payload,) = sent
+    return payload
+
+
+def payload_of(tree):
+    return [command.to_dict(tree) for command in tree.get_commands()]
+
+
+@pytest.mark.parametrize('at', ['first', 'the first', 'word', 'the word', 'red', 'second', 'the second'])
+@fake_clock
+async def test_update_during_a_sync_waits_for_the_next_one(at):
+    """The upload had the description from before the update, with translations of the one from after it."""
+    bot = make_bot()
+
+    @bot.hybrid_command(description='the first')
+    @app_commands.describe(word='the word')
+    @app_commands.choices(word=[app_commands.Choice(name='red', value='r')])
+    async def first(ctx, word: str): ...
+
+    @bot.hybrid_command(description='the second')
+    async def second(ctx, word: str): ...
+
+    async def suggest(interaction, current): ...
+
+    def change():
+        first.update(description='new')
+        second.update(description='new')
+        second.autocomplete('word')(suggest)
+
+    before = payload_of(bot.tree)
+    assert same(await sync_while(bot.tree, change, at)) == before
+    after = payload_of(bot.tree)
+    assert [command['description'] for command in after] == ['new', 'new'] and after[1]['options'][0]['autocomplete']
+    assert same(await sync_while(bot.tree, lambda: None, at)) == after
+
+
+@pytest.mark.parametrize('at', ['first', 'fruit', 'the fruits', 'sub', 'apple', 'pear'])
+@pytest.mark.parametrize('how', ['unload', 'reload'])
+@fake_clock
+async def test_unload_during_a_sync_empties_no_group_of_the_upload(at, how, ext, gates):
+    """An unload takes the subcommands out of the groups of the extension. A reload that fails puts them back at the end."""
+    ext(
+        'ext_fruits.py',
+        """
+        @commands.hybrid_command(description='the first')
+        async def first(ctx): ...
+
+        @commands.hybrid_group(description='the fruits')
+        async def fruit(ctx): ...
+
+        @fruit.group(description='nested')
+        async def sub(ctx): ...
+
+        @sub.command(description='an apple')
+        async def apple(ctx): ...
+
+        @fruit.command(description='a pear')
+        async def pear(ctx): ...
+
+        async def setup(bot):
+            bot.add_command(first)
+            bot.add_command(fruit)
+
+        async def teardown(bot):
+            if 'teardown' in gates.hold:
+                await gates.wait('teardown')
+        """,
+    )
+    bot = make_bot()
+    await bot.load_extension('ext_fruits')
+    before = payload_of(bot.tree)
+    assert [len(command['options']) for command in before] == [0, 2]
+
+    tasks = []
+
+    async def change():
+        if how == 'unload':
+            await bot.unload_extension('ext_fruits')
+        else:
+            gates.hold.add('teardown')
+            ext('ext_fruits.py', 'raise ValueError')
+            tasks.append(await start(bot.reload_extension('ext_fruits')))
+        assert bot.tree.get_commands() == []
+
+    assert same(await sync_while(bot.tree, change, at)) == before
+    gates.release('teardown')
+    for task in tasks:
+        with pytest.raises(commands.ExtensionFailed):
+            await task
+        assert payload_of(bot.tree) == before
+
+
+@pytest.mark.parametrize('at', ['first', 'fruit', 'look'])
+@pytest.mark.parametrize('what', ['commands', 'set on the tree', 'changed on the tree'])
+@fake_clock
+async def test_where_commands_can_be_used_is_as_it_was_at_the_start(what, at):
+    """The decorators change AppCommandContext and AppInstallationType of a command in place."""
+    bot = make_bot()
+    tree = bot.tree
+
+    async def user(interaction, member: discord.Member): ...
+
+    allowed = app_commands.AppCommandContext, app_commands.AppInstallationType
+    tree.add_command(app_commands.Command(name='first', description='the first', callback=nothing))
+    tree.add_command(app_commands.Group(name='fruit', description='the fruits'))
+    tree.add_command(app_commands.ContextMenu(name='look', callback=user))
+    for command in tree.get_commands():
+        command.allowed_contexts, command.allowed_installs = (kind() for kind in allowed)
+
+    def change():
+        if what == 'commands':
+            for command in tree.get_commands():
+                app_commands.guild_only()(command)
+                app_commands.allowed_contexts(dms=True)(command)
+                app_commands.user_install()(command)
+                command.nsfw = True
+        elif what == 'set on the tree':
+            tree.allowed_contexts, tree.allowed_installs = allowed[0](guild=True), allowed[1](user=True)
+        else:
+            tree.allowed_contexts.guild = tree.allowed_installs.user = True
+
+    before = payload_of(tree)
+    assert [entry['contexts'] for entry in before] == [None] * 3
+    assert same(await sync_while(tree, change, at)) == before
+    after = payload_of(tree)
+    assert all(new['contexts'] and new['integration_types'] for new in after)
+    assert same(await sync_while(tree, lambda: None, at)) == after
+
+
+@fake_clock
+async def test_command_that_cannot_be_copied_is_uploaded_without_a_translator():
+    class Command(app_commands.Command):
+        def __reduce_ex__(self, protocol):
+            raise TypeError
+
+    tree = make_tree()
+    tree.add_command(Command(name='one', description='...', callback=nothing))
+    sent = uploads(tree)
+    await tree.sync()
+    assert sent == [[None]]
+    await tree.set_translator(Translator())
+    with pytest.raises(TypeError):
+        await tree.sync()
+
+
+@fake_clock
+async def test_translator_sees_the_commands_of_the_upload():
+    tree = make_tree()
+    group = add_group(tree)
+    seen = {}
+
+    class Look(app_commands.Translator):
+        async def translate(self, string, locale, context):
+            seen[string.message] = context.data
+            group.description = 'new'
+
+    await tree.set_translator(Look())
+    uploads(tree)
+    await tree.sync()
+    copy = seen['all']
+    assert copy.description == '...' and group.description == 'new'
+    assert seen['one'] is copy.get_command('one') and seen['one'].parent is copy and seen['one'].callback is nothing
+    assert group.get_command('one').parent is group
 
 
 # GroupChanges
