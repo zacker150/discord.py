@@ -26,7 +26,8 @@ VARIABLES
     slot,     \* VoiceClient._player, 0 for None
     lock,     \* the thread that holds the lock over several actions, 0 when free. As written it is
               \* AudioPlayer._lock, which only set_source takes. Fixed, one lock guards _player and the players' flags.
-    conn,     \* "up", "down" (reconnecting) or "closed" (for good)
+    conn,     \* "up", "down" (reconnecting), "opening" (client.ws is the new websocket, whose handshake hasn't ended),
+              \* or "closed" (for good)
     speaking, \* the last speaking state the current voice connection was told
     encoder,  \* VoiceClient.encoder exists
     srcs,     \* srcs[s]: "unused", "owned", "cleaned", "released" (swapped out: the caller's again)
@@ -43,7 +44,8 @@ Unused == [ pc    |-> "unused",
             src   |-> 0,      \* source
             rd    |-> 0,      \* the source the current frame was read from
             lost  |-> FALSE,  \* `loops += 1` overwrote a reset of loops
-            fresh |-> FALSE,  \* it announced speaking on the current connection
+            fresh |-> FALSE,  \* client.ws is the websocket that it last announced speaking on, `ws` in _do_run
+            got   |-> "same", \* what it read from client.ws: "same" as `ws`, a "new" one, or one that is "old" by now
             seen  |-> FALSE,  \* ghost: it looked at the current connection
             want  |-> FALSE ] \* ghost: the user paused it
 
@@ -342,18 +344,26 @@ Drop ==
     /\ UNCHANGED <<pl, cl, slot, lock, speaking, encoder, srcs, calls, bad>>
 
 \* VoiceConnectionState.disconnect(cleanup=False), before every further attempt to reconnect:
-\* `self._connected.set(); self._connected.clear()`
+\* `self._connected.set(); self._connected.clear()`. The handshake may have failed.
 RetryPulse ==
-    /\ LoopIsFree /\ conn = "down"
+    /\ LoopIsFree /\ conn \in {"down", "opening"}
+    /\ conn' = "down"
     /\ pl' = Wake(pl)
-    /\ UNCHANGED <<cl, slot, lock, conn, speaking, encoder, srcs, calls, drops, bad>>
+    /\ UNCHANGED <<cl, slot, lock, speaking, encoder, srcs, calls, drops, bad>>
 
-\* A new websocket is ready. load_secret_key has sent "not speaking" on it.
-Reconnect ==
+\* `self.ws = await self._connect_websocket(...)`
+NewSocket ==
     /\ LoopIsFree /\ conn = "down"
+    /\ conn' = "opening"
+    /\ pl' = [p \in Players |-> [pl[p] EXCEPT !.fresh = FALSE, !.got = IF @ = "new" THEN "old" ELSE @]]
+    /\ UNCHANGED <<cl, slot, lock, speaking, encoder, srcs, calls, drops, bad>>
+
+\* The handshake on it ends. load_secret_key has sent "not speaking", after all that the player said before.
+Reconnect ==
+    /\ LoopIsFree /\ conn = "opening"
     /\ conn' = "up"
     /\ speaking' = FALSE
-    /\ pl' = [p \in Players |-> [Wake(pl)[p] EXCEPT !.fresh = FALSE, !.seen = FALSE]]
+    /\ pl' = [p \in Players |-> [Wake(pl)[p] EXCEPT !.seen = FALSE]]
     /\ UNCHANGED <<cl, slot, lock, encoder, srcs, calls, drops, bad>>
 
 \* VoiceConnectionState.disconnect(): closed for good. It calls VoiceClient.stop(), then wakes the waiters.
@@ -381,7 +391,8 @@ Step(p, pc) == pl' = [pl EXCEPT ![p].pc = pc]
 
 \* Fix UnlockedPlayer: the thread announces speaking only under the lock, and only if it is neither stopped nor paused.
 Announce(p, pc) ==
-    /\ pl' = [pl EXCEPT ![p].pc = pc, ![p].fresh = TRUE, ![p].seen = (conn = "up")]
+    /\ pl' = [pl EXCEPT ![p].pc = pc, ![p].fresh = (pl[p].got = "new"), ![p].got = "same",
+                        ![p].seen = (@ \/ ~Fix("MissedReconnect")) /\ conn = "up"]
     /\ IF Fix("UnlockedPlayer")
        THEN /\ lock = 0
             /\ IF pl[p].end \/ ~pl[p].res THEN UNCHANGED speaking ELSE Say(TRUE)
@@ -461,11 +472,35 @@ ReadInterrupted(p) ==
 
 \* `if not client.is_connected():`
 \* Fix MissedReconnect: also announce speaking if client.ws is not the websocket it was announced on.
+\* Fix EarlyAnnounce: read client.ws before asking is_connected(), and not after it. The player may be held up between the
+\* two, and a new websocket is there before its handshake. What it says on that one is taken back as the handshake ends.
+ReadSocket(r) == [r EXCEPT !.got = IF r.fresh THEN "same" ELSE "new"]
+HasLatest(r) == r.got = "new" \/ (r.got = "same" /\ r.fresh)
+Compare(r) == IF r.got = "same" THEN "format" ELSE "announce"  \* `if current is not ws:`
+
 CheckConnected(p) ==
     /\ pl[p].pc = "frame"
-    /\ pl' = [pl EXCEPT ![p].pc = IF conn # "up" THEN "connwaiting"
-                                  ELSE IF Fix("MissedReconnect") /\ ~pl[p].fresh THEN "announce" ELSE "format",
-                        ![p].seen = (conn = "up")]
+    /\ pl' = [pl EXCEPT ![p] =
+                IF Fix("MissedReconnect") /\ Fix("EarlyAnnounce") THEN [ReadSocket(@) EXCEPT !.pc = "connected?"]
+                ELSE [@ EXCEPT !.pc = IF conn # "up" THEN "connwaiting" ELSE IF Fix("MissedReconnect") THEN "socket" ELSE "format",
+                               !.seen = (conn = "up")]]
+    /\ UNCHANGED <<cl, slot, lock, conn, speaking, encoder, srcs, calls, drops, bad>>
+
+\* Fix EarlyAnnounce: is_connected(), after client.ws. If the connection was replaced in between, the next frame gets the new
+\* websocket. After a wait, a connection that is lost again already counts as the one from before.
+CheckSocket(p) ==
+    /\ pl[p].pc \in {"connected?", "again?"}
+    /\ pl' = [pl EXCEPT ![p] =
+                IF conn = "up" THEN [@ EXCEPT !.pc = Compare(pl[p]), !.seen = HasLatest(pl[p])]
+                ELSE IF @.pc = "connected?" THEN [@ EXCEPT !.pc = "connwaiting", !.got = "same", !.seen = FALSE]
+                ELSE [@ EXCEPT !.pc = "format", !.got = "same", !.seen = FALSE]]
+    /\ UNCHANGED <<cl, slot, lock, conn, speaking, encoder, srcs, calls, drops, bad>>
+
+\* `if client.ws is not ws: ws = client.ws`, as it was after both. With the fix, only the read after a wait.
+LoadSocket(p) ==
+    /\ pl[p].pc = "socket"
+    /\ LET r == ReadSocket(pl[p])
+       IN pl' = [pl EXCEPT ![p] = [r EXCEPT !.pc = IF Fix("EarlyAnnounce") THEN "again?" ELSE Compare(r)]]
     /\ UNCHANGED <<cl, slot, lock, conn, speaking, encoder, srcs, calls, drops, bad>>
 
 \* Entering `client.wait_until_connected(client.timeout)`, that is _connected.wait(). Wake ends the wait.
@@ -495,9 +530,11 @@ ConnTimeout(p) ==
 ConnDecide(p) ==
     /\ pl[p].pc \in {"woken", "timedout"}
     /\ IF ~pl[p].end /\ (conn = "up" \/ (Fix("ReconnectWait") /\ pl[p].pc = "woken"))
-       THEN Step(p, "announce") /\ UNCHANGED bad
+       THEN /\ IF Fix("MissedReconnect") THEN Step(p, "socket")
+               ELSE pl' = [pl EXCEPT ![p].pc = "announce", ![p].got = "new"]
+            /\ UNCHANGED bad
        ELSE /\ Step(p, IF Fix("AbortedStillPlaying") THEN "aborted" ELSE "fin")
-            /\ bad' = IF pl[p].pc = "woken" /\ conn = "down" /\ ~pl[p].end THEN bad \cup {"gave up"} ELSE bad
+            /\ bad' = IF pl[p].pc = "woken" /\ conn \in {"down", "opening"} /\ ~pl[p].end THEN bad \cup {"gave up"} ELSE bad
     /\ UNCHANGED <<cl, slot, lock, conn, speaking, encoder, srcs, calls, drops>>
 
 \* `self._speak(SpeakingState.voice)` after a reconnect. The thread also resets its own pace here.
@@ -613,7 +650,7 @@ InCall(c) ==
 
 Thread(p) ==
     \/ Start(p) \/ Top(p) \/ CheckPaused(p) \/ PauseSilence(p) \/ PauseSilenceSent(p) \/ PauseWait(p)
-    \/ Read(p) \/ ReadReturns(p) \/ ReadInterrupted(p) \/ CheckConnected(p) \/ ConnWait(p) \/ ConnCondition(p)
+    \/ Read(p) \/ ReadReturns(p) \/ ReadInterrupted(p) \/ CheckConnected(p) \/ CheckSocket(p) \/ LoadSocket(p) \/ ConnWait(p) \/ ConnCondition(p)
     \/ ConnDecide(p) \/ SpeakAgain(p) \/ SendFrame(p) \/ FrameSent(p) \/ Count(p)
     \/ OwnStop(p) \/ OwnStopRes(p) \/ OwnStopSpeak(p)
     \/ EndSilence(p) \/ EndSilenceSent(p) \/ After(p) \/ AfterReturns(p) \/ Clean(p)
@@ -621,7 +658,7 @@ Thread(p) ==
 Next ==
     \/ \E c \in Callers : Call(c) \/ InCall(c)
     \/ \E p \in Players : Thread(p) \/ ConnTimeout(p) \/ LongSleep(p)
-    \/ Drop \/ RetryPulse \/ Reconnect \/ Close
+    \/ Drop \/ RetryPulse \/ NewSocket \/ Reconnect \/ Close
 
 \* Every thread keeps running (WF). A player that waits for the send lock gets it in the end, although another player
 \* takes it for a moment every 20 ms (SF). Not assumed: that anybody calls anything, that the connection comes back,
@@ -644,7 +681,7 @@ Running(p) == pl[p].pc \notin NotRunning
 TypeOK ==
     /\ slot \in Players \cup {0}
     /\ lock \in Callers \cup {0}
-    /\ conn \in {"up", "down", "closed"}
+    /\ conn \in {"up", "down", "opening", "closed"}
     /\ speaking \in BOOLEAN /\ encoder \in BOOLEAN
     /\ \A p \in Players : pl[p].src \in Sources \cup {0} /\ pl[p].rd \in Sources \cup {0}
     /\ srcs \in [Sources -> {"unused", "owned", "cleaned", "released"}]

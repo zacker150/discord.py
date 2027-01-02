@@ -145,7 +145,19 @@ MUTATIONS = [  # name, file, code, replacement
         '                with self._lock:\n                    if self.is_playing():',
         '                if True:\n                    if self.is_playing():',
     ),
-    ('announce_once_only', P, '            if client.ws is not ws:', '            if ws is None:'),
+    ('announce_once_only', P, '            if current is not ws:', '            if ws is None:'),
+    (
+        'announce_before_handshake',
+        P,
+        '            if current is not ws:\n',
+        '            current = client.ws\n            if current is not ws:\n',
+    ),
+    (
+        'announce_lost_again',
+        P,
+        '                if not client.is_connected():\n                    current = ws ',
+        '                if False:\n                    current = ws ',
+    ),
     (
         'pause_without_lock',
         P,

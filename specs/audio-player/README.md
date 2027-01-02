@@ -1,6 +1,6 @@
 # Audio playback
 
-Two TLA+ models of how discord.py plays audio, and the 20 bugs that they and the code show.
+Two TLA+ models of how discord.py plays audio, and the 21 bugs that they and the code show.
 All of them are fixed.
 
 - [AudioPlayer.tla](AudioPlayer.tla): `AudioPlayer` in `discord/player.py`, and `play`, `stop`, `pause`, `resume` and the
@@ -75,6 +75,7 @@ wrong.
 | `NoEncoder` | Playback ends with an AttributeError. | An Opus source is replaced by a PCM one, and no PCM was played before | voice_client.py:687 | medium | The setter makes the encoder | `HasEncoder` |
 | `SwapUnpauses` | A paused player goes on. | `source` is set during a pause | player.py:880-884 | medium | Only change the source | `StaysPaused` |
 | `MissedReconnect` | The bot isn't shown as speaking. | The connection is lost and restored during one slow `read()` | player.py:812 | low | Announce speaking on each new websocket | `SpeakingOn` |
+| `EarlyAnnounce` | The bot isn't shown as speaking. | The connection is lost and the next websocket opens between two lines of the player that come right after each other. The player then says "speaking" before the handshake, which ends with "not speaking". | player.py:857, 869 at commit 42bdac57 | low | Take the websocket before asking whether the client is connected | `SpeakingOn` |
 | `PaceRace` | The player sleeps for as long as it had already played. | `resume()` or the setter during `loops += 1`. Reproduced with a forced switch; CPython 3.10 and later with the GIL don't switch there | player.py:827, 868 | low | Only the player's thread sets its pace | `StopEnds` |
 
 ## How the fixes fit together
@@ -123,7 +124,7 @@ threads and processes, and hold a thread at a chosen point, so that each run has
 `tests/test_voice_player_end_to_end.py` joins a voice server on 127.0.0.1 over a real websocket and UDP. The bot plays, pauses,
 reconnects, stops and plays the next source, with a real child process in place of ffmpeg.
 
-[mutate.py](mutate.py) takes one piece out of the fixes at a time, 45 in all, and runs the tests on each. They catch 44. The
+[mutate.py](mutate.py) takes one piece out of the fixes at a time, 47 in all, and runs the tests on each. They catch 46. The
 last one, `equivalent_speak_after_end`, changes nothing that can be observed. Every place that takes one of the two locks is among
 them, or can't work without it because it waits on the lock or notifies it. So no lock depends on the model alone.
 
@@ -165,34 +166,35 @@ minutes.
 
 | File | What it checks | Result | States |
 |---|---|---|---|
-| `AudioPlayer.cfg` | Everything fixed, one player. All properties | no error | 332,334 |
-| `NextSong.cfg` | Everything fixed, three players. Safety | no error | 13,335,270 |
-| `NextSongEnds.cfg` | Everything fixed, two players. Liveness | no error | 113,602 |
-| `LargeOnePlayer.cfg` | Everything fixed, one player, three calls, two outages. Safety | no error | 2,166,265 |
-| `LargeMixed.cfg` | Everything fixed, two players, all methods, one outage. Safety | no error | 16,221,789 |
-| `AsWritten-OnePlayer.cfg` | The original library, one player | `NoCrash` fails | 6,643 |
-| `AsWritten-NextSong.cfg` | The original library, three players | `NoCrash` fails | 2,793 |
-| `LockedRead.cfg` | Everything fixed, but with the lock held during `read()` | `CallsReturn` fails | 75,825 |
-| `AbortedStillPlaying.cfg` | Without the fix for `AbortedStillPlaying` | `FinishedIsNotPlaying` fails | 19,887 |
-| `LostSwap.cfg` | Without the fix for `LostSwap` | `NoLostSwap` fails | 2,009 |
-| `LostSwap-Cleanup.cfg` | Without the fix for `LostSwap` | `Cleaned` fails | 28,117 |
-| `MissedReconnect.cfg` | Without the fix for `MissedReconnect` | `SpeakingOn` fails | 14,091 |
-| `MixedFormats.cfg` | Without the fix for `MixedFormats` | `RightFormat` fails | 25,778 |
-| `NoEncoder.cfg` | Without the fix for `NoEncoder` | `HasEncoder` fails | 25,290 |
-| `OverlappingSends.cfg` | Without the fix for `OverlappingSends` | `OneSender` fails | 27,061 |
-| `OverlappingSends-Late.cfg` | Without the fix for `OverlappingSends` | `NoStaleFrame` fails | 16,342 |
-| `PaceRace.cfg` | Without the fix for `PaceRace` | `StopEnds` fails | 175,640 |
-| `PlayWhilePaused.cfg` | Without the fix for `PlayWhilePaused` | `NoOrphan` fails | 2,328 |
-| `ReconnectWait.cfg` | Without the fix for `ReconnectWait` | `SurvivesReconnect` fails | 13,993 |
-| `ReconnectWait-Stop.cfg` | Without the fix for `ReconnectWait` | `StopEnds` fails | 163,380 |
-| `StuckRead.cfg` | Without the fix for `StuckRead` | `StopEnds` fails | 164,854 |
-| `StuckRead-Close.cfg` | Without the fix for `StuckRead` | `CloseEnds` fails | 171,741 |
-| `SwapUnpauses.cfg` | Without the fix for `SwapUnpauses` | `StaysPaused` fails | 10,657 |
-| `UnlockedPlayer.cfg` | Without the fix for `UnlockedPlayer` | `SpeakingOff` fails | 61,976 |
-| `UnlockedPlayer-Hang.cfg` | Without the fix for `UnlockedPlayer` | `StopEnds` fails | 131,997 |
-| `UnlockedPlayer-NextSong.cfg` | Without the fix for `UnlockedPlayer` | `SpeakingOn` fails | 174,390 |
-| `UnlockedSlot.cfg` | Without the fix for `UnlockedSlot` | `NoOrphan` fails | 4,323 |
-| `UnlockedSlot-Crash.cfg` | Without the fix for `UnlockedSlot` | `NoCrash` fails | 1,389 |
+| `AudioPlayer.cfg` | Everything fixed, one player. All properties | no error | 488,918 |
+| `NextSong.cfg` | Everything fixed, three players. Safety | no error | 13,731,534 |
+| `NextSongEnds.cfg` | Everything fixed, two players. Liveness | no error | 116,496 |
+| `LargeOnePlayer.cfg` | Everything fixed, one player, three calls, two outages. Safety | no error | 3,534,000 |
+| `LargeMixed.cfg` | Everything fixed, two players, all methods, one outage. Safety | no error | 24,039,891 |
+| `AsWritten-OnePlayer.cfg` | The original library, one player | `NoCrash` fails | 8,191 |
+| `AsWritten-NextSong.cfg` | The original library, three players | `NoCrash` fails | 2,615 |
+| `EarlyAnnounce.cfg` | Without the fix for `EarlyAnnounce` | `SpeakingOn` fails | 211,762 |
+| `LockedRead.cfg` | Everything fixed, but with the lock held during `read()` | `CallsReturn` fails | 536,281 |
+| `AbortedStillPlaying.cfg` | Without the fix for `AbortedStillPlaying` | `FinishedIsNotPlaying` fails | 32,940 |
+| `LostSwap.cfg` | Without the fix for `LostSwap` | `NoLostSwap` fails | 2,885 |
+| `LostSwap-Cleanup.cfg` | Without the fix for `LostSwap` | `Cleaned` fails | 36,443 |
+| `MissedReconnect.cfg` | Without the fix for `MissedReconnect` | `SpeakingOn` fails | 37,844 |
+| `MixedFormats.cfg` | Without the fix for `MixedFormats` | `RightFormat` fails | 45,513 |
+| `NoEncoder.cfg` | Without the fix for `NoEncoder` | `HasEncoder` fails | 40,353 |
+| `OverlappingSends.cfg` | Without the fix for `OverlappingSends` | `OneSender` fails | 26,882 |
+| `OverlappingSends-Late.cfg` | Without the fix for `OverlappingSends` | `NoStaleFrame` fails | 19,305 |
+| `PaceRace.cfg` | Without the fix for `PaceRace` | `StopEnds` fails | 492,974 |
+| `PlayWhilePaused.cfg` | Without the fix for `PlayWhilePaused` | `NoOrphan` fails | 3,020 |
+| `ReconnectWait.cfg` | Without the fix for `ReconnectWait` | `SurvivesReconnect` fails | 21,089 |
+| `ReconnectWait-Stop.cfg` | Without the fix for `ReconnectWait` | `StopEnds` fails | 592,857 |
+| `StuckRead.cfg` | Without the fix for `StuckRead` | `StopEnds` fails | 488,918 |
+| `StuckRead-Close.cfg` | Without the fix for `StuckRead` | `CloseEnds` fails | 488,918 |
+| `SwapUnpauses.cfg` | Without the fix for `SwapUnpauses` | `StaysPaused` fails | 8,706 |
+| `UnlockedPlayer.cfg` | Without the fix for `UnlockedPlayer` | `SpeakingOff` fails | 69,004 |
+| `UnlockedPlayer-Hang.cfg` | Without the fix for `UnlockedPlayer` | `StopEnds` fails | 1,225,593 |
+| `UnlockedPlayer-NextSong.cfg` | Without the fix for `UnlockedPlayer` | `SpeakingOn` fails | 205,754 |
+| `UnlockedSlot.cfg` | Without the fix for `UnlockedSlot` | `NoOrphan` fails | 7,405 |
+| `UnlockedSlot-Crash.cfg` | Without the fix for `UnlockedSlot` | `NoCrash` fails | 1,879 |
 | `FFmpegSource.cfg` | Everything fixed, audio of 3 blocks. All properties except `MessageQuoted` | no error | 127,424 |
 | `FFmpegLarge.cfg` | The same with 6 blocks | no error | 253,040 |
 | `FFmpegAsWritten.cfg` | The original library. TLC reports whichever failure it meets first | `FailureReported` or `StopEnds` fails | 1,734 |
